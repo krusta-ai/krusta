@@ -11,6 +11,12 @@
 //!   under Rig's default `OnUnsupported::Error`, which surfaces as
 //!   [`ErrorCode::Unsupported`]: the request is never sent without its stop sequences.
 //! - `ToolSpec::output_schema` is not sent: no provider takes a tool's output schema.
+//! - A tool's input schema and the request's output schema are sent without a root
+//!   `$schema` keyword (schemars adds one). It only names the JSON Schema dialect, and
+//!   providers take it unevenly: Rig's own tool schemas leave it out, and Anthropic's
+//!   encoder strips it. `$defs` and `$ref` are kept: Rig sends Gemini tool schemas as
+//!   `parametersJsonSchema` (and output schemas as `responseJsonSchema`), which take
+//!   full JSON Schema with `$defs`/`$ref`, as OpenAI and Anthropic do.
 //! - On the way back, provider items with no Krusta equivalent are left out of the
 //!   assistant message: redacted reasoning (it has no text) and Rig's opaque provider items
 //!   (for example a hosted tool's bookkeeping). In a stream, images are left out too, as
@@ -218,8 +224,16 @@ fn to_rig_tool(spec: &ToolSpec) -> Result<ToolDefinition> {
     Ok(ToolDefinition::new(
         to_rig_tool_name(&spec.name)?,
         spec.description.clone(),
-        spec.input_schema.clone(),
+        without_meta_schema(spec.input_schema.clone()),
     ))
+}
+
+/// `schema` without its root `$schema` keyword, the other keys in their order.
+fn without_meta_schema(mut schema: Value) -> Value {
+    if let Value::Object(root) = &mut schema {
+        root.retain(|key, _| key != "$schema");
+    }
+    schema
 }
 
 fn to_rig_tool_name(name: &ToolName) -> Result<rig_core::message::ToolName> {
@@ -229,7 +243,7 @@ fn to_rig_tool_name(name: &ToolName) -> Result<rig_core::message::ToolName> {
 }
 
 fn to_rig_schema(schema: Value) -> Result<rig_core::schemars::Schema> {
-    rig_core::schemars::Schema::try_from(schema).map_err(|err| {
+    rig_core::schemars::Schema::try_from(without_meta_schema(schema)).map_err(|err| {
         Error::invalid_input(format!(
             "output_schema must be a JSON Schema object or boolean: {err}"
         ))

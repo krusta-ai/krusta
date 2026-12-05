@@ -273,6 +273,37 @@ fn tools_schema_and_settings() {
 }
 
 #[test]
+fn schemas_are_sent_without_a_root_dollar_schema() {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/City"}},
+        "$defs": {"City": {"type": "string"}}
+    });
+    let expected = json!({
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/City"}},
+        "$defs": {"City": {"type": "string"}}
+    });
+    let mut req = request(vec![Message::user("q")]);
+    req.tools = vec![ToolSpec {
+        name: ToolName::from_static("plan_trip"),
+        description: "Plan.".into(),
+        input_schema: schema.clone(),
+        output_schema: None,
+    }];
+    req.output_schema = Some(schema);
+    let out = to_rig_request(&req).unwrap();
+    assert_eq!(out.tools[0].parameters, expected);
+    assert_eq!(
+        out.output_schema.as_ref().map(|s| s.as_value().clone()),
+        Some(expected)
+    );
+    // A boolean schema has no keywords to drop.
+    assert_eq!(without_meta_schema(json!(true)), json!(true));
+}
+
+#[test]
 fn non_schema_output_schema_and_nan_temperature_are_invalid_input() {
     let mut req = request(vec![Message::user("q")]);
     req.output_schema = Some(json!(42));
