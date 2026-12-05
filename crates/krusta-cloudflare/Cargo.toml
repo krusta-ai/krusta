@@ -1,0 +1,33 @@
+[package]
+name = "krusta-cloudflare"
+description = "Cloudflare backends for Krusta (D1, R2, Vectorize) over Cloudflare's public HTTP APIs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "agents", "cloudflare", "d1", "r2"]
+categories = ["api-bindings", "database"]
+
+[dependencies]
+krusta-core.workspace = true
+async-trait.workspace = true
+hmac.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+krusta-core = { workspace = true, features = ["memory"] }
+krusta-testkit.workspace = true
+axum.workspace = true
+rusqlite.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true
