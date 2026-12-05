@@ -87,6 +87,11 @@
           "const": "internal",
           "description": "A bug in Krusta. Please report it.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A code added by a newer version of the protocol. Never sent by this version;\nreaders keep it so old clients do not fail on new servers.",
+          "type": "string"
         }
       ]
     },
@@ -149,13 +154,13 @@
               "$ref": "#/$defs/AgentId",
               "description": "The agent."
             },
-            "kind": {
+            "type": {
               "const": "agent",
               "type": "string"
             }
           },
           "required": [
-            "kind",
+            "type",
             "agent_id"
           ],
           "type": "object"
@@ -199,7 +204,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/Run.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "One execution, as stored and as returned by the HTTP API.",
+  "description": "One execution, as stored and as returned by the HTTP API.\n\n`status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only\nways to change them, and deserialization rejects inconsistent records (an `error`\nwithout `failed`, or `failed` without an `error`).",
   "properties": {
     "created_at": {
       "$ref": "#/$defs/Timestamp",
@@ -214,7 +219,7 @@
           "type": "null"
         }
       ],
-      "description": "Set when `status` is `failed`."
+      "description": "Set exactly when `status` is `failed`."
     },
     "id": {
       "$ref": "#/$defs/RunId",
@@ -233,7 +238,7 @@
     },
     "status": {
       "$ref": "#/$defs/RunStatus",
-      "description": "Current status. Change it with [`Run::transition`]."
+      "description": "Current status. Read with [`Run::status`], change with [`Run::transition`]."
     },
     "target": {
       "$ref": "#/$defs/RunTarget",

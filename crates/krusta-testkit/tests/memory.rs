@@ -1,5 +1,9 @@
 //! The in-memory backends are the reference: they must pass every suite.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use krusta_core::connector::{Cache, Store};
 use krusta_core::memory::{MemoryCache, MemoryStore};
 
 #[tokio::test]
@@ -9,5 +13,27 @@ async fn memory_store_conforms() {
 
 #[tokio::test]
 async fn memory_cache_conforms() {
-    krusta_testkit::cache::run_all(MemoryCache::new, tokio::time::sleep).await;
+    let ttl = Duration::from_millis(50);
+    krusta_testkit::cache::run_all(MemoryCache::new, ttl, tokio::time::sleep).await;
+}
+
+/// `Arc<dyn Trait>` forwards to the inner backend, so it passes the same suites.
+#[tokio::test]
+async fn arc_dyn_backends_conform() {
+    let store = || -> Arc<dyn Store> { Arc::new(MemoryStore::new()) };
+    krusta_testkit::store::run_all(store).await;
+    let cache = || -> Arc<dyn Cache> { Arc::new(MemoryCache::new()) };
+    let ttl = Duration::from_millis(50);
+    krusta_testkit::cache::run_all(cache, ttl, tokio::time::sleep).await;
+}
+
+/// A TTL too large to represent must not panic.
+#[tokio::test]
+async fn huge_ttl_does_not_panic() {
+    let cache = MemoryCache::new();
+    cache
+        .set("k", b"v".to_vec(), Some(Duration::MAX))
+        .await
+        .unwrap();
+    assert!(cache.get("k").await.unwrap().is_some());
 }

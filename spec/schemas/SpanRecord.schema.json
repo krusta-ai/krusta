@@ -30,7 +30,7 @@
         },
         {
           "const": "custom",
-          "description": "Anything else the application records.",
+          "description": "Anything else the application records, and kinds added by newer versions.",
           "type": "string"
         }
       ]
@@ -41,48 +41,53 @@
         {
           "description": "Not set (the default in OpenTelemetry).",
           "properties": {
-            "code": {
+            "type": {
               "const": "unset",
               "type": "string"
             }
           },
           "required": [
-            "code"
+            "type"
           ],
           "type": "object"
         },
         {
           "description": "Succeeded.",
           "properties": {
-            "code": {
+            "type": {
               "const": "ok",
               "type": "string"
             }
           },
           "required": [
-            "code"
+            "type"
           ],
           "type": "object"
         },
         {
           "description": "Failed.",
           "properties": {
-            "code": {
-              "const": "error",
-              "type": "string"
-            },
             "message": {
               "description": "Error description.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
               "type": "string"
             }
           },
           "required": [
-            "code",
+            "type",
             "message"
           ],
           "type": "object"
         }
       ]
+    },
+    "UnixNanos": {
+      "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
     }
   },
   "$id": "https://krusta.ai/spec/v1/schemas/SpanRecord.schema.json",
@@ -95,10 +100,8 @@
       "type": "object"
     },
     "end_time_unix_nano": {
-      "description": "End, nanoseconds since the Unix epoch.",
-      "format": "uint64",
-      "minimum": 0,
-      "type": "integer"
+      "$ref": "#/$defs/UnixNanos",
+      "description": "End, nanoseconds since the Unix epoch."
     },
     "kind": {
       "$ref": "#/$defs/SpanKind",
@@ -120,10 +123,8 @@
       "type": "string"
     },
     "start_time_unix_nano": {
-      "description": "Start, nanoseconds since the Unix epoch.",
-      "format": "uint64",
-      "minimum": 0,
-      "type": "integer"
+      "$ref": "#/$defs/UnixNanos",
+      "description": "Start, nanoseconds since the Unix epoch."
     },
     "status": {
       "$ref": "#/$defs/SpanStatus",

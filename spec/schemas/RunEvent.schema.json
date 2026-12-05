@@ -80,6 +80,11 @@
           "const": "internal",
           "description": "A bug in Krusta. Please report it.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A code added by a newer version of the protocol. Never sent by this version;\nreaders keep it so old clients do not fail on new servers.",
+          "type": "string"
         }
       ]
     },
@@ -313,6 +318,19 @@
         "type",
         "status",
         "usage"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An event type added by a newer version of the protocol. Never sent by this\nversion; clients skip it.",
+      "properties": {
+        "type": {
+          "const": "unknown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
       ],
       "type": "object"
     }

@@ -1,0 +1,193 @@
+//! Forwarding impls: `Arc<T>` and `Box<T>` implement every connector trait `T` does.
+//!
+//! Without them `Arc<dyn Store>` would not be a `Store`, and could not be passed to a
+//! generic `S: Store` API or to the conformance suites. Only `krusta-core` can add these
+//! impls (Rust's orphan rule), so they live here.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_core::stream::BoxStream;
+
+use super::{
+    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, Lease,
+    ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob, Queue, RunStore,
+    Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore, TraceExporter, VectorMatch,
+    VectorQuery, VectorRecord, VectorStore,
+};
+use crate::error::Result;
+use crate::id::{JobId, ResourceId, RunId, ThreadId};
+use crate::message::Message;
+use crate::page::{Page, PageRequest};
+use crate::run::Run;
+use crate::trace::SpanRecord;
+
+macro_rules! forward {
+    ($($wrapper:ident),*) => {$(
+        #[async_trait]
+        impl<T: ThreadStore + ?Sized> ThreadStore for $wrapper<T> {
+            async fn create_thread(&self, thread: &Thread) -> Result<()> {
+                (**self).create_thread(thread).await
+            }
+            async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+                (**self).get_thread(id).await
+            }
+            async fn list_threads(
+                &self,
+                resource: &ResourceId,
+                page: &PageRequest,
+            ) -> Result<Page<Thread>> {
+                (**self).list_threads(resource, page).await
+            }
+            async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+                (**self).delete_thread(id).await
+            }
+            async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+                (**self).append_messages(thread, messages).await
+            }
+            async fn list_messages(
+                &self,
+                thread: &ThreadId,
+                page: &PageRequest,
+            ) -> Result<Page<Message>> {
+                (**self).list_messages(thread, page).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: RunStore + ?Sized> RunStore for $wrapper<T> {
+            async fn put_run(&self, run: &Run) -> Result<()> {
+                (**self).put_run(run).await
+            }
+            async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+                (**self).get_run(id).await
+            }
+            async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+                (**self).put_checkpoint(checkpoint).await
+            }
+            async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+                (**self).latest_checkpoint(run).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: Cache + ?Sized> Cache for $wrapper<T> {
+            async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+                (**self).get(key).await
+            }
+            async fn set(&self, key: &str, value: Vec<u8>, ttl: Option<Duration>) -> Result<()> {
+                (**self).set(key, value, ttl).await
+            }
+            async fn delete(&self, key: &str) -> Result<()> {
+                (**self).delete(key).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: VectorStore + ?Sized> VectorStore for $wrapper<T> {
+            async fn create_index(
+                &self,
+                index: &str,
+                dimensions: usize,
+                metric: DistanceMetric,
+            ) -> Result<()> {
+                (**self).create_index(index, dimensions, metric).await
+            }
+            async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+                (**self).upsert(index, records).await
+            }
+            async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
+                (**self).query(index, query).await
+            }
+            async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
+                (**self).delete(index, ids).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: BlobStore + ?Sized> BlobStore for $wrapper<T> {
+            async fn put(
+                &self,
+                key: &str,
+                bytes: Vec<u8>,
+                content_type: Option<&str>,
+            ) -> Result<BlobMeta> {
+                (**self).put(key, bytes, content_type).await
+            }
+            async fn get(&self, key: &str) -> Result<Option<Blob>> {
+                (**self).get(key).await
+            }
+            async fn delete(&self, key: &str) -> Result<()> {
+                (**self).delete(key).await
+            }
+            async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>> {
+                (**self).list(prefix, page).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: Queue + ?Sized> Queue for $wrapper<T> {
+            async fn enqueue(&self, queue: &str, job: NewJob) -> Result<JobId> {
+                (**self).enqueue(queue, job).await
+            }
+            async fn reserve(&self, queue: &str, visibility: Duration) -> Result<Option<Lease>> {
+                (**self).reserve(queue, visibility).await
+            }
+            async fn ack(&self, lease: &Lease) -> Result<()> {
+                (**self).ack(lease).await
+            }
+            async fn nack(&self, lease: &Lease, delay: Duration) -> Result<()> {
+                (**self).nack(lease, delay).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: SandboxProvider + ?Sized> SandboxProvider for $wrapper<T> {
+            async fn create(&self, spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
+                (**self).create(spec).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: ModelProvider + ?Sized> ModelProvider for $wrapper<T> {
+            fn info(&self) -> ModelInfo {
+                (**self).info()
+            }
+            async fn generate(&self, request: &ModelRequest) -> Result<ModelResponse> {
+                (**self).generate(request).await
+            }
+            async fn stream(
+                &self,
+                request: &ModelRequest,
+            ) -> Result<BoxStream<'static, Result<ModelEvent>>> {
+                (**self).stream(request).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: EmbeddingModel + ?Sized> EmbeddingModel for $wrapper<T> {
+            fn info(&self) -> ModelInfo {
+                (**self).info()
+            }
+            fn dimensions(&self) -> usize {
+                (**self).dimensions()
+            }
+            async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+                (**self).embed(inputs).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: TraceExporter + ?Sized> TraceExporter for $wrapper<T> {
+            async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
+                (**self).export(spans).await
+            }
+            async fn shutdown(&self) -> Result<()> {
+                (**self).shutdown().await
+            }
+        }
+    )*};
+}
+
+forward!(Arc, Box);

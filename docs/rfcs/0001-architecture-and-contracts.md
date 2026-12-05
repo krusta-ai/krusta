@@ -91,14 +91,16 @@ Rules that keep these contracts neutral:
 
 1. **No Rust-only shapes on the wire.** No externally tagged enums (`{"Text": {...}}`); tagged
    unions always carry a `type` field. No `u128`, no `Duration` structs, no Rust paths.
+   Integers that can exceed 2^53 (trace nanoseconds) travel as decimal strings.
 2. **Generated, never hand-copied.** `spec/schemas/` is generated and CI fails on drift.
 3. **Behaviour is specified as tests, not only code.** Each connector contract is a
    conformance suite (`krusta-testkit`) with the rules written in the trait docs. A Go
    backend or client reimplements those rules from the docs and can be checked against the
    same scenarios through the HTTP API.
 4. **Versioned.** `WIRE_VERSION = "v1"` is independent from crate versions. Within `v1`:
-   additive only (new optional fields, new enum variants). Clients ignore unknown fields
-   and treat unknown variants as "other".
+   additive only (new optional fields, new variants of open enums). Clients ignore unknown
+   fields and map unknown variants of open enums to their fallback (`unknown`, `other`,
+   `custom`). `spec/README.md` lists which enums are open.
 
 ### How Go fits later (no rework needed)
 

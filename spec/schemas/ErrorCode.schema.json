@@ -62,6 +62,11 @@
       "const": "internal",
       "description": "A bug in Krusta. Please report it.",
       "type": "string"
+    },
+    {
+      "const": "unknown",
+      "description": "A code added by a newer version of the protocol. Never sent by this version;\nreaders keep it so old clients do not fail on new servers.",
+      "type": "string"
     }
   ],
   "title": "ErrorCode"
