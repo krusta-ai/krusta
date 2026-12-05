@@ -32,12 +32,14 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 # Connector backends.
 hmac = "0.12"
 quick-xml = { version = "0.41", features = ["serialize"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "multipart"] }
 sha2 = "0.10"
 
 # Test-only.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# 0.6.5 uses let-chains (Rust 1.88) without declaring `rust-version`; keep MSRV 1.85.
+wiremock = "=0.6.4"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
