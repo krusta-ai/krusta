@@ -25,10 +25,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   claude:
     if: |
@@ -40,6 +36,11 @@ jobs:
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))))
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # One run per issue or PR at a time. Set on the job, so only real @claude requests queue;
+    # if two arrive during one run, GitHub keeps only the newer one.
+    concurrency:
+      group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
@@ -52,9 +53,6 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       # rust-toolchain.toml selects the toolchain and components; rustup is on the runner.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: false # never save a cache built from code Claude edited
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: cargo-deny,cargo-machete

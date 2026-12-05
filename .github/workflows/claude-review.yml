@@ -8,7 +8,7 @@
 #   - security-review: a security-focused pass over the diff, also posted inline. It runs on
 #     every push.
 # Both run with `--permission-mode default`, so Claude can use only the tools listed here
-# (the plugin's own read-only `gh` commands are listed too).
+# (including the `gh` commands the plugin uses to read the PR and post its summary).
 # Fork PRs are skipped: GitHub does not give them secrets, and their content is untrusted.
 #
 # Needs: the Claude GitHub App installed on the repository and one of the secrets
