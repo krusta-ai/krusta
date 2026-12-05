@@ -1,0 +1,43 @@
+//! Connector traits: the pluggable backends of Krusta.
+//!
+//! Each kind of data or capability sits behind one trait. A single app can mix backends
+//! (memory in Redis, runs in Postgres, vectors in Vectorize). Backends live in their own
+//! crates (`krusta-store-postgres`, `krusta-cloudflare`, ...) and must pass the matching
+//! conformance suite in `krusta-testkit`.
+//!
+//! All traits are *object-safe* (usable as `Arc<dyn Store>`), `Send + Sync`, and async
+//! through [`async_trait`]. Rust 1.75+ supports `async fn` in traits natively, but those
+//! traits cannot be used as `dyn Trait` yet; pluggable backends need `dyn`, so we use
+//! `async_trait` until the language catches up (tracked in RFC 0002).
+//!
+//! | Trait | Holds or does |
+//! |---|---|
+//! | [`ThreadStore`], [`RunStore`] (together: [`Store`]) | threads, messages, runs, checkpoints |
+//! | [`Cache`] | short-lived key/value data |
+//! | [`VectorStore`] | embeddings for recall and RAG |
+//! | [`BlobStore`] | files and artifacts |
+//! | [`Queue`] | background jobs, durable workflows |
+//! | [`SandboxProvider`], [`Sandbox`] | isolated code execution |
+//! | [`ModelProvider`], [`EmbeddingModel`] | language and embedding models |
+//! | [`TraceExporter`] | sending finished spans |
+
+mod blob;
+mod cache;
+mod model;
+mod queue;
+mod sandbox;
+mod store;
+mod trace;
+mod vector;
+
+pub use blob::{Blob, BlobMeta, BlobStore};
+pub use cache::{Cache, CacheExt};
+pub use model::{
+    EmbeddingModel, FinishReason, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
+    ModelResponse, ModelSettings,
+};
+pub use queue::{Job, Lease, NewJob, Queue};
+pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
+pub use store::{Checkpoint, RunStore, Store, Thread, ThreadStore};
+pub use trace::TraceExporter;
+pub use vector::{DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore};
