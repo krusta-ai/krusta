@@ -1,0 +1,59 @@
+{
+  "$defs": {
+    "ResourceId": {
+      "description": "Identifier of a resource.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Identifier of a thread.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/Thread.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A conversation.",
+  "properties": {
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Creation time."
+    },
+    "id": {
+      "$ref": "#/$defs/ThreadId",
+      "description": "Unique id."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "Free-form application data.",
+      "type": "object"
+    },
+    "resource_id": {
+      "$ref": "#/$defs/ResourceId",
+      "description": "Owner (a user, a tenant). Threads are always listed per resource."
+    },
+    "title": {
+      "description": "Optional display title.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "id",
+    "resource_id",
+    "created_at"
+  ],
+  "title": "Thread",
+  "type": "object"
+}

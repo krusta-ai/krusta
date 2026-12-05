@@ -1,0 +1,247 @@
+//! The single error type of Krusta.
+//!
+//! Every fallible function in the SDK returns [`Result<T>`]. Errors carry a stable
+//! [`ErrorCode`] so that callers (and the HTTP API) can branch on the *kind* of failure
+//! without parsing messages.
+
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Boxed error from a backend or third-party library, kept as the error `source`.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Shorthand for `std::result::Result<T, krusta_core::Error>`.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Stable, machine-readable error code.
+///
+/// Serialized in `snake_case` (for example `"not_found"`) and part of the wire contract:
+/// adding a variant is a minor change, renaming or removing one is breaking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// Input failed validation. Nothing was changed.
+    InvalidInput,
+    /// The referenced entity does not exist.
+    NotFound,
+    /// The operation conflicts with the current state (for example an invalid run transition).
+    Conflict,
+    /// The caller is not authenticated or not allowed to do this.
+    Unauthorized,
+    /// The operation did not finish in time.
+    Timeout,
+    /// The operation was cancelled by the caller.
+    Cancelled,
+    /// A rate limit or quota was hit. Retrying later may succeed.
+    RateLimited,
+    /// The model provider failed or returned something unusable.
+    Model,
+    /// A tool failed while running.
+    Tool,
+    /// A connector backend (store, cache, queue, ...) failed.
+    Backend,
+    /// The backend or provider does not support this operation.
+    Unsupported,
+    /// A bug in Krusta. Please report it.
+    Internal,
+}
+
+impl ErrorCode {
+    /// Whether retrying the same operation later can succeed.
+    pub const fn is_retryable(self) -> bool {
+        matches!(self, Self::Timeout | Self::RateLimited | Self::Backend)
+    }
+
+    /// HTTP status the API answers with for this code (see `spec/openapi/v1.yaml`).
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::InvalidInput => 400,
+            Self::Unauthorized => 401,
+            Self::NotFound => 404,
+            Self::Conflict => 409,
+            Self::RateLimited => 429,
+            Self::Cancelled => 499,
+            Self::Unsupported => 501,
+            Self::Model | Self::Tool | Self::Backend => 502,
+            Self::Timeout => 504,
+            Self::Internal => 500,
+        }
+    }
+
+    /// The `snake_case` name used on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::Unauthorized => "unauthorized",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::RateLimited => "rate_limited",
+            Self::Model => "model",
+            Self::Tool => "tool",
+            Self::Backend => "backend",
+            Self::Unsupported => "unsupported",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error type of Krusta.
+///
+/// Build one with the constructors ([`Error::not_found`], [`Error::invalid_input`], ...)
+/// and inspect it with [`Error::code`]. Wrapped errors are reachable through
+/// [`std::error::Error::source`].
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct Error {
+    code: ErrorCode,
+    message: String,
+    #[source]
+    source: Option<BoxError>,
+}
+
+impl Error {
+    /// Creates an error with a code and a human-readable message.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// Attaches the underlying cause.
+    #[must_use]
+    pub fn with_source(mut self, source: impl Into<BoxError>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// Input failed validation.
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
+    }
+
+    /// An entity of `kind` with `id` does not exist.
+    pub fn not_found(kind: &str, id: impl fmt::Display) -> Self {
+        Self::new(ErrorCode::NotFound, format!("{kind} `{id}` not found"))
+    }
+
+    /// The operation conflicts with the current state.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    /// A connector backend failed.
+    pub fn backend(source: impl Into<BoxError>) -> Self {
+        let source = source.into();
+        Self::new(ErrorCode::Backend, source.to_string()).with_source(source)
+    }
+
+    /// The operation is not supported by this backend or provider.
+    pub fn unsupported(what: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unsupported, what)
+    }
+
+    /// The stable error code.
+    pub const fn code(&self) -> ErrorCode {
+        self.code
+    }
+
+    /// The human-readable message, without the code.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Whether retrying later can succeed.
+    pub const fn is_retryable(&self) -> bool {
+        self.code.is_retryable()
+    }
+
+    /// The wire representation, as sent by the HTTP API.
+    pub fn to_body(&self) -> ErrorBody {
+        ErrorBody {
+            code: self.code,
+            message: self.message.clone(),
+        }
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(err: serde_json::Error) -> Self {
+        Self::invalid_input(format!("invalid JSON: {err}")).with_source(err)
+    }
+}
+
+impl From<std::env::VarError> for Error {
+    fn from(err: std::env::VarError) -> Self {
+        Self::invalid_input(format!("environment variable: {err}")).with_source(err)
+    }
+}
+
+/// Error as it travels on the wire (HTTP response bodies, `error` events).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorBody {
+    /// Stable error code.
+    pub code: ErrorCode,
+    /// Human-readable message. Not stable: do not parse it.
+    pub message: String,
+}
+
+impl From<ErrorBody> for Error {
+    fn from(body: ErrorBody) -> Self {
+        Self::new(body.code, body.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_serializes_as_snake_case() {
+        let json = serde_json::to_string(&ErrorCode::InvalidInput).unwrap();
+        assert_eq!(json, "\"invalid_input\"");
+        assert_eq!(ErrorCode::InvalidInput.as_str(), "invalid_input");
+    }
+
+    #[test]
+    fn as_str_matches_serde_for_every_code() {
+        use ErrorCode::*;
+        for code in [
+            InvalidInput,
+            NotFound,
+            Conflict,
+            Unauthorized,
+            Timeout,
+            Cancelled,
+            RateLimited,
+            Model,
+            Tool,
+            Backend,
+            Unsupported,
+            Internal,
+        ] {
+            let json = serde_json::to_value(code).unwrap();
+            assert_eq!(json, code.as_str());
+        }
+    }
+
+    #[test]
+    fn body_round_trip_keeps_code() {
+        let err = Error::not_found("thread", "t_1");
+        let back: Error = err.to_body().into();
+        assert_eq!(back.code(), ErrorCode::NotFound);
+        assert_eq!(back.to_string(), "not_found: thread `t_1` not found");
+    }
+}

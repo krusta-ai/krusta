@@ -1,0 +1,65 @@
+# RFC 0003: Connector traits
+
+- Status: Proposed
+- Phase: 0 (traits), 1+ (backends)
+
+## Summary
+
+Every kind of persistence or external capability sits behind one trait in
+`krusta_core::connector`. Backends live in their own crates, are selected by Cargo
+features and code (not config files), and must pass the trait's conformance suite in
+`krusta-testkit`. The in-memory backends in `krusta_core::memory` are the reference.
+
+## Traits
+
+| Trait | Holds or does | Key rules |
+|---|---|---|
+| `ThreadStore` | threads and messages | `get` returns `Option`; `list_threads` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
+| `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict` |
+| `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
+| `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers |
+| `VectorStore` | embeddings | portable `Filter` subset; higher score = more similar for every metric |
+| `BlobStore` | files | keys are `/` paths; `list` by prefix in key order |
+| `Queue` | background jobs | at-least-once; leases with visibility timeout; handlers must be idempotent |
+| `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
+| `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; streaming ends with one `Finish`; default `stream` replays `generate` |
+| `TraceExporter` | sending spans | batches, never blocks agents |
+
+The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
+trait is normative.
+
+## Why these shapes
+
+- **Small traits, composed.** `Store = ThreadStore + RunStore` lets a backend that only
+  stores runs (for example a queue-backed workflow engine) implement half, and lets apps
+  mix backends.
+- **Optimistic concurrency on checkpoints.** The `seq = latest + 1` rule is what makes
+  durable workflows safe with several workers: two workers resuming the same run cannot
+  both write step N+1. Postgres implements it with a unique key on `(run_id, seq)`; D1 and
+  DynamoDB with conditional writes.
+- **Bytes at the bottom, types on top.** `Cache` and `BlobStore` move bytes so any backend
+  fits; typed helpers are extension traits.
+- **Model provider owned by Krusta.** `rig-core` is 0.x and changes often; our trait keeps
+  that churn out of user code.
+
+## Conformance
+
+`krusta-testkit` exposes one module per trait with `run_all(factory)` plus each check as its
+own function. Backend crates call it from their tests:
+
+```rust
+#[tokio::test]
+async fn postgres_store_conforms() {
+    krusta_testkit::store::run_all(|| test_postgres_store()).await;
+}
+```
+
+Phase 0 ships suites for `Store` and `Cache`, checked against the memory backends. Suites
+for the other traits arrive with their first real backend.
+
+## Open questions
+
+- Transactions across `ThreadStore` and `RunStore` (append messages + update run
+  atomically): needed for phase 4 durability, or is the checkpoint rule enough?
+- Should `Queue` expose scheduled jobs (`run_at`) as a capability flag, since not every
+  backend supports delays natively?

@@ -1,0 +1,46 @@
+{
+  "$defs": {
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/Checkpoint.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Serialized state of a run at a point in time, used to resume it.",
+  "properties": {
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Creation time."
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId",
+      "description": "Run the checkpoint belongs to."
+    },
+    "seq": {
+      "description": "Position, starting at 0. Each new checkpoint must be exactly `last + 1`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "state": {
+      "description": "Opaque state, owned by the agent or workflow engine."
+    }
+  },
+  "required": [
+    "run_id",
+    "seq",
+    "state",
+    "created_at"
+  ],
+  "title": "Checkpoint",
+  "type": "object"
+}

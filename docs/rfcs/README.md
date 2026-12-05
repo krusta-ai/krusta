@@ -1,0 +1,26 @@
+# RFCs
+
+Design decisions that shape Krusta are written down here before they are coded. An RFC
+holds the complete types (structs, enums, traits, errors) and the reasons behind them; code
+review checks the code against it.
+
+| RFC | Title | Status |
+|---|---|---|
+| [0001](0001-architecture-and-contracts.md) | Architecture, crate layout and language-neutral contracts | Proposed |
+| [0002](0002-rust-api-style.md) | Rust API style | Proposed |
+| [0003](0003-connectors.md) | Connector traits | Proposed |
+
+Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as
+`Accepted`. Changing an accepted RFC needs a new PR that says what changed and why.
+
+```markdown
+# RFC NNNN: Title
+- Status: Proposed | Accepted | Superseded by NNNN
+- Phase: N
+
+## Summary
+## Motivation
+## Design (complete types)
+## Alternatives considered
+## Open questions
+```

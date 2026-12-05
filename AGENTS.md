@@ -1,0 +1,78 @@
+# AGENTS.md
+
+Instructions for coding agents (and humans) working in this repository. Keep it short and
+concrete: every rule here should change what an agent does. Review it when a new model
+generation arrives and delete rules the model already follows on its own.
+
+## The one command
+
+```sh
+cargo xtask quality --json
+```
+
+Runs every gate (fmt, clippy, tests + doctests, rustdoc, schema drift, cargo-deny,
+cargo-machete) and prints a JSON report: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"}]}`.
+Run it before saying a change is done. `ok: false` means not done. CI runs it with `--strict`.
+
+Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing a wire type),
+`cargo test -p <crate>` (fast loop).
+
+## Rules
+
+### Process
+1. Read the relevant RFC in `docs/rfcs/` before changing a public type or trait. If the
+   change contradicts an RFC, stop and propose an RFC change instead.
+2. Types first: for a new area, write the structs, enums, traits and errors (with docs)
+   and get them reviewed before writing logic.
+3. Small PRs: one concern each. Behaviour parity first, improvements in a separate PR.
+4. Every behaviour change comes with a test that fails without it. Prove correctness by
+   running tests, not by asking for a review.
+5. Do not add a dependency without approval. Say why, and why the standard library or an
+   existing dependency is not enough. `krusta-core` stays minimal.
+6. Ask before trading readability for performance, and bring a `criterion` benchmark.
+7. Do not chase rare edge cases that no requirement mentions. Note them as open questions.
+
+### Rust style (details: RFC 0002)
+8. Closed sets are `enum`s with exhaustive `match`, never `String` or `bool` flags.
+9. Ids and validated values are newtypes built through `TryFrom`; never pass raw strings
+   where a newtype exists.
+10. Return `krusta_core::Result<T>`; build errors with `Error::invalid_input`,
+    `Error::not_found`, `Error::conflict`, `Error::backend`, ... Never `unwrap`, `expect`
+    or `panic!` outside tests.
+11. Storage reads return `Result<Option<T>>`; absence is not an error.
+12. Public types are `Send + Sync`; async traits meant for `dyn` use `#[async_trait]`.
+13. No blocking I/O inside `async fn`; use `tokio::task::spawn_blocking`.
+14. Prefer iterators (`filter`, `map`, `collect`) when they make code shorter and clearer.
+    They are zero-cost in Rust.
+15. Validate early and return early with `?`. No state changes on invalid input.
+16. Every public item has a doc comment; public examples are doctests that compile and run.
+
+### Contracts (details: RFC 0001)
+17. Wire types live in `krusta-core` and derive `Serialize`, `Deserialize`, `JsonSchema`.
+    After changing one, run `cargo xtask schema` and commit `spec/schemas/`.
+18. Never edit `spec/schemas/` by hand.
+19. Wire format: `snake_case` fields, tagged unions with a `type` field, timestamps as
+    integer milliseconds. No Rust-specific shapes (they must work from Go and TypeScript).
+20. Within `v1` only additive changes: new optional fields, new enum variants. Anything
+    else needs an RFC.
+
+### Connectors (details: RFC 0003)
+21. A new backend lives in its own crate (`krusta-<name>`) behind a Cargo feature of
+    `krusta`, and its tests call the matching `krusta_testkit::<trait>::run_all`.
+22. Contract rules are written in the trait's rustdoc. If a backend cannot follow one,
+    return `ErrorCode::Unsupported`; never silently differ.
+23. Backends must not depend on other backends.
+
+### Metrics
+24. Clippy complexity warnings (`cognitive_complexity`, `too_many_lines`) are guidance.
+    Do not split a function just to silence a number; do split one that is hard to read.
+25. When refactoring, start with dead code and the most complex, most changed files.
+
+## Layout
+
+- `crates/krusta`: facade users depend on. Re-exports only.
+- `crates/krusta-core`: contracts (wire types, errors, connector traits, memory backends).
+- `crates/krusta-testkit`: conformance suites.
+- `spec/`: language-neutral contract (JSON Schema, OpenAPI).
+- `xtask/`: repository automation.
+- `docs/rfcs/`: design decisions.

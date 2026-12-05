@@ -1,0 +1,235 @@
+# Krusta HTTP API v1. Status: DRAFT (phase 0). Implemented by `krusta-server` in phase 1.
+# Schemas are referenced from ../schemas, which are generated from the Rust types.
+openapi: 3.1.0
+info:
+  title: Krusta API
+  version: v1
+  description: >
+    HTTP API of a Krusta server (`krusta dev`, self-hosted, or Krusta Cloud).
+    Errors always use the ErrorBody schema; the HTTP status follows the error code
+    (invalid_input 400, unauthorized 401, not_found 404, conflict 409, rate_limited 429,
+    cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
+  license:
+    name: MIT OR Apache-2.0
+servers:
+  - url: http://localhost:4111
+security:
+  - bearer: []
+paths:
+  /v1/health:
+    get:
+      operationId: health
+      security: []
+      responses:
+        "200":
+          description: Server is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, wire_version]
+                properties:
+                  status: { const: ok }
+                  wire_version: { const: v1 }
+  /v1/agents:
+    get:
+      operationId: listAgents
+      responses:
+        "200":
+          description: Agents registered in the app.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/AgentInfo" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/agents/{agent_id}/runs:
+    parameters:
+      - { $ref: "#/components/parameters/AgentId" }
+    post:
+      operationId: createRun
+      description: >
+        Starts a run. With `Accept: text/event-stream` the response is an SSE stream of
+        EventEnvelope objects (SSE `id` = `seq`); otherwise the call waits for the run to
+        finish and returns the run with the new messages.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateRunRequest" }
+      responses:
+        "200":
+          description: Finished run, or a stream of its events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RunResult" }
+            text/event-stream:
+              schema: { $ref: "../schemas/EventEnvelope.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/runs/{run_id}:
+    parameters:
+      - { $ref: "#/components/parameters/RunId" }
+    get:
+      operationId: getRun
+      responses:
+        "200":
+          description: The run.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Run.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/runs/{run_id}/events:
+    parameters:
+      - { $ref: "#/components/parameters/RunId" }
+      - name: Last-Event-ID
+        in: header
+        description: Resume after this `seq`. Omit to receive the stream from the start.
+        schema: { type: integer, minimum: 0 }
+    get:
+      operationId: streamRunEvents
+      responses:
+        "200":
+          description: SSE stream of EventEnvelope objects. Ends after `run_finished`.
+          content:
+            text/event-stream:
+              schema: { $ref: "../schemas/EventEnvelope.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/runs/{run_id}/resume:
+    parameters:
+      - { $ref: "#/components/parameters/RunId" }
+    post:
+      operationId: resumeRun
+      description: Resumes a suspended run (for example after a human approval).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                payload: { description: Data for the suspended step. }
+      responses:
+        "202":
+          description: Resumed. Follow progress on /events.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Run.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/runs/{run_id}/cancel:
+    parameters:
+      - { $ref: "#/components/parameters/RunId" }
+    post:
+      operationId: cancelRun
+      responses:
+        "200":
+          description: Cancelled.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Run.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/threads:
+    get:
+      operationId: listThreads
+      parameters:
+        - { name: resource_id, in: query, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Threads of a resource, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/Thread.schema.json" } }
+                  next_cursor: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/threads/{thread_id}:
+    parameters:
+      - { $ref: "#/components/parameters/ThreadId" }
+    get:
+      operationId: getThread
+      responses:
+        "200":
+          description: The thread.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Thread.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteThread
+      responses:
+        "204": { description: Deleted (also when it did not exist). }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/threads/{thread_id}/messages:
+    parameters:
+      - { $ref: "#/components/parameters/ThreadId" }
+    get:
+      operationId: listMessages
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Messages, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/Message.schema.json" } }
+                  next_cursor: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    AgentId: { name: agent_id, in: path, required: true, schema: { type: string } }
+    RunId: { name: run_id, in: path, required: true, schema: { type: string } }
+    ThreadId: { name: thread_id, in: path, required: true, schema: { type: string } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 50 } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+  responses:
+    Error:
+      description: Any error.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { $ref: "../schemas/ErrorBody.schema.json" }
+  schemas:
+    # Request/response wrappers. They move to krusta-server (and to generated schemas)
+    # in phase 1.
+    AgentInfo:
+      type: object
+      required: [id, tools]
+      properties:
+        id: { type: string }
+        description: { type: string }
+        tools: { type: array, items: { $ref: "../schemas/ToolSpec.schema.json" } }
+    CreateRunRequest:
+      type: object
+      required: [messages]
+      properties:
+        messages:
+          type: array
+          items: { $ref: "../schemas/Message.schema.json" }
+        thread_id: { type: string }
+        resource_id: { type: string }
+    RunResult:
+      type: object
+      required: [run, messages]
+      properties:
+        run: { $ref: "../schemas/Run.schema.json" }
+        messages:
+          type: array
+          items: { $ref: "../schemas/Message.schema.json" }

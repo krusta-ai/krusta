@@ -1,0 +1,38 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/RunStatus.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Lifecycle of a run.\n\n```text\npending ──► running ──► completed\n   │          │  ▲\n   │          ▼  │\n   │       suspended          (waiting for a person or an event)\n   │          │\n   └──────────┴──────► failed | cancelled\n```",
+  "oneOf": [
+    {
+      "const": "pending",
+      "description": "Created, not started.",
+      "type": "string"
+    },
+    {
+      "const": "running",
+      "description": "Executing.",
+      "type": "string"
+    },
+    {
+      "const": "suspended",
+      "description": "Paused, waiting to be resumed (human-in-the-loop, sleep, external event).",
+      "type": "string"
+    },
+    {
+      "const": "completed",
+      "description": "Finished successfully.",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "description": "Finished with an error.",
+      "type": "string"
+    },
+    {
+      "const": "cancelled",
+      "description": "Stopped by a caller.",
+      "type": "string"
+    }
+  ],
+  "title": "RunStatus"
+}

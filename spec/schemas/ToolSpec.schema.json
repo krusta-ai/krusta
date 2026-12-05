@@ -1,0 +1,37 @@
+{
+  "$defs": {
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ToolSpec.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What the model is told about a tool.",
+  "properties": {
+    "description": {
+      "description": "When and how to use the tool. Models rely heavily on this text.",
+      "type": "string"
+    },
+    "input_schema": {
+      "description": "JSON Schema of the arguments."
+    },
+    "name": {
+      "$ref": "#/$defs/ToolName",
+      "description": "Name the model uses to call the tool."
+    },
+    "output_schema": {
+      "description": "JSON Schema of the output, when known."
+    }
+  },
+  "required": [
+    "name",
+    "description",
+    "input_schema"
+  ],
+  "title": "ToolSpec",
+  "type": "object"
+}

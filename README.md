@@ -1,3 +1,41 @@
 # Krusta
 
-A Rust-first framework for AI agents, durable workflows and observability.
+**A Rust-first framework for AI agents, durable workflows and observability.**
+
+> Status: **phase 0**. The core contracts are in place (wire types, errors, connector traits,
+> conformance suites). Agents, the HTTP server and the CLI arrive in phase 1. Nothing is
+> published on crates.io yet.
+
+## What is here
+
+| Path | What |
+|---|---|
+| [`crates/krusta`](crates/krusta) | The crate applications depend on |
+| [`crates/krusta-core`](crates/krusta-core) | Contracts: wire types, errors, connector traits, in-memory backends |
+| [`crates/krusta-testkit`](crates/krusta-testkit) | Conformance suites every backend must pass |
+| [`spec/`](spec) | Language-neutral contract: JSON Schemas and the OpenAPI draft |
+| [`docs/rfcs/`](docs/rfcs) | Design decisions |
+| [`AGENTS.md`](AGENTS.md) | Rules for contributors and coding agents |
+
+## Development
+
+```sh
+cargo test --workspace            # fast loop
+cargo xtask quality               # every gate, human-readable
+cargo xtask quality --json        # same, machine-readable
+cargo xtask schema                # regenerate spec/schemas after changing a wire type
+```
+
+Optional tools used by `quality` (skipped locally when missing, required in CI):
+`cargo install cargo-deny cargo-machete --locked`.
+
+Minimum supported Rust version: **1.85** (edition 2024).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in Krusta by you, as defined in the Apache-2.0 license, shall be dual licensed as
+above, without any additional terms or conditions.

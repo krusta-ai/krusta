@@ -1,0 +1,28 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/Role.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Who wrote a message. A closed set: `match` on it is exhaustive.",
+  "oneOf": [
+    {
+      "const": "system",
+      "description": "Instructions from the application.",
+      "type": "string"
+    },
+    {
+      "const": "user",
+      "description": "The end user.",
+      "type": "string"
+    },
+    {
+      "const": "assistant",
+      "description": "The model.",
+      "type": "string"
+    },
+    {
+      "const": "tool",
+      "description": "Results of tool calls, sent back to the model.",
+      "type": "string"
+    }
+  ],
+  "title": "Role"
+}
