@@ -424,10 +424,10 @@ impl VectorizeStore {
             )
             .await?;
         self.after_mutation(index, &mutation).await?;
-        if let Some(info) = self.cache()?.get_mut(index) {
-            if let Some(known) = info.metadata_indexes.as_mut() {
-                known.insert(property.to_owned(), index_type);
-            }
+        if let Some(info) = self.cache()?.get_mut(index)
+            && let Some(known) = info.metadata_indexes.as_mut()
+        {
+            known.insert(property.to_owned(), index_type);
         }
         Ok(())
     }

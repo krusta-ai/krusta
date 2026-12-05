@@ -41,14 +41,14 @@ jobs:
           path: quality.json
 
   msrv:
-    name: MSRV (1.85)
+    name: MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
-      # `+1.85` overrides rust-toolchain.toml, which pins stable for development.
-      - run: cargo +1.85 check --workspace --all-features --all-targets
+      # `+1.89` overrides rust-toolchain.toml, which pins stable for development.
+      - run: cargo +1.89 check --workspace --all-features --all-targets
 
   backends:
     name: Backend conformance (Postgres, Redis)

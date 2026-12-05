@@ -6,7 +6,7 @@ default-members = ["crates/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/krusta-ai/krusta"
 homepage = "https://krusta.ai"
@@ -46,9 +46,8 @@ sha2 = "0.10"
 
 # Test-only.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-# 0.6.5 uses let-chains (Rust 1.88) without declaring `rust-version`; keep MSRV 1.85.
-wiremock = "=0.6.4"
+rusqlite = { version = "0.41", features = ["bundled"] }
+wiremock = "0.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -81,11 +81,7 @@ fn to_json(value: ValueRef<'_>) -> Value {
 fn execute(conn: &rusqlite::Connection, sql: &str, params: &[Value]) -> rusqlite::Result<Value> {
     let mut stmt = conn.prepare(sql)?;
     bind(&mut stmt, params)?;
-    let names: Vec<String> = stmt
-        .column_names()
-        .iter()
-        .map(|n| (*n).to_owned())
-        .collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut results = Vec::new();
     let mut rows = stmt.raw_query();
     while let Some(row) = rows.next()? {
