@@ -18,15 +18,21 @@ against it, and `AGENTS.md` summarizes it for coding agents.
    `FinishReason`, `ErrorCode`. `match` on them is exhaustive, so adding a variant shows every
    place to update.
 2. **`#[non_exhaustive]` only on public enums that will grow** (`ContentPart`, `RunEvent`,
-   `ErrorCode`). Not on `RunStatus` or `Role`, where a new variant must break code on purpose.
+   `ErrorCode`, `FinishReason`, `SpanKind`). Not on `RunStatus` or `Role`, where a new
+   variant must break code on purpose. Growing enums that travel on the wire also get a
+   `#[serde(other)]` fallback variant (`Unknown`, or the existing `Other`/`Custom`), so a
+   reader built against an older version accepts values added later. Closed enums
+   (`RunStatus`, `Role`, `MediaSource`) have no fallback: a new value there is a `v2` change.
 3. **Parse, don't validate.** Identifiers and names are newtypes (`ThreadId`, `ToolName`)
    built only through `TryFrom`/`FromStr`/Serde, which validate. Code that receives one never
    re-checks it. Literals known at compile time use `const fn` constructors
    (`ToolName::from_static`) so mistakes are compile errors.
-4. **State machines own their transitions.** `Run::transition` is the only way to change
-   `status` and refuses illegal moves without changing anything.
+4. **State machines own their transitions.** `Run`'s `status` and `error` fields are
+   private: `Run::transition` and `Run::fail` are the only ways to change them, and they
+   refuse illegal moves without changing anything. Deserialization rejects inconsistent
+   records (`error` set exactly when the status is `failed`).
 5. **Wire types are plain data** with `Serialize`, `Deserialize`, `JsonSchema`, public
-   fields, and constructors for the common case (`Message::user`, `Thread::new`,
+   fields (except fields guarded by an invariant, as in rule 4), and constructors for the common case (`Message::user`, `Thread::new`,
    `Run::for_agent`).
 
 ### Errors

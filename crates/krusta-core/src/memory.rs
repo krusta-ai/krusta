@@ -218,7 +218,8 @@ impl Cache for MemoryCache {
     }
 
     async fn set(&self, key: &str, value: Vec<u8>, ttl: Option<Duration>) -> Result<()> {
-        let expires = ttl.map(|ttl| Instant::now() + ttl);
+        // A TTL too large to represent means "never expires", not a panic.
+        let expires = ttl.and_then(|ttl| Instant::now().checked_add(ttl));
         lock(&self.entries)?.insert(key.to_owned(), (value, expires));
         Ok(())
     }

@@ -14,6 +14,7 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     duplicate_thread_is_conflict(make()).await;
     missing_thread_is_none(make()).await;
     threads_are_listed_per_resource_newest_first(make()).await;
+    thread_pages_walk_every_thread_once(make()).await;
     messages_keep_append_order_across_pages(make()).await;
     append_to_missing_thread_is_not_found(make()).await;
     delete_thread_removes_messages_and_is_idempotent(make()).await;
@@ -69,6 +70,29 @@ pub async fn threads_are_listed_per_resource_newest_first(store: impl Store) {
     assert_eq!(page.next_cursor, None);
 }
 
+/// Cursors over `list_threads` return every thread exactly once, newest first.
+pub async fn thread_pages_walk_every_thread_once(store: impl Store) {
+    let owner = resource("pager");
+    let mut created: Vec<Thread> = (0..5).map(|i| thread_at(&owner, 1_000 + i)).collect();
+    for thread in &created {
+        store.create_thread(thread).await.unwrap();
+    }
+    created.reverse();
+
+    let mut seen = Vec::new();
+    let mut page = PageRequest::first(2);
+    loop {
+        let result = store.list_threads(&owner, &page).await.unwrap();
+        assert!(result.items.len() <= 2, "page larger than limit");
+        seen.extend(result.items);
+        match result.next_cursor {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(seen, created);
+}
+
 /// Messages come back oldest first, and cursors walk all of them exactly once.
 pub async fn messages_keep_append_order_across_pages(store: impl Store) {
     let thread = Thread::new(resource("r1"));
@@ -112,6 +136,8 @@ pub async fn delete_thread_removes_messages_and_is_idempotent(store: impl Store)
     store.delete_thread(&thread.id).await.unwrap();
     store.delete_thread(&thread.id).await.unwrap();
     assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    // Re-create the same id: a backend that left orphan messages would show them here.
+    store.create_thread(&thread).await.unwrap();
     let page = store
         .list_messages(&thread.id, &PageRequest::first(10))
         .await
@@ -152,6 +178,8 @@ pub async fn checkpoints_must_be_sequential(store: impl Store) {
     );
 
     store.put_checkpoint(&checkpoint(0)).await.unwrap();
+    let err = store.put_checkpoint(&checkpoint(2)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "gap in seq (0 then 2)");
     store.put_checkpoint(&checkpoint(1)).await.unwrap();
     let err = store.put_checkpoint(&checkpoint(1)).await.unwrap_err();
     assert_eq!(

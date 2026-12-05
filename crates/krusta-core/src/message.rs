@@ -23,7 +23,7 @@ pub enum Role {
 
 /// Where the bytes of a media part come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum MediaSource {
     /// A URL the model provider can fetch.
     Url {
@@ -81,6 +81,12 @@ pub enum ContentPart {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
+    /// A part type added by a newer version of the protocol, read by an older reader.
+    ///
+    /// Its content is lost, so it must never be stored or forwarded, and servers reject it
+    /// in input. It exists only so old clients do not fail on new servers.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ContentPart {

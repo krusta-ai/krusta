@@ -62,7 +62,7 @@ impl RunStatus {
 
 /// What a run executes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RunTarget {
     /// An agent.
@@ -105,14 +105,18 @@ impl AddAssign for Usage {
 }
 
 /// One execution, as stored and as returned by the HTTP API.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
+/// ways to change them, and deserialization rejects inconsistent records (an `error`
+/// without `failed`, or `failed` without an `error`).
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Run {
     /// Unique id.
     pub id: RunId,
     /// What runs.
     pub target: RunTarget,
-    /// Current status. Change it with [`Run::transition`].
-    pub status: RunStatus,
+    /// Current status. Read with [`Run::status`], change with [`Run::transition`].
+    status: RunStatus,
     /// Conversation the run reads and writes, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
@@ -122,13 +126,66 @@ pub struct Run {
     /// Token usage so far.
     #[serde(default)]
     pub usage: Usage,
-    /// Set when `status` is `failed`.
+    /// Set exactly when `status` is `failed`; a run with `error` and any other status (or
+    /// `failed` without `error`) is invalid and rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<ErrorBody>,
+    error: Option<ErrorBody>,
     /// Creation time.
     pub created_at: Timestamp,
     /// Time of the last change.
     pub updated_at: Timestamp,
+}
+
+/// Unchecked fields of a [`Run`], for backends that store runs as columns.
+///
+/// Convert with `Run::try_from(record)`, which checks the same invariants as
+/// deserialization.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[allow(missing_docs)]
+pub struct RunRecord {
+    pub id: RunId,
+    pub target: RunTarget,
+    pub status: RunStatus,
+    #[serde(default)]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default)]
+    pub resource_id: Option<ResourceId>,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub error: Option<ErrorBody>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl<'de> Deserialize<'de> for Run {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let record = RunRecord::deserialize(deserializer)?;
+        Self::try_from(record).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TryFrom<RunRecord> for Run {
+    type Error = Error;
+    fn try_from(r: RunRecord) -> Result<Self> {
+        if (r.status == RunStatus::Failed) != r.error.is_some() {
+            return Err(Error::invalid_input(format!(
+                "run `{}`: `error` must be set exactly when status is failed",
+                r.id
+            )));
+        }
+        Ok(Self {
+            id: r.id,
+            target: r.target,
+            status: r.status,
+            thread_id: r.thread_id,
+            resource_id: r.resource_id,
+            usage: r.usage,
+            error: r.error,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        })
+    }
 }
 
 impl Run {
@@ -148,17 +205,27 @@ impl Run {
         }
     }
 
-    /// Moves the run to `next`.
+    /// Current status.
+    pub const fn status(&self) -> RunStatus {
+        self.status
+    }
+
+    /// Why the run failed. `Some` exactly when the status is `failed`.
+    pub const fn error(&self) -> Option<&ErrorBody> {
+        self.error.as_ref()
+    }
+
+    /// Moves the run to `next`. Use [`Run::fail`] to move to `failed`.
     ///
     /// Returns a [`Conflict`](crate::ErrorCode::Conflict) error, and leaves the run
     /// unchanged, when the transition is illegal.
     pub fn transition(&mut self, next: RunStatus) -> Result<()> {
-        if !self.status.can_transition_to(next) {
-            return Err(Error::conflict(format!(
-                "run `{}` cannot go from {:?} to {next:?}",
-                self.id, self.status
-            )));
+        if next == RunStatus::Failed {
+            return Err(Error::invalid_input(
+                "use Run::fail to record why the run failed",
+            ));
         }
+        self.check_transition(next)?;
         self.status = next;
         self.updated_at = Timestamp::now();
         Ok(())
@@ -166,8 +233,20 @@ impl Run {
 
     /// Marks the run as failed with `error`.
     pub fn fail(&mut self, error: &Error) -> Result<()> {
-        self.transition(RunStatus::Failed)?;
+        self.check_transition(RunStatus::Failed)?;
+        self.status = RunStatus::Failed;
         self.error = Some(error.to_body());
+        self.updated_at = Timestamp::now();
+        Ok(())
+    }
+
+    fn check_transition(&self, next: RunStatus) -> Result<()> {
+        if !self.status.can_transition_to(next) {
+            return Err(Error::conflict(format!(
+                "run `{}` cannot go from {:?} to {next:?}",
+                self.id, self.status
+            )));
+        }
         Ok(())
     }
 }
@@ -205,7 +284,7 @@ mod tests {
         ] {
             run.transition(next).unwrap();
         }
-        assert_eq!(run.status, RunStatus::Completed);
+        assert_eq!(run.status(), RunStatus::Completed);
     }
 
     #[test]
@@ -215,6 +294,35 @@ mod tests {
         let err = run.transition(RunStatus::Completed).unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::Conflict);
         assert_eq!(run, before);
+    }
+
+    #[test]
+    fn failing_records_the_error() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        assert!(
+            run.transition(RunStatus::Failed).is_err(),
+            "must go through fail()"
+        );
+        run.fail(&Error::invalid_input("bad")).unwrap();
+        assert_eq!(run.status(), RunStatus::Failed);
+        assert_eq!(
+            run.error().map(|e| e.code),
+            Some(crate::ErrorCode::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn inconsistent_records_are_rejected() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        run.transition(RunStatus::Running).unwrap();
+        let mut value = serde_json::to_value(&run).unwrap();
+        assert_eq!(serde_json::from_value::<Run>(value.clone()).unwrap(), run);
+        value["status"] = "completed".into();
+        value["error"] = serde_json::json!({"code": "internal", "message": "x"});
+        assert!(serde_json::from_value::<Run>(value.clone()).is_err());
+        value["status"] = "failed".into();
+        value.as_object_mut().unwrap().remove("error");
+        assert!(serde_json::from_value::<Run>(value).is_err());
     }
 
     #[test]

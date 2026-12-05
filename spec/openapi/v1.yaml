@@ -6,7 +6,8 @@ info:
   version: v1
   description: >
     HTTP API of a Krusta server (`krusta dev`, self-hosted, or Krusta Cloud).
-    Errors always use the ErrorBody schema; the HTTP status follows the error code
+    Error responses are always `{"error": ErrorBody}` (components.responses.Error); the
+    HTTP status follows the error code
     (invalid_input 400, unauthorized 401, not_found 404, conflict 409, rate_limited 429,
     cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
   license:
@@ -135,7 +136,7 @@ paths:
     get:
       operationId: listThreads
       parameters:
-        - { name: resource_id, in: query, required: true, schema: { type: string } }
+        - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
         - { $ref: "#/components/parameters/Cursor" }
       responses:
@@ -191,9 +192,9 @@ components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }
   parameters:
-    AgentId: { name: agent_id, in: path, required: true, schema: { type: string } }
-    RunId: { name: run_id, in: path, required: true, schema: { type: string } }
-    ThreadId: { name: thread_id, in: path, required: true, schema: { type: string } }
+    AgentId: { name: agent_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    RunId: { name: run_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    ThreadId: { name: thread_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 50 } }
     Cursor: { name: cursor, in: query, schema: { type: string } }
   responses:
@@ -207,13 +208,31 @@ components:
             properties:
               error: { $ref: "../schemas/ErrorBody.schema.json" }
   schemas:
+    Id:
+      description: Any Krusta identifier (same rules as the id types in krusta-core).
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: "^[A-Za-z0-9_.:-]+$"
+    InputMessage:
+      description: >
+        A message sent by a client. The server assigns `id` and `created_at` and stores it
+        as a Message. Parts of type `unknown` are rejected with invalid_input.
+      type: object
+      required: [role, content]
+      properties:
+        role: { $ref: "../schemas/Role.schema.json" }
+        content:
+          type: array
+          items: { $ref: "../schemas/ContentPart.schema.json" }
+        metadata: { type: object }
     # Request/response wrappers. They move to krusta-server (and to generated schemas)
     # in phase 1.
     AgentInfo:
       type: object
       required: [id, tools]
       properties:
-        id: { type: string }
+        id: { $ref: "#/components/schemas/Id" }
         description: { type: string }
         tools: { type: array, items: { $ref: "../schemas/ToolSpec.schema.json" } }
     CreateRunRequest:
@@ -222,9 +241,9 @@ components:
       properties:
         messages:
           type: array
-          items: { $ref: "../schemas/Message.schema.json" }
-        thread_id: { type: string }
-        resource_id: { type: string }
+          items: { $ref: "#/components/schemas/InputMessage" }
+        thread_id: { $ref: "#/components/schemas/Id" }
+        resource_id: { $ref: "#/components/schemas/Id" }
     RunResult:
       type: object
       required: [run, messages]

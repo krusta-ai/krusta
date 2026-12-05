@@ -14,8 +14,16 @@ Rules:
 - Never edit `schemas/` by hand. Change the Rust type, run `cargo xtask schema`, commit both.
   CI (`cargo xtask quality`) fails if they differ.
 - Field names are `snake_case`. Enums are `snake_case` strings. Tagged unions use a `type`
-  field (`kind` or `op` where `type` would be ambiguous).
+  field. The one exception is the vector `Filter`, tagged by `op`, because it is an
+  expression tree, not a record.
 - Timestamps are integers: milliseconds since the Unix epoch, UTC. Trace times are
-  nanoseconds, as in OpenTelemetry.
-- Adding an optional field or an enum variant is a minor change. Clients must ignore unknown
-  fields and handle unknown variants. Removing or renaming anything requires `v2`.
+  nanoseconds, as in OpenTelemetry, sent as **decimal strings** (`"1733000000000000001"`),
+  because they exceed 2^53 and a JSON number would lose precision in JavaScript. OTLP/JSON
+  does the same.
+- Adding an optional field, or a variant to an *open* enum, is a minor change. Open enums
+  are `ErrorCode`, `FinishReason`, `SpanKind`, `ContentPart` and `RunEvent`: each has a
+  fallback (`unknown`, `other` or `custom`), and clients must map any value they do not
+  know to it instead of failing. The schemas list the values known to this version.
+  Other enums (`RunStatus`, `Role`, `MediaSource`, ...) are closed: a new value there,
+  like removing or renaming anything, requires `v2`.
+- Clients must ignore unknown fields.

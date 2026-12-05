@@ -69,6 +69,10 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ErrorBody>,
     },
+    /// An event type added by a newer version of the protocol. Never sent by this
+    /// version; clients skip it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A [`RunEvent`] with its position in the run's stream.
@@ -102,5 +106,14 @@ mod tests {
         );
         let back: EventEnvelope = serde_json::from_value(value).unwrap();
         assert_eq!(back, env);
+    }
+
+    #[test]
+    fn unknown_event_types_do_not_fail() {
+        let env: EventEnvelope = serde_json::from_value(
+            json!({"run_id": "run_1", "seq": 4, "type": "from_the_future", "extra": 1}),
+        )
+        .unwrap();
+        assert_eq!(env.event, RunEvent::Unknown);
     }
 }
