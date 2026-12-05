@@ -27,6 +27,15 @@
 //! Gemini sends the width as `output_dimensionality` and defaults to 768 for any other
 //! model. Ollama never sends a width: for Ollama, `dimensions` only states what the
 //! model returns.
+//!
+//! # Open question: vector order
+//!
+//! [`EmbeddingModel::embed`] promises one vector per input, in input order. The vectors
+//! come back in the order of the provider's array. OpenAI-shaped replies also number
+//! each vector (`data[].index`), but Rig's OpenAI decoder ignores that field, so a
+//! compatible server that answered out of order would pair vectors with the wrong
+//! inputs. OpenAI, Azure/Foundry and Ollama answer in order; nothing here can check it
+//! until Rig exposes the index.
 
 use krusta_core::connector::{EmbeddingModel, ModelInfo};
 use krusta_core::{Error, Result, async_trait};
@@ -37,13 +46,7 @@ use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
 
 use crate::convert;
-
-/// `gen_ai.provider.name` of OpenAI.
-const OPENAI: &str = "openai";
-/// `gen_ai.provider.name` of the Gemini API.
-const GEMINI: &str = "gcp.gemini";
-/// `gen_ai.provider.name` used for Ollama (not in the OpenTelemetry list).
-const OLLAMA: &str = "ollama";
+use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, non_empty};
 
 /// Any Rig embedding model, used as a Krusta
 /// [`EmbeddingModel`].
@@ -66,6 +69,8 @@ impl RigEmbedding {
 
     /// An OpenAI embedding model with `api_key`, at the public API.
     ///
+    /// Fails with `invalid_input` when `api_key` or `model` is empty.
+    ///
     /// ```no_run
     /// use krusta_core::connector::EmbeddingModel;
     /// use krusta_model_rig::RigEmbedding;
@@ -83,15 +88,14 @@ impl RigEmbedding {
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
-        Self::openai_on(
-            &OpenAIConfig::new(api_key.into()).client(),
-            model,
-            dimensions,
-        )
+        let api_key = non_empty("OpenAI API key", api_key.into())?;
+        Self::openai_on(&OpenAIConfig::new(api_key).client(), model, dimensions)
     }
 
     /// An OpenAI embedding model from `OPENAI_API_KEY` and the optional
     /// `OPENAI_BASE_URL` (any OpenAI-compatible endpoint).
+    ///
+    /// Fails with `invalid_input` when the key is missing or `model` is empty.
     ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
@@ -107,6 +111,8 @@ impl RigEmbedding {
 
     /// A Gemini API embedding model with `api_key`.
     ///
+    /// Fails with `invalid_input` when `api_key` or `model` is empty.
+    ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
     /// let model = krusta_model_rig::RigEmbedding::gemini("key", "gemini-embedding-001", Some(768))?;
@@ -119,14 +125,13 @@ impl RigEmbedding {
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
-        Self::gemini_on(
-            &GeminiConfig::new(api_key.into()).client(),
-            model,
-            dimensions,
-        )
+        let api_key = non_empty("Gemini API key", api_key.into())?;
+        Self::gemini_on(&GeminiConfig::new(api_key).client(), model, dimensions)
     }
 
     /// A Gemini API embedding model from `GEMINI_API_KEY`.
+    ///
+    /// Fails with `invalid_input` when the key is missing or `model` is empty.
     ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
@@ -143,6 +148,8 @@ impl RigEmbedding {
     /// An Ollama embedding model served at `base_url` (for example
     /// `http://localhost:11434`), without credentials.
     ///
+    /// Fails with `invalid_input` when `base_url` or `model` is empty.
+    ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
     /// let model = krusta_model_rig::RigEmbedding::ollama("http://localhost:11434", "nomic-embed-text", None)?;
@@ -155,12 +162,16 @@ impl RigEmbedding {
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
+        let base_url = non_empty("Ollama base URL", base_url.as_ref().to_owned())?;
         let config = OllamaConfig::new().with_base_url(base_url);
         Self::ollama_on(&config.client(), model, dimensions)
     }
 
     /// An Ollama embedding model at `OLLAMA_API_BASE_URL` (default: the local daemon),
     /// with the optional bearer token `OLLAMA_API_KEY`.
+    ///
+    /// Fails with `invalid_input` when a variable is not valid Unicode or `model` is
+    /// empty.
     ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
@@ -179,7 +190,7 @@ impl RigEmbedding {
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
-        let model = model.into();
+        let model = non_empty("model id", model.into())?;
         Self::known(OPENAI, client.embedding(&model, dimensions), model)
     }
 
@@ -188,7 +199,7 @@ impl RigEmbedding {
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
-        let model = model.into();
+        let model = non_empty("model id", model.into())?;
         Self::known(GEMINI, client.embedding(&model, dimensions), model)
     }
 
@@ -197,7 +208,7 @@ impl RigEmbedding {
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
-        let model = model.into();
+        let model = non_empty("model id", model.into())?;
         Self::known(OLLAMA, client.embedding(&model, dimensions), model)
     }
 
@@ -217,7 +228,8 @@ impl RigEmbedding {
         Ok(Self::new(model, info, dimensions))
     }
 
-    /// Embeds one provider-sized batch.
+    /// Embeds one provider-sized batch. The count and width are checked; the order is the
+    /// reply's array order (see the module's open question on `data[].index`).
     async fn embed_batch(&self, batch: &[String]) -> Result<Vec<Vec<f32>>> {
         let response = self
             .model
@@ -286,12 +298,6 @@ impl std::fmt::Debug for RigEmbedding {
             .field("dimensions", &self.dimensions)
             .finish_non_exhaustive()
     }
-}
-
-/// A missing or invalid environment variable. The message names the variable, never
-/// its value.
-fn env_error(err: rig_core::client::env::EnvError) -> Error {
-    Error::invalid_input(err.to_string()).with_source(err)
 }
 
 #[cfg(test)]

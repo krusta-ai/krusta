@@ -33,6 +33,28 @@
 //! Completions use the Chat Completions route, which every Foundry model serves
 //! (OpenAI and partner models alike); the Responses API serves OpenAI models only.
 //!
+//! # Reasoning deployments
+//!
+//! OpenAI's reasoning models (the o-series, GPT-5 and later) refuse `max_tokens` and
+//! take `max_completion_tokens` instead. Rig picks the field from the `model` string,
+//! which on Foundry is a deployment name: a deployment called `o4-mini` is recognized,
+//! one called `prod-reasoner` is not. Say so with [`Foundry::chat_with`] and
+//! [`DeploymentKind::Reasoning`]:
+//!
+//! ```no_run
+//! use krusta_model_rig::foundry::{DeploymentKind, Foundry, FoundryAuth, FoundryEndpoint};
+//!
+//! # fn run() -> krusta_core::Result<()> {
+//! let foundry = Foundry::new(
+//!     FoundryEndpoint::try_from("https://my-resource.openai.azure.com")?,
+//!     FoundryAuth::api_key("<key>"),
+//! );
+//! let chat = foundry.chat_with("prod-reasoner", DeploymentKind::Reasoning)?;
+//! # let _ = chat;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! The legacy Azure AI Inference endpoint (`https://<resource>.services.ai.azure.com/models`)
 //! is not supported: Microsoft recommends migrating from it to the v1 API.
 //!
@@ -79,12 +101,14 @@ use std::time::{Duration, SystemTime};
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result, async_trait};
 use rig_core::DynModel;
+use rig_core::catalog::{ModelFacts, ModelSpec, ReasoningSupport};
 use rig_core::http_client::{
     self, DynHttpClient, Exchange, HeaderMap, HeaderValue, HttpMiddleware,
 };
 use rig_core::operation::{Completion, Embedding};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::{Auth, OPENAI};
+use rig_core::providers::registry::ProviderId;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
 use crate::{RigEmbedding, RigModel};
@@ -96,7 +120,7 @@ pub const PROVIDER_NAME: &str = "azure.ai.openai";
 pub const FOUNDRY_SCOPE: &str = "https://ai.azure.com/.default";
 
 /// How long before its expiry a cached token is replaced.
-const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+const REFRESH_MARGIN: Duration = Duration::from_mins(5);
 
 /// The v1 API path every Foundry base URL ends with.
 const V1_PATH: &str = "/openai/v1";
@@ -344,6 +368,25 @@ impl TokenCredential for StaticToken {
     }
 }
 
+/// What a chat deployment serves, as far as the request body is concerned. A closed set.
+///
+/// ```
+/// use krusta_model_rig::foundry::DeploymentKind;
+///
+/// assert_eq!(DeploymentKind::default(), DeploymentKind::ByName);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DeploymentKind {
+    /// Rig judges by the deployment name, as it judges an OpenAI model id: a name such as
+    /// `o4-mini` or `gpt-5-mini` is a reasoning model, any other name is not.
+    #[default]
+    ByName,
+    /// An OpenAI reasoning model (o-series, GPT-5 and later), whatever the deployment is
+    /// called: the output cap is sent as `max_completion_tokens`, and stop sequences
+    /// (which these models refuse) fail with `unsupported` before anything is sent.
+    Reasoning,
+}
+
 /// Microsoft Foundry models on one resource: build completion and embedding models by
 /// deployment name. Cheap to clone; clones share the Entra ID token cache.
 #[derive(Clone)]
@@ -380,11 +423,19 @@ impl Foundry {
         &self.endpoint
     }
 
-    /// The chat model served by `deployment` (Chat Completions route).
+    /// The chat model served by `deployment` (Chat Completions route), judged a
+    /// reasoning model or not by its name ([`DeploymentKind::ByName`]).
     pub fn chat(&self, deployment: &str) -> Result<RigModel> {
+        self.chat_with(deployment, DeploymentKind::ByName)
+    }
+
+    /// The chat model served by `deployment`, of the given `kind`. Use
+    /// [`DeploymentKind::Reasoning`] for a reasoning model whose deployment name does
+    /// not say so.
+    pub fn chat_with(&self, deployment: &str, kind: DeploymentKind) -> Result<RigModel> {
         let deployment = validate_deployment(deployment)?;
         Ok(RigModel::new(
-            self.chat_model(deployment)?,
+            self.chat_model(deployment, kind)?,
             model_info(deployment),
         ))
     }
@@ -406,8 +457,15 @@ impl Foundry {
         ))
     }
 
-    fn chat_model(&self, deployment: &str) -> Result<DynModel<Completion>> {
-        Ok(self.client()?.chat(deployment).into())
+    fn chat_model(&self, deployment: &str, kind: DeploymentKind) -> Result<DynModel<Completion>> {
+        let mut model = self.client()?.chat(deployment);
+        match kind {
+            DeploymentKind::ByName => {}
+            DeploymentKind::Reasoning => {
+                model.wire = model.wire.with_facts(reasoning_facts(deployment)?);
+            }
+        }
+        Ok(model.into())
     }
 
     fn embedding_model(&self, deployment: &str, dimensions: usize) -> Result<DynModel<Embedding>> {
@@ -470,6 +528,21 @@ fn validate_deployment(deployment: &str) -> Result<&str> {
         )));
     }
     Ok(deployment)
+}
+
+/// Rig's model facts for an OpenAI reasoning model served as `deployment`.
+///
+/// Rig reads them to spell the output cap (`max_completion_tokens`) and to refuse stop
+/// sequences. Images stay allowed, as Rig allows them for an unknown deployment name;
+/// reasoning controls are left unknown, so Rig refuses none.
+fn reasoning_facts(deployment: &str) -> Result<ModelFacts> {
+    let openai = ProviderId::catalog(OPENAI.name)
+        .ok_or_else(|| Error::unsupported("rig-core no longer lists the OpenAI provider"))?;
+    let mut spec = ModelSpec::new(openai, deployment)
+        .with_reasoning(ReasoningSupport::Unknown { default: None })
+        .with_tools(true);
+    spec.input.image = true;
+    Ok(ModelFacts::new(spec))
 }
 
 fn model_info(deployment: &str) -> ModelInfo {
@@ -728,7 +801,7 @@ mod tests {
         let foundry =
             Foundry::new(endpoint(), FoundryAuth::api_key("sk-1")).with_http(http.clone());
         let response = foundry
-            .chat_model("gpt-4.1-nano")
+            .chat_model("gpt-4.1-nano", DeploymentKind::ByName)
             .unwrap()
             .call(CompletionRequest::new("ping"))
             .await
@@ -784,7 +857,7 @@ mod tests {
         // Two models from one client share the cache.
         for _ in 0..2 {
             foundry
-                .chat_model("gpt-4.1-nano")
+                .chat_model("gpt-4.1-nano", DeploymentKind::ByName)
                 .unwrap()
                 .call(CompletionRequest::new("ping"))
                 .await
@@ -808,7 +881,7 @@ mod tests {
     #[tokio::test]
     async fn entra_refreshes_a_token_near_expiry_per_request() {
         // Valid for 4 minutes: inside the 5-minute margin, so every request refreshes.
-        let credential = Counting::new(Duration::from_secs(4 * 60));
+        let credential = Counting::new(Duration::from_mins(4));
         let http = RecordingHttpClient::new(CHAT_REPLY);
         let auth = FoundryAuth::EntraId(
             EntraId::new(credential.clone())
@@ -816,7 +889,7 @@ mod tests {
         );
         let model = Foundry::new(endpoint(), auth)
             .with_http(http.clone())
-            .chat_model("gpt-4.1-nano")
+            .chat_model("gpt-4.1-nano", DeploymentKind::ByName)
             .unwrap();
         for _ in 0..2 {
             model.call(CompletionRequest::new("ping")).await.unwrap();
@@ -858,11 +931,32 @@ mod tests {
         let http = RecordingHttpClient::new(CHAT_REPLY);
         let result = Foundry::new(endpoint(), FoundryAuth::entra_id(Arc::new(Failing)))
             .with_http(http.clone())
-            .chat_model("gpt-4.1-nano")
+            .chat_model("gpt-4.1-nano", DeploymentKind::ByName)
             .unwrap()
             .call(CompletionRequest::new("ping"))
             .await;
-        assert!(result.is_err());
+        let error = crate::convert::from_provider_error(result.unwrap_err());
+        assert_eq!(error.code(), ErrorCode::Unauthorized);
+        assert_eq!(error.message(), "no login");
+        assert_eq!(http.requests().len(), 0);
+
+        // The same through the public `ModelProvider`, streaming or not.
+        let model = Foundry::new(endpoint(), FoundryAuth::entra_id(Arc::new(Failing)))
+            .with_http(http.clone())
+            .chat("gpt-4.1-nano")
+            .unwrap();
+        let error = model.generate(&weather_request()).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unauthorized);
+        let error = match model.stream(&weather_request()).await {
+            Err(error) => error,
+            Ok(stream) => stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .find_map(std::result::Result::err)
+                .unwrap(),
+        };
+        assert_eq!(error.code(), ErrorCode::Unauthorized);
         assert_eq!(http.requests().len(), 0);
     }
 
@@ -872,16 +966,10 @@ mod tests {
         let cache = TokenCache::new(EntraId::new(Counting::new(Duration::from_secs(3600))));
         let first = cache.token(now).await.unwrap();
         assert_eq!(
-            cache
-                .token(now + Duration::from_secs(50 * 60))
-                .await
-                .unwrap(),
+            cache.token(now + Duration::from_mins(50)).await.unwrap(),
             first
         );
-        let later = cache
-            .token(now + Duration::from_secs(56 * 60))
-            .await
-            .unwrap();
+        let later = cache.token(now + Duration::from_mins(56)).await.unwrap();
         assert_eq!(later.secret(), "tok-2");
     }
 
@@ -945,6 +1033,92 @@ mod tests {
         let requests = http.requests();
         assert_eq!(requests.len(), 1);
         requests.into_iter().next().unwrap()
+    }
+
+    /// The body `kind` sends to `deployment` for [`weather_request`] (`max_output_tokens: 64`).
+    async fn sent_cap(deployment: &str, kind: DeploymentKind) -> Value {
+        let (http, foundry) = sequenced(
+            FoundryAuth::api_key("sk-1"),
+            MockHttpResponse::success_typed(Bytes::from(CHAT_REPLY), "application/json"),
+        );
+        foundry
+            .chat_with(deployment, kind)
+            .unwrap()
+            .generate(&weather_request())
+            .await
+            .unwrap();
+        serde_json::from_slice(&only_request(&http).body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_deployment_sends_max_completion_tokens() {
+        let sent = sent_cap("prod-reasoner", DeploymentKind::Reasoning).await;
+        assert_eq!(sent["model"], "prod-reasoner");
+        assert_eq!(sent["max_completion_tokens"], 64, "{sent}");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        // Everything else is sent as for any deployment.
+        assert_eq!(sent["temperature"], 0.5);
+        assert_eq!(sent["tools"][0]["function"]["name"], "get_weather");
+    }
+
+    #[tokio::test]
+    async fn a_deployment_is_judged_by_its_name_by_default() {
+        let sent = sent_cap("prod-reasoner", DeploymentKind::ByName).await;
+        assert_eq!(sent["max_tokens"], 64, "{sent}");
+        assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+        let sent = sent_cap("o4-mini", DeploymentKind::ByName).await;
+        assert_eq!(sent["max_completion_tokens"], 64, "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_deployment_still_takes_images() {
+        let (http, foundry) = sequenced(
+            FoundryAuth::api_key("sk-1"),
+            MockHttpResponse::success_typed(Bytes::from(CHAT_REPLY), "application/json"),
+        );
+        let mut request = weather_request();
+        request.messages = vec![Message::new(
+            Role::User,
+            vec![
+                ContentPart::text("What is this?"),
+                ContentPart::Image {
+                    media_type: "image/png".into(),
+                    source: krusta_core::message::MediaSource::Url {
+                        url: "https://example.com/a.png".into(),
+                    },
+                },
+            ],
+        )];
+        foundry
+            .chat_with("prod-reasoner", DeploymentKind::Reasoning)
+            .unwrap()
+            .generate(&request)
+            .await
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&only_request(&http).body).unwrap();
+        let content = &sent["messages"][1]["content"];
+        assert_eq!(
+            content[1]["image_url"]["url"], "https://example.com/a.png",
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_deployment_refuses_stop_sequences_before_sending() {
+        let (http, foundry) = sequenced(
+            FoundryAuth::api_key("sk-1"),
+            MockHttpResponse::success_typed(Bytes::from(CHAT_REPLY), "application/json"),
+        );
+        let mut request = weather_request();
+        request.settings.stop = vec!["END".into()];
+        let error = foundry
+            .chat_with("prod-reasoner", DeploymentKind::Reasoning)
+            .unwrap()
+            .generate(&request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unsupported);
+        assert_eq!(http.requests().len(), 0);
     }
 
     #[tokio::test]

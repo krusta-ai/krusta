@@ -12,13 +12,14 @@ use krusta_core::run::Usage;
 use krusta_core::tool::ToolSpec;
 use rig_core::http_client::{Bytes, StatusCode};
 use rig_core::providers::anthropic::AnthropicConfig;
+use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use serde_json::{Value, json};
 
 use crate::RigModel;
-use crate::providers::{anthropic_on, ollama_on, openai_on};
+use crate::providers::{anthropic_on, gemini_on, ollama_on, openai_on};
 
 // --- fixtures -------------------------------------------------------------------------
 
@@ -546,4 +547,59 @@ async fn ollama_stream_chat_completions_with_stop() {
 
 fn body_of(request: &CapturedHttpRequest) -> Value {
     body(request)
+}
+
+// --- Gemini ---------------------------------------------------------------------------
+
+/// A schemars-style input schema: a `$schema` dialect and a `$defs` reference.
+fn schemars_tool() -> ToolSpec {
+    ToolSpec {
+        name: ToolName::from_static("plan_trip"),
+        description: "Plan a trip.".into(),
+        input_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "PlanTrip",
+            "type": "object",
+            "properties": {"to": {"$ref": "#/$defs/City"}},
+            "required": ["to"],
+            "$defs": {"City": {"type": "string", "enum": ["Recife", "Olinda"]}}
+        }),
+        output_schema: None,
+    }
+}
+
+#[tokio::test]
+async fn gemini_tool_schemas_drop_dollar_schema_and_keep_defs() {
+    let reply = json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4}
+    });
+    let http = SequencedHttpClient::new([json_reply(&reply)]);
+    let model = gemini_on(
+        &GeminiConfig::new("test-key").connect(http.clone()),
+        "gemini-2.5-flash".into(),
+    )
+    .unwrap();
+    let mut request = ModelRequest {
+        system: None,
+        messages: vec![Message::user("Plan it.")],
+        tools: vec![schemars_tool()],
+        output_schema: None,
+        settings: ModelSettings::default(),
+    };
+    request.output_schema = Some(schemars_tool().input_schema);
+    let response = model.generate(&request).await.unwrap();
+    assert_eq!(response.message.text(), "ok");
+
+    let sent = body(&only_request(&http));
+    let declared = &sent["tools"][0]["functionDeclarations"][0];
+    assert_eq!(declared["name"], "plan_trip");
+    // Rig sends full JSON Schema as `parametersJsonSchema`, which takes `$defs`/`$ref`.
+    let parameters = &declared["parametersJsonSchema"];
+    assert!(parameters.get("$schema").is_none(), "{parameters}");
+    assert_eq!(parameters["properties"]["to"]["$ref"], "#/$defs/City");
+    assert_eq!(parameters["$defs"]["City"]["type"], "string");
+    let output = &sent["generationConfig"]["responseJsonSchema"];
+    assert!(output.get("$schema").is_none(), "{output}");
+    assert_eq!(output["$defs"]["City"]["type"], "string");
 }

@@ -11,6 +11,12 @@
 //!   under Rig's default `OnUnsupported::Error`, which surfaces as
 //!   [`ErrorCode::Unsupported`]: the request is never sent without its stop sequences.
 //! - `ToolSpec::output_schema` is not sent: no provider takes a tool's output schema.
+//! - A tool's input schema and the request's output schema are sent without a root
+//!   `$schema` keyword (schemars adds one). It only names the JSON Schema dialect, and
+//!   providers take it unevenly: Rig's own tool schemas leave it out, and Anthropic's
+//!   encoder strips it. `$defs` and `$ref` are kept: Rig sends Gemini tool schemas as
+//!   `parametersJsonSchema` (and output schemas as `responseJsonSchema`), which take
+//!   full JSON Schema with `$defs`/`$ref`, as OpenAI and Anthropic do.
 //! - On the way back, provider items with no Krusta equivalent are left out of the
 //!   assistant message: redacted reasoning (it has no text) and Rig's opaque provider items
 //!   (for example a hosted tool's bookkeeping). In a stream, images are left out too, as
@@ -218,8 +224,16 @@ fn to_rig_tool(spec: &ToolSpec) -> Result<ToolDefinition> {
     Ok(ToolDefinition::new(
         to_rig_tool_name(&spec.name)?,
         spec.description.clone(),
-        spec.input_schema.clone(),
+        without_meta_schema(spec.input_schema.clone()),
     ))
+}
+
+/// `schema` without its root `$schema` keyword, the other keys in their order.
+fn without_meta_schema(mut schema: Value) -> Value {
+    if let Value::Object(root) = &mut schema {
+        root.retain(|key, _| key != "$schema");
+    }
+    schema
 }
 
 fn to_rig_tool_name(name: &ToolName) -> Result<rig_core::message::ToolName> {
@@ -229,7 +243,7 @@ fn to_rig_tool_name(name: &ToolName) -> Result<rig_core::message::ToolName> {
 }
 
 fn to_rig_schema(schema: Value) -> Result<rig_core::schemars::Schema> {
-    rig_core::schemars::Schema::try_from(schema).map_err(|err| {
+    rig_core::schemars::Schema::try_from(without_meta_schema(schema)).map_err(|err| {
         Error::invalid_input(format!(
             "output_schema must be a JSON Schema object or boolean: {err}"
         ))
@@ -417,7 +431,14 @@ fn from_rig_image(image: &Image) -> Result<ContentPart> {
 /// | request that cannot be built, bad URL, HTTP 400/404/413/422 | `invalid_input` |
 /// | other retryable failures (transport, 5xx, cut-off reply) | `backend` |
 /// | anything else | `model` |
+///
+/// A transport failure that carries a Krusta error (an Entra ID credential that failed
+/// inside the HTTP middleware) keeps that error's code and message: a credential's
+/// `unauthorized`, `rate_limited` or `timeout` is not turned into `model` or `backend`.
 pub(crate) fn from_provider_error(error: ProviderError) -> Error {
+    if let Some(inner) = carried_krusta_error(&error) {
+        return Error::new(inner.code(), inner.message()).with_source(error);
+    }
     let code = match &error {
         ProviderError::InvalidAuthentication(_) => ErrorCode::Unauthorized,
         ProviderError::UnsupportedOption(_) => ErrorCode::Unsupported,
@@ -436,6 +457,23 @@ pub(crate) fn from_provider_error(error: ProviderError) -> Error {
         },
     };
     Error::new(code, error.to_string()).with_source(error)
+}
+
+/// The Krusta error a transport failure wraps, if any: the first one in the `source()`
+/// chain of [`ProviderError::Http`]. (`ProviderError::source` does not expose the
+/// transport error, so the walk starts at it.)
+fn carried_krusta_error(error: &ProviderError) -> Option<&Error> {
+    let ProviderError::Http(http) = error else {
+        return None;
+    };
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(&**http);
+    while let Some(current) = next {
+        if let Some(found) = current.downcast_ref::<Error>() {
+            return Some(found);
+        }
+        next = current.source();
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------

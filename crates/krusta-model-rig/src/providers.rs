@@ -162,7 +162,7 @@ fn info(provider: &str, model: &str) -> ModelInfo {
 
 /// `value`, or `invalid_input` naming `what` when it is blank. The value itself is never
 /// put in the error, since it may be a secret.
-fn non_empty(what: &str, value: String) -> Result<String> {
+pub(crate) fn non_empty(what: &str, value: String) -> Result<String> {
     if value.trim().is_empty() {
         Err(Error::invalid_input(format!("{what} must not be empty")))
     } else {
@@ -171,7 +171,7 @@ fn non_empty(what: &str, value: String) -> Result<String> {
 }
 
 /// Rig's environment errors name the variable, never its value.
-fn env_error(err: EnvError) -> Error {
+pub(crate) fn env_error(err: EnvError) -> Error {
     Error::invalid_input(err.to_string()).with_source(err)
 }
 

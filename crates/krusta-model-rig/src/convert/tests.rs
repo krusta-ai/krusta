@@ -273,6 +273,37 @@ fn tools_schema_and_settings() {
 }
 
 #[test]
+fn schemas_are_sent_without_a_root_dollar_schema() {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/City"}},
+        "$defs": {"City": {"type": "string"}}
+    });
+    let expected = json!({
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/City"}},
+        "$defs": {"City": {"type": "string"}}
+    });
+    let mut req = request(vec![Message::user("q")]);
+    req.tools = vec![ToolSpec {
+        name: ToolName::from_static("plan_trip"),
+        description: "Plan.".into(),
+        input_schema: schema.clone(),
+        output_schema: None,
+    }];
+    req.output_schema = Some(schema);
+    let out = to_rig_request(&req).unwrap();
+    assert_eq!(out.tools[0].parameters, expected);
+    assert_eq!(
+        out.output_schema.as_ref().map(|s| s.as_value().clone()),
+        Some(expected)
+    );
+    // A boolean schema has no keywords to drop.
+    assert_eq!(without_meta_schema(json!(true)), json!(true));
+}
+
+#[test]
 fn non_schema_output_schema_and_nan_temperature_are_invalid_input() {
     let mut req = request(vec![Message::user("q")]);
     req.output_schema = Some(json!(42));
@@ -423,6 +454,32 @@ fn provider_errors_keep_their_kind() {
     assert_eq!(
         from_provider_error(ProviderError::request("cannot build")).code(),
         ErrorCode::InvalidInput
+    );
+}
+
+#[test]
+fn a_krusta_error_inside_a_transport_failure_keeps_its_code() {
+    use rig_core::http_client;
+    for code in [
+        ErrorCode::Unauthorized,
+        ErrorCode::RateLimited,
+        ErrorCode::Timeout,
+    ] {
+        let wrapped = [
+            http_client::Error::permanent(Error::new(code, "credential said no")),
+            http_client::Error::transient(Error::new(code, "credential said no")),
+        ];
+        for http in wrapped {
+            let err = from_provider_error(ProviderError::Http(Arc::new(http)));
+            assert_eq!(err.code(), code);
+            assert_eq!(err.message(), "credential said no");
+        }
+    }
+    // A transport failure without one is still classified by its retry verdict.
+    let plain = http_client::Error::transient("connection reset");
+    assert_eq!(
+        from_provider_error(ProviderError::Http(Arc::new(plain))).code(),
+        ErrorCode::Backend
     );
 }
 
