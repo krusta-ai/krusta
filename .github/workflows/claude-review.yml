@@ -2,8 +2,12 @@
 #
 # Two independent reviewers run on every non-draft PR opened from a branch of this repository:
 #   - code-review: the official `code-review` plugin. Looks for bugs and for broken rules
-#     from AGENTS.md / CLAUDE.md, and posts inline comments on the PR.
-#   - security-review: a security-focused pass over the diff, also posted inline.
+#     from AGENTS.md / CLAUDE.md, and posts inline comments on the PR. The plugin reviews a PR
+#     once: on later pushes it sees its own earlier comment and stops. Ask for a fresh review
+#     by mentioning @claude, or delete its comment and push again.
+#   - security-review: a security-focused pass over the diff, also posted inline. It runs on
+#     every push.
+# Both run with `--permission-mode default`, so Claude can use only the tools listed.
 # Fork PRs are skipped: GitHub does not give them secrets, and their content is untrusted.
 #
 # Needs: the Claude GitHub App installed on the repository and one of the secrets
@@ -31,7 +35,7 @@ jobs:
       issues: read
       id-token: write # exchanged for a Claude GitHub App token, which posts the comments
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -42,7 +46,7 @@ jobs:
           plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
           plugins: "code-review@claude-plugins-official"
           prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
+          claude_args: '--permission-mode default --allowedTools "mcp__github_inline_comment__create_inline_comment"'
 
   security-review:
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
@@ -53,7 +57,7 @@ jobs:
       pull-requests: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -87,10 +91,11 @@ jobs:
             them. Skip style, denial of service by volume, and theoretical issues.
 
             For each finding, post one inline comment on the affected line with
-            mcp__github_inline_comment__create_inline_comment. Start it with
+            mcp__github_inline_comment__create_inline_comment, passing `confirmed: true`. Start it with
             "Security (<critical|high|medium>):", then explain the exploit and the fix.
             If there are no findings, post nothing.
           claude_args: |
             --model claude-opus-5-5
+            --permission-mode default
             --max-turns 40
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"

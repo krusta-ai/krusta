@@ -1,8 +1,10 @@
 # Claude on demand (anthropics/claude-code-action).
 #
 # Mention @claude in an issue, a pull request comment or a review to have Claude answer,
-# fix an issue (it opens a pull request), or change a pull request. Only people with write
-# access to the repository can trigger it; the action rejects everyone else and all bots.
+# work on an issue (it pushes a `claude/...` branch and replies with a link to open the pull
+# request), or change a pull request. Only owners, members and collaborators trigger it, and
+# never bots; the action checks write access again. Claude runs with
+# `--permission-mode acceptEdits`: it can edit files, and only the commands listed run.
 #
 # Needs: the Claude GitHub App installed on the repository and one of the secrets
 # CLAUDE_CODE_OAUTH_TOKEN (Claude subscription) or ANTHROPIC_API_KEY (Claude API).
@@ -23,10 +25,12 @@ permissions: {}
 jobs:
   claude:
     if: |
+      github.event.sender.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association) && (
       (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
       (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
-      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -36,15 +40,16 @@ jobs:
       actions: read # lets Claude read CI results on pull requests
       id-token: write # exchanged for a Claude GitHub App token, which pushes and comments
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-deny,cargo-machete
       - uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
@@ -54,4 +59,5 @@ jobs:
           claude_args: |
             --model claude-opus-5-5
             --max-turns 100
-            --allowedTools "Bash(cargo:*)"
+            --permission-mode acceptEdits
+            --allowedTools "Bash(cargo xtask quality:*),Bash(cargo xtask schema:*),Bash(cargo test:*),Bash(cargo fmt:*),Bash(cargo clippy:*),Bash(cargo check:*),Bash(cargo build:*)"
