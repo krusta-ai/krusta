@@ -92,6 +92,21 @@ pub struct VectorMatch {
 }
 
 /// Embeddings for semantic recall and RAG.
+///
+/// # Contract (checked by `krusta_testkit::vector`)
+///
+/// - `create_index` with the same settings twice succeeds; with other dimensions or
+///   metric it fails with `conflict`.
+/// - Every operation on an unknown index fails with `not_found`.
+/// - `upsert` and `query` fail with `invalid_input` when a vector does not have the
+///   index's dimensions, and `upsert` writes nothing in that case.
+/// - `query` returns at most `top_k` matches, best first. Scores only need to be
+///   comparable inside one index: higher is more similar for every metric. For
+///   [`DistanceMetric::Cosine`] the score is the cosine similarity (1.0 for the same
+///   direction); for [`DistanceMetric::DotProduct`] the dot product; for
+///   [`DistanceMetric::Euclidean`] the negated distance.
+/// - [`Filter`]s compare metadata values with JSON equality.
+/// - `delete` ignores missing ids.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
     /// Creates an index. Creating an existing index with the same settings succeeds;

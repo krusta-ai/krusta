@@ -30,6 +30,13 @@ pub struct Blob {
 }
 
 /// Files, attachments and artifacts (local disk, R2, S3, Azure Blob, ...).
+///
+/// # Contract (checked by `krusta_testkit::blob`)
+///
+/// - `put` replaces any previous file and returns its metadata (`size` is the byte count).
+/// - `get` returns `Ok(None)` for missing keys; `delete` of a missing key succeeds.
+/// - `list` returns only keys starting with `prefix`, in byte-wise key order, and its
+///   cursors walk every key exactly once.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Writes a file, replacing any previous one.

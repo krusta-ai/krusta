@@ -49,6 +49,15 @@ pub trait SandboxProvider: Send + Sync {
 }
 
 /// A live, isolated environment for running untrusted code.
+///
+/// # Contract (checked by `krusta_testkit::sandbox`)
+///
+/// - `exec` runs `command` as argv, without a shell, with the spec's `env` and in `cwd`
+///   when given. A command that exits non-zero is `Ok` with its exit code, not an error.
+/// - A command still running after `timeout` is killed and returns `exit_code: None`.
+/// - `write_file` creates parent directories; `read_file` of a missing file fails with
+///   `not_found`.
+/// - `destroy` is idempotent.
 #[async_trait]
 pub trait Sandbox: Send + Sync {
     /// Its id.

@@ -74,6 +74,7 @@ dependencies = [
 name = "krusta-testkit"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "krusta-core",
  "serde_json",
  "tokio",
