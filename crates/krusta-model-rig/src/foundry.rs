@@ -862,7 +862,28 @@ mod tests {
             .unwrap()
             .call(CompletionRequest::new("ping"))
             .await;
-        assert!(result.is_err());
+        let error = crate::convert::from_provider_error(result.unwrap_err());
+        assert_eq!(error.code(), ErrorCode::Unauthorized);
+        assert_eq!(error.message(), "no login");
+        assert_eq!(http.requests().len(), 0);
+
+        // The same through the public `ModelProvider`, streaming or not.
+        let model = Foundry::new(endpoint(), FoundryAuth::entra_id(Arc::new(Failing)))
+            .with_http(http.clone())
+            .chat("gpt-4.1-nano")
+            .unwrap();
+        let error = model.generate(&weather_request()).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unauthorized);
+        let error = match model.stream(&weather_request()).await {
+            Err(error) => error,
+            Ok(stream) => stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .find_map(std::result::Result::err)
+                .unwrap(),
+        };
+        assert_eq!(error.code(), ErrorCode::Unauthorized);
         assert_eq!(http.requests().len(), 0);
     }
 

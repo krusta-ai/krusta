@@ -417,7 +417,14 @@ fn from_rig_image(image: &Image) -> Result<ContentPart> {
 /// | request that cannot be built, bad URL, HTTP 400/404/413/422 | `invalid_input` |
 /// | other retryable failures (transport, 5xx, cut-off reply) | `backend` |
 /// | anything else | `model` |
+///
+/// A transport failure that carries a Krusta error (an Entra ID credential that failed
+/// inside the HTTP middleware) keeps that error's code and message: a credential's
+/// `unauthorized`, `rate_limited` or `timeout` is not turned into `model` or `backend`.
 pub(crate) fn from_provider_error(error: ProviderError) -> Error {
+    if let Some(inner) = carried_krusta_error(&error) {
+        return Error::new(inner.code(), inner.message()).with_source(error);
+    }
     let code = match &error {
         ProviderError::InvalidAuthentication(_) => ErrorCode::Unauthorized,
         ProviderError::UnsupportedOption(_) => ErrorCode::Unsupported,
@@ -436,6 +443,23 @@ pub(crate) fn from_provider_error(error: ProviderError) -> Error {
         },
     };
     Error::new(code, error.to_string()).with_source(error)
+}
+
+/// The Krusta error a transport failure wraps, if any: the first one in the `source()`
+/// chain of [`ProviderError::Http`]. (`ProviderError::source` does not expose the
+/// transport error, so the walk starts at it.)
+fn carried_krusta_error(error: &ProviderError) -> Option<&Error> {
+    let ProviderError::Http(http) = error else {
+        return None;
+    };
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(&**http);
+    while let Some(current) = next {
+        if let Some(found) = current.downcast_ref::<Error>() {
+            return Some(found);
+        }
+        next = current.source();
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------

@@ -426,6 +426,32 @@ fn provider_errors_keep_their_kind() {
     );
 }
 
+#[test]
+fn a_krusta_error_inside_a_transport_failure_keeps_its_code() {
+    use rig_core::http_client;
+    for code in [
+        ErrorCode::Unauthorized,
+        ErrorCode::RateLimited,
+        ErrorCode::Timeout,
+    ] {
+        let wrapped = [
+            http_client::Error::permanent(Error::new(code, "credential said no")),
+            http_client::Error::transient(Error::new(code, "credential said no")),
+        ];
+        for http in wrapped {
+            let err = from_provider_error(ProviderError::Http(Arc::new(http)));
+            assert_eq!(err.code(), code);
+            assert_eq!(err.message(), "credential said no");
+        }
+    }
+    // A transport failure without one is still classified by its retry verdict.
+    let plain = http_client::Error::transient("connection reset");
+    assert_eq!(
+        from_provider_error(ProviderError::Http(Arc::new(plain))).code(),
+        ErrorCode::Backend
+    );
+}
+
 // --- stream items ---------------------------------------------------------------------
 
 #[test]
