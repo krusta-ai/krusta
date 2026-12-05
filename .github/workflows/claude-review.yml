@@ -3,11 +3,12 @@
 # Two independent reviewers run on every non-draft PR opened from a branch of this repository:
 #   - code-review: the official `code-review` plugin. Looks for bugs and for broken rules
 #     from AGENTS.md / CLAUDE.md, and posts inline comments on the PR. The plugin reviews a PR
-#     once: on later pushes it sees its own earlier comment and stops. Ask for a fresh review
-#     by mentioning @claude, or delete its comment and push again.
+#     once: on later pushes it sees an earlier Claude comment (including the security pass's)
+#     and stops. To run it again, delete Claude's comments and push.
 #   - security-review: a security-focused pass over the diff, also posted inline. It runs on
 #     every push.
-# Both run with `--permission-mode default`, so Claude can use only the tools listed.
+# Both run with `--permission-mode default`, so Claude can use only the tools listed here
+# (the plugin's own read-only `gh` commands are listed too).
 # Fork PRs are skipped: GitHub does not give them secrets, and their content is untrusted.
 #
 # Needs: the Claude GitHub App installed on the repository and one of the secrets
@@ -46,7 +47,7 @@ jobs:
           plugin_marketplaces: "https://github.com/anthropics/claude-plugins-official.git"
           plugins: "code-review@claude-plugins-official"
           prompt: "/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
-          claude_args: '--permission-mode default --allowedTools "mcp__github_inline_comment__create_inline_comment"'
+          claude_args: '--permission-mode default --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh search:*)"'
 
   security-review:
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
