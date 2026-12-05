@@ -21,6 +21,11 @@ pub use krusta_core::{connector, event, id, message, page, run, time, tool, trac
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
 
+/// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,
+/// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
+#[cfg(feature = "rig")]
+pub use krusta_model_rig as models;
+
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {
     pub use krusta_core::connector::{Cache, CacheExt, ModelProvider, Store};

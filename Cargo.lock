@@ -840,6 +840,7 @@ name = "krusta"
 version = "0.0.0"
 dependencies = [
  "krusta-core",
+ "krusta-model-rig",
 ]
 
 [[package]]

@@ -16,9 +16,13 @@ categories = ["api-bindings", "asynchronous", "web-programming"]
 default = ["memory"]
 # In-process backends, for `krusta dev` and tests.
 memory = ["krusta-core/memory"]
+# Model providers over rig-core: Anthropic, OpenAI, Gemini, Ollama, Microsoft Foundry,
+# Cloudflare AI Gateway and Workers AI. Needs Rust 1.97.1+.
+rig = ["dep:krusta-model-rig"]
 
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
+krusta-model-rig = { workspace = true, optional = true }
 
 [lints]
 workspace = true
