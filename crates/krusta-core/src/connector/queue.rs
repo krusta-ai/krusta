@@ -48,6 +48,17 @@ pub struct Lease {
 /// A reserved job becomes visible again if it is not acked within the visibility timeout,
 /// so handlers must be idempotent. Durable workflows build on this plus
 /// [`RunStore::put_checkpoint`](super::RunStore::put_checkpoint).
+///
+/// # Contract (checked by `krusta_testkit::queue`)
+///
+/// - Queues are independent: a job is only reserved from the queue it was enqueued in.
+/// - Ready jobs are reserved in enqueue order (best effort: FIFO is not guaranteed under
+///   concurrency, but a single worker sees jobs in order).
+/// - A job with `run_at` in the future is not reserved before that time.
+/// - A reserved job is hidden until its visibility timeout ends, then it can be reserved
+///   again with `attempts` increased by one.
+/// - `ack` and `nack` fail with `conflict` when the lease is no longer held (the job was
+///   acked, or its visibility ended and another worker reserved it).
 #[async_trait]
 pub trait Queue: Send + Sync {
     /// Adds a job.

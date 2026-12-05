@@ -1,6 +1,7 @@
 //! In-process reference backends.
 //!
-//! [`MemoryStore`] and [`MemoryCache`] keep everything in the process memory. They are the
+//! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`] and
+//! [`MemoryQueue`] keep everything in the process memory. They are the
 //! default for `krusta dev` and tests, and the reference the conformance suite is written
 //! against: a new backend should behave exactly like them.
 
@@ -10,12 +11,18 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use crate::connector::{Cache, Checkpoint, RunStore, Thread, ThreadStore};
+use serde_json::{Map, Value};
+
+use crate::connector::{
+    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
+    Queue, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+};
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::{ResourceId, RunId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::run::Run;
+use crate::time::Timestamp;
 
 /// Locks a mutex, turning a poisoned lock (a panic in another thread) into an error
 /// instead of propagating the panic.
@@ -226,6 +233,306 @@ impl Cache for MemoryCache {
 
     async fn delete(&self, key: &str) -> Result<()> {
         lock(&self.entries)?.remove(key);
+        Ok(())
+    }
+}
+
+/// One vector index: its settings and records by id.
+struct VectorIndex {
+    dimensions: usize,
+    metric: DistanceMetric,
+    records: HashMap<String, VectorRecord>,
+}
+
+/// A [`VectorStore`] in process memory, with exact (brute force) search.
+#[derive(Default)]
+pub struct MemoryVectorStore {
+    indexes: Mutex<HashMap<String, VectorIndex>>,
+}
+
+impl MemoryVectorStore {
+    /// An empty vector store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn check_dimensions(index: &str, expected: usize, vector: &[f32]) -> Result<()> {
+    if vector.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::invalid_input(format!(
+            "index `{index}` has {expected} dimensions, got a vector with {}",
+            vector.len()
+        )))
+    }
+}
+
+/// Similarity score, higher is more similar (see the [`VectorStore`] contract).
+fn score(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    match metric {
+        DistanceMetric::DotProduct => dot,
+        DistanceMetric::Cosine => {
+            let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let denominator = norm(a) * norm(b);
+            if denominator == 0.0 {
+                0.0
+            } else {
+                dot / denominator
+            }
+        }
+        DistanceMetric::Euclidean => -a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y) * (x - y))
+            .sum::<f32>()
+            .sqrt(),
+    }
+}
+
+/// Evaluates a [`Filter`] against record metadata.
+fn filter_matches(filter: &Filter, metadata: &Map<String, Value>) -> bool {
+    match filter {
+        Filter::Eq { field, value } => metadata.get(field) == Some(value),
+        Filter::In { field, values } => metadata.get(field).is_some_and(|v| values.contains(v)),
+        Filter::And { filters } => filters.iter().all(|f| filter_matches(f, metadata)),
+        Filter::Or { filters } => filters.iter().any(|f| filter_matches(f, metadata)),
+        Filter::Not { filter } => !filter_matches(filter, metadata),
+    }
+}
+
+#[async_trait]
+impl VectorStore for MemoryVectorStore {
+    async fn create_index(
+        &self,
+        index: &str,
+        dimensions: usize,
+        metric: DistanceMetric,
+    ) -> Result<()> {
+        let mut indexes = lock(&self.indexes)?;
+        match indexes.get(index) {
+            Some(existing) if existing.dimensions == dimensions && existing.metric == metric => {
+                Ok(())
+            }
+            Some(_) => Err(Error::conflict(format!(
+                "index `{index}` exists with other settings"
+            ))),
+            None => {
+                indexes.insert(
+                    index.to_owned(),
+                    VectorIndex {
+                        dimensions,
+                        metric,
+                        records: HashMap::new(),
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+        let mut indexes = lock(&self.indexes)?;
+        let target = indexes
+            .get_mut(index)
+            .ok_or_else(|| Error::not_found("index", index))?;
+        for record in records {
+            check_dimensions(index, target.dimensions, &record.vector)?;
+        }
+        for record in records {
+            target.records.insert(record.id.clone(), record.clone());
+        }
+        Ok(())
+    }
+
+    async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
+        let indexes = lock(&self.indexes)?;
+        let target = indexes
+            .get(index)
+            .ok_or_else(|| Error::not_found("index", index))?;
+        check_dimensions(index, target.dimensions, &query.vector)?;
+        let mut matches: Vec<VectorMatch> = target
+            .records
+            .values()
+            .filter(|r| {
+                query
+                    .filter
+                    .as_ref()
+                    .is_none_or(|f| filter_matches(f, &r.metadata))
+            })
+            .map(|r| VectorMatch {
+                id: r.id.clone(),
+                score: score(target.metric, &query.vector, &r.vector),
+                metadata: r.metadata.clone(),
+            })
+            .collect();
+        matches.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        matches.truncate(query.top_k as usize);
+        Ok(matches)
+    }
+
+    async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
+        let mut indexes = lock(&self.indexes)?;
+        let target = indexes
+            .get_mut(index)
+            .ok_or_else(|| Error::not_found("index", index))?;
+        for id in ids {
+            target.records.remove(id);
+        }
+        Ok(())
+    }
+}
+
+/// A [`BlobStore`] in process memory.
+#[derive(Default)]
+pub struct MemoryBlobStore {
+    blobs: Mutex<BTreeMap<String, Blob>>,
+}
+
+impl MemoryBlobStore {
+    /// An empty blob store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl BlobStore for MemoryBlobStore {
+    async fn put(&self, key: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Result<BlobMeta> {
+        let meta = BlobMeta {
+            key: key.to_owned(),
+            size: bytes.len() as u64,
+            content_type: content_type.map(str::to_owned),
+            updated_at: Timestamp::now(),
+        };
+        let blob = Blob {
+            meta: meta.clone(),
+            bytes,
+        };
+        lock(&self.blobs)?.insert(key.to_owned(), blob);
+        Ok(meta)
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<Blob>> {
+        Ok(lock(&self.blobs)?.get(key).cloned())
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        lock(&self.blobs)?.remove(key);
+        Ok(())
+    }
+
+    async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>> {
+        let blobs = lock(&self.blobs)?;
+        let metas: Vec<BlobMeta> = blobs
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(_, blob)| blob.meta.clone())
+            .collect();
+        paginate(&metas, page)
+    }
+}
+
+/// A job waiting in a [`MemoryQueue`].
+struct QueuedJob {
+    job: Job,
+    /// Not reservable before this instant (`run_at`, nack delay or visibility timeout).
+    visible_at: Instant,
+    /// Token of the current lease, if reserved.
+    token: Option<String>,
+}
+
+/// A [`Queue`] in process memory. Jobs are lost on exit.
+#[derive(Default)]
+pub struct MemoryQueue {
+    jobs: Mutex<Vec<QueuedJob>>,
+    leases: std::sync::atomic::AtomicU64,
+}
+
+impl MemoryQueue {
+    /// An empty queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Converts a wall-clock timestamp into an [`Instant`] for scheduling.
+fn instant_at(at: Timestamp) -> Instant {
+    let now = Instant::now();
+    let delay = at.as_millis().saturating_sub(Timestamp::now().as_millis());
+    u64::try_from(delay).map_or(now, |millis| now + Duration::from_millis(millis))
+}
+
+/// `now + wait`, or `invalid_input` when the instant cannot be represented.
+fn later(now: Instant, wait: Duration) -> Result<Instant> {
+    now.checked_add(wait)
+        .ok_or_else(|| Error::invalid_input(format!("duration {wait:?} is too large")))
+}
+
+fn find_leased<'a>(jobs: &'a mut [QueuedJob], lease: &Lease) -> Result<&'a mut QueuedJob> {
+    jobs.iter_mut()
+        .find(|q| q.job.id == lease.job.id && q.token.as_deref() == Some(lease.token.as_str()))
+        .ok_or_else(|| {
+            Error::conflict(format!("lease on job `{}` is no longer held", lease.job.id))
+        })
+}
+
+#[async_trait]
+impl Queue for MemoryQueue {
+    async fn enqueue(&self, queue: &str, job: NewJob) -> Result<JobId> {
+        let id = JobId::generate();
+        let visible_at = job.run_at.map_or_else(Instant::now, instant_at);
+        lock(&self.jobs)?.push(QueuedJob {
+            job: Job {
+                id: id.clone(),
+                queue: queue.to_owned(),
+                payload: job.payload,
+                attempts: 0,
+                enqueued_at: Timestamp::now(),
+            },
+            visible_at,
+            token: None,
+        });
+        Ok(id)
+    }
+
+    async fn reserve(&self, queue: &str, visibility: Duration) -> Result<Option<Lease>> {
+        let mut jobs = lock(&self.jobs)?;
+        let now = Instant::now();
+        let hidden_until = later(now, visibility)?;
+        let Some(entry) = jobs
+            .iter_mut()
+            .find(|q| q.job.queue == queue && q.visible_at <= now)
+        else {
+            return Ok(None);
+        };
+        let n = self
+            .leases
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token = format!("lease-{n}");
+        entry.job.attempts += 1;
+        entry.visible_at = hidden_until;
+        entry.token = Some(token.clone());
+        Ok(Some(Lease {
+            job: entry.job.clone(),
+            token,
+        }))
+    }
+
+    async fn ack(&self, lease: &Lease) -> Result<()> {
+        let mut jobs = lock(&self.jobs)?;
+        find_leased(&mut jobs, lease)?;
+        jobs.retain(|q| q.job.id != lease.job.id);
+        Ok(())
+    }
+
+    async fn nack(&self, lease: &Lease, delay: Duration) -> Result<()> {
+        let visible_at = later(Instant::now(), delay)?;
+        let mut jobs = lock(&self.jobs)?;
+        let held = find_leased(&mut jobs, lease)?;
+        held.token = None;
+        held.visible_at = visible_at;
         Ok(())
     }
 }

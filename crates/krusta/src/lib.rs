@@ -5,8 +5,9 @@
 //! This is the crate applications depend on. It re-exports the stable surface of the
 //! internal crates, so the internal layout can change without breaking users.
 //!
-//! **Status: phase 0.** Only the core contracts exist (types, errors, connector traits and
-//! in-memory backends). Agents, the HTTP server and the CLI arrive in phase 1.
+//! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
+//! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
+//! `redis`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -25,6 +26,23 @@ pub use krusta_core::memory;
 /// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
 #[cfg(feature = "rig")]
 pub use krusta_model_rig as models;
+
+/// `PostgreSQL` backends: `Store`, `VectorStore` (pgvector) and `Queue`. Feature `postgres`.
+#[cfg(feature = "postgres")]
+pub use krusta_postgres as postgres;
+
+/// Redis backends: `Cache`, `Store` and `Queue`. Feature `redis`.
+#[cfg(feature = "redis")]
+pub use krusta_redis as redis;
+
+/// Cloudflare backends over the public APIs: D1 `Store`, R2 `BlobStore`, Vectorize
+/// `VectorStore`. Feature `cloudflare`.
+#[cfg(feature = "cloudflare")]
+pub use krusta_cloudflare as cloudflare;
+
+/// Daytona `SandboxProvider`. Feature `daytona`.
+#[cfg(feature = "daytona")]
+pub use krusta_daytona as daytona;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {

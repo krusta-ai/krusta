@@ -1,0 +1,283 @@
+//! Conformance and concurrency tests against a real Redis.
+//!
+//! Set `KRUSTA_TEST_REDIS_URL` (for example `redis://127.0.0.1:6379`) to run them; without
+//! it every test returns early. Each test uses its own key prefix, so tests can run in
+//! parallel and share the server with other users, and removes its keys when it passes.
+
+// Test helpers panic on failure like assertions do.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use krusta_core::ErrorCode;
+use krusta_core::connector::{Checkpoint, NewJob, Queue, RunStore};
+use krusta_core::id::RunId;
+use krusta_core::time::Timestamp;
+use krusta_redis::{ConnectionManager, RedisCache, RedisQueue, RedisStore};
+
+/// A connection and a key prefix unique to one test.
+struct TestRedis {
+    conn: ConnectionManager,
+    prefix: String,
+    counter: AtomicU64,
+}
+
+impl TestRedis {
+    /// Connects, or returns `None` (skip) when `KRUSTA_TEST_REDIS_URL` is unset.
+    #[allow(clippy::print_stderr)]
+    async fn connect(test: &str) -> Option<Self> {
+        let Ok(url) = std::env::var("KRUSTA_TEST_REDIS_URL") else {
+            eprintln!("skipping {test}: KRUSTA_TEST_REDIS_URL is not set");
+            return None;
+        };
+        let conn = krusta_redis::connect(&url).await.unwrap();
+        let prefix = format!(
+            "krusta-test:{test}:{}:{}:",
+            std::process::id(),
+            Timestamp::now().as_millis()
+        );
+        Some(Self {
+            conn,
+            prefix,
+            counter: AtomicU64::new(0),
+        })
+    }
+
+    /// A fresh, unused prefix under this test's prefix.
+    fn fresh_prefix(&self) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        format!("{}{n}:", self.prefix)
+    }
+
+    /// Deletes every key under this test's prefix.
+    async fn cleanup(&self) {
+        let mut conn = self.conn.clone();
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, keys): (u64, Vec<String>) = krusta_redis::redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(format!("{}*", self.prefix))
+                .arg("COUNT")
+                .arg(1000)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if !keys.is_empty() {
+                let () = krusta_redis::redis::cmd("DEL")
+                    .arg(&keys)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap();
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+    }
+}
+
+#[tokio::test]
+async fn redis_cache_conforms() {
+    let Some(redis) = TestRedis::connect("cache").await else {
+        return;
+    };
+    krusta_testkit::cache::run_all(
+        || RedisCache::new(redis.conn.clone()).with_prefix(redis.fresh_prefix()),
+        std::time::Duration::from_millis(50),
+        tokio::time::sleep,
+    )
+    .await;
+    redis.cleanup().await;
+}
+
+#[tokio::test]
+async fn redis_store_conforms() {
+    let Some(redis) = TestRedis::connect("store").await else {
+        return;
+    };
+    krusta_testkit::store::run_all(|| {
+        RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix())
+    })
+    .await;
+    redis.cleanup().await;
+}
+
+#[tokio::test]
+async fn redis_queue_conforms() {
+    let Some(redis) = TestRedis::connect("queue").await else {
+        return;
+    };
+    krusta_testkit::queue::run_all(
+        || RedisQueue::new(redis.conn.clone()).with_prefix(redis.fresh_prefix()),
+        tokio::time::sleep,
+    )
+    .await;
+    redis.cleanup().await;
+}
+
+/// Concurrent writers of the same checkpoint seq: exactly one wins, every time.
+#[tokio::test]
+async fn concurrent_put_checkpoint_has_one_winner() {
+    let Some(redis) = TestRedis::connect("checkpoint-race").await else {
+        return;
+    };
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    let run_id = RunId::generate();
+    for seq in 0..20 {
+        let writers = (0..8).map(|writer| {
+            let store = store.clone();
+            let checkpoint = Checkpoint {
+                run_id: run_id.clone(),
+                seq,
+                state: serde_json::json!({ "writer": writer }),
+                created_at: Timestamp::now(),
+            };
+            tokio::spawn(async move { store.put_checkpoint(&checkpoint).await })
+        });
+        let results = futures_join(writers).await;
+        let wins = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(wins, 1, "seq {seq}: {results:?}");
+        for err in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert_eq!(err.code(), ErrorCode::Conflict);
+        }
+    }
+    let latest = store.latest_checkpoint(&run_id).await.unwrap().unwrap();
+    assert_eq!(latest.seq, 19);
+    redis.cleanup().await;
+}
+
+/// Concurrent workers reserving one job: it is handed out once.
+#[tokio::test]
+async fn concurrent_reserve_hands_out_a_job_once() {
+    let Some(redis) = TestRedis::connect("reserve-race").await else {
+        return;
+    };
+    let queue = RedisQueue::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    for round in 0..20 {
+        let name = format!("race-{round}");
+        let id = queue
+            .enqueue(
+                &name,
+                NewJob {
+                    payload: serde_json::json!(round),
+                    run_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let workers = (0..8).map(|_| {
+            let (queue, name) = (queue.clone(), name.clone());
+            tokio::spawn(async move { queue.reserve(&name, Duration::from_secs(30)).await })
+        });
+        let leases: Vec<_> = futures_join(workers)
+            .await
+            .into_iter()
+            .filter_map(Result::unwrap)
+            .collect();
+        assert_eq!(leases.len(), 1, "round {round}: {leases:?}");
+        let lease = &leases[0];
+        assert_eq!(lease.job.id, id);
+        assert_eq!(lease.job.attempts, 1);
+        queue.ack(lease).await.unwrap();
+    }
+    redis.cleanup().await;
+}
+
+/// Awaits spawned tasks in order.
+async fn futures_join<T: std::fmt::Debug>(
+    tasks: impl Iterator<Item = tokio::task::JoinHandle<T>>,
+) -> Vec<T> {
+    let handles: Vec<_> = tasks.collect();
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(handle.await.unwrap());
+    }
+    results
+}
+
+/// Thread pages walk every thread once: newest first, ties by id ascending.
+#[tokio::test]
+async fn thread_pages_are_newest_first_with_id_ties() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::{ResourceId, ThreadId};
+    use krusta_core::page::PageRequest;
+
+    let Some(redis) = TestRedis::connect("thread-pages").await else {
+        return;
+    };
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    let resource = ResourceId::try_from("user").unwrap();
+    let mut expected = Vec::new();
+    for (millis, id) in [
+        (-5, "z"),
+        (10, "b"),
+        (10, "a"),
+        (30, "c"),
+        (10, "d"),
+        (0, "a0"),
+    ] {
+        let mut thread = Thread::new(resource.clone());
+        thread.id = ThreadId::try_from(id).unwrap();
+        thread.created_at = Timestamp(millis);
+        store.create_thread(&thread).await.unwrap();
+        expected.push(thread);
+    }
+    expected.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut seen = Vec::new();
+    let mut page = PageRequest::first(4);
+    loop {
+        let result = store.list_threads(&resource, &page).await.unwrap();
+        assert!(result.items.len() <= 4);
+        seen.extend(result.items);
+        match result.next_cursor {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(seen, expected);
+
+    store.delete_thread(&expected[0].id).await.unwrap();
+    let first = store
+        .list_threads(&resource, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(first.items, expected[1..]);
+    let err = store
+        .list_threads(
+            &resource,
+            &PageRequest {
+                limit: 10,
+                cursor: Some("garbage".to_owned()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    redis.cleanup().await;
+}
+
+/// A zero TTL deletes the value instead of failing.
+#[tokio::test]
+async fn zero_ttl_deletes() {
+    use krusta_core::connector::Cache;
+
+    let Some(redis) = TestRedis::connect("zero-ttl").await else {
+        return;
+    };
+    let cache = RedisCache::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    cache.set("k", b"v".to_vec(), None).await.unwrap();
+    cache
+        .set("k", b"w".to_vec(), Some(Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(cache.get("k").await.unwrap(), None);
+    redis.cleanup().await;
+}

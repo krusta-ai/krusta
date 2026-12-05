@@ -22,5 +22,9 @@
     clippy::missing_panics_doc
 )]
 
+pub mod blob;
 pub mod cache;
+pub mod queue;
+pub mod sandbox;
 pub mod store;
+pub mod vector;

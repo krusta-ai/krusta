@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krusta_core::connector::{Cache, Store};
-use krusta_core::memory::{MemoryCache, MemoryStore};
+use krusta_core::memory::{
+    MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
+};
 
 #[tokio::test]
 async fn memory_store_conforms() {
@@ -36,4 +38,41 @@ async fn huge_ttl_does_not_panic() {
         .await
         .unwrap();
     assert!(cache.get("k").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn memory_vector_store_conforms() {
+    krusta_testkit::vector::run_all(MemoryVectorStore::new).await;
+}
+
+#[tokio::test]
+async fn memory_blob_store_conforms() {
+    krusta_testkit::blob::run_all(MemoryBlobStore::new).await;
+}
+
+#[tokio::test]
+async fn memory_queue_conforms() {
+    krusta_testkit::queue::run_all(MemoryQueue::new, tokio::time::sleep).await;
+}
+
+/// A visibility or delay too large to represent is `invalid_input`, not a panic.
+#[tokio::test]
+async fn huge_queue_durations_do_not_panic() {
+    use krusta_core::ErrorCode;
+    use krusta_core::connector::{NewJob, Queue};
+    let queue = MemoryQueue::new();
+    let job = NewJob {
+        payload: serde_json::json!(1),
+        run_at: None,
+    };
+    queue.enqueue("q", job).await.unwrap();
+    let err = queue.reserve("q", Duration::MAX).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let lease = queue
+        .reserve("q", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    let err = queue.nack(&lease, Duration::MAX).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }

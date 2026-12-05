@@ -76,7 +76,7 @@ against it, and `AGENTS.md` summarizes it for coding agents.
     cloud SDKs. Every feature combination must build (`cargo hack` from phase 1).
 18. **Every public item is documented** (`missing_docs` lint) and every public example is a
     doctest.
-19. **MSRV is declared** (`rust-version = "1.85"`, edition 2024) and tested in CI.
+19. **MSRV is declared** (`rust-version = "1.89"`, edition 2024) and tested in CI.
 20. **Semver is respected** (`cargo-semver-checks` once crates are published).
 21. **`krusta` is the only crate users import.** Internal crates can be split or merged
     without breaking users.

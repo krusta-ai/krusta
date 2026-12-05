@@ -1,0 +1,312 @@
+//! The shared HTTP client for Cloudflare's REST API (`api.cloudflare.com/client/v4`).
+
+use std::fmt;
+
+use krusta_core::{Error, ErrorCode, Result};
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// Default base URL of the Cloudflare REST API.
+pub const DEFAULT_API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+/// Environment variable holding the Cloudflare account id.
+pub const ENV_ACCOUNT_ID: &str = "CLOUDFLARE_ACCOUNT_ID";
+/// Environment variable holding the Cloudflare API token.
+pub const ENV_API_TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+
+/// Credentials and connection pool shared by [`D1Store`](crate::D1Store),
+/// [`VectorizeStore`](crate::VectorizeStore) and [`R2BlobStore`](crate::R2BlobStore).
+///
+/// Cheap to clone: clones share one connection pool. The API token is never printed by
+/// `Debug`.
+///
+/// ```no_run
+/// use krusta_cloudflare::CloudflareClient;
+///
+/// # fn main() -> krusta_core::Result<()> {
+/// // Reads CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
+/// let client = CloudflareClient::from_env()?;
+/// assert!(!client.account_id().is_empty());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct CloudflareClient {
+    account_id: String,
+    api_token: String,
+    api_base: String,
+    http: reqwest::Client,
+}
+
+impl fmt::Debug for CloudflareClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudflareClient")
+            .field("account_id", &self.account_id)
+            .field("api_token", &"<redacted>")
+            .field("api_base", &self.api_base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CloudflareClient {
+    /// A client for `account_id`, authenticated with an API token.
+    ///
+    /// Fails with `invalid_input` when either value is empty.
+    pub fn new(account_id: impl Into<String>, api_token: impl Into<String>) -> Result<Self> {
+        let account_id = account_id.into();
+        let api_token = api_token.into();
+        if account_id.trim().is_empty() {
+            return Err(Error::invalid_input("Cloudflare account id is empty"));
+        }
+        if api_token.trim().is_empty() {
+            return Err(Error::invalid_input("Cloudflare API token is empty"));
+        }
+        Ok(Self {
+            account_id,
+            api_token,
+            api_base: DEFAULT_API_BASE.to_owned(),
+            http: http_client()?,
+        })
+    }
+
+    /// A client from the `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` environment
+    /// variables.
+    pub fn from_env() -> Result<Self> {
+        Self::new(env_var(ENV_ACCOUNT_ID)?, env_var(ENV_API_TOKEN)?)
+    }
+
+    /// Replaces the API base URL (default [`DEFAULT_API_BASE`]), for example to go through
+    /// a proxy or to point tests at a fake server. A trailing `/` is ignored.
+    #[must_use]
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        api_base
+            .into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.api_base);
+        self
+    }
+
+    /// The Cloudflare account id.
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// The shared HTTP connection pool.
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// A request to `{api_base}/accounts/{account_id}/{path}`, with the bearer token.
+    pub(crate) fn account_request(&self, method: Method, path: &str) -> RequestBuilder {
+        let url = format!("{}/accounts/{}/{path}", self.api_base, self.account_id);
+        self.http.request(method, url).bearer_auth(&self.api_token)
+    }
+
+    /// Sends a request and unwraps Cloudflare's `{success, errors, result}` envelope,
+    /// mapping API failures with `on_failure` (each service has its own quirks; the
+    /// default is [`ApiFailure::into_error`]).
+    pub(crate) async fn send_with<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        on_failure: impl FnOnce(ApiFailure) -> Error,
+    ) -> Result<T> {
+        let response = request.send().await.map_err(network_error)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(network_error)?;
+        let envelope: Envelope<T> = match serde_json::from_slice(&body) {
+            Ok(envelope) => envelope,
+            Err(err) if status.is_success() => {
+                return Err(Error::backend(format!(
+                    "unexpected Cloudflare response ({status}): {err}"
+                )));
+            }
+            // Error pages (gateways, proxies) are not always JSON.
+            Err(_) => {
+                let text = String::from_utf8_lossy(&body);
+                return Err(status_error(status, &truncate(&text)));
+            }
+        };
+        if !status.is_success() || !envelope.success {
+            return Err(on_failure(ApiFailure {
+                status,
+                errors: envelope.errors,
+            }));
+        }
+        envelope
+            .result
+            .ok_or_else(|| Error::backend("Cloudflare response without `result`"))
+    }
+}
+
+/// Builds the shared `reqwest` client (rustls, native root certificates).
+pub(crate) fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .build()
+        .map_err(|err| Error::backend(format!("cannot build HTTP client: {err}")))
+}
+
+/// Reads a required, non-empty environment variable.
+pub(crate) fn env_var(name: &str) -> Result<String> {
+    let value = std::env::var(name)
+        .map_err(|err| Error::invalid_input(format!("{name}: {err}")).with_source(err))?;
+    if value.trim().is_empty() {
+        return Err(Error::invalid_input(format!("{name} is empty")));
+    }
+    Ok(value)
+}
+
+/// One entry of Cloudflare's `errors` array.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ApiError {
+    /// Numeric Cloudflare error code (for example 7500 for a D1 SQL error).
+    #[serde(default)]
+    pub(crate) code: i64,
+    /// Human-readable message.
+    #[serde(default)]
+    pub(crate) message: String,
+}
+
+/// The `{success, errors, result}` envelope of every Cloudflare REST response.
+#[derive(Debug, Deserialize)]
+struct Envelope<T> {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    errors: Vec<ApiError>,
+    result: Option<T>,
+}
+
+/// A failed Cloudflare API call, before it becomes a Krusta [`Error`].
+#[derive(Debug)]
+pub(crate) struct ApiFailure {
+    pub(crate) status: StatusCode,
+    pub(crate) errors: Vec<ApiError>,
+}
+
+impl ApiFailure {
+    /// The joined error messages, `code: message; ...`.
+    pub(crate) fn message(&self) -> String {
+        if self.errors.is_empty() {
+            return format!("HTTP {}", self.status);
+        }
+        self.errors
+            .iter()
+            .map(|e| format!("{}: {}", e.code, e.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Maps the HTTP status to an [`ErrorCode`].
+    pub(crate) fn into_error(self) -> Error {
+        status_error(self.status, &self.message())
+    }
+}
+
+/// Maps an HTTP status to an error: 401/403 `unauthorized`, 404 `not_found`,
+/// 409 `conflict`, 429 `rate_limited`, 400/422 `invalid_input`, anything else `backend`.
+pub(crate) fn status_error(status: StatusCode, message: &str) -> Error {
+    let code = match status.as_u16() {
+        401 | 403 => ErrorCode::Unauthorized,
+        404 => ErrorCode::NotFound,
+        409 => ErrorCode::Conflict,
+        429 => ErrorCode::RateLimited,
+        400 | 422 => ErrorCode::InvalidInput,
+        _ => ErrorCode::Backend,
+    };
+    Error::new(code, format!("Cloudflare HTTP {status}: {message}"))
+}
+
+/// Transport errors (DNS, TLS, connection reset, timeout) are `backend`, which is retryable.
+pub(crate) fn network_error(err: reqwest::Error) -> Error {
+    if err.is_timeout() {
+        Error::new(
+            ErrorCode::Timeout,
+            format!("Cloudflare request timed out: {err}"),
+        )
+        .with_source(err)
+    } else {
+        Error::backend(err)
+    }
+}
+
+/// Keeps error messages from non-JSON bodies short.
+pub(crate) fn truncate(text: &str) -> String {
+    const MAX: usize = 300;
+    match text.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_codes_map_to_error_codes() {
+        let cases = [
+            (401, ErrorCode::Unauthorized),
+            (403, ErrorCode::Unauthorized),
+            (404, ErrorCode::NotFound),
+            (409, ErrorCode::Conflict),
+            (429, ErrorCode::RateLimited),
+            (400, ErrorCode::InvalidInput),
+            (500, ErrorCode::Backend),
+            (502, ErrorCode::Backend),
+            (503, ErrorCode::Backend),
+        ];
+        for (status, code) in cases {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(status_error(status, "x").code(), code, "{status}");
+        }
+    }
+
+    #[test]
+    fn debug_hides_the_token() {
+        let client = CloudflareClient::new("acc", "secret-token").unwrap();
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("secret-token"), "{debug}");
+        assert!(debug.contains("acc"));
+    }
+
+    #[test]
+    fn empty_credentials_are_invalid_input() {
+        let err = CloudflareClient::new("", "t").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let err = CloudflareClient::new("a", " ").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn truncate_keeps_short_text() {
+        assert_eq!(truncate("abc"), "abc");
+        assert!(truncate(&"é".repeat(400)).ends_with("..."));
+    }
+}
+
+/// Percent-encodes one URL path segment, so an index name or id can never reach
+/// another endpoint (`/`, `..`, `?` and `#` are all encoded).
+pub(crate) fn path_segment(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod path_segment_tests {
+    use super::path_segment;
+
+    #[test]
+    fn encodes_everything_but_safe_characters() {
+        assert_eq!(path_segment("kt-docs_1"), "kt-docs_1");
+        assert_eq!(path_segment("../x/y?z#"), "%2E%2E%2Fx%2Fy%3Fz%23");
+    }
+}

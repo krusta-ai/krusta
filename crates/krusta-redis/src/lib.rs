@@ -1,0 +1,71 @@
+//! [Redis](https://redis.io) backends for [Krusta](https://krusta.ai).
+//!
+//! Three connectors, all working on Redis 7+ and [Valkey](https://valkey.io):
+//!
+//! - [`RedisCache`]: a [`Cache`](krusta_core::connector::Cache) on `GET` / `SET PX` / `DEL`.
+//! - [`RedisStore`]: a [`Store`](krusta_core::connector::Store) (threads, messages, runs
+//!   and checkpoints), used as the agent memory store.
+//! - [`RedisQueue`]: an at-least-once [`Queue`](krusta_core::connector::Queue) with leases.
+//!
+//! Each one is built from a URL with `connect` or from an existing
+//! [`ConnectionManager`] with `new`. A connection manager is cheap to clone and reconnects
+//! on its own, so the three backends can share one (see [`connect`]).
+//!
+//! Every key starts with a configurable prefix (`with_prefix`), so several apps or test
+//! runs can share one Redis database. Operations that must be atomic run as Lua scripts.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use std::time::Duration;
+//!
+//! use krusta_core::connector::{Cache, Thread, ThreadStore};
+//! use krusta_core::id::ResourceId;
+//! use krusta_redis::{RedisCache, RedisStore};
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> krusta_core::Result<()> {
+//!     let manager = krusta_redis::connect("redis://127.0.0.1:6379").await?;
+//!
+//!     let cache = RedisCache::new(manager.clone()).with_prefix("my_app:cache:");
+//!     cache.set("greeting", b"hello".to_vec(), Some(Duration::from_secs(60))).await?;
+//!
+//!     let store = RedisStore::new(manager).with_prefix("my_app:");
+//!     let thread = Thread::new(ResourceId::try_from("user_1")?);
+//!     store.create_thread(&thread).await?;
+//!     assert_eq!(store.get_thread(&thread.id).await?, Some(thread));
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Deployment notes
+//!
+//! - Redis Cluster is not supported: scripts touch keys of several entities (a thread, its
+//!   messages and its resource index) that would live in different slots.
+//! - Lua scripts are atomic with respect to other clients, but Redis does not roll back a
+//!   script that fails half way (for example when the server runs out of memory).
+//! - Durability is whatever the server is configured with (RDB snapshots, AOF). Use AOF
+//!   with `appendfsync everysec` or stricter when Redis holds runs and checkpoints.
+
+mod cache;
+mod queue;
+mod store;
+
+pub use cache::RedisCache;
+pub use queue::RedisQueue;
+pub use store::RedisStore;
+
+/// Re-exported so callers can build a [`ConnectionManager`] without their own dependency.
+pub use redis;
+pub use redis::aio::ConnectionManager;
+
+use krusta_core::{Error, Result};
+
+/// Opens a [`ConnectionManager`] to `url` (`redis://`, `rediss://` for TLS, `unix://`).
+///
+/// The manager reconnects automatically and can be cloned to share one connection
+/// between [`RedisCache`], [`RedisStore`] and [`RedisQueue`].
+pub async fn connect(url: &str) -> Result<ConnectionManager> {
+    let client = redis::Client::open(url).map_err(Error::backend)?;
+    ConnectionManager::new(client).await.map_err(Error::backend)
+}

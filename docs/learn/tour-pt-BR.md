@@ -13,7 +13,7 @@ com um único `Cargo.lock` e uma única pasta `target/`.
 - `[workspace.lints]` liga os mesmos lints do compilador e do **clippy** (o linter oficial)
   em todos os crates. Ex.: `unwrap_used = "deny"` faz o build de lint falhar se alguém usar
   `.unwrap()` fora de testes.
-- **MSRV** (`rust-version = "1.85"`) é a versão mínima do Rust que prometemos suportar.
+- **MSRV** (`rust-version = "1.89"`) é a versão mínima do Rust que prometemos suportar.
 - **Edition 2024** é a "versão da linguagem" usada; editions mudam detalhes de sintaxe
   sem quebrar crates antigos.
 

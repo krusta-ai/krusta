@@ -1,0 +1,835 @@
+//! [`VectorizeStore`]: embeddings in Cloudflare Vectorize (v2), over its REST API.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use krusta_core::connector::{
+    DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+};
+use krusta_core::{Error, ErrorCode, Result};
+use reqwest::Method;
+use reqwest::header::CONTENT_TYPE;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::client::{ApiFailure, CloudflareClient};
+
+/// Most matches a query may return when it asks for metadata (Vectorize limit).
+pub const MAX_TOP_K: u32 = 50;
+/// Most metadata indexes per Vectorize index (Vectorize limit).
+pub const MAX_METADATA_INDEXES: usize = 10;
+/// Longest vector id, in bytes (Vectorize limit).
+const MAX_ID_BYTES: usize = 64;
+/// Vectorize filters only see the first 64 bytes of an indexed string.
+const MAX_FILTER_STRING_BYTES: usize = 64;
+/// Most vectors per upsert request over the HTTP API (Vectorize limit).
+const UPSERT_CHUNK: usize = 5000;
+/// Pause between two polls of a mutation.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Type of a Vectorize metadata index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataIndexType {
+    /// String values (filters see the first 64 bytes).
+    String,
+    /// Number values.
+    Number,
+    /// Boolean values.
+    Boolean,
+}
+
+impl MetadataIndexType {
+    /// The index type for a metadata value, if Vectorize can index it.
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(_) => Some(Self::String),
+            Value::Number(_) => Some(Self::Number),
+            Value::Bool(_) => Some(Self::Boolean),
+            Value::Null | Value::Array(_) | Value::Object(_) => None,
+        }
+    }
+}
+
+/// What this store knows about one index.
+#[derive(Debug, Clone)]
+struct IndexInfo {
+    dimensions: usize,
+    metric: DistanceMetric,
+    /// Metadata indexes, loaded on the first upsert.
+    metadata_indexes: Option<HashMap<String, MetadataIndexType>>,
+}
+
+/// A [`VectorStore`] in Cloudflare Vectorize, for apps running outside Workers.
+///
+/// # Behaviour worth knowing
+///
+/// - **Mutations are asynchronous.** Vectorize acknowledges an upsert or delete with a
+///   mutation id and applies it a few seconds later. By default this store returns as soon
+///   as Vectorize accepted the mutation, so a query right after may not see it. With
+///   [`with_mutation_wait`](Self::with_mutation_wait) it polls the index `info` endpoint
+///   until `processedUpToMutation` reaches the mutation (or the timeout passes, which is a
+///   `timeout` error).
+/// - **Filters need metadata indexes**, created *before* the vectors are written. By
+///   default `upsert` creates a metadata index for every top-level string, number or
+///   boolean field it has not seen yet, up to Vectorize's limit of
+///   [`MAX_METADATA_INDEXES`] per index; further fields are stored but cannot be
+///   filtered on. Turn this off with
+///   [`without_auto_metadata_indexes`](Self::without_auto_metadata_indexes) and use
+///   [`create_metadata_index`](Self::create_metadata_index).
+/// - **Filters**: `Eq`, `In` and `And` translate to Vectorize's `$eq`, `$in` and implicit
+///   AND. Vectorize has no OR and no general NOT, so `Or` and `Not` fail with
+///   `unsupported`, as do: filtering one field twice in an `And`, field names with `.` or
+///   a leading `$` (`.` means nesting in Vectorize), values that are not strings, numbers
+///   or booleans, strings over 64 bytes (Vectorize only indexes their first 64 bytes, so
+///   equality could match other values) and an empty `In`.
+/// - **Scores**: Vectorize returns cosine similarity for `cosine`, the L2 distance for
+///   `euclidean` and the negated dot product for `dot-product`. The latter two are negated
+///   so that higher is more similar, as the trait requires.
+/// - **Limits**: `top_k` above [`MAX_TOP_K`] fails with `unsupported` (Vectorize caps
+///   queries that return metadata at 50); ids are 1 to 64 bytes; at most 1536 dimensions;
+///   an upsert of more than 5000 records is sent in several requests and is not atomic.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use krusta_cloudflare::{CloudflareClient, VectorizeStore};
+/// use krusta_core::connector::{DistanceMetric, VectorQuery, VectorRecord, VectorStore};
+///
+/// # async fn demo() -> krusta_core::Result<()> {
+/// let store = VectorizeStore::new(CloudflareClient::from_env()?)
+///     .with_mutation_wait(Duration::from_secs(60));
+/// store.create_index("docs", 3, DistanceMetric::Cosine).await?;
+/// let record = VectorRecord { id: "a".into(), vector: vec![1.0, 0.0, 0.0], metadata: Default::default() };
+/// store.upsert("docs", &[record]).await?;
+/// let query = VectorQuery { vector: vec![1.0, 0.0, 0.0], top_k: 5, filter: None };
+/// let matches = store.query("docs", &query).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct VectorizeStore {
+    client: CloudflareClient,
+    mutation_wait: Option<Duration>,
+    auto_metadata_indexes: bool,
+    indexes: Arc<Mutex<HashMap<String, IndexInfo>>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IndexConfig {
+    dimensions: usize,
+    metric: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct IndexResponse {
+    config: IndexConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MutationResponse {
+    mutation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InfoResponse {
+    #[serde(default)]
+    processed_up_to_mutation: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetadataIndexList {
+    #[serde(default)]
+    metadata_indexes: Vec<MetadataIndexEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetadataIndexEntry {
+    property_name: String,
+    index_type: MetadataIndexType,
+}
+
+#[derive(Debug, Deserialize)]
+struct QueryResponse {
+    #[serde(default)]
+    matches: Vec<RawMatch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMatch {
+    id: String,
+    score: f32,
+    #[serde(default)]
+    metadata: Option<Map<String, Value>>,
+}
+
+/// One line of the NDJSON upsert body.
+#[derive(Debug, Serialize)]
+struct NdjsonVector<'a> {
+    id: &'a str,
+    values: &'a [f32],
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    metadata: &'a Map<String, Value>,
+}
+
+fn metric_name(metric: DistanceMetric) -> &'static str {
+    match metric {
+        DistanceMetric::Cosine => "cosine",
+        DistanceMetric::Euclidean => "euclidean",
+        DistanceMetric::DotProduct => "dot-product",
+    }
+}
+
+fn parse_metric(name: &str) -> Result<DistanceMetric> {
+    match name {
+        "cosine" => Ok(DistanceMetric::Cosine),
+        "euclidean" => Ok(DistanceMetric::Euclidean),
+        "dot-product" => Ok(DistanceMetric::DotProduct),
+        other => Err(Error::backend(format!(
+            "unknown Vectorize metric `{other}`"
+        ))),
+    }
+}
+
+/// Turns a Vectorize score into the trait's "higher is more similar" score.
+pub(crate) fn trait_score(metric: DistanceMetric, raw: f32) -> f32 {
+    match metric {
+        DistanceMetric::Cosine => raw,
+        // Euclidean: the L2 distance, 0 for identical vectors, larger is further.
+        // Dot product: Vectorize returns the *negative* dot product (smaller is closer).
+        DistanceMetric::Euclidean | DistanceMetric::DotProduct => -raw,
+    }
+}
+
+/// Vectorize reports a missing index with an error rather than always with HTTP 404.
+fn vectorize_error(failure: ApiFailure) -> Error {
+    let message = failure.message();
+    let lower = message.to_lowercase();
+    if lower.contains("not_found")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+    {
+        return Error::new(ErrorCode::NotFound, format!("Vectorize: {message}"));
+    }
+    if lower.contains("already exists") || lower.contains("duplicate") {
+        return Error::conflict(format!("Vectorize: {message}"));
+    }
+    failure.into_error()
+}
+
+fn unsupported(why: &str) -> Error {
+    Error::unsupported(format!("Vectorize filters cannot express {why}"))
+}
+
+fn check_field(field: &str) -> Result<()> {
+    if field.is_empty() || field.contains('.') || field.starts_with('$') {
+        return Err(unsupported(&format!(
+            "field `{field}` (empty, contains `.` or starts with `$`)"
+        )));
+    }
+    Ok(())
+}
+
+fn check_value(value: &Value) -> Result<()> {
+    match value {
+        Value::String(s) if s.len() > MAX_FILTER_STRING_BYTES => Err(unsupported(
+            "strings over 64 bytes (only their first 64 bytes are indexed)",
+        )),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) => Ok(()),
+        Value::Null | Value::Array(_) | Value::Object(_) => {
+            Err(unsupported("null, array or object values"))
+        }
+    }
+}
+
+/// Translates a portable [`Filter`] to Vectorize's filter JSON, or fails with
+/// `unsupported` when Vectorize cannot express it exactly.
+pub(crate) fn translate_filter(filter: &Filter) -> Result<Map<String, Value>> {
+    let mut out = Map::new();
+    add_filter(filter, &mut out)?;
+    Ok(out)
+}
+
+fn add_filter(filter: &Filter, out: &mut Map<String, Value>) -> Result<()> {
+    let (field, condition) = match filter {
+        Filter::Eq { field, value } => {
+            check_value(value)?;
+            (field, json!({ "$eq": value }))
+        }
+        Filter::In { field, values } => {
+            if values.is_empty() {
+                return Err(unsupported("an empty `in`"));
+            }
+            values.iter().try_for_each(check_value)?;
+            (field, json!({ "$in": values }))
+        }
+        Filter::And { filters } => {
+            return filters.iter().try_for_each(|f| add_filter(f, out));
+        }
+        Filter::Or { .. } => return Err(unsupported("`or`")),
+        Filter::Not { .. } => return Err(unsupported("`not`")),
+        _ => return Err(unsupported("this filter operator")),
+    };
+    check_field(field)?;
+    if out.contains_key(field) {
+        return Err(unsupported(&format!("two conditions on field `{field}`")));
+    }
+    out.insert(field.clone(), condition);
+    Ok(())
+}
+
+fn check_dimensions(index: &str, expected: usize, vector: &[f32]) -> Result<()> {
+    if vector.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::invalid_input(format!(
+            "index `{index}` has {expected} dimensions, got a vector with {}",
+            vector.len()
+        )))
+    }
+}
+
+impl VectorizeStore {
+    /// A store over the Vectorize indexes of the client's account.
+    pub fn new(client: CloudflareClient) -> Self {
+        Self {
+            client,
+            mutation_wait: None,
+            auto_metadata_indexes: true,
+            indexes: Arc::default(),
+        }
+    }
+
+    /// After every upsert or delete, waits up to `timeout` until Vectorize has applied the
+    /// mutation, so that the next query sees it.
+    #[must_use]
+    pub fn with_mutation_wait(mut self, timeout: Duration) -> Self {
+        self.mutation_wait = Some(timeout);
+        self
+    }
+
+    /// Stops `upsert` from creating metadata indexes on its own.
+    #[must_use]
+    pub fn without_auto_metadata_indexes(mut self) -> Self {
+        self.auto_metadata_indexes = false;
+        self
+    }
+
+    fn cache(&self) -> Result<MutexGuard<'_, HashMap<String, IndexInfo>>> {
+        self.indexes
+            .lock()
+            .map_err(|_| Error::new(ErrorCode::Internal, "Vectorize cache lock poisoned"))
+    }
+
+    fn path(index: &str, rest: &str) -> String {
+        let index = crate::client::path_segment(index);
+        if rest.is_empty() {
+            format!("vectorize/v2/indexes/{index}")
+        } else {
+            format!("vectorize/v2/indexes/{index}/{rest}")
+        }
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let mut request = self.client.account_request(method, path);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        self.client.send_with(request, vectorize_error).await
+    }
+
+    /// Reads an index's settings from Vectorize (`not_found` if it does not exist).
+    async fn fetch_index(&self, index: &str) -> Result<IndexInfo> {
+        let response: IndexResponse = self.call(Method::GET, &Self::path(index, ""), None).await?;
+        Ok(IndexInfo {
+            dimensions: response.config.dimensions,
+            metric: parse_metric(&response.config.metric)?,
+            metadata_indexes: None,
+        })
+    }
+
+    /// The index's settings, from the cache or from Vectorize.
+    async fn index_info(&self, index: &str) -> Result<IndexInfo> {
+        if let Some(info) = self.cache()?.get(index) {
+            return Ok(info.clone());
+        }
+        let info = self.fetch_index(index).await?;
+        self.cache()?.insert(index.to_owned(), info.clone());
+        Ok(info)
+    }
+
+    /// Waits until Vectorize has processed `mutation_id` on `index`, polling the index
+    /// `info` endpoint. Fails with `timeout` after `timeout`.
+    ///
+    /// Vectorize only reports the *last* processed mutation, so if another writer's
+    /// mutation is processed right after this one, this can wait until the timeout.
+    pub async fn wait_for_mutation(
+        &self,
+        index: &str,
+        mutation_id: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let info: InfoResponse = self
+                .call(Method::GET, &Self::path(index, "info"), None)
+                .await?;
+            if info.processed_up_to_mutation.as_deref() == Some(mutation_id) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "Vectorize mutation `{mutation_id}` on `{index}` not processed in {timeout:?}"
+                    ),
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn after_mutation(&self, index: &str, mutation: &MutationResponse) -> Result<()> {
+        match self.mutation_wait {
+            Some(timeout) => {
+                self.wait_for_mutation(index, &mutation.mutation_id, timeout)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Creates a metadata index on `property`, so filters can use it. Only vectors written
+    /// afterwards are indexed.
+    pub async fn create_metadata_index(
+        &self,
+        index: &str,
+        property: &str,
+        index_type: MetadataIndexType,
+    ) -> Result<()> {
+        let mutation: MutationResponse = self
+            .call(
+                Method::POST,
+                &Self::path(index, "metadata_index/create"),
+                Some(json!({ "propertyName": property, "indexType": index_type })),
+            )
+            .await?;
+        self.after_mutation(index, &mutation).await?;
+        if let Some(info) = self.cache()?.get_mut(index)
+            && let Some(known) = info.metadata_indexes.as_mut()
+        {
+            known.insert(property.to_owned(), index_type);
+        }
+        Ok(())
+    }
+
+    /// Creates metadata indexes for new scalar fields of `records`, within the limit.
+    async fn ensure_metadata_indexes(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+        let cached = self.index_info(index).await?.metadata_indexes;
+        let mut known = if let Some(known) = cached {
+            known
+        } else {
+            let list: MetadataIndexList = self
+                .call(Method::GET, &Self::path(index, "metadata_index/list"), None)
+                .await?;
+            list.metadata_indexes
+                .into_iter()
+                .map(|entry| (entry.property_name, entry.index_type))
+                .collect()
+        };
+        let mut wanted: Vec<(String, MetadataIndexType)> = Vec::new();
+        for (field, value) in records.iter().flat_map(|r| &r.metadata) {
+            let Some(kind) = MetadataIndexType::of(value) else {
+                continue;
+            };
+            let usable = !field.is_empty() && !field.contains('.') && !field.starts_with('$');
+            if usable
+                && !known.contains_key(field)
+                && !wanted.iter().any(|(f, _)| f == field)
+                && known.len() + wanted.len() < MAX_METADATA_INDEXES
+            {
+                wanted.push((field.clone(), kind));
+            }
+        }
+        for (field, kind) in wanted {
+            let mutation: MutationResponse = self
+                .call(
+                    Method::POST,
+                    &Self::path(index, "metadata_index/create"),
+                    Some(json!({ "propertyName": field, "indexType": kind })),
+                )
+                .await?;
+            // Vectors only land in a metadata index created before them, so wait even
+            // when the store does not wait for ordinary mutations.
+            let timeout = self.mutation_wait.unwrap_or(Duration::from_secs(30));
+            self.wait_for_mutation(index, &mutation.mutation_id, timeout)
+                .await?;
+            known.insert(field, kind);
+        }
+        if let Some(info) = self.cache()?.get_mut(index) {
+            info.metadata_indexes = Some(known);
+        }
+        Ok(())
+    }
+}
+
+/// Builds the NDJSON body of an upsert.
+fn ndjson(records: &[VectorRecord]) -> Result<String> {
+    records.iter().try_fold(String::new(), |mut body, record| {
+        let line = serde_json::to_string(&NdjsonVector {
+            id: &record.id,
+            values: &record.vector,
+            metadata: &record.metadata,
+        })
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("cannot serialize vector: {err}"),
+            )
+        })?;
+        body.push_str(&line);
+        body.push('\n');
+        Ok(body)
+    })
+}
+
+/// Converts Vectorize matches to trait matches, best first.
+fn to_matches(metric: DistanceMetric, raw: Vec<RawMatch>) -> Vec<VectorMatch> {
+    let mut matches: Vec<VectorMatch> = raw
+        .into_iter()
+        .map(|m| VectorMatch {
+            id: m.id,
+            score: trait_score(metric, m.score),
+            metadata: m.metadata.unwrap_or_default(),
+        })
+        .collect();
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    matches
+}
+
+#[async_trait]
+impl VectorStore for VectorizeStore {
+    async fn create_index(
+        &self,
+        index: &str,
+        dimensions: usize,
+        metric: DistanceMetric,
+    ) -> Result<()> {
+        let compare = |info: IndexInfo| {
+            if info.dimensions == dimensions && info.metric == metric {
+                Ok(info)
+            } else {
+                Err(Error::conflict(format!(
+                    "index `{index}` exists with {} dimensions and {:?}",
+                    info.dimensions, info.metric
+                )))
+            }
+        };
+        let info = match self.fetch_index(index).await {
+            Ok(existing) => compare(existing)?,
+            Err(err) if err.code() == ErrorCode::NotFound => {
+                let body = json!({
+                    "name": index,
+                    "config": { "dimensions": dimensions, "metric": metric_name(metric) },
+                });
+                let created: Result<Value> = self
+                    .call(Method::POST, "vectorize/v2/indexes", Some(body))
+                    .await;
+                match created {
+                    Ok(_) => IndexInfo {
+                        dimensions,
+                        metric,
+                        metadata_indexes: Some(HashMap::new()),
+                    },
+                    // Someone else created it in between: compare with theirs.
+                    Err(err) if err.code() == ErrorCode::Conflict => {
+                        compare(self.fetch_index(index).await?)?
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        self.cache()?.insert(index.to_owned(), info);
+        Ok(())
+    }
+
+    async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+        let info = self.index_info(index).await?;
+        for record in records {
+            check_dimensions(index, info.dimensions, &record.vector)?;
+            if record.id.is_empty() || record.id.len() > MAX_ID_BYTES {
+                return Err(Error::invalid_input(format!(
+                    "Vectorize ids have 1 to {MAX_ID_BYTES} bytes, got `{}`",
+                    record.id
+                )));
+            }
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        if self.auto_metadata_indexes {
+            self.ensure_metadata_indexes(index, records).await?;
+        }
+        for chunk in records.chunks(UPSERT_CHUNK) {
+            let request = self
+                .client
+                .account_request(Method::POST, &Self::path(index, "upsert"))
+                .header(CONTENT_TYPE, "application/x-ndjson")
+                .body(ndjson(chunk)?);
+            let mutation: MutationResponse =
+                self.client.send_with(request, vectorize_error).await?;
+            self.after_mutation(index, &mutation).await?;
+        }
+        Ok(())
+    }
+
+    async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
+        let info = self.index_info(index).await?;
+        check_dimensions(index, info.dimensions, &query.vector)?;
+        if query.top_k > MAX_TOP_K {
+            return Err(Error::unsupported(format!(
+                "Vectorize returns at most {MAX_TOP_K} matches with metadata, asked for {}",
+                query.top_k
+            )));
+        }
+        let filter = query.filter.as_ref().map(translate_filter).transpose()?;
+        if query.top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut body = json!({
+            "vector": query.vector,
+            "topK": query.top_k,
+            "returnValues": false,
+            "returnMetadata": "all",
+        });
+        if let (Some(filter), Some(object)) = (filter, body.as_object_mut()) {
+            object.insert("filter".to_owned(), Value::Object(filter));
+        }
+        let response: QueryResponse = self
+            .call(Method::POST, &Self::path(index, "query"), Some(body))
+            .await?;
+        let mut matches = to_matches(info.metric, response.matches);
+        matches.truncate(query.top_k as usize);
+        Ok(matches)
+    }
+
+    async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
+        self.index_info(index).await?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mutation: MutationResponse = self
+            .call(
+                Method::POST,
+                &Self::path(index, "delete_by_ids"),
+                Some(json!({ "ids": ids })),
+            )
+            .await?;
+        self.after_mutation(index, &mutation).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    fn eq(field: &str, value: Value) -> Filter {
+        Filter::Eq {
+            field: field.into(),
+            value,
+        }
+    }
+
+    #[test]
+    fn translates_eq_in_and() {
+        let filter = Filter::And {
+            filters: vec![
+                eq("tier", json!(1)),
+                Filter::In {
+                    field: "lang".into(),
+                    values: vec![json!("en"), json!("es")],
+                },
+                Filter::And {
+                    filters: vec![eq("ok", json!(true))],
+                },
+            ],
+        };
+        assert_eq!(
+            Value::Object(translate_filter(&filter).unwrap()),
+            json!({
+                "tier": { "$eq": 1 },
+                "lang": { "$in": ["en", "es"] },
+                "ok": { "$eq": true },
+            })
+        );
+        assert_eq!(
+            Value::Object(translate_filter(&Filter::And { filters: vec![] }).unwrap()),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn refuses_what_vectorize_cannot_express() {
+        let cases = [
+            Filter::Or {
+                filters: vec![eq("a", json!(1)), eq("b", json!(2))],
+            },
+            Filter::Not {
+                filter: Box::new(eq("a", json!(1))),
+            },
+            Filter::And {
+                filters: vec![eq("a", json!(1)), eq("a", json!(2))],
+            },
+            eq("a.b", json!(1)),
+            eq("$a", json!(1)),
+            eq("a", json!(null)),
+            eq("a", json!([1])),
+            eq("a", json!({ "x": 1 })),
+            eq("a", json!("x".repeat(65))),
+            Filter::In {
+                field: "a".into(),
+                values: vec![],
+            },
+            Filter::In {
+                field: "a".into(),
+                values: vec![json!(1), json!({})],
+            },
+        ];
+        for filter in cases {
+            let err = translate_filter(&filter).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Unsupported, "{filter:?}");
+        }
+    }
+
+    #[test]
+    fn scores_are_higher_for_more_similar() {
+        assert!((trait_score(DistanceMetric::Cosine, 0.9) - 0.9).abs() < f32::EPSILON);
+        // Euclidean: distance 0.5 is closer than 2.0.
+        assert!(
+            trait_score(DistanceMetric::Euclidean, 0.5)
+                > trait_score(DistanceMetric::Euclidean, 2.0)
+        );
+        // Dot product: Vectorize says -1000 is more similar than -500.
+        assert!(
+            trait_score(DistanceMetric::DotProduct, -1000.0)
+                > trait_score(DistanceMetric::DotProduct, -500.0)
+        );
+    }
+
+    #[test]
+    fn query_response_maps_to_matches() {
+        // Shape of `result` from POST .../query (Cloudflare API reference).
+        let fixture = json!({
+            "count": 2,
+            "matches": [
+                { "id": "far", "score": 3.0, "metadata": { "lang": "en" } },
+                { "id": "near", "score": 0.0, "namespace": null }
+            ]
+        });
+        let response: QueryResponse = serde_json::from_value(fixture).unwrap();
+        let matches = to_matches(DistanceMetric::Euclidean, response.matches);
+        let ids: Vec<_> = matches.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["near", "far"]);
+        assert!(matches[0].score.abs() < f32::EPSILON);
+        assert!((matches[1].score + 3.0).abs() < f32::EPSILON);
+        assert_eq!(matches[1].metadata.get("lang"), Some(&json!("en")));
+    }
+
+    #[test]
+    fn index_info_and_mutation_fixtures_parse() {
+        let index: IndexResponse = serde_json::from_value(json!({
+            "name": "docs", "description": "", "created_on": "2024-01-01T00:00:00Z",
+            "modified_on": "2024-01-01T00:00:00Z",
+            "config": { "dimensions": 768, "metric": "dot-product" }
+        }))
+        .unwrap();
+        assert_eq!(index.config.dimensions, 768);
+        assert_eq!(
+            parse_metric(&index.config.metric).unwrap(),
+            DistanceMetric::DotProduct
+        );
+
+        let info: InfoResponse = serde_json::from_value(json!({
+            "dimensions": 768, "vectorCount": 10,
+            "processedUpToDatetime": "2024-01-01T00:00:00Z",
+            "processedUpToMutation": "182bd5e5-6e1a-4fe4-a799-aa6d9a6ab26e"
+        }))
+        .unwrap();
+        assert_eq!(
+            info.processed_up_to_mutation.as_deref(),
+            Some("182bd5e5-6e1a-4fe4-a799-aa6d9a6ab26e")
+        );
+        let mutation: MutationResponse =
+            serde_json::from_value(json!({ "mutationId": "m-1" })).unwrap();
+        assert_eq!(mutation.mutation_id, "m-1");
+        let list: MetadataIndexList = serde_json::from_value(json!({
+            "metadataIndexes": [{ "propertyName": "lang", "indexType": "string" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            list.metadata_indexes[0].index_type,
+            MetadataIndexType::String
+        );
+    }
+
+    #[test]
+    fn ndjson_has_one_vector_per_line() {
+        let mut metadata = Map::new();
+        metadata.insert("lang".into(), json!("pt"));
+        let records = [
+            VectorRecord {
+                id: "a".into(),
+                vector: vec![1.0, 0.5],
+                metadata,
+            },
+            VectorRecord {
+                id: "b".into(),
+                vector: vec![0.0, 1.0],
+                metadata: Map::new(),
+            },
+        ];
+        let body = ndjson(&records).unwrap();
+        let lines: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                json!({ "id": "a", "values": [1.0, 0.5], "metadata": { "lang": "pt" } }),
+                json!({ "id": "b", "values": [0.0, 1.0] }),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_index_errors_become_not_found() {
+        let failure = |status: u16, message: &str| ApiFailure {
+            status: StatusCode::from_u16(status).unwrap(),
+            errors: vec![crate::client::ApiError {
+                code: 3000,
+                message: message.into(),
+            }],
+        };
+        let err = vectorize_error(failure(400, "vectorize.index.not_found"));
+        assert_eq!(err.code(), ErrorCode::NotFound);
+        let err = vectorize_error(failure(409, "vectorize.index.duplicate_name"));
+        assert_eq!(err.code(), ErrorCode::Conflict);
+        assert_eq!(
+            vectorize_error(failure(403, "nope")).code(),
+            ErrorCode::Unauthorized
+        );
+    }
+}

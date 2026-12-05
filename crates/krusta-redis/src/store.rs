@@ -1,0 +1,407 @@
+//! [`ThreadStore`] and [`RunStore`] on Redis.
+
+use std::sync::LazyLock;
+
+use async_trait::async_trait;
+use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::message::Message;
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::Run;
+use krusta_core::{Error, Result};
+use redis::aio::ConnectionManager;
+use redis::{AsyncCommands, RedisResult, Script};
+
+/// Default key prefix of [`RedisStore`].
+const DEFAULT_PREFIX: &str = "krusta:";
+
+/// Inserts a thread unless its id exists, and indexes it under its resource.
+///
+/// KEYS: thread, resource index. ARGV: thread JSON, index member. Returns 1 or 0.
+static CREATE_THREAD: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+if redis.call('SET', KEYS[1], ARGV[1], 'NX') then
+  redis.call('ZADD', KEYS[2], 0, ARGV[2])
+  return 1
+end
+return 0
+",
+    )
+});
+
+/// Appends every message, or none if the thread does not exist.
+///
+/// KEYS: thread, messages. ARGV: message JSONs. Returns 1, or 0 for a missing thread.
+static APPEND_MESSAGES: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+for i = 1, #ARGV, 1000 do
+  redis.call('RPUSH', KEYS[2], unpack(ARGV, i, math.min(i + 999, #ARGV)))
+end
+return 1
+",
+    )
+});
+
+/// Appends a checkpoint only if its seq is the current number of checkpoints.
+///
+/// KEYS: checkpoints. ARGV: seq, checkpoint JSON. Returns -1 on success, otherwise the
+/// expected seq.
+static PUT_CHECKPOINT: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local expected = redis.call('LLEN', KEYS[1])
+if tonumber(ARGV[1]) ~= expected then
+  return expected
+end
+redis.call('RPUSH', KEYS[1], ARGV[2])
+return -1
+",
+    )
+});
+
+/// A [`Store`](krusta_core::connector::Store) on Redis: threads, messages, runs and
+/// checkpoints.
+///
+/// Key layout, under the store prefix `P` (default `krusta:`):
+///
+/// | Key | Type | Holds |
+/// |---|---|---|
+/// | `P thread:<thread_id>` | string | the thread, as JSON |
+/// | `P messages:<thread_id>` | list | the thread's messages, as JSON, oldest first |
+/// | `P threads:<resource_id>` | sorted set | index of the resource's threads (see below) |
+/// | `P run:<run_id>` | string | the run, as JSON |
+/// | `P checkpoints:<run_id>` | list | the run's checkpoints, as JSON; index = `seq` |
+///
+/// The thread index holds every member with score 0 and sorts by member
+/// (lexicographically): a member is `<order>:<thread_id>`, where `<order>` is
+/// `created_at` mapped to 16 hex digits so that a *newer* thread sorts *first*. Ties on
+/// `created_at` are broken by thread id, ascending, exactly like the in-memory reference.
+/// Sorting by member instead of by score also keeps the full `i64` precision of
+/// timestamps, which a floating point score would lose.
+///
+/// Cursors are opaque. For threads a cursor points after the last returned thread, so
+/// pages stay consistent when threads are created meanwhile; for messages it is an
+/// offset, which is stable because messages are only appended.
+#[derive(Clone)]
+pub struct RedisStore {
+    conn: ConnectionManager,
+    prefix: String,
+}
+
+impl RedisStore {
+    /// A store on an existing connection.
+    pub fn new(conn: ConnectionManager) -> Self {
+        Self {
+            conn,
+            prefix: DEFAULT_PREFIX.to_owned(),
+        }
+    }
+
+    /// Connects to `url` (see [`crate::connect`]).
+    pub async fn connect(url: &str) -> Result<Self> {
+        Ok(Self::new(crate::connect(url).await?))
+    }
+
+    /// Replaces the key prefix (default `krusta:`).
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
+    }
+
+    fn key(&self, kind: &str, id: &str) -> String {
+        format!("{}{kind}:{id}", self.prefix)
+    }
+
+    fn thread_key(&self, id: &ThreadId) -> String {
+        self.key("thread", id.as_str())
+    }
+
+    fn messages_key(&self, id: &ThreadId) -> String {
+        self.key("messages", id.as_str())
+    }
+
+    fn index_key(&self, resource: &ResourceId) -> String {
+        self.key("threads", resource.as_str())
+    }
+}
+
+/// The member of `thread` in its resource index: newest first, then by id.
+fn index_member(thread: &Thread) -> String {
+    // Map i64 to u64 keeping the order (flip the sign bit), then invert it so that a
+    // larger `created_at` gives a smaller member.
+    let ordered = u64::from_ne_bytes(thread.created_at.as_millis().to_ne_bytes()) ^ (1 << 63);
+    format!("{:016x}:{}", !ordered, thread.id)
+}
+
+/// Checks that a thread cursor looks like an index member.
+fn check_thread_cursor(cursor: &str) -> Result<()> {
+    let valid = cursor.len() > 17
+        && cursor.as_bytes().get(16) == Some(&b':')
+        && cursor
+            .get(..16)
+            .is_some_and(|order| order.bytes().all(|b| b.is_ascii_hexdigit()));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::invalid_input("invalid cursor"))
+    }
+}
+
+/// Reads a message offset cursor.
+fn parse_offset(cursor: Option<&str>) -> Result<usize> {
+    cursor.map_or(Ok(0), |cursor| {
+        cursor
+            .parse()
+            .map_err(|_| Error::invalid_input("invalid cursor"))
+    })
+}
+
+fn to_isize(n: usize) -> Result<isize> {
+    isize::try_from(n).map_err(|_| Error::invalid_input("cursor out of range"))
+}
+
+#[async_trait]
+impl ThreadStore for RedisStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        let json = serde_json::to_string(thread)?;
+        let mut conn = self.conn.clone();
+        let created: i64 = CREATE_THREAD
+            .key(self.thread_key(&thread.id))
+            .key(self.index_key(&thread.resource_id))
+            .arg(json)
+            .arg(index_member(thread))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(Error::backend)?;
+        if created == 1 {
+            Ok(())
+        } else {
+            Err(Error::conflict(format!(
+                "thread `{}` already exists",
+                thread.id
+            )))
+        }
+    }
+
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        let mut conn = self.conn.clone();
+        let json: Option<String> = conn
+            .get(self.thread_key(id))
+            .await
+            .map_err(Error::backend)?;
+        json.map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(Error::from)
+    }
+
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        let start = match &page.cursor {
+            Some(cursor) => {
+                check_thread_cursor(cursor)?;
+                format!("({cursor}")
+            }
+            None => "-".to_owned(),
+        };
+        let limit = page.effective_limit();
+        let mut conn = self.conn.clone();
+        let mut members: Vec<String> = redis::cmd("ZRANGE")
+            .arg(self.index_key(resource))
+            .arg(start)
+            .arg("+")
+            .arg("BYLEX")
+            .arg("LIMIT")
+            .arg(0)
+            .arg(limit + 1)
+            .query_async(&mut conn)
+            .await
+            .map_err(Error::backend)?;
+        let next_cursor = if members.len() > limit {
+            members.truncate(limit);
+            members.last().cloned()
+        } else {
+            None
+        };
+        let keys: Vec<String> = members
+            .iter()
+            .filter_map(|member| member.get(17..))
+            .map(|id| self.key("thread", id))
+            .collect();
+        let items = if keys.is_empty() {
+            Vec::new()
+        } else {
+            let found: Vec<Option<String>> = redis::cmd("MGET")
+                .arg(&keys)
+                .query_async(&mut conn)
+                .await
+                .map_err(Error::backend)?;
+            // A thread deleted between ZRANGE and MGET is skipped.
+            found
+                .into_iter()
+                .flatten()
+                .map(|json| serde_json::from_str(&json))
+                .collect::<serde_json::Result<Vec<Thread>>>()?
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        let thread = self.get_thread(id).await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .del(self.thread_key(id))
+            .ignore()
+            .del(self.messages_key(id))
+            .ignore();
+        if let Some(thread) = &thread {
+            pipe.zrem(self.index_key(&thread.resource_id), index_member(thread))
+                .ignore();
+        }
+        let mut conn = self.conn.clone();
+        let result: RedisResult<()> = pipe.query_async(&mut conn).await;
+        result.map_err(Error::backend)
+    }
+
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        let jsons = messages
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<serde_json::Result<Vec<String>>>()?;
+        let mut conn = self.conn.clone();
+        let appended: i64 = APPEND_MESSAGES
+            .key(self.thread_key(thread))
+            .key(self.messages_key(thread))
+            .arg(jsons)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(Error::backend)?;
+        if appended == 1 {
+            Ok(())
+        } else {
+            Err(Error::not_found("thread", thread))
+        }
+    }
+
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        let start = parse_offset(page.cursor.as_deref())?;
+        let limit = page.effective_limit();
+        let mut conn = self.conn.clone();
+        // One extra item tells whether there is a next page.
+        let mut jsons: Vec<String> = conn
+            .lrange(
+                self.messages_key(thread),
+                to_isize(start)?,
+                to_isize(start.saturating_add(limit))?,
+            )
+            .await
+            .map_err(Error::backend)?;
+        let next_cursor = (jsons.len() > limit).then(|| (start + limit).to_string());
+        jsons.truncate(limit);
+        let items = jsons
+            .iter()
+            .map(|json| serde_json::from_str(json))
+            .collect::<serde_json::Result<Vec<Message>>>()?;
+        Ok(Page { items, next_cursor })
+    }
+}
+
+#[async_trait]
+impl RunStore for RedisStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        let json = serde_json::to_string(run)?;
+        let mut conn = self.conn.clone();
+        let result: RedisResult<()> = conn.set(self.key("run", run.id.as_str()), json).await;
+        result.map_err(Error::backend)
+    }
+
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        let mut conn = self.conn.clone();
+        let json: Option<String> = conn
+            .get(self.key("run", id.as_str()))
+            .await
+            .map_err(Error::backend)?;
+        json.map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(Error::from)
+    }
+
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let json = serde_json::to_string(checkpoint)?;
+        let mut conn = self.conn.clone();
+        let expected: i64 = PUT_CHECKPOINT
+            .key(self.key("checkpoints", checkpoint.run_id.as_str()))
+            .arg(checkpoint.seq)
+            .arg(json)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(Error::backend)?;
+        if expected < 0 {
+            Ok(())
+        } else {
+            Err(Error::conflict(format!(
+                "checkpoint seq {} for run `{}`, expected {expected}",
+                checkpoint.seq, checkpoint.run_id
+            )))
+        }
+    }
+
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        let mut conn = self.conn.clone();
+        let json: Option<String> = conn
+            .lindex(self.key("checkpoints", run.as_str()), -1)
+            .await
+            .map_err(Error::backend)?;
+        json.map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(Error::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krusta_core::time::Timestamp;
+
+    use super::*;
+
+    fn thread(millis: i64, id: &str) -> Thread {
+        let mut thread = Thread::new(ResourceId::try_from("r").unwrap());
+        thread.id = ThreadId::try_from(id).unwrap();
+        thread.created_at = Timestamp(millis);
+        thread
+    }
+
+    #[test]
+    fn index_members_sort_newest_first_then_by_id() {
+        let threads = [
+            thread(i64::MAX, "a"),
+            thread(5, "a"),
+            thread(5, "b"),
+            thread(0, "a"),
+            thread(-1, "a"),
+            thread(i64::MIN, "a"),
+        ];
+        let members: Vec<String> = threads.iter().map(index_member).collect();
+        let mut sorted = members.clone();
+        sorted.sort();
+        assert_eq!(members, sorted);
+        for member in &members {
+            check_thread_cursor(member).unwrap();
+        }
+    }
+
+    #[test]
+    fn bad_cursors_are_invalid_input() {
+        assert!(check_thread_cursor("nope").is_err());
+        assert!(parse_offset(Some("x")).is_err());
+        assert_eq!(parse_offset(None).unwrap(), 0);
+    }
+}
