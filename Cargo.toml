@@ -14,6 +14,7 @@ authors = ["Krusta contributors"]
 
 [workspace.dependencies]
 krusta-core = { path = "crates/krusta-core", version = "0.0.0", default-features = false }
+krusta-model-rig = { path = "crates/krusta-model-rig", version = "0.0.0" }
 krusta-testkit = { path = "crates/krusta-testkit", version = "0.0.0" }
 
 async-trait = "0.1"

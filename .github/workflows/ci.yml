@@ -48,4 +48,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85
       - uses: Swatinem/rust-cache@v2
       # `+1.85` overrides rust-toolchain.toml, which pins stable for development.
-      - run: cargo +1.85 check --workspace --all-features --all-targets
+      # krusta-model-rig (and the `rig` feature of `krusta`) need Rust 1.97.1 because of
+      # rig-core; the quality job on stable covers them. Everything else keeps 1.85.
+      - run: cargo +1.85 check -p krusta-core -p krusta-testkit -p krusta -p xtask --all-targets --features krusta-core/memory,krusta/memory

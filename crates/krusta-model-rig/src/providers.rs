@@ -1,0 +1,228 @@
+//! Constructors for the providers Rig speaks natively: Anthropic, OpenAI, Gemini and Ollama.
+//!
+//! Every provider has the same two constructors, each returning a [`RigModel`]:
+//!
+//! | Provider | Explicit | From the environment | `gen_ai.provider.name` |
+//! |---|---|---|---|
+//! | Anthropic | [`anthropic`]`(api_key, model)` | [`anthropic_from_env`]`(model)` | `anthropic` |
+//! | OpenAI | [`openai`]`(api_key, model)` | [`openai_from_env`]`(model)` | `openai` |
+//! | Gemini (Google AI Studio) | [`gemini`]`(api_key, model)` | [`gemini_from_env`]`(model)` | `gcp.gemini` |
+//! | Ollama | [`ollama`]`(base_url, model)` | [`ollama_from_env`]`(model)` | `ollama` |
+//!
+//! Requests go through a shared HTTP client (reqwest with rustls), built once per process.
+//! API keys are kept in Rig's redacted secret type: they never appear in `Debug` output or
+//! errors.
+//!
+//! ```no_run
+//! use krusta_core::connector::{ModelProvider, ModelRequest, ModelSettings};
+//! use krusta_core::message::Message;
+//! use krusta_model_rig::providers;
+//!
+//! # async fn run() -> krusta_core::Result<()> {
+//! let model = providers::anthropic_from_env("claude-sonnet-4-6")?;
+//! let request = ModelRequest {
+//!     system: Some("Answer in one word.".into()),
+//!     messages: vec![Message::user("Capital of Pernambuco?")],
+//!     tools: vec![],
+//!     output_schema: None,
+//!     settings: ModelSettings::default(),
+//! };
+//! let response = model.generate(&request).await?;
+//! println!("{}", response.message.text());
+//! # Ok(())
+//! # }
+//! ```
+
+use krusta_core::connector::ModelInfo;
+use krusta_core::{Error, Result};
+use rig_core::client::env::EnvError;
+use rig_core::providers::anthropic::{Anthropic, AnthropicConfig};
+use rig_core::providers::gemini::{Gemini, GeminiConfig};
+use rig_core::providers::ollama::{Ollama, OllamaConfig};
+use rig_core::providers::openai::{OpenAI, OpenAIConfig};
+
+use crate::RigModel;
+
+/// `gen_ai.provider.name` of Anthropic's own API.
+pub const ANTHROPIC: &str = "anthropic";
+/// `gen_ai.provider.name` of OpenAI's own API.
+pub const OPENAI: &str = "openai";
+/// `gen_ai.provider.name` of Google's Gemini API (AI Studio, `generativelanguage.googleapis.com`).
+pub const GEMINI: &str = "gcp.gemini";
+/// `gen_ai.provider.name` used for Ollama. OpenTelemetry lists no well-known value for
+/// Ollama; this is the custom value its convention suggests (the product name, lowercase).
+pub const OLLAMA: &str = "ollama";
+
+/// Anthropic's Messages API with `api_key`.
+///
+/// Fails with `invalid_input` when `api_key` or `model` is empty.
+pub fn anthropic(api_key: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
+    let api_key = non_empty("Anthropic API key", api_key.into())?;
+    anthropic_on(&AnthropicConfig::new(api_key).client(), model.into())
+}
+
+/// Anthropic's Messages API configured from the environment: `ANTHROPIC_API_KEY`
+/// (required) and `ANTHROPIC_BASE_URL` (optional, for a proxy or gateway).
+///
+/// Fails with `invalid_input` when the key is missing or `model` is empty.
+pub fn anthropic_from_env(model: impl Into<String>) -> Result<RigModel> {
+    let config = AnthropicConfig::from_env().map_err(env_error)?;
+    anthropic_on(&config.client(), model.into())
+}
+
+pub(crate) fn anthropic_on(client: &Anthropic, model: String) -> Result<RigModel> {
+    let model = non_empty("model id", model)?;
+    let info = info(ANTHROPIC, &model);
+    Ok(RigModel::new(client.completion(model), info))
+}
+
+/// OpenAI with `api_key`, on the API Rig picks for OpenAI (the Responses API).
+///
+/// The Responses API has no stop sequences: a request with `settings.stop` fails with
+/// `unsupported`.
+///
+/// Fails with `invalid_input` when `api_key` or `model` is empty.
+pub fn openai(api_key: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
+    let api_key = non_empty("OpenAI API key", api_key.into())?;
+    openai_on(&OpenAIConfig::new(api_key).client(), model.into())
+}
+
+/// OpenAI configured from the environment: `OPENAI_API_KEY` (required) and
+/// `OPENAI_BASE_URL` (optional).
+///
+/// Fails with `invalid_input` when the key is missing or `model` is empty.
+pub fn openai_from_env(model: impl Into<String>) -> Result<RigModel> {
+    let config = OpenAIConfig::from_env().map_err(env_error)?;
+    openai_on(&config.client(), model.into())
+}
+
+pub(crate) fn openai_on(client: &OpenAI, model: String) -> Result<RigModel> {
+    let model = non_empty("model id", model)?;
+    let info = info(OPENAI, &model);
+    Ok(RigModel::new(client.completion(model), info))
+}
+
+/// Google's Gemini API (`generateContent`) with `api_key`.
+///
+/// Fails with `invalid_input` when `api_key` or `model` is empty.
+pub fn gemini(api_key: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
+    let api_key = non_empty("Gemini API key", api_key.into())?;
+    gemini_on(&GeminiConfig::new(api_key).client(), model.into())
+}
+
+/// Google's Gemini API configured from the environment: `GEMINI_API_KEY` (required).
+///
+/// Fails with `invalid_input` when the key is missing or `model` is empty.
+pub fn gemini_from_env(model: impl Into<String>) -> Result<RigModel> {
+    let config = GeminiConfig::from_env().map_err(env_error)?;
+    gemini_on(&config.client(), model.into())
+}
+
+pub(crate) fn gemini_on(client: &Gemini, model: String) -> Result<RigModel> {
+    let model = non_empty("model id", model)?;
+    let info = info(GEMINI, &model);
+    Ok(RigModel::new(client.completion(model), info))
+}
+
+/// The Ollama daemon at `base_url` (for example `http://localhost:11434`), through its
+/// OpenAI-compatible chat API, without credentials.
+///
+/// Fails with `invalid_input` when `base_url` or `model` is empty.
+pub fn ollama(base_url: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
+    let base_url = non_empty("Ollama base URL", base_url.into())?;
+    ollama_on(
+        &OllamaConfig::new().with_base_url(base_url).client(),
+        model.into(),
+    )
+}
+
+/// The Ollama daemon configured from the environment: `OLLAMA_API_BASE_URL` (optional,
+/// defaults to `http://localhost:11434`) and `OLLAMA_API_KEY` (optional bearer token for a
+/// proxied daemon).
+///
+/// Fails with `invalid_input` when a variable is set but not valid Unicode, or `model` is
+/// empty.
+pub fn ollama_from_env(model: impl Into<String>) -> Result<RigModel> {
+    let config = OllamaConfig::from_env().map_err(env_error)?;
+    ollama_on(&config.client(), model.into())
+}
+
+pub(crate) fn ollama_on(client: &Ollama, model: String) -> Result<RigModel> {
+    let model = non_empty("model id", model)?;
+    let info = info(OLLAMA, &model);
+    Ok(RigModel::new(client.completion(model), info))
+}
+
+fn info(provider: &str, model: &str) -> ModelInfo {
+    ModelInfo {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+    }
+}
+
+/// `value`, or `invalid_input` naming `what` when it is blank. The value itself is never
+/// put in the error, since it may be a secret.
+fn non_empty(what: &str, value: String) -> Result<String> {
+    if value.trim().is_empty() {
+        Err(Error::invalid_input(format!("{what} must not be empty")))
+    } else {
+        Ok(value)
+    }
+}
+
+/// Rig's environment errors name the variable, never its value.
+fn env_error(err: EnvError) -> Error {
+    Error::invalid_input(err.to_string()).with_source(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::ErrorCode;
+    use krusta_core::connector::ModelProvider;
+
+    #[test]
+    fn constructors_report_otel_provider_names() {
+        let cases = [
+            (anthropic("k", "claude-sonnet-4-6"), "anthropic"),
+            (openai("k", "gpt-5.2"), "openai"),
+            (gemini("k", "gemini-2.5-flash"), "gcp.gemini"),
+            (ollama("http://localhost:11434", "qwen3"), "ollama"),
+        ];
+        for (model, provider) in cases {
+            let info = model.unwrap().info();
+            assert_eq!(info.provider, provider);
+            assert_ne!(info.model, "");
+        }
+    }
+
+    #[test]
+    fn empty_key_or_model_is_invalid_input() {
+        for result in [
+            anthropic("", "m"),
+            anthropic("k", " "),
+            openai("", "m"),
+            gemini("k", ""),
+            ollama("", "m"),
+        ] {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_api_key() {
+        let model = anthropic("sk-secret-value", "claude-sonnet-4-6").unwrap();
+        let debug = format!("{model:?}");
+        assert!(!debug.contains("sk-secret-value"), "{debug}");
+    }
+
+    #[test]
+    fn env_errors_name_the_variable_not_the_value() {
+        let err = env_error(EnvError::Variable {
+            name: "ANTHROPIC_API_KEY",
+            source: std::env::VarError::NotPresent,
+        });
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(err.message().contains("ANTHROPIC_API_KEY"));
+    }
+}
