@@ -1,0 +1,275 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ErrorBody": {
+      "description": "Error as it travels on the wire (HTTP response bodies, `error` events).",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "Stable error code."
+        },
+        "message": {
+          "description": "Human-readable message. Not stable: do not parse it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "Stable, machine-readable error code.\n\nSerialized in `snake_case` (for example `\"not_found\"`) and part of the wire contract:\nadding a variant is a minor change, renaming or removing one is breaking.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Input failed validation. Nothing was changed.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "The referenced entity does not exist.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "The operation conflicts with the current state (for example an invalid run transition).",
+          "type": "string"
+        },
+        {
+          "const": "unauthorized",
+          "description": "The caller is not authenticated or not allowed to do this.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "The operation did not finish in time.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operation was cancelled by the caller.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "A rate limit or quota was hit. Retrying later may succeed.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "The model provider failed or returned something unusable.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "A tool failed while running.",
+          "type": "string"
+        },
+        {
+          "const": "backend",
+          "description": "A connector backend (store, cache, queue, ...) failed.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported",
+          "description": "The backend or provider does not support this operation.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "A bug in Krusta. Please report it.",
+          "type": "string"
+        }
+      ]
+    },
+    "ResourceId": {
+      "description": "Identifier of a resource.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "RunStatus": {
+      "description": "Lifecycle of a run.\n\n```text\npending ──► running ──► completed\n   │          │  ▲\n   │          ▼  │\n   │       suspended          (waiting for a person or an event)\n   │          │\n   └──────────┴──────► failed | cancelled\n```",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Created, not started.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Executing.",
+          "type": "string"
+        },
+        {
+          "const": "suspended",
+          "description": "Paused, waiting to be resumed (human-in-the-loop, sleep, external event).",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "Finished successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Finished with an error.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Stopped by a caller.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunTarget": {
+      "description": "What a run executes.",
+      "oneOf": [
+        {
+          "description": "An agent.",
+          "properties": {
+            "agent_id": {
+              "$ref": "#/$defs/AgentId",
+              "description": "The agent."
+            },
+            "kind": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "agent_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ThreadId": {
+      "description": "Identifier of a thread.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "Usage": {
+      "description": "Token usage, summed over every model call of a run.",
+      "properties": {
+        "input_tokens": {
+          "description": "Tokens sent to the model.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "description": "Tokens generated by the model.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/Run.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One execution, as stored and as returned by the HTTP API.",
+  "properties": {
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Creation time."
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorBody"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Set when `status` is `failed`."
+    },
+    "id": {
+      "$ref": "#/$defs/RunId",
+      "description": "Unique id."
+    },
+    "resource_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ResourceId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Owner of the thread and memory, if any."
+    },
+    "status": {
+      "$ref": "#/$defs/RunStatus",
+      "description": "Current status. Change it with [`Run::transition`]."
+    },
+    "target": {
+      "$ref": "#/$defs/RunTarget",
+      "description": "What runs."
+    },
+    "thread_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ThreadId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Conversation the run reads and writes, if any."
+    },
+    "updated_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "Time of the last change."
+    },
+    "usage": {
+      "$ref": "#/$defs/Usage",
+      "default": {
+        "input_tokens": 0,
+        "output_tokens": 0
+      },
+      "description": "Token usage so far."
+    }
+  },
+  "required": [
+    "id",
+    "target",
+    "status",
+    "created_at",
+    "updated_at"
+  ],
+  "title": "Run",
+  "type": "object"
+}

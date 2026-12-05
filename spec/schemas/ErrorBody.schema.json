@@ -1,0 +1,88 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "Stable, machine-readable error code.\n\nSerialized in `snake_case` (for example `\"not_found\"`) and part of the wire contract:\nadding a variant is a minor change, renaming or removing one is breaking.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Input failed validation. Nothing was changed.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "The referenced entity does not exist.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "The operation conflicts with the current state (for example an invalid run transition).",
+          "type": "string"
+        },
+        {
+          "const": "unauthorized",
+          "description": "The caller is not authenticated or not allowed to do this.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "The operation did not finish in time.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operation was cancelled by the caller.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "A rate limit or quota was hit. Retrying later may succeed.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "The model provider failed or returned something unusable.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "A tool failed while running.",
+          "type": "string"
+        },
+        {
+          "const": "backend",
+          "description": "A connector backend (store, cache, queue, ...) failed.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported",
+          "description": "The backend or provider does not support this operation.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "A bug in Krusta. Please report it.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ErrorBody.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Error as it travels on the wire (HTTP response bodies, `error` events).",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ErrorCode",
+      "description": "Stable error code."
+    },
+    "message": {
+      "description": "Human-readable message. Not stable: do not parse it.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "message"
+  ],
+  "title": "ErrorBody",
+  "type": "object"
+}

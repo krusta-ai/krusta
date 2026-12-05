@@ -1,0 +1,177 @@
+{
+  "$defs": {
+    "MediaSource": {
+      "description": "Where the bytes of a media part come from.",
+      "oneOf": [
+        {
+          "description": "A URL the model provider can fetch.",
+          "properties": {
+            "kind": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Inline data, base64-encoded.",
+          "properties": {
+            "data": {
+              "description": "The base64 data, without a `data:` prefix.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "base64",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ToolCallId": {
+      "description": "Identifier of a tool call.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ContentPart.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One piece of a message. Messages are lists of parts, so text, images and tool calls can\nbe mixed in one turn.\n\nOn the wire the variant is the `type` field: `{\"type\": \"text\", \"text\": \"Hi\"}`.",
+  "oneOf": [
+    {
+      "description": "Plain text.",
+      "properties": {
+        "text": {
+          "description": "The text.",
+          "type": "string"
+        },
+        "type": {
+          "const": "text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "text"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Reasoning text the model chose to expose.",
+      "properties": {
+        "text": {
+          "description": "The reasoning text.",
+          "type": "string"
+        },
+        "type": {
+          "const": "reasoning",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "text"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An image.",
+      "properties": {
+        "media_type": {
+          "description": "MIME type, for example `image/png`.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/MediaSource",
+          "description": "Where the image is."
+        },
+        "type": {
+          "const": "image",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "media_type",
+        "source"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The model asks to call a tool.",
+      "properties": {
+        "arguments": {
+          "description": "Arguments, as JSON matching the tool's input schema."
+        },
+        "call_id": {
+          "$ref": "#/$defs/ToolCallId",
+          "description": "Id used to match the result."
+        },
+        "name": {
+          "$ref": "#/$defs/ToolName",
+          "description": "Tool to call."
+        },
+        "type": {
+          "const": "tool_call",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "call_id",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The result of a tool call.",
+      "properties": {
+        "call_id": {
+          "$ref": "#/$defs/ToolCallId",
+          "description": "Id of the call this answers."
+        },
+        "is_error": {
+          "description": "`true` when the tool failed. The model sees the failure and may retry.",
+          "type": "boolean"
+        },
+        "output": {
+          "description": "Output, as JSON. On failure, an error description."
+        },
+        "type": {
+          "const": "tool_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "call_id",
+        "output"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ContentPart"
+}
