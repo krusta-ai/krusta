@@ -120,7 +120,7 @@ pub const PROVIDER_NAME: &str = "azure.ai.openai";
 pub const FOUNDRY_SCOPE: &str = "https://ai.azure.com/.default";
 
 /// How long before its expiry a cached token is replaced.
-const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+const REFRESH_MARGIN: Duration = Duration::from_mins(5);
 
 /// The v1 API path every Foundry base URL ends with.
 const V1_PATH: &str = "/openai/v1";
@@ -881,7 +881,7 @@ mod tests {
     #[tokio::test]
     async fn entra_refreshes_a_token_near_expiry_per_request() {
         // Valid for 4 minutes: inside the 5-minute margin, so every request refreshes.
-        let credential = Counting::new(Duration::from_secs(4 * 60));
+        let credential = Counting::new(Duration::from_mins(4));
         let http = RecordingHttpClient::new(CHAT_REPLY);
         let auth = FoundryAuth::EntraId(
             EntraId::new(credential.clone())
@@ -966,16 +966,10 @@ mod tests {
         let cache = TokenCache::new(EntraId::new(Counting::new(Duration::from_secs(3600))));
         let first = cache.token(now).await.unwrap();
         assert_eq!(
-            cache
-                .token(now + Duration::from_secs(50 * 60))
-                .await
-                .unwrap(),
+            cache.token(now + Duration::from_mins(50)).await.unwrap(),
             first
         );
-        let later = cache
-            .token(now + Duration::from_secs(56 * 60))
-            .await
-            .unwrap();
+        let later = cache.token(now + Duration::from_mins(56)).await.unwrap();
         assert_eq!(later.secret(), "tok-2");
     }
 
