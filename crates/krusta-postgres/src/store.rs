@@ -7,10 +7,10 @@ use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
 use serde_json::{Map, Value};
-use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use tokio_postgres::Row;
+use tokio_postgres::types::Json;
 
-use crate::{backend, schema, to_i64};
+use crate::{PgPool, backend, execute, get, query, query_opt, schema, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -75,35 +75,37 @@ fn limit_plus_one(page: &PageRequest) -> i64 {
     i64::try_from(page.effective_limit()).unwrap_or(i64::MAX) + 1
 }
 
-fn thread_from_row(row: &sqlx::postgres::PgRow) -> Result<Thread> {
-    let id: String = row.try_get("id").map_err(backend)?;
-    let resource_id: String = row.try_get("resource_id").map_err(backend)?;
-    let Json(metadata): Json<Map<String, Value>> = row.try_get("metadata").map_err(backend)?;
+/// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
+const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
+
+fn thread_from_row(row: &Row) -> Result<Thread> {
+    let Json(metadata): Json<Map<String, Value>> = get(row, 3)?;
     Ok(Thread {
-        id: ThreadId::try_from(id)?,
-        resource_id: ResourceId::try_from(resource_id)?,
-        title: row.try_get("title").map_err(backend)?,
+        id: ThreadId::try_from(get::<String>(row, 0)?)?,
+        resource_id: ResourceId::try_from(get::<String>(row, 1)?)?,
+        title: get(row, 2)?,
         metadata,
-        created_at: Timestamp(row.try_get("created_at").map_err(backend)?),
+        created_at: Timestamp(get(row, 4)?),
     })
 }
 
 #[async_trait]
 impl ThreadStore for PostgresStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
-        let inserted = sqlx::query(
+        let inserted = execute(
+            &self.pool,
             "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT) \
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                &thread.id.as_str(),
+                &thread.resource_id.as_str(),
+                &thread.title.as_deref(),
+                &Json(&thread.metadata),
+                &thread.created_at.as_millis(),
+            ],
         )
-        .bind(thread.id.as_str())
-        .bind(thread.resource_id.as_str())
-        .bind(thread.title.as_deref())
-        .bind(Json(&thread.metadata))
-        .bind(thread.created_at.as_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?
-        .rows_affected();
+        .await?;
         if inserted == 0 {
             return Err(Error::conflict(format!(
                 "thread `{}` already exists",
@@ -114,14 +116,12 @@ impl ThreadStore for PostgresStore {
     }
 
     async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        sqlx::query(
-            "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
-             WHERE id = $1",
+        query_opt(
+            &self.pool,
+            &format!("SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = $1::TEXT"),
+            &[&id.as_str()],
         )
-        .bind(id.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(backend)?
+        .await?
         .as_ref()
         .map(thread_from_row)
         .transpose()
@@ -140,19 +140,23 @@ impl ThreadStore for PostgresStore {
         let (after_millis, after_id) = after.unzip();
         // Newest first, the id breaks ties (same order as `MemoryStore`). Without a cursor
         // the keyset condition is skipped.
-        let rows = sqlx::query(
-            "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
-             WHERE resource_id = $1 \
-               AND ($2::BIGINT IS NULL OR created_at < $2 OR (created_at = $2 AND id > $3)) \
-             ORDER BY created_at DESC, id ASC LIMIT $4",
+        let rows = query(
+            &self.pool,
+            &format!(
+                "SELECT {THREAD_COLUMNS} FROM krusta_threads \
+                 WHERE resource_id = $1::TEXT \
+                   AND ($2::BIGINT IS NULL OR created_at < $2 \
+                        OR (created_at = $2 AND id > $3::TEXT)) \
+                 ORDER BY created_at DESC, id ASC LIMIT $4::BIGINT"
+            ),
+            &[
+                &resource.as_str(),
+                &after_millis,
+                &after_id,
+                &limit_plus_one(page),
+            ],
         )
-        .bind(resource.as_str())
-        .bind(after_millis)
-        .bind(after_id)
-        .bind(limit_plus_one(page))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?;
+        .await?;
         let mut items = rows
             .iter()
             .map(thread_from_row)
@@ -168,11 +172,12 @@ impl ThreadStore for PostgresStore {
 
     async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
         // Messages go with the thread (`ON DELETE CASCADE`).
-        sqlx::query("DELETE FROM krusta_threads WHERE id = $1")
-            .bind(id.as_str())
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?;
+        execute(
+            &self.pool,
+            "DELETE FROM krusta_threads WHERE id = $1::TEXT",
+            &[&id.as_str()],
+        )
+        .await?;
         Ok(())
     }
 
@@ -183,33 +188,37 @@ impl ThreadStore for PostgresStore {
             .collect::<Result<Vec<Value>, _>>()?;
         let count = to_i64(bodies.len() as u64, "message count")?;
 
-        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let mut client = self.pool.get().await.map_err(backend)?;
+        let tx = client.transaction().await.map_err(backend)?;
         // Reserves `count` positions and locks the thread row until commit, so appends to
         // one thread are serialized and positions follow commit order.
-        let first: Option<i64> = sqlx::query_scalar(
-            "UPDATE krusta_threads SET next_message = next_message + $2 \
-             WHERE id = $1 RETURNING next_message - $2",
-        )
-        .bind(thread.as_str())
-        .bind(count)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
+        let reserve = tx
+            .prepare_cached(
+                "UPDATE krusta_threads SET next_message = next_message + $2::BIGINT \
+                 WHERE id = $1::TEXT RETURNING next_message - $2::BIGINT",
+            )
+            .await
+            .map_err(backend)?;
+        let first = tx
+            .query_opt(&reserve, &[&thread.as_str(), &count])
+            .await
+            .map_err(backend)?;
         let Some(first) = first else {
             return Err(Error::not_found("thread", thread));
         };
+        let first: i64 = get(&first, 0)?;
         if !bodies.is_empty() {
-            sqlx::query(
-                "INSERT INTO krusta_messages (thread_id, position, body) \
-                 SELECT $1, $2 + ord - 1, body FROM UNNEST($3::JSONB[]) WITH ORDINALITY \
-                 AS t(body, ord)",
-            )
-            .bind(thread.as_str())
-            .bind(first)
-            .bind(bodies)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+            let insert = tx
+                .prepare_cached(
+                    "INSERT INTO krusta_messages (thread_id, position, body) \
+                     SELECT $1::TEXT, $2::BIGINT + ord - 1, body \
+                     FROM UNNEST($3::JSONB[]) WITH ORDINALITY AS t(body, ord)",
+                )
+                .await
+                .map_err(backend)?;
+            tx.execute(&insert, &[&thread.as_str(), &first, &bodies])
+                .await
+                .map_err(backend)?;
         }
         tx.commit().await.map_err(backend)
     }
@@ -220,17 +229,17 @@ impl ThreadStore for PostgresStore {
             .as_deref()
             .map(parse_message_cursor)
             .transpose()?;
-        let rows: Vec<(i64, Json<Message>)> = sqlx::query_as(
+        let rows = query(
+            &self.pool,
             "SELECT position, body FROM krusta_messages \
-             WHERE thread_id = $1 AND ($2::BIGINT IS NULL OR position > $2) \
-             ORDER BY position LIMIT $3",
+             WHERE thread_id = $1::TEXT AND ($2::BIGINT IS NULL OR position > $2) \
+             ORDER BY position LIMIT $3::BIGINT",
+            &[&thread.as_str(), &after, &limit_plus_one(page)],
         )
-        .bind(thread.as_str())
-        .bind(after)
-        .bind(limit_plus_one(page))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)?;
+        .await?
+        .iter()
+        .map(|row| Ok((get::<i64>(row, 0)?, get::<Json<Message>>(row, 1)?)))
+        .collect::<Result<Vec<_>>>()?;
         let has_more = rows.len() > page.effective_limit();
         let rows = rows.into_iter().take(page.effective_limit());
         let mut last = None;
@@ -252,26 +261,25 @@ impl ThreadStore for PostgresStore {
 #[async_trait]
 impl RunStore for PostgresStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO krusta_runs (id, body) VALUES ($1, $2) \
+        execute(
+            &self.pool,
+            "INSERT INTO krusta_runs (id, body) VALUES ($1::TEXT, $2::JSONB) \
              ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+            &[&run.id.as_str(), &Json(run)],
         )
-        .bind(run.id.as_str())
-        .bind(Json(run))
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+        .await?;
         Ok(())
     }
 
     async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        let row: Option<Json<Run>> =
-            sqlx::query_scalar("SELECT body FROM krusta_runs WHERE id = $1")
-                .bind(id.as_str())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(backend)?;
-        Ok(row.map(|Json(run)| run))
+        query_opt(
+            &self.pool,
+            "SELECT body FROM krusta_runs WHERE id = $1::TEXT",
+            &[&id.as_str()],
+        )
+        .await?
+        .map(|row| get::<Json<Run>>(&row, 0).map(|Json(run)| run))
+        .transpose()
     }
 
     async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
@@ -279,21 +287,21 @@ impl RunStore for PostgresStore {
         // Inserts only when `seq` is the next one. Two writers racing on the same `seq`
         // both pass the check, but the primary key lets only one insert: the other waits
         // for it to commit and then skips (`DO NOTHING`).
-        let inserted = sqlx::query(
+        let inserted = execute(
+            &self.pool,
             "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
-             SELECT $1, $2, $3, $4 \
+             SELECT $1::TEXT, $2::BIGINT, $3::JSONB, $4::BIGINT \
              WHERE $2 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
                          WHERE run_id = $1) \
              ON CONFLICT (run_id, seq) DO NOTHING",
+            &[
+                &checkpoint.run_id.as_str(),
+                &seq,
+                &Json(&checkpoint.state),
+                &checkpoint.created_at.as_millis(),
+            ],
         )
-        .bind(checkpoint.run_id.as_str())
-        .bind(seq)
-        .bind(Json(&checkpoint.state))
-        .bind(checkpoint.created_at.as_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?
-        .rows_affected();
+        .await?;
         if inserted == 0 {
             return Err(Error::conflict(format!(
                 "checkpoint seq {} for run `{}` is not the next one",
@@ -304,15 +312,17 @@ impl RunStore for PostgresStore {
     }
 
     async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-        let row: Option<(i64, Json<Value>, i64)> = sqlx::query_as(
-            "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = $1 \
+        let row = query_opt(
+            &self.pool,
+            "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = $1::TEXT \
              ORDER BY seq DESC LIMIT 1",
+            &[&run.as_str()],
         )
-        .bind(run.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(backend)?;
-        row.map(|(seq, Json(state), created_at)| {
+        .await?;
+        row.map(|row| {
+            let seq: i64 = get(&row, 0)?;
+            let Json(state): Json<Value> = get(&row, 1)?;
+            let created_at: i64 = get(&row, 2)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
                 seq: u64::try_from(seq)

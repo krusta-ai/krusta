@@ -166,3 +166,24 @@ async fn invalid_cursors_are_invalid_input() {
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn connect_opens_a_pool_and_migrates() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    // The URL's `options` put the tables in the test schema. TLS is `prefer` by default,
+    // so this also covers the fallback to plain TCP when the server has no TLS.
+    let url = std::env::var(common::ENV).unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{url}{separator}options=-c%20search_path%3D{}%2Cpublic",
+        db.schema
+    );
+    let store = PostgresStore::connect(&url).await.unwrap();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    store.create_thread(&thread).await.unwrap();
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    store.pool().close();
+    db.drop().await;
+}

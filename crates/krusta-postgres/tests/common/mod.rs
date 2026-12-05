@@ -4,12 +4,11 @@
 // Test helpers: panicking on a broken setup is the point.
 #![allow(dead_code, clippy::unwrap_used)]
 
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use krusta_postgres::PgPool;
-use krusta_postgres::sqlx;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use krusta_postgres::deadpool_postgres::{Manager, Pool};
+use krusta_postgres::tokio_postgres::{Config, NoTls};
 
 pub(crate) const ENV: &str = "KRUSTA_TEST_POSTGRES_URL";
 
@@ -23,7 +22,7 @@ static N: AtomicU64 = AtomicU64::new(0);
 /// A schema that lives for one test.
 pub(crate) struct TestDb {
     admin: PgPool,
-    schema: String,
+    pub(crate) schema: String,
     /// A pool whose `search_path` is the test schema (then `public`, for pgvector).
     pub(crate) pool: PgPool,
 }
@@ -36,25 +35,24 @@ impl TestDb {
             eprintln!("skipped: set {ENV} to run the Postgres tests");
             return None;
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .unwrap();
+        let admin = pool(url.parse().unwrap(), 2);
 
         // Install pgvector in `public` once, before any test schema is on a search_path:
         // otherwise `CREATE EXTENSION` in `migrate()` would put it in the test schema.
-        let mut tx = admin.begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MIGRATION_LOCK)
-            .execute(&mut *tx)
+        {
+            let mut client = admin.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            tx.execute(
+                "SELECT pg_advisory_xact_lock($1::BIGINT)",
+                &[&MIGRATION_LOCK],
+            )
             .await
             .unwrap();
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+            tx.batch_execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
 
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -65,18 +63,16 @@ impl TestDb {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         );
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
+        admin
+            .get()
             .await
-            .unwrap();
-        let options = PgConnectOptions::from_str(&url)
             .unwrap()
-            .options([("search_path", format!("{schema},public"))]);
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(options)
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
             .await
             .unwrap();
+        let mut config: Config = url.parse().unwrap();
+        config.options(format!("-c search_path={schema},public"));
+        let pool = pool(config, 8);
         Some(Self {
             admin,
             schema,
@@ -87,10 +83,21 @@ impl TestDb {
     /// Drops the schema. Not done on panic, so a failed test leaves its rows to inspect
     /// (schemas are named `krusta_test_*`).
     pub(crate) async fn drop(self) {
-        self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
+        self.pool.close();
+        self.admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
             .await
             .unwrap();
     }
+}
+
+/// A pool without TLS (the test server is local) of at most `size` connections.
+fn pool(config: Config, size: usize) -> PgPool {
+    Pool::builder(Manager::new(config, NoTls))
+        .max_size(size)
+        .build()
+        .unwrap()
 }

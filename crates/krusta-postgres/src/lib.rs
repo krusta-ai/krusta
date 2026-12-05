@@ -11,20 +11,35 @@
 //!
 //! Every backend has two constructors:
 //!
-//! - `connect(url)` opens a connection pool **and runs [`migrate`](PostgresStore::migrate)**,
-//!   so the tables exist when it returns.
-//! - `from_pool(pool)` reuses an existing [`PgPool`] and **does not** touch the schema: call
-//!   `migrate()` yourself (once at startup is enough), or manage the schema with your own
-//!   tool using the SQL in [`schema`].
+//! - `connect(url)` opens a connection pool with [`connect_pool`] **and runs
+//!   [`migrate`](PostgresStore::migrate)**, so the tables exist when it returns.
+//! - `from_pool(pool)` reuses an existing [`PgPool`] (a [`deadpool_postgres`] pool) and
+//!   **does not** touch the schema: call `migrate()` yourself (once at startup is enough),
+//!   or manage the schema with your own tool using the SQL in [`schema`].
 //!
 //! `migrate()` is idempotent and safe to run from several processes at once: it takes a
 //! transaction-level advisory lock and only uses `CREATE ... IF NOT EXISTS`. Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
-//! connection's `search_path`; set `search_path` on the pool to isolate tenants or tests.
+//! connection's `search_path`; set `search_path` on the pool to isolate tenants or tests
+//! (for example with `?options=-c%20search_path%3Dtenant_1` in the URL).
 //!
 //! [`PostgresVectorStore::migrate`] also runs `CREATE EXTENSION IF NOT EXISTS vector`, which
 //! needs the privilege to create extensions the first time. The `vector` type must be
 //! visible on the `search_path`.
+//!
+//! # TLS
+//!
+//! [`connect_pool`] uses [rustls](https://docs.rs/rustls) and follows libpq's `sslmode`
+//! (default `prefer`):
+//!
+//! - `disable`: plain TCP.
+//! - `prefer`, `require`: encrypted (`prefer` falls back to plain TCP if the server has no
+//!   TLS), but the server certificate is **not** verified, as in libpq.
+//! - `verify-ca`, `verify-full`: the certificate is verified against the operating system's
+//!   root store, including the host name (so `verify-ca` behaves like `verify-full`).
+//!
+//! For other setups (a private CA, client certificates), build the pool yourself with
+//! [`deadpool_postgres`] and pass it to `from_pool`.
 //!
 //! # Example
 //!
@@ -46,12 +61,10 @@
 //! Sharing one pool between the three backends:
 //!
 //! ```no_run
-//! use krusta_postgres::{PgPool, PostgresQueue, PostgresStore, PostgresVectorStore};
+//! use krusta_postgres::{PostgresQueue, PostgresStore, PostgresVectorStore, connect_pool};
 //!
 //! # async fn run() -> krusta_core::Result<()> {
-//! let pool = PgPool::connect("postgres://localhost/app")
-//!     .await
-//!     .map_err(krusta_core::Error::backend)?;
+//! let pool = connect_pool("postgres://localhost/app").await?;
 //! let store = PostgresStore::from_pool(pool.clone());
 //! let vectors = PostgresVectorStore::from_pool(pool.clone());
 //! let queue = PostgresQueue::from_pool(pool);
@@ -64,18 +77,26 @@
 
 mod queue;
 mod store;
+mod tls;
 mod vector;
 
 pub use queue::PostgresQueue;
 pub use store::PostgresStore;
 pub use vector::PostgresVectorStore;
 
-/// Re-exported so applications build pools with the same `sqlx` version as this crate.
-pub use sqlx;
+/// Re-exported so applications build pools with the same `deadpool-postgres` version as
+/// this crate.
+pub use deadpool_postgres;
 /// Connection pool used by every backend of this crate.
-pub use sqlx::PgPool;
+pub use deadpool_postgres::Pool as PgPool;
+/// Re-exported so applications use the same `tokio-postgres` version as this crate.
+pub use tokio_postgres;
 
+use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime};
+use krusta_core::error::BoxError;
 use krusta_core::{Error, Result};
+use tokio_postgres::Row;
+use tokio_postgres::types::{FromSql, ToSql};
 
 /// The plain SQL each backend's `migrate()` runs, for teams that manage their schema with
 /// their own migration tool.
@@ -92,32 +113,95 @@ pub mod schema {
 /// Key of the advisory lock that serializes concurrent migrations (`"krusta"` in ASCII).
 const MIGRATION_LOCK: i64 = 0x6b72_7573_7461;
 
+/// Most connections a pool from [`connect_pool`] opens.
+const MAX_CONNECTIONS: usize = 10;
+
+/// A bound query parameter.
+type Param<'a> = &'a (dyn ToSql + Sync);
+
+/// Opens a pool of at most 10 connections to `url` (a `postgres://` URL or a libpq
+/// `key=value` string) and checks that one connection succeeds. TLS follows the URL's
+/// `sslmode` (see the [crate docs](crate#tls)).
+///
+/// ```no_run
+/// # async fn run() -> krusta_core::Result<()> {
+/// let pool = krusta_postgres::connect_pool("postgres://localhost/app?sslmode=verify-full").await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn connect_pool(url: &str) -> Result<PgPool> {
+    let url = url.to_owned();
+    // Reading the OS root store is blocking file I/O.
+    let (config, tls) = tokio::task::spawn_blocking(move || tls::config(&url))
+        .await
+        .map_err(backend)??;
+    let manager = Manager::from_config(
+        config,
+        tls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    let pool = PgPool::builder(manager)
+        .max_size(MAX_CONNECTIONS)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(backend)?;
+    drop(pool.get().await.map_err(backend)?);
+    Ok(pool)
+}
+
 /// Wraps a driver error as a `backend` error.
 // Takes the error by value so it can be passed to `map_err` directly.
 #[allow(clippy::needless_pass_by_value)]
-fn backend(err: sqlx::Error) -> Error {
+fn backend(err: impl Into<BoxError>) -> Error {
     Error::backend(err)
 }
 
 /// Runs `sql` (several statements) in one transaction, holding the migration lock so
 /// concurrent `CREATE ... IF NOT EXISTS` statements cannot race.
 async fn migrate(pool: &PgPool, sql: &str) -> Result<()> {
-    let mut tx = pool.begin().await.map_err(backend)?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(MIGRATION_LOCK)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-    sqlx::raw_sql(sql)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
+    let mut client = pool.get().await.map_err(backend)?;
+    let tx = client.transaction().await.map_err(backend)?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock($1::BIGINT)",
+        &[&MIGRATION_LOCK],
+    )
+    .await
+    .map_err(backend)?;
+    tx.batch_execute(sql).await.map_err(backend)?;
     tx.commit().await.map_err(backend)
 }
 
 /// Opens a pool for `url`.
 async fn connect(url: &str) -> Result<PgPool> {
-    PgPool::connect(url).await.map_err(backend)
+    connect_pool(url).await
+}
+
+/// Runs a statement (prepared once per connection) and returns the number of rows changed.
+async fn execute(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<u64> {
+    let client = pool.get().await.map_err(backend)?;
+    let statement = client.prepare_cached(sql).await.map_err(backend)?;
+    client.execute(&statement, params).await.map_err(backend)
+}
+
+/// Runs a query (prepared once per connection) and returns all rows.
+async fn query(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>> {
+    let client = pool.get().await.map_err(backend)?;
+    let statement = client.prepare_cached(sql).await.map_err(backend)?;
+    client.query(&statement, params).await.map_err(backend)
+}
+
+/// Runs a query (prepared once per connection) that returns at most one row.
+async fn query_opt(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<Option<Row>> {
+    let client = pool.get().await.map_err(backend)?;
+    let statement = client.prepare_cached(sql).await.map_err(backend)?;
+    client.query_opt(&statement, params).await.map_err(backend)
+}
+
+/// Reads column `idx` of `row`.
+fn get<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T> {
+    row.try_get(idx).map_err(backend)
 }
 
 /// Converts an unsigned count or position to the `BIGINT` Postgres stores.

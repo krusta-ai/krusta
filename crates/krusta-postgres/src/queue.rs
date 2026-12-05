@@ -6,10 +6,9 @@ use krusta_core::id::JobId;
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
 use serde_json::Value;
-use sqlx::PgPool;
-use sqlx::types::Json;
+use tokio_postgres::types::Json;
 
-use crate::{backend, schema};
+use crate::{PgPool, execute, get, query_opt, schema};
 
 /// A [`Queue`] on Postgres.
 ///
@@ -64,65 +63,65 @@ fn lost_lease(lease: &Lease) -> Error {
 impl Queue for PostgresQueue {
     async fn enqueue(&self, queue: &str, job: NewJob) -> Result<JobId> {
         let id = JobId::generate();
-        sqlx::query(
+        execute(
+            &self.pool,
             "INSERT INTO krusta_jobs (id, queue, payload, enqueued_at, visible_at) \
-             VALUES ($1, $2, $3, (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT, \
+             VALUES ($1::TEXT, $2::TEXT, $3::JSONB, (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT, \
                      COALESCE(to_timestamp($4::BIGINT / 1000.0), now()))",
+            &[
+                &id.as_str(),
+                &queue,
+                &Json(&job.payload),
+                &job.run_at.map(Timestamp::as_millis),
+            ],
         )
-        .bind(id.as_str())
-        .bind(queue)
-        .bind(Json(&job.payload))
-        .bind(job.run_at.map(Timestamp::as_millis))
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+        .await?;
         Ok(id)
     }
 
     async fn reserve(&self, queue: &str, visibility: Duration) -> Result<Option<Lease>> {
-        let row: Option<(String, String, Json<Value>, i32, i64, String)> = sqlx::query_as(
+        let row = query_opt(
+            &self.pool,
             "WITH next AS ( \
                  SELECT seq FROM krusta_jobs \
-                 WHERE queue = $1 AND visible_at <= now() \
+                 WHERE queue = $1::TEXT AND visible_at <= now() \
                  ORDER BY seq LIMIT 1 \
                  FOR UPDATE SKIP LOCKED \
              ) \
              UPDATE krusta_jobs AS j \
              SET attempts = j.attempts + 1, \
                  lease_token = gen_random_uuid()::TEXT, \
-                 visible_at = now() + $2 * INTERVAL '1 microsecond' \
+                 visible_at = now() + $2::BIGINT * INTERVAL '1 microsecond' \
              FROM next WHERE j.seq = next.seq \
              RETURNING j.id, j.queue, j.payload, j.attempts, j.enqueued_at, j.lease_token",
+            &[&queue, &micros(visibility)?],
         )
-        .bind(queue)
-        .bind(micros(visibility)?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(backend)?;
-        let Some((id, queue, Json(payload), attempts, enqueued_at, token)) = row else {
+        .await?;
+        let Some(row) = row else {
             return Ok(None);
         };
+        let attempts: i32 = get(&row, 3)?;
+        let Json(payload): Json<Value> = get(&row, 2)?;
         Ok(Some(Lease {
             job: Job {
-                id: JobId::try_from(id)?,
-                queue,
+                id: JobId::try_from(get::<String>(&row, 0)?)?,
+                queue: get(&row, 1)?,
                 payload,
                 attempts: u32::try_from(attempts)
                     .map_err(|_| Error::backend(format!("negative attempts {attempts}")))?,
-                enqueued_at: Timestamp(enqueued_at),
+                enqueued_at: Timestamp(get(&row, 4)?),
             },
-            token,
+            token: get(&row, 5)?,
         }))
     }
 
     async fn ack(&self, lease: &Lease) -> Result<()> {
-        let deleted = sqlx::query("DELETE FROM krusta_jobs WHERE id = $1 AND lease_token = $2")
-            .bind(lease.job.id.as_str())
-            .bind(&lease.token)
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?
-            .rows_affected();
+        let deleted = execute(
+            &self.pool,
+            "DELETE FROM krusta_jobs WHERE id = $1::TEXT AND lease_token = $2::TEXT",
+            &[&lease.job.id.as_str(), &lease.token],
+        )
+        .await?;
         if deleted == 0 {
             return Err(lost_lease(lease));
         }
@@ -130,18 +129,14 @@ impl Queue for PostgresQueue {
     }
 
     async fn nack(&self, lease: &Lease, delay: Duration) -> Result<()> {
-        let updated = sqlx::query(
+        let updated = execute(
+            &self.pool,
             "UPDATE krusta_jobs \
-             SET lease_token = NULL, visible_at = now() + $3 * INTERVAL '1 microsecond' \
-             WHERE id = $1 AND lease_token = $2",
+             SET lease_token = NULL, visible_at = now() + $3::BIGINT * INTERVAL '1 microsecond' \
+             WHERE id = $1::TEXT AND lease_token = $2::TEXT",
+            &[&lease.job.id.as_str(), &lease.token, &micros(delay)?],
         )
-        .bind(lease.job.id.as_str())
-        .bind(&lease.token)
-        .bind(micros(delay)?)
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?
-        .rows_affected();
+        .await?;
         if updated == 0 {
             return Err(lost_lease(lease));
         }

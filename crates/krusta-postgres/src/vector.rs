@@ -7,11 +7,9 @@ use krusta_core::connector::{
 };
 use krusta_core::{Error, Result};
 use serde_json::{Map, Value};
-use sqlx::postgres::PgArguments;
-use sqlx::types::Json;
-use sqlx::{Arguments, PgPool};
+use tokio_postgres::types::{Json, ToSql};
 
-use crate::{backend, schema};
+use crate::{Param, PgPool, backend, execute, get, query_opt, schema};
 
 /// Largest dimension pgvector stores in a `vector` column.
 const MAX_DIMENSIONS: usize = 16_000;
@@ -58,13 +56,15 @@ impl PostgresVectorStore {
 
     /// Reads an index's settings; unknown indexes are `not_found`.
     async fn settings(&self, index: &str) -> Result<(usize, DistanceMetric)> {
-        let row: Option<(i32, String)> =
-            sqlx::query_as("SELECT dimensions, metric FROM krusta_vector_indexes WHERE name = $1")
-                .bind(index)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(backend)?;
-        let (dimensions, metric) = row.ok_or_else(|| Error::not_found("index", index))?;
+        let row = query_opt(
+            &self.pool,
+            "SELECT dimensions, metric FROM krusta_vector_indexes WHERE name = $1::TEXT",
+            &[&index],
+        )
+        .await?
+        .ok_or_else(|| Error::not_found("index", index))?;
+        let dimensions: i32 = get(&row, 0)?;
+        let metric: String = get(&row, 1)?;
         let dimensions = usize::try_from(dimensions)
             .map_err(|_| Error::backend(format!("index `{index}` has negative dimensions")))?;
         Ok((dimensions, parse_metric(&metric)?))
@@ -90,16 +90,18 @@ fn parse_metric(name: &str) -> Result<DistanceMetric> {
     }
 }
 
-/// SQL score of `embedding` against the query vector `$1`: higher is more similar, with the
+/// SQL score of `embedding` against the query vector `$1` (a pgvector text literal): higher is more similar, with the
 /// values the [`VectorStore`] contract asks for. pgvector's operators return distances
 /// (`<=>` cosine distance, `<#>` negated inner product, `<->` Euclidean distance).
 const fn score_sql(metric: DistanceMetric) -> &'static str {
     match metric {
         // A zero vector has no direction: pgvector returns NaN, which would sort first.
         // Score it 0 like `MemoryVectorStore` (Postgres treats NaN as equal to NaN).
-        DistanceMetric::Cosine => "COALESCE(NULLIF(1 - (embedding <=> $1::vector), 'NaN'), 0)",
-        DistanceMetric::DotProduct => "-(embedding <#> $1::vector)",
-        DistanceMetric::Euclidean => "-(embedding <-> $1::vector)",
+        DistanceMetric::Cosine => {
+            "COALESCE(NULLIF(1 - (embedding <=> $1::TEXT::vector), 'NaN'), 0)"
+        }
+        DistanceMetric::DotProduct => "-(embedding <#> $1::TEXT::vector)",
+        DistanceMetric::Euclidean => "-(embedding <-> $1::TEXT::vector)",
     }
 }
 
@@ -132,23 +134,25 @@ fn encode_vector(index: &str, expected: usize, vector: &[f32]) -> Result<String>
 }
 
 /// Builds the SQL of a query: text with `$n` placeholders and the bound arguments.
+#[derive(Default)]
 struct SqlBuilder {
     sql: String,
-    args: PgArguments,
-    next: usize,
+    args: Vec<Box<dyn ToSql + Send + Sync>>,
 }
 
 impl SqlBuilder {
     /// Binds a value and returns its placeholder.
-    fn bind<T>(&mut self, value: T) -> Result<String>
-    where
-        T: for<'q> sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send,
-    {
+    fn bind(&mut self, value: impl ToSql + Send + Sync + 'static) -> String {
+        self.args.push(Box::new(value));
+        format!("${}", self.args.len())
+    }
+
+    /// The bound arguments, in placeholder order.
+    fn params(&self) -> Vec<Param<'_>> {
         self.args
-            .add(value)
-            .map_err(|err| Error::invalid_input(format!("cannot bind filter value: {err}")))?;
-        self.next += 1;
-        Ok(format!("${}", self.next))
+            .iter()
+            .map(|arg| -> Param<'_> { arg.as_ref() })
+            .collect()
     }
 
     /// Appends the SQL condition of `filter`. Conditions are always `true` or `false`,
@@ -156,19 +160,19 @@ impl SqlBuilder {
     fn filter(&mut self, filter: &Filter) -> Result<()> {
         match filter {
             Filter::Eq { field, value } => {
-                let field = self.bind(field.clone())?;
-                let value = self.bind(Json(value.clone()))?;
+                let field = self.bind(field.clone());
+                let value = self.bind(Json(value.clone()));
                 let _ = write!(
                     self.sql,
-                    "((metadata -> {field}) IS NOT DISTINCT FROM {value}::jsonb)"
+                    "((metadata -> {field}::TEXT) IS NOT DISTINCT FROM {value}::jsonb)"
                 );
             }
             Filter::In { field, values } => {
-                let field = self.bind(field.clone())?;
-                let values = self.bind(values.iter().cloned().map(Json).collect::<Vec<_>>())?;
+                let field = self.bind(field.clone());
+                let values = self.bind(values.iter().cloned().map(Json).collect::<Vec<_>>());
                 let _ = write!(
                     self.sql,
-                    "COALESCE((metadata -> {field}) = ANY({values}::jsonb[]), FALSE)"
+                    "COALESCE((metadata -> {field}::TEXT) = ANY({values}::jsonb[]), FALSE)"
                 );
             }
             Filter::And { filters } => self.join(filters, " AND ", "TRUE")?,
@@ -221,17 +225,18 @@ impl VectorStore for PostgresVectorStore {
             .map_err(|_| Error::invalid_input("dimensions out of range"))?;
         // Insert, or read back the existing settings. `DO UPDATE` with a no-op change makes
         // `RETURNING` produce the row in both cases, atomically.
-        let (existing_dims, existing_metric): (i32, String) = sqlx::query_as(
-            "INSERT INTO krusta_vector_indexes (name, dimensions, metric) VALUES ($1, $2, $3) \
+        let row = query_opt(
+            &self.pool,
+            "INSERT INTO krusta_vector_indexes (name, dimensions, metric) \
+             VALUES ($1::TEXT, $2::INTEGER, $3::TEXT) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
              RETURNING dimensions, metric",
+            &[&index, &dims, &metric_name(metric)],
         )
-        .bind(index)
-        .bind(dims)
-        .bind(metric_name(metric))
-        .fetch_one(&self.pool)
-        .await
-        .map_err(backend)?;
+        .await?
+        .ok_or_else(|| Error::backend("upsert of the index registry returned no row"))?;
+        let existing_dims: i32 = get(&row, 0)?;
+        let existing_metric: String = get(&row, 1)?;
         if existing_dims == dims && existing_metric == metric_name(metric) {
             Ok(())
         } else {
@@ -269,68 +274,66 @@ impl VectorStore for PostgresVectorStore {
         if ids.is_empty() {
             return Ok(());
         }
-        sqlx::query(
+        execute(
+            &self.pool,
             "INSERT INTO krusta_vectors (index_name, id, embedding, metadata) \
-             SELECT $1, id, embedding::vector, metadata \
+             SELECT $1::TEXT, id, embedding::vector, metadata \
              FROM UNNEST($2::TEXT[], $3::TEXT[], $4::JSONB[]) AS t(id, embedding, metadata) \
              ON CONFLICT (index_name, id) DO UPDATE \
              SET embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata",
+            &[&index, &ids, &vectors, &metadata],
         )
-        .bind(index)
-        .bind(ids)
-        .bind(vectors)
-        .bind(metadata)
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+        .await?;
         Ok(())
     }
 
     async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
         let (dimensions, metric) = self.settings(index).await?;
-        let mut sql = SqlBuilder {
-            sql: String::new(),
-            args: PgArguments::default(),
-            next: 0,
-        };
-        sql.bind(encode_vector(index, dimensions, &query.vector)?)?;
-        let index_param = sql.bind(index.to_owned())?;
-        let limit_param = sql.bind(i64::from(query.top_k))?;
+        let mut sql = SqlBuilder::default();
+        sql.bind(encode_vector(index, dimensions, &query.vector)?);
+        let index_param = sql.bind(index.to_owned());
+        let limit_param = sql.bind(i64::from(query.top_k));
         let _ = write!(
             sql.sql,
             "SELECT id, ({score})::REAL AS score, metadata FROM krusta_vectors \
-             WHERE index_name = {index_param} AND ",
+             WHERE index_name = {index_param}::TEXT AND ",
             score = score_sql(metric)
         );
         match &query.filter {
             Some(filter) => sql.filter(filter)?,
             None => sql.sql.push_str("TRUE"),
         }
-        let _ = write!(sql.sql, " ORDER BY score DESC, id ASC LIMIT {limit_param}");
+        let _ = write!(
+            sql.sql,
+            " ORDER BY score DESC, id ASC LIMIT {limit_param}::BIGINT"
+        );
 
-        let rows: Vec<(String, f32, Json<Map<String, Value>>)> =
-            sqlx::query_as_with(&sql.sql, sql.args)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(backend)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, score, Json(metadata))| VectorMatch {
-                id,
-                score,
-                metadata,
+        // Filters make many distinct statements, so this one is not cached per connection.
+        let client = self.pool.get().await.map_err(backend)?;
+        client
+            .query(&sql.sql, &sql.params())
+            .await
+            .map_err(backend)?
+            .iter()
+            .map(|row| {
+                let Json(metadata): Json<Map<String, Value>> = get(row, 2)?;
+                Ok(VectorMatch {
+                    id: get(row, 0)?,
+                    score: get(row, 1)?,
+                    metadata,
+                })
             })
-            .collect())
+            .collect()
     }
 
     async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
         self.settings(index).await?;
-        sqlx::query("DELETE FROM krusta_vectors WHERE index_name = $1 AND id = ANY($2)")
-            .bind(index)
-            .bind(ids)
-            .execute(&self.pool)
-            .await
-            .map_err(backend)?;
+        execute(
+            &self.pool,
+            "DELETE FROM krusta_vectors WHERE index_name = $1::TEXT AND id = ANY($2::TEXT[])",
+            &[&index, &ids],
+        )
+        .await?;
         Ok(())
     }
 }
