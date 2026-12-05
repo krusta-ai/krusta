@@ -78,21 +78,26 @@ se alguém adicionar um status novo e esquecer de decidir suas transições, o c
 compila. É por isso que a regra é "conjunto fechado vira enum, nunca `String`".
 
 `#[non_exhaustive]` em enums públicos que vão crescer (`ContentPart`) obriga quem usa o
-crate a ter um braço `_ =>`, então adicionar variante não quebra ninguém.
+crate a ter um braço `_ =>`, então adicionar variante não quebra ninguém. Os enums que
+vão crescer e trafegam pela rede também têm uma variante reserva com
+`#[serde(other)]` (`Unknown`): um cliente antigo que recebe um valor novo lê `Unknown`
+em vez de falhar.
 
 `#[serde(tag = "type", rename_all = "snake_case")]` define o formato JSON:
 `{"type": "tool_call", "call_id": "c1", ...}`. Esse formato é neutro de linguagem (Go e
 TypeScript leem igual), ao contrário do formato padrão do Serde.
 
-**Máquina de estados**: `Run::transition` é o único jeito de mudar o status e recusa
-transições ilegais sem alterar nada.
+**Máquina de estados**: os campos `status` e `error` de `Run` são privados. Fora do
+módulo, só dá para ler (`run.status()`) e mudar por `Run::transition` ou `Run::fail`, que
+recusam transições ilegais sem alterar nada. A leitura de JSON (`Deserialize`, escrito à
+mão aqui) também recusa registros incoerentes, como um `error` sem status `failed`.
 
 ## 4. Erros como valores (`error.rs`)
 
 Rust não tem exceções. Funções que podem falhar devolvem `Result<T, E>`: ou `Ok(valor)` ou
 `Err(erro)`.
 
-- `pub type Result<T> = std::result::Result<T, Error>;` é um **alias** para não repetir o
+- `pub type Result<T, E = Error> = std::result::Result<T, E>;` é um **alias** para não repetir o
   tipo do erro em todo lugar.
 - O operador **`?`** devolve o erro para quem chamou, cedo: `let id = ThreadId::try_from(s)?;`
 - `thiserror` gera a implementação de `std::error::Error` e `Display` a partir de atributos.

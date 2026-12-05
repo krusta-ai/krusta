@@ -327,6 +327,7 @@ impl VectorizeStore {
     }
 
     fn path(index: &str, rest: &str) -> String {
+        let index = crate::client::path_segment(index);
         if rest.is_empty() {
             format!("vectorize/v2/indexes/{index}")
         } else {

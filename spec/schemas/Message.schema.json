@@ -114,6 +114,19 @@
             "output"
           ],
           "type": "object"
+        },
+        {
+          "description": "A part type added by a newer version of the protocol, read by an older reader.\n\nIts content is lost, so it must never be stored or forwarded, and servers reject it\nin input. It exists only so old clients do not fail on new servers.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -123,7 +136,7 @@
         {
           "description": "A URL the model provider can fetch.",
           "properties": {
-            "kind": {
+            "type": {
               "const": "url",
               "type": "string"
             },
@@ -133,7 +146,7 @@
             }
           },
           "required": [
-            "kind",
+            "type",
             "url"
           ],
           "type": "object"
@@ -145,13 +158,13 @@
               "description": "The base64 data, without a `data:` prefix.",
               "type": "string"
             },
-            "kind": {
+            "type": {
               "const": "base64",
               "type": "string"
             }
           },
           "required": [
-            "kind",
+            "type",
             "data"
           ],
           "type": "object"

@@ -65,7 +65,8 @@ pub enum FinishReason {
     ToolCalls,
     /// Blocked by the provider's safety filters.
     ContentFilter,
-    /// Anything else the provider reports.
+    /// Anything else the provider reports, and reasons added by newer versions.
+    #[serde(other)]
     Other,
 }
 
@@ -181,4 +182,84 @@ pub trait EmbeddingModel: Send + Sync {
     fn dimensions(&self) -> usize;
     /// Embeds each input. The output has the same length and order as `inputs`.
     async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{ContentPart, Role};
+    use futures_util::StreamExt;
+
+    struct Fixed;
+
+    #[async_trait]
+    impl ModelProvider for Fixed {
+        fn info(&self) -> ModelInfo {
+            ModelInfo {
+                provider: "test".into(),
+                model: "fixed".into(),
+            }
+        }
+
+        async fn generate(&self, _request: &ModelRequest) -> Result<ModelResponse> {
+            let content = vec![
+                ContentPart::Reasoning {
+                    text: "thinking".into(),
+                },
+                ContentPart::text("Hi"),
+                ContentPart::ToolCall {
+                    call_id: ToolCallId::try_from("c1")?,
+                    name: ToolName::from_static("lookup"),
+                    arguments: serde_json::json!({"q": 1}),
+                },
+            ];
+            Ok(ModelResponse {
+                message: Message::new(Role::Assistant, content),
+                finish_reason: FinishReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_stream_replays_generate_in_order() {
+        let request = ModelRequest {
+            system: None,
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            output_schema: None,
+            settings: ModelSettings::default(),
+        };
+        let events: Vec<ModelEvent> = Fixed
+            .stream(&request)
+            .await
+            .unwrap()
+            .map(|event| event.unwrap())
+            .collect()
+            .await;
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[0],
+            ModelEvent::ReasoningDelta {
+                text: "thinking".into()
+            }
+        );
+        assert_eq!(events[1], ModelEvent::TextDelta { text: "Hi".into() });
+        assert!(
+            matches!(&events[2], ModelEvent::ToolCall { name, .. } if name.as_str() == "lookup")
+        );
+        assert_eq!(
+            events[3],
+            ModelEvent::Finish {
+                finish_reason: FinishReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 2
+                },
+            }
+        );
+    }
 }

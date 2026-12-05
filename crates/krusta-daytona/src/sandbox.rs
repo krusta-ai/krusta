@@ -147,6 +147,15 @@ impl SandboxProvider for DaytonaProvider {
     /// sandbox does not start (error state or `start_timeout`), it is deleted before the
     /// error is returned.
     async fn create(&self, spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
+        // The image ends up in a Dockerfile (`FROM <image>`): whitespace or control
+        // characters would let it add instructions.
+        if let Some(image) = &spec.image
+            && (image.is_empty() || image.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(Error::invalid_input(format!(
+                "invalid image reference {image:?}"
+            )));
+        }
         let created = self.api.create_sandbox(&self.create_body(spec)).await?;
         let raw_id = created.id.clone();
         match self.finish_create(created).await {

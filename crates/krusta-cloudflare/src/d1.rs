@@ -181,7 +181,10 @@ impl D1Store {
     }
 
     async fn post<B: Serialize + Sync>(&self, body: &B) -> Result<Vec<QueryResult>> {
-        let path = format!("d1/database/{}/query", self.database_id);
+        let path = format!(
+            "d1/database/{}/query",
+            crate::client::path_segment(&self.database_id)
+        );
         let request = self.client.account_request(Method::POST, &path).json(body);
         self.client.send_with(request, d1_error).await
     }

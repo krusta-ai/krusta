@@ -25,6 +25,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
+# Per-crate exceptions. Each needs a reason.
+exceptions = [
+    # Mozilla's CA root certificates as data, under a permissive data license.
+    # Pulled in by rustls through rig-core (krusta-model-rig).
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

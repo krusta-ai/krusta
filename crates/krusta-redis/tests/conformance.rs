@@ -86,6 +86,7 @@ async fn redis_cache_conforms() {
     };
     krusta_testkit::cache::run_all(
         || RedisCache::new(redis.conn.clone()).with_prefix(redis.fresh_prefix()),
+        std::time::Duration::from_millis(50),
         tokio::time::sleep,
     )
     .await;

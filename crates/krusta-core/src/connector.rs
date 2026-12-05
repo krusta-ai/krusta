@@ -3,7 +3,8 @@
 //! Each kind of data or capability sits behind one trait. A single app can mix backends
 //! (memory in Redis, runs in Postgres, vectors in Vectorize). Backends live in their own
 //! crates (`krusta-store-postgres`, `krusta-cloudflare`, ...) and must pass the matching
-//! conformance suite in `krusta-testkit`.
+//! conformance suite in `krusta-testkit` (today: `Store` and `Cache`; the others get one with
+//! their first real backend).
 //!
 //! All traits are *object-safe* (usable as `Arc<dyn Store>`), `Send + Sync`, and async
 //! through [`async_trait`]. Rust 1.75+ supports `async fn` in traits natively, but those
@@ -20,9 +21,13 @@
 //! | [`SandboxProvider`], [`Sandbox`] | isolated code execution |
 //! | [`ModelProvider`], [`EmbeddingModel`] | language and embedding models |
 //! | [`TraceExporter`] | sending finished spans |
+//!
+//! `Arc<T>` and `Box<T>` implement each trait whenever `T` does, so `Arc<dyn Store>` is a
+//! `Store`.
 
 mod blob;
 mod cache;
+mod forward;
 mod model;
 mod queue;
 mod sandbox;

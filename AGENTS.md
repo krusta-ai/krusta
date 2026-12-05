@@ -11,7 +11,8 @@ cargo xtask quality --json
 ```
 
 Runs every gate (fmt, clippy, tests + doctests, rustdoc, schema drift, cargo-deny,
-cargo-machete) and prints a JSON report: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"}]}`.
+cargo-machete) and prints a JSON report: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"?}]}`
+(`output`, the last lines of the tool's output, appears only when a check fails or is skipped).
 Run it before saying a change is done. `ok: false` means not done. CI runs it with `--strict`.
 
 Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing a wire type),
@@ -52,7 +53,8 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     After changing one, run `cargo xtask schema` and commit `spec/schemas/`.
 18. Never edit `spec/schemas/` by hand.
 19. Wire format: `snake_case` fields, tagged unions with a `type` field, timestamps as
-    integer milliseconds. No Rust-specific shapes (they must work from Go and TypeScript).
+    integer milliseconds (trace nanoseconds as decimal strings). Enums that will grow get
+    a `#[serde(other)]` fallback variant. No Rust-specific shapes (they must work from Go and TypeScript).
 20. Within `v1` only additive changes: new optional fields, new enum variants. Anything
     else needs an RFC.
 

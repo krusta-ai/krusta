@@ -287,6 +287,19 @@ impl TryFrom<&str> for ToolName {
     }
 }
 
+impl std::str::FromStr for ToolName {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        Self::try_from(value)
+    }
+}
+
+impl AsRef<str> for ToolName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<ToolName> for String {
     fn from(name: ToolName) -> String {
         name.0.into_owned()

@@ -6,9 +6,10 @@ use krusta_core::connector::{Cache, CacheExt};
 
 /// Runs every check against fresh caches from `make`.
 ///
-/// `wait` must sleep for the given duration; it is a parameter so the suite does not
-/// depend on a specific async runtime.
-pub async fn run_all<C, F, W, Fut>(make: F, wait: W)
+/// `ttl` is the shortest TTL the backend supports: 50 ms is fine in memory, while
+/// Cloudflare KV needs 60 s, so its suite runs as an opt-in slow test. `wait` must sleep for
+/// the given duration; it is a parameter so the suite does not depend on an async runtime.
+pub async fn run_all<C, F, W, Fut>(make: F, ttl: Duration, wait: W)
 where
     C: Cache,
     F: Fn() -> C,
@@ -17,7 +18,7 @@ where
 {
     set_get_delete(make()).await;
     json_round_trip(make()).await;
-    ttl_expires(make(), wait).await;
+    ttl_expires(make(), ttl, wait).await;
 }
 
 /// Basic write, read and delete.
@@ -34,27 +35,26 @@ pub async fn set_get_delete(cache: impl Cache) {
 /// Typed helpers from [`CacheExt`] work on top of the byte API.
 pub async fn json_round_trip(cache: impl Cache) {
     cache.set_json("n", &vec![1, 2, 3], None).await.unwrap();
-    assert_eq!(
-        cache.get_json::<Vec<i32>>("n").await.unwrap(),
-        Some(vec![1, 2, 3])
-    );
+    let value = cache.get_json::<Vec<i32>>("n").await.unwrap();
+    assert_eq!(value, Some(vec![1, 2, 3]));
 }
 
-/// Values disappear after their TTL.
-pub async fn ttl_expires<W, Fut>(cache: impl Cache, wait: W)
+/// Values disappear after their TTL; values without one stay.
+pub async fn ttl_expires<W, Fut>(cache: impl Cache, ttl: Duration, wait: W)
 where
     W: Fn(Duration) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    cache
-        .set("short", b"x".to_vec(), Some(Duration::from_millis(50)))
-        .await
-        .unwrap();
-    assert!(cache.get("short").await.unwrap().is_some());
-    wait(Duration::from_millis(120)).await;
-    assert_eq!(
-        cache.get("short").await.unwrap(),
-        None,
-        "value outlived its TTL"
+    cache.set("short", b"x".to_vec(), Some(ttl)).await.unwrap();
+    assert!(
+        cache.get("short").await.unwrap().is_some(),
+        "value gone before its TTL"
     );
+    cache.set("long", b"y".to_vec(), None).await.unwrap();
+    // Three TTLs leave room for slow CI machines and coarse clocks.
+    wait(ttl.saturating_mul(3)).await;
+    let short = cache.get("short").await.unwrap();
+    assert_eq!(short, None, "value outlived its TTL");
+    let long = cache.get("long").await.unwrap();
+    assert!(long.is_some(), "value without TTL expired");
 }

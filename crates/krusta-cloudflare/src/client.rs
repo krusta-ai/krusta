@@ -284,3 +284,29 @@ mod tests {
         assert!(truncate(&"é".repeat(400)).ends_with("..."));
     }
 }
+
+/// Percent-encodes one URL path segment, so an index name or id can never reach
+/// another endpoint (`/`, `..`, `?` and `#` are all encoded).
+pub(crate) fn path_segment(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod path_segment_tests {
+    use super::path_segment;
+
+    #[test]
+    fn encodes_everything_but_safe_characters() {
+        assert_eq!(path_segment("kt-docs_1"), "kt-docs_1");
+        assert_eq!(path_segment("../x/y?z#"), "%2E%2E%2Fx%2Fy%3Fz%23");
+    }
+}

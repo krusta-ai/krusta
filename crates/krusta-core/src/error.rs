@@ -47,6 +47,10 @@ pub enum ErrorCode {
     Unsupported,
     /// A bug in Krusta. Please report it.
     Internal,
+    /// A code added by a newer version of the protocol. Never sent by this version;
+    /// readers keep it so old clients do not fail on new servers.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ErrorCode {
@@ -67,7 +71,7 @@ impl ErrorCode {
             Self::Unsupported => 501,
             Self::Model | Self::Tool | Self::Backend => 502,
             Self::Timeout => 504,
-            Self::Internal => 500,
+            Self::Internal | Self::Unknown => 500,
         }
     }
 
@@ -86,6 +90,7 @@ impl ErrorCode {
             Self::Backend => "backend",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -231,10 +236,17 @@ mod tests {
             Backend,
             Unsupported,
             Internal,
+            Unknown,
         ] {
             let json = serde_json::to_value(code).unwrap();
             assert_eq!(json, code.as_str());
         }
+    }
+
+    #[test]
+    fn unknown_codes_do_not_fail() {
+        let code: ErrorCode = serde_json::from_str("\"payment_required\"").unwrap();
+        assert_eq!(code, ErrorCode::Unknown);
     }
 
     #[test]

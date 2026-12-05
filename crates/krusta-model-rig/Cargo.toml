@@ -1,0 +1,29 @@
+[package]
+name = "krusta-model-rig"
+description = "Krusta ModelProvider adapters over rig-core: Anthropic, OpenAI, Gemini, Ollama, Microsoft Foundry and Cloudflare."
+version.workspace = true
+edition.workspace = true
+# rig-core 0.47 needs Rust 1.97.1; krusta-core keeps the workspace MSRV.
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "llm", "agents", "rig"]
+categories = ["api-bindings", "asynchronous"]
+
+[dependencies]
+krusta-core = { workspace = true }
+# `ModelProvider::stream` returns a `futures` `BoxStream`; Rig does not re-export the trait.
+futures-util.workspace = true
+rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls"] }
+
+[dev-dependencies]
+# `test-utils` gives `RecordingHttpClient` and friends: HTTP is faked, no network in tests.
+rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
+tokio.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

