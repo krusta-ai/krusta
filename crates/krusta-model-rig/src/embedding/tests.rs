@@ -131,7 +131,7 @@ async fn missing_vectors_are_an_error() {
 
     let err = model.embed(&texts(&["first", "second"])).await.unwrap_err();
 
-    assert_eq!(err.code(), ErrorCode::Backend);
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
 }
 
 #[tokio::test]
@@ -225,7 +225,7 @@ async fn provider_errors_map_to_krusta_codes() {
     );
     assert_eq!(
         openai_error(StatusCode::BAD_REQUEST).await.code(),
-        ErrorCode::Model
+        ErrorCode::InvalidInput
     );
     assert_eq!(
         openai_error(StatusCode::SERVICE_UNAVAILABLE).await.code(),

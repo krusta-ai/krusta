@@ -767,9 +767,21 @@ impl AiGatewayBuilder {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
+    use krusta_core::connector::{
+        EmbeddingModel, FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse,
+        ModelSettings,
+    };
+    use krusta_core::id::{ToolCallId, ToolName};
+    use krusta_core::message::{ContentPart, Message};
+    use krusta_core::run::Usage;
+    use krusta_core::tool::ToolSpec;
     use rig_core::completion::CompletionRequest;
+    use rig_core::http_client::{Bytes, StatusCode};
     use rig_core::message::AssistantContent;
-    use rig_core::test_utils::{CapturedHttpRequest, RecordingHttpClient};
+    use rig_core::test_utils::{
+        CapturedHttpRequest, MockHttpResponse, RecordingHttpClient, SequencedHttpClient,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -1146,6 +1158,298 @@ mod tests {
             })
             .build();
         assert!(at_limit.is_ok());
+    }
+
+    // --- Krusta-level: `ModelProvider` / `EmbeddingModel`, as `chat` / `embedding` wrap them ---
+
+    /// `WorkersAi::chat` / `AiGateway::chat` on a fake transport.
+    fn rig_model((model, info): (DynModel<Completion>, ModelInfo)) -> RigModel {
+        RigModel::new(model, info)
+    }
+
+    fn weather_request() -> ModelRequest {
+        ModelRequest {
+            system: Some("Be terse.".into()),
+            messages: vec![Message::user("Weather in Recife?")],
+            tools: vec![ToolSpec {
+                name: ToolName::from_static("get_weather"),
+                description: "Current weather in a city.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }),
+                output_schema: None,
+            }],
+            output_schema: None,
+            settings: ModelSettings {
+                temperature: None,
+                max_output_tokens: Some(64),
+                stop: vec![],
+            },
+        }
+    }
+
+    fn weather_call(id: &str) -> ContentPart {
+        ContentPart::ToolCall {
+            call_id: ToolCallId::try_from(id).unwrap(),
+            name: ToolName::from_static("get_weather"),
+            arguments: json!({"city": "Recife"}),
+        }
+    }
+
+    fn tool_call_reply(model: &str) -> MockHttpResponse {
+        let reply = json!({
+            "id": "chatcmpl-2", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "Checking.",
+                "tool_calls": [{"id": "call_7", "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{\"city\":\"Recife\"}"}}]
+            }}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+        });
+        MockHttpResponse::success_typed(Bytes::from(reply.to_string()), "application/json")
+    }
+
+    fn tool_call_stream(model: &str) -> MockHttpResponse {
+        let chunk = |delta: Value, finish: Option<&str>| {
+            json!({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": model,
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        };
+        let events = [
+            chunk(json!({"role": "assistant", "content": "Look"}), None),
+            chunk(json!({"content": "ing."}), None),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "id": "call_8", "type": "function",
+                                         "function": {"name": "get_weather", "arguments": "{\"ci"}}]}),
+                None,
+            ),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "ty\":\"Recife\"}"}}]}),
+                None,
+            ),
+            chunk(json!({}), Some("tool_calls")),
+            json!({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": model,
+                   "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 6, "total_tokens": 15}}),
+        ];
+        let mut sse: String = events.iter().fold(String::new(), |mut sse, event| {
+            sse.push_str("data: ");
+            sse.push_str(&event.to_string());
+            sse.push_str("\n\n");
+            sse
+        });
+        sse.push_str("data: [DONE]\n\n");
+        MockHttpResponse::success_typed(Bytes::from(sse), "text/event-stream")
+    }
+
+    fn streamed_events() -> Vec<ModelEvent> {
+        vec![
+            ModelEvent::TextDelta {
+                text: "Look".into(),
+            },
+            ModelEvent::TextDelta {
+                text: "ing.".into(),
+            },
+            ModelEvent::ToolCall {
+                call_id: ToolCallId::try_from("call_8").unwrap(),
+                name: ToolName::from_static("get_weather"),
+                arguments: json!({"city": "Recife"}),
+            },
+            ModelEvent::Finish {
+                finish_reason: FinishReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 9,
+                    output_tokens: 6,
+                },
+            },
+        ]
+    }
+
+    fn only_sequenced(http: &SequencedHttpClient) -> CapturedHttpRequest {
+        let mut requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        requests.remove(0)
+    }
+
+    fn assert_chat_body(sent: &Value, model: &str, stream: bool) {
+        assert_eq!(sent["model"], model);
+        assert_eq!(sent["stream"].as_bool().unwrap_or(false), stream, "{sent}");
+        assert_eq!(sent["messages"][0]["role"], "system", "{sent}");
+        assert_eq!(sent["messages"][1]["role"], "user");
+        assert_eq!(sent["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            sent["tools"][0]["function"]["parameters"]["required"],
+            json!(["city"])
+        );
+    }
+
+    fn assert_generated(response: &ModelResponse) {
+        assert_eq!(
+            response.message.content,
+            vec![ContentPart::text("Checking."), weather_call("call_7")]
+        );
+        assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(
+            response.usage,
+            Usage {
+                input_tokens: 9,
+                output_tokens: 4
+            }
+        );
+    }
+
+    async fn collect(model: &RigModel) -> Vec<ModelEvent> {
+        model
+            .stream(&weather_request())
+            .await
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn workers_ai_generate_returns_krusta_text_tool_call_finish_and_usage() {
+        let http = SequencedHttpClient::new([tool_call_reply(WORKERS_MODEL)]);
+        let model = rig_model(
+            WorkersAi::new(account(), token("cf-token"))
+                .chat_model(WORKERS_MODEL, http.clone())
+                .unwrap(),
+        );
+        assert_eq!(model.info().provider, WORKERS_AI_PROVIDER);
+        assert_eq!(model.info().model, WORKERS_MODEL);
+
+        let response = model.generate(&weather_request()).await.unwrap();
+
+        assert_generated(&response);
+        let request = only_sequenced(&http);
+        assert_eq!(
+            request.uri,
+            format!(
+                "https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/ai/v1/chat/completions"
+            )
+        );
+        assert_eq!(header(&request, "authorization"), Some("Bearer cf-token"));
+        assert_chat_body(&body(&request), WORKERS_MODEL, false);
+    }
+
+    #[tokio::test]
+    async fn workers_ai_stream_yields_text_whole_tool_call_and_finish() {
+        let http = SequencedHttpClient::new([tool_call_stream(WORKERS_MODEL)]);
+        let model = rig_model(
+            WorkersAi::builder(account(), token("cf-token"))
+                .gateway(gateway())
+                .build()
+                .unwrap()
+                .chat_model(WORKERS_MODEL, http.clone())
+                .unwrap(),
+        );
+
+        assert_eq!(collect(&model).await, streamed_events());
+        let request = only_sequenced(&http);
+        assert_eq!(header(&request, "authorization"), Some("Bearer cf-token"));
+        assert_eq!(header(&request, "cf-aig-gateway-id"), Some("my-gateway"));
+        assert_chat_body(&body(&request), WORKERS_MODEL, true);
+    }
+
+    #[tokio::test]
+    async fn ai_gateway_generate_and_stream_through_compat() {
+        const MODEL: &str = "anthropic/claude-sonnet-4-5";
+        let gateway = AiGateway::builder(account(), gateway())
+            .provider_key(token("sk-provider"))
+            .gateway_token(token("cf-aig-token"))
+            .build()
+            .unwrap();
+        let url = format!(
+            "https://gateway.ai.cloudflare.com/v1/{ACCOUNT}/my-gateway/compat/chat/completions"
+        );
+
+        let http = SequencedHttpClient::new([tool_call_reply(MODEL)]);
+        let model = rig_model(gateway.chat_model(MODEL, http.clone()).unwrap());
+        assert_eq!(model.info().provider, AI_GATEWAY_PROVIDER);
+        assert_generated(&model.generate(&weather_request()).await.unwrap());
+        let request = only_sequenced(&http);
+        assert_eq!(request.uri, url);
+        assert_eq!(
+            header(&request, "authorization"),
+            Some("Bearer sk-provider")
+        );
+        assert_eq!(
+            header(&request, "cf-aig-authorization"),
+            Some("Bearer cf-aig-token")
+        );
+        assert_chat_body(&body(&request), MODEL, false);
+
+        let http = SequencedHttpClient::new([tool_call_stream(MODEL)]);
+        let model = rig_model(gateway.chat_model(MODEL, http.clone()).unwrap());
+        assert_eq!(collect(&model).await, streamed_events());
+        let request = only_sequenced(&http);
+        assert_eq!(request.uri, url);
+        assert_chat_body(&body(&request), MODEL, true);
+    }
+
+    #[tokio::test]
+    async fn chat_errors_map_to_krusta_codes() {
+        let http = RecordingHttpClient::with_error(
+            StatusCode::UNAUTHORIZED,
+            r#"{"errors":[{"message":"Authentication error"}]}"#,
+        );
+        let error = rig_model(
+            WorkersAi::new(account(), token("cf-token"))
+                .chat_model(WORKERS_MODEL, http)
+                .unwrap(),
+        )
+        .generate(&weather_request())
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.code(),
+            krusta_core::ErrorCode::Unauthorized,
+            "{error}"
+        );
+        assert!(!error.to_string().contains("cf-token"));
+    }
+
+    #[tokio::test]
+    async fn workers_ai_embed_returns_f32_vectors_in_order() {
+        let http = RecordingHttpClient::new(EMBEDDING_REPLY);
+        let (model, info) = WorkersAi::new(account(), token("cf-token"))
+            .embedding_model("@cf/baai/bge-base-en-v1.5", 3, http.clone())
+            .unwrap();
+        // As `WorkersAi::embedding` wraps it.
+        let model = RigEmbedding::new(model, info, 3);
+        assert_eq!(model.info().provider, WORKERS_AI_PROVIDER);
+        assert_eq!(model.dimensions(), 3);
+
+        let vectors = model
+            .embed(&["first".to_owned(), "second".to_owned()])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            vectors,
+            vec![vec![0.5_f32, -0.25, 0.125], vec![0.0, 1.0, -1.0]]
+        );
+        let request = only_request(&http);
+        assert_eq!(
+            request.uri,
+            format!("https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/ai/v1/embeddings")
+        );
+        assert_eq!(header(&request, "authorization"), Some("Bearer cf-token"));
+        assert_eq!(body(&request)["input"], json!(["first", "second"]));
+    }
+
+    #[tokio::test]
+    async fn workers_ai_embed_refuses_vectors_of_the_wrong_width() {
+        let http = RecordingHttpClient::new(EMBEDDING_REPLY);
+        let (model, info) = WorkersAi::new(account(), token("cf-token"))
+            .embedding_model("@cf/baai/bge-base-en-v1.5", 768, http)
+            .unwrap();
+        let error = RigEmbedding::new(model, info, 768)
+            .embed(&["first".to_owned(), "second".to_owned()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), krusta_core::ErrorCode::Backend, "{error}");
     }
 
     #[test]

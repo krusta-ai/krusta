@@ -10,7 +10,7 @@
 //! | [`RigEmbedding::ollama`], [`RigEmbedding::ollama_from_env`] | `ollama` | optional `OLLAMA_API_BASE_URL`, `OLLAMA_API_KEY` |
 //!
 //! Every constructor takes `dimensions: Option<usize>`. `None` uses the model's
-//! published width, and fails with [`ErrorCode::InvalidInput`] for a model whose width
+//! published width, and fails with [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) for a model whose width
 //! is not known. Known widths:
 //!
 //! | Model | Width |
@@ -29,13 +29,14 @@
 //! model returns.
 
 use krusta_core::connector::{EmbeddingModel, ModelInfo};
-use krusta_core::{Error, ErrorCode, Result, async_trait};
-use rig_core::error::ErrorKind;
+use krusta_core::{Error, Result, async_trait};
+use rig_core::DynModel;
 use rig_core::operation::Embedding;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::{DynModel, ProviderError};
+
+use crate::convert;
 
 /// `gen_ai.provider.name` of OpenAI.
 const OPENAI: &str = "openai";
@@ -222,7 +223,7 @@ impl RigEmbedding {
             .model
             .call(batch.to_vec())
             .await
-            .map_err(provider_error)?;
+            .map_err(convert::from_provider_error)?;
         if response.embeddings.len() != batch.len() {
             return Err(Error::backend(format!(
                 "{} returned {} embeddings for {} inputs",
@@ -291,23 +292,6 @@ impl std::fmt::Debug for RigEmbedding {
 /// its value.
 fn env_error(err: rig_core::client::env::EnvError) -> Error {
     Error::invalid_input(err.to_string()).with_source(err)
-}
-
-/// Maps a Rig provider failure to the Krusta code callers branch on.
-fn provider_error(err: ProviderError) -> Error {
-    let report = err.report();
-    let code = match (report.kind, report.http_status) {
-        (_, Some(401 | 403)) => ErrorCode::Unauthorized,
-        (_, Some(429)) => ErrorCode::RateLimited,
-        (ErrorKind::Timeout, _) => ErrorCode::Timeout,
-        (ErrorKind::Cancelled, _) => ErrorCode::Cancelled,
-        (ErrorKind::Request | ErrorKind::Url, _) => ErrorCode::InvalidInput,
-        // A provider that rejected the request for good (a 4xx other than the above).
-        (ErrorKind::ProviderResponse, _) if !report.retryable => ErrorCode::Model,
-        // Transport failures, 5xx, and replies that do not answer the request.
-        _ => ErrorCode::Backend,
-    };
-    Error::new(code, err.to_string()).with_source(err)
 }
 
 #[cfg(test)]

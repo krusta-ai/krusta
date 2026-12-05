@@ -547,9 +547,20 @@ impl HttpMiddleware for EntraMiddleware {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures_util::StreamExt;
     use krusta_core::ErrorCode;
+    use krusta_core::connector::{
+        EmbeddingModel, FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelSettings,
+    };
+    use krusta_core::id::{ToolCallId, ToolName};
+    use krusta_core::message::{ContentPart, Message, Role};
+    use krusta_core::run::Usage;
+    use krusta_core::tool::ToolSpec;
     use rig_core::completion::CompletionRequest;
-    use rig_core::test_utils::RecordingHttpClient;
+    use rig_core::http_client::{Bytes, StatusCode};
+    use rig_core::test_utils::{
+        CapturedHttpRequest, MockHttpResponse, RecordingHttpClient, SequencedHttpClient,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -872,6 +883,247 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(later.secret(), "tok-2");
+    }
+
+    // --- Krusta-level: `ModelProvider` / `EmbeddingModel` through the public constructors ---
+
+    fn weather_request() -> ModelRequest {
+        ModelRequest {
+            system: Some("Be terse.".into()),
+            messages: vec![Message::user("Weather in Recife?")],
+            tools: vec![ToolSpec {
+                name: ToolName::from_static("get_weather"),
+                description: "Current weather in a city.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }),
+                output_schema: None,
+            }],
+            output_schema: None,
+            settings: ModelSettings {
+                temperature: Some(0.5),
+                max_output_tokens: Some(64),
+                stop: vec![],
+            },
+        }
+    }
+
+    fn weather_call(id: &str) -> ContentPart {
+        ContentPart::ToolCall {
+            call_id: ToolCallId::try_from(id).unwrap(),
+            name: ToolName::from_static("get_weather"),
+            arguments: json!({"city": "Recife"}),
+        }
+    }
+
+    fn assert_chat_body(sent: &Value, stream: bool) {
+        assert_eq!(sent["model"], "gpt-4.1-nano");
+        assert_eq!(sent["stream"].as_bool().unwrap_or(false), stream, "{sent}");
+        assert_eq!(sent["temperature"], 0.5);
+        assert_eq!(sent["messages"][0]["role"], "system");
+        assert_eq!(sent["messages"][0]["content"][0]["text"], "Be terse.");
+        assert_eq!(sent["messages"][1]["role"], "user");
+        assert_eq!(sent["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            sent["tools"][0]["function"]["parameters"]["required"],
+            json!(["city"])
+        );
+    }
+
+    fn sequenced(
+        foundry_auth: FoundryAuth,
+        reply: MockHttpResponse,
+    ) -> (SequencedHttpClient, Foundry) {
+        let http = SequencedHttpClient::new([reply]);
+        let foundry = Foundry::new(endpoint(), foundry_auth).with_http(http.clone());
+        (http, foundry)
+    }
+
+    fn only_request(http: &SequencedHttpClient) -> CapturedHttpRequest {
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        requests.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_generate_returns_krusta_text_tool_call_finish_and_usage() {
+        let reply = json!({
+            "id": "chatcmpl-2", "object": "chat.completion", "created": 1, "model": "gpt-4.1-nano",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "Checking.",
+                "tool_calls": [{"id": "call_7", "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{\"city\":\"Recife\"}"}}]
+            }}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+        });
+        let (http, foundry) = sequenced(
+            FoundryAuth::api_key("sk-1"),
+            MockHttpResponse::success_typed(Bytes::from(reply.to_string()), "application/json"),
+        );
+        let model = foundry.chat("gpt-4.1-nano").unwrap();
+        assert_eq!(model.info(), model_info("gpt-4.1-nano"));
+
+        let response = model.generate(&weather_request()).await.unwrap();
+
+        let sent = only_request(&http);
+        assert_eq!(
+            sent.uri,
+            "https://res.openai.azure.com/openai/v1/chat/completions"
+        );
+        assert_eq!(sent.headers["api-key"], "sk-1");
+        assert_chat_body(&serde_json::from_slice(&sent.body).unwrap(), false);
+        assert_eq!(response.message.role, Role::Assistant);
+        assert_eq!(
+            response.message.content,
+            vec![ContentPart::text("Checking."), weather_call("call_7")]
+        );
+        assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(
+            response.usage,
+            Usage {
+                input_tokens: 9,
+                output_tokens: 4
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_yields_text_whole_tool_call_and_finish() {
+        let chunk = |delta: Value, finish: Option<&str>| {
+            json!({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4.1-nano",
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        };
+        let events = [
+            chunk(json!({"role": "assistant", "content": "Look"}), None),
+            chunk(json!({"content": "ing."}), None),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "id": "call_8", "type": "function",
+                                         "function": {"name": "get_weather", "arguments": "{\"ci"}}]}),
+                None,
+            ),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "ty\":\"Recife\"}"}}]}),
+                None,
+            ),
+            chunk(json!({}), Some("tool_calls")),
+            json!({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4.1-nano",
+                   "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 6, "total_tokens": 15}}),
+        ];
+        let mut sse: String = events.iter().fold(String::new(), |mut sse, event| {
+            sse.push_str("data: ");
+            sse.push_str(&event.to_string());
+            sse.push_str("\n\n");
+            sse
+        });
+        sse.push_str("data: [DONE]\n\n");
+        let credential = Counting::new(Duration::from_secs(3600));
+        let (http, foundry) = sequenced(
+            FoundryAuth::entra_id(credential),
+            MockHttpResponse::success_typed(Bytes::from(sse), "text/event-stream"),
+        );
+
+        let events: Vec<ModelEvent> = foundry
+            .chat("gpt-4.1-nano")
+            .unwrap()
+            .stream(&weather_request())
+            .await
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+            .await;
+
+        let sent = only_request(&http);
+        assert_eq!(
+            sent.uri,
+            "https://res.openai.azure.com/openai/v1/chat/completions"
+        );
+        assert_eq!(sent.headers["authorization"], "Bearer tok-1");
+        assert_chat_body(&serde_json::from_slice(&sent.body).unwrap(), true);
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::TextDelta {
+                    text: "Look".into()
+                },
+                ModelEvent::TextDelta {
+                    text: "ing.".into()
+                },
+                ModelEvent::ToolCall {
+                    call_id: ToolCallId::try_from("call_8").unwrap(),
+                    name: ToolName::from_static("get_weather"),
+                    arguments: json!({"city": "Recife"}),
+                },
+                ModelEvent::Finish {
+                    finish_reason: FinishReason::ToolCalls,
+                    usage: Usage {
+                        input_tokens: 9,
+                        output_tokens: 6
+                    },
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_generate_maps_http_errors_to_krusta_codes() {
+        let (_, foundry) = sequenced(
+            FoundryAuth::api_key("sk-1"),
+            MockHttpResponse::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"message":"slow"}}"#,
+            ),
+        );
+        let error = foundry
+            .chat("gpt-4.1-nano")
+            .unwrap()
+            .generate(&weather_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::RateLimited, "{error}");
+        assert!(!error.to_string().contains("sk-1"));
+    }
+
+    #[tokio::test]
+    async fn embedding_embed_sends_inputs_and_returns_f32_vectors() {
+        let http = RecordingHttpClient::new(EMBED_REPLY);
+        let model = Foundry::new(endpoint(), FoundryAuth::api_key("sk-1"))
+            .with_http(http.clone())
+            .embedding("text-embedding-3-small", 3)
+            .unwrap();
+        assert_eq!(model.info(), model_info("text-embedding-3-small"));
+        assert_eq!(model.dimensions(), 3);
+
+        let vectors = model.embed(&["hello".to_owned()]).await.unwrap();
+
+        assert_eq!(vectors, vec![vec![0.5_f32, 0.25, 0.125]]);
+        assert_eq!(http.requests().len(), 1);
+        assert_eq!(
+            http.requests()[0].uri,
+            "https://res.openai.azure.com/openai/v1/embeddings"
+        );
+        assert_eq!(header(&http, 0, "api-key").as_deref(), Some("sk-1"));
+        let sent = body(&http, 0);
+        assert_eq!(sent["model"], "text-embedding-3-small");
+        assert_eq!(sent["input"], json!(["hello"]));
+        assert_eq!(sent["dimensions"], 3);
+    }
+
+    #[tokio::test]
+    async fn embedding_embed_maps_http_errors_to_krusta_codes() {
+        let http = RecordingHttpClient::with_error(
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":{"message":"no"}}"#,
+        );
+        let error = Foundry::new(endpoint(), FoundryAuth::api_key("sk-1"))
+            .with_http(http)
+            .embedding("text-embedding-3-small", 3)
+            .unwrap()
+            .embed(&["hello".to_owned()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unauthorized, "{error}");
     }
 
     #[tokio::test]
