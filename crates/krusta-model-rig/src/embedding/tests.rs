@@ -238,3 +238,38 @@ fn debug_hides_the_key() {
     let model = openai(&RecordingHttpClient::new("{}"), None);
     assert!(!format!("{model:?}").contains("sk-test"));
 }
+
+#[test]
+fn empty_key_model_or_base_url_is_invalid_input() {
+    for result in [
+        RigEmbedding::openai("", "text-embedding-3-small", None),
+        RigEmbedding::openai("  ", "text-embedding-3-small", None),
+        RigEmbedding::openai("k", "", Some(8)),
+        RigEmbedding::gemini("", "gemini-embedding-001", None),
+        RigEmbedding::gemini("k", " ", Some(8)),
+        RigEmbedding::ollama("", "nomic-embed-text", None),
+        RigEmbedding::ollama("http://localhost:11434", "", Some(8)),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidInput);
+        assert!(error.message().contains("must not be empty"), "{error}");
+    }
+}
+
+#[test]
+fn an_empty_model_is_refused_on_any_client() {
+    // The `_from_env` constructors share these with an environment client.
+    let http = RecordingHttpClient::new("{}");
+    let openai = RigEmbedding::openai_on(
+        &OpenAIConfig::new("sk-test").connect(http.clone()),
+        "",
+        Some(8),
+    );
+    let gemini =
+        RigEmbedding::gemini_on(&GeminiConfig::new("k").connect(http.clone()), "", Some(8));
+    let ollama = RigEmbedding::ollama_on(&OllamaConfig::new().connect(http.clone()), "", Some(8));
+    for result in [openai, gemini, ollama] {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+    }
+    assert_eq!(http.requests().len(), 0);
+}
