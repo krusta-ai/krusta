@@ -7,13 +7,7 @@ all-features = true
 [advisories]
 # Fail on any RustSec advisory (vulnerable, unmaintained or yanked crates).
 yanked = "deny"
-ignore = [
-    # SQLite bug when opening an on-disk database with a crafted `-wal` file. Only reached
-    # through `rusqlite`, a dev-dependency of krusta-cloudflare whose fake D1 server opens
-    # in-memory databases only. The fix (rusqlite 0.41) needs Rust 1.89; drop this entry
-    # when the MSRV allows it.
-    { id = "RUSTSEC-2026-0459", reason = "dev-only rusqlite, in-memory databases only; fix needs Rust 1.89" },
-]
+ignore = []
 
 [licenses]
 # Permissive licenses compatible with MIT OR Apache-2.0. Adding one needs review.
