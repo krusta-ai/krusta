@@ -1,0 +1,67 @@
+# Claude on demand (anthropics/claude-code-action).
+#
+# Mention @claude in an issue, a pull request comment or a review to have Claude answer,
+# work on an issue (it pushes a `claude/...` branch and replies with a link to open the pull
+# request), or change a pull request. Only owners, members and collaborators trigger it, and
+# never bots; the action checks write access again. Claude runs with
+# `--permission-mode acceptEdits`: it can edit files and run only the commands listed. Those
+# build and test commands run project code (build scripts, tests, package scripts) that
+# Claude may have edited, and that code can see the Claude App token. Keep branch protection
+# on `main` so nothing lands there without a reviewed pull request.
+#
+# Needs: the Claude GitHub App installed on the repository and one of the secrets
+# CLAUDE_CODE_OAUTH_TOKEN (Claude subscription) or ANTHROPIC_API_KEY (Claude API).
+name: Claude
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  issues:
+    types: [opened, assigned]
+
+permissions: {}
+
+jobs:
+  claude:
+    if: |
+      github.event.sender.type != 'Bot' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association) && (
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
+      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # One run per issue or PR at a time. Set on the job, so only real @claude requests queue;
+    # if two arrive during one run, GitHub keeps only the newer one.
+    concurrency:
+      group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read # lets Claude read CI results on pull requests
+      id-token: write # exchanged for a Claude GitHub App token, which pushes and comments
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      # rust-toolchain.toml selects the toolchain and components; rustup is on the runner.
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-deny,cargo-machete
+      - uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 100
+            --permission-mode acceptEdits
+            --allowedTools "Bash(cargo xtask quality:*),Bash(cargo xtask schema:*),Bash(cargo test:*),Bash(cargo fmt:*),Bash(cargo clippy:*),Bash(cargo check:*),Bash(cargo build:*)"
