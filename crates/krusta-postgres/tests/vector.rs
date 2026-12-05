@@ -1,0 +1,148 @@
+//! `PostgresVectorStore` against a real database with pgvector (skipped without
+//! `KRUSTA_TEST_POSTGRES_URL`).
+
+// Test setup helpers outside `#[test]` functions may unwrap too.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use common::TestDb;
+use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
+use krusta_postgres::PostgresVectorStore;
+use serde_json::{Map, json};
+
+async fn store(db: &TestDb) -> PostgresVectorStore {
+    let store = PostgresVectorStore::from_pool(db.pool.clone());
+    store.migrate().await.unwrap();
+    store
+}
+
+fn record(id: &str, vector: Vec<f32>) -> VectorRecord {
+    VectorRecord {
+        id: id.into(),
+        vector,
+        metadata: Map::new(),
+    }
+}
+
+#[tokio::test]
+async fn vector_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::vector::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn index_names_are_data_not_sql() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let index = "x\"; DROP TABLE krusta_vectors; -- 'é";
+    store
+        .create_index(index, 2, DistanceMetric::Cosine)
+        .await
+        .unwrap();
+    store
+        .upsert(index, &[record("a", vec![1.0, 0.0])])
+        .await
+        .unwrap();
+    let matches = store
+        .query(
+            index,
+            &VectorQuery {
+                vector: vec![1.0, 0.0],
+                top_k: 5,
+                filter: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn scores_follow_the_contract() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let cases = [
+        (DistanceMetric::Cosine, 0.6_f32),
+        (DistanceMetric::DotProduct, 3.0),
+        (DistanceMetric::Euclidean, -2.0_f32.sqrt()),
+    ];
+    for (metric, expected) in cases {
+        let index = format!("scores-{metric:?}");
+        store.create_index(&index, 2, metric).await.unwrap();
+        store
+            .upsert(&index, &[record("a", vec![3.0, 4.0])])
+            .await
+            .unwrap();
+        // Against [3, 4]: [1, 0] has cosine 3/5 and dot product 3; [4, 3] is at
+        // distance sqrt(2).
+        let query = match metric {
+            DistanceMetric::Euclidean => vec![4.0, 3.0],
+            _ => vec![1.0, 0.0],
+        };
+        let matches = store
+            .query(
+                &index,
+                &VectorQuery {
+                    vector: query,
+                    top_k: 1,
+                    filter: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            (matches[0].score - expected).abs() < 1e-4,
+            "{metric:?}: got {}, expected {expected}",
+            matches[0].score
+        );
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn filters_treat_missing_fields_like_memory() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    store
+        .create_index("missing", 2, DistanceMetric::Cosine)
+        .await
+        .unwrap();
+    let mut tagged = record("tagged", vec![1.0, 0.0]);
+    tagged.metadata.insert("lang".into(), json!("pt"));
+    store
+        .upsert("missing", &[tagged, record("untagged", vec![1.0, 0.1])])
+        .await
+        .unwrap();
+    let filter = Filter::Not {
+        filter: Box::new(Filter::Eq {
+            field: "lang".into(),
+            value: json!("pt"),
+        }),
+    };
+    let matches = store
+        .query(
+            "missing",
+            &VectorQuery {
+                vector: vec![1.0, 0.0],
+                top_k: 10,
+                filter: Some(filter),
+            },
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = matches.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["untagged"]);
+    db.drop().await;
+}
