@@ -116,7 +116,7 @@
           "type": "object"
         },
         {
-          "description": "A part type added by a newer version of the protocol. Never sent by this version;\nreaders keep it so old clients do not fail on new servers.",
+          "description": "A part type added by a newer version of the protocol, read by an older reader.\n\nIts content is lost, so it must never be stored or forwarded, and servers reject it\nin input. It exists only so old clients do not fail on new servers.",
           "properties": {
             "type": {
               "const": "unknown",

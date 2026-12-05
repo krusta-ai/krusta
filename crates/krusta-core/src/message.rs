@@ -81,8 +81,10 @@ pub enum ContentPart {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
-    /// A part type added by a newer version of the protocol. Never sent by this version;
-    /// readers keep it so old clients do not fail on new servers.
+    /// A part type added by a newer version of the protocol, read by an older reader.
+    ///
+    /// Its content is lost, so it must never be stored or forwarded, and servers reject it
+    /// in input. It exists only so old clients do not fail on new servers.
     #[serde(other)]
     Unknown,
 }

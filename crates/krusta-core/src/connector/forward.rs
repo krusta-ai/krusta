@@ -11,13 +11,13 @@ use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 
 use super::{
-    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, Lease,
-    ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob, Queue, RunStore,
-    Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore, TraceExporter, VectorMatch,
-    VectorQuery, VectorRecord, VectorStore,
+    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
+    ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
+    Queue, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore, TraceExporter,
+    VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
 use crate::error::Result;
-use crate::id::{JobId, ResourceId, RunId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, SandboxId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::run::Run;
@@ -146,6 +146,25 @@ macro_rules! forward {
         impl<T: SandboxProvider + ?Sized> SandboxProvider for $wrapper<T> {
             async fn create(&self, spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
                 (**self).create(spec).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: Sandbox + ?Sized> Sandbox for $wrapper<T> {
+            fn id(&self) -> &SandboxId {
+                (**self).id()
+            }
+            async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput> {
+                (**self).exec(request).await
+            }
+            async fn write_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
+                (**self).write_file(path, bytes).await
+            }
+            async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+                (**self).read_file(path).await
+            }
+            async fn destroy(&self) -> Result<()> {
+                (**self).destroy().await
             }
         }
 

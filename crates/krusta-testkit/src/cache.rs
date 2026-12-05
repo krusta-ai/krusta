@@ -46,6 +46,10 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     cache.set("short", b"x".to_vec(), Some(ttl)).await.unwrap();
+    assert!(
+        cache.get("short").await.unwrap().is_some(),
+        "value gone before its TTL"
+    );
     cache.set("long", b"y".to_vec(), None).await.unwrap();
     // Three TTLs leave room for slow CI machines and coarse clocks.
     wait(ttl.saturating_mul(3)).await;

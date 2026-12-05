@@ -219,7 +219,7 @@
           "type": "null"
         }
       ],
-      "description": "Set exactly when `status` is `failed`."
+      "description": "Set exactly when `status` is `failed`; a run with `error` and any other status (or\n`failed` without `error`) is invalid and rejected."
     },
     "id": {
       "$ref": "#/$defs/RunId",

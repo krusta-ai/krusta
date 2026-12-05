@@ -217,7 +217,7 @@ components:
     InputMessage:
       description: >
         A message sent by a client. The server assigns `id` and `created_at` and stores it
-        as a Message.
+        as a Message. Parts of type `unknown` are rejected with invalid_input.
       type: object
       required: [role, content]
       properties:

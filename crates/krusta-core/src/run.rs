@@ -126,7 +126,8 @@ pub struct Run {
     /// Token usage so far.
     #[serde(default)]
     pub usage: Usage,
-    /// Set exactly when `status` is `failed`.
+    /// Set exactly when `status` is `failed`; a run with `error` and any other status (or
+    /// `failed` without `error`) is invalid and rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
     /// Creation time.
@@ -135,22 +136,26 @@ pub struct Run {
     pub updated_at: Timestamp,
 }
 
-/// Unchecked mirror of [`Run`], used only to deserialize and validate.
-#[derive(Deserialize)]
-struct RunRecord {
-    id: RunId,
-    target: RunTarget,
-    status: RunStatus,
+/// Unchecked fields of a [`Run`], for backends that store runs as columns.
+///
+/// Convert with `Run::try_from(record)`, which checks the same invariants as
+/// deserialization.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[allow(missing_docs)]
+pub struct RunRecord {
+    pub id: RunId,
+    pub target: RunTarget,
+    pub status: RunStatus,
     #[serde(default)]
-    thread_id: Option<ThreadId>,
+    pub thread_id: Option<ThreadId>,
     #[serde(default)]
-    resource_id: Option<ResourceId>,
+    pub resource_id: Option<ResourceId>,
     #[serde(default)]
-    usage: Usage,
+    pub usage: Usage,
     #[serde(default)]
-    error: Option<ErrorBody>,
-    created_at: Timestamp,
-    updated_at: Timestamp,
+    pub error: Option<ErrorBody>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl<'de> Deserialize<'de> for Run {
