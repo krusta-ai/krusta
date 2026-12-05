@@ -15,6 +15,10 @@ authors = ["Krusta contributors"]
 [workspace.dependencies]
 krusta-core = { path = "crates/krusta-core", version = "0.0.0", default-features = false }
 krusta-testkit = { path = "crates/krusta-testkit", version = "0.0.0" }
+krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
+krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
+krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
+krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
 
 async-trait = "0.1"
 futures-core = "0.3"

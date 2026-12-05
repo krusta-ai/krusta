@@ -1002,7 +1002,11 @@ dependencies = [
 name = "krusta"
 version = "0.0.0"
 dependencies = [
+ "krusta-cloudflare",
  "krusta-core",
+ "krusta-daytona",
+ "krusta-postgres",
+ "krusta-redis",
 ]
 
 [[package]]

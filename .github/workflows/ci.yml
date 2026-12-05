@@ -49,3 +49,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # `+1.85` overrides rust-toolchain.toml, which pins stable for development.
       - run: cargo +1.85 check --workspace --all-features --all-targets
+
+  backends:
+    name: Backend conformance (Postgres, Redis)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: krusta
+          POSTGRES_DB: krusta
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      KRUSTA_TEST_POSTGRES_URL: postgres://postgres:krusta@localhost:5432/krusta
+      KRUSTA_TEST_REDIS_URL: redis://127.0.0.1:6379
+      KRUSTA_TEST_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p krusta-postgres -p krusta-redis -p krusta-daytona
