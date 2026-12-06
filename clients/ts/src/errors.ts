@@ -1,20 +1,24 @@
 import type { ErrorCode } from "./types.js";
 
-const KNOWN_CODES: ReadonlySet<string> = new Set<ErrorCode>([
-  "invalid_input",
-  "not_found",
-  "conflict",
-  "unauthorized",
-  "timeout",
-  "cancelled",
-  "rate_limited",
-  "model",
-  "tool",
-  "backend",
-  "unsupported",
-  "internal",
-  "unknown",
-]);
+// A `Record` keyed by `ErrorCode`: a code added to the API fails to compile until it is listed.
+const CODES: Readonly<Record<ErrorCode, true>> = {
+  invalid_input: true,
+  not_found: true,
+  route_not_found: true,
+  conflict: true,
+  unauthorized: true,
+  timeout: true,
+  cancelled: true,
+  rate_limited: true,
+  model: true,
+  tool: true,
+  backend: true,
+  unsupported: true,
+  internal: true,
+  unknown: true,
+};
+
+const KNOWN_CODES: ReadonlySet<string> = new Set(Object.keys(CODES));
 
 const CODE_BY_STATUS: Readonly<Record<number, ErrorCode>> = {
   400: "invalid_input",

@@ -15,7 +15,7 @@
         },
         {
           "const": "route_not_found",
-          "description": "The request path matches no route of the HTTP API. Unlike [`NotFound`](Self::NotFound),\nit says nothing about whether a resource exists: the URL is wrong. Only sent by the\nHTTP API.",
+          "description": "The request path matches no route of the HTTP API. Unlike `not_found`, it says nothing\nabout whether a resource exists: the URL is wrong. Only sent by the HTTP API.",
           "type": "string"
         },
         {

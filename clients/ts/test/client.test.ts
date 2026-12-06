@@ -93,6 +93,11 @@ describe("errors", () => {
     expect(error).toMatchObject({ code: "not_found", message: "no thread t-9", status: 404, name: "KrustaError" });
   });
 
+  it("keeps route_not_found apart from not_found", async () => {
+    const { krusta } = client([jsonResponse(404, { error: { code: "route_not_found", message: "no such route" } })]);
+    await expect(krusta.getRun("r")).rejects.toMatchObject({ code: "route_not_found", status: 404 });
+  });
+
   it("maps unknown codes to unknown (open enum)", async () => {
     const { krusta } = client([jsonResponse(418, { error: { code: "teapot", message: "short and stout" } })]);
     await expect(krusta.getRun("r")).rejects.toMatchObject({ code: "unknown", message: "short and stout", status: 418 });

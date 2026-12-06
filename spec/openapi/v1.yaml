@@ -9,8 +9,8 @@ info:
     HTTP API of a Krusta server (`krusta dev`, self-hosted, or Krusta Cloud).
     Error responses are always `{"error": ErrorBody}` (components.responses.Error); the
     HTTP status follows the error code
-    (invalid_input 400, unauthorized 401, not_found and route_not_found 404, conflict 409, rate_limited 429,
-    cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
+    (invalid_input 400, unauthorized 401, not_found and route_not_found 404, conflict 409,
+    rate_limited 429, cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0

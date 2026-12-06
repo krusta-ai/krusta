@@ -27,9 +27,8 @@ pub enum ErrorCode {
     InvalidInput,
     /// The referenced entity does not exist.
     NotFound,
-    /// The request path matches no route of the HTTP API. Unlike [`NotFound`](Self::NotFound),
-    /// it says nothing about whether a resource exists: the URL is wrong. Only sent by the
-    /// HTTP API.
+    /// The request path matches no route of the HTTP API. Unlike `not_found`, it says nothing
+    /// about whether a resource exists: the URL is wrong. Only sent by the HTTP API.
     RouteNotFound,
     /// The operation conflicts with the current state (for example an invalid run transition).
     Conflict,
