@@ -654,6 +654,8 @@ enum Odd {
     Slow,
     /// Failing.
     Fails,
+    /// Panicking when a queued-run record is read (other writes are normal).
+    PanicsOnQueuedRead,
 }
 
 /// A store whose writes of finished or suspended runs are slow or fail.
@@ -703,6 +705,7 @@ impl RunStore for OddStore {
             match self.1 {
                 Odd::Slow => tokio::time::sleep(Duration::from_millis(100)).await,
                 Odd::Fails => return Err(Error::new(ErrorCode::Backend, "the disk is full")),
+                Odd::PanicsOnQueuedRead => {}
             }
         }
         self.0.put_run(run).await
@@ -738,11 +741,42 @@ impl RunStore for OddStore {
         self.0.put_queued_run(tenant, id, queued).await
     }
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if matches!(self.1, Odd::PanicsOnQueuedRead) {
+            panic!("the store panicked");
+        }
         self.0.get_queued_run(tenant, id).await
     }
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
         self.0.delete_queued_run(tenant, id).await
     }
+}
+
+/// A panic while starting a stored run is `internal`, with the task's `JoinError` as its
+/// source.
+#[tokio::test]
+async fn a_panic_while_starting_a_stored_run_keeps_the_join_error() {
+    let (_server, runs) = manager_on(Arc::new(OddStore(
+        MemoryStore::new(),
+        Odd::PanicsOnQueuedRead,
+    )));
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let Err(err) = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+    else {
+        panic!("the start did not fail");
+    };
+    assert_eq!(err.code(), ErrorCode::Internal);
+    let source = std::error::Error::source(&err).expect("the join error is kept");
+    assert!(
+        source.downcast_ref::<tokio::task::JoinError>().is_some(),
+        "{source:?}"
+    );
+    assert_eq!(agent.starts(), 0);
 }
 
 /// The guard dropped while the run's task is storing the finished run: the run is still

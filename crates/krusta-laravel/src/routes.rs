@@ -3,6 +3,7 @@
 use axum::http::Uri;
 use axum::http::uri::PathAndQuery;
 use axum::response::{IntoResponse, Response};
+use krusta_core::runner::RequestContext;
 use krusta_core::{Error, ErrorCode, Result};
 use laravel::auth::Auth;
 use laravel::container::Inject;
@@ -56,8 +57,10 @@ pub fn routes<U: KrustaUser>(route: &mut Router) {
 /// Forwards one request to Krusta's router, as the Laravel user `U`. Registered by
 /// [`routes`].
 ///
-/// 1. Reads the caller with [`caller`]. A failure (the user could not be loaded) is
-///    answered as Laravel's own error; a guest adds nothing, so `LaravelAuth` answers `401`.
+/// 1. Reads the caller with [`caller`]. A failure (the user could not be loaded, or the
+///    user type's `KIND` or id does not make a valid user id) is answered as Laravel's own
+///    `500`, with the Krusta error as its source; a guest adds nothing, so `LaravelAuth`
+///    answers `401`.
 /// 2. Strips the app's prefix from the raw request path, keeping the query. The decoded
 ///    `{*path}` parameter is not used: it turns `%2F` back into `/`.
 /// 3. Calls Krusta's router with the method, headers and body, and a [`LaravelCaller`]
@@ -68,18 +71,23 @@ pub async fn forward<U: KrustaUser>(
     auth: Auth<U>,
     request: laravel::http::Request,
 ) -> Response {
-    match forward_request(&krusta, &auth, request).await {
+    // Resolving the user is the app's side, not the HTTP caller's input: whatever the Krusta
+    // error code, it is a server failure (RFC 0007, "Routes").
+    let context = match caller(&auth).await {
+        Ok(context) => context,
+        Err(error) => return laravel::Error::new(500, error).into_response(),
+    };
+    match forward_request(&krusta, context, request).await {
         Ok(response) => response,
         Err(error) => to_laravel_error(error).into_response(),
     }
 }
 
-async fn forward_request<U: KrustaUser>(
+async fn forward_request(
     krusta: &Krusta,
-    auth: &Auth<U>,
+    context: Option<RequestContext>,
     request: laravel::http::Request,
 ) -> Result<Response> {
-    let context = caller(auth).await?;
     let pattern = request
         .current_route()
         .map(|route| route.uri().to_owned())

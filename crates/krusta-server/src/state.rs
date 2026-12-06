@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use krusta_core::connector::Store;
 use krusta_core::id::AgentId;
+use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
 
 use crate::runs::RunManager;
+use crate::scoped::Scoped;
 use crate::traces::TraceQuery;
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
@@ -62,9 +64,16 @@ impl ServerState {
         self.inner.agents.values()
     }
 
-    /// Threads, messages and runs.
+    /// Threads, messages and runs, not bound to a tenant: for operators and migrations.
+    /// Routes use [`scoped`](Self::scoped), so they cannot name another tenant.
     pub fn store(&self) -> &Arc<dyn Store> {
         &self.inner.store
+    }
+
+    /// The store bound to the caller's tenant (`caller.scope.tenant_id`): what custom
+    /// routes should use (see [`Scoped`]).
+    pub fn scoped(&self, caller: &Caller) -> Scoped<'_, dyn Store> {
+        Scoped::new(self.inner.store.as_ref(), caller.scope.tenant_id.clone())
     }
 
     /// Live runs: start, resume, cancel, subscribe to events.

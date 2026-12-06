@@ -31,6 +31,7 @@ mod auth;
 mod error;
 mod routes;
 mod runs;
+mod scoped;
 mod state;
 mod traces;
 
@@ -59,6 +60,7 @@ pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth, TenancyMod
 pub use error::ApiError;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
+pub use scoped::Scoped;
 pub use state::ServerState;
 pub use traces::{MemoryTraces, TraceQuery};
 
@@ -280,6 +282,9 @@ impl ServerBuilder {
         let auth_layer = axum::middleware::from_fn_with_state(auth_state, auth::require_auth);
         let api = routes::public()
             .merge(routes::protected().route_layer(auth_layer.clone()))
+            // A known path with a method it lacks is a route that does not exist either;
+            // Axum still sets the `Allow` header.
+            .method_not_allowed_fallback(routes::not_found)
             .fallback(routes::not_found);
         let mut app: Router<ServerState> = Router::new().nest("/v1", api);
         for custom in self.routes {
