@@ -2,8 +2,10 @@
 //!
 //! Skipped unless `KRUSTA_TEST_S3_ENDPOINT` is set. Also reads
 //! `KRUSTA_TEST_S3_ACCESS_KEY_ID`, `KRUSTA_TEST_S3_SECRET_ACCESS_KEY`, and optionally
-//! `KRUSTA_TEST_S3_BUCKET` (default `krusta-test`, created if missing) and
-//! `KRUSTA_TEST_S3_REGION` (default `auto`, as for R2). For example, with `MinIO`:
+//! `KRUSTA_TEST_S3_BUCKET` and `KRUSTA_TEST_S3_REGION` (default `auto`, as for R2). A
+//! bucket named in `KRUSTA_TEST_S3_BUCKET` must exist already, so the credentials only need
+//! object rights on it (an R2 token scoped to one bucket cannot create buckets); without
+//! it the tests use `krusta-test` and create it if missing. For example, with `MinIO`:
 //!
 //! ```sh
 //! docker run -d --name kminio -p 9100:9000 \
@@ -36,11 +38,15 @@ async fn store() -> Option<R2BlobStore> {
         var("KRUSTA_TEST_S3_SECRET_ACCESS_KEY").unwrap_or_default(),
     )
     .unwrap();
-    let bucket = var("KRUSTA_TEST_S3_BUCKET").unwrap_or_else(|| "krusta-test".into());
+    let named = var("KRUSTA_TEST_S3_BUCKET");
+    let create = named.is_none();
+    let bucket = named.unwrap_or_else(|| "krusta-test".into());
     let region = var("KRUSTA_TEST_S3_REGION").unwrap_or_else(|| "auto".into());
     let store = R2BlobStore::with_endpoint(&endpoint, credentials, bucket, region).unwrap();
-    store.ensure_bucket().await.unwrap();
-    store.ensure_bucket().await.unwrap(); // idempotent
+    if create {
+        store.ensure_bucket().await.unwrap();
+        store.ensure_bucket().await.unwrap(); // idempotent
+    }
     Some(store)
 }
 
