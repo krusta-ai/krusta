@@ -139,6 +139,10 @@ impl Api {
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, auth);
         headers.insert("X-Daytona-Source", HeaderValue::from_static("krusta"));
+        headers.insert(
+            "X-Daytona-SDK-Version",
+            HeaderValue::from_static(SDK_COMPAT_VERSION),
+        );
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .timeout(config.request_timeout)
@@ -239,6 +243,12 @@ impl Api {
         .await
     }
 }
+
+/// Daytona SDK version whose response formats this crate expects, sent as
+/// `X-Daytona-SDK-Version`. The toolbox picks some response shapes from it: without it,
+/// `GET /process/session/{id}/command/{cmd}/logs` answers with plain text that merges
+/// stdout and stderr; from 0.167.0 on it answers with JSON (`output`, `stdout`, `stderr`).
+const SDK_COMPAT_VERSION: &str = "0.167.0";
 
 /// Longest error body read to build an error message.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
