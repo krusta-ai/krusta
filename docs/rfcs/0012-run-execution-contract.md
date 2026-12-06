@@ -177,8 +177,9 @@ pub enum StepState {
     Unknown,
 }
 
-/// `sha256:<hex>` of the arguments in RFC 8785 canonical JSON. Built only from a value,
-/// never parsed from input.
+/// `sha256:<64 hex>` of the arguments in RFC 8785 canonical JSON. Built from a value with
+/// `ArgumentsHash::of(&Value)`; deserialization checks the format, and a bad value read from
+/// storage is `backend`. `AgentVersion` follows the same rules.
 pub struct ArgumentsHash(String);
 
 /// A value stored inline or, above the size threshold, in the tenant's `BlobStore`.
@@ -242,13 +243,14 @@ pub trait RunStore: Send + Sync {
   `retry_step`, and only one `retry_step` per attempt succeeds.
 - Deleting a run deletes its journal. Retention of finished journals follows the run's
   retention (#387).
-- `Run` gains `usage_through_seq: Option<u64>`: the highest `seq` such that the usage of
-  every finished record at or below it is included in `Run.usage` (defined like
-  `Checkpoint::journal_seq`, so records that finish out of order are not skipped). Backends
-  without transactions (key-value stores) write the step first and the run second; on
-  resume the engine adds the `usage` of every finished record above `usage_through_seq`
-  that the run does not include yet, so a crash between the two writes neither loses nor
-  doubles recorded usage.
+- `Run` gains `usage_through_seq: Option<u64>`: the highest `seq` such that every record at
+  or below it is finished. `Run.usage` holds exactly the usage of those records; a record
+  that finishes out of order is added when the finished prefix reaches it. On resume the
+  engine recomputes the usage above `usage_through_seq` from the records, so a crash
+  between writing the step and writing the run (backends without transactions write the
+  step first) neither loses nor doubles recorded usage. `finish_step` calls of one run are
+  serialized by the worker that holds its lease, so two parallel finishes never overwrite
+  each other's run update.
   The conformance suite kills a worker between the two writes.
 - A separate `JournalStore`, for an app that wants the journal on another backend, is a
   possible later split through storage routing (#386). It is not part of this RFC.
@@ -279,6 +281,7 @@ pub struct Checkpoint {
 
 ```rust
 /// Whether a tool call may run again with the same arguments. Declared in `ToolSpec`.
+#[derive(Default)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ToolEffect {
@@ -314,7 +317,8 @@ pub struct ToolContext {
 }
 ```
 
-`#[tool]` and `TypedTool` gain `EFFECT` (default `NonIdempotent`), and
+`ToolSpec` is not `#[non_exhaustive]` today, so the types PR first gives it a constructor
+and makes it `#[non_exhaustive]`, then adds `effect`. `#[tool]` and `TypedTool` gain `EFFECT` (default `NonIdempotent`), and
 `AgentBuilder::tool_effect(name, effect)` sets it for tools the agent does not own. MCP
 tools are `non_idempotent`: MCP's `readOnlyHint` and `idempotentHint` come from the
 server and are untrusted, so they count only for a server the app marks as trusted.
@@ -322,14 +326,31 @@ server and are untrusted, so they count only for a server the app marks as trust
 | Record on resume | `read_only` | `idempotent` | `non_idempotent` |
 |---|---|---|---|
 | `completed` or `failed` | Stored outcome | Stored outcome | Stored outcome |
-| `started` (the worker died or lost its lease mid-call) | `retry_step`, run again | `retry_step`, run again with the same `EffectKey` | Not run. The run suspends with `WaitKind::UncertainEffect`; a person decides |
+| `started` (the worker died or lost its lease mid-call) | `retry_step`, run again | `retry_step`, run again with the same `EffectKey` | Not run. The run pauses with `RunPause::UncertainEffect`; a person decides |
 
 A `cancelled` record belongs to a cancelled run, which is terminal and never resumes. A tool
 that runs out of time is `failed` with `timeout`, not `cancelled`.
 
-A person resolving an uncertain effect answers with one of: the effect happened (with an
-output the model will see), it did not happen (run it again with the same `EffectKey`), or
-fail the run. The answer is recorded in the journal and in the audit log (RFC 0011).
+The pause is on the run, not a journal record, so it takes no `seq` (a crash decides
+whether it happens, and a replay would not see it again). A person answers with an
+`UncertainEffectResolution`, which is applied to the `started` record the pause names and written to the
+audit log (RFC 0011):
+
+```rust
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UncertainEffectResolution {
+    /// It happened: `finish_step` records `completed` with this output, which the model sees.
+    Happened { output: Value },
+    /// It did not happen: `retry_step`, then run it again with the same `EffectKey`.
+    NotHappened,
+    /// Fail the run with `tool`.
+    FailRun,
+    /// Rejected with `invalid_input`.
+    #[serde(other)]
+    Unknown,
+}
+```
 
 `ToolEffect` and RFC 0010's `ToolRisk` answer different questions. Risk decides whether a
 call needs approval; effect decides whether it may be repeated. A forge comment is
@@ -440,7 +461,8 @@ arguments instead. They are validated (step 2) and the chain runs again with
 - `Allow` and `Ask` both allow the call, since a person just approved these arguments.
 - `Deny` still wins.
 - `Rewrite` does not apply silently: the call goes back to step 4 with the rewritten
-  arguments, so a person approves what will actually run.
+  arguments, so a person approves what will actually run. The decisions of every pass are
+  checkpointed before the next `begin_step` or wait, as for the first pass.
 
 `arguments` together with `output`, or with `approved: false`, is `invalid_input`. A call
 answered with `output` does not run: the output is part of the approval wait's recorded
@@ -467,11 +489,9 @@ pub struct PendingToolCall {
 #[non_exhaustive]
 pub enum WaitKind {
     ToolApproval { call_ids: Vec<ToolCallId> },
-    /// A `non_idempotent` effect whose outcome is unknown (see "Tool effects").
-    UncertainEffect { seq: u64 },
     Sleep { until: Timestamp },
-    /// A named external event (#369, #370).
-    Signal { name: String },
+    /// A named external event (#369, #370), validated like `ToolName`.
+    Signal { name: SignalName },
     #[serde(other)]
     Unknown,
 }
@@ -509,8 +529,8 @@ pub enum OnWaitTimeout {
   `conflict` on a record that is no longer `started`, so exactly one of them wins. A
   `Sleep` wakes up the same way.
 - The default for approvals is a timeout of 24 hours (today's `suspended_run_ttl`) with
-  `decline`. `UncertainEffect` has no timeout by default: only a person can say whether an
-  effect happened.
+  `decline`. A `RunPause::UncertainEffect` has no timeout: only a person can say whether
+  an effect happened.
 
 ### Agent version (`krusta_core::run`)
 
@@ -560,8 +580,8 @@ server. This RFC adds:
 - **Steps are visible.** `StepStarted { step_seq, kind }` comes before the events an
   effect produces, so a client knows which deltas and tool events belong to which journal
   step. `step_seq` is the journal's number; the envelope's `seq` stays the event's number.
-- **Retracted output.** When a model call is attempted again after a crash, the deltas of
-  the failed attempt were already sent. The engine emits `StepRetracted { step_seq }`
+- **Retracted output.** When any step is attempted again after a crash (a model call, or a
+  `read_only` or `idempotent` tool), the events of the failed attempt were already sent. The engine emits `StepRetracted { step_seq }`
   before the new attempt, and clients drop what they showed since the matching
   `StepStarted`.
 - **Version change.** `AgentVersionChanged { from, to }` when a run resumes on another
@@ -632,8 +652,9 @@ pub struct SecretName(String);
 
 /// Built by `FlowLimit::builder`; `build()` fails with `invalid_input` for a zero or for a
 /// number above 2^53 - 1 (rule 32). Deserialization runs the same checks
-/// (`#[serde(try_from = ...)]`). A tenant's limit may name a `ProviderKey` only when the
-/// secret's owner is the app, that tenant or one of its projects.
+/// (`#[serde(try_from = ...)]`). The setter of a tenant's limits fails with `invalid_input`
+/// when a limit names a `ProviderKey` whose owner is not the app, that tenant or one of its
+/// projects.
 #[non_exhaustive]
 pub struct FlowLimit {
     pub key: RateKey,
@@ -685,30 +706,39 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
   point, with the projected spend, so a call that would cross a budget does not start
   (#374). The run then pauses for a person (the factory's `escalation`) or fails with
   `budget_exceeded` (RFC 0010), as configured.
-- **Before every tool call** the same for the tool's key, after the policy allowed it.
+- **Before a step's tool calls** the same for each tool's key, after the pipeline allowed
+  them and before the step's first `begin_step`: all permits of the step or none, so a
+  step never pauses with calls recorded as `started` that did not run.
 - A concurrency slot is held by a run segment (from start or resume to suspension or end),
   so a suspended run holds none.
 - When a limit is reached the run waits up to `AgentBuilder::rate_limit_wait` (default
   30 s) for a permit, then pauses until `retry_after`. A run never spins on a full bucket.
-- **Flow-control pauses are not journal records.** Whether a limit is reached depends on
-  load, not on the run's code, so a pause must not take a `seq` that a replay would not
-  see again. The run's status becomes `suspended` with a `FlowPause` stored on the run; it
-  holds no slot, and its wake-up or deadline is a `Queue` job like a wait's. A budget pause
-  is answered by a person who raises the budget (`resume`) or cancels the run; it may have
-  a timeout after which the run fails with `budget_exceeded`.
+- **Pauses are not journal records.** Whether a limit is reached, or whether a worker
+  crashed mid-call, depends on load and luck, not on the run's code, so a pause must not
+  take a `seq` that a replay would not see again. The run's status becomes `suspended`
+  with a `RunPause` stored on the run; it holds no slot, and its wake-up or deadline is a
+  `Queue` job like a wait's. A pause is entered only between effects: never while a record
+  of the run is `started`, except the uncertain one it names.
+- On the server, a paused run has a `Suspension` whose `reason` is the pause's `type` and
+  whose `payload` is the `RunPause`. Resuming a `rate_limited` run is `conflict` (it wakes up
+  by itself); a `budget_exceeded` run resumes with a new `Budget` (RFC 0010 `RaiseBudget`)
+  or is cancelled, and may have a timeout after which it fails with `budget_exceeded`; an
+  `uncertain_effect` run resumes with an `UncertainEffectResolution`.
 
 ```rust
 pub struct Run {
     /* ... */
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flow_pause: Option<FlowPause>,
+    pub pause: Option<RunPause>,
 }
 
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum FlowPause {
+pub enum RunPause {
     RateLimited { until: Timestamp },
     BudgetExceeded { limit: BudgetLimit },
+    /// A `non_idempotent` record left `started` (see "Tool effects").
+    UncertainEffect { seq: u64 },
     #[serde(other)]
     Unknown,
 }
@@ -729,11 +759,16 @@ pub enum FlowPause {
 /// takes the tenant on every call (RFC 0011) and adds the prefix itself, so a key never
 /// names or reaches another tenant.
 pub struct BlobRef {
-    pub key: String,
+    pub key: BlobKey,
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
 }
+
+/// A key relative to the tenant: 1 to 1,024 characters, no control characters, no leading
+/// `/`, no `.` or `..` segment. Checked on construction and on deserialization; a bad key
+/// read from storage is `backend`.
+pub struct BlobKey(String);
 
 #[non_exhaustive]
 pub enum MediaSource {
@@ -762,7 +797,7 @@ pub enum MediaSource {
 |---|---|---|
 | 0003 (Proposed) | `RunStore` journal and event methods; `RateLimiter` trait; conformance suites | With the code that adds them |
 | 0004 (Accepted) | The tool call pipeline (parse errors returned to the model, `max_invalid_tool_calls`, `ToolPolicy` chain before approval, hooks), `ToolEffect` and `EffectKey`, `ToolCallApproval.arguments`, `PendingToolCall.reason`, `ResumeVersion`; an approval that times out is declined (`WaitPolicy`) instead of the run answering `not_found` after `suspended_run_ttl` | Its own PR, before the types PR |
-| 0006 (Accepted) | Durable events, `StepStarted`, `StepRetracted`, `AgentVersionChanged`, disconnect is not cancel, `Run.agent_version`, `usage_through_seq` and `flow_pause`, blob references rejected in client input | Its own PR, before the types PR |
+| 0006 (Accepted) | Durable events, `StepStarted`, `StepRetracted`, `AgentVersionChanged`, disconnect is not cancel, `Run.agent_version`, `usage_through_seq` and `pause`, the `Suspension` and resume payloads of each `RunPause`, blob references rejected in client input | Its own PR, before the types PR |
 | 0010 (Accepted) | `Policy` implements `ToolPolicy`; budgets checked before each call | Its own PR when the factory code starts |
 | 0011 (Proposed) | The fields of per-tenant limits are the `FlowLimit` of this RFC; `SecretRef` is defined here; journal keys start with the tenant | Updated in the types PR |
 
@@ -773,7 +808,8 @@ Order of PRs, each small and with a test that fails without it:
 3. Types in `krusta-core`, with docs and doctests and no logic: `ToolEffect`, `EffectKey`,
    the journal types, `ArgumentsHash`, `Payload`, `BlobRef`, `WaitKind`, `WaitPolicy`,
    `ToolPolicy`, `PolicyContext`, `ToolDecision`, `AgentVersion`, `RateKey`, `SecretRef`,
-   `FlowLimit`, `FlowPause`, the new fields and events, and the `policy_denied` and
+   `FlowLimit`, `RunPause`, `UncertainEffectResolution`, `SignalName`, `BlobKey`, the new
+   fields and events, and the `policy_denied` and
    `budget_exceeded` error codes of RFC 0010. Run `cargo xtask schema`.
 4. Phase 4, after the run lease (#453): the journal in `RunStore` with the conformance
    suite (same `seq` twice, a stale fence, a record in another tenant, a worker killed
