@@ -586,7 +586,7 @@ impl RunManager {
         let run_id = run_id.clone();
         spawn_in_span(async move { manager.start_stored_detached(agent, tenant, run_id).await })
             .await
-            .map_err(|_| Error::internal("starting the stored run panicked"))?
+            .map_err(|err| Error::internal("starting the stored run panicked").with_source(err))?
     }
 
     async fn start_stored_detached(
