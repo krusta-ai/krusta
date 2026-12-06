@@ -1,0 +1,5 @@
+error: `#[tool]` cannot build a struct name from `__` (got ``); name the function in `snake_case`, starting with a letter
+ --> tests/ui/fail/name_only_underscores.rs:7:10
+  |
+7 | async fn __(_ctx: &ToolContext, input: u32) -> Result<u32> {
+  |          ^^
