@@ -650,8 +650,30 @@ impl AppManifest {
     }
 }
 
-/// Reads a UTF-8 file of at most [`MAX_FILE_LEN`] bytes.
-fn read_small_file(path: &Path) -> Result<String> {
+/// Reads a project file (such as [`CONFIG_FILE`] or an instructions file) the way the
+/// runtime does: it must be a regular UTF-8 file of at most [`MAX_FILE_LEN`] bytes.
+///
+/// A missing, oversized, non-UTF-8 or non-regular file is an `invalid_input` error; other
+/// I/O failures are `backend` errors. Blocking file I/O: call it through `spawn_blocking`
+/// from async code.
+///
+/// ```
+/// use krusta_core::app::{MAX_FILE_LEN, read_small_file};
+///
+/// let dir = std::env::temp_dir().join(format!("krusta-doc-{}", std::process::id()));
+/// std::fs::create_dir_all(&dir)?;
+/// let small = dir.join("agent.md");
+/// std::fs::write(&small, "You are helpful.")?;
+/// assert_eq!(read_small_file(&small)?, "You are helpful.");
+///
+/// let big = dir.join("big.md");
+/// std::fs::write(&big, vec![b'a'; MAX_FILE_LEN as usize + 1])?;
+/// assert!(read_small_file(&big).is_err());
+/// assert!(read_small_file(&dir).is_err()); // not a regular file
+/// std::fs::remove_dir_all(&dir)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_small_file(path: &Path) -> Result<String> {
     use std::io::Read;
 
     let describe = |err: std::io::Error| {
