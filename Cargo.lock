@@ -1178,6 +1178,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "krusta-cli"
+version = "0.0.0"
+dependencies = [
+ "krusta-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "krusta-cloudflare"
 version = "0.0.0"
 dependencies = [

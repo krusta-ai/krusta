@@ -1,0 +1,265 @@
+//! End-to-end tests: the real `krusta` binary on a small project.
+//!
+//! The project is a std-only Rust binary that follows the RFC 0005 contract (reads
+//! `KRUSTA_ADDR`, `KRUSTA_MODE`, `KRUSTA_PROJECT_DIR`, serves `GET /v1/health`), so these
+//! tests do not depend on the Krusta server.
+
+// Test code: helpers outside `#[test]` functions may panic, and the timings are printed
+// so the dev-loop budget is visible in CI logs.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr
+)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use krusta_core::app::{AppManifest, MANIFEST_FILE};
+use sha2::{Digest, Sha256};
+
+const KRUSTA: &str = env!("CARGO_BIN_EXE_krusta");
+
+const MAIN_RS: &str = r#"
+use std::io::{Read, Write};
+
+const VERSION: &str = "one";
+
+fn main() {
+    let addr = std::env::var("KRUSTA_ADDR").unwrap_or_else(|_| "127.0.0.1:4111".into());
+    let dir = std::env::var("KRUSTA_PROJECT_DIR").unwrap_or_else(|_| ".".into());
+    let mode = std::env::var("KRUSTA_MODE").unwrap_or_default();
+    let instructions = std::fs::read_to_string(format!("{dir}/agents/a.md")).unwrap_or_default();
+    let body = format!("{VERSION}|{mode}|{}", instructions.trim());
+    let listener = std::net::TcpListener::bind(&addr).unwrap();
+    for stream in listener.incoming() {
+        let mut stream = stream.unwrap();
+        let mut request = [0u8; 1024];
+        let read = stream.read(&mut request).unwrap_or(0);
+        let quit = request[..read].starts_with(b"GET /quit ");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        if quit {
+            return;
+        }
+    }
+}
+"#;
+
+/// A throwaway project with its own target directory.
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "krusta-cli-e2e-{name}-{}",
+            krusta_core::id::RunId::generate()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("agents")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), MAIN_RS).unwrap();
+        fs::write(
+            dir.join("krusta.json"),
+            r#"{"name":"demo","agents":[{"id":"a","instructions":"agents/a.md"}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("agents/a.md"), "Be brief.\n").unwrap();
+        Self {
+            dir: dir.canonicalize().unwrap(),
+        }
+    }
+
+    fn krusta(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(KRUSTA);
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("CARGO_TARGET_DIR", self.dir.join("target"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.krusta(args).output().unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sha256_hex(path: &Path) -> String {
+    use std::fmt::Write;
+    Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        })
+}
+
+#[test]
+fn build_writes_a_valid_bundle() {
+    let project = Fixture::new("build");
+    let out = project.dir.join("dist");
+    let output = project.run(&["build", "--out", out.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        out.display().to_string()
+    );
+
+    let manifest: AppManifest =
+        serde_json::from_str(&fs::read_to_string(out.join(MANIFEST_FILE)).unwrap()).unwrap();
+    manifest.validate().unwrap();
+    assert_eq!(manifest.name.as_str(), "demo");
+    assert_eq!(manifest.version, "0.1.0");
+    let paths: Vec<_> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    let exe = manifest.entrypoint.as_str();
+    assert!(paths.contains(&exe) && paths.contains(&"krusta.json"));
+    assert!(paths.contains(&"agents/a.md"));
+    for file in &manifest.files {
+        let on_disk = file.path.resolve(&out);
+        assert_eq!(file.sha256.as_str(), sha256_hex(&on_disk), "{}", file.path);
+        assert_eq!(file.size_bytes, fs::metadata(&on_disk).unwrap().len());
+    }
+
+    // A second build replaces the previous bundle.
+    fs::write(project.dir.join("agents/a.md"), "Be kind.\n").unwrap();
+    let again = project.run(&["build", "--out", out.to_str().unwrap()]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(
+        fs::read_to_string(out.join("agents/a.md")).unwrap(),
+        "Be kind.\n"
+    );
+
+    // But never a directory that is not a bundle.
+    let foreign = project.dir.join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("keep.txt"), "mine").unwrap();
+    let refused = project.run(&["build", "--out", foreign.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert_eq!(
+        fs::read_to_string(foreign.join("keep.txt")).unwrap(),
+        "mine"
+    );
+}
+
+#[test]
+fn build_fails_on_a_missing_instructions_file() {
+    let project = Fixture::new("missing");
+    fs::remove_file(project.dir.join("agents/a.md")).unwrap();
+    let output = project.run(&["build", "--out", "dist"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("agents/a.md"));
+    assert!(!project.dir.join("dist").exists());
+}
+
+#[test]
+fn outside_a_project_is_an_input_error() {
+    let dir = std::env::temp_dir();
+    let output = Command::new(KRUSTA)
+        .arg("build")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    // The temp dir could hold a stray krusta.json from someone else; only check the code
+    // when it does not.
+    if !dir.join("krusta.json").exists() {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+    let unknown = Command::new(KRUSTA).arg("nope").output().unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+}
+
+/// Body of `GET <path>`, if the server answers.
+fn get(addr: SocketAddr, path: &str) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+}
+
+fn wait_for_body(addr: SocketAddr, expected: &str, timeout: Duration) -> Duration {
+    let started = Instant::now();
+    let mut last = None;
+    while started.elapsed() < timeout {
+        last = get(addr, "/v1/health");
+        if last.as_deref() == Some(expected) {
+            return started.elapsed();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("expected {expected:?} within {timeout:?}, last answer {last:?}");
+}
+
+/// Stops `krusta dev` and the app it runs, and returns what the CLI printed.
+fn stop(mut dev: Child, addr: SocketAddr, log: &Path) -> String {
+    let _ = get(addr, "/quit");
+    std::thread::sleep(Duration::from_millis(400));
+    let _ = dev.kill();
+    let _ = dev.wait();
+    fs::read_to_string(log).unwrap_or_default()
+}
+
+#[test]
+fn dev_restarts_without_rebuilding_on_instructions_and_rebuilds_on_rust() {
+    let project = Fixture::new("dev");
+    let addr: SocketAddr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let log = project.dir.join("dev.log");
+    let dev = project
+        .krusta(&["dev", "--addr", &addr.to_string()])
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+
+    let result = std::panic::catch_unwind(|| {
+        let cold = wait_for_body(addr, "one|dev|Be brief.", Duration::from_secs(180));
+
+        fs::write(project.dir.join("agents/a.md"), "Be kind.\n").unwrap();
+        let restart = wait_for_body(addr, "one|dev|Be kind.", Duration::from_secs(10));
+
+        let main_rs = MAIN_RS.replace("\"one\"", "\"two\"");
+        fs::write(project.dir.join("src/main.rs"), main_rs).unwrap();
+        let rebuild = wait_for_body(addr, "two|dev|Be kind.", Duration::from_secs(180));
+        eprintln!("cold start {cold:?}, instructions restart {restart:?}, rebuild {rebuild:?}");
+    });
+    let output = stop(dev, addr, &log);
+    if let Err(panic) = result {
+        eprintln!("krusta dev output:\n{output}");
+        std::panic::resume_unwind(panic);
+    }
+    assert!(output.contains("restarting without rebuilding"), "{output}");
+    assert!(
+        output.contains("Rust sources changed: rebuilding"),
+        "{output}"
+    );
+}
