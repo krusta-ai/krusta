@@ -1,5 +1,38 @@
 {
   "$defs": {
+    "BlobKey": {
+      "description": "Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment.",
+      "maxLength": 1024,
+      "minLength": 1,
+      "type": "string"
+    },
+    "BlobRef": {
+      "description": "A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal\npayloads and, later, media in messages (RFC 0012, \"Content by reference\").",
+      "properties": {
+        "content_type": {
+          "description": "MIME type, if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/BlobKey",
+          "description": "Key, relative to the tenant."
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "size"
+      ],
+      "type": "object"
+    },
     "ContentPart": {
       "description": "One piece of a message. Messages are lists of parts, so text, images and tool calls can\nbe mixed in one turn.\n\nOn the wire the variant is the `type` field: `{\"type\": \"text\", \"text\": \"Hi\"}`.",
       "oneOf": [
@@ -157,7 +190,7 @@
       "type": "object"
     },
     "MediaSource": {
-      "description": "Where the bytes of a media part come from.",
+      "description": "Where the bytes of a media part come from.\n\nOnly the server writes [`Blob`](Self::Blob) references: client input that contains one,\nor a source this version does not know, is rejected (RFC 0012, \"Content by reference\").",
       "oneOf": [
         {
           "description": "A URL the model provider can fetch.",
@@ -192,6 +225,37 @@
           "required": [
             "type",
             "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bytes stored in the tenant's `BlobStore`. The model provider adapter resolves the\nreference when it builds a request, so providers never see it.",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef",
+              "description": "The stored blob."
+            },
+            "type": {
+              "const": "blob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "blob"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A source added by a newer version. Its content was lost when this version parsed\nit, so it is never sent to a model or accepted as input.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         }

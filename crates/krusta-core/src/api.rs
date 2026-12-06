@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::id::{AgentId, ResourceId, RunId, ThreadId};
-use crate::message::{ContentPart, Message, Role};
+use crate::message::{ContentPart, MediaSource, Message, Role};
 use crate::run::Run;
 use crate::tool::ToolSpec;
 use crate::trace::{SpanRecord, SpanStatus, TraceId, UnixNanos};
@@ -95,7 +95,8 @@ impl InputMessage {
     ///
     /// Fails with `invalid_input` when the role is not `user`, when there are no parts, or
     /// when a part is not text or an image (tool calls, tool results, reasoning and parts of
-    /// unknown type are rejected).
+    /// unknown type are rejected), or when an image uses a `blob` source or one this version
+    /// does not know.
     ///
     /// ```
     /// use krusta_core::api::InputMessage;
@@ -120,6 +121,21 @@ impl InputMessage {
         {
             return Err(Error::invalid_input(
                 "input messages may only contain text and image parts",
+            ));
+        }
+        // Only the server writes blob references, so a caller can never point a run at a
+        // blob it does not own; an unknown source lost its content when it was parsed.
+        if self.content.iter().any(|part| {
+            matches!(
+                part,
+                ContentPart::Image {
+                    source: MediaSource::Blob { .. } | MediaSource::Unknown,
+                    ..
+                }
+            )
+        }) {
+            return Err(Error::invalid_input(
+                "input images must use a `url` or `base64` source",
             ));
         }
         let mut message = Message::new(self.role, self.content);
@@ -260,6 +276,29 @@ mod tests {
             ..InputMessage::user("x")
         };
         assert!(empty.into_message().is_err());
+    }
+
+    #[test]
+    fn blob_and_unknown_image_sources_are_rejected() {
+        for source in [
+            json!({"type": "blob", "blob": {"key": "runs/run_1/media/0", "size": 3}}),
+            json!({"type": "from_the_future", "id": "x"}),
+        ] {
+            let input: InputMessage = serde_json::from_value(json!({
+                "role": "user",
+                "content": [{"type": "image", "media_type": "image/png", "source": source}],
+            }))
+            .unwrap();
+            let err = input.into_message().unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{source}");
+        }
+        let url: InputMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [{"type": "image", "media_type": "image/png",
+                         "source": {"type": "url", "url": "https://example.com/a.png"}}],
+        }))
+        .unwrap();
+        assert!(url.into_message().is_ok());
     }
 
     #[test]

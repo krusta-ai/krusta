@@ -1,6 +1,7 @@
 use super::*;
 use krusta_core::connector::ModelSettings;
 use krusta_core::id::ToolCallId;
+use krusta_core::message::{BlobKey, BlobRef};
 use rig_core::serde_json::{self, json};
 
 fn call_id(id: &str) -> ToolCallId {
@@ -116,6 +117,24 @@ fn unknown_image_media_type_is_unsupported() {
     );
     let err = to_rig_request(&request(vec![msg])).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);
+}
+
+#[test]
+fn blob_and_unknown_image_sources_are_unsupported() {
+    let blob = MediaSource::Blob {
+        blob: BlobRef::new(BlobKey::try_from("runs/run_1/media/0").unwrap(), 3),
+    };
+    for source in [blob, MediaSource::Unknown] {
+        let msg = Message::new(
+            Role::User,
+            vec![ContentPart::Image {
+                media_type: "image/png".into(),
+                source,
+            }],
+        );
+        let err = to_rig_request(&request(vec![msg])).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+    }
 }
 
 #[test]

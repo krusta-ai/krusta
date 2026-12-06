@@ -212,6 +212,17 @@ fn to_rig_image(media_type: &str, source: &MediaSource) -> Result<Image> {
     let data = match source {
         MediaSource::Url { url } => DocumentSourceKind::url(url.clone()),
         MediaSource::Base64 { data } => DocumentSourceKind::base64(data.clone()),
+        MediaSource::Blob { .. } => {
+            return Err(Error::unsupported(
+                "images stored as blob references are not resolved by this adapter yet",
+            ));
+        }
+        // `Unknown` and sources added later: their content cannot be sent.
+        _ => {
+            return Err(Error::unsupported(
+                "image source of an unknown type cannot be sent to the model",
+            ));
+        }
     };
     Ok(Image {
         data,
