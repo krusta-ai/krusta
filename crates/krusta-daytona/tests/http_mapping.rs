@@ -524,6 +524,58 @@ async fn start_timeout_deletes_the_sandbox() {
 }
 
 #[tokio::test]
+async fn dropped_create_still_deletes_the_sandbox() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "sbx-1", "state": "creating" })),
+        )
+        .mount(&server)
+        .await;
+    // The sandbox never starts.
+    Mock::given(method("GET"))
+        .and(path("/api/sandbox/sbx-1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "sbx-1", "state": "creating" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/sandbox/sbx-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let mut config = config(&server);
+    config.start_timeout = Duration::from_secs(30);
+    let provider = DaytonaProvider::new(config).unwrap();
+    // The caller gives up (tool timeout, cancelled run) while the sandbox is starting.
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(300),
+        provider.create(&SandboxSpec::default()),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "create finished before it was cancelled"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let requests = server.received_requests().await.unwrap();
+        if requests.iter().any(|r| {
+            r.method == wiremock::http::Method::DELETE && r.url.path() == "/api/sandbox/sbx-1"
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sandbox was not deleted after create was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn invalid_sandbox_id_from_daytona_is_a_backend_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
