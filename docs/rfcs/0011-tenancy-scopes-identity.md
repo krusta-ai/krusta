@@ -92,10 +92,9 @@ Rules:
    two unrelated records, and ids in one tenant are independent of ids in another.
 2. **Nothing changes tenant.** A thread may move to another project of the same tenant
    (an explicit, audited operation); it never moves to another tenant. Knowledge already
-   promoted to the old project stays there; the thread's messages move with it. The one
-   exception is an operator-only, one-time migration out of `default` before a server
-   switches to `TenancyMode::Multi` (see [The simple path](#the-simple-path)); it is a
-   CLI command, never a `/v1` operation.
+   promoted to the old project stays there; the thread's messages move with it. The only
+   possible exception is an operator migration out of `default` (see
+   [The simple path](#the-simple-path)), never a `/v1` operation.
 3. **Subthreads inherit the scope.** A subthread's tenant and project are the root's; the
    API does not accept others. It records `parent` and `root`, so a whole tree loads with
    one query.
@@ -570,10 +569,10 @@ there is. Agent, tool and workflow code is the same in both modes; tools read th
 from `ToolContext` only if they need it.
 
 Moving up is a data change, not a schema change: in single-tenant mode every record is
-written with `tenant_id = 'default'`. Before switching to multi-tenant mode, the
-operator moves them to the first customer's tenant with one command
-(`krusta tenant move default <tenant>`), because `Multi` rejects callers in `default`.
-The command aborts and changes nothing if the target tenant already holds records. Projects stay optional
+written with `tenant_id = 'default'`, and `Multi` rejects callers in `default`. An app
+that will be multi-tenant starts in `Multi`. Moving existing `default` data to a
+customer's tenant is an operator migration that this RFC does not design (see Open
+questions). Projects stay optional
 forever. The `/v1` routes are the same in both modes, because the tenant comes from the
 credential and not from the URL.
 
@@ -603,7 +602,6 @@ All in unpublished v1 code:
 |---|---|---|
 | 0001 (Proposed) | New wire types; `Owner` becomes `Principal`, a tagged union instead of an untagged object (a wire shape change, allowed because v1 is unpublished); `tenant_id` on stored records | In the types PR |
 | 0003 (Proposed) | Storage traits take the tenant; `Cache`/`Queue` prefixes; isolation suite | In the storage traits PR |
-| 0005 (Proposed) | `krusta tenant move` (operator migration out of `default`) | In the CLI PR (step 6) |
 | 0006 (Accepted) | Ownership: tenant in the key, ids unique per tenant, stored resources, traces filtered by tenant, `Caller` from the `Authenticator`, `TenancyMode` | Its own PR before the server code |
 | 0007 (Accepted) | `LaravelAuth` names the tenant relation | Additive, its own PR |
 | 0010 (Accepted) | Task in a project, repository as a `Source`, stages as subthreads, `approver` role together with the forge check, tenant budget ceiling | Its own PR when the factory code starts |
@@ -619,14 +617,8 @@ Order of PRs, each small and with a test that fails without it:
    migration. Existing rows go to the tenant recorded in their owner, or `default`.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
    resources, per-tenant limits.
-6. CLI: `krusta tenant move`, after every backend keys by tenant. It moves every record
-   of `ThreadStore`, `RunStore`, `VectorStore` and `BlobStore` (checkpoints and queued
-   runs included) and rewrites tenant fields inside records, such as a queued run's
-   `context.caller.scope.tenant_id`. Each trait gets a provided
-   `move_tenant(from, to)` method that answers `unsupported` by default; the backend PRs
-   (step 4) implement it in one transaction where the backend allows.
-7. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
-8. Phase 4: audit sink. Phase 5: projects, sources and knowledge scopes. Phase 6:
+6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
+7. Phase 4: audit sink. Phase 5: projects, sources and knowledge scopes. Phase 6:
    `Authorizer` and built-in roles.
 
 ## Alternatives considered
@@ -649,6 +641,12 @@ Order of PRs, each small and with a test that fails without it:
   operators can come later.
 
 ## Open questions
+
+- **Leaving `default`.** Should there be an operator command that moves a single-tenant
+  deployment's data into a named tenant? It must cover every store (checkpoints, queued
+  runs, queue jobs, vectors, blobs), rewrite tenant fields inside records, and either move
+  everything or nothing across stores. If it comes, it gets its own RFC change (0005 for
+  the CLI, 0003 for a store method) and only ever moves out of `default`.
 
 - **Ids.** Generated ids stay random (unique in practice everywhere), but uniqueness is
   only guaranteed per tenant. Should the wire format ever show a tenant-qualified id, or
