@@ -17,6 +17,7 @@
 | [`spec/`](spec) | Language-neutral contract: JSON Schemas and the OpenAPI draft |
 | [`docs/rfcs/`](docs/rfcs) | Design decisions |
 | [`docs/roadmap.md`](docs/roadmap.md) | What each phase delivers |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute: workflow, style, labels |
 | [`AGENTS.md`](AGENTS.md) | Rules for contributors and coding agents |
 
 ## Development

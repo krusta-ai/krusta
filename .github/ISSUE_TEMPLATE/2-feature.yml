@@ -1,0 +1,29 @@
+name: Feature request
+description: A new capability or an improvement to an existing one.
+title: "<crate or area>: "
+labels: ["type:feature", "status:needs-triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and why it is hard or impossible today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What you would like Krusta to do. Sketch the API if you have one in mind.
+      render: rust
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds or other designs you considered.
+  - type: checkboxes
+    id: rfc
+    attributes:
+      label: Public API
+      options:
+        - label: This adds or changes a public type, trait or wire format (it will need an RFC first).

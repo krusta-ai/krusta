@@ -1,0 +1,23 @@
+name: Documentation
+description: Missing, wrong or unclear documentation or examples.
+title: "docs: "
+labels: ["type:docs", "status:needs-triage"]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: Page, file or item (for example `krusta::Agent` or docs/rfcs/0004-agent.md).
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is missing, wrong or confusing.
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix

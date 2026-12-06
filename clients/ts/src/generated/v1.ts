@@ -55,6 +55,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Runs this server keeps in memory (running, suspended, and recently finished), newest first, that the caller started (other callers' runs are not listed). Suspended runs carry the reason and payload they wait on, so a client can show pending approvals; while a resume or cancel is in progress a run has no `suspension` and is left out of `status=suspended`. `next_cursor` names the last run listed, so runs that start or change between two pages do not shift the next page. */
+        get: operations["listRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/runs/{run_id}": {
         parameters: {
             query?: never;
@@ -566,6 +583,37 @@ export interface components {
             type: "unknown";
         });
         /**
+         * RunStatus
+         * @description Lifecycle of a run.
+         *
+         *     ```text
+         *     pending ──► running ──► completed
+         *        │          │  ▲
+         *        │          ▼  │
+         *        │       suspended          (waiting for a person or an event)
+         *        │          │
+         *        └──────────┴──────► failed | cancelled
+         *     ```
+         */
+        "RunStatus.schema": "pending" | "running" | "suspended" | "completed" | "failed" | "cancelled";
+        /** @description Why a run is suspended, as sent in its `suspended` event. */
+        Suspension: {
+            /** @description Data the resumer needs (for example the tool call awaiting approval). */
+            payload?: unknown;
+            /** @description Why, for display. */
+            reason: string;
+        };
+        /**
+         * RunInfo
+         * @description One item of `GET /v1/runs`: a run and, while it is suspended, why.
+         */
+        "RunInfo.schema": {
+            /** @description The run. */
+            run: components["schemas"]["Run"];
+            /** @description Set while the run is `suspended`. */
+            suspension?: components["schemas"]["Suspension"] | null;
+        };
+        /**
          * Run
          * @description One execution, as stored and as returned by the HTTP API.
          *
@@ -829,6 +877,36 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RunResult.schema"];
                     "text/event-stream": components["schemas"]["EventEnvelope.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listRuns: {
+        parameters: {
+            query?: {
+                status?: components["schemas"]["RunStatus.schema"];
+                agent_id?: components["schemas"]["Id"];
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runs, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["RunInfo.schema"][];
+                        next_cursor?: string;
+                    };
                 };
             };
             401: components["responses"]["Unauthorized"];

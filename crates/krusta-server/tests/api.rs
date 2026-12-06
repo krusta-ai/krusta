@@ -12,7 +12,7 @@ use axum::routing::get;
 use axum::{Router, extract::State};
 use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
-use krusta_core::api::{AgentInfo, RunResult};
+use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::message::Message;
@@ -27,6 +27,8 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token";
+/// Token of a second user, who must not see the first user's runs.
+const OTHER_TOKEN: &str = "other-token";
 
 /// How a fake agent produces events.
 enum Script {
@@ -142,9 +144,12 @@ fn hello_script() -> Vec<RunEvent> {
 }
 
 fn server_with(agents: Vec<Arc<dyn AgentRunner>>, streams: StreamConfig) -> Router {
-    let mut builder = Server::builder()
-        .auth(Arc::new(SimpleAuth::new().token(TOKEN, "tester").unwrap()))
-        .streams(streams);
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let mut builder = Server::builder().auth(Arc::new(auth)).streams(streams);
     for agent in agents {
         builder = builder.agent(agent);
     }
@@ -501,6 +506,177 @@ async fn suspended_runs_resume_with_the_next_seq() {
     );
 }
 
+async fn list_runs(router: &Router, query: &str) -> Page<RunInfo> {
+    let res = send(
+        router,
+        request(Method::GET, &format!("/v1/runs{query}"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    serde_json::from_value(json_body(res).await).unwrap()
+}
+
+/// Starts one run per agent, in order, with distinct creation times.
+async fn start_runs(router: &Router, agents: &[&str]) -> Vec<RunId> {
+    let mut ids = Vec::new();
+    for agent in agents {
+        let res = send(
+            router,
+            request(
+                Method::POST,
+                &format!("/v1/agents/{agent}/runs"),
+                Some(run_body("Oi")),
+            ),
+        )
+        .await;
+        let result: RunResult = serde_json::from_value(json_body(res).await).unwrap();
+        ids.push(result.run.id);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ids
+}
+
+#[tokio::test]
+async fn runs_are_listed_with_their_suspension() {
+    let mut support = FakeAgent::new(
+        "support",
+        vec![
+            RunEvent::RunStarted,
+            RunEvent::Suspended {
+                reason: "approve tool".into(),
+                payload: json!({"call_id": "c1"}),
+            },
+        ],
+    );
+    support.resume_script = vec![finished()];
+    let hello = FakeAgent::new("hello", vec![RunEvent::RunStarted, finished()]);
+    let router = server(vec![Arc::new(support), Arc::new(hello)]);
+    let ids = start_runs(&router, &["hello", "support", "hello"]).await;
+
+    let all = list_runs(&router, "").await;
+    let listed: Vec<_> = all.items.iter().map(|info| info.run.id.clone()).collect();
+    assert_eq!(listed, ids.iter().rev().cloned().collect::<Vec<_>>());
+    assert!(all.next_cursor.is_none());
+
+    let waiting = list_runs(&router, "?status=suspended").await;
+    assert_eq!(waiting.items.len(), 1);
+    let info = &waiting.items[0];
+    assert_eq!(info.run.id, ids[1]);
+    let suspension = info.suspension.as_ref().unwrap();
+    assert_eq!(suspension.reason, "approve tool");
+    assert_eq!(suspension.payload, json!({"call_id": "c1"}));
+
+    let first = list_runs(&router, "?agent_id=hello&limit=1").await;
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].run.id, ids[2]);
+    assert!(first.items[0].suspension.is_none());
+    let cursor = first.next_cursor.unwrap();
+    // A run started between two pages does not shift the next page.
+    start_runs(&router, &["hello"]).await;
+    let second = list_runs(&router, &format!("?agent_id=hello&limit=1&cursor={cursor}")).await;
+    assert_eq!(second.items[0].run.id, ids[0]);
+    assert!(second.next_cursor.is_none());
+
+    for bad in ["?status=sleeping", "?cursor=x", "?limit=0", "?agent_id=.."] {
+        let res = send(
+            &router,
+            request(Method::GET, &format!("/v1/runs{bad}"), None),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            &format!("/v1/runs/{}/resume", ids[1]),
+            Some(json!({"payload": {"approved": true}})),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    sse_body(
+        send(
+            &router,
+            request(Method::GET, &format!("/v1/runs/{}/events", ids[1]), None),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(list_runs(&router, "?status=suspended").await.items.len(), 0);
+    let done = list_runs(&router, "?status=completed&agent_id=support").await;
+    assert_eq!(done.items.len(), 1);
+    assert!(done.items[0].suspension.is_none());
+}
+
+/// Suspends a run of `support` and returns the router and the run id.
+async fn suspended_run() -> (Router, RunId) {
+    let mut support = FakeAgent::new(
+        "support",
+        vec![
+            RunEvent::RunStarted,
+            RunEvent::Suspended {
+                reason: "approve tool".into(),
+                payload: json!({"call_id": "c1"}),
+            },
+        ],
+    );
+    support.resume_script = vec![finished()];
+    let router = server(vec![Arc::new(support)]);
+    let id = start_runs(&router, &["support"]).await.remove(0);
+    (router, id)
+}
+
+#[tokio::test]
+async fn cancelled_runs_are_listed_without_suspension() {
+    let (router, id) = suspended_run().await;
+    let res = send(
+        &router,
+        request(Method::POST, &format!("/v1/runs/{id}/cancel"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(list_runs(&router, "?status=suspended").await.items.len(), 0);
+    let cancelled = list_runs(&router, "?status=cancelled").await;
+    assert_eq!(cancelled.items.len(), 1);
+    assert_eq!(cancelled.items[0].run.id, id);
+    assert!(cancelled.items[0].suspension.is_none());
+}
+
+#[tokio::test]
+async fn runs_of_other_users_are_hidden() {
+    let (router, id) = suspended_run().await;
+    let as_other = |method: Method, uri: String, body: Option<Value>| {
+        let mut req = request(method, &uri, body);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {OTHER_TOKEN}").parse().unwrap(),
+        );
+        req
+    };
+    let res = send(&router, as_other(Method::GET, "/v1/runs".into(), None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page: Page<RunInfo> = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(page.items.len(), 0);
+    for (method, uri, body) in [
+        (Method::GET, format!("/v1/runs/{id}"), None),
+        (Method::GET, format!("/v1/runs/{id}/events"), None),
+        (
+            Method::POST,
+            format!("/v1/runs/{id}/resume"),
+            Some(json!({"payload": {"approved": true}})),
+        ),
+        (Method::POST, format!("/v1/runs/{id}/cancel"), None),
+    ] {
+        let res = send(&router, as_other(method, uri.clone(), body)).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+    // The owner still sees it, untouched.
+    let mine = list_runs(&router, "?status=suspended").await;
+    assert_eq!(mine.items[0].run.id, id);
+}
+
 #[tokio::test]
 async fn failures_are_recorded_and_secrets_hidden() {
     let failing = FakeAgent::new(
@@ -638,11 +814,11 @@ async fn custom_routes_reach_agents_and_require_auth() {
             .start(
                 agent,
                 serde_json::from_value(run_body("from custom route")).unwrap(),
-                caller,
+                caller.clone(),
             )
             .await
             .unwrap();
-        let result = state.runs().wait(&id).await.unwrap();
+        let result = state.runs().wait(&id, &caller).await.unwrap();
         result.messages[0].text()
     }
     let server = Server::builder()
@@ -765,7 +941,7 @@ async fn all_events(server: &Server, run_id: &RunId) -> Vec<(u64, String)> {
     let events: Vec<EventEnvelope> = server
         .state()
         .runs()
-        .subscribe(run_id, None)
+        .subscribe(run_id, None, &RequestContext::default())
         .await
         .unwrap()
         .collect()
@@ -803,9 +979,17 @@ async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
         )
         .await
         .unwrap();
-    let suspended = state.runs().wait(&id).await.unwrap();
+    let suspended = state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(suspended.run.status(), RunStatus::Suspended);
-    let run = state.runs().cancel(&id).await.unwrap();
+    let run = state
+        .runs()
+        .cancel(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(run.status(), RunStatus::Cancelled);
     assert_eq!(
         all_events(&server, &id).await,
@@ -836,7 +1020,11 @@ async fn concurrent_resumes_call_the_agent_once() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let ok = json!({"approved": true});
     let (a, b) = tokio::join!(
         state
@@ -848,7 +1036,11 @@ async fn concurrent_resumes_call_the_agent_once() {
     assert!(a.is_ok() != b.is_ok(), "exactly one resume wins");
     let err = a.err().or(b.err()).unwrap();
     assert_eq!(err.code(), ErrorCode::Conflict);
-    let done = state.runs().wait(&id).await.unwrap();
+    let done = state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(done.run.status(), RunStatus::Completed);
 }
 
@@ -866,13 +1058,17 @@ async fn cancel_during_resume_wins_and_does_not_hang() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let resume = state
         .runs()
         .resume(&id, json!({"approved": true}), RequestContext::default());
     let cancel = async {
         tokio::time::sleep(Duration::from_millis(10)).await;
-        state.runs().cancel(&id).await
+        state.runs().cancel(&id, &RequestContext::default()).await
     };
     let (resumed, cancelled) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(resume, cancel)
@@ -916,7 +1112,11 @@ async fn a_dropped_resume_does_not_wedge_the_run() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let dropped = tokio::time::timeout(
         Duration::from_millis(10),
         state
@@ -927,7 +1127,11 @@ async fn a_dropped_resume_does_not_wedge_the_run() {
     assert!(dropped.is_err(), "the resume was dropped mid-way");
     let done = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let result = state.runs().wait(&id).await.unwrap();
+            let result = state
+                .runs()
+                .wait(&id, &RequestContext::default())
+                .await
+                .unwrap();
             if result.run.status().is_terminal() {
                 return result;
             }
@@ -956,7 +1160,11 @@ async fn a_panicking_resume_without_a_caller_fails_the_run() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let dropped = tokio::time::timeout(
         Duration::from_millis(10),
         state
@@ -966,12 +1174,20 @@ async fn a_panicking_resume_without_a_caller_fails_the_run() {
     .await;
     assert!(dropped.is_err());
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let run = state.runs().get(&id).await.unwrap().unwrap();
-    assert_eq!(run.status(), RunStatus::Failed);
-    let err = tokio::time::timeout(Duration::from_secs(2), state.runs().cancel(&id))
+    let run = state
+        .runs()
+        .get(&id, &RequestContext::default())
         .await
-        .expect("cancel answers")
-        .unwrap_err();
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.runs().cancel(&id, &RequestContext::default()),
+    )
+    .await
+    .expect("cancel answers")
+    .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
 }
 
@@ -990,13 +1206,17 @@ async fn cancel_does_not_wait_for_a_hanging_resume() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let resume = state
         .runs()
         .resume(&id, json!({"approved": true}), RequestContext::default());
     let cancel = async {
         tokio::time::sleep(Duration::from_millis(10)).await;
-        state.runs().cancel(&id).await
+        state.runs().cancel(&id, &RequestContext::default()).await
     };
     let (resumed, cancelled) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(resume, cancel)
@@ -1046,7 +1266,11 @@ async fn usage_events_are_summed_and_kept_on_cancel() {
         )
         .await
         .unwrap();
-    let result = state.runs().wait(&id).await.unwrap();
+    let result = state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(result.run.usage, call + call);
 
     let agent = state
@@ -1063,12 +1287,20 @@ async fn usage_events_are_summed_and_kept_on_cancel() {
         .unwrap();
     tx.send(RunEvent::Usage { usage: call }).unwrap();
     // Wait until the usage event is in the log, then cancel.
-    let mut events = state.runs().subscribe(&id, None).await.unwrap();
+    let mut events = state
+        .runs()
+        .subscribe(&id, None, &RequestContext::default())
+        .await
+        .unwrap();
     assert!(matches!(
         events.next().await.unwrap().event,
         RunEvent::Usage { .. }
     ));
-    let run = state.runs().cancel(&id).await.unwrap();
+    let run = state
+        .runs()
+        .cancel(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(run.status(), RunStatus::Cancelled);
     assert_eq!(run.usage, call);
 }

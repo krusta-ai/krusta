@@ -1,0 +1,36 @@
+name: Code improvement
+description: Refactor, style, performance or test change with no new behaviour.
+title: "<crate or area>: "
+labels: ["status:needs-triage"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - refactor (structure or idiom, same behaviour)
+        - style (lints, formatting, naming, doc comments, a written style rule)
+        - perf (faster or leaner, with a benchmark)
+        - test (missing coverage, flaky or slow tests)
+        - chore (CI, tooling, dependencies)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong and why it matters. Quote the rule from AGENTS.md or the style guide when there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: location
+    attributes:
+      label: Location
+      description: Files and lines.
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
+      description: Concrete steps.

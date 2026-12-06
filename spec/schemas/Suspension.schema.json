@@ -1,0 +1,19 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/Suspension.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Why a run is suspended, as sent in its `suspended` event.",
+  "properties": {
+    "payload": {
+      "description": "Data the resumer needs (for example the tool call awaiting approval)."
+    },
+    "reason": {
+      "description": "Why, for display.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "reason"
+  ],
+  "title": "Suspension",
+  "type": "object"
+}

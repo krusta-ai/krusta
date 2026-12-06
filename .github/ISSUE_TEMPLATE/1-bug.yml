@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as documented.
+title: "<crate or area>: "
+labels: ["type:bug", "status:needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Security problems go to the private form linked in
+        SECURITY.md, not here. Title format: `<crate or area>: <short summary>`, for example
+        `krusta-sqlite: get_thread fails on an empty database`.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happened, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest code, command or request that shows the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: location
+    attributes:
+      label: Location
+      description: File and line, if you know where the problem is.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Krusta version or commit, Rust version (`rustc --version`) and OS.
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
+      description: Optional. How you would fix it.
