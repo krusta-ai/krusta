@@ -23,7 +23,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `Queue` | background jobs | at-least-once; leases with visibility timeout; handlers must be idempotent |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
-| `TraceExporter` | sending spans | batches, never blocks agents |
+| `TraceExporter` | sending spans | one batch per run, bounded time, no endless retries |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
 trait is normative.
@@ -58,6 +58,45 @@ Phase 0 ships suites for `Store` and `Cache`, checked against the memory backend
 for the other traits arrive with their first real backend.
 `krusta_testkit::model` and `krusta_testkit::embedding` check `ModelProvider` and
 `EmbeddingModel`; `krusta-model-rig` runs them over a faked HTTP transport.
+`krusta_testkit::trace` checks `TraceExporter` (an exporter is write-only, so the suite
+checks what every exporter must accept: empty batches, every span kind and status, one
+trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
+collector and checks the requests it received itself, and `krusta-server` runs it against
+its in-memory `MemoryTraces`.
+
+### OTLP exporter (`krusta-otlp`)
+
+`krusta-otlp` (feature `otlp` of `krusta`) implements `TraceExporter` over OTLP/HTTP with
+JSON bodies, so any OpenTelemetry Collector or OTLP backend receives Krusta's spans:
+
+- **Encoding.** One `ExportTraceServiceRequest` per `export` call, every span under one
+  resource (`service.name`, user resource attributes, `telemetry.sdk.*`) and one scope
+  (`krusta`). Ids are hex strings and timestamps decimal strings, as the OTLP/JSON mapping
+  asks. `SpanKind::Model` becomes `CLIENT` (a call to a remote provider, as in the GenAI
+  semantic conventions); every other kind is `INTERNAL`. Attributes keep their JSON type
+  (`stringValue`, `boolValue`, `intValue`, `doubleValue`, `arrayValue`, `kvlistValue`);
+  `null` has no OTLP value and is left out.
+- **Configuration.** A builder (endpoint, headers, timeout, connect timeout, service name,
+  resource attributes; `build()` returns `invalid_input` for invalid settings) or the
+  standard variables `OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT`, `_HEADERS`, `_TIMEOUT`,
+  `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. A `_PROTOCOL` other than `http/json`
+  or a `_COMPRESSION` other than `none` is `unsupported`, never silently ignored.
+- **Limits.** Request timeout 10 s and connect timeout 2 s by default; at most 64 KiB of
+  the response body is read, then discarded; redirects are not followed. Header values are
+  marked sensitive and never appear in `Debug` output or errors.
+- **Deliberate differences from the OpenTelemetry specification.** No retries: the agent
+  awaits the export at the end of each run (RFC 0004), so retrying with backoff would delay
+  runs while the collector is down; a background batching exporter that retries can wrap
+  this one. An invalid variable is an error instead of being warned about and ignored, and
+  a timeout of `0` is rejected instead of meaning "no limit" (rules 30 and 32).
+- **No new dependency.** It uses `reqwest` (already in the workspace) and serde; the
+  `opentelemetry` crates would add a second span model and an SDK pipeline for what is one
+  JSON request.
+
+Open: a 2xx response with `partialSuccess.rejectedSpans` counts as success today;
+protobuf and gRPC transports, gzip, TLS client certificates
+(`OTEL_EXPORTER_OTLP_CERTIFICATE` and friends) and vendor presets can be added to the
+builder without changing the trait.
 
 ## Open questions
 

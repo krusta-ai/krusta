@@ -25,6 +25,7 @@ tower-http = { workspace = true, features = ["cors"] }
 tracing.workspace = true
 
 [dev-dependencies]
+krusta-testkit.workspace = true
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true
 tracing-core.workspace = true

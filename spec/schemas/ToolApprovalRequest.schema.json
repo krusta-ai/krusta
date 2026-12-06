@@ -1,0 +1,57 @@
+{
+  "$defs": {
+    "PendingToolCall": {
+      "description": "A tool call that waits for approval: exactly what will run if it is approved.",
+      "properties": {
+        "arguments": {
+          "description": "Arguments the model sent."
+        },
+        "call_id": {
+          "$ref": "#/$defs/ToolCallId",
+          "description": "Id of the call."
+        },
+        "name": {
+          "$ref": "#/$defs/ToolName",
+          "description": "Tool the model wants to call."
+        }
+      },
+      "required": [
+        "call_id",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    "ToolCallId": {
+      "description": "Identifier of a tool call.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ToolApprovalRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The payload of a run suspended because tool calls wait for a person's approval.\n\nSent as the `payload` of the `suspended` event (reason [`TOOL_APPROVAL_REASON`]) and of\nthe run's [`Suspension`](crate::api::Suspension). The run continues when it is resumed\nwith a [`ToolApprovalResponse`].",
+  "properties": {
+    "calls": {
+      "description": "The calls that wait for a decision, in call order. Other calls of the same step\n(tools that need no approval) run together with them after the resume.",
+      "items": {
+        "$ref": "#/$defs/PendingToolCall"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "calls"
+  ],
+  "title": "ToolApprovalRequest",
+  "type": "object"
+}

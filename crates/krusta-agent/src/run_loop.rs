@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::connector::{
     FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelSettings,
 };
@@ -15,7 +16,10 @@ use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::run::{Run, RunStatus, Usage};
-use krusta_core::tool::{Tool, ToolContext, ToolSpec};
+use krusta_core::runner::RequestContext;
+use krusta_core::tool::{
+    PendingToolCall, Tool, ToolApprovalRequest, ToolApprovalResponse, ToolContext, ToolSpec,
+};
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -65,14 +69,31 @@ struct OutputSchema {
 
 /// What the loop decided about one tool call before running it.
 ///
-/// Every call goes through [`RunState::check_call`]. Today a call is either allowed or
-/// rejected (unknown tool); tool approval adds `NeedsApproval` and policies add `Deny`
-/// here, without touching the rest of the loop.
+/// Every call goes through [`RunState::check_call`]: it is allowed, rejected (unknown
+/// tool) or needs a person's approval. Policies will add `Deny` here, without touching the
+/// rest of the loop.
 enum CallDecision {
     /// Run the tool.
     Allow(Arc<dyn Tool>),
     /// Do not run it; send this error back to the model as the result.
     Reject(Error),
+    /// Run it only once a person approved it: the run suspends first.
+    NeedsApproval(Arc<dyn Tool>),
+    /// Do not run it; the client provided its result when it approved the call.
+    Provided(Value),
+}
+
+/// A step whose tool calls wait for approval: the model answered, its assistant message is
+/// in the conversation, and no call of the step ran yet.
+struct PendingStep {
+    /// The assistant message with the calls.
+    message: Message,
+    /// Every call of the step, in call order (not only those that need approval).
+    calls: Vec<Call>,
+    usage: Usage,
+    finish_reason: FinishReason,
+    /// Model calls left in the run's budget after this step.
+    remaining: u32,
 }
 
 /// One tool call taken from an assistant message.
@@ -108,6 +129,12 @@ pub(crate) struct RunState {
     output: Option<OutputSchema>,
     /// Records trace spans; `None` when the agent has no trace exporter.
     tracer: Option<Arc<RunTracer>>,
+    /// Set while the run is suspended for tool approval.
+    pending: Option<PendingStep>,
+    /// The caller's context, shared with every tool call.
+    request: Arc<RequestContext>,
+    /// Cancels the tools' token when the run is dropped (finished, failed or cancelled).
+    cancel: CancelOnDrop,
 }
 
 impl RunState {
@@ -125,6 +152,9 @@ impl RunState {
                 "agent `{}`: the input needs at least one message",
                 config.id
             )));
+        }
+        if let Some(validate) = &config.context_check {
+            validate(&options.context)?;
         }
         let max_steps = options.max_steps.unwrap_or(config.max_steps);
         let memory = match (&config.memory, &options.thread_id, &options.resource_id) {
@@ -150,6 +180,8 @@ impl RunState {
             tracer,
             model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
             system: config.instructions.resolve(&options.context),
+            request: Arc::new(options.context),
+            cancel: CancelOnDrop::new(CancellationToken::new()),
             settings: options.settings.unwrap_or_else(|| config.settings.clone()),
             tools: config.tool_specs.clone(),
             input_start: 0,
@@ -165,7 +197,13 @@ impl RunState {
                 native: true,
             }),
             config,
+            pending: None,
         })
+    }
+
+    /// The run record as it is now.
+    pub(crate) fn run(&self) -> &Run {
+        &self.run
     }
 
     /// The run's tracer, to [`end`](RunTracer::end) it once the run's outcome is known
@@ -227,9 +265,17 @@ impl RunState {
     }
 
     /// Runs the tool loop for at most `max_steps` model calls, after loading the history.
+    ///
+    /// Returns [`StopReason::Suspended`] when a tool call needs approval: then no call of
+    /// that step ran, and [`resume_steps`](Self::resume_steps) continues the run.
     pub(crate) async fn run_steps(&mut self, sink: &Sink) -> Result<StopReason> {
         self.load_history().await?;
-        for _ in 0..self.max_steps.get() {
+        self.steps_loop(self.max_steps.get(), sink).await
+    }
+
+    /// At most `budget` model calls, each followed by its tool calls.
+    async fn steps_loop(&mut self, budget: u32, sink: &Sink) -> Result<StopReason> {
+        for used in 1..=budget {
             let response = self.call_model(sink).await?;
             self.run.usage += response.usage;
             // After the call's deltas and tool calls, before its `Message`: a consumer that
@@ -245,29 +291,188 @@ impl RunState {
             })
             .await;
             self.conversation.push(message.clone());
-            let tool_results = if calls.is_empty() {
-                None
-            } else {
-                let results = self.run_tools(calls, sink).await;
-                sink.emit_with(|| RunEvent::Message {
-                    message: results.clone(),
-                })
-                .await;
-                self.conversation.push(results.clone());
-                Some(results)
-            };
-            let finished = tool_results.is_none();
-            self.steps.push(Step {
-                message,
-                tool_results,
-                usage: response.usage,
-                finish_reason: response.finish_reason,
-            });
-            if finished {
+            if calls.is_empty() {
+                self.steps.push(Step {
+                    message,
+                    tool_results: None,
+                    usage: response.usage,
+                    finish_reason: response.finish_reason,
+                });
                 return Ok(StopReason::Finished);
             }
+            let decided: Vec<(Call, CallDecision)> = calls
+                .into_iter()
+                .map(|call| {
+                    let decision = self.check_call(&call);
+                    (call, decision)
+                })
+                .collect();
+            if decided
+                .iter()
+                .any(|(_, decision)| matches!(decision, CallDecision::NeedsApproval(_)))
+            {
+                self.pending = Some(PendingStep {
+                    message,
+                    calls: decided.into_iter().map(|(call, _)| call).collect(),
+                    usage: response.usage,
+                    finish_reason: response.finish_reason,
+                    remaining: budget - used,
+                });
+                return Ok(StopReason::Suspended);
+            }
+            self.finish_step(
+                message,
+                decided,
+                response.usage,
+                response.finish_reason,
+                sink,
+            )
+            .await;
         }
         Ok(StopReason::MaxSteps)
+    }
+
+    /// Runs the decided calls of a step, appends the `tool` message and records the step.
+    async fn finish_step(
+        &mut self,
+        message: Message,
+        decided: Vec<(Call, CallDecision)>,
+        usage: Usage,
+        finish_reason: FinishReason,
+        sink: &Sink,
+    ) {
+        let results = self.run_tools(decided, sink).await;
+        sink.emit_with(|| RunEvent::Message {
+            message: results.clone(),
+        })
+        .await;
+        self.conversation.push(results.clone());
+        self.steps.push(Step {
+            message,
+            tool_results: Some(results),
+            usage,
+            finish_reason,
+        });
+    }
+
+    /// The calls that wait for approval, `None` unless the run is suspended.
+    pub(crate) fn approval_request(&self) -> Option<ToolApprovalRequest> {
+        let pending = self.pending.as_ref()?;
+        let calls = pending
+            .calls
+            .iter()
+            .filter(|call| matches!(self.check_call(call), CallDecision::NeedsApproval(_)))
+            .map(|call| PendingToolCall {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            })
+            .collect();
+        Some(ToolApprovalRequest { calls })
+    }
+
+    /// Checks that `response` decides the pending calls of this suspended run, without
+    /// changing anything: `invalid_input` when an entry of `calls` names a call that does
+    /// not wait for approval, names a call twice or declines a call and gives its output,
+    /// `conflict` when the run is not
+    /// suspended.
+    pub(crate) fn check_approval(&self, response: &ToolApprovalResponse) -> Result<()> {
+        let request = self.approval_request().ok_or_else(|| {
+            Error::conflict(format!("run `{}` is not waiting for approval", self.run.id))
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        for entry in &response.calls {
+            if !request
+                .calls
+                .iter()
+                .any(|call| call.call_id == entry.call_id)
+            {
+                return Err(Error::invalid_input(format!(
+                    "run `{}` has no call `{}` waiting for approval",
+                    self.run.id, entry.call_id
+                )));
+            }
+            if !seen.insert(&entry.call_id) {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is decided twice",
+                    entry.call_id
+                )));
+            }
+            if !entry.approved && entry.output.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is declined, so it cannot have an output",
+                    entry.call_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the run `suspended`. Call after [`run_steps`](Self::run_steps) or
+    /// [`resume_steps`](Self::resume_steps) returned [`StopReason::Suspended`].
+    pub(crate) fn suspend(&mut self) -> Result<()> {
+        self.run.transition(RunStatus::Suspended)
+    }
+
+    /// Continues a suspended run: runs the pending step's calls (approved ones run,
+    /// declined ones return an error result with the reason), then the rest of the loop.
+    /// Call [`check_approval`](Self::check_approval) first.
+    pub(crate) async fn resume_steps(
+        &mut self,
+        response: &ToolApprovalResponse,
+        sink: &Sink,
+    ) -> Result<StopReason> {
+        let pending = self.pending.take().ok_or_else(|| {
+            Error::conflict(format!("run `{}` is not waiting for approval", self.run.id))
+        })?;
+        self.run.transition(RunStatus::Running)?;
+        if let Some(exporter) = &self.config.traces {
+            self.tracer = Some(Arc::new(RunTracer::start(
+                Arc::clone(exporter),
+                &self.config.id,
+                &self.run,
+            )));
+        }
+        let decided = pending
+            .calls
+            .into_iter()
+            .map(|call| {
+                let decision = match self.check_call(&call) {
+                    CallDecision::NeedsApproval(tool) => approve(tool, &call, response),
+                    decision => decision,
+                };
+                (call, decision)
+            })
+            .collect();
+        self.finish_step(
+            pending.message,
+            decided,
+            pending.usage,
+            pending.finish_reason,
+            sink,
+        )
+        .await;
+        if pending.remaining == 0 {
+            return Ok(StopReason::MaxSteps);
+        }
+        self.steps_loop(pending.remaining, sink).await
+    }
+
+    /// A snapshot of the run while it is suspended: the run, the messages and steps so
+    /// far, and the calls that wait for approval.
+    pub(crate) fn suspended_output(&self) -> AgentOutput {
+        AgentOutput {
+            run: self.run.clone(),
+            messages: self.conversation[self.new_start..].to_vec(),
+            steps: self.steps.clone(),
+            text: self.last_text(),
+            finish_reason: self
+                .pending
+                .as_ref()
+                .map_or(FinishReason::ToolCalls, |p| p.finish_reason),
+            stop: StopReason::Suspended,
+            approval: self.approval_request(),
+        }
     }
 
     /// Saves the history (with memory), completes the run and builds the output. A failed
@@ -288,6 +493,7 @@ impl RunState {
             text,
             finish_reason,
             stop,
+            approval: None,
         })
     }
 
@@ -415,12 +621,15 @@ impl RunState {
     /// Runs the calls concurrently, at most `max_parallel_tools` at a time (no spawn: the
     /// futures are polled together), and returns one `tool` message with the results in
     /// call order.
-    async fn run_tools(&self, calls: Vec<Call>, sink: &Sink) -> Message {
-        let results: Vec<ContentPart> =
-            futures_util::stream::iter(calls.into_iter().map(|call| self.run_tool(call)))
-                .buffered(self.config.max_parallel_tools.get())
-                .collect()
-                .await;
+    async fn run_tools(&self, calls: Vec<(Call, CallDecision)>, sink: &Sink) -> Message {
+        let results: Vec<ContentPart> = futures_util::stream::iter(
+            calls
+                .into_iter()
+                .map(|(call, decision)| self.run_tool(call, decision)),
+        )
+        .buffered(self.config.max_parallel_tools.get())
+        .collect()
+        .await;
         for part in &results {
             if let ContentPart::ToolResult {
                 call_id,
@@ -439,19 +648,28 @@ impl RunState {
         Message::new(Role::Tool, results)
     }
 
-    async fn run_tool(&self, call: Call) -> ContentPart {
+    async fn run_tool(&self, call: Call, decision: CallDecision) -> ContentPart {
         let span = self
             .tracer
             .as_ref()
             .map(|tracer| (tracer, tracer.start_tool(&call.name, &call.id)));
-        let result = match self.check_call(&call) {
+        let result = match decision {
             CallDecision::Allow(tool) => {
                 let mut ctx = ToolContext::new(self.run.id.clone(), call.id.clone());
                 ctx.thread_id.clone_from(&self.run.thread_id);
                 ctx.resource_id.clone_from(&self.run.resource_id);
+                ctx.agent_id = Some(self.config.id.clone());
+                ctx.request = Arc::clone(&self.request);
+                ctx.cancellation = self.cancel.token().clone();
                 tool.call(&ctx, call.arguments).await
             }
             CallDecision::Reject(err) => Err(err),
+            CallDecision::Provided(output) => Ok(output),
+            // Unreachable: a step with such a call suspends before running any call.
+            CallDecision::NeedsApproval(_) => Err(Error::internal(format!(
+                "tool `{}` ran without approval",
+                call.name
+            ))),
         };
         if let Some((tracer, span)) = span {
             tracer.end_tool(&span, result.as_ref().err());
@@ -480,8 +698,33 @@ impl RunState {
                 ),
             ));
         };
-        CallDecision::Allow(Arc::clone(&tool.tool))
+        if tool.spec.requires_approval {
+            CallDecision::NeedsApproval(Arc::clone(&tool.tool))
+        } else {
+            CallDecision::Allow(Arc::clone(&tool.tool))
+        }
     }
+}
+
+/// The decision for a call that needed approval, from a person's `response`.
+fn approve(tool: Arc<dyn Tool>, call: &Call, response: &ToolApprovalResponse) -> CallDecision {
+    let entry = response.calls.iter().find(|entry| entry.call_id == call.id);
+    let (approved, reason) = entry.map_or((response.approved, &response.reason), |entry| {
+        (entry.approved, &entry.reason)
+    });
+    if approved {
+        return match entry.and_then(|entry| entry.output.clone()) {
+            Some(output) => CallDecision::Provided(output),
+            None => CallDecision::Allow(tool),
+        };
+    }
+    let message = match reason.as_deref().map(str::trim) {
+        Some(reason) if !reason.is_empty() => {
+            format!("a person declined this call of `{}`: {reason}", call.name)
+        }
+        _ => format!("a person declined this call of `{}`", call.name),
+    };
+    CallDecision::Reject(Error::new(ErrorCode::Cancelled, message))
 }
 
 /// The tool calls of an assistant message, in order.

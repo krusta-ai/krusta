@@ -1,8 +1,10 @@
-//! What a run returns: [`AgentOutput`], [`Step`], [`StopReason`], [`Structured`].
+//! What a run returns: [`AgentOutput`], [`Step`], [`StopReason`], [`Structured`],
+//! [`InvalidAnswer`].
 
 use krusta_core::connector::FinishReason;
 use krusta_core::message::Message;
 use krusta_core::run::{Run, Usage};
+use krusta_core::tool::ToolApprovalRequest;
 
 /// Why the tool loop stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,6 +16,12 @@ pub enum StopReason {
     /// error: the run is `completed` and the tools of the last step did run, so the
     /// transcript stays valid for a follow-up run.
     MaxSteps,
+    /// A tool call needs a person's approval (see
+    /// [`ToolSpec::requires_approval`](krusta_core::tool::ToolSpec::requires_approval)). The
+    /// run is `suspended`, no call of the last step ran yet, and
+    /// [`AgentOutput::approval`] lists the calls to decide. Continue it with
+    /// [`Agent::resume`](crate::Agent::resume).
+    Suspended,
 }
 
 /// One model call and the tool calls it asked for.
@@ -35,13 +43,16 @@ pub struct Step {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct AgentOutput {
-    /// The run record: `completed`, with usage summed over every model call.
+    /// The run record: `completed` (or `suspended`, see [`StopReason::Suspended`]), with
+    /// usage summed over every model call.
     pub run: Run,
     /// Messages created by the run, in order: assistant and tool messages (and, for
     /// `generate_as` retries, the user messages that asked for a correction). The input
     /// is not included.
     pub messages: Vec<Message>,
-    /// Every model call, in order.
+    /// Every model call, in order. While the run is suspended, the pending step is not
+    /// here yet (its tool calls have no results), although its assistant message is in
+    /// [`messages`](Self::messages) and its usage in [`run`](Self::run).
     pub steps: Vec<Step>,
     /// Text of the last assistant message. Empty when it has no text (for example after
     /// [`StopReason::MaxSteps`]).
@@ -50,6 +61,9 @@ pub struct AgentOutput {
     pub finish_reason: FinishReason,
     /// Why the tool loop stopped.
     pub stop: StopReason,
+    /// The calls that wait for approval when [`stop`](Self::stop) is
+    /// [`StopReason::Suspended`]; `None` otherwise.
+    pub approval: Option<ToolApprovalRequest>,
 }
 
 impl AgentOutput {
@@ -59,13 +73,43 @@ impl AgentOutput {
     }
 }
 
-/// The result of [`Agent::generate_as`](crate::Agent::generate_as): the parsed value and
-/// the run that produced it.
+/// The result of [`Agent::generate_as`](crate::Agent::generate_as): the parsed value (or
+/// the configured fallback, see [`invalid`](Self::invalid)) and the run that produced it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Structured<T> {
-    /// The answer, parsed.
+    /// The answer, parsed; or the configured fallback when [`invalid`](Self::invalid) is
+    /// `Some`.
     pub value: T,
-    /// The run.
+    /// The run. `output.text` is the model's last answer, also when it was not used.
     pub output: AgentOutput,
+    /// `Some` when the model's last answer did not match the output type and
+    /// [`value`](Self::value) is the [`OnInvalidOutput::Fallback`](crate::OnInvalidOutput::Fallback)
+    /// value; `None` when it is the model's answer.
+    pub invalid: Option<InvalidAnswer>,
+}
+
+/// Why the model's last answer was not used as the value of a [`Structured`] result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidAnswer {
+    /// The parse error (invalid JSON, or a mismatch with the output type). It can quote
+    /// parts of the model's answer (`invalid type: string "hot"`): treat it like the answer
+    /// before logging it.
+    pub message: String,
+    /// Line where parsing stopped (1-based; 0 when the error has no position).
+    pub line: usize,
+    /// Column where parsing stopped (1-based; 0 when the error has no position).
+    pub column: usize,
+}
+
+impl InvalidAnswer {
+    /// Builds an `InvalidAnswer` from a parse error.
+    pub(crate) fn from_parse_error(err: &serde_json::Error) -> Self {
+        Self {
+            message: err.to_string(),
+            line: err.line(),
+            column: err.column(),
+        }
+    }
 }

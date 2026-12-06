@@ -45,6 +45,26 @@ test('a user chats with the agent over a streamed run and finds the history afte
     await expect(assistantTurns(page).last()).toHaveText('and a second message');
 });
 
+test('the agent sends feedback only after the user approves it', async ({ page }) => {
+    await logIn(page);
+    const approval = page.getByRole('region', { name: 'Approval needed' });
+
+    // The echo model calls the tool a message names after a slash; the tool needs approval.
+    await send(page, '/send_feedback {"message": "Nice app"}');
+    await expect(assistantTurns(page).last()).toHaveAttribute('data-status', 'suspended');
+    await approval.getByRole('button', { name: 'Approve' }).click();
+    await expect(assistantTurns(page).last()).toHaveAttribute('data-status', 'completed');
+    await expect(assistantTurns(page).last()).toContainText('The tool answered: {"sent":true}');
+    await expect(approval).toHaveCount(0);
+
+    await send(page, '/send_feedback {"message": "Never mind"}');
+    await approval.getByRole('button', { name: 'Reject' }).click();
+    await expect(assistantTurns(page).last()).toHaveAttribute('data-status', 'completed');
+    await expect(assistantTurns(page).last()).toContainText(
+        'The tool failed: a person declined this call of `send_feedback`',
+    );
+});
+
 test('a new user starts with an empty chat of their own', async ({ page }) => {
     await page.goto('/register');
     await page.getByLabel('Name').fill('Bia');

@@ -15,6 +15,7 @@
 
 pub mod api;
 pub mod app;
+pub mod cancel;
 pub mod connector;
 pub mod error;
 pub mod event;
