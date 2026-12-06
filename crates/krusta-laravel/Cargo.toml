@@ -18,23 +18,22 @@ features = ["sqlite"]
 [features]
 default = ["queue"]
 # The `RunAgent` job and `Krusta::dispatch` (RFC 0007). Needs no database driver.
+# Empty until the job lands.
 queue = []
 # `LaravelStore` and the package migrations, on the app's database driver. Turn on the one
 # that matches the app's own `laravel-rust` driver feature.
-postgres = ["laravel-rust/database-postgres"]
-mysql = ["laravel-rust/database-mysql"]
-sqlite = ["laravel-rust/database-sqlite"]
+postgres = ["laravel/database-postgres"]
+mysql = ["laravel/database-mysql"]
+sqlite = ["laravel/database-sqlite"]
 
 [dependencies]
 krusta-core.workspace = true
 # The framework itself. No default features: the app decides on Inertia and views, and a
 # database driver comes only through the driver features above.
-laravel-rust = { version = "0.2", default-features = false }
+# Renamed to its library name, `laravel`, so code and tools see the same name.
+laravel = { package = "laravel-rust", version = "0.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-tokio.workspace = true
 
 [lints]
 workspace = true

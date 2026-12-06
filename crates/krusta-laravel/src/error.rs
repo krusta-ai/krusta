@@ -13,6 +13,7 @@
 /// let error = krusta_laravel::to_laravel_error(krusta_core::Error::not_found("agent", "support"));
 /// assert_eq!(error.status().as_u16(), 404);
 /// ```
+#[track_caller]
 pub fn to_laravel_error(error: krusta_core::Error) -> laravel::Error {
     let status = error.code().http_status();
     if (400..500).contains(&status) {
@@ -32,12 +33,25 @@ mod tests {
         let cases = [
             (Error::invalid_input("bad"), 400),
             (Error::unauthorized("who?"), 401),
+            (Error::not_found("agent", "support"), 404),
             (Error::conflict("busy"), 409),
+            (Error::rate_limited("slow down"), 429),
+            (Error::cancelled("stopped"), 499),
             (Error::unsupported("traces"), 501),
+            (Error::model("bad gateway"), 502),
+            (Error::timeout("too slow"), 504),
+            (Error::backend("down"), 502),
+            (Error::tool("failed"), 502),
             (Error::internal("boom"), 500),
         ];
         for (error, status) in cases {
-            assert_eq!(to_laravel_error(error).status().as_u16(), status);
+            let code = error.code();
+            assert_eq!(code.http_status(), status, "{code:?}");
+            assert_eq!(
+                to_laravel_error(error).status().as_u16(),
+                status,
+                "{code:?}"
+            );
         }
     }
 }

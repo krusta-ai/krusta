@@ -85,7 +85,7 @@ library feature we use), and updates every place that names it: the workspace
 `Cargo.toml`, `clippy.toml`, the MSRV job in `.github/workflows/ci.yml`, the README,
 `CONTRIBUTING.md` and RFC 0002. A crate behind an optional feature may declare a higher
 `rust-version` when a dependency requires it (today `krusta-model-rig`, because of
-`rig-core`); the MSRV job then leaves that crate out and says why.
+`rig-core`, and `krusta-laravel`, because of `laravel-rust`); the MSRV job then leaves that crate out and says why.
 
 ## Cargo features
 

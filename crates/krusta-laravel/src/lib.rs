@@ -10,7 +10,7 @@
 //!
 //! # Features
 //!
-//! - `queue` (default): queued runs on the app's queue workers.
+//! - `queue` (default): queued runs on the app's queue workers (empty until the job lands).
 //! - `postgres`, `mysql`, `sqlite`: the store on the app's database. Turn on the one that
 //!   matches the app's own `laravel-rust` database driver feature.
 
