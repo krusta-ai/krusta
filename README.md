@@ -30,7 +30,7 @@ cargo xtask schema                # regenerate spec/schemas after changing a wir
 ```
 
 Optional tools used by `quality` (skipped locally when missing, required in CI):
-`cargo install cargo-deny cargo-machete --locked`.
+`cargo install cargo-deny cargo-machete cargo-hack cargo-semver-checks --locked`.
 
 Minimum supported Rust version: **1.89** (edition 2024).
 
