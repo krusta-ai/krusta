@@ -556,8 +556,9 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
       Element { index: usize, value: Value },
       /// The `Partial` and `Element` values sent since the last `Reset` are not the
       /// answer: the model request that produced them ended with tool calls other than
-      /// an answering `final_answer` call, or was sent again (same attempt), or a
-      /// correction starts a new attempt (`attempt` + 1; the
+      /// an answering `final_answer` call, or was sent again, or they came from the text
+      /// of a request whose `final_answer` call is the answer (the call's arguments
+      /// follow) — all in the same attempt — or a correction starts a new attempt (`attempt` + 1; the
       /// first attempt is 1). Later `Partial` and `Element` events start again from an
       /// empty answer and index 0.
       Reset { attempt: u32 },
@@ -568,7 +569,9 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
 
   `Partial` and `Element` describe one model request; each request starts from an empty
   answer, and the text deltas of a request are no longer parsed once it sent a tool call.
-  A correction always sends `Reset { attempt }` (and its user message is not yielded as a
+  A `Reset` for a request comes right before that request's `Run(Message)` (for a
+  re-send, before the second request starts). A correction always sends
+  `Reset { attempt }` (and its user message is not yielded as a
   `Run(Message)`, as with `stream`). A request that ended with tool calls or was sent
   again sends `Reset` only when a `Partial` or `Element` was sent since the last `Reset`;
   this holds for the agent's own requests and for structuring calls, including the `Auto`
