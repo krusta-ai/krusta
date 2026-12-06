@@ -492,15 +492,15 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   to the agent's tools (added to each request, never to the agent's tool list) whose input
   schema is the output schema (wrapped as `{ value }`, with `$defs` kept at the root, when
   it is not an object: providers require object arguments), plus a system instruction to
-  answer only through it. This is the tool-call fallback for providers that cannot send
-  tools and `output_schema` together or follow tool schemas better than instructions. A
+  answer only through it. This is an opt-in mode for providers that cannot combine
+  tools with `output_schema` or follow tool schemas better than instructions. A
   step whose assistant message calls `final_answer` ends the loop with `Finished`: its
   arguments are the answer to parse, and a `tool` message closes the step (`final_answer`
   received, any other call of that message reported as not run with `cancelled`), so
   the transcript stays valid for memory and follow-up runs. `AgentOutput::text` is then
   the text of that message, often empty. An answer in plain text is still parsed. A
   correction after invalid arguments comes after that `tool` message. An agent with its
-  own tool named `final_answer` fails with `invalid_input` before any model call.
+  own tool named `final_answer` (and no structuring model) fails with `invalid_input` before any model call.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
   the system prompt gets "Answer with only a JSON value that matches this JSON Schema …"
