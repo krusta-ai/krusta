@@ -288,9 +288,17 @@ async fn thread_cursors_walk_ties_exactly_once() {
         let store = &db.store;
         let resource = ResourceId::try_from("pages").unwrap();
         let mut created = Vec::new();
-        // Several threads share a `created_at`, so the cursor must break ties by id. Ids
-        // differ only in case, which a case-insensitive collation would mix up.
-        for (millis, id) in [(1, "a"), (2, "B"), (2, "b"), (2, "c"), (3, "C")] {
+        // Several threads share a `created_at`, so the cursor must break ties by id. Where
+        // ids sort by bytes (SQLite, MySQL), ids that differ only in case check that a
+        // case-insensitive collation does not mix them up; PostgreSQL sorts ties with the
+        // database's collation, so it gets ids whose order no collation changes.
+        let bytes = store.dialect() != super::Dialect::Postgres;
+        let ids = if bytes {
+            ["a", "B", "b", "c", "C"]
+        } else {
+            ["a", "b1", "b2", "b3", "c"]
+        };
+        for (millis, id) in [1, 2, 2, 2, 3].into_iter().zip(ids) {
             let mut thread = Thread::new(resource.clone());
             thread.id = id.try_into().unwrap();
             thread.created_at = Timestamp(millis);
@@ -307,7 +315,12 @@ async fn thread_cursors_walk_ties_exactly_once() {
                 None => break,
             }
         }
-        assert_eq!(seen, ["C", "B", "b", "c", "a"]);
+        let expected = if bytes {
+            ["C", "B", "b", "c", "a"]
+        } else {
+            ["c", "b1", "b2", "b3", "a"]
+        };
+        assert_eq!(seen, expected);
         db.drop().await;
     }
 }

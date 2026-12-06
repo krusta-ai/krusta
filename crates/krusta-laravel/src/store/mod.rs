@@ -9,7 +9,7 @@ use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use laravel::db::{self, AnyConnection, AnyRow, Driver, Json, Value};
 use serde_json::Map;
 
@@ -40,12 +40,15 @@ const MESSAGE_CHUNK: usize = 500;
 ///   interleave.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
 ///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
-///   other gets `conflict`.
+///   other gets `conflict`. On MySQL and MariaDB such a race can deadlock; the store
+///   retries the insert (3 attempts) so the loser sees the winner's row.
 /// - Pagination uses keyset cursors (stable while rows are added).
 /// - Reads go to the connection's writer, so a read always sees the store's own writes,
 ///   even when the app sends its reads to replicas.
 /// - Queries made while the current task has a Laravel transaction open on the same
-///   connection join that transaction, like the app's own queries.
+///   connection join that transaction, like the app's own queries. Inside one, write
+///   transactions become savepoints and are not retried, so a MySQL deadlock is returned
+///   as `backend` (and `InnoDB` rolls back the enclosing transaction).
 ///
 /// Timeouts and pool sizes are the connection's own (`acquire_timeout` and
 /// `max_connections` in `src/config/database.rs`). Cloning is cheap: clones share the
@@ -166,7 +169,7 @@ fn backend(error: laravel::Error) -> Error {
 
 /// A value read back from the database that does not fit its Krusta type.
 fn corrupt(what: &str, error: impl Into<krusta_core::error::BoxError>) -> Error {
-    Error::backend(format!("stored {what} is invalid")).with_source(error)
+    Error::new(ErrorCode::Backend, format!("stored {what} is invalid")).with_source(error)
 }
 
 fn get<T: db::Decode>(row: &AnyRow, index: usize) -> Result<T> {
@@ -212,23 +215,31 @@ impl ThreadStore for LaravelStore {
         let title = thread.title.as_deref();
         let metadata = Value::json(&thread.metadata);
         let created_at = thread.created_at.as_millis();
-        // A plain insert on every driver: the primary key rejects a duplicate id. (An
-        // `ON DUPLICATE KEY` no-op cannot be told apart on MySQL, where sqlx's
-        // CLIENT_FOUND_ROWS counts it as one affected row.)
-        let result = db::query!(
-            conn,
-            "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-             VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at})"
-        )
+        let result = match self.dialect() {
+            // `DO NOTHING` instead of an error: on PostgreSQL a failed statement would also
+            // abort a Laravel transaction that the caller has open on this connection.
+            Dialect::Postgres | Dialect::Sqlite => db::query!(
+                conn,
+                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
+                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at}) \
+                 ON CONFLICT (id) DO NOTHING"
+            ),
+            // A plain insert that the primary key rejects: an `ON DUPLICATE KEY` no-op cannot
+            // be told apart, because sqlx's CLIENT_FOUND_ROWS counts it as one affected row.
+            // A failed statement does not abort a MySQL transaction.
+            Dialect::MySql => db::query!(
+                conn,
+                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
+                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at})"
+            ),
+        }
         .insert()
         .await;
+        let conflict = || Error::conflict(format!("thread `{}` already exists", thread.id));
         match result {
-            Ok(_) => Ok(()),
-            Err(error) if db::is_unique_violation(&error) => Err(Error::conflict(format!(
-                "thread `{}` already exists",
-                thread.id
-            ))
-            .with_source(error)),
+            Ok(result) if result.rows_affected() == 1 => Ok(()),
+            Ok(_) => Err(conflict()),
+            Err(error) if db::is_unique_violation(&error) => Err(conflict().with_source(error)),
             Err(error) => Err(backend(error)),
         }
     }
@@ -263,8 +274,11 @@ impl ThreadStore for LaravelStore {
         let conn = &self.connection;
         let resource = resource.as_str();
         let limit = page.limit_plus_one();
-        // Newest first, the id breaks ties (same order as `MemoryStore`), served by the
-        // index on (resource_id, created_at DESC, id).
+        // Newest first, the id breaks ties, served by the index on
+        // (resource_id, created_at DESC, id). Ties follow the column's collation: bytes on
+        // SQLite and MySQL (`utf8mb4_bin`), the database's default on PostgreSQL (like
+        // `krusta-postgres`). The cursor compares with the same collation, so pages never
+        // skip or repeat a thread.
         let query = match &after {
             None => db::query!(
                 conn,
