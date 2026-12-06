@@ -15,7 +15,7 @@ use crate::id::{AgentId, ResourceId, RunId, ThreadId};
 use crate::message::{ContentPart, Message, Role};
 use crate::run::Run;
 use crate::tool::ToolSpec;
-use crate::trace::{SpanRecord, SpanStatus, UnixNanos};
+use crate::trace::{SpanRecord, SpanStatus, TraceId, UnixNanos};
 
 /// Value of the `status` field of `HealthResponse`. An open enum: values may be added in `v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -179,9 +179,8 @@ pub struct ResumeRunRequest {
 /// One trace in `GET /v1/traces`, newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceSummary {
-    /// 32 lowercase hex characters.
-    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
-    pub trace_id: String,
+    /// Id of the trace.
+    pub trace_id: TraceId,
     /// Name of the root span.
     pub name: String,
     /// Start of the root span.
@@ -203,9 +202,8 @@ pub struct TraceSummary {
 /// Body of `GET /v1/traces/{trace_id}`: every span of one trace, ordered by start time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceDetail {
-    /// 32 lowercase hex characters.
-    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
-    pub trace_id: String,
+    /// Id of the trace.
+    pub trace_id: TraceId,
     /// The spans.
     pub spans: Vec<SpanRecord>,
 }

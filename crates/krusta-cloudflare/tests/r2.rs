@@ -13,7 +13,7 @@
 //! ```
 
 // Test helpers outside `#[test]` functions panic on failure on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use krusta_cloudflare::{R2BlobStore, R2Credentials};
 use krusta_core::ErrorCode;
@@ -24,7 +24,7 @@ fn var(name: &str) -> Option<String> {
 }
 
 /// The store under test, or `None` (with a note) when no endpoint is configured.
-#[allow(clippy::print_stderr)]
+#[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
 async fn store() -> Option<R2BlobStore> {
     let Some(endpoint) = var("KRUSTA_TEST_S3_ENDPOINT") else {
         eprintln!("skipped: set KRUSTA_TEST_S3_ENDPOINT to run the R2 blob tests");

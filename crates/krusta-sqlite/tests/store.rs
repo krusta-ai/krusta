@@ -1,7 +1,7 @@
 //! `SqliteStore` in memory and on a temporary file.
 
 // Test helpers outside `#[test]` functions may unwrap too.
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

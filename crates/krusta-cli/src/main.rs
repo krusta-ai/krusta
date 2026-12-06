@@ -6,7 +6,11 @@
 
 // A command-line tool talks to its user on the terminal; the workspace denies printing only
 // so that libraries never do it.
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line tool talks to its user on the terminal"
+)]
 
 mod args;
 mod bundle;

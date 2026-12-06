@@ -117,6 +117,15 @@ pub struct RedisStore {
     prefix: String,
 }
 
+// The connection is left out: its state is not useful in logs.
+impl std::fmt::Debug for RedisStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisStore")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RedisStore {
     /// A store on an existing connection.
     pub fn new(conn: ConnectionManager) -> Self {

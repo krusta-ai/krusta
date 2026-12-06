@@ -2,7 +2,11 @@
 //! `KRUSTA_TEST_POSTGRES_URL`, so tests run in parallel and never see each other's rows.
 
 // Test helpers: panicking on a broken setup is the point.
-#![allow(dead_code, clippy::unwrap_used)]
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "shared helpers; each test uses a subset; tests fail loudly on errors"
+)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,7 +33,7 @@ pub(crate) struct TestDb {
 
 impl TestDb {
     /// `None` (and a note on stderr) when `KRUSTA_TEST_POSTGRES_URL` is not set.
-    #[allow(clippy::print_stderr)]
+    #[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
     pub(crate) async fn new() -> Option<Self> {
         let Ok(url) = std::env::var(ENV) else {
             eprintln!("skipped: set {ENV} to run the Postgres tests");

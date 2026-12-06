@@ -1,7 +1,7 @@
 //! `PostgresQueue` against a real database (skipped without `KRUSTA_TEST_POSTGRES_URL`).
 
 // Test setup helpers outside `#[test]` functions may unwrap too.
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod common;
 

@@ -223,7 +223,10 @@ enum Certificates {
 fn client_config(certificates: Certificates) -> Result<ClientConfig> {
     // ring, like the workspace's other rustls users; rustls 0.23.48 deprecates it only for
     // lacking post-quantum key exchange, which aws-lc-rs (and its C build) would bring.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "ring is deprecated only for lacking post-quantum key exchange"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

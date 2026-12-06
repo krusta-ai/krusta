@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -16,6 +16,7 @@ use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::RunStatus;
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -64,6 +65,32 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
 
 fn query_rejection(rejection: &QueryRejection) -> ApiError {
     ApiError(Error::invalid_input(rejection.body_text()))
+}
+
+/// Path extractor that answers `invalid_input` in the API's error format.
+pub(crate) struct ApiPath<T>(pub T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) => Err(path_rejection(&rejection)),
+        }
+    }
+}
+
+/// A segment that does not decode (for example invalid UTF-8) is the caller's fault; a
+/// missing parameter is a routing bug and stays `internal`.
+fn path_rejection(rejection: &PathRejection) -> ApiError {
+    // Axum answers 4xx for segments the client sent wrong and 5xx for routing bugs (a
+    // missing or mistyped parameter), so its status decides the code.
+    if rejection.status().is_client_error() {
+        ApiError(Error::invalid_input(rejection.body_text()))
+    } else {
+        ApiError(Error::new(ErrorCode::Internal, rejection.body_text()))
+    }
 }
 
 /// Parses a path segment into an id newtype, answering `invalid_input`.
@@ -130,7 +157,7 @@ fn wants_sse(headers: &HeaderMap) -> bool {
 
 async fn create_run(
     State(state): State<ServerState>,
-    Path(agent_id): Path<String>,
+    ApiPath(agent_id): ApiPath<String>,
     Caller(context): Caller,
     headers: HeaderMap,
     ApiJson(request): ApiJson<CreateRunRequest>,
@@ -163,15 +190,19 @@ async fn create_run(
 
 fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Response {
     let frames = events.map(|envelope| {
-        let kind = serde_json::to_value(&envelope)
-            .ok()
-            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
-            .unwrap_or_else(|| "unknown".to_owned());
         let event = Event::default()
             .id(envelope.seq.to_string())
-            .event(kind)
+            .event(envelope.event.type_name())
             .json_data(&envelope)
-            .unwrap_or_else(|_| Event::default().comment("unserializable event"));
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    run_id = %envelope.run_id,
+                    seq = envelope.seq,
+                    %error,
+                    "could not serialize a run event for SSE"
+                );
+                Event::default().comment("unserializable event")
+            });
         Ok::<_, Infallible>(event)
     });
     Sse::new(frames)
@@ -181,7 +212,7 @@ fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Respon
 
 async fn get_run(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
@@ -195,7 +226,7 @@ async fn get_run(
 
 async fn stream_events(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -218,7 +249,7 @@ async fn stream_events(
 
 async fn resume_run(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
     ApiJson(request): ApiJson<ResumeRunRequest>,
 ) -> ApiResult<Response> {
@@ -232,7 +263,7 @@ async fn resume_run(
 
 async fn cancel_run(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
@@ -313,7 +344,7 @@ async fn list_threads(
 
 async fn get_thread(
     State(state): State<ServerState>,
-    Path(thread_id): Path<String>,
+    ApiPath(thread_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<Response> {
     let thread_id: ThreadId = id(thread_id)?;
@@ -325,7 +356,7 @@ async fn get_thread(
 
 async fn delete_thread(
     State(state): State<ServerState>,
-    Path(thread_id): Path<String>,
+    ApiPath(thread_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<StatusCode> {
     let thread_id: ThreadId = id(thread_id)?;
@@ -341,7 +372,7 @@ async fn delete_thread(
 
 async fn list_messages(
     State(state): State<ServerState>,
-    Path(thread_id): Path<String>,
+    ApiPath(thread_id): ApiPath<String>,
     Caller(context): Caller,
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Response> {
@@ -378,18 +409,10 @@ async fn list_traces(
 
 async fn get_trace(
     State(state): State<ServerState>,
-    Path(trace_id): Path<String>,
+    ApiPath(trace_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<Response> {
-    let valid = trace_id.len() == 32
-        && trace_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !valid {
-        return Err(ApiError(Error::invalid_input(
-            "trace id must be 32 lowercase hex characters",
-        )));
-    }
+    let trace_id: TraceId = id(trace_id)?;
     let trace = match traces(&state)?.get_trace(&trace_id).await? {
         Some(trace) => access::owned_trace(state.runs(), trace, &context).await?,
         None => None,

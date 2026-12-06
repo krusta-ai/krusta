@@ -1,5 +1,9 @@
 //! End-to-end tests of the v1 routes through the Axum router.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "tests fail loudly on errors"
+)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -848,6 +852,28 @@ async fn input_is_validated() {
 }
 
 #[tokio::test]
+async fn undecodable_path_ids_answer_the_error_envelope() {
+    let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
+    let cases = [
+        (Method::POST, "/v1/agents/%FF/runs", Some(run_body("x"))),
+        (Method::GET, "/v1/runs/%FF", None),
+        (Method::GET, "/v1/runs/%FF/events", None),
+        (Method::POST, "/v1/runs/%FF/cancel", None),
+        (Method::POST, "/v1/runs/%FF/resume", Some(json!({}))),
+        (Method::GET, "/v1/threads/%FF", None),
+        (Method::DELETE, "/v1/threads/%FF", None),
+        (Method::GET, "/v1/threads/%FF/messages", None),
+        (Method::GET, "/v1/traces/%FF", None),
+    ];
+    for (method, uri, body) in cases {
+        let res = send(&router, request(method.clone(), uri, body)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let value = json_body(res).await;
+        assert_eq!(value["error"]["code"], "invalid_input", "{method} {uri}");
+    }
+}
+
+#[tokio::test]
 async fn threads_are_created_listed_and_deleted() {
     let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
     let mut body = run_body("Oi");
@@ -1036,7 +1062,7 @@ async fn threads_of_other_users_are_hidden() {
 }
 
 /// A span of `trace` that names `run`.
-fn run_span(trace: &str, span: &str, run: Option<&RunId>) -> krusta_core::trace::SpanRecord {
+fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::SpanRecord {
     let mut attributes = serde_json::Map::new();
     if let Some(run) = run {
         attributes.insert(
@@ -1045,8 +1071,8 @@ fn run_span(trace: &str, span: &str, run: Option<&RunId>) -> krusta_core::trace:
         );
     }
     krusta_core::trace::SpanRecord {
-        trace_id: trace.into(),
-        span_id: span.into(),
+        trace_id: krusta_core::trace::TraceId::try_from(trace).unwrap(),
+        span_id: krusta_core::trace::SpanId::try_from(format!("{span:016x}")).unwrap(),
         parent_span_id: None,
         name: format!("span {span}"),
         kind: krusta_core::trace::SpanKind::Agent,
@@ -1090,10 +1116,10 @@ async fn traces_are_visible_to_the_owner_of_their_runs() {
     let orphan = "c".repeat(32);
     traces
         .export(&[
-            run_span(&own, "1", Some(&mine)),
-            run_span(&mixed, "2", Some(&mine)),
-            run_span(&mixed, "3", Some(&theirs)),
-            run_span(&orphan, "4", None),
+            run_span(&own, 1, Some(&mine)),
+            run_span(&mixed, 2, Some(&mine)),
+            run_span(&mixed, 3, Some(&theirs)),
+            run_span(&orphan, 4, None),
         ])
         .await
         .unwrap();

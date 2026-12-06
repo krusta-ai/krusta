@@ -1,7 +1,7 @@
 //! `Agent::generate_as`: schema sent to the model, parsing, retries and the fallback for
 //! providers without `output_schema`.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod support;
 

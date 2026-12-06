@@ -1,6 +1,6 @@
 //! Behaviour of `Memory` over the in-process `MemoryStore`.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
