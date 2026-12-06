@@ -316,6 +316,36 @@ of `requires_approval` alone; unknown tools are then rejected earlier, at the pa
 step. A `Deny` is fed back like `Reject`, with code
 `policy_denied` (RFC 0010). `CallDecision` stays private.
 
+**Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its
+validate step already runs for calls that need approval: `check_call` passes the arguments
+to `Tool::check_input` before it returns `NeedsApproval`, and an error becomes `Reject`, so
+the model receives it as the call's result and the run does not suspend. No person is asked
+to approve a call whose arguments do not parse.
+
+```rust
+// krusta_core::tool
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    /// Checks arguments without running the tool. Default: accepts everything (MCP and
+    /// other runtime tools, whose schema is not known as a Rust type).
+    fn check_input(&self, input: &Value) -> Result<()> { Ok(()) }
+    async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value>;
+}
+pub trait TypedTool: Send + Sync {
+    // ... Input, Output, NAME, DESCRIPTION, REQUIRES_APPROVAL ...
+    /// Checks parsed arguments beyond their type (an empty question, a duplicate label).
+    /// Default `Ok(())`. Runs in `check_input` and in `call`, before `run`.
+    fn validate(&self, input: &Self::Input) -> Result<()> { Ok(()) }
+    async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
+}
+```
+
+The blanket `Tool` impl of a `TypedTool` implements `check_input` as parsing `Input` plus
+`validate`, with the same `invalid_input` error as `call`. The method is synchronous and
+cheap: it must not do I/O. Calls that need no approval are still checked by `call` alone
+(parsing twice buys nothing); a call rejected here counts against
+`max_invalid_tool_calls` once the pipeline lands.
+
 #### Tool approval (#19)
 
 A tool needs approval when its `ToolSpec::requires_approval` is set: by the tool
