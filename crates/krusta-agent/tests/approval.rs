@@ -450,3 +450,79 @@ async fn generate_as_refuses_to_suspend() {
     assert_eq!(err.code(), ErrorCode::Unsupported);
     assert!(refund.contexts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_reused_run_id_does_not_replace_a_pending_approval() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "refund", json!({}))]),
+        calls(&[("c2", "refund", json!({}))]),
+    ]);
+    let refund = Echo::new("refund");
+    let agent = agent(&model, &[&refund])
+        .require_approval("refund")
+        .build()
+        .unwrap();
+    let run_id = RunId::generate();
+    agent
+        .generate(
+            "one",
+            GenerateOptions::default().with_run_id(run_id.clone()),
+        )
+        .await
+        .unwrap();
+    let err = agent
+        .generate(
+            "two",
+            GenerateOptions::default().with_run_id(run_id.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    let pending = agent.pending_approval(&run_id).unwrap();
+    assert_eq!(pending.calls[0].call_id, call_id("c1"));
+}
+
+#[tokio::test]
+async fn discard_drops_a_suspended_run() {
+    let model = ScriptedModel::new([calls(&[("c1", "refund", json!({}))])]);
+    let refund = Echo::new("refund");
+    let agent = agent(&model, &[&refund])
+        .require_approval("refund")
+        .build()
+        .unwrap();
+    let output = agent
+        .generate("Go", GenerateOptions::default())
+        .await
+        .unwrap();
+    assert!(agent.discard_suspended(&output.run.id));
+    assert!(!agent.discard_suspended(&output.run.id));
+    assert!(agent.pending_approval(&output.run.id).is_none());
+}
+
+#[tokio::test]
+async fn dropping_a_resumed_stream_cancels_the_run() {
+    let model = ScriptedModel::new([calls(&[("c1", "refund", json!({}))]), text("Ok.")]);
+    let refund = Echo::slow("refund", Duration::from_secs(60));
+    let agent = agent(&model, &[&refund])
+        .require_approval("refund")
+        .build()
+        .unwrap();
+    let output = agent
+        .generate("Go", GenerateOptions::default())
+        .await
+        .unwrap();
+    let mut stream = agent
+        .resume_stream(&output.run.id, ToolApprovalResponse::approve_all())
+        .unwrap();
+    // The approved tool starts and blocks; the stream yields nothing yet.
+    let next = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+    assert!(next.is_err(), "the tool is still running");
+    assert_eq!(refund.contexts.lock().unwrap().len(), 1);
+    drop(stream);
+    assert!(agent.pending_approval(&output.run.id).is_none());
+    let err = agent
+        .resume(&output.run.id, ToolApprovalResponse::approve_all())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+}

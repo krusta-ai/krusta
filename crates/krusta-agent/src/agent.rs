@@ -318,6 +318,10 @@ impl Agent {
     /// already resumed, or expired), and with `invalid_input` when `response` names a call
     /// that does not wait for approval or names one twice; in both cases nothing changes and
     /// the run can still be resumed. Otherwise fails like [`generate`](Self::generate).
+    ///
+    /// The run leaves the agent's suspended runs as soon as the resume starts: dropping
+    /// this future cancels the run (like dropping a [`generate`](Self::generate) future),
+    /// and it can no longer be resumed.
     pub async fn resume(
         &self,
         run_id: &RunId,
@@ -340,7 +344,8 @@ impl Agent {
     /// ends with `RunFinished` or another `suspended`.
     ///
     /// Fails before streaming, and without changing the run, with `not_found` or
-    /// `invalid_input` like [`resume`](Self::resume).
+    /// `invalid_input` like [`resume`](Self::resume). Dropping the stream cancels the run,
+    /// which can then no longer be resumed.
     pub fn resume_stream(
         &self,
         run_id: &RunId,
@@ -353,6 +358,12 @@ impl Agent {
             response,
             Arc::clone(&self.suspended),
         ))
+    }
+
+    /// Drops a suspended run without resuming it, for example when its run was cancelled;
+    /// `true` when the agent kept one. Its pending calls never run and nothing is saved.
+    pub fn discard_suspended(&self, run_id: &RunId) -> bool {
+        self.suspended.discard(run_id)
     }
 
     /// The calls a suspended run waits for, `None` when this agent keeps no suspended run
@@ -805,7 +816,9 @@ impl AgentBuilder {
 
     /// How many runs suspended for tool approval the agent keeps at once. Default
     /// [`DEFAULT_MAX_SUSPENDED_RUNS`](crate::DEFAULT_MAX_SUSPENDED_RUNS) (1,000). A run that
-    /// would suspend beyond it fails with `rate_limited`.
+    /// would suspend beyond it fails with `rate_limited`; the model calls and tools of its
+    /// earlier steps have already run by then. A run suspended under a run id the agent
+    /// already keeps fails with `conflict`.
     pub fn max_suspended_runs(mut self, max: NonZeroUsize) -> Self {
         self.max_suspended_runs = max;
         self

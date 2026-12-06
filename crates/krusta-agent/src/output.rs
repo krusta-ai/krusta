@@ -49,7 +49,9 @@ pub struct AgentOutput {
     /// `generate_as` retries, the user messages that asked for a correction). The input
     /// is not included.
     pub messages: Vec<Message>,
-    /// Every model call, in order.
+    /// Every model call, in order. While the run is suspended, the pending step is not
+    /// here yet (its tool calls have no results), although its assistant message is in
+    /// [`messages`](Self::messages) and its usage in [`run`](Self::run).
     pub steps: Vec<Step>,
     /// Text of the last assistant message. Empty when it has no text (for example after
     /// [`StopReason::MaxSteps`]).

@@ -80,6 +80,15 @@ impl SuspendedRuns {
                 expired.push(entry);
             }
         }
+        if runs.contains_key(&state.run().id) {
+            let run_id = state.run().id.clone();
+            drop(runs);
+            drop(expired);
+            drop(state);
+            return Err(Error::conflict(format!(
+                "run `{run_id}` is already suspended on this agent; run ids must be unique"
+            )));
+        }
         if runs.len() >= self.max.get() {
             drop(runs);
             drop(expired);
@@ -96,6 +105,12 @@ impl SuspendedRuns {
         drop(runs);
         drop(expired);
         Ok(())
+    }
+
+    /// Drops a suspended run; `true` when there was one.
+    pub(crate) fn discard(&self, run_id: &RunId) -> bool {
+        let removed = self.lock().remove(run_id);
+        removed.is_some()
     }
 
     /// The calls a suspended run waits for, `None` for an unknown or expired run.

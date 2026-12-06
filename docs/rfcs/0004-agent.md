@@ -272,7 +272,11 @@ impl AgentBuilder {
 5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
    `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
    most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). They do
-   not survive a restart; durable suspension belongs with durable workflows.
+   not survive a restart; durable suspension belongs with durable workflows. A run id the
+   agent already keeps suspended is `conflict` (never replaced). `Agent::discard_suspended`
+   drops one; the server's cancel does not call it yet (it needs a runner hook, a follow-up),
+   so a cancelled run's state stays until its TTL. Resuming takes the run out first:
+   dropping the resume future or stream cancels the run for good.
 6. `generate_as` cannot suspend yet: a call that needs approval fails it with `unsupported`.
 7. The resume's `RequestContext` is not used: the run keeps the instructions it resolved when
    it started. Ownership of a run is checked by the server (RFC 0006), not by the agent.
