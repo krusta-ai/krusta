@@ -448,13 +448,16 @@ impl RunManager {
             if !Owner::owns(thread.owner.as_ref(), caller) {
                 return Err(Error::not_found("thread", thread_id));
             }
-            return match resource_id {
-                Some(given) if given != thread.resource_id => Err(Error::conflict(format!(
+            if resource_id
+                .as_ref()
+                .is_some_and(|given| *given != thread.resource_id)
+            {
+                return Err(Error::conflict(format!(
                     "thread `{thread_id}` belongs to another resource"
-                ))),
-                Some(given) => Ok(Some(given)),
-                None => Ok(Some(thread.resource_id)),
-            };
+                )));
+            }
+            access::check_resource(store, &thread.resource_id, caller).await?;
+            return Ok(Some(thread.resource_id));
         }
         let Some(resource) = resource_id else {
             return Err(Error::invalid_input(
@@ -465,8 +468,22 @@ impl RunManager {
         let mut thread = Thread::new(resource.clone());
         thread.id = thread_id.clone();
         thread.owner = Owner::of(caller);
-        store.create_thread(&thread).await?;
-        Ok(Some(resource))
+        match store.create_thread(&thread).await {
+            Ok(()) => Ok(Some(resource)),
+            // Created at the same moment by someone else: a taken id answers `404`, unless
+            // the caller itself created it (then it is the thread just checked for).
+            Err(err) if err.code() == ErrorCode::Conflict => {
+                if access::owned_thread(store, thread_id, caller)
+                    .await?
+                    .is_some()
+                {
+                    Ok(Some(resource))
+                } else {
+                    Err(Error::not_found("thread", thread_id))
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Resumes a suspended run with `payload`.

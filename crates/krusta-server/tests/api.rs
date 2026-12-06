@@ -18,7 +18,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
 use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, RunId};
+use krusta_core::id::{AgentId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::owner::Owner;
 use krusta_core::page::Page;
@@ -1059,6 +1059,98 @@ async fn threads_of_other_users_are_hidden() {
     .await;
     let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
     assert_eq!(page.items.len(), 1);
+}
+
+/// A store whose first `get_thread` misses a thread that another caller already created,
+/// as when both create the same new thread id at the same moment.
+struct RacingStore {
+    inner: krusta_core::memory::MemoryStore,
+    missed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::ThreadStore for RacingStore {
+    async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
+        self.inner.create_thread(t).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<krusta_core::connector::Thread>> {
+        if !self.missed.swap(true, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        r: &krusta_core::id::ResourceId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::connector::Thread>> {
+        self.inner.list_threads(r, p).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(id).await
+    }
+    async fn append_messages(&self, t: &ThreadId, m: &[Message]) -> Result<()> {
+        self.inner.append_messages(t, m).await
+    }
+    async fn list_messages(
+        &self,
+        t: &ThreadId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<Message>> {
+        self.inner.list_messages(t, p).await
+    }
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::RunStore for RacingStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        self.inner.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(id).await
+    }
+    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(c).await
+    }
+    async fn latest_checkpoint(
+        &self,
+        id: &RunId,
+    ) -> Result<Option<krusta_core::connector::Checkpoint>> {
+        self.inner.latest_checkpoint(id).await
+    }
+}
+
+/// A thread id taken by another caller at the same moment answers `404`, like any taken
+/// id, not `409`.
+#[tokio::test]
+async fn a_thread_id_taken_concurrently_is_not_found() {
+    let store = Arc::new(RacingStore {
+        inner: krusta_core::memory::MemoryStore::default(),
+        missed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut theirs =
+        krusta_core::connector::Thread::new(krusta_core::id::ResourceId::try_from("r9").unwrap());
+    theirs.id = ThreadId::try_from("t9").unwrap();
+    theirs.owner = Some(Owner {
+        user_id: Some("intruder".into()),
+        tenant_id: None,
+    });
+    krusta_core::connector::ThreadStore::create_thread(&store.inner, &theirs)
+        .await
+        .unwrap();
+    let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
+    let router = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .store(store)
+        .auth(Arc::new(auth))
+        .build()
+        .unwrap()
+        .router();
+    // A fresh resource passes the resource check; creating the thread then conflicts.
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
+        StatusCode::NOT_FOUND
+    );
 }
 
 /// A span of `trace` that names `run`.
