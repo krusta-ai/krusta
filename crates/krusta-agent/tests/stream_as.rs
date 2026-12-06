@@ -497,3 +497,22 @@ async fn dropping_the_stream_cancels_the_model_request() {
 
     assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn a_wrapped_answer_streams_the_inner_array() {
+    let model = ScriptedModel::new([chunks(&["{\"value\": [1, ", "2]}"], &[])]);
+
+    let (seen, done) =
+        collect(agent(&model).stream_as::<Vec<i64>>("Numbers?", GenerateOptions::default())).await;
+
+    assert_eq!(done.unwrap().value, [1, 2]);
+    assert_eq!(
+        text_of(&seen),
+        [
+            &Seen::Partial(json!([1])),
+            &Seen::Element(0, json!(1)),
+            &Seen::Partial(json!([1, 2])),
+            &Seen::Element(1, json!(2)),
+        ]
+    );
+}

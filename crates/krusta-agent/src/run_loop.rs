@@ -78,6 +78,14 @@ impl Sink {
         }
     }
 
+    /// A model request is about to be sent with `schema` applied: see
+    /// [`StructuredSink::start_request`].
+    pub(crate) fn start_request(&self, schema: Option<&SchemaPrompt>) {
+        if let Self::Structured(sink) = self {
+            sink.start_request(schema);
+        }
+    }
+
     /// The model request is sent again (`Auto` falls back to the instructions).
     pub(crate) async fn resent(&self) {
         if let Self::Structured(sink) = self {
@@ -274,7 +282,13 @@ impl RunState {
             .rev()
             .find(|m| m.role == Role::Assistant)
             .and_then(|m| self.output.as_ref()?.final_answer(m))
-            .unwrap_or_else(|| self.last_text())
+            .unwrap_or_else(|| {
+                let text = self.last_text();
+                match &self.output {
+                    Some(output) => output.unwrap_answer(text),
+                    None => text,
+                }
+            })
     }
 
     /// Appends a message created outside the loop (a structured-output correction).
@@ -599,6 +613,7 @@ impl RunState {
             .map_or_else(Applied::default, |output| {
                 output.apply(system, &mut request)
             });
+        sink.start_request(self.output.as_ref());
         let mut result = self.send(&request, sink).await;
         if let Err(err) = &result
             && err.code() == ErrorCode::Unsupported
@@ -608,6 +623,7 @@ impl RunState {
             SchemaPrompt::restore(&mut request, inline);
             inline = output.apply(self.system.as_deref(), &mut request);
             sink.resent().await;
+            sink.start_request(Some(output));
             result = self.send(&request, sink).await;
         }
         SchemaPrompt::restore(&mut request, inline);
