@@ -75,6 +75,7 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
 - `crates/krusta`: facade users depend on. Re-exports only.
 - `crates/krusta-core`: contracts (wire types, errors, connector traits, memory backends).
 - `crates/krusta-testkit`: conformance suites.
+- `crates/krusta-cli`: the `krusta` command (`dev`, `build`; RFC 0005).
 - `spec/`: language-neutral contract (JSON Schema, OpenAPI).
 - `xtask/`: repository automation.
 - `docs/rfcs/`: design decisions.

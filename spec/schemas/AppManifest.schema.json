@@ -1,0 +1,180 @@
+{
+  "$defs": {
+    "AgentConfig": {
+      "description": "One agent declared in `krusta.json`.\n\nOnly what you want to change without recompiling lives here. Tools, memory and\neverything else stay in Rust code.",
+      "properties": {
+        "description": {
+          "description": "What the agent does, for people (Studio, the agent list).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/AgentId",
+          "description": "Id the agent is served under (`/v1/agents/{id}`)."
+        },
+        "instructions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectPath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Markdown file with the agent's instructions, relative to the project root."
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Model that answers. When absent, the app's code chooses."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "AppName": {
+      "description": "Name of a Krusta app; also its Cargo package and binary name.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "type": "string"
+    },
+    "ManifestFile": {
+      "description": "One file of a build bundle.",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/ProjectPath",
+          "description": "Path inside the bundle."
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex",
+          "description": "SHA-256 of the contents."
+        },
+        "size_bytes": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "ModelInfo": {
+      "description": "Which model answers.",
+      "properties": {
+        "model": {
+          "description": "Model id, for example `claude-sonnet-5-5`.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "Provider, as in OpenTelemetry's `gen_ai.provider.name` (for example `anthropic`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "model"
+      ],
+      "type": "object"
+    },
+    "ProjectPath": {
+      "description": "Path relative to the project root, with `/` separators. No segment is empty, ends with `.` or a space, or is a Windows device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, with any extension, in any case).",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f. ](/[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f. ])*$",
+      "type": "string"
+    },
+    "Sha256Hex": {
+      "description": "Hex-encoded SHA-256 digest.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AppManifest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `krusta build` produced: written as `krusta-manifest.json` at the\nroot of the bundle, next to the binary.\n\nThe bundle is everything the app needs to run: the release binary, `krusta.json` and\nthe instructions files it references. Every file is listed with its digest, so a\ndeployer can check the bundle before running it.",
+  "properties": {
+    "agents": {
+      "default": [],
+      "description": "Agents declared in `krusta.json` when the bundle was built.",
+      "items": {
+        "$ref": "#/$defs/AgentConfig"
+      },
+      "type": "array"
+    },
+    "built_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "When the bundle was built."
+    },
+    "entrypoint": {
+      "$ref": "#/$defs/ProjectPath",
+      "description": "Path of the binary inside the bundle."
+    },
+    "files": {
+      "description": "Every file of the bundle except the manifest itself, sorted by path (byte order).",
+      "items": {
+        "$ref": "#/$defs/ManifestFile"
+      },
+      "type": "array"
+    },
+    "krusta_version": {
+      "description": "Version of the Krusta CLI that built the bundle.",
+      "type": "string"
+    },
+    "name": {
+      "$ref": "#/$defs/AppName",
+      "description": "Name of the app."
+    },
+    "target": {
+      "description": "Target triple the binary was compiled for, for example `x86_64-unknown-linux-gnu`.",
+      "type": "string"
+    },
+    "version": {
+      "description": "Version of the app's Cargo package.",
+      "type": "string"
+    },
+    "wire_version": {
+      "description": "Wire version of this manifest (`v1`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "wire_version",
+    "name",
+    "version",
+    "krusta_version",
+    "built_at",
+    "target",
+    "entrypoint",
+    "files"
+  ],
+  "title": "AppManifest",
+  "type": "object"
+}

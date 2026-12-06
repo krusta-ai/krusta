@@ -326,6 +326,51 @@ async fn files_create_parent_upload_and_download() {
 }
 
 #[tokio::test]
+async fn response_bodies_over_the_limit_are_refused() {
+    let server = MockServer::start().await;
+    mock_create(&server).await;
+    // Mounted before `mock_session`, so it wins: logs far larger than the limit.
+    Mock::given(method("GET"))
+        .and(path_regex(format!("{SESSION}/command/cmd-1/logs$")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "stdout": "x".repeat(64 * 1024), "stderr": "" })),
+        )
+        .mount(&server)
+        .await;
+    mock_session(&server, Some(0)).await;
+    for (file, size) in [("/big", 4097), ("/fits", 4096)] {
+        Mock::given(method("GET"))
+            .and(path("/toolbox/sbx-1/files/download"))
+            .and(query_param("path", file))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'y'; size]))
+            .mount(&server)
+            .await;
+    }
+    let mut config = config(&server);
+    config.max_response_bytes = 4096;
+    let sandbox = DaytonaProvider::new(config)
+        .unwrap()
+        .create(&SandboxSpec::default())
+        .await
+        .unwrap();
+    let err = sandbox.exec(&exec(&["yes"])).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("4096 byte limit"), "{err}");
+    let err = sandbox.read_file("/big").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert_eq!(sandbox.read_file("/fits").await.unwrap().len(), 4096);
+}
+
+#[test]
+fn zero_response_limit_is_rejected() {
+    let mut config = DaytonaConfig::new("k");
+    config.max_response_bytes = 0;
+    let err = DaytonaProvider::new(config).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
 async fn destroy_is_idempotent_and_404_is_ok() {
     let server = MockServer::start().await;
     mock_create(&server).await;

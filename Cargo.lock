@@ -1173,13 +1173,26 @@ dependencies = [
  "krusta-core",
  "krusta-daytona",
  "krusta-macros",
+ "krusta-memory",
  "krusta-model-rig",
  "krusta-postgres",
  "krusta-redis",
+ "krusta-sandbox",
+ "krusta-sqlite",
  "schemars",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "krusta-cli"
+version = "0.0.0"
+dependencies = [
+ "krusta-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1244,6 +1257,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "krusta-memory"
+version = "0.0.0"
+dependencies = [
+ "krusta-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "krusta-model-rig"
 version = "0.0.0"
 dependencies = [
@@ -1278,6 +1300,33 @@ dependencies = [
  "krusta-core",
  "krusta-testkit",
  "redis",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-sandbox"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "krusta-core",
+ "krusta-daytona",
+ "krusta-testkit",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-sqlite"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "krusta-core",
+ "krusta-testkit",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

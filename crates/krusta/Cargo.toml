@@ -25,17 +25,23 @@ rig = ["dep:krusta-model-rig"]
 # Pluggable backends (one crate each, see RFC 0003).
 postgres = ["dep:krusta-postgres"]
 redis = ["dep:krusta-redis"]
+sqlite = ["dep:krusta-sqlite"]
 cloudflare = ["dep:krusta-cloudflare"]
 daytona = ["dep:krusta-daytona"]
+# Code execution and workspace file tools for agents, on any SandboxProvider.
+sandbox = ["dep:krusta-sandbox"]
 
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
 krusta-macros = { workspace = true, optional = true }
+krusta-memory.workspace = true
 krusta-model-rig = { workspace = true, optional = true }
 krusta-postgres = { workspace = true, optional = true }
 krusta-redis = { workspace = true, optional = true }
+krusta-sandbox = { workspace = true, optional = true }
+krusta-sqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
 schemars.workspace = true
