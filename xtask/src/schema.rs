@@ -12,6 +12,7 @@ use krusta_core::api::{
     AgentInfo, CreateRunRequest, HealthResponse, InputMessage, ResumeRunRequest, RunResult,
     TraceDetail, TraceSummary,
 };
+use krusta_core::app::{AppConfig, AppManifest};
 use krusta_core::connector::{Checkpoint, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
@@ -63,6 +64,8 @@ fn generate() -> BTreeMap<String, String> {
         ResumeRunRequest,
         TraceSummary,
         TraceDetail,
+        AppConfig,
+        AppManifest,
     );
     files
 }

@@ -14,6 +14,7 @@
 //! Most users depend on the `krusta` facade crate instead of this one.
 
 pub mod api;
+pub mod app;
 pub mod connector;
 pub mod error;
 pub mod event;
