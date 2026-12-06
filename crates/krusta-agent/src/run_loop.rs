@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use krusta_core::connector::{ModelEvent, ModelProvider, ModelRequest, ModelResponse};
+use krusta_core::connector::{
+    FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelSettings,
+};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
 use krusta_core::message::{ContentPart, Message, Role};
@@ -85,7 +87,7 @@ pub(crate) struct RunState {
     model: Arc<dyn ModelProvider>,
     run: Run,
     system: Option<String>,
-    settings: krusta_core::connector::ModelSettings,
+    settings: ModelSettings,
     /// Moved into each [`ModelRequest`] and back after the call (see
     /// [`call_model`](Self::call_model)).
     tools: Vec<ToolSpec>,
@@ -279,9 +281,7 @@ impl RunState {
         let finish_reason = self
             .steps
             .last()
-            .map_or(krusta_core::connector::FinishReason::Other, |step| {
-                step.finish_reason
-            });
+            .map_or(FinishReason::Other, |step| step.finish_reason);
         let messages = self.conversation.split_off(self.new_start);
         Ok(AgentOutput {
             run: self.run,
