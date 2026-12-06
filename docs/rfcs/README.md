@@ -12,7 +12,7 @@ review checks the code against it.
 | [0004](0004-agent.md) | Agent, tool loop and streaming (`krusta-agent`) | Proposed |
 | [0005](0005-cli-and-app-manifest.md) | CLI, project file and app manifest | Proposed |
 | [0006](0006-http-server.md) | HTTP server v1 (`krusta-server`) | Accepted |
-| [0007](0007-laravel-rust.md) | Laravel Rust integration (`krusta-laravel`) | Proposed |
+| [0007](0007-laravel-rust.md) | Laravel Rust integration (`krusta-laravel`) | Accepted |
 | [0010](0010-dark-factory.md) | Dark Factory architecture | Proposed |
 
 Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as

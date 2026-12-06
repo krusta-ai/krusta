@@ -1,6 +1,6 @@
 # RFC 0007: Laravel Rust integration (`krusta-laravel`)
 
-- Status: Proposed
+- Status: Accepted
 - Phase: 2
 - Issues: #46, #47, #48, #49, #50, #51, #52
 
@@ -239,7 +239,8 @@ Which group to mount in is the app's choice:
   `krusta-client` and other servers.
 
 `forward::<U>` handles several routes, so `route(forward::<U>)` URL generation is not
-available; apps link with the prefix they chose. Not mounted: `/v1/health` (the app has its own `/up`) and custom
+available; apps link with the prefix they chose. `/v1/health` is forwarded but sits behind the app's auth; probes use the app's `/up`.
+Not mounted: custom
 `ServerBuilder::routes` outside `/v1`. Other methods on the two explicit run routes get
 Laravel's `405`, not Krusta's error envelope.
 
@@ -346,7 +347,7 @@ pub struct RunAgent {
     pub run_id: RunId,
 }
 
-#[laravel::queue::job(name = "krusta.run_agent", timeout = 10.minutes())] // same as RUN_TIMEOUT
+#[laravel::queue::job(name = "krusta.run_agent", tries = 1, timeout = 10.minutes())] // same as RUN_TIMEOUT
 impl RunAgent {
     /// Starts the stored run with `RunManager::start_stored` and waits for its segment to
     /// end. A run that is missing (for example a `MemoryStore` in the worker) fails with
@@ -442,7 +443,7 @@ phase 2.
   invalid input fails in `dispatch` with nothing queued; a failed push stores the run as
   `failed`; `Krusta::new` without a store fails; a failing and
   a timed-out run are stored as `failed`; `failed` after a terminal run changes nothing.
-- Scoping: every thread, message, run and trace route with two users.
+- Scoping: every thread, message and run route with two users; trace routes answer 501.
 
 ## Changes to other crates and RFCs
 
