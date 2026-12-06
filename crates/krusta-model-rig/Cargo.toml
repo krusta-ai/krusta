@@ -19,6 +19,7 @@ futures-util.workspace = true
 rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls"] }
 
 [dev-dependencies]
+krusta-testkit.workspace = true
 # `test-utils` gives `RecordingHttpClient` and friends: HTTP is faked, no network in tests.
 rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
 tokio.workspace = true

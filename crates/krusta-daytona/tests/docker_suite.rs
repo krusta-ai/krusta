@@ -148,7 +148,7 @@ impl Sandbox for DockerSandbox {
 }
 
 #[tokio::test]
-#[allow(clippy::print_stderr)]
+#[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
 async fn conformance_suite_accepts_a_docker_sandbox() {
     if std::env::var("KRUSTA_TEST_DOCKER").as_deref() != Ok("1") {
         eprintln!("skipping Docker suite validation: set KRUSTA_TEST_DOCKER=1 to run it");

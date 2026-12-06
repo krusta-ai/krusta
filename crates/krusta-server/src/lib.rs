@@ -50,7 +50,7 @@ use axum::routing::Route;
 use krusta_core::connector::Store;
 use krusta_core::memory::MemoryStore;
 use krusta_core::runner::AgentRunner;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use tower::{Layer, Service};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 
@@ -141,7 +141,8 @@ impl ServerBuilder {
         self
     }
 
-    /// Limits of the run event logs.
+    /// Limits of the run event logs. Invalid limits make [`ServerBuilder::build`] fail
+    /// with `invalid_input` (see [`StreamConfig`]).
     pub fn streams(mut self, config: StreamConfig) -> Self {
         self.streams = config;
         self
@@ -197,8 +198,9 @@ impl ServerBuilder {
     }
 
     /// Builds the server. Fails with `conflict` on duplicate agent ids or overlapping
-    /// routes.
+    /// routes, and with `invalid_input` on an invalid [`StreamConfig`].
     pub fn build(self) -> Result<Server> {
+        self.streams.validate()?;
         let mut agents = BTreeMap::new();
         for agent in self.agents {
             match agents.entry(agent.id().clone()) {
@@ -323,6 +325,9 @@ impl Server {
 
     /// Serves on `addr` until `signal` completes, then stops accepting connections and
     /// waits up to 10 seconds for open requests.
+    ///
+    /// Binding fails with `conflict` when the address is in use, `invalid_input` when it is
+    /// malformed, and `backend` otherwise (for example permission denied).
     pub async fn serve_with_shutdown(
         self,
         addr: impl tokio::net::ToSocketAddrs,
@@ -330,16 +335,18 @@ impl Server {
     ) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(|e| Error::invalid_input(format!("cannot bind: {e}")).with_source(e))?;
+            .map_err(bind_error)?;
         let local = listener.local_addr().map_err(Error::backend)?;
         self.warn_if_open(local);
         tracing::info!(addr = %local, "krusta server listening");
 
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(async move {
+        // Aborted when this function returns or is dropped, so the signal handler does not
+        // outlive the server.
+        let _signal_task = AbortOnDrop(tokio::spawn(async move {
             signal.await;
             stop_tx.send_replace(true);
-        });
+        }));
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
             let _ = graceful.wait_for(|stop| *stop).await;
@@ -367,10 +374,34 @@ impl Server {
     }
 }
 
-/// Completes on Ctrl-C or, on Unix, SIGTERM.
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The error for a failed bind: `conflict` when the address is in use, `invalid_input` for
+/// a malformed address, `backend` otherwise (for example permission denied).
+fn bind_error(err: std::io::Error) -> Error {
+    let message = format!("cannot bind: {err}");
+    match err.kind() {
+        std::io::ErrorKind::AddrInUse => Error::conflict(message).with_source(err),
+        std::io::ErrorKind::InvalidInput => Error::invalid_input(message).with_source(err),
+        _ => Error::new(ErrorCode::Backend, message).with_source(err),
+    }
+}
+
+/// Completes on Ctrl-C or, on Unix, SIGTERM. A handler that cannot be installed never
+/// completes, instead of stopping the server at once.
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
     };
     #[cfg(unix)]
     let terminate = async {
@@ -378,7 +409,10 @@ async fn shutdown_signal() {
             Ok(mut sig) => {
                 sig.recv().await;
             }
-            Err(_) => std::future::pending::<()>().await,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
         }
     };
     #[cfg(not(unix))]
@@ -422,6 +456,71 @@ mod tests {
             .agent(Arc::new(A(id)))
             .build()
             .unwrap_err();
-        assert_eq!(err.code(), krusta_core::ErrorCode::Conflict);
+        assert_eq!(err.code(), ErrorCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn an_address_in_use_is_a_conflict() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let server = Server::builder().build().unwrap();
+        let err = server
+            .serve_with_shutdown(addr, std::future::ready(()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn bind_errors_map_to_codes() {
+        use std::io::{Error as IoError, ErrorKind};
+        let cases = [
+            (ErrorKind::AddrInUse, ErrorCode::Conflict),
+            (ErrorKind::InvalidInput, ErrorCode::InvalidInput),
+            (ErrorKind::PermissionDenied, ErrorCode::Backend),
+            (ErrorKind::AddrNotAvailable, ErrorCode::Backend),
+        ];
+        for (kind, code) in cases {
+            assert_eq!(bind_error(IoError::from(kind)).code(), code, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_signal_task_stops_with_the_server() {
+        let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let signal = async move {
+            let _alive = alive_tx;
+            std::future::pending::<()>().await;
+        };
+        let server = Server::builder().build().unwrap();
+        let serving = server.serve_with_shutdown("127.0.0.1:0", signal);
+        // Drop the server future: its signal task must not keep running.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), serving).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), alive_rx)
+            .await
+            .expect("the signal task is still running")
+            .unwrap_err();
+    }
+
+    #[test]
+    fn zero_stream_settings_are_rejected() {
+        let zero = [
+            StreamConfig::default().max_events_per_run(0),
+            StreamConfig::default().max_live_runs(0),
+            StreamConfig::default().keep_alive(std::time::Duration::ZERO),
+        ];
+        for config in zero {
+            let err = Server::builder()
+                .streams(config.clone())
+                .build()
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                krusta_core::ErrorCode::InvalidInput,
+                "{config:?}"
+            );
+        }
+        let zero_retention = StreamConfig::default().retain_finished_for(std::time::Duration::ZERO);
+        assert!(Server::builder().streams(zero_retention).build().is_ok());
     }
 }

@@ -12,6 +12,11 @@ authors.workspace = true
 keywords = ["ai", "agents", "llm", "workflows", "framework"]
 categories = ["api-bindings", "asynchronous", "web-programming"]
 
+[package.metadata.docs.rs]
+# Document every backend, with a "feature = ..." badge on each feature-gated item.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["memory", "macros", "agent"]
 # The agent runtime: `Agent`, the tool loop, streaming and structured output.
@@ -59,11 +64,13 @@ krusta-sqlite = { workspace = true, optional = true }
 krusta-server = { workspace = true, optional = true }
 krusta-client = { workspace = true, optional = true }
 krusta-studio = { workspace = true, optional = true }
-
-[dev-dependencies]
+# Re-exported, so that typed tools need no direct dependency (already in the graph
+# through krusta-core).
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
 tokio.workspace = true
 
 [lints]

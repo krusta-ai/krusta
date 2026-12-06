@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{Error, Result};
 use crate::id::{ResourceId, RunId, ThreadId, ToolCallId, ToolName};
 
 /// What the model is told about a tool.
@@ -141,19 +141,12 @@ impl<T: TypedTool> Tool for T {
 
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value> {
         let input: T::Input = serde_json::from_value(input).map_err(|err| {
-            Error::new(
-                ErrorCode::InvalidInput,
-                format!("invalid arguments for `{}`: {err}", T::NAME),
-            )
-            .with_source(err)
+            Error::invalid_input(format!("invalid arguments for `{}`: {err}", T::NAME))
+                .with_source(err)
         })?;
         let output = self.run(ctx, input).await?;
         serde_json::to_value(output).map_err(|err| {
-            Error::new(
-                ErrorCode::Tool,
-                format!("`{}` returned unserializable output", T::NAME),
-            )
-            .with_source(err)
+            Error::tool(format!("`{}` returned unserializable output", T::NAME)).with_source(err)
         })
     }
 }
@@ -161,6 +154,7 @@ impl<T: TypedTool> Tool for T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorCode;
     use serde_json::json;
 
     #[derive(Deserialize, JsonSchema)]

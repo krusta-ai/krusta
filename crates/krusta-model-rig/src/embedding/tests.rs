@@ -152,7 +152,7 @@ async fn gemini_splits_requests_at_100_and_keeps_order() {
 
     let vectors = model.embed(&inputs).await.unwrap();
 
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss, reason = "small test values fit exactly")]
     let expected: Vec<Vec<f32>> = (0..101).map(|i| vec![i as f32, 0.0]).collect();
     assert_eq!(vectors, expected);
     let requests = http.requests();
@@ -272,4 +272,22 @@ fn an_empty_model_is_refused_on_any_client() {
         assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
     }
     assert_eq!(http.requests().len(), 0);
+}
+
+#[test]
+fn blank_key_from_the_environment_is_invalid_input() {
+    for (result, var) in [
+        (
+            RigEmbedding::openai_from_env_config(OpenAIConfig::new(""), "m", Some(8)),
+            "OPENAI_API_KEY",
+        ),
+        (
+            RigEmbedding::gemini_from_env_config(GeminiConfig::new(" "), "m", Some(8)),
+            "GEMINI_API_KEY",
+        ),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidInput);
+        assert!(error.message().contains(var), "{error}");
+    }
 }

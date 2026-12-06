@@ -8,7 +8,7 @@ use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::TraceExporter;
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::trace::{SpanRecord, attr};
+use krusta_core::trace::{SpanRecord, TraceId, attr};
 use krusta_core::{Error, Result};
 
 /// Reads stored traces.
@@ -27,7 +27,7 @@ pub trait TraceQuery: Send + Sync {
         page: &PageRequest,
     ) -> Result<Page<TraceSummary>>;
     /// Reads every span of a trace.
-    async fn get_trace(&self, trace_id: &str) -> Result<Option<TraceDetail>>;
+    async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>>;
 }
 
 /// In-process trace buffer: a [`TraceExporter`] that keeps the latest traces and a
@@ -46,8 +46,69 @@ pub struct MemoryTraces {
 #[derive(Default)]
 struct Inner {
     /// Trace ids in arrival order of their first span; the oldest is evicted first.
-    order: VecDeque<String>,
-    spans: HashMap<String, Vec<SpanRecord>>,
+    order: VecDeque<TraceId>,
+    traces: HashMap<TraceId, StoredTrace>,
+}
+
+/// One trace's spans with its summary, kept up to date by `export` so that listing
+/// traces never rescans spans.
+struct StoredTrace {
+    spans: Vec<SpanRecord>,
+    summary: TraceSummary,
+    /// Whether the span the summary was built from has a parent. A span without a
+    /// parent always replaces one with a parent as the root.
+    root_has_parent: bool,
+}
+
+impl StoredTrace {
+    fn new(first: &SpanRecord) -> Self {
+        let mut trace = Self {
+            spans: Vec::new(),
+            summary: TraceSummary {
+                trace_id: first.trace_id.clone(),
+                name: first.name.clone(),
+                start_time_unix_nano: first.start_time_unix_nano,
+                end_time_unix_nano: first.end_time_unix_nano,
+                status: first.status.clone(),
+                span_count: 0,
+                agent_id: None,
+                run_id: None,
+            },
+            root_has_parent: first.parent_span_id.is_some(),
+        };
+        trace.push(first);
+        trace
+    }
+
+    /// Stores `span` and folds it into the summary. The root is the earliest span
+    /// without a parent, or the earliest span when every span has one; on a tie the
+    /// span that arrived first stays.
+    fn push(&mut self, span: &SpanRecord) {
+        if self.spans.len() >= MAX_SPANS_PER_TRACE {
+            return;
+        }
+        let summary = &mut self.summary;
+        let has_parent = span.parent_span_id.is_some();
+        if (has_parent, span.start_time_unix_nano)
+            < (self.root_has_parent, summary.start_time_unix_nano)
+        {
+            self.root_has_parent = has_parent;
+            summary.name.clone_from(&span.name);
+            summary.start_time_unix_nano = span.start_time_unix_nano;
+            summary.end_time_unix_nano = span.end_time_unix_nano;
+            summary.status = span.status.clone();
+        }
+        if summary.agent_id.is_none() {
+            summary.agent_id =
+                attr_str(span, attr::GEN_AI_AGENT_NAME).and_then(|a| AgentId::try_from(a).ok());
+        }
+        if summary.run_id.is_none() {
+            summary.run_id =
+                attr_str(span, attr::KRUSTA_RUN_ID).and_then(|r| RunId::try_from(r).ok());
+        }
+        self.spans.push(span.clone());
+        summary.span_count = u32::try_from(self.spans.len()).unwrap_or(u32::MAX);
+    }
 }
 
 impl std::fmt::Debug for MemoryTraces {
@@ -86,45 +147,26 @@ impl TraceExporter for MemoryTraces {
     async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
         let mut inner = self.lock();
         for span in spans {
-            if !inner.spans.contains_key(&span.trace_id) {
-                inner.order.push_back(span.trace_id.clone());
-                while inner.order.len() > self.capacity {
-                    if let Some(old) = inner.order.pop_front() {
-                        inner.spans.remove(&old);
-                    }
-                }
+            if let Some(trace) = inner.traces.get_mut(&span.trace_id) {
+                trace.push(span);
+                continue;
             }
-            let list = inner.spans.entry(span.trace_id.clone()).or_default();
-            if list.len() < MAX_SPANS_PER_TRACE {
-                list.push(span.clone());
+            inner.order.push_back(span.trace_id.clone());
+            inner
+                .traces
+                .insert(span.trace_id.clone(), StoredTrace::new(span));
+            while inner.order.len() > self.capacity {
+                if let Some(old) = inner.order.pop_front() {
+                    inner.traces.remove(&old);
+                }
             }
         }
         Ok(())
     }
 }
 
-fn attr_str<'a>(spans: &'a [SpanRecord], key: &str) -> Option<&'a str> {
-    spans
-        .iter()
-        .find_map(|s| s.attributes.get(key).and_then(serde_json::Value::as_str))
-}
-
-fn summarize(trace_id: &str, spans: &[SpanRecord]) -> Option<TraceSummary> {
-    let root = spans
-        .iter()
-        .filter(|s| s.parent_span_id.is_none())
-        .chain(spans.iter())
-        .min_by_key(|s| (s.parent_span_id.is_some(), s.start_time_unix_nano))?;
-    Some(TraceSummary {
-        trace_id: trace_id.to_owned(),
-        name: root.name.clone(),
-        start_time_unix_nano: root.start_time_unix_nano,
-        end_time_unix_nano: root.end_time_unix_nano,
-        status: root.status.clone(),
-        span_count: u32::try_from(spans.len()).unwrap_or(u32::MAX),
-        agent_id: attr_str(spans, attr::GEN_AI_AGENT_NAME).and_then(|a| AgentId::try_from(a).ok()),
-        run_id: attr_str(spans, attr::KRUSTA_RUN_ID).and_then(|r| RunId::try_from(r).ok()),
-    })
+fn attr_str<'a>(span: &'a SpanRecord, key: &str) -> Option<&'a str> {
+    span.attributes.get(key).and_then(serde_json::Value::as_str)
 }
 
 #[async_trait]
@@ -140,33 +182,35 @@ impl TraceQuery for MemoryTraces {
                 .map_err(|_| Error::invalid_input("invalid cursor"))?,
             None => 0,
         };
-        let inner = self.lock();
-        let mut all: Vec<TraceSummary> = inner
-            .spans
-            .iter()
-            .filter_map(|(id, spans)| summarize(id, spans))
+        // Only the cheap summary clones happen under the lock; sorting happens after it.
+        let mut all: Vec<TraceSummary> = self
+            .lock()
+            .traces
+            .values()
+            .map(|t| &t.summary)
             .filter(|t| agent.is_none_or(|a| t.agent_id.as_ref() == Some(a)))
+            .cloned()
             .collect();
-        drop(inner);
         all.sort_by(|a, b| {
             b.start_time_unix_nano
                 .cmp(&a.start_time_unix_nano)
                 .then_with(|| a.trace_id.cmp(&b.trace_id))
         });
         let limit = page.effective_limit();
-        let items: Vec<_> = all.iter().skip(offset).take(limit).cloned().collect();
+        let total = all.len();
+        let items: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
         let end = offset.saturating_add(items.len());
-        let next_cursor = (end < all.len()).then(|| end.to_string());
+        let next_cursor = (end < total).then(|| end.to_string());
         Ok(Page { items, next_cursor })
     }
 
-    async fn get_trace(&self, trace_id: &str) -> Result<Option<TraceDetail>> {
-        let Some(mut spans) = self.lock().spans.get(trace_id).cloned() else {
+    async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
+        let Some(mut spans) = self.lock().traces.get(trace_id).map(|t| t.spans.clone()) else {
             return Ok(None);
         };
         spans.sort_by_key(|s| s.start_time_unix_nano);
         Ok(Some(TraceDetail {
-            trace_id: trace_id.to_owned(),
+            trace_id: trace_id.clone(),
             spans,
         }))
     }
@@ -175,16 +219,16 @@ impl TraceQuery for MemoryTraces {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use krusta_core::trace::{SpanKind, SpanStatus, UnixNanos};
+    use krusta_core::trace::{SpanId, SpanKind, SpanStatus, UnixNanos};
     use serde_json::Map;
 
-    fn span(trace: &str, id: &str, parent: Option<&str>, start: u64) -> SpanRecord {
+    fn span(trace: &TraceId, id: u64, parent: Option<u64>, start: u64) -> SpanRecord {
         let mut attributes = Map::new();
         attributes.insert(attr::GEN_AI_AGENT_NAME.into(), "support".into());
         SpanRecord {
-            trace_id: trace.into(),
-            span_id: id.into(),
-            parent_span_id: parent.map(Into::into),
+            trace_id: trace.clone(),
+            span_id: SpanId::from_u64(id),
+            parent_span_id: parent.map(SpanId::from_u64),
             name: format!("span {id}"),
             kind: SpanKind::Agent,
             start_time_unix_nano: UnixNanos(start),
@@ -197,15 +241,15 @@ mod tests {
     #[tokio::test]
     async fn lists_newest_first_and_evicts_oldest() {
         let traces = MemoryTraces::new(2);
-        let a = "a".repeat(32);
-        let b = "b".repeat(32);
-        let c = "c".repeat(32);
+        let a = TraceId::from_u128(0xa);
+        let b = TraceId::from_u128(0xb);
+        let c = TraceId::from_u128(0xc);
         traces
-            .export(&[span(&a, "1", None, 1), span(&a, "2", Some("1"), 2)])
+            .export(&[span(&a, 1, None, 1), span(&a, 2, Some(1), 2)])
             .await
             .unwrap();
-        traces.export(&[span(&b, "3", None, 5)]).await.unwrap();
-        traces.export(&[span(&c, "4", None, 9)]).await.unwrap();
+        traces.export(&[span(&b, 3, None, 5)]).await.unwrap();
+        traces.export(&[span(&c, 4, None, 9)]).await.unwrap();
         let page = traces
             .list_traces(None, &PageRequest::first(1))
             .await
@@ -225,5 +269,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(none.items, vec![]);
+    }
+
+    #[tokio::test]
+    async fn summary_follows_spans_exported_out_of_order() {
+        let traces = MemoryTraces::default();
+        let t = TraceId::from_u128(0xd);
+        let mut child = span(&t, 2, Some(1), 5);
+        child
+            .attributes
+            .insert(attr::KRUSTA_RUN_ID.into(), "run_1".into());
+        traces.export(&[child]).await.unwrap();
+        let only_child = traces
+            .list_traces(None, &PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            only_child.items[0].name, "span 2",
+            "earliest span until a root arrives"
+        );
+        traces
+            .export(&[span(&t, 1, None, 7), span(&t, 3, Some(1), 1)])
+            .await
+            .unwrap();
+        let page = traces
+            .list_traces(None, &PageRequest::default())
+            .await
+            .unwrap();
+        let summary = &page.items[0];
+        assert_eq!(
+            summary.name, "span 1",
+            "the span without a parent is the root"
+        );
+        assert_eq!(summary.start_time_unix_nano, UnixNanos(7));
+        assert_eq!(summary.span_count, 3);
+        assert_eq!(
+            summary.agent_id,
+            Some(AgentId::try_from("support").unwrap())
+        );
+        assert_eq!(summary.run_id, Some(RunId::try_from("run_1").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_first_root_stays_on_a_start_time_tie() {
+        let traces = MemoryTraces::default();
+        let t = TraceId::from_u128(0xe);
+        traces
+            .export(&[span(&t, 1, None, 3), span(&t, 2, None, 3)])
+            .await
+            .unwrap();
+        let page = traces
+            .list_traces(None, &PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].name, "span 1");
     }
 }

@@ -6,6 +6,7 @@
 //! against: a new backend should behave exactly like them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
     Queue, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{Error, Result};
 use crate::id::{JobId, ResourceId, RunId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
@@ -27,9 +28,9 @@ use crate::time::Timestamp;
 /// Locks a mutex, turning a poisoned lock (a panic in another thread) into an error
 /// instead of propagating the panic.
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    mutex.lock().map_err(|_: PoisonError<_>| {
-        Error::new(ErrorCode::Internal, "memory backend lock poisoned")
-    })
+    mutex
+        .lock()
+        .map_err(|_: PoisonError<_>| Error::internal("memory backend lock poisoned"))
 }
 
 /// Offset-based cursor: good enough for memory, opaque to callers.
@@ -78,6 +79,14 @@ struct StoreState {
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<StoreState>,
+}
+
+// Hand-written so that formatting never takes the lock (the same for every
+// in-memory backend below).
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryStore").finish_non_exhaustive()
+    }
 }
 
 impl MemoryStore {
@@ -204,6 +213,12 @@ pub struct MemoryCache {
     entries: Mutex<HashMap<String, CacheEntry>>,
 }
 
+impl fmt::Debug for MemoryCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryCache").finish_non_exhaustive()
+    }
+}
+
 impl MemoryCache {
     /// An empty cache.
     pub fn new() -> Self {
@@ -248,6 +263,12 @@ struct VectorIndex {
 #[derive(Default)]
 pub struct MemoryVectorStore {
     indexes: Mutex<HashMap<String, VectorIndex>>,
+}
+
+impl fmt::Debug for MemoryVectorStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryVectorStore").finish_non_exhaustive()
+    }
 }
 
 impl MemoryVectorStore {
@@ -390,6 +411,12 @@ pub struct MemoryBlobStore {
     blobs: Mutex<BTreeMap<String, Blob>>,
 }
 
+impl fmt::Debug for MemoryBlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryBlobStore").finish_non_exhaustive()
+    }
+}
+
 impl MemoryBlobStore {
     /// An empty blob store.
     pub fn new() -> Self {
@@ -448,6 +475,12 @@ struct QueuedJob {
 pub struct MemoryQueue {
     jobs: Mutex<Vec<QueuedJob>>,
     leases: std::sync::atomic::AtomicU64,
+}
+
+impl fmt::Debug for MemoryQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryQueue").finish_non_exhaustive()
+    }
 }
 
 impl MemoryQueue {
@@ -534,5 +567,32 @@ impl Queue for MemoryQueue {
         held.token = None;
         held.visible_at = visible_at;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_names_the_type_without_contents() {
+        assert_eq!(format!("{:?}", MemoryStore::new()), "MemoryStore { .. }");
+        assert_eq!(format!("{:?}", MemoryCache::new()), "MemoryCache { .. }");
+        assert_eq!(
+            format!("{:?}", MemoryVectorStore::new()),
+            "MemoryVectorStore { .. }"
+        );
+        assert_eq!(
+            format!("{:?}", MemoryBlobStore::new()),
+            "MemoryBlobStore { .. }"
+        );
+        assert_eq!(format!("{:?}", MemoryQueue::new()), "MemoryQueue { .. }");
+    }
+
+    #[test]
+    fn debug_does_not_wait_for_the_lock() {
+        let store = MemoryStore::new();
+        let _held = store.state.lock().expect("lock");
+        assert_eq!(format!("{store:?}"), "MemoryStore { .. }");
     }
 }

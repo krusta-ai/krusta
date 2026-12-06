@@ -85,6 +85,7 @@ wiremock = "0.6"
 unsafe_code = "forbid"
 missing_docs = "warn"
 unreachable_pub = "warn"
+missing_debug_implementations = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
@@ -103,6 +104,8 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+# Lint exceptions say why (`#[expect(lint, reason = "...")]`, AGENTS.md rule 35).
+allow_attributes_without_reason = "warn"
 # Complexity guardrails (thresholds in clippy.toml).
 cognitive_complexity = "warn"
 too_many_lines = "warn"

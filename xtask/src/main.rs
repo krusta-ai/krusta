@@ -8,7 +8,11 @@
 //! shell scripts to keep portable. See <https://github.com/matklad/cargo-xtask>.
 
 // A CLI tool: printing is its job.
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line tool: printing is its job"
+)]
 
 mod quality;
 mod schema;
