@@ -23,7 +23,7 @@
 //!     let user = ResourceId::try_from("user_1")?;
 //!
 //!     // First run: nothing to recall yet (the thread does not exist until `save`).
-//!     assert!(memory.recall(&thread, &user).await?.is_empty());
+//!     assert_eq!(memory.recall(&thread, &user).await?.len(), 0);
 //!     memory
 //!         .save(&thread, &user, &[Message::user("My name is Ana."), Message::assistant("Hi Ana!")])
 //!         .await?;
@@ -473,7 +473,7 @@ mod tests {
         ]
         .into();
         trim_window(&mut window);
-        assert!(window.is_empty());
+        assert_eq!(window, Vec::<Message>::new());
     }
 
     #[test]
@@ -556,7 +556,7 @@ mod tests {
 
         let mut window: VecDeque<Message> = vec![Message::user("q")].into();
         trim_window(&mut window);
-        assert!(window.is_empty());
+        assert_eq!(window, Vec::<Message>::new());
     }
 
     #[test]

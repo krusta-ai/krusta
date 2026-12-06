@@ -54,7 +54,10 @@ async fn second_call_sees_first_exchange() {
     let memory = Memory::new(store.clone());
     let (thread, user) = ids("thr_1", "user_1");
 
-    assert!(memory.recall(&thread, &user).await.unwrap().is_empty());
+    assert_eq!(
+        memory.recall(&thread, &user).await.unwrap(),
+        Vec::<krusta_core::message::Message>::new()
+    );
     assert!(store.get_thread(&thread).await.unwrap().is_none());
 
     memory
@@ -110,9 +113,15 @@ async fn recall_never_creates_the_thread() {
     let (_, other) = ids("thr_1", "user_2");
 
     // Recalling a missing id, even with a zero window, neither creates nor claims it.
-    assert!(memory.recall(&thread, &other).await.unwrap().is_empty());
+    assert_eq!(
+        memory.recall(&thread, &other).await.unwrap(),
+        Vec::<krusta_core::message::Message>::new()
+    );
     let off = memory.clone().last_messages(0);
-    assert!(off.recall(&thread, &other).await.unwrap().is_empty());
+    assert_eq!(
+        off.recall(&thread, &other).await.unwrap(),
+        Vec::<krusta_core::message::Message>::new()
+    );
     assert!(store.get_thread(&thread).await.unwrap().is_none());
 
     memory
@@ -139,7 +148,10 @@ async fn zero_window_returns_nothing_but_checks_owner() {
         .unwrap();
 
     let memory = Memory::new(store).last_messages(0);
-    assert!(memory.recall(&thread, &owner).await.unwrap().is_empty());
+    assert_eq!(
+        memory.recall(&thread, &owner).await.unwrap(),
+        Vec::<krusta_core::message::Message>::new()
+    );
     let err = memory.recall(&thread, &intruder).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
 }
