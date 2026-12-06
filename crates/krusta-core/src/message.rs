@@ -69,7 +69,7 @@ pub const MAX_BLOB_KEY_LEN: usize = 1024;
 /// The key of a blob, relative to its tenant: the `BlobStore` adds the tenant's prefix
 /// itself (RFC 0011), so a key never names or reaches another tenant's blobs.
 ///
-/// 1 to 1,024 bytes (UTF-8), no control characters, no `\\`, no leading `/`, and no `.`
+/// 1 to 1,024 bytes (UTF-8), no control characters, no `\`, no leading `/`, and no `.`
 /// or `..` segment between the `/` separators. Checked on construction and on deserialization; a store
 /// that reads back a bad key reports it as `backend`.
 ///

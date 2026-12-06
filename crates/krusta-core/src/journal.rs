@@ -573,6 +573,16 @@ mod tests {
     }
 
     #[test]
+    fn arguments_hash_survives_a_round_trip_through_json_text() {
+        // Without serde_json's `float_roundtrip`, these parse to a double whose shortest
+        // form parses to another one, so stored arguments would hash differently.
+        let value: Value =
+            serde_json::from_str("[90.529970512418373, 3.458884230780954e-11]").unwrap();
+        let stored: Value = serde_json::from_str(&serde_json::to_string(&value).unwrap()).unwrap();
+        assert_eq!(ArgumentsHash::of(&stored), ArgumentsHash::of(&value));
+    }
+
+    #[test]
     fn records_round_trip_and_unknown_shapes_are_kept_as_unknown() {
         let record = StepRecord::started(
             TenantId::local(),
@@ -617,5 +627,9 @@ mod tests {
         assert_eq!(serde_json::from_value::<StepKind>(json).unwrap(), kind);
         let newer: OnWaitTimeout = serde_json::from_value(json!("escalate")).unwrap();
         assert_eq!(newer, OnWaitTimeout::Unknown);
+        let newer: WaitKind = serde_json::from_value(json!({"type": "webhook"})).unwrap();
+        assert_eq!(newer, WaitKind::Unknown);
+        let newer: Payload = serde_json::from_value(json!({"type": "s3", "url": "x"})).unwrap();
+        assert_eq!(newer, Payload::Unknown);
     }
 }
