@@ -550,7 +550,9 @@ impl AppConfig {
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(self)
             .map(|json| json + "\n")
-            .map_err(Error::backend)
+            .map_err(|err| {
+                Error::new(crate::error::ErrorCode::Internal, err.to_string()).with_source(err)
+            })
     }
 }
 
