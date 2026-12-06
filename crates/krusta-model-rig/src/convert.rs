@@ -288,6 +288,7 @@ const fn part_name(part: &ContentPart) -> &'static str {
         ContentPart::Image { .. } => "image",
         ContentPart::ToolCall { .. } => "tool_call",
         ContentPart::ToolResult { .. } => "tool_result",
+        // `ContentPart` is non-exhaustive: a new variant needs its tag here.
         _ => "unknown",
     }
 }
@@ -384,9 +385,10 @@ fn from_assistant_content(content: AssistantContent) -> Result<Option<ContentPar
     })
 }
 
-/// A Rig tool call as the call id, tool name and arguments of a Krusta tool call. Arguments the model sent that are not a JSON object
-/// are passed on as the JSON string the model wrote, so the tool reports them as invalid
-/// and the model can retry.
+/// A Rig tool call as the call id, tool name and arguments of a Krusta tool call.
+///
+/// Arguments the model sent that are not a JSON object are passed on as the JSON string
+/// the model wrote, so the tool reports them as invalid and the model can retry.
 fn from_rig_tool_call(call: ToolCall) -> Result<(ToolCallId, ToolName, Value)> {
     let call_id = ToolCallId::try_from(call.id.wire().as_ref()).map_err(|err| {
         Error::new(
