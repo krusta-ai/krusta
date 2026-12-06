@@ -120,9 +120,9 @@ Prefer an enum with data over a struct with optional fields that must be set tog
   input: `tool name must not be empty`, not `Error!`.
 
 ```rust
-pub async fn load(store: &dyn Store, id: &ThreadId) -> Result<Thread> {
+pub async fn load(store: &dyn Store, tenant: &TenantId, id: &ThreadId) -> Result<Thread> {
     store
-        .get_thread(id)
+        .get_thread(tenant, id)
         .await?
         .ok_or_else(|| Error::not_found("thread", id))
 }

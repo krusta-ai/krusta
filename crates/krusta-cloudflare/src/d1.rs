@@ -2,8 +2,10 @@
 //! Cloudflare D1 database, over the D1 REST API.
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
+};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::{Run, RunStatus};
@@ -118,7 +120,7 @@ const TRANSITION_RUN: &str = "UPDATE krusta_runs SET body = ?3
 ///
 /// let thread = Thread::new(ResourceId::try_from("user_1")?);
 /// store.create_thread(&thread).await?;
-/// assert_eq!(store.get_thread(&thread.id).await?, Some(thread));
+/// assert_eq!(store.get_thread(&thread.tenant_id, &thread.id).await?, Some(thread));
 /// # Ok(())
 /// # }
 /// ```
@@ -299,6 +301,8 @@ fn fetch_limit(page: &PageRequest) -> String {
 #[async_trait]
 impl ThreadStore for D1Store {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        // No tenant in the keys until the backend keys by tenant (RFC 0011).
+        ensure_local_tenant(&thread.tenant_id, "D1Store")?;
         let result = self
             .query(
                 "INSERT INTO krusta_threads (id, resource_id, created_at, body)
@@ -320,7 +324,10 @@ impl ThreadStore for D1Store {
         Ok(())
     }
 
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let threads = self
             .bodies(
                 "SELECT body FROM krusta_threads WHERE id = ?1",
@@ -332,9 +339,16 @@ impl ThreadStore for D1Store {
 
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let mut threads: Vec<Thread> = match page.cursor.as_deref() {
             None => {
                 self.bodies(
@@ -375,7 +389,8 @@ impl ThreadStore for D1Store {
         })
     }
 
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        ensure_local_tenant(tenant, "D1Store")?;
         self.batch(vec![
             Statement {
                 sql: "DELETE FROM krusta_threads WHERE id = ?1",
@@ -390,7 +405,13 @@ impl ThreadStore for D1Store {
         .map(drop)
     }
 
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        ensure_local_tenant(tenant, "D1Store")?;
         if messages.is_empty() {
             return if self.thread_exists(thread).await? {
                 Ok(())
@@ -408,7 +429,18 @@ impl ThreadStore for D1Store {
         Ok(())
     }
 
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         // Positions start at 0, so the first page is everything after -1: one statement
         // whose plain `pos > ?2` bound seeks the primary key (thread_id, pos).
         let MessageCursor(after) = match page.cursor.as_deref() {
@@ -444,6 +476,7 @@ impl ThreadStore for D1Store {
 #[async_trait]
 impl RunStore for D1Store {
     async fn put_run(&self, run: &Run) -> Result<()> {
+        ensure_local_tenant(&run.tenant_id, "D1Store")?;
         self.query(
             "INSERT INTO krusta_runs (id, body) VALUES (?1, ?2)
              ON CONFLICT (id) DO UPDATE SET body = excluded.body",
@@ -453,7 +486,10 @@ impl RunStore for D1Store {
         .map(drop)
     }
 
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let runs = self
             .bodies(
                 "SELECT body FROM krusta_runs WHERE id = ?1",
@@ -463,7 +499,8 @@ impl RunStore for D1Store {
         Ok(runs.into_iter().next())
     }
 
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        ensure_local_tenant(tenant, "D1Store")?;
         // SQLite integers are signed 64-bit.
         if i64::try_from(checkpoint.seq).is_err() {
             return Err(Error::invalid_input(format!(
@@ -490,7 +527,14 @@ impl RunStore for D1Store {
         Ok(())
     }
 
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let checkpoints = self
             .bodies(
                 "SELECT body FROM krusta_checkpoints WHERE run_id = ?1
@@ -501,13 +545,21 @@ impl RunStore for D1Store {
         Ok(checkpoints.into_iter().next())
     }
 
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         if to.id != *id {
             return Err(Error::invalid_input(format!(
                 "transition_run: run `{}` given for id `{id}`",
                 to.id
             )));
         }
+        ensure_same_tenant(tenant, &to.tenant_id)?;
+        ensure_local_tenant(tenant, "D1Store")?;
         let result = self
             .query(
                 TRANSITION_RUN,
@@ -517,7 +569,14 @@ impl RunStore for D1Store {
         Ok(result.meta.changes > 0)
     }
 
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
+        ensure_local_tenant(tenant, "D1Store")?;
         self.query(
             "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, ?2)
              ON CONFLICT (run_id) DO UPDATE SET body = excluded.body",
@@ -527,7 +586,10 @@ impl RunStore for D1Store {
         .map(drop)
     }
 
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let records = self
             .bodies(
                 "SELECT body FROM krusta_queued_runs WHERE run_id = ?1",
@@ -537,7 +599,8 @@ impl RunStore for D1Store {
         Ok(records.into_iter().next())
     }
 
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        ensure_local_tenant(tenant, "D1Store")?;
         self.query(
             "DELETE FROM krusta_queued_runs WHERE run_id = ?1",
             vec![id.to_string()],

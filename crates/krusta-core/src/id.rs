@@ -231,6 +231,19 @@ impl TenantId {
     pub fn local() -> Self {
         Self(LOCAL_TENANT.to_owned())
     }
+
+    /// Whether this is the [`local`](Self::local) tenant, `default`.
+    ///
+    /// ```
+    /// use krusta_core::id::TenantId;
+    ///
+    /// assert!(TenantId::local().is_local());
+    /// assert!(!TenantId::try_from("acme")?.is_local());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn is_local(&self) -> bool {
+        self.0 == LOCAL_TENANT
+    }
 }
 
 /// Maximum length of a [`UserId`], in characters.

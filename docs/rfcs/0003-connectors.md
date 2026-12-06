@@ -14,8 +14,8 @@ features and code (not config files), and must pass the trait's conformance suit
 
 | Trait | Holds or does | Key rules |
 |---|---|---|
-| `ThreadStore` | threads and messages | `get` returns `Option`; every field, `owner` included, reads back unchanged; `list_threads` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
-| `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict`; provided (default `unsupported`): `transition_run(id, from, to)` replaces atomically only from status `from` and returns whether it did, and `put`/`get`/`delete_queued_run` keep a store-only `QueuedRun` record (request and full `RequestContext`) per run, `delete` idempotent (RFC 0007) |
+| `ThreadStore` | threads and messages | works in one tenant (RFC 0011): `create_thread` in the thread's `tenant_id`, every other method in its `tenant` argument, and nothing crosses tenants, even with the same id; `get` returns `Option`; every field, `owner` and `tenant_id` included, reads back unchanged; `list_threads(tenant, resource, page)` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
+| `RunStore` | runs and checkpoints | works in one tenant like `ThreadStore`: `put_run` in the run's `tenant_id`, every other method in its `tenant` argument, checkpoints numbered per tenant and run; `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict`; provided (default `unsupported`): `transition_run(tenant, id, from, to)` replaces atomically only from status `from` and returns whether it did, and `put`/`get`/`delete_queued_run(tenant, id, ..)` keep a store-only `QueuedRun` record (request and full `RequestContext`) per run, `delete` idempotent (RFC 0007); a `to` run or record whose tenant is not the `tenant` argument is `internal`, and nothing changes |
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
 | `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers |
 | `VectorStore` | embeddings | `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |
@@ -56,6 +56,12 @@ async fn postgres_store_conforms() {
 
 Phase 0 ships suites for `Store` and `Cache`, checked against the memory backends. Suites
 for the other traits arrive with their first real backend.
+The `Store` suite includes `tenant_isolation_checks`: the same thread and run ids written
+into two tenants never cross, and a write whose record carries another tenant than its
+`tenant` argument is `internal`. A backend that cannot keep the tenant yet answers writes
+in any tenant but `default` with `unsupported` (`krusta_core::connector::ensure_local_tenant`)
+and reads there as empty; the checks then pass without checking more (RFC 0011, order of
+work, step 4).
 `krusta_testkit::model` and `krusta_testkit::embedding` check `ModelProvider` and
 `EmbeddingModel`; `krusta-model-rig` runs them over a faked HTTP transport.
 `krusta_testkit::trace` checks `TraceExporter` (an exporter is write-only, so the suite

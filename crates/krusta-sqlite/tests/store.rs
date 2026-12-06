@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId};
+use krusta_core::id::{ResourceId, RunId, TenantId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -78,26 +78,45 @@ async fn data_survives_reopening_the_file() {
     {
         let store = SqliteStore::open(&db.path).await.unwrap();
         store.create_thread(&thread).await.unwrap();
-        store.append_messages(&thread.id, &messages).await.unwrap();
+        store
+            .append_messages(&TenantId::local(), &thread.id, &messages)
+            .await
+            .unwrap();
         store.put_run(&run).await.unwrap();
-        store.put_checkpoint(&checkpoint(&run.id, 0)).await.unwrap();
+        store
+            .put_checkpoint(&TenantId::local(), &checkpoint(&run.id, 0))
+            .await
+            .unwrap();
     }
     // Opening again re-runs the (idempotent) migrations and finds the data.
     let store = SqliteStore::open(&db.path).await.unwrap();
     assert_eq!(
-        store.get_thread(&thread.id).await.unwrap(),
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
         Some(thread.clone())
     );
     let page = store
-        .list_messages(&thread.id, &PageRequest::first(10))
+        .list_messages(&TenantId::local(), &thread.id, &PageRequest::first(10))
         .await
         .unwrap();
     assert_eq!(page.items, messages);
-    assert_eq!(store.get_run(&run.id).await.unwrap(), Some(run.clone()));
-    let latest = store.latest_checkpoint(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        store.get_run(&TenantId::local(), &run.id).await.unwrap(),
+        Some(run.clone())
+    );
+    let latest = store
+        .latest_checkpoint(&TenantId::local(), &run.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(latest.seq, 0);
     // Numbering continues after reopening.
-    store.put_checkpoint(&checkpoint(&run.id, 1)).await.unwrap();
+    store
+        .put_checkpoint(&TenantId::local(), &checkpoint(&run.id, 1))
+        .await
+        .unwrap();
 }
 
 /// Waits up to 5 seconds for `path` to disappear.
@@ -178,7 +197,13 @@ async fn opening_an_up_to_date_database_does_not_take_the_write_lock() {
     .expect("open waited for the write lock");
     let store = opened.unwrap();
     let thread = Thread::new(ResourceId::try_from("r1").unwrap());
-    assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        None
+    );
     writer.execute_batch("COMMIT").unwrap();
 }
 
@@ -191,7 +216,9 @@ async fn assert_one_checkpoint_wins(stores: &[SqliteStore]) {
                 .map(|i| {
                     let store = stores[i % stores.len()].clone();
                     let checkpoint = checkpoint(&run_id, seq);
-                    tokio::spawn(async move { store.put_checkpoint(&checkpoint).await })
+                    tokio::spawn(async move {
+                        store.put_checkpoint(&TenantId::local(), &checkpoint).await
+                    })
                 })
                 .collect();
             let mut results = Vec::new();
@@ -205,7 +232,11 @@ async fn assert_one_checkpoint_wins(stores: &[SqliteStore]) {
                 .count();
             assert_eq!((ok, conflicts), (1, 7), "seq {seq}: {results:?}");
         }
-        let latest = stores[0].latest_checkpoint(&run_id).await.unwrap().unwrap();
+        let latest = stores[0]
+            .latest_checkpoint(&TenantId::local(), &run_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(latest.seq, 2);
     }
 }
@@ -239,14 +270,15 @@ async fn concurrent_appends_keep_each_batch_together() {
             .collect()
     };
     let (batch_a, batch_b) = (batch("a"), batch("b"));
+    let local = TenantId::local();
     let (ra, rb) = tokio::join!(
-        a.append_messages(&thread.id, &batch_a),
-        b.append_messages(&thread.id, &batch_b)
+        a.append_messages(&local, &thread.id, &batch_a),
+        b.append_messages(&local, &thread.id, &batch_b)
     );
     ra.unwrap();
     rb.unwrap();
     let page = a
-        .list_messages(&thread.id, &PageRequest::first(100))
+        .list_messages(&TenantId::local(), &thread.id, &PageRequest::first(100))
         .await
         .unwrap();
     let expected_ab: Vec<Message> = batch_a.iter().chain(&batch_b).cloned().collect();
@@ -278,7 +310,10 @@ async fn thread_cursors_walk_ties_exactly_once() {
     let mut seen = Vec::new();
     let mut page = PageRequest::first(2);
     loop {
-        let result = store.list_threads(&resource, &page).await.unwrap();
+        let result = store
+            .list_threads(&TenantId::local(), &resource, &page)
+            .await
+            .unwrap();
         assert!(result.items.len() <= 2);
         seen.extend(result.items);
         match result.next_cursor {
@@ -298,10 +333,13 @@ async fn invalid_cursors_are_invalid_input() {
         limit: 10,
         cursor: Some("not a cursor".into()),
     };
-    let err = store.list_messages(&thread.id, &page).await.unwrap_err();
+    let err = store
+        .list_messages(&TenantId::local(), &thread.id, &page)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     let err = store
-        .list_threads(&thread.resource_id, &page)
+        .list_threads(&TenantId::local(), &thread.resource_id, &page)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
@@ -316,7 +354,13 @@ async fn thread_fields_round_trip() {
         .metadata
         .insert("k".into(), serde_json::json!({ "nested": [1, 2] }));
     store.create_thread(&thread).await.unwrap();
-    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        Some(thread)
+    );
 }
 
 fn queued_run(user: &str) -> QueuedRun {
@@ -336,7 +380,10 @@ fn queued_run(user: &str) -> QueuedRun {
 async fn queued_run_methods_are_supported() {
     let store = SqliteStore::in_memory().unwrap();
     assert_eq!(
-        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        store
+            .get_queued_run(&TenantId::local(), &RunId::generate())
+            .await
+            .unwrap(),
         None
     );
     let run = Run::for_agent(krusta_core::id::AgentId::try_from("agent").unwrap());
@@ -345,16 +392,22 @@ async fn queued_run_methods_are_supported() {
     running.transition(RunStatus::Running).unwrap();
     assert!(
         store
-            .transition_run(&run.id, RunStatus::Pending, &running)
+            .transition_run(&TenantId::local(), &run.id, RunStatus::Pending, &running)
             .await
             .unwrap()
     );
-    assert_eq!(store.get_run(&run.id).await.unwrap(), Some(running));
+    assert_eq!(
+        store.get_run(&TenantId::local(), &run.id).await.unwrap(),
+        Some(running)
+    );
     store
-        .put_queued_run(&run.id, &queued_run("ana"))
+        .put_queued_run(&TenantId::local(), &run.id, &queued_run("ana"))
         .await
         .unwrap();
-    store.delete_queued_run(&run.id).await.unwrap();
+    store
+        .delete_queued_run(&TenantId::local(), &run.id)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -375,7 +428,12 @@ async fn concurrent_transitions_across_connections_let_exactly_one_win() {
                 running.transition(RunStatus::Running).unwrap();
                 tokio::spawn(async move {
                     store
-                        .transition_run(&running.id, RunStatus::Pending, &running)
+                        .transition_run(
+                            &TenantId::local(),
+                            &running.id,
+                            RunStatus::Pending,
+                            &running,
+                        )
                         .await
                 })
             })
@@ -387,7 +445,11 @@ async fn concurrent_transitions_across_connections_let_exactly_one_win() {
             }
         }
         assert_eq!(won, 1);
-        let after = stores[1].get_run(&pending.id).await.unwrap().unwrap();
+        let after = stores[1]
+            .get_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(after.status(), RunStatus::Running);
     }
 }
@@ -399,10 +461,19 @@ async fn queued_runs_survive_reopening_and_upgrading_the_file() {
     let queued = queued_run("ana");
     {
         let store = SqliteStore::open(&db.path).await.unwrap();
-        store.put_queued_run(&run_id, &queued).await.unwrap();
+        store
+            .put_queued_run(&TenantId::local(), &run_id, &queued)
+            .await
+            .unwrap();
     }
     let store = SqliteStore::open(&db.path).await.unwrap();
-    assert_eq!(store.get_queued_run(&run_id).await.unwrap(), Some(queued));
+    assert_eq!(
+        store
+            .get_queued_run(&TenantId::local(), &run_id)
+            .await
+            .unwrap(),
+        Some(queued)
+    );
     drop(store);
 
     // A database at schema version 2 (before queued runs) gets the table on open.
@@ -411,9 +482,15 @@ async fn queued_runs_survive_reopening_and_upgrading_the_file() {
         .unwrap();
     drop(conn);
     let store = SqliteStore::open(&db.path).await.unwrap();
-    assert_eq!(store.get_queued_run(&run_id).await.unwrap(), None);
+    assert_eq!(
+        store
+            .get_queued_run(&TenantId::local(), &run_id)
+            .await
+            .unwrap(),
+        None
+    );
     store
-        .put_queued_run(&run_id, &queued_run("bia"))
+        .put_queued_run(&TenantId::local(), &run_id, &queued_run("bia"))
         .await
         .unwrap();
 }

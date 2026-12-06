@@ -371,7 +371,10 @@ async fn delete_thread(
         .await?
         .is_some()
     {
-        state.store().delete_thread(&thread_id).await?;
+        state
+            .store()
+            .delete_thread(&context.caller.scope.tenant_id, &thread_id)
+            .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -390,7 +393,10 @@ async fn list_messages(
     {
         return Err(ApiError(Error::not_found("thread", &thread_id)));
     }
-    let messages = state.store().list_messages(&thread_id, &page).await?;
+    let messages = state
+        .store()
+        .list_messages(&context.caller.scope.tenant_id, &thread_id, &page)
+        .await?;
     Ok(Json(messages))
 }
 

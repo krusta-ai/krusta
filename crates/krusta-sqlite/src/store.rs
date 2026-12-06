@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant,
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -395,7 +395,10 @@ impl ThreadStore for SqliteStore {
         .await
     }
 
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let id = id.clone();
         self.call(move |conn| {
             conn.prepare_cached(&format!(
@@ -413,9 +416,16 @@ impl ThreadStore for SqliteStore {
 
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let after = page
             .cursor
             .as_deref()
@@ -466,7 +476,8 @@ impl ThreadStore for SqliteStore {
         Ok(Page { items, next_cursor })
     }
 
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        ensure_local_tenant(tenant, "SqliteStore")?;
         let id = id.clone();
         self.write(move |tx| {
             // `ON DELETE CASCADE` removes the messages too; deleting them explicitly keeps
@@ -483,7 +494,13 @@ impl ThreadStore for SqliteStore {
         .await
     }
 
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        ensure_local_tenant(tenant, "SqliteStore")?;
         let bodies = messages.iter().map(to_json).collect::<Result<Vec<_>>>()?;
         let thread = thread.clone();
         self.write(move |tx| {
@@ -518,7 +535,18 @@ impl ThreadStore for SqliteStore {
         .await
     }
 
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let after = page
             .cursor
             .as_deref()
@@ -567,6 +595,7 @@ impl ThreadStore for SqliteStore {
 #[async_trait]
 impl RunStore for SqliteStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
+        ensure_local_tenant(&run.tenant_id, "SqliteStore")?;
         let id = run.id.clone();
         let body = to_json(run)?;
         self.write(move |tx| {
@@ -581,7 +610,10 @@ impl RunStore for SqliteStore {
         .await
     }
 
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let id = id.clone();
         let body = self
             .call(move |conn| {
@@ -596,7 +628,8 @@ impl RunStore for SqliteStore {
         body.map(|body| from_json(&body, "run")).transpose()
     }
 
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        ensure_local_tenant(tenant, "SqliteStore")?;
         let seq = i64::try_from(checkpoint.seq).map_err(|err| {
             Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
                 .with_source(err)
@@ -627,7 +660,14 @@ impl RunStore for SqliteStore {
         .await
     }
 
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let run_id = run.clone();
         let row = self
             .call(move |conn| {
@@ -662,13 +702,21 @@ impl RunStore for SqliteStore {
         .transpose()
     }
 
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         if to.id != *id {
             return Err(Error::invalid_input(format!(
                 "transition_run: run `{}` given for id `{id}`",
                 to.id
             )));
         }
+        ensure_same_tenant(tenant, &to.tenant_id)?;
+        ensure_local_tenant(tenant, "SqliteStore")?;
         let id = id.clone();
         let body = to_json(to)?;
         self.write(move |tx| {
@@ -697,7 +745,14 @@ impl RunStore for SqliteStore {
         .await
     }
 
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
+        ensure_local_tenant(tenant, "SqliteStore")?;
         let id = id.clone();
         let body = to_json(queued)?;
         self.write(move |tx| {
@@ -712,7 +767,10 @@ impl RunStore for SqliteStore {
         .await
     }
 
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let id = id.clone();
         let body = self
             .call(move |conn| {
@@ -727,7 +785,8 @@ impl RunStore for SqliteStore {
         body.map(|body| from_json(&body, "queued run")).transpose()
     }
 
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        ensure_local_tenant(tenant, "SqliteStore")?;
         let id = id.clone();
         self.write(move |tx| {
             tx.execute(
@@ -748,7 +807,7 @@ mod tests {
     use std::time::Duration;
 
     use krusta_core::connector::{RunStore, Thread, ThreadStore};
-    use krusta_core::id::{AgentId, ResourceId, RunId};
+    use krusta_core::id::{AgentId, ResourceId, RunId, TenantId};
     use krusta_core::run::{Run, RunStatus};
     use krusta_core::{Error, ErrorCode};
     use rusqlite::params;
@@ -810,7 +869,10 @@ mod tests {
             .await
             .unwrap();
 
-        let err = store.get_thread(&thread.id).await.unwrap_err();
+        let err = store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
         assert!(std::error::Error::source(&err).is_some());
     }
@@ -828,7 +890,10 @@ mod tests {
             state: serde_json::Value::Null,
             created_at: Timestamp(0),
         };
-        let err = store.put_checkpoint(&checkpoint).await.unwrap_err();
+        let err = store
+            .put_checkpoint(&TenantId::local(), &checkpoint)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
         let source = std::error::Error::source(&err).expect("the conversion error is kept");
         assert!(
@@ -856,14 +921,14 @@ mod tests {
             .unwrap();
 
         let err = store
-            .get_queued_run(&RunId::try_from("x").unwrap())
+            .get_queued_run(&TenantId::local(), &RunId::try_from("x").unwrap())
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
         assert!(std::error::Error::source(&err).is_some());
 
         let err = store
-            .transition_run(&run.id, RunStatus::Pending, &run)
+            .transition_run(&TenantId::local(), &run.id, RunStatus::Pending, &run)
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
@@ -885,7 +950,11 @@ mod tests {
         };
 
         set_owner(r#"{"user_id": "ana"}"#).await.unwrap();
-        let read = store.get_thread(&thread.id).await.unwrap().unwrap();
+        let read = store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap()
+            .unwrap();
         let ana = krusta_core::principal::Principal::User {
             user_id: krusta_core::id::UserId::from_static("ana"),
         };
@@ -895,7 +964,10 @@ mod tests {
         set_owner(r#"{"user_id": "ana", "tenant_id": "acme"}"#)
             .await
             .unwrap();
-        let err = store.get_thread(&thread.id).await.unwrap_err();
+        let err = store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
 
         let set_context = |context: &'static str| {
@@ -910,12 +982,19 @@ mod tests {
         };
         let queued = RunId::try_from("q").unwrap();
         set_context(r#"{"user_id": "ana"}"#).await.unwrap();
-        let read = store.get_queued_run(&queued).await.unwrap().unwrap();
+        let read = store
+            .get_queued_run(&TenantId::local(), &queued)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(read.context.caller.owner(), read_owner);
         set_context(r#"{"user_id": "ana", "tenant_id": "acme"}"#)
             .await
             .unwrap();
-        let err = store.get_queued_run(&queued).await.unwrap_err();
+        let err = store
+            .get_queued_run(&TenantId::local(), &queued)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
     }
 

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant,
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -107,7 +107,10 @@ impl ThreadStore for PostgresStore {
         Ok(())
     }
 
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         query_opt(
             &self.pool,
             &format!("SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = $1::TEXT"),
@@ -121,9 +124,16 @@ impl ThreadStore for PostgresStore {
 
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let after = page
             .cursor
             .as_deref()
@@ -181,7 +191,8 @@ impl ThreadStore for PostgresStore {
         Ok(Page { items, next_cursor })
     }
 
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresStore")?;
         // Messages go with the thread (`ON DELETE CASCADE`).
         execute(
             &self.pool,
@@ -192,7 +203,13 @@ impl ThreadStore for PostgresStore {
         Ok(())
     }
 
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresStore")?;
         let bodies = messages
             .iter()
             .map(serde_json::to_value)
@@ -241,7 +258,18 @@ impl ThreadStore for PostgresStore {
         tx.commit().await.map_err(Error::backend)
     }
 
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let after = page
             .cursor
             .as_deref()
@@ -295,6 +323,7 @@ impl ThreadStore for PostgresStore {
 #[async_trait]
 impl RunStore for PostgresStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
+        ensure_local_tenant(&run.tenant_id, "PostgresStore")?;
         execute(
             &self.pool,
             "INSERT INTO krusta_runs (id, body) VALUES ($1::TEXT, $2::JSONB) \
@@ -305,7 +334,10 @@ impl RunStore for PostgresStore {
         Ok(())
     }
 
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         query_opt(
             &self.pool,
             "SELECT body FROM krusta_runs WHERE id = $1::TEXT",
@@ -316,7 +348,8 @@ impl RunStore for PostgresStore {
         .transpose()
     }
 
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresStore")?;
         let seq = to_i64(checkpoint.seq, "checkpoint seq")?;
         // Inserts only when `seq` is the next one. Two writers racing on the same `seq`
         // both pass the check, but the primary key lets only one insert: the other waits
@@ -345,7 +378,14 @@ impl RunStore for PostgresStore {
         Ok(())
     }
 
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let row = query_opt(
             &self.pool,
             "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = $1::TEXT \
@@ -370,13 +410,21 @@ impl RunStore for PostgresStore {
         .transpose()
     }
 
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         if to.id != *id {
             return Err(Error::invalid_input(format!(
                 "transition_run: run `{}` given for id `{id}`",
                 to.id
             )));
         }
+        ensure_same_tenant(tenant, &to.tenant_id)?;
+        ensure_local_tenant(tenant, "PostgresStore")?;
         // One statement, so compare and replace are atomic: under READ COMMITTED a
         // concurrent update of the same row makes this one wait, then re-evaluate the
         // status against the committed row (and skip it if the status changed).
@@ -390,7 +438,14 @@ impl RunStore for PostgresStore {
         Ok(updated > 0)
     }
 
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
+        ensure_local_tenant(tenant, "PostgresStore")?;
         execute(
             &self.pool,
             "INSERT INTO krusta_queued_runs (run_id, body) VALUES ($1::TEXT, $2::JSONB) \
@@ -401,7 +456,10 @@ impl RunStore for PostgresStore {
         Ok(())
     }
 
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         // A stored body that no longer parses is a `backend` error (from `get`).
         query_opt(
             &self.pool,
@@ -413,7 +471,8 @@ impl RunStore for PostgresStore {
         .transpose()
     }
 
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresStore")?;
         execute(
             &self.pool,
             "DELETE FROM krusta_queued_runs WHERE run_id = $1::TEXT",

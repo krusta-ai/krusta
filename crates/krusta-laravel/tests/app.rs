@@ -5,7 +5,7 @@
 #![cfg(feature = "sqlite")]
 
 use krusta_core::connector::{Thread, ThreadStore};
-use krusta_core::id::ResourceId;
+use krusta_core::id::{ResourceId, TenantId};
 use krusta_laravel::{KrustaServiceProvider, LaravelStore};
 use laravel::Application;
 
@@ -33,7 +33,13 @@ async fn store_on_a_named_connection() {
     let store = LaravelStore::connection("sqlite").unwrap();
     let thread = Thread::new(ResourceId::try_from("r1").unwrap());
     store.create_thread(&thread).await.unwrap();
-    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        Some(thread)
+    );
 }
 
 #[laravel::test(app = app)]

@@ -11,7 +11,7 @@ use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, SchemaInjection, Str
 use krusta_core::ErrorCode;
 use krusta_core::connector::ThreadStore;
 use krusta_core::event::RunEvent;
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::{Message, Role};
 use krusta_core::page::PageRequest;
@@ -33,7 +33,7 @@ fn options(thread: &ThreadId, resource: &ResourceId) -> GenerateOptions {
 
 async fn stored(store: &MemoryStore, thread: &ThreadId) -> Vec<(Role, String)> {
     store
-        .list_messages(thread, &PageRequest::first(100))
+        .list_messages(&TenantId::local(), thread, &PageRequest::first(100))
         .await
         .unwrap()
         .items
@@ -69,7 +69,7 @@ async fn history_is_sent_on_the_next_run_and_messages_are_saved_in_order() {
         "output holds only the new messages"
     );
     let roles: Vec<Role> = store
-        .list_messages(&thread, &PageRequest::first(100))
+        .list_messages(&TenantId::local(), &thread, &PageRequest::first(100))
         .await
         .unwrap()
         .items
@@ -187,7 +187,13 @@ async fn without_memory_nothing_is_persisted() {
         .await
         .unwrap();
 
-    assert!(store.get_thread(&thread).await.unwrap().is_none());
+    assert!(
+        store
+            .get_thread(&TenantId::local(), &thread)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(model.requests()[1].messages.len(), 1, "no history");
 }
 
@@ -207,7 +213,13 @@ async fn a_failed_run_saves_nothing() {
         .await
         .unwrap_err();
 
-    assert!(store.get_thread(&thread).await.unwrap().is_none());
+    assert!(
+        store
+            .get_thread(&TenantId::local(), &thread)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -363,5 +375,51 @@ async fn schema_instructions_in_the_last_user_message_are_never_saved() {
     assert!(
         saved.iter().all(|(_, text)| !text.contains("JSON Schema")),
         "{saved:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_is_kept_in_the_callers_tenant() {
+    let store = Arc::new(MemoryStore::new());
+    let model = ScriptedModel::new([text("Hi Ana!"), text("Hi Bia!")]);
+    let agent = Agent::builder("mem")
+        .model_arc(Arc::clone(&model) as _)
+        .memory(Memory::new(Arc::clone(&store) as _))
+        .build()
+        .unwrap();
+    let (thread, resource) = ids();
+    let acme = TenantId::try_from("acme").unwrap();
+    let mut context = krusta_core::runner::RequestContext::default();
+    context.caller.scope = krusta_core::scope::Scope::tenant(acme.clone());
+
+    let output = agent
+        .generate(
+            "I am Ana.",
+            options(&thread, &resource).with_context(context),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.run.tenant_id, acme);
+    let theirs = store
+        .list_messages(&acme, &thread, &PageRequest::first(100))
+        .await
+        .unwrap();
+    assert_eq!(theirs.items.len(), 2, "the run saved in acme");
+    assert!(
+        stored(&store, &thread).await.is_empty(),
+        "nothing was saved in default"
+    );
+
+    // The same thread id in `default` starts with no history.
+    agent
+        .generate("I am Bia.", options(&thread, &resource))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&store, &thread).await,
+        [
+            (Role::User, "I am Bia.".to_owned()),
+            (Role::Assistant, "Hi Bia!".to_owned())
+        ]
     );
 }

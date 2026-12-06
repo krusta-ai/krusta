@@ -9,7 +9,7 @@ use common::TestDb;
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore, Thread, ThreadStore};
-use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -62,7 +62,10 @@ async fn queued_runs_and_transitions_are_supported() {
     };
     let store = store(&db).await;
     assert_eq!(
-        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        store
+            .get_queued_run(&TenantId::local(), &RunId::generate())
+            .await
+            .unwrap(),
         None
     );
 
@@ -70,20 +73,46 @@ async fn queued_runs_and_transitions_are_supported() {
     store.put_run(&pending).await.unwrap();
     assert!(
         store
-            .transition_run(&pending.id, RunStatus::Pending, &running)
+            .transition_run(
+                &TenantId::local(),
+                &pending.id,
+                RunStatus::Pending,
+                &running
+            )
             .await
             .unwrap()
     );
-    assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+    assert_eq!(
+        store
+            .get_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap(),
+        Some(running)
+    );
 
     let queued = queued_run("ana");
-    store.put_queued_run(&pending.id, &queued).await.unwrap();
+    store
+        .put_queued_run(&TenantId::local(), &pending.id, &queued)
+        .await
+        .unwrap();
     assert_eq!(
-        store.get_queued_run(&pending.id).await.unwrap(),
+        store
+            .get_queued_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap(),
         Some(queued)
     );
-    store.delete_queued_run(&pending.id).await.unwrap();
-    assert_eq!(store.get_queued_run(&pending.id).await.unwrap(), None);
+    store
+        .delete_queued_run(&TenantId::local(), &pending.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_queued_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap(),
+        None
+    );
     db.drop().await;
 }
 
@@ -96,13 +125,20 @@ async fn concurrent_transitions_from_the_same_status_let_exactly_one_win() {
     for _ in 0..20 {
         let (pending, running) = pending_and_running();
         store.put_run(&pending).await.unwrap();
+        let local = TenantId::local();
         let (a, b) = tokio::join!(
-            store.transition_run(&pending.id, RunStatus::Pending, &running),
-            store.transition_run(&pending.id, RunStatus::Pending, &running)
+            store.transition_run(&local, &pending.id, RunStatus::Pending, &running),
+            store.transition_run(&local, &pending.id, RunStatus::Pending, &running)
         );
         let wins = [a.unwrap(), b.unwrap()];
         assert_eq!(wins.iter().filter(|won| **won).count(), 1, "{wins:?}");
-        assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+        assert_eq!(
+            store
+                .get_run(&TenantId::local(), &pending.id)
+                .await
+                .unwrap(),
+            Some(running)
+        );
     }
     db.drop().await;
 }
@@ -135,9 +171,10 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                 state: serde_json::json!({ "seq": seq }),
                 created_at: Timestamp::now(),
             };
+            let local = TenantId::local();
             let (a, b) = tokio::join!(
-                store.put_checkpoint(&checkpoint),
-                store.put_checkpoint(&checkpoint)
+                store.put_checkpoint(&local, &checkpoint),
+                store.put_checkpoint(&local, &checkpoint)
             );
             let results = [a, b];
             let ok = results.iter().filter(|r| r.is_ok()).count();
@@ -147,7 +184,11 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                 .count();
             assert_eq!((ok, conflicts), (1, 1), "seq {seq}: {results:?}");
         }
-        let latest = store.latest_checkpoint(&run_id).await.unwrap().unwrap();
+        let latest = store
+            .latest_checkpoint(&TenantId::local(), &run_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(latest.seq, 2);
     }
     db.drop().await;
@@ -167,14 +208,15 @@ async fn concurrent_appends_keep_each_batch_together() {
             .collect()
     };
     let (a, b) = (batch("a"), batch("b"));
+    let local = TenantId::local();
     let (ra, rb) = tokio::join!(
-        store.append_messages(&thread.id, &a),
-        store.append_messages(&thread.id, &b)
+        store.append_messages(&local, &thread.id, &a),
+        store.append_messages(&local, &thread.id, &b)
     );
     ra.unwrap();
     rb.unwrap();
     let page = store
-        .list_messages(&thread.id, &PageRequest::first(100))
+        .list_messages(&TenantId::local(), &thread.id, &PageRequest::first(100))
         .await
         .unwrap();
     let expected_ab: Vec<Message> = a.iter().chain(&b).cloned().collect();
@@ -210,7 +252,10 @@ async fn thread_cursors_walk_ties_exactly_once() {
     let mut seen = Vec::new();
     let mut page = PageRequest::first(2);
     loop {
-        let result = store.list_threads(&resource, &page).await.unwrap();
+        let result = store
+            .list_threads(&TenantId::local(), &resource, &page)
+            .await
+            .unwrap();
         assert!(result.items.len() <= 2);
         seen.extend(result.items);
         match result.next_cursor {
@@ -234,10 +279,13 @@ async fn invalid_cursors_are_invalid_input() {
         limit: 10,
         cursor: Some("not a cursor".into()),
     };
-    let err = store.list_messages(&thread.id, &page).await.unwrap_err();
+    let err = store
+        .list_messages(&TenantId::local(), &thread.id, &page)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     let err = store
-        .list_threads(&thread.resource_id, &page)
+        .list_threads(&TenantId::local(), &thread.resource_id, &page)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
@@ -260,7 +308,13 @@ async fn connect_opens_a_pool_and_migrates() {
     let store = PostgresStore::connect(&url).await.unwrap();
     let thread = Thread::new(ResourceId::try_from("r1").unwrap());
     store.create_thread(&thread).await.unwrap();
-    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        Some(thread)
+    );
     store.pool().close();
     db.drop().await;
 }
@@ -322,7 +376,13 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
     store.migrate().await.unwrap();
     assert_eq!(schema_version(&db, "store").await, Some(3));
     let id = ThreadId::try_from("t1").unwrap();
-    assert!(store.get_thread(&id).await.unwrap().is_some());
+    assert!(
+        store
+            .get_thread(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     db.drop().await;
 }
 
@@ -363,7 +423,10 @@ async fn corrupt_stored_ids_are_backend_errors() {
         .execute("UPDATE krusta_threads SET resource_id = 'not an id'", &[])
         .await
         .unwrap();
-    let err = store.get_thread(&thread.id).await.unwrap_err();
+    let err = store
+        .get_thread(&TenantId::local(), &thread.id)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some());
 
@@ -401,7 +464,10 @@ async fn corrupt_queued_runs_are_backend_errors() {
     };
     let store = store(&db).await;
     let id = RunId::generate();
-    store.put_queued_run(&id, &queued_run("ana")).await.unwrap();
+    store
+        .put_queued_run(&TenantId::local(), &id, &queued_run("ana"))
+        .await
+        .unwrap();
     db.pool
         .get()
         .await
@@ -412,7 +478,10 @@ async fn corrupt_queued_runs_are_backend_errors() {
         )
         .await
         .unwrap();
-    let err = store.get_queued_run(&id).await.unwrap_err();
+    let err = store
+        .get_queued_run(&TenantId::local(), &id)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some());
     db.drop().await;
