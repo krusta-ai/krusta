@@ -848,7 +848,7 @@ async fn input_is_validated() {
     }
     let res = send(&router, request(Method::GET, "/v1/nope", None)).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert_eq!(json_body(res).await["error"]["code"], "not_found");
+    assert_eq!(json_body(res).await["error"]["code"], "route_not_found");
 }
 
 #[tokio::test]
@@ -1955,4 +1955,27 @@ async fn usage_events_are_summed_and_kept_on_cancel() {
         .unwrap();
     assert_eq!(run.status(), RunStatus::Cancelled);
     assert_eq!(run.usage, call);
+}
+
+/// RFC 0007: `require_store` turns the in-memory fallback into a build error, whatever
+/// the order of `store` and `require_store`.
+#[tokio::test]
+async fn require_store_fails_without_an_explicit_store() {
+    let err = Server::builder().require_store().build().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+
+    let store: Arc<dyn krusta_core::connector::Store> =
+        Arc::new(krusta_core::memory::MemoryStore::default());
+    let before = Server::builder()
+        .store(Arc::clone(&store))
+        .require_store()
+        .build()
+        .unwrap();
+    assert!(Arc::ptr_eq(before.state().store(), &store));
+    let after = Server::builder()
+        .require_store()
+        .store(Arc::clone(&store))
+        .build()
+        .unwrap();
+    assert!(Arc::ptr_eq(after.state().store(), &store));
 }

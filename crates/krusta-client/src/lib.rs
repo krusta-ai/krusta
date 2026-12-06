@@ -396,8 +396,9 @@ async fn send(builder: RequestBuilder) -> Result<Response> {
 /// Sends a lookup: `Ok(None)` when the server answered `404` with its own error envelope
 /// and code `not_found`, the body on success, an error otherwise.
 ///
-/// A `404` without the envelope (a proxy, or a base URL that misses the server) stays an
-/// error, so a wrong base URL never reads as absence.
+/// A `404` without the envelope (a proxy, or a base URL that misses the server) and the
+/// server's `route_not_found` (a base URL that lands on the server but on no route) stay
+/// errors, so a wrong base URL never reads as absence.
 async fn optional<T: DeserializeOwned>(builder: RequestBuilder) -> Result<Option<T>> {
     let response = builder.send().await.map_err(network_error)?;
     let status = response.status();

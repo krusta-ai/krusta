@@ -114,6 +114,8 @@ pub struct ServerBuilder { /* … */ }
 impl ServerBuilder {
     pub fn agent(self, agent: Arc<dyn AgentRunner>) -> Self;   // duplicate id: build() fails with conflict
     pub fn store(self, store: Arc<dyn Store>) -> Self;          // default: MemoryStore
+    /// build() fails with invalid_input unless `store` was called (no MemoryStore fallback).
+    pub fn require_store(self) -> Self;
     pub fn traces(self, traces: Arc<dyn TraceQuery>) -> Self;   // default: none (501 unsupported)
     pub fn auth(self, auth: Arc<dyn Authenticator>) -> Self;    // default: none (open API)
     pub fn streams(self, config: StreamConfig) -> Self;
@@ -305,7 +307,11 @@ callers (roles, tenant-wide access) is phase 6 (#138).
 
 Every error is `{"error": ErrorBody}` with the status from `ErrorCode::http_status`.
 Axum rejections (bad JSON, bad path id) are mapped to `invalid_input`; unknown paths under
-`/v1` to `not_found`. For `internal`, `backend`, `model` and `tool` errors the message is
+`/v1` to `route_not_found` (also HTTP 404). `not_found` always means that the route exists
+and the resource it names does not, so a client can read it as absence (`Ok(None)`), while
+`route_not_found` means the URL is wrong (for example a base URL that already ends in
+`/v1`) and stays an error. Clients older than `route_not_found` read it as `unknown`, which
+is also an error. For `internal`, `backend`, `model` and `tool` errors the message is
 logged and the response carries only the code and a generic message, so connection
 strings, provider responses and URLs never leak. `RunFinished.error` in the event stream
 follows the same rule.

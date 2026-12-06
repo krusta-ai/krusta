@@ -27,6 +27,9 @@ pub enum ErrorCode {
     InvalidInput,
     /// The referenced entity does not exist.
     NotFound,
+    /// The request path matches no route of the HTTP API. Unlike `not_found`, it says nothing
+    /// about whether a resource exists: the URL is wrong. Only sent by the HTTP API.
+    RouteNotFound,
     /// The operation conflicts with the current state (for example an invalid run transition).
     Conflict,
     /// The caller is not authenticated or not allowed to do this.
@@ -64,7 +67,7 @@ impl ErrorCode {
         match self {
             Self::InvalidInput => 400,
             Self::Unauthorized => 401,
-            Self::NotFound => 404,
+            Self::NotFound | Self::RouteNotFound => 404,
             Self::Conflict => 409,
             Self::RateLimited => 429,
             Self::Cancelled => 499,
@@ -80,6 +83,7 @@ impl ErrorCode {
         match self {
             Self::InvalidInput => "invalid_input",
             Self::NotFound => "not_found",
+            Self::RouteNotFound => "route_not_found",
             Self::Conflict => "conflict",
             Self::Unauthorized => "unauthorized",
             Self::Timeout => "timeout",
@@ -154,6 +158,18 @@ impl Error {
     /// An entity of `kind` with `id` does not exist.
     pub fn not_found(kind: &str, id: impl fmt::Display) -> Self {
         Self::new(ErrorCode::NotFound, format!("{kind} `{id}` not found"))
+    }
+
+    /// The request path matches no route of the HTTP API.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::route_not_found("no such route");
+    /// assert_eq!(err.code(), ErrorCode::RouteNotFound);
+    /// ```
+    pub fn route_not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RouteNotFound, message)
     }
 
     /// The operation conflicts with the current state.
@@ -358,6 +374,7 @@ mod tests {
         for code in [
             InvalidInput,
             NotFound,
+            RouteNotFound,
             Conflict,
             Unauthorized,
             Timeout,
@@ -385,6 +402,7 @@ mod tests {
     fn every_constructor_sets_its_code_and_message() {
         let cases = [
             (Error::invalid_input("m"), ErrorCode::InvalidInput),
+            (Error::route_not_found("m"), ErrorCode::RouteNotFound),
             (Error::conflict("m"), ErrorCode::Conflict),
             (Error::unauthorized("m"), ErrorCode::Unauthorized),
             (Error::timeout("m"), ErrorCode::Timeout),

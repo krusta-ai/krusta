@@ -35,6 +35,7 @@ pub(crate) fn public_body(error: &Error) -> ErrorBody {
         ErrorCode::Tool => "a tool failed".to_owned(),
         ErrorCode::InvalidInput
         | ErrorCode::NotFound
+        | ErrorCode::RouteNotFound
         | ErrorCode::Conflict
         | ErrorCode::Unauthorized
         | ErrorCode::Timeout
