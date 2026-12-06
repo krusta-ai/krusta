@@ -23,6 +23,9 @@ pub(crate) struct PartialAnswer {
     sent: bool,
     /// Set once the request called a tool: its later text is not parsed.
     stopped: bool,
+    /// Whether the request's `output_schema` is wrapped as `{ value }`: then the `value`
+    /// of a root object whose keys are only `value` is the answer.
+    wrapped: bool,
 }
 
 impl PartialAnswer {
@@ -38,7 +41,17 @@ impl PartialAnswer {
         let Some(value) = parse_partial(json, complete) else {
             return Progress::default();
         };
-        let complete = complete_elements(json);
+        let (value, nested) = match (self.wrapped, value) {
+            (true, Value::Object(mut object)) if object.keys().all(|key| key == "value") => {
+                match object.remove("value") {
+                    Some(value) => (value, true),
+                    // The wrapper is open but `value` has not started.
+                    None => return Progress::default(),
+                }
+            }
+            (_, value) => (value, false),
+        };
+        let complete = complete_elements(json, nested);
         self.progress(value, complete)
     }
 
@@ -70,6 +83,13 @@ impl PartialAnswer {
         self.sent |= progress.partial.is_some() || !progress.elements.is_empty();
         self.last = Some(value);
         progress
+    }
+
+    /// Sets whether the request's `output_schema` is wrapped (see [`SchemaPrompt`]).
+    ///
+    /// [`SchemaPrompt`]: crate::schema::SchemaPrompt
+    pub(crate) fn set_wrapped(&mut self, wrapped: bool) {
+        self.wrapped = wrapped;
     }
 
     /// The request called a tool: stop parsing its text.
@@ -249,9 +269,13 @@ fn escape_len(rest: &str) -> usize {
     if high { 12 } else { 6 }
 }
 
-/// How many elements of a root array in `json` are complete: followed by a `,` or the
-/// closing `]` at the array's own level. `0` when the root is not an array.
-fn complete_elements(json: &str) -> usize {
+/// How many elements of the answer's array in `json` are complete: followed by a `,` or
+/// the array's own closing `]`. The array is the root (`nested == false`) or the value of
+/// a root `{ "value": [...] }` wrapper (`nested == true`); `0` when `json` has no such
+/// array.
+fn complete_elements(json: &str, nested: bool) -> usize {
+    // Depth of the array's elements: inside the root, or inside the wrapper too.
+    let level = if nested { 2 } else { 1 };
     let mut depth = 0_usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -268,33 +292,38 @@ fn complete_elements(json: &str) -> usize {
             continue;
         }
         match c {
-            '[' | '{' if depth == 0 && c == '{' => return 0,
             '[' | '{' => {
+                // The container that holds the array must be the wrapper object (nested)
+                // and the array itself an array.
+                let expected = if depth + 1 < level { '{' } else { '[' };
+                if depth < level && c != expected {
+                    return 0;
+                }
                 depth += 1;
-                if depth == 2 {
+                if depth == level + 1 {
                     seen_value = true;
                 }
             }
             ']' | '}' => {
-                if depth == 1 && seen_value {
+                if depth == level && seen_value {
                     complete += 1;
                 }
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
+                if depth < level {
                     return complete;
                 }
             }
-            ',' if depth == 1 => {
+            ',' if depth == level => {
                 complete += 1;
                 seen_value = false;
             }
             '"' => {
                 in_string = true;
-                if depth == 1 {
+                if depth == level {
                     seen_value = true;
                 }
             }
-            c if depth == 1 && !c.is_whitespace() => seen_value = true,
+            c if depth == level && !c.is_whitespace() => seen_value = true,
             _ => {}
         }
     }
@@ -305,6 +334,51 @@ fn complete_elements(json: &str) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn complete_elements_root(json: &str) -> usize {
+        complete_elements(json, false)
+    }
+
+    #[test]
+    fn counts_the_elements_of_a_wrapped_array() {
+        assert_eq!(complete_elements(r#"{"value": [1, 2, 3"#, true), 2);
+        assert_eq!(
+            complete_elements(r#"{"value": [[1], {"a": "]"}]}"#, true),
+            2
+        );
+        assert_eq!(complete_elements(r#"{"value": {"a": 1}}"#, true), 0);
+        assert_eq!(complete_elements("[1, 2]", true), 0, "not wrapped");
+    }
+
+    #[test]
+    fn a_wrapped_answer_streams_its_value() {
+        let mut answer = PartialAnswer::default();
+        answer.set_wrapped(true);
+        assert_eq!(answer.push_text(r#"{"val"#), Progress::default());
+        let progress = answer.push_text(r#"ue": [{"n": 1}, "#);
+        assert_eq!(progress.partial, Some(json!([{"n": 1}])));
+        assert_eq!(progress.elements, [(0, json!({"n": 1}))]);
+        let progress = answer.push_text("2]}");
+        assert_eq!(progress.partial, Some(json!([{"n": 1}, 2])));
+        assert_eq!(progress.elements, [(1, json!(2))]);
+
+        let mut bare = PartialAnswer::default();
+        bare.set_wrapped(true);
+        let progress = bare.push_text("[1, 2]");
+        assert_eq!(progress.elements.len(), 2, "a bare answer is used as it is");
+        let mut other = PartialAnswer::default();
+        other.set_wrapped(true);
+        let progress = other.push_text(r#"{"a": 1}"#);
+        assert_eq!(progress.partial, Some(json!({"a": 1})));
+
+        // Like the final unwrapping: another key makes the whole object the answer.
+        let mut extra = PartialAnswer::default();
+        extra.set_wrapped(true);
+        let progress = extra.push_text(r#"{"value": [1], "ot"#);
+        assert_eq!(progress.partial, Some(json!([1])));
+        let progress = extra.push_text(r#"her": 2}"#);
+        assert_eq!(progress.partial, Some(json!({"value": [1], "other": 2})));
+    }
 
     fn parse_partial_bare(text: &str) -> Option<Value> {
         parse_partial(text, false)
@@ -386,11 +460,11 @@ mod tests {
 
     #[test]
     fn counts_complete_root_elements() {
-        assert_eq!(complete_elements("[1, 2, 3"), 2);
-        assert_eq!(complete_elements("[1, 2, 3]"), 3);
-        assert_eq!(complete_elements(r#"[{"a": [1, 2]}, {"b": "x,]"#), 1);
-        assert_eq!(complete_elements("[]"), 0);
-        assert_eq!(complete_elements(r#"{"a": [1, 2]}"#), 0);
+        assert_eq!(complete_elements_root("[1, 2, 3"), 2);
+        assert_eq!(complete_elements_root("[1, 2, 3]"), 3);
+        assert_eq!(complete_elements_root(r#"[{"a": [1, 2]}, {"b": "x,]"#), 1);
+        assert_eq!(complete_elements_root("[]"), 0);
+        assert_eq!(complete_elements_root(r#"{"a": [1, 2]}"#), 0);
     }
 
     #[test]

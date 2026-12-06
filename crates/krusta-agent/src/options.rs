@@ -60,10 +60,16 @@ pub enum OnInvalidOutput {
 pub enum SchemaInjection {
     /// `ModelRequest::output_schema` while the provider takes it; after its first
     /// `unsupported` answer, [`System`](Self::System) for the rest of the run. The default:
-    /// the provider's answer is the capability check.
+    /// the provider's answer is the capability check. A non-object schema is wrapped as in
+    /// [`Native`](Self::Native).
     #[default]
     Auto,
     /// Always `ModelRequest::output_schema`; an `unsupported` answer fails the run.
+    ///
+    /// In this mode and in `Auto`, a schema whose root is not an object (`Vec<T>`, a
+    /// number, an enum, an `Option`) is sent wrapped as `{ "value": ... }`, since strict
+    /// providers require an object root, and an answer `{ "value": x }` is parsed as `x`
+    /// (a bare `x` is accepted too).
     Native,
     /// Instructions with the schema appended to the system instructions, no
     /// `output_schema`.

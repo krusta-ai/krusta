@@ -193,6 +193,13 @@ impl StructuredSink {
         self.with(|p| p.answer.reset());
     }
 
+    /// A request is about to be sent with `schema` applied: its answer is unwrapped when
+    /// the schema went in as a wrapped `output_schema`.
+    pub(crate) fn start_request(&self, schema: Option<&SchemaPrompt>) {
+        let wrapped = schema.is_some_and(SchemaPrompt::wraps_output_schema);
+        self.with(|p| p.answer.set_wrapped(wrapped));
+    }
+
     /// The request is sent again: its earlier partials are not the answer.
     pub(crate) async fn resent(&self) {
         if let Some(attempt) = self.with(|p| p.answer.reset().then_some(p.attempt)) {

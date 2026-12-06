@@ -50,7 +50,9 @@ impl SchemaPrompt {
         request.output_schema = None;
         match self.injection {
             SchemaInjection::Auto | SchemaInjection::Native => {
-                request.output_schema = Some(self.schema.clone());
+                // Wrapped as `{ value }` when the root is not an object: strict providers
+                // require an object root.
+                request.output_schema = Some(self.tool_schema());
                 Applied::default()
             }
             SchemaInjection::System => {
@@ -109,6 +111,31 @@ impl SchemaPrompt {
         }
     }
 
+    /// Whether the request carries a wrapped `{ value }` schema as `output_schema`, so its
+    /// answer is unwrapped (see [`unwrap_answer`](Self::unwrap_answer)).
+    pub(crate) fn wraps_output_schema(&self) -> bool {
+        matches!(
+            self.injection,
+            SchemaInjection::Auto | SchemaInjection::Native
+        ) && self.wraps()
+    }
+
+    /// The answer text to parse: with a wrapped `output_schema`, the `value` of an answer
+    /// whose JSON (bare or fenced) is an object with the single key `value`; otherwise
+    /// `text` as it is (also a model that answered the bare value anyway).
+    pub(crate) fn unwrap_answer(&self, text: String) -> String {
+        if !self.wraps_output_schema() {
+            return text;
+        }
+        match crate::structured::parse::<Value>(&text) {
+            Ok(Value::Object(mut object)) if object.len() == 1 => match object.remove("value") {
+                Some(value) => value.to_string(),
+                None => text,
+            },
+            _ => text,
+        }
+    }
+
     /// Whether the model answers by calling the `final_answer` tool.
     pub(crate) fn answers_with_tool(&self) -> bool {
         self.injection == SchemaInjection::FinalAnswerTool
@@ -138,7 +165,8 @@ impl SchemaPrompt {
         self.schema.get("type").and_then(Value::as_str) != Some("object")
     }
 
-    /// The `final_answer` tool's input schema.
+    /// The `final_answer` tool's input schema, and the native `output_schema`: the schema,
+    /// wrapped as `{ value }` when its root is not an object.
     fn tool_schema(&self) -> Value {
         if !self.wraps() {
             return self.schema.clone();
@@ -421,6 +449,26 @@ mod tests {
     use super::*;
     use krusta_core::message::Message;
     use schemars::JsonSchema;
+
+    #[test]
+    fn unwrap_answer_takes_only_a_single_value_key() {
+        let schema = crate::structured::output_schema::<Vec<i64>>();
+        let auto = SchemaPrompt::new(schema.clone(), SchemaInjection::Auto, SchemaFormat::Full);
+        let unwrap = |text: &str| auto.unwrap_answer(text.to_owned());
+        assert_eq!(unwrap(r#"{"value": [1]}"#), "[1]");
+        assert_eq!(unwrap("Here:\n```json\n{\"value\": [2]}\n```"), "[2]");
+        assert_eq!(
+            unwrap(r#"{"value": [1], "x": 2}"#),
+            r#"{"value": [1], "x": 2}"#
+        );
+        assert_eq!(unwrap("[3]"), "[3]");
+        let system = SchemaPrompt::new(schema, SchemaInjection::System, SchemaFormat::Full);
+        assert_eq!(
+            system.unwrap_answer(r#"{"value": [1]}"#.to_owned()),
+            r#"{"value": [1]}"#,
+            "instructions are not wrapped"
+        );
+    }
 
     #[derive(JsonSchema)]
     #[expect(dead_code, reason = "only its schema is used")]
