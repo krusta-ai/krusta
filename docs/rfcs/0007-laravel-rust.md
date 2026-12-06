@@ -146,7 +146,7 @@ impl Krusta {
     /// `caller` must hold a user principal (from [`caller`]): a run without an owner is
     /// visible to no API caller under `LaravelAuth`, so an empty context is
     /// `invalid_input`. Its tenant passes the server's `TenancyMode` check like an API
-    /// caller (RFC 0011): `unauthorized` for a tenant the mode does not serve (any but
+    /// caller, applied by `RunManager` (RFC 0011): `unauthorized` for a tenant the mode does not serve (any but
     /// `default` in `Single`, `default` in `Multi`), so no run lands where the API cannot
     /// show it. The same holds for [`Krusta::dispatch`].
     ///
@@ -179,11 +179,11 @@ impl Krusta {
 /// `Caller::new(Some(Principal::User { user_id }), scope)`, with the `UserId`
 /// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json` (without
 /// quotes for string ids), and `scope` is `Scope::tenant(tenant)` (no project), where
-/// `tenant` is `TenantId::try_from(user.tenant())`, or `Scope::local()` when `tenant()` is
-/// `None` (what `RequestContext::for_user` builds). An id that fails `UserId`, or a
-/// tenant that fails `TenantId`, is `invalid_input`, like an invalid `KIND`. `None` for a
-/// guest. [`forward`] uses it too, so a run
-/// started from a controller is visible to the same user through the API.
+/// `tenant` is the `Some` value of `user.tenant()` as a `TenantId`, or `Scope::local()`
+/// when it is `None` (what `RequestContext::for_user` builds). An id that fails `UserId`,
+/// or a tenant that fails `TenantId`, is `invalid_input`, like an invalid `KIND`. `None`
+/// for a guest. [`forward`] uses it too, so a run started from a controller is visible to
+/// the same user through the API.
 pub async fn caller<U: KrustaUser>(
     auth: &laravel::auth::Auth<U>,
 ) -> krusta_core::Result<Option<RequestContext>>;
@@ -202,7 +202,8 @@ pub trait KrustaUser: Authenticatable {
     /// tenant, so a single-tenant app writes nothing. Read from the loaded user, so it is
     /// a field of the user (`current_team_id`), not a query. Krusta trusts it as given: it
     /// must name a tenant the user belongs to (the app checks membership when the user
-    /// switches teams, leaves one or is removed from one).
+    /// switches teams, leaves one or is removed from one). `Some` needs the server in
+    /// `TenancyMode::Multi`; in `Single` that user is answered `401`.
     fn tenant(&self) -> Option<String> {
         None
     }
@@ -307,8 +308,8 @@ impl krusta_laravel::KrustaUser for User {
 }
 ```
 
-A tenant other than `default` also needs the server in multi-tenant mode: the app builds
-the server it passes to `Krusta::new` with `TenancyMode::Multi` (RFC 0006 and RFC 0011).
+A tenant other than `default` also needs the server in multi-tenant mode: the builder the
+app passes to `Krusta::new` sets `.tenancy(TenancyMode::Multi)` (RFC 0006 and RFC 0011).
 In that mode a user whose `tenant()` is `None` is answered `401`, so a user without a team
 gets a personal one (as Jetstream does) or is kept out by the app. A user switching teams
 then sees the other team's threads and runs on the next request, since every key carries
@@ -522,6 +523,7 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | `RunManager::store_pending`, `RunManager::start_stored`, `StoredRunGuard` (types below) | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
 | Behaviour change: `cancel` of a queued run (one with a queued-run record) that is not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` answers `conflict`, because a worker owns it (a worker that dies has its job fail, and `failed` stores the run as failed). Other statuses keep today's behaviour (a `suspended` queued run is cancelled and its record deleted). Runs without the record keep today's behaviour (a stored `running` run left by a previous process is cancelled). `resume` of a run that is not live already answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
 | Spawned run tasks instrumented with the current span | `krusta-server` | Traces |
+| `RunManager::start` and `RunManager::store_pending` apply the server's `TenancyMode` to the caller, like the authenticator path (`unauthorized` for a tenant the mode does not serve), so `krusta-laravel` needs no access to the mode; needs `TenancyMode` (RFC 0011, step 5) first | `krusta-server`, RFC 0006 | Tenants from `KrustaUser::tenant` |
 | The queued-run record, **not** a wire field: the validated request and the caller's full `RequestContext` (`values` included, so the agent sees the same context as with `start`), kept by stores in a store-only record (`RunStore::put_queued_run`, `get_queued_run`, `delete_queued_run`, provided methods answering `unsupported`; each takes the tenant, RFC 0011). Written by `store_pending`, read by `start_stored`, deleted when the run reaches a terminal status | `krusta-core`, `krusta-server`, every store, RFC 0006 | Queued runs (#50) |
 
 ```rust
