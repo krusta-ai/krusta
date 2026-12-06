@@ -20,6 +20,7 @@ use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::access;
 use crate::auth::Caller;
 use crate::error::ApiError;
 use crate::state::ServerState;
@@ -300,22 +301,23 @@ fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
 
 async fn list_threads(
     State(state): State<ServerState>,
+    Caller(context): Caller,
     ApiQuery(query): ApiQuery<ListThreadsQuery>,
 ) -> ApiResult<Response> {
     let resource: ResourceId = id(query.resource_id)?;
     let page = page(query.limit, query.cursor)?;
-    let threads = state.store().list_threads(&resource, &page).await?;
+    let threads =
+        access::list_owned_threads(state.store().as_ref(), &resource, &page, &context).await?;
     Ok(Json(threads).into_response())
 }
 
 async fn get_thread(
     State(state): State<ServerState>,
     Path(thread_id): Path<String>,
+    Caller(context): Caller,
 ) -> ApiResult<Response> {
     let thread_id: ThreadId = id(thread_id)?;
-    let thread = state
-        .store()
-        .get_thread(&thread_id)
+    let thread = access::owned_thread(state.store().as_ref(), &thread_id, &context)
         .await?
         .ok_or_else(|| Error::not_found("thread", &thread_id))?;
     Ok(Json(thread).into_response())
@@ -324,20 +326,31 @@ async fn get_thread(
 async fn delete_thread(
     State(state): State<ServerState>,
     Path(thread_id): Path<String>,
+    Caller(context): Caller,
 ) -> ApiResult<StatusCode> {
     let thread_id: ThreadId = id(thread_id)?;
-    state.store().delete_thread(&thread_id).await?;
+    // Another caller's thread answers like a missing one: `204`, and nothing is deleted.
+    if access::owned_thread(state.store().as_ref(), &thread_id, &context)
+        .await?
+        .is_some()
+    {
+        state.store().delete_thread(&thread_id).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_messages(
     State(state): State<ServerState>,
     Path(thread_id): Path<String>,
+    Caller(context): Caller,
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Response> {
     let thread_id: ThreadId = id(thread_id)?;
     let page = page(query.limit, query.cursor)?;
-    if state.store().get_thread(&thread_id).await?.is_none() {
+    if access::owned_thread(state.store().as_ref(), &thread_id, &context)
+        .await?
+        .is_none()
+    {
         return Err(ApiError(Error::not_found("thread", &thread_id)));
     }
     let messages = state.store().list_messages(&thread_id, &page).await?;
@@ -352,17 +365,21 @@ fn traces(state: &ServerState) -> ApiResult<&std::sync::Arc<dyn crate::TraceQuer
 
 async fn list_traces(
     State(state): State<ServerState>,
+    Caller(context): Caller,
     ApiQuery(query): ApiQuery<TracesQuery>,
 ) -> ApiResult<Response> {
     let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
     let page = page(query.limit, query.cursor)?;
-    let list = traces(&state)?.list_traces(agent.as_ref(), &page).await?;
+    let traces = traces(&state)?;
+    let list = traces.list_traces(agent.as_ref(), &page).await?;
+    let list = access::filter_traces(state.runs(), traces.as_ref(), list, &context).await?;
     Ok(Json(list).into_response())
 }
 
 async fn get_trace(
     State(state): State<ServerState>,
     Path(trace_id): Path<String>,
+    Caller(context): Caller,
 ) -> ApiResult<Response> {
     let valid = trace_id.len() == 32
         && trace_id
@@ -373,9 +390,10 @@ async fn get_trace(
             "trace id must be 32 lowercase hex characters",
         )));
     }
-    let trace = traces(&state)?
-        .get_trace(&trace_id)
-        .await?
-        .ok_or_else(|| Error::not_found("trace", &trace_id))?;
+    let trace = match traces(&state)?.get_trace(&trace_id).await? {
+        Some(trace) => access::owned_trace(state.runs(), trace, &context).await?,
+        None => None,
+    }
+    .ok_or_else(|| Error::not_found("trace", &trace_id))?;
     Ok(Json(trace).into_response())
 }

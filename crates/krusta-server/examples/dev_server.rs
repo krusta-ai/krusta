@@ -7,7 +7,8 @@
 //! - Agent `echo` answers with the text of the user's last message. When that text is
 //!   `suspend`, the run suspends instead; resuming it finishes with `resumed`.
 //! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`).
-//! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`.
+//! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`, for a
+//!   finished run owned by the token's user (traces are visible to their run's owner).
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
 //!   line, `listening on http://<addr>`, to stdout once bound.
 #![allow(clippy::print_stdout)]
@@ -22,7 +23,8 @@ use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::{Message, Role};
-use krusta_core::run::{RunStatus, Usage};
+use krusta_core::owner::Owner;
+use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, UnixNanos, attr};
@@ -34,6 +36,8 @@ use serde_json::{Map, Value, json};
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 /// Token used when `KRUSTA_API_KEY` is not set.
 const DEFAULT_TOKEN: &str = "dev-token";
+/// User of the bearer token.
+const USER: &str = "dev";
 /// Address used when `KRUSTA_ADDR` is not set.
 const DEFAULT_ADDR: &str = "127.0.0.1:0";
 
@@ -147,14 +151,15 @@ impl AgentRunner for Echo {
     }
 }
 
-/// One finished `invoke_agent echo` span that started a second ago.
-fn preloaded_trace() -> SpanRecord {
+/// One finished `invoke_agent echo` span of `run` that started a second ago.
+fn preloaded_trace(run: &RunId) -> SpanRecord {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
     let mut attributes = Map::new();
     attributes.insert(attr::GEN_AI_OPERATION_NAME.into(), json!("invoke_agent"));
     attributes.insert(attr::GEN_AI_AGENT_NAME.into(), json!("echo"));
+    attributes.insert(attr::KRUSTA_RUN_ID.into(), json!(run.as_str()));
     SpanRecord {
         trace_id: TRACE_ID.into(),
         span_id: "00f067aa0ba902b7".into(),
@@ -182,8 +187,14 @@ async fn main() -> Result<()> {
     let addr = env_or(krusta_server::ADDR_ENV, DEFAULT_ADDR)?;
 
     let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    // A finished run of the token's user, which the preloaded trace belongs to.
+    let mut run = Run::for_agent(AgentId::try_from("echo")?);
+    run.owner = Owner::of(&RequestContext::for_user(USER));
+    run.transition(RunStatus::Running)?;
+    run.transition(RunStatus::Completed)?;
+    store.put_run(&run).await?;
     let traces = Arc::new(MemoryTraces::new(100));
-    traces.export(&[preloaded_trace()]).await?;
+    traces.export(&[preloaded_trace(&run.id)]).await?;
     let echo = Echo {
         id: AgentId::try_from("echo")?,
         store: Arc::clone(&store),
@@ -194,7 +205,7 @@ async fn main() -> Result<()> {
         .agent(Arc::new(echo))
         .store(store)
         .traces(traces)
-        .auth(Arc::new(SimpleAuth::new().token(token, "dev")?))
+        .auth(Arc::new(SimpleAuth::new().token(token, USER)?))
         .build()?;
 
     let listener = tokio::net::TcpListener::bind(&addr)

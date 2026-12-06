@@ -95,22 +95,8 @@
         }
       ]
     },
-    "ResourceId": {
-      "description": "Identifier of a resource.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
-      "type": "string"
-    },
-    "RunId": {
-      "description": "Identifier of a run.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
-      "type": "string"
-    },
-    "RunOwner": {
-      "description": "Who started a run: the user and tenant of the request that created it. Servers show a\nrun only to its owner.",
+    "Owner": {
+      "description": "Who created a run or a thread: the user and tenant of the request that created it.\nServers show a run or thread only to its owner.",
       "properties": {
         "tenant_id": {
           "description": "The caller's tenant.",
@@ -128,6 +114,20 @@
         }
       },
       "type": "object"
+    },
+    "ResourceId": {
+      "description": "Identifier of a resource.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
     },
     "RunStatus": {
       "description": "Lifecycle of a run.\n\n```text\npending ──► running ──► completed\n   │          │  ▲\n   │          ▼  │\n   │       suspended          (waiting for a person or an event)\n   │          │\n   └──────────┴──────► failed | cancelled\n```",
@@ -248,7 +248,7 @@
     "owner": {
       "anyOf": [
         {
-          "$ref": "#/$defs/RunOwner"
+          "$ref": "#/$defs/Owner"
         },
         {
           "type": "null"

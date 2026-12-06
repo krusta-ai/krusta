@@ -210,9 +210,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(1));
+    assert_eq!(schema_version(&db, "store").await, Some(2));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(1));
+    assert_eq!(schema_version(&db, "store").await, Some(2));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -243,7 +243,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(1));
+    assert_eq!(schema_version(&db, "store").await, Some(2));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(store.get_thread(&id).await.unwrap().is_some());
     db.drop().await;

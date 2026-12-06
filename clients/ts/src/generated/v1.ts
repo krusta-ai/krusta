@@ -169,7 +169,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List the threads of a resource */
+        /**
+         * List the threads of a resource
+         * @description Threads of the resource that the caller owns, newest first. Another caller's resource lists nothing. A page can hold fewer than `limit` items; keep paging while `next_cursor` is set.
+         */
         get: operations["listThreads"];
         put?: never;
         post?: never;
@@ -225,7 +228,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List traces */
+        /**
+         * List traces
+         * @description Traces whose runs the caller owns, newest first. A page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging.
+         */
         get: operations["listTraces"];
         put?: never;
         post?: never;
@@ -435,10 +441,10 @@ export interface components {
         /** @description Identifier of a run. */
         RunId: string;
         /**
-         * @description Who started a run: the user and tenant of the request that created it. Servers show a
-         *     run only to its owner.
+         * @description Who created a run or a thread: the user and tenant of the request that created it.
+         *     Servers show a run or thread only to its owner.
          */
-        RunOwner: {
+        Owner: {
             /** @description The caller's tenant. */
             tenant_id?: string | null;
             /** @description The caller's user. */
@@ -510,7 +516,7 @@ export interface components {
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /** @description Who started the run, if a caller with a user or tenant did. */
-            owner?: components["schemas"]["RunOwner"] | null;
+            owner?: components["schemas"]["Owner"] | null;
             /** @description Owner of the thread and memory, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -664,7 +670,7 @@ export interface components {
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /** @description Who started the run, if a caller with a user or tenant did. */
-            owner?: components["schemas"]["RunOwner"] | null;
+            owner?: components["schemas"]["Owner"] | null;
             /** @description Owner of the thread and memory, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -705,7 +711,15 @@ export interface components {
             metadata?: {
                 [key: string]: unknown;
             };
-            /** @description Owner (a user, a tenant). Threads are always listed per resource. */
+            /**
+             * @description Who created the thread, if a caller with a user or tenant did. Stored and returned
+             *     as is; servers show a thread only to its owner.
+             */
+            owner?: components["schemas"]["Owner"] | null;
+            /**
+             * @description Resource the thread belongs to (for example a user's memory scope). Threads are
+             *     always listed per resource.
+             */
             resource_id: components["schemas"]["ResourceId"];
             /** @description Optional display title. */
             title?: string | null;
@@ -1114,7 +1128,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted (also when it did not exist). */
+            /** @description Deleted (also when it did not exist, or belongs to another caller: then nothing is deleted). */
             204: {
                 headers: {
                     [name: string]: unknown;

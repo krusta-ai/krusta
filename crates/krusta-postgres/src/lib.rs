@@ -21,7 +21,8 @@
 //! transaction-level advisory lock and applies, in one transaction, only the migrations
 //! newer than the version recorded for that backend in the `krusta_schema_versions` table
 //! (one row per backend: `store`, `vector`, `queue`). The first migration only uses
-//! `CREATE ... IF NOT EXISTS`, so databases created before versions were recorded are
+//! `CREATE ... IF NOT EXISTS` and later ones `ADD COLUMN IF NOT EXISTS`, so databases
+//! created before versions were recorded are
 //! adopted as they are. A database whose recorded version is newer than this crate knows
 //! is an error instead of a guess. Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
@@ -107,11 +108,14 @@ use krusta_core::{Error, Result};
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 
-/// The plain SQL of each backend's first migration (schema version 1), for teams that
-/// manage their schema with their own migration tool.
+/// The plain SQL of each backend's migrations, for teams that manage their schema with
+/// their own migration tool. Apply them in order: `STORE` is store version 1,
+/// `STORE_THREAD_OWNER` version 2.
 pub mod schema {
-    /// Tables of [`PostgresStore`](crate::PostgresStore).
+    /// Tables of [`PostgresStore`](crate::PostgresStore) (store version 1).
     pub const STORE: &str = include_str!("sql/store.sql");
+    /// Adds the `owner` column to `krusta_threads` (store version 2).
+    pub const STORE_THREAD_OWNER: &str = include_str!("sql/store_0002_thread_owner.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
@@ -228,7 +232,7 @@ impl Component {
     /// versions were recorded.
     fn migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Store => &[schema::STORE],
+            Self::Store => &[schema::STORE, schema::STORE_THREAD_OWNER],
             Self::Vector => &[schema::VECTOR],
             Self::Queue => &[schema::QUEUE],
         }

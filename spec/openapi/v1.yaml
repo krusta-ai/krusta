@@ -7,6 +7,8 @@ info:
   version: v1
   description: >
     HTTP API of a Krusta server (`krusta dev`, self-hosted, or Krusta Cloud).
+    Runs, threads, their messages and traces belong to the caller that created them;
+    for any other caller they answer like an unknown id (404, or an empty listing).
     Error responses are always `{"error": ErrorBody}` (components.responses.Error); the
     HTTP status follows the error code
     (invalid_input 400, unauthorized 401, not_found 404, conflict 409, rate_limited 429,
@@ -185,6 +187,10 @@ paths:
     get:
       operationId: listThreads
       summary: List the threads of a resource
+      description: >
+        Threads of the resource that the caller owns, newest first. Another caller's
+        resource lists nothing. A page can hold fewer than `limit` items; keep paging
+        while `next_cursor` is set.
       parameters:
         - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
@@ -220,7 +226,7 @@ paths:
       operationId: deleteThread
       summary: Delete a thread
       responses:
-        "204": { description: Deleted (also when it did not exist). }
+        "204": { description: "Deleted (also when it did not exist, or belongs to another caller: then nothing is deleted)." }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/threads/{thread_id}/messages:
@@ -249,6 +255,9 @@ paths:
     get:
       operationId: listTraces
       summary: List traces
+      description: >
+        Traces whose runs the caller owns, newest first. A page can hold fewer than
+        `limit` items, even none while `next_cursor` is set; keep paging.
       parameters:
         - { name: agent_id, in: query, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
