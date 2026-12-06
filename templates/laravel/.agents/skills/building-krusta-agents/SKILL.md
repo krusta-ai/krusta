@@ -17,7 +17,7 @@ logs users in and owns the database; Krusta runs the agents and keeps their conv
 | `KRUSTA_MODEL` setting | `src/config/krusta.rs`, `.env` |
 | Krusta API routes (`/krusta/v1/...`) | `src/routes/web.rs`, `krusta_laravel::routes::<User>` |
 | The chat page | `src/http/handlers/chat.rs`, `resources/js/pages/Chat.tsx` |
-| Who the caller is (`user:<id>`) | `impl KrustaUser for User` in `src/models/user.rs` |
+| Who the caller is (caller id `user:<id>`, the owner; not the resource) | `impl KrustaUser for User` in `src/models/user.rs` |
 | Threads, messages and runs | tables `krusta_*`, created by `laravel migrate` |
 
 ## Rules

@@ -68,7 +68,8 @@ async fn latest_thread(
     }))
 }
 
-/// The thread's messages, oldest first: the newest [`HISTORY_LIMIT`] of them.
+/// The thread's messages, oldest first: the newest [`HISTORY_LIMIT`] of them. The store lists
+/// oldest first only, so a very long thread is read in full (one read per 1000 messages).
 async fn history(store: &dyn Store, thread: &ThreadId) -> laravel::Result<Vec<Message>> {
     let mut messages = Vec::new();
     let mut request = PageRequest::first(MAX_PAGE_SIZE);

@@ -56,3 +56,26 @@ async fn users_log_out(app: Application) -> laravel::Result<()> {
 
     Ok(())
 }
+
+#[laravel::test]
+async fn sign_ups_are_throttled_per_ip(app: Application) {
+    for n in 0..6 {
+        let email = format!("user{n}@example.com");
+        let response = app
+            .post("/register")
+            .with_ip([203, 0, 113, 7])
+            .form([
+                ("name", "Ana"),
+                ("email", email.as_str()),
+                ("password", "a-long-password-1"),
+                ("password_confirmation", "a-long-password-1"),
+            ])
+            .await;
+        if n < 5 {
+            response.assert_redirect_to("/chat");
+            app.post("/logout").await;
+        } else {
+            response.assert_status(429);
+        }
+    }
+}

@@ -28,6 +28,8 @@ pub async fn create() -> Page {
     inertia::render("auth/Register", props! {})
 }
 
+/// Creates the account and logs the user in. At most 5 sign-ups a minute per IP address; behind
+/// a proxy, configure trusted proxies so `ip()` is the client's address, not the proxy's.
 pub async fn store(auth: Auth<User>, form: ValidRequest<SignUp>) -> laravel::Result<Redirect> {
     let limit = Limit::per_minute(5);
     let key = format!("register:{}", form.request().ip());

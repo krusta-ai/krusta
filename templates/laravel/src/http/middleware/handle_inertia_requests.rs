@@ -17,6 +17,7 @@ impl inertia::Middleware for HandleInertiaRequests {
     }
 
     // Logging out clears the browser history, so the back button cannot show a chat again.
+    // Encryption uses the browser's Web Crypto: serve the app over HTTPS (or on localhost).
     fn configure(&self, config: inertia::Config) -> inertia::Config {
         config.encrypt_history(true)
     }

@@ -23,7 +23,8 @@ pub struct User {
     pub updated_at: Timestamp,
 }
 
-/// Each user is a separate Krusta caller, `user:<id>`: they see only their own threads and runs.
+/// Each user is a separate Krusta caller, with the caller id `user:<id>` (the owner of their
+/// threads and runs, not their resource): they see only their own threads and runs.
 impl krusta_laravel::KrustaUser for User {
     const KIND: &'static str = "user";
 }
