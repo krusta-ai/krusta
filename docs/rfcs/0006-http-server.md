@@ -247,7 +247,8 @@ breaking change.
   and set `Thread.owner` themselves. A thread recreated without an owner (for example by
   memory after the thread was deleted mid-run) is hidden from callers with a user or
   tenant. While such a thread is the newest of its resource, the resource has no owner,
-  so runs in it answer `404` to its owner until an operator deletes or backfills the
+  so runs in it answer `404` to the owner of its other threads until an operator deletes
+  or backfills the
   thread.
 
 ### Authentication and middleware (issue #34)
