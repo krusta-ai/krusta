@@ -1,11 +1,16 @@
 {
   "$defs": {
     "HealthStatus": {
-      "description": "Value of [`HealthResponse::status`]. A closed set with one member today, so clients can\nmatch on it.",
+      "description": "Value of [`HealthResponse::status`]. An open enum: values may be added in `v1`.",
       "oneOf": [
         {
           "const": "ok",
           "description": "The server is up and answering.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A status added by a newer version of the protocol. Never sent by this version.",
           "type": "string"
         }
       ]
@@ -20,7 +25,7 @@
       "description": "Always `ok` when the server answers."
     },
     "wire_version": {
-      "description": "Wire contract version the server speaks, [`WIRE_VERSION`](crate::WIRE_VERSION).",
+      "description": "Wire contract version the server speaks, currently `v1`.",
       "type": "string"
     }
   },

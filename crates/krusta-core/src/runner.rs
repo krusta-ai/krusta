@@ -15,6 +15,11 @@
 //! - [`RunEvent::Message`] is emitted once for each completed assistant message and each
 //!   tool-results message, in order.
 //! - Dropping the stream cancels the run.
+//! - **The runner persists messages**, not the caller: when `thread_id` is set, the runner
+//!   (through its memory) appends the input messages and every [`RunEvent::Message`] to the
+//!   thread. The server only stores the [`Run`](crate::run::Run) record and the event log.
+//! - A stream that ends without a terminal event is a bug in the runner; the caller then
+//!   records `RunFinished { status: failed }` with an `internal` error itself.
 //! - [`AgentRunner::resume`] continues a suspended run and follows the same rules.
 
 use async_trait::async_trait;

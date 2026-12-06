@@ -1,4 +1,4 @@
-# Krusta HTTP API v1. Implemented by `krusta-server` (RFC 0006).
+# Krusta HTTP API v1. Status: DRAFT until RFC 0006 is accepted. Implemented by `krusta-server`.
 # Schemas are referenced from ../schemas, which are generated from the Rust types in
 # krusta-core (`cargo xtask schema`). Never inline a wire type here.
 openapi: 3.1.0
@@ -43,6 +43,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: "../schemas/AgentInfo.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/agents/{agent_id}/runs:
     parameters:
@@ -64,11 +65,16 @@ paths:
       responses:
         "200":
           description: Finished run, or a stream of its events.
+          headers:
+            Krusta-Run-Id:
+              description: Id of the new run, for reconnecting to /v1/runs/{run_id}/events.
+              schema: { $ref: "#/components/schemas/Id" }
           content:
             application/json:
               schema: { $ref: "../schemas/RunResult.schema.json" }
             text/event-stream:
               schema: { $ref: "../schemas/EventEnvelope.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/runs/{run_id}:
     parameters:
@@ -81,6 +87,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "../schemas/Run.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/runs/{run_id}/events:
     parameters:
@@ -96,10 +103,14 @@ paths:
       operationId: streamRunEvents
       responses:
         "200":
-          description: SSE stream of EventEnvelope objects. Ends after `run_finished`.
+          description: >
+            SSE stream of EventEnvelope objects. Ends after `run_finished`, or after
+            `suspended` while the run waits to be resumed (a resumed run continues with
+            the next `seq`).
           content:
             text/event-stream:
               schema: { $ref: "../schemas/EventEnvelope.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/runs/{run_id}/resume:
     parameters:
@@ -118,6 +129,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "../schemas/Run.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/runs/{run_id}/cancel:
     parameters:
@@ -130,6 +142,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "../schemas/Run.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/threads:
     get:
@@ -149,6 +162,7 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "../schemas/Thread.schema.json" } }
                   next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/threads/{thread_id}:
     parameters:
@@ -161,11 +175,13 @@ paths:
           content:
             application/json:
               schema: { $ref: "../schemas/Thread.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       operationId: deleteThread
       responses:
         "204": { description: Deleted (also when it did not exist). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/threads/{thread_id}/messages:
     parameters:
@@ -186,6 +202,7 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "../schemas/Message.schema.json" } }
                   next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/traces:
     get:
@@ -205,6 +222,7 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "../schemas/TraceSummary.schema.json" } }
                   next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
   /v1/traces/{trace_id}:
     parameters:
@@ -220,6 +238,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "../schemas/TraceDetail.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
@@ -231,6 +250,18 @@ components:
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 50 } }
     Cursor: { name: cursor, in: query, schema: { type: string } }
   responses:
+    Unauthorized:
+      description: Missing or invalid bearer token (error code `unauthorized`).
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, const: Bearer }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { $ref: "../schemas/ErrorBody.schema.json" }
     Error:
       description: Any error.
       content:

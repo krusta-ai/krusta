@@ -60,7 +60,8 @@ pub enum RunEvent {
         /// The complete message.
         message: Message,
     },
-    /// The run paused and waits to be resumed.
+    /// The run paused and waits to be resumed. Ends the current stream; after a resume the
+    /// run continues with the next `seq` (sequence numbers never restart).
     Suspended {
         /// Why, for display.
         reason: String,
@@ -68,7 +69,8 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         payload: Value,
     },
-    /// The run reached a terminal status. Always the last event.
+    /// The run reached a terminal status. Always the last event of the run; a stream may
+    /// also end earlier at [`RunEvent::Suspended`] and continue after a resume.
     RunFinished {
         /// Final status: `completed`, `failed` or `cancelled`.
         status: RunStatus,

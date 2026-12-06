@@ -131,7 +131,7 @@
       ]
     },
     "InputMessage": {
-      "description": "A message sent by a client. The server assigns `id` and `created_at`.\n\nParts of type `unknown` are rejected: their content was lost when an older reader parsed\nthem, so they must never be stored.",
+      "description": "A message sent by a client. The server assigns `id` and `created_at`.\n\nOnly the `user` role is accepted: letting callers send `system`, `assistant` or `tool`\nmessages would let them inject instructions or fake tool results. Parts of type\n`unknown` are rejected too: their content was lost when an older reader parsed them, so\nthey must never be stored.",
       "properties": {
         "content": {
           "description": "Ordered parts.",
@@ -147,7 +147,7 @@
         },
         "role": {
           "$ref": "#/$defs/Role",
-          "description": "Author. Clients normally send `user`."
+          "description": "Author. Must be `user`."
         }
       },
       "required": [
@@ -256,10 +256,11 @@
   "description": "Body of `POST /v1/agents/{agent_id}/runs`.",
   "properties": {
     "messages": {
-      "description": "New input for the agent, usually one user message.",
+      "description": "New input for the agent, usually one user message. Must not be empty.",
       "items": {
         "$ref": "#/$defs/InputMessage"
       },
+      "minItems": 1,
       "type": "array"
     },
     "resource_id": {

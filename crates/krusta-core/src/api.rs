@@ -17,13 +17,16 @@ use crate::run::Run;
 use crate::tool::ToolSpec;
 use crate::trace::{SpanRecord, SpanStatus, UnixNanos};
 
-/// Value of [`HealthResponse::status`]. A closed set with one member today, so clients can
-/// match on it.
+/// Value of [`HealthResponse::status`]. An open enum: values may be added in `v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HealthStatus {
     /// The server is up and answering.
     Ok,
+    /// A status added by a newer version of the protocol. Never sent by this version.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Body of `GET /v1/health`.
@@ -31,7 +34,7 @@ pub enum HealthStatus {
 pub struct HealthResponse {
     /// Always `ok` when the server answers.
     pub status: HealthStatus,
-    /// Wire contract version the server speaks, [`WIRE_VERSION`](crate::WIRE_VERSION).
+    /// Wire contract version the server speaks, currently `v1`.
     pub wire_version: String,
 }
 
@@ -53,17 +56,18 @@ pub struct AgentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Tools the agent can call.
-    #[serde(default)]
     pub tools: Vec<ToolSpec>,
 }
 
 /// A message sent by a client. The server assigns `id` and `created_at`.
 ///
-/// Parts of type `unknown` are rejected: their content was lost when an older reader parsed
-/// them, so they must never be stored.
+/// Only the `user` role is accepted: letting callers send `system`, `assistant` or `tool`
+/// messages would let them inject instructions or fake tool results. Parts of type
+/// `unknown` are rejected too: their content was lost when an older reader parsed them, so
+/// they must never be stored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InputMessage {
-    /// Author. Clients normally send `user`.
+    /// Author. Must be `user`.
     pub role: Role,
     /// Ordered parts.
     pub content: Vec<ContentPart>,
@@ -84,7 +88,8 @@ impl InputMessage {
 
     /// Turns the input into a stored [`Message`] with a new id and the current time.
     ///
-    /// Fails with `invalid_input` when a part is [`ContentPart::Unknown`].
+    /// Fails with `invalid_input` when the role is not `user`, when there are no parts, or
+    /// when a part is [`ContentPart::Unknown`].
     ///
     /// ```
     /// use krusta_core::api::InputMessage;
@@ -93,6 +98,12 @@ impl InputMessage {
     /// assert_eq!(msg.text(), "Olá");
     /// ```
     pub fn into_message(self) -> Result<Message> {
+        if self.role != Role::User {
+            return Err(Error::invalid_input("input messages must have role `user`"));
+        }
+        if self.content.is_empty() {
+            return Err(Error::invalid_input("input message has no content"));
+        }
         if self
             .content
             .iter()
@@ -111,7 +122,8 @@ impl InputMessage {
 /// Body of `POST /v1/agents/{agent_id}/runs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CreateRunRequest {
-    /// New input for the agent, usually one user message.
+    /// New input for the agent, usually one user message. Must not be empty.
+    #[schemars(length(min = 1))]
     pub messages: Vec<InputMessage>,
     /// Conversation to continue. Created when it does not exist yet, which then needs
     /// `resource_id`.
@@ -144,6 +156,7 @@ pub struct ResumeRunRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceSummary {
     /// 32 lowercase hex characters.
+    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
     pub trace_id: String,
     /// Name of the root span.
     pub name: String,
@@ -167,6 +180,7 @@ pub struct TraceSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceDetail {
     /// 32 lowercase hex characters.
+    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
     pub trace_id: String,
     /// The spans.
     pub spans: Vec<SpanRecord>,
@@ -193,6 +207,30 @@ mod tests {
         .unwrap();
         let err = input.into_message().unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn only_user_messages_are_accepted() {
+        for role in [Role::System, Role::Assistant, Role::Tool] {
+            let input = InputMessage {
+                role,
+                ..InputMessage::user("x")
+            };
+            let err = input.into_message().unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{role:?}");
+        }
+        let empty = InputMessage {
+            content: vec![],
+            ..InputMessage::user("x")
+        };
+        assert!(empty.into_message().is_err());
+    }
+
+    #[test]
+    fn unknown_health_status_does_not_fail() {
+        let health: HealthResponse =
+            serde_json::from_value(json!({"status": "draining", "wire_version": "v1"})).unwrap();
+        assert_eq!(health.status, HealthStatus::Unknown);
     }
 
     #[test]

@@ -536,7 +536,7 @@
       "type": "object"
     },
     {
-      "description": "The run paused and waits to be resumed.",
+      "description": "The run paused and waits to be resumed. Ends the current stream; after a resume the\nrun continues with the next `seq` (sequence numbers never restart).",
       "properties": {
         "payload": {
           "description": "Data the resumer needs (for example the tool call awaiting approval)."
@@ -557,7 +557,7 @@
       "type": "object"
     },
     {
-      "description": "The run reached a terminal status. Always the last event.",
+      "description": "The run reached a terminal status. Always the last event of the run; a stream may\nalso end earlier at [`RunEvent::Suspended`] and continue after a resume.",
       "properties": {
         "error": {
           "anyOf": [

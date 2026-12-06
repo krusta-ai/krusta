@@ -61,6 +61,18 @@ pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
 completed assistant or tool-results message. The non-streaming response (`RunResult`) is
 built from these events.
 
+**Who persists messages:** the runner. When `thread_id` is set, the `AgentRunner` (through
+its memory, RFC 0004 in progress) appends the input messages and every `RunEvent::Message`
+to the thread. The server never writes messages; it stores the `Run` record and the event
+log. The server creates the thread (empty) before starting the run when it does not exist.
+
+**Buggy runners:** if a stream ends without `RunFinished` or `Suspended`, or the task
+panics, the `RunManager` appends `RunFinished { status: failed, error: internal }` itself.
+
+**Input:** `InputMessage` accepts only the `user` role and at least one part; `system`,
+`assistant` and `tool` input would let callers inject instructions or fake tool results.
+`CreateRunRequest.messages` must not be empty. Both answer `invalid_input`.
+
 ### Wire types (`krusta_core::api`)
 
 Request and response bodies are wire types in `krusta-core` (AGENTS.md rule 17), exported
@@ -144,7 +156,9 @@ pub struct StreamConfig {
 ```
 
 SSE frames: `id: <seq>`, `event: <type>`, `data: <EventEnvelope JSON>`. The stream ends after
-`run_finished` (or `suspended`). A `Last-Event-ID` older than the retained window answers
+`run_finished` (or `suspended`). `seq` never restarts: a resumed run continues with the next
+number in the same log. A suspended run's log is kept until the run finishes (bounded by
+`max_events_per_run`); `retain_finished_for` starts at the terminal event. A `Last-Event-ID` older than the retained window answers
 `409 conflict` instead of a stream with a gap. The log is per process: multi-instance
 resume (Redis Streams) is phase 6 (#122).
 
@@ -157,8 +171,10 @@ pub trait Authenticator: Send + Sync {
     async fn authenticate(&self, headers: &http::HeaderMap) -> Result<RequestContext>;
 }
 
-/// Static bearer tokens. Compares SHA-256 digests in constant time, so neither the token
-/// content nor its length leaks through timing.
+/// Static bearer tokens. Compares SHA-256 digests in constant time (hand-written XOR fold,
+/// no extra crate), so neither the token content nor its length leaks through timing.
+/// With several tokens, every digest is compared without stopping early, so timing does
+/// not reveal which one matched.
 pub struct SimpleAuth { /* digests and user ids */ }
 impl SimpleAuth {
     pub fn new() -> Self;
@@ -182,8 +198,10 @@ authorization is phase 6 (#138).
 
 Every error is `{"error": ErrorBody}` with the status from `ErrorCode::http_status`.
 Axum rejections (bad JSON, bad path id) are mapped to `invalid_input`; unknown paths under
-`/v1` to `not_found`. Backend error messages are logged, and the response carries only the
-code and a generic message for `internal`/`backend`, so connection strings never leak.
+`/v1` to `not_found`. For `internal`, `backend`, `model` and `tool` errors the message is
+logged and the response carries only the code and a generic message, so connection
+strings, provider responses and URLs never leak. `RunFinished.error` in the event stream
+follows the same rule.
 
 ### Traces
 
@@ -219,6 +237,20 @@ returns `conflict`.
 
 Both run an end-to-end test against a local server.
 
+## Dependencies
+
+All already in the workspace or the standard Rust HTTP stack; each needs approval in the
+PR that adds it (AGENTS.md rule 5):
+
+| Crate | Where | Why not std or an existing dependency |
+|---|---|---|
+| `axum` (already a workspace test dependency) | `krusta-server` | The issue asks for Axum; it is the de facto Rust HTTP framework on Tokio and Tower. |
+| `tower`, `tower-http` (`cors`) | `krusta-server` | User middleware is a Tower `Layer`; CORS is a well-tested layer we should not rewrite. |
+| `tokio` (`net`, `signal`), `futures-util` | `krusta-server` | Already used; `net` and `signal` features for binding and graceful shutdown. |
+| `sha2` (already a workspace dependency) | `krusta-server` | Fixed-length digests for the constant-time token compare. No `subtle`: the compare is a short hand-written fold. |
+| `reqwest` (already a workspace dependency) | `krusta-client` | HTTP client with rustls and streaming bodies for SSE. |
+| `openapi-typescript`, `openapi-fetch` (npm) | `clients/ts` | Type generation from the spec and a typed fetch wrapper; zero runtime dependencies besides `openapi-fetch`. |
+
 ## Alternatives considered
 
 - **Generate OpenAPI from routes (`utoipa`, `aide`).** Rejected for now: adds macros on
@@ -236,4 +268,7 @@ Both run an end-to-end test against a local server.
 - Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
   instances: phase 6 with the `PubSub` trait.
 - Listing runs (`GET /v1/runs`) needs a `RunStore::list_runs`; added when the Studio needs it.
-- Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004.
+- Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004
+  (agent runtime, in progress). RFC 0005 (CLI) is also in progress.
+- `trace_id` is a `String` with a schema pattern, like `SpanRecord.trace_id`; a `TraceId`
+  newtype for both is a follow-up.

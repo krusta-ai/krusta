@@ -56,7 +56,6 @@
       "description": "Agent id, used in `/v1/agents/{agent_id}/runs`."
     },
     "tools": {
-      "default": [],
       "description": "Tools the agent can call.",
       "items": {
         "$ref": "#/$defs/ToolSpec"
@@ -65,7 +64,8 @@
     }
   },
   "required": [
-    "id"
+    "id",
+    "tools"
   ],
   "title": "AgentInfo",
   "type": "object"

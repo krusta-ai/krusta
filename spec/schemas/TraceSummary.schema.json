@@ -119,6 +119,7 @@
     },
     "trace_id": {
       "description": "32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
       "type": "string"
     }
   },
