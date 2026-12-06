@@ -19,6 +19,24 @@ pub async fn run_all<V: VectorStore, F: Fn() -> V>(make: F) {
     every_metric_ranks_the_same_vector_first(make()).await;
 }
 
+/// Dimensions of every index the suite creates: the smallest count every backend accepts
+/// (Cloudflare Vectorize takes 32 to 1536).
+pub const DIMENSIONS: usize = 32;
+
+/// `head` padded with zeros to [`DIMENSIONS`] components. Trailing zeros change no
+/// cosine, Euclidean or dot-product ranking, so checks can reason in three dimensions.
+///
+/// ```
+/// let v = krusta_testkit::vector::padded(&[1.0, 2.0]);
+/// assert_eq!(v.len(), krusta_testkit::vector::DIMENSIONS);
+/// assert_eq!(&v[..3], &[1.0, 2.0, 0.0]);
+/// ```
+pub fn padded(head: &[f32]) -> Vec<f32> {
+    let mut vector = head.to_vec();
+    vector.resize(DIMENSIONS.max(head.len()), 0.0);
+    vector
+}
+
 /// A unique index name, so checks never collide on a shared backend.
 pub fn index_name(check: &str) -> String {
     crate::unique_name(check)
@@ -31,14 +49,14 @@ fn record(id: &str, vector: [f32; 3], metadata: Value) -> VectorRecord {
     };
     VectorRecord {
         id: id.to_owned(),
-        vector: vector.to_vec(),
+        vector: padded(&vector),
         metadata,
     }
 }
 
 fn query(vector: [f32; 3], top_k: u32, filter: Option<Filter>) -> VectorQuery {
     VectorQuery {
-        vector: vector.to_vec(),
+        vector: padded(&vector),
         top_k,
         filter,
     }
@@ -58,20 +76,20 @@ async fn ids(store: &impl VectorStore, index: &str, q: &VectorQuery) -> Vec<Stri
 pub async fn create_index_is_idempotent(store: impl VectorStore) {
     let index = index_name("idem");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     let err = store
-        .create_index(&index, 4, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS + 1, DistanceMetric::Cosine)
         .await
         .expect_err("create_index with other dimensions succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "other dimensions");
     let err = store
-        .create_index(&index, 3, DistanceMetric::Euclidean)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Euclidean)
         .await
         .expect_err("create_index with another metric succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "other metric");
@@ -96,7 +114,7 @@ pub async fn unknown_index_is_not_found(store: impl VectorStore) {
 pub async fn wrong_dimensions_are_rejected(store: impl VectorStore) {
     let index = index_name("dims");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     let bad = VectorRecord {
@@ -133,7 +151,7 @@ pub async fn wrong_dimensions_are_rejected(store: impl VectorStore) {
 pub async fn query_orders_by_similarity(store: impl VectorStore) {
     let index = index_name("order");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     store
@@ -161,7 +179,7 @@ pub async fn query_orders_by_similarity(store: impl VectorStore) {
 pub async fn upsert_replaces_by_id(store: impl VectorStore) {
     let index = index_name("replace");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     store
@@ -189,7 +207,7 @@ pub async fn upsert_replaces_by_id(store: impl VectorStore) {
 pub async fn filters_select_by_metadata(store: impl VectorStore) {
     let index = index_name("filter");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     store
@@ -268,7 +286,7 @@ pub async fn filters_select_by_metadata(store: impl VectorStore) {
 pub async fn delete_ignores_missing_ids(store: impl VectorStore) {
     let index = index_name("delete");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, DIMENSIONS, DistanceMetric::Cosine)
         .await
         .expect("create_index");
     store
@@ -300,7 +318,7 @@ pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
     ] {
         let index = index_name("metric");
         store
-            .create_index(&index, 3, metric)
+            .create_index(&index, DIMENSIONS, metric)
             .await
             .expect("create_index");
         store

@@ -43,7 +43,7 @@ async fn or_and_not_filters_are_unsupported() {
     let Some(store) = store() else { return };
     let index = vector::index_name("filter");
     store
-        .create_index(&index, 3, DistanceMetric::Cosine)
+        .create_index(&index, vector::DIMENSIONS, DistanceMetric::Cosine)
         .await
         .unwrap();
     let eq = |field: &str, value: Value| Filter::Eq {
@@ -55,7 +55,7 @@ async fn or_and_not_filters_are_unsupported() {
         let index = index.clone();
         async move {
             let query = VectorQuery {
-                vector: vec![1.0, 0.0, 0.0],
+                vector: vector::padded(&[1.0]),
                 top_k: 10,
                 filter: Some(filter),
             };
