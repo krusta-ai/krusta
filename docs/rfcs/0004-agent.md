@@ -434,7 +434,7 @@ impl AgentBuilder {
    names one twice, or declines a call and gives it an `output`, is `invalid_input`. So is
    an entry with `arguments` that also has an `output` or declines the call. Both leave the
    run suspended. Edited `arguments` are accepted here and then go through the pipeline's
-   validation and policy chain like the model's: a schema failure is an `invalid_input`
+   validation and policy chain like the model's: a `check_input` failure is an `invalid_input`
    result the model sees, a `Deny` is a `policy_denied` result, and a policy that rewrites
    them sends the call back for approval, so a person approves what actually runs (RFC
    0012, "Approval with edited arguments"). Until the engine of Phase 4, an entry with
