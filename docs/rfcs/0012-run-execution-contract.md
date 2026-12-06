@@ -212,7 +212,7 @@ The contract is written in full in the `RunStore` rustdoc; in short:
   (`SELECT ... FOR SHARE`, or an `UPDATE` of it) so a claim committed meanwhile is seen;
   `claim_run` locks the run row before it reads the status, which also covers a
   first claim with no claim row yet; SQLite writes in `BEGIN IMMEDIATE`; Redis checks and writes in one script, with the
-  claim, run and checkpoint keys of a run in one hash slot.
+  claim, run, checkpoint and journal keys of a run in one hash slot.
 
 The engine side, in `krusta-agent` and the workflow crate:
 

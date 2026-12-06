@@ -420,16 +420,23 @@ pub trait ThreadStore: Send + Sync {
 ///   first effect, never halfway. Records are keyed by `(tenant_id, run_id, seq)`.
 ///   - The three writes check `fence` in the same atomic step as the write (the
 ///     transaction of the write, where the backend has one) and fail with `conflict`,
-///     writing nothing, when it is not current. A `fence` of another run than the record's
-///     is a bug in the caller: `internal`, nothing written. So is a record (or `run` of
-///     `finish_step`) whose `tenant_id` differs from the `tenant` argument, or a `run` of
-///     `finish_step` that is not the record's run.
+///     writing nothing, when it is not current. A `fence` of another run than the run
+///     written (`record.run_id`, or the `run` argument of `retry_step`) is a bug in the
+///     caller: `internal`, nothing written. So is a record (or `run` of `finish_step`)
+///     whose `tenant_id` differs from the `tenant` argument, or a `run` of `finish_step`
+///     that is not the record's run.
+///   - Errors come in this order, and each writes nothing: first the checks of the
+///     arguments alone (`internal` for a tenant, run or fence mismatch, then
+///     `invalid_input` for a record's state or attempt), then the checks against storage
+///     (`conflict` for a stale fence, then `not_found`, then the `seq` or attempt
+///     `conflict`).
 ///   - `begin_step` writes a `started` record. It fails with `conflict` when its `seq` is
 ///     not the run's next number (0 for the first, then the highest `seq + 1`, without
 ///     gaps), and with `invalid_input` when the record is not `started` or its `attempt`
 ///     is not 1.
 ///   - `retry_step` takes over the `started` record `seq` for another attempt: its
-///     `attempt` becomes `expected_attempt + 1`. `not_found` for a missing record;
+///     `attempt` becomes `expected_attempt + 1` and its `started_at` the store's clock (the
+///     database's where it has one); nothing else changes. `not_found` for a missing record;
 ///     `conflict` when it is not `started` or its attempt is not `expected_attempt`, so
 ///     only one of two workers retrying the same attempt succeeds.
 ///   - `finish_step` replaces the `started` record of the same `seq` with `record`, whose
@@ -440,7 +447,7 @@ pub trait ThreadStore: Send + Sync {
 ///     another `attempt`; `invalid_input` when `record` is still `started`.
 ///   - `get_step` returns `Ok(None)` for a missing record. `list_steps` returns the records
 ///     with `seq` above `after` (all when `None`), in `seq` order.
-///   - Deleting a run deletes its journal.
+///   - Retention (#387) deletes a run's journal with the run.
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// Inserts or replaces a run in its `tenant_id`.
