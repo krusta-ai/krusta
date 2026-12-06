@@ -145,7 +145,10 @@ impl Krusta {
     ///
     /// `caller` must hold a user principal (from [`caller`]): a run without an owner is
     /// visible to no API caller under `LaravelAuth`, so an empty context is
-    /// `invalid_input`. The same holds for [`Krusta::dispatch`].
+    /// `invalid_input`. Its tenant passes the server's `TenancyMode` check like an API
+    /// caller (RFC 0011): `unauthorized` for a tenant the mode does not serve (any but
+    /// `default` in `Single`, `default` in `Multi`), so no run lands where the API cannot
+    /// show it. The same holds for [`Krusta::dispatch`].
     ///
     /// A controller that calls this inside a request is bound by the route's `Timeout`
     /// (30 s by default in Laravel Rust); raise it on that route for long runs, or use
@@ -175,10 +178,11 @@ impl Krusta {
 /// The caller of a Laravel request as Krusta sees it: a `RequestContext` whose `caller` is
 /// `Caller::new(Some(Principal::User { user_id }), scope)`, with the `UserId`
 /// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json` (without
-/// quotes for string ids), and `scope` is `Scope::tenant(id)` (no project) for the id
-/// `KrustaUser::tenant` names, or `Scope::local()` when it is `None` (what
-/// `RequestContext::for_user` builds). An id that fails `UserId`, or a tenant that fails
-/// `TenantId`, is `invalid_input`, like an invalid `KIND`. `None` for a guest. [`forward`] uses it too, so a run
+/// quotes for string ids), and `scope` is `Scope::tenant(tenant)` (no project), where
+/// `tenant` is `TenantId::try_from(user.tenant())`, or `Scope::local()` when `tenant()` is
+/// `None` (what `RequestContext::for_user` builds). An id that fails `UserId`, or a
+/// tenant that fails `TenantId`, is `invalid_input`, like an invalid `KIND`. `None` for a
+/// guest. [`forward`] uses it too, so a run
 /// started from a controller is visible to the same user through the API.
 pub async fn caller<U: KrustaUser>(
     auth: &laravel::auth::Auth<U>,
@@ -198,7 +202,7 @@ pub trait KrustaUser: Authenticatable {
     /// tenant, so a single-tenant app writes nothing. Read from the loaded user, so it is
     /// a field of the user (`current_team_id`), not a query. Krusta trusts it as given: it
     /// must name a tenant the user belongs to (the app checks membership when the user
-    /// switches teams or leaves one).
+    /// switches teams, leaves one or is removed from one).
     fn tenant(&self) -> Option<String> {
         None
     }
@@ -309,13 +313,16 @@ In that mode a user whose `tenant()` is `None` is answered `401`, so a user with
 gets a personal one (as Jetstream does) or is kept out by the app. A user switching teams
 then sees the other team's threads and runs on the next request, since every key carries
 the tenant. An app whose tenant needs a query loads it into the user (its own
-`UserProvider` whose lookup joins the team), so `tenant()` stays a plain read and
-`caller`, `forward` and the API agree; wrapping `LaravelAuth` in another `Authenticator`
-would change the API only, not runs started from controllers or the queue. One mount serves one user type; an app
-with another user type (API clients) implements `KrustaUser` for it with another `KIND`
-and mounts the routes a second time, in the `api` group, with that type. In the `api`
-group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails the
-`Auth<U>` extraction itself (a `500`) before `forward` runs.
+`UserProvider`, or `RequestGuard` in the `api` group, whose lookup joins the team), so
+`tenant()` stays a plain read and `caller`, `forward` and the API agree; wrapping
+`LaravelAuth` in another `Authenticator` would change the API only, not runs started
+from controllers or the queue.
+
+One mount serves one user type; an app with another user type (API clients) implements
+`KrustaUser` for it with another `KIND` and mounts the routes a second time, in the `api`
+group, with that type. In the `api` group the mount needs `Authenticate::via::<G>()`:
+without a guard Laravel fails the `Auth<U>` extraction itself (a `500`) before `forward`
+runs.
 
 ### Ownership
 
@@ -497,6 +504,11 @@ phase 2.
   user types with the same id; an empty context is `invalid_input` in `run` and
   `dispatch`; `cancel` of a queued run that is `pending` (cancelled, the job skips it) and
   `running` (`conflict`).
+- Tenants: two users in two teams never see each other's threads or runs; a `tenant()`
+  that fails `TenantId` is `invalid_input`; a run started from a controller is visible
+  through the API in its tenant; after a team switch the next request sees the other
+  tenant; `RunAgent` carries the tenant through the queue; `run` and `dispatch` answer
+  `unauthorized` for a tenant the server's `TenancyMode` does not serve.
 
 ## Changes to other crates and RFCs
 
