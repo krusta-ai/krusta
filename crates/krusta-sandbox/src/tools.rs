@@ -90,7 +90,11 @@ pub enum Language {
     /// [`WorkspaceBuilder::interpreter`](crate::WorkspaceBuilder::interpreter) to allow them
     /// (for example packages installed with `pip install --user`).
     Python,
-    /// TypeScript, run as `ts-node --transpile-only <script>.ts`. Needs `ts-node` on the
+    /// TypeScript, run as
+    /// `ts-node --transpile-only --compilerOptions '{"module":"commonjs"}' <script>.ts`. The
+    /// explicit `module` keeps ts-node 10 working with TypeScript 5.9 and
+    /// later, which reject ts-node's default (`module: node16` with
+    /// `moduleResolution: node10`, error TS5109). Needs `ts-node` on the
     /// `PATH` (installed globally in Daytona's default image); otherwise configure another
     /// runner with [`WorkspaceBuilder::interpreter`](crate::WorkspaceBuilder::interpreter),
     /// for example `["npx", "--yes", "tsx"]` or `["node", "--experimental-strip-types"]`.
@@ -108,7 +112,12 @@ impl Language {
     pub(crate) fn default_interpreter(self) -> Vec<String> {
         let argv: &[&str] = match self {
             Self::Python => &["python3", "-I"],
-            Self::TypeScript => &["ts-node", "--transpile-only"],
+            Self::TypeScript => &[
+                "ts-node",
+                "--transpile-only",
+                "--compilerOptions",
+                r#"{"module":"commonjs"}"#,
+            ],
             Self::JavaScript => &["node"],
             Self::Shell => &["sh"],
         };
