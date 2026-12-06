@@ -11,11 +11,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::api::{AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest};
+use krusta_core::api::{
+    AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunInfo, TraceDetail,
+    TraceSummary,
+};
+use krusta_core::connector::Thread;
 use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::run::RunStatus;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
@@ -28,8 +33,7 @@ use crate::state::ServerState;
 
 type ApiResult<T> = Result<T, ApiError>;
 
-/// Header carrying the id of a newly created run.
-pub const RUN_ID_HEADER: &str = "krusta-run-id";
+pub use krusta_core::api::RUN_ID_HEADER;
 
 /// JSON body extractor that answers `invalid_input` in the API's error format.
 pub(crate) struct ApiJson<T>(pub T);
@@ -214,14 +218,14 @@ async fn get_run(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Run>> {
     let run_id: RunId = id(run_id)?;
     let run = state
         .runs()
         .get(&run_id, &context)
         .await?
         .ok_or_else(|| Error::not_found("run", &run_id))?;
-    Ok(Json(run).into_response())
+    Ok(Json(run))
 }
 
 async fn stream_events(
@@ -252,23 +256,23 @@ async fn resume_run(
     ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
     ApiJson(request): ApiJson<ResumeRunRequest>,
-) -> ApiResult<Response> {
+) -> ApiResult<(StatusCode, Json<Run>)> {
     let run_id: RunId = id(run_id)?;
     let run = state
         .runs()
         .resume(&run_id, request.payload, context)
         .await?;
-    Ok((StatusCode::ACCEPTED, Json(run)).into_response())
+    Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
 async fn cancel_run(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Run>> {
     let run_id: RunId = id(run_id)?;
     let run = state.runs().cancel(&run_id, &context).await?;
-    Ok(Json(run).into_response())
+    Ok(Json(run))
 }
 
 #[derive(Deserialize)]
@@ -292,13 +296,13 @@ async fn list_runs(
     State(state): State<ServerState>,
     Caller(context): Caller,
     ApiQuery(query): ApiQuery<RunsQuery>,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Page<RunInfo>>> {
     let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
     let page = page(query.limit, query.cursor)?;
     let runs = state
         .runs()
         .list(&context, query.status, agent.as_ref(), &page)?;
-    Ok(Json(runs).into_response())
+    Ok(Json(runs))
 }
 
 #[derive(Deserialize)]
@@ -334,24 +338,24 @@ async fn list_threads(
     State(state): State<ServerState>,
     Caller(context): Caller,
     ApiQuery(query): ApiQuery<ListThreadsQuery>,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Page<Thread>>> {
     let resource: ResourceId = id(query.resource_id)?;
     let page = page(query.limit, query.cursor)?;
     let threads =
         access::list_owned_threads(state.store().as_ref(), &resource, &page, &context).await?;
-    Ok(Json(threads).into_response())
+    Ok(Json(threads))
 }
 
 async fn get_thread(
     State(state): State<ServerState>,
     ApiPath(thread_id): ApiPath<String>,
     Caller(context): Caller,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Thread>> {
     let thread_id: ThreadId = id(thread_id)?;
     let thread = access::owned_thread(state.store().as_ref(), &thread_id, &context)
         .await?
         .ok_or_else(|| Error::not_found("thread", &thread_id))?;
-    Ok(Json(thread).into_response())
+    Ok(Json(thread))
 }
 
 async fn delete_thread(
@@ -375,7 +379,7 @@ async fn list_messages(
     ApiPath(thread_id): ApiPath<String>,
     Caller(context): Caller,
     ApiQuery(query): ApiQuery<PageQuery>,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Page<Message>>> {
     let thread_id: ThreadId = id(thread_id)?;
     let page = page(query.limit, query.cursor)?;
     if access::owned_thread(state.store().as_ref(), &thread_id, &context)
@@ -385,7 +389,7 @@ async fn list_messages(
         return Err(ApiError(Error::not_found("thread", &thread_id)));
     }
     let messages = state.store().list_messages(&thread_id, &page).await?;
-    Ok(Json(messages).into_response())
+    Ok(Json(messages))
 }
 
 fn traces(state: &ServerState) -> ApiResult<&std::sync::Arc<dyn crate::TraceQuery>> {
@@ -398,25 +402,25 @@ async fn list_traces(
     State(state): State<ServerState>,
     Caller(context): Caller,
     ApiQuery(query): ApiQuery<TracesQuery>,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Page<TraceSummary>>> {
     let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
     let page = page(query.limit, query.cursor)?;
     let traces = traces(&state)?;
     let list = traces.list_traces(agent.as_ref(), &page).await?;
     let list = access::filter_traces(state.runs(), traces.as_ref(), list, &context).await?;
-    Ok(Json(list).into_response())
+    Ok(Json(list))
 }
 
 async fn get_trace(
     State(state): State<ServerState>,
     ApiPath(trace_id): ApiPath<String>,
     Caller(context): Caller,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<TraceDetail>> {
     let trace_id: TraceId = id(trace_id)?;
     let trace = match traces(&state)?.get_trace(&trace_id).await? {
         Some(trace) => access::owned_trace(state.runs(), trace, &context).await?,
         None => None,
     }
     .ok_or_else(|| Error::not_found("trace", &trace_id))?;
-    Ok(Json(trace).into_response())
+    Ok(Json(trace))
 }

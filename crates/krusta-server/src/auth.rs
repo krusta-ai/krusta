@@ -175,6 +175,8 @@ pub struct Caller(pub RequestContext);
 impl<S: Send + Sync> FromRequestParts<S> for Caller {
     type Rejection = std::convert::Infallible;
 
+    // Not `async fn`: there is nothing to await, and clippy (`unused_async_trait_impl`)
+    // asks for a ready future instead.
     fn from_request_parts(
         parts: &mut Parts,
         _state: &S,

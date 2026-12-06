@@ -153,7 +153,7 @@ async fn keep_alives_hold_a_stream_open_past_the_request_timeout() {
 }
 
 /// The SSE event of `seq` in run `run_1`: `run_finished` at 2, `run_started` before.
-fn sse_event(seq: u64) -> Result<Event, Infallible> {
+fn sse_event(seq: u64) -> Event {
     let event = if seq == 2 {
         RunEvent::RunFinished {
             status: RunStatus::Completed,
@@ -168,16 +168,16 @@ fn sse_event(seq: u64) -> Result<Event, Infallible> {
         seq,
         event,
     };
-    Ok(Event::default()
+    Event::default()
         .id(seq.to_string())
-        .data(serde_json::to_string(&envelope).unwrap()))
+        .data(serde_json::to_string(&envelope).unwrap())
 }
 
 #[tokio::test]
 async fn an_idle_stream_reconnects_after_its_last_seq() {
     // The run stream sends seq 0, then nothing, not even keep-alives.
     let run = || async {
-        let events = futures_util::stream::iter([sse_event(0)])
+        let events = futures_util::stream::iter([Ok::<_, Infallible>(sse_event(0))])
             .chain(futures_util::stream::pending());
         ([(RUN_ID_HEADER, "run_1")], Sse::new(events))
     };
@@ -191,7 +191,9 @@ async fn an_idle_stream_reconnects_after_its_last_seq() {
                 .get("last-event-id")
                 .map(|v| v.to_str().unwrap().to_owned());
             recorded.lock().unwrap().push(last);
-            Sse::new(futures_util::stream::iter((0..3).map(sse_event)))
+            Sse::new(futures_util::stream::iter(
+                (0..3).map(|seq| Ok::<_, Infallible>(sse_event(seq))),
+            ))
         }
     };
     let router = axum::Router::new()
