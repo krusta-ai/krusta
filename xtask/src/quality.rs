@@ -1,8 +1,10 @@
 //! `cargo xtask quality`: every quality gate in one command, with machine-readable output.
 //!
 //! Blocking checks fail the command (and CI). Tools that are not installed are reported as
-//! `skipped`, or as failures with `--strict` (used in CI).
+//! `skipped`, or as failures with `--strict` (used in CI). A check that does not apply yet
+//! (`semver` before the first release) is `skipped` with the reason, even with `--strict`.
 
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
@@ -45,10 +47,27 @@ struct Report {
 struct Check {
     name: &'static str,
     program: &'static str,
-    args: &'static [&'static str],
+    args: Args,
     env: &'static [(&'static str, &'static str)],
     /// External tool that must be installed (for example `cargo-deny` or `pnpm`).
     requires: Option<&'static str>,
+}
+
+/// The arguments of a check.
+enum Args {
+    /// Always the same arguments.
+    Fixed(&'static [&'static str]),
+    /// Arguments that depend on the repository. An error (such as `git` failing) fails the
+    /// check.
+    Computed(fn(&Path) -> Result<Plan, String>),
+}
+
+/// What a check with computed arguments does.
+enum Plan {
+    /// Run with these arguments.
+    Run(Vec<String>),
+    /// Skip, even with `--strict`: the check does not apply yet, for this reason.
+    NotYet(String),
 }
 
 /// The checks, in order. The pnpm checks come first: `vite build` writes
@@ -57,14 +76,14 @@ const CHECKS: &[Check] = &[
     Check {
         name: "studio-deps",
         program: "pnpm",
-        args: &["install", "--frozen-lockfile"],
+        args: Args::Fixed(&["install", "--frozen-lockfile"]),
         env: &[],
         requires: Some("pnpm"),
     },
     Check {
         name: "studio",
         program: "pnpm",
-        args: &["--dir", "ui", "run", "check"],
+        args: Args::Fixed(&["--dir", "ui", "run", "check"]),
         env: &[],
         requires: Some("pnpm"),
     },
@@ -73,7 +92,7 @@ const CHECKS: &[Check] = &[
     Check {
         name: "openapi",
         program: "pnpm",
-        args: &["run", "lint:openapi"],
+        args: Args::Fixed(&["run", "lint:openapi"]),
         env: &[
             ("REDOCLY_TELEMETRY", "off"),
             ("REDOCLY_SUPPRESS_UPDATE_NOTICE", "true"),
@@ -83,14 +102,14 @@ const CHECKS: &[Check] = &[
     Check {
         name: "fmt",
         program: "cargo",
-        args: &["fmt", "--all", "--check"],
+        args: Args::Fixed(&["fmt", "--all", "--check"]),
         env: &[],
         requires: None,
     },
     Check {
         name: "clippy",
         program: "cargo",
-        args: &[
+        args: Args::Fixed(&[
             "clippy",
             "--workspace",
             "--all-targets",
@@ -98,46 +117,115 @@ const CHECKS: &[Check] = &[
             "--",
             "-D",
             "warnings",
-        ],
+        ]),
         env: &[],
         requires: None,
     },
     Check {
         name: "test",
         program: "cargo",
-        args: &["test", "--workspace", "--all-features"],
+        args: Args::Fixed(&["test", "--workspace", "--all-features"]),
         env: &[],
         requires: None,
     },
     Check {
         name: "doc",
         program: "cargo",
-        args: &["doc", "--workspace", "--no-deps", "--all-features"],
+        args: Args::Fixed(&["doc", "--workspace", "--no-deps", "--all-features"]),
         env: &[("RUSTDOCFLAGS", "-D warnings")],
         requires: None,
     },
     Check {
         name: "schema",
         program: "cargo",
-        args: &["xtask", "schema", "--check"],
+        args: Args::Fixed(&["xtask", "schema", "--check"]),
         env: &[],
         requires: None,
     },
     Check {
         name: "deny",
         program: "cargo",
-        args: &["deny", "--all-features", "check"],
+        args: Args::Fixed(&["deny", "--all-features", "check"]),
         env: &[],
         requires: Some("cargo-deny"),
     },
     Check {
         name: "machete",
         program: "cargo-machete",
-        args: &[],
+        args: Args::Fixed(&[]),
         env: &[],
         requires: Some("cargo-machete"),
     },
+    // Every feature of every crate compiles on its own (plus no features and all features).
+    // `--no-dev-deps` keeps dev-dependencies from enabling features the crate forgot to
+    // declare (cargo-hack removes them from the manifests while it runs and restores them). A full `--feature-powerset` is not cheap: `krusta` has 15 features (120 pairs
+    // at depth 2), and `krusta-core`'s two features give nothing beyond each feature alone and
+    // `--all-features`.
+    Check {
+        name: "features",
+        program: "cargo",
+        args: Args::Fixed(&[
+            "hack",
+            "check",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--each-feature",
+            "--no-dev-deps",
+        ]),
+        env: &[],
+        requires: Some("cargo-hack"),
+    },
+    // Public API changes against the last release tag. Skipped until the first release.
+    Check {
+        name: "semver",
+        program: "cargo",
+        args: Args::Computed(semver_args),
+        env: &[],
+        requires: Some("cargo-semver-checks"),
+    },
 ];
+
+/// `cargo semver-checks` against the latest `vX.Y.Z` tag, the last published version (see
+/// "Releases" in `docs/contributing/library-policy.md`), or [`Plan::NotYet`] when there is no
+/// such tag yet. CI checks out the full history so the tags are there.
+fn semver_args(root: &Path) -> Result<Plan, String> {
+    let output = Command::new("git")
+        .args(["tag", "--list", "v[0-9]*", "--sort=-v:refname"])
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("could not run `git tag`: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`git tag` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let tags = String::from_utf8_lossy(&output.stdout);
+    Ok(match latest_release_tag(&tags) {
+        Some(tag) => Plan::Run(
+            ["semver-checks", "--workspace", "--baseline-rev", tag]
+                .map(str::to_owned)
+                .to_vec(),
+        ),
+        None => Plan::NotYet(
+            "no release tag (vX.Y.Z) yet: semver checks start with the first release".to_owned(),
+        ),
+    })
+}
+
+/// The first `vX.Y.Z` tag in `git tag --sort=-v:refname` output (newest first).
+fn latest_release_tag(tags: &str) -> Option<&str> {
+    tags.lines().map(str::trim).find(|tag| {
+        tag.strip_prefix('v').is_some_and(|version| {
+            let parts: Vec<&str> = version.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
 
 pub(crate) fn run(json: bool, strict: bool) -> ExitCode {
     let root = crate::workspace_root();
@@ -177,9 +265,18 @@ pub(crate) fn run(json: bool, strict: bool) -> ExitCode {
     }
 }
 
-fn run_check(check: &Check, root: &std::path::Path, strict: bool) -> CheckResult {
-    let command = format!("{} {}", check.program, check.args.join(" "));
+fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
     let started = Instant::now();
+    let plan = match &check.args {
+        Args::Fixed(args) => Ok(Plan::Run(
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        )),
+        Args::Computed(compute) => compute(root),
+    };
+    let command = match &plan {
+        Ok(Plan::Run(args)) => format!("{} {}", check.program, args.join(" ")),
+        _ => check.program.to_owned(),
+    };
     let result = |status, output: String| CheckResult {
         name: check.name,
         status,
@@ -200,9 +297,14 @@ fn run_check(check: &Check, root: &std::path::Path, strict: bool) -> CheckResult
             message,
         );
     }
+    let args = match plan {
+        Ok(Plan::Run(args)) => args,
+        Ok(Plan::NotYet(reason)) => return result(Status::Skipped, reason),
+        Err(message) => return result(Status::Fail, message),
+    };
 
     let output = Command::new(check.program)
-        .args(check.args)
+        .args(&args)
         .envs(check.env.iter().copied())
         .current_dir(root)
         .output();
@@ -224,11 +326,21 @@ fn install_hint(tool: &str) -> String {
     }
 }
 
+/// Whether the tool answers `--version`, called directly or, for a Cargo subcommand, through
+/// cargo (`cargo hack --version`). Tools differ: `cargo-hack` rejects a direct
+/// `cargo-hack --version`, and `cargo-machete` misreads `cargo machete --version` when run
+/// under `cargo run`.
 fn is_installed(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
+    let answers = |command: &mut Command| {
+        command
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    answers(&mut Command::new(tool))
+        || tool
+            .strip_prefix("cargo-")
+            .is_some_and(|subcommand| answers(Command::new("cargo").arg(subcommand)))
 }
 
 fn tail(text: &str, lines: usize) -> String {
@@ -262,4 +374,35 @@ fn print_human(report: &Report) {
             "quality: FAILED"
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_installed_tools_and_cargo_subcommands() {
+        assert!(is_installed("cargo"));
+        // Ships with the toolchain, as `cargo-fmt` and as `cargo fmt`.
+        assert!(is_installed("cargo-fmt"));
+        assert!(!is_installed("cargo-krusta-does-not-exist"));
+    }
+
+    #[test]
+    fn latest_release_tag_takes_the_first_version_tag() {
+        assert_eq!(
+            latest_release_tag("v0.2.0\nv0.1.1\nv0.1.0\n"),
+            Some("v0.2.0")
+        );
+        assert_eq!(latest_release_tag("v1-rc\nvnext\nv0.1.0"), Some("v0.1.0"));
+    }
+
+    #[test]
+    fn latest_release_tag_ignores_non_release_tags() {
+        assert_eq!(latest_release_tag(""), None);
+        assert_eq!(
+            latest_release_tag("v0.1\nv0.1.0-rc.1\nrelease-1\nv.1.0"),
+            None
+        );
+    }
 }

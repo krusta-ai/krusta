@@ -54,7 +54,9 @@ method without a default; adding a field to a struct with public fields that use
 with a literal; adding a variant to an enum that is not `#[non_exhaustive]`; tightening
 generic bounds; raising the MSRV in a patch release; removing a Cargo feature. Pull requests
 that break the public API or the wire format carry the `semver:breaking` label and say so in
-their description. `cargo-semver-checks` runs in CI once crates are published.
+their description. `cargo xtask quality` runs `cargo-semver-checks` against the latest
+`vX.Y.Z` tag (the last published version); it is skipped, with that reason, until the first
+release.
 
 ### Deprecation
 

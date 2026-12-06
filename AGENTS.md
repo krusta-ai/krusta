@@ -11,7 +11,8 @@ cargo xtask quality --json
 ```
 
 Runs every gate (Studio UI checks, OpenAPI lint, fmt, clippy, tests + doctests, rustdoc,
-schema drift, cargo-deny, cargo-machete) and prints a JSON report: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"?}]}`
+schema drift, cargo-deny, cargo-machete, each feature alone with cargo-hack, cargo-semver-checks
+against the latest `vX.Y.Z` tag once one exists) and prints a JSON report: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"?}]}`
 (`output`, the last lines of the tool's output, appears only when a check fails or is skipped).
 Run it before saying a change is done. `ok: false` means not done. CI runs it with `--strict`.
 
