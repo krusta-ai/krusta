@@ -140,6 +140,8 @@ struct Analysis {
     files: HashMap<String, f64>,
 }
 
+/// Runs every section and prints the report (JSON with `json`). Exits with failure only when
+/// `target/metrics` cannot be created or the report cannot be serialized.
 pub(crate) fn run(json: bool) -> ExitCode {
     let root = crate::workspace_root();
     let out_dir = root.join(OUT_DIR);
