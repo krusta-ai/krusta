@@ -120,6 +120,94 @@ fails with `conflict`, and the error names the `seq`: the stored journal conflic
 the current code, which is neither the caller's input nor a bug in Krusta (rule 31). The
 engine never runs a different call under a recorded `seq`.
 
+### Run lease (`krusta_core::claim`, #453)
+
+A durable run that loses its process (a crash, a deploy, a blocked worker) must be picked
+up by another worker exactly once, and the old worker must not overwrite the new owner's
+state. The run lease is called a **claim**; it is the same for agent runs (#80),
+background tasks (#81) and workflows.
+
+```rust
+/// Identifies one executor process (a server replica, a queue worker). Generated once per
+/// process; prefix `wrk_`.
+pub struct WorkerId(String);
+
+/// Fencing token of a run's claim: the run and the claim's generation. Every write made
+/// under a claim carries it, and the store refuses it once another worker took the run.
+pub struct Fence { run_id: RunId, generation: u64 }
+
+/// A worker's claim on a run, as the store returns it. A store-only record.
+#[non_exhaustive]
+pub struct RunClaim {
+    pub tenant_id: TenantId,
+    pub run_id: RunId,
+    pub owner: WorkerId,
+    /// 1 for the first claim of the run; every new claim adds one, a renewal does not.
+    pub generation: u64,
+    /// By the store's clock.
+    pub expires_at: Timestamp,
+    /// How many times in a row the run was taken from a worker that let its claim lapse;
+    /// 0 after a release.
+    pub takeovers: u32,
+}
+
+#[async_trait]
+pub trait RunStore: Send + Sync {
+    /* RFC 0011 methods, the journal */
+
+    /// Takes the claim of run `id` for `owner` for `ttl` when nobody holds it: never
+    /// claimed, released, or expired. `None` while another claim is live.
+    async fn claim_run(&self, tenant: &TenantId, id: &RunId, owner: &WorkerId,
+        ttl: Duration) -> Result<Option<RunClaim>>;
+    /// Extends the claim of `fence` to `ttl` from now. `conflict` once the run was claimed
+    /// again or the claim released.
+    async fn renew_claim(&self, tenant: &TenantId, fence: &Fence, ttl: Duration)
+        -> Result<RunClaim>;
+    /// Gives the claim of `fence` up. Does nothing when it is no longer held.
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()>;
+    /// `put_checkpoint` that fails with `conflict`, and writes nothing, when `fence` is
+    /// stale.
+    async fn put_fenced_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint,
+        fence: &Fence) -> Result<()>;
+}
+```
+
+- The four methods are provided and answer `unsupported`, like `transition_run`. A run
+  that needs a claim on a store without them fails before it starts.
+- A fence is **current** while the run's claim has its generation and was not released.
+  Expiry alone does not make it stale: a worker whose claim expired but was not taken
+  keeps writing and may renew. Only a new claim, which bumps the generation, or a release
+  makes it stale. So the store compares integers and never two clocks.
+- `claim_run` fails with `not_found` for a run missing in the tenant and `invalid_input`
+  for a `ttl` under one millisecond; `renew_claim` and `put_fenced_checkpoint` fail with
+  `invalid_input` for a fence of another run. Expiry is measured by the store's clock
+  (the database's where it has one), so workers' clocks never have to agree.
+- Claims live beside the run in the same tenant (RFC 0011) and are deleted with it. The
+  generation survives a release, so it only grows for the life of the run.
+- The journal methods take the same `Fence`; a backend with transactions checks it in the
+  transaction of the write.
+
+The engine side, in `krusta-agent` and the workflow crate:
+
+- **Renewal.** The worker renews every third of the TTL (default 15 s, set per workflow
+  and per run) on a task of its own, so a busy step does not starve it. When a renewal
+  fails with `conflict`, or the worker cannot renew before the claim expires by its own
+  monotonic clock less a margin, the run's effects in flight are cancelled and the
+  worker stops writing.
+- **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, with a grace period
+  after expiry, one worker lists the runs whose claim lapsed while the run was active and
+  restarts them with `claim_run`; a workflow opts out with `auto_restart_active_runs:
+  false`. A restart that takes a lapsed claim (`takeovers > 0`) renews it with the TTL
+  doubled per takeover, at most 8 times the base, and logs a warning: a run that keeps
+  losing its workers gets more time instead of looping.
+- **Leader.** Workers that share a store elect the recovery worker with a lease row of
+  the same shape, named instead of keyed by run; only the leader lists runs. Listing
+  lapsed claims across tenants and the leader lease are added with the recovery loop, in
+  their own PR.
+- Because a step can run twice (a worker loses its claim after the effect but before its
+  record), tools with an effect use the record's `EffectKey` (tenant, run and `seq`) as
+  their idempotency key.
+
 ### The journal (`krusta_core::journal`)
 
 ```rust

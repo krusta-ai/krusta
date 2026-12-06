@@ -187,6 +187,20 @@ define_id!(
     "sandbox",
     "sbx"
 );
+define_id!(
+    /// Identifies one executor process (a server replica, a queue worker) when it claims
+    /// runs ([`RunClaim`](crate::claim::RunClaim)). Generate one per process.
+    ///
+    /// ```
+    /// use krusta_core::id::WorkerId;
+    ///
+    /// let worker = WorkerId::generate();
+    /// assert!(worker.as_str().starts_with("wrk_"));
+    /// ```
+    WorkerId,
+    "worker",
+    "wrk"
+);
 
 define_id!(
     /// Identifies a tenant: the isolation boundary inside one app (RFC 0011). Every stored

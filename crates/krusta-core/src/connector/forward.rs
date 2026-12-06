@@ -16,8 +16,9 @@ use super::{
     Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
     ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
+use crate::claim::{Fence, RunClaim};
 use crate::error::Result;
-use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -114,6 +115,34 @@ macro_rules! forward {
             }
             async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
                 (**self).delete_queued_run(tenant, id).await
+            }
+            async fn claim_run(
+                &self,
+                tenant: &TenantId,
+                id: &RunId,
+                owner: &WorkerId,
+                ttl: Duration,
+            ) -> Result<Option<RunClaim>> {
+                (**self).claim_run(tenant, id, owner, ttl).await
+            }
+            async fn renew_claim(
+                &self,
+                tenant: &TenantId,
+                fence: &Fence,
+                ttl: Duration,
+            ) -> Result<RunClaim> {
+                (**self).renew_claim(tenant, fence, ttl).await
+            }
+            async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+                (**self).release_claim(tenant, fence).await
+            }
+            async fn put_fenced_checkpoint(
+                &self,
+                tenant: &TenantId,
+                checkpoint: &Checkpoint,
+                fence: &Fence,
+            ) -> Result<()> {
+                (**self).put_fenced_checkpoint(tenant, checkpoint, fence).await
             }
         }
 
