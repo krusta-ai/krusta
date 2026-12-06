@@ -22,8 +22,8 @@ use krusta_core::tool::Tool;
 use serde_json::Value;
 use serde_json::json;
 use support::{
-    Counting, Echo, Failing, FailingWith, Hanging, Rendezvous, ScriptedModel, calls, results, text,
-    usage,
+    Counting, Echo, Failing, FailingWith, Hanging, Pending, Rendezvous, ScriptedModel, calls,
+    results, text, usage,
 };
 
 fn agent(model: Arc<ScriptedModel>) -> krusta_agent::AgentBuilder {
@@ -413,13 +413,52 @@ async fn usage_events_sum_to_the_run_usage() {
 }
 
 #[tokio::test]
+async fn usage_before_a_failure_is_in_the_failed_run_usage() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "echo", json!({"n": 1}))]),
+        Err(krusta_core::Error::new(ErrorCode::RateLimited, "slow down")),
+    ]);
+    let agent = agent(model).tool_arc(Echo::new("echo")).build().unwrap();
+
+    let events: Vec<RunEvent> = agent
+        .stream("Go", GenerateOptions::default())
+        .collect()
+        .await;
+
+    let usage_at: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, event)| match event {
+            RunEvent::Usage { usage } => Some((i, *usage)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage_at.len(), 1);
+    let (index, only) = usage_at[0];
+    assert_eq!(only, usage(5, 1));
+    assert!(index < events.len() - 1, "Usage comes before RunFinished");
+    match events.last().unwrap() {
+        RunEvent::RunFinished {
+            status,
+            usage: u,
+            error,
+        } => {
+            assert_eq!(*status, RunStatus::Failed);
+            assert_eq!(error.as_ref().unwrap().code, ErrorCode::RateLimited);
+            assert_eq!(*u, only, "run usage is the sum of the Usage events");
+        }
+        other => panic!("unexpected last event {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn usage_of_the_first_call_reaches_a_consumer_that_drops_the_stream() {
     let model = ScriptedModel::new([
         calls(&[("c1", "slow", json!({"n": 1}))]),
         text("never sent"),
     ]);
     let agent = agent(Arc::clone(&model))
-        .tool_arc(Echo::slow("slow", Duration::from_secs(5)))
+        .tool(Pending("slow"))
         .build()
         .unwrap();
 

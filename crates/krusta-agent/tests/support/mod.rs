@@ -168,6 +168,20 @@ impl Tool for Echo {
     }
 }
 
+/// Never completes: the run stays inside its tool call until it is dropped.
+pub struct Pending(pub &'static str);
+
+#[async_trait]
+impl Tool for Pending {
+    fn spec(&self) -> ToolSpec {
+        spec(self.0)
+    }
+
+    async fn call(&self, _ctx: &ToolContext, _input: Value) -> Result<Value> {
+        std::future::pending().await
+    }
+}
+
 /// Always fails with a `tool` error.
 pub struct Failing;
 

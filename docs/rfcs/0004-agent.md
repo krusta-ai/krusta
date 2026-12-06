@@ -258,9 +258,9 @@ run_finished { status, usage, error }                    (exactly once, always l
 `Usage` is sent once per successful model call, right after the call's deltas and tool
 calls and before its assistant `Message`, so a consumer that drops the stream after it
 keeps that call's tokens. It is sent by the loop itself, so it covers every call that
-answered: each structured-output retry goes through the loop again, and after the
-`unsupported` fallback the retried call is the one reported (the rejected request has no
-usage). `RunFinished.usage` is the sum of every `Usage` event of the run.
+answered; structured-output retries (`generate_as`, not streamed) count in `run.usage` the
+same way, and after the `unsupported` fallback the retried call is the one counted (the
+rejected request has no usage). `RunFinished.usage` is the sum of every `Usage` event of the run.
 
 This is the `AgentRunner` contract of RFC 0006: no sequence numbers (the server adds
 them), `Message` once per completed assistant and tool message, `RunFinished` exactly once.
