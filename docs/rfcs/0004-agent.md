@@ -555,8 +555,9 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
       /// bracket followed it). Once per element, in order, since the last `Reset`.
       Element { index: usize, value: Value },
       /// The `Partial` and `Element` values sent since the last `Reset` are not the
-      /// answer: the model request that produced them ended with tool calls or was sent
-      /// again (same attempt), or a correction starts a new attempt (`attempt` + 1; the
+      /// answer: the model request that produced them ended with tool calls other than
+      /// an answering `final_answer` call, or was sent again (same attempt), or a
+      /// correction starts a new attempt (`attempt` + 1; the
       /// first attempt is 1). Later `Partial` and `Element` events start again from an
       /// empty answer and index 0.
       Reset { attempt: u32 },
@@ -567,11 +568,21 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
 
   `Partial` and `Element` describe one model request; each request starts from an empty
   answer, and the text deltas of a request are no longer parsed once it sent a tool call.
-  The answer is found in the text with the same rule as `parse`: bare JSON when the
-  trimmed text starts with `{` or `[` (or another JSON value), otherwise the first fenced
-  block, whatever its language tag, once its opening line is complete. The `final_answer`
-  tool's arguments give one `Partial` with the whole value, then every `Element` at once,
-  since `ModelEvent` carries a tool call only once it is complete. Each delta re-parses
+  A correction always sends `Reset { attempt }` (and its user message is not yielded as a
+  `Run(Message)`, as with `stream`). A request that ended with tool calls or was sent
+  again sends `Reset` only when a `Partial` or `Element` was sent since the last `Reset`;
+  this holds for the agent's own requests and for structuring calls, including the `Auto`
+  re-send after `unsupported`.
+  The answer is found in the text with the same rule as `parse`: bare JSON while the
+  trimmed text starts with `{` or `[`, otherwise the first fenced block, whatever its
+  language tag, once its opening line is complete. (Prose that starts with `[` and later
+  holds a fence streams useless partials but still parses at the end, like `parse`.) With
+  `FinalAnswerTool`, a request whose calls include `final_answer` is the answer: if its
+  text already produced `Partial` or `Element` events, one `Reset` (same attempt) comes
+  first, then one `Partial` with the arguments (after unwrapping `{ value }`, like
+  `Element`), then every `Element` at once, since `ModelEvent` carries a tool call only
+  once it is complete. No `Reset` follows unless the arguments fail to parse and a
+  correction starts the next attempt. Each delta re-parses
   the request's text from the start; that is quadratic in the answer's length, which is
   acceptable for answers of a few kilobytes and can become incremental later without an
   API change. Partials are `Value`s, not `T`: a half-written object rarely deserializes
@@ -579,8 +590,9 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   `krusta-agent`, without a new dependency.
 
   With a structuring model, `stream_as` streams the structuring calls and the partials
-  come from them (the agent's own text appears only as `Run(TextDelta)`). Structuring
-  calls yield no `Run` events except one `Run(Usage)` per call that answered, so the sum
+  come from them (the agent's own text appears only as `Run(TextDelta)`). Each
+  structuring call is a streamed `chat` span. Structuring calls yield no `Run` events
+  except one `Run(Usage)` per call (none for a call that failed, as with `stream`), so the sum
   of `Run(Usage)` events is the run's usage, also when the stream ends with `Done(Err)`.
   A structuring correction sends `Reset`. The agent's own run ends without an event of
   its own: it was saved before the structuring calls, as with `generate_as`.
