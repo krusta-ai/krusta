@@ -54,14 +54,15 @@ stable quality job does.
 
 | Feature | Default | Adds |
 |---|---|---|
-| `store` | yes | `LaravelStore` and the package migrations. |
-| `queue` | yes | The `RunAgent` job and `Krusta::dispatch`. |
-| `postgres`, `mysql`, `sqlite` | no | Forward to `laravel-rust`'s `database-postgres`, `database-mysql`, `database-sqlite`. |
+| `queue` | yes | The `RunAgent` job and `Krusta::dispatch` (needs no database feature of `laravel-rust`). |
+| `postgres`, `mysql`, `sqlite` | no | `LaravelStore` and the package migrations, on `laravel-rust`'s `database-postgres`, `database-mysql` or `database-sqlite`. |
 
-`laravel-rust` refuses to build with `database` and no driver (`compile_error!`), so
-`krusta-laravel` has one feature per driver. The app turns on the one matching its own
-`laravel-rust` feature (Cargo unifies them, so both name the same driver); the `krusta`
-facade's `laravel` feature and CI use `sqlite`, and docs.rs builds with
+`laravel-rust` refuses to build with `database` and no driver (`compile_error!`), so the
+dependency does not turn `database` on: each driver feature is
+`["laravel-rust/database-<driver>"]`, and `LaravelStore` and the migrations compile only
+when one is on. Default features build without a database. The app turns on the feature
+matching its own `laravel-rust` driver. The `krusta` facade's `laravel` feature enables
+none (apps pick one on `krusta-laravel`); CI uses `--all-features` and docs.rs builds with
 `[package.metadata.docs.rs] features = ["sqlite"]`.
 
 ### Service provider
@@ -69,7 +70,7 @@ facade's `laravel` feature and CI use `sqlite`, and docs.rs builds with
 ```rust
 /// Registers Krusta in a Laravel Rust app.
 ///
-/// `register` adds the package migrations (feature `store`). The `RunAgent` job registers
+/// `register` adds the package migrations (with a driver feature). The `RunAgent` job registers
 /// itself (Laravel Rust collects `#[job]` impls at link time), so the provider has no job
 /// list. The provider does not build [`Krusta`] at boot: console commands such as
 /// `laravel migrate` boot the app too, and building agents there would need model
@@ -179,8 +180,8 @@ pub async fn caller<U: KrustaUser>(
 /// an `ApiClient` 5 are different callers (`user_id` is `"<KIND>:<id>"`, for example
 /// `"user:5"`).
 pub trait KrustaUser: Authenticatable {
-    /// Short, stable, lowercase name: `[a-z][a-z0-9_]*`. Changing it orphans the
-    /// caller's threads and runs.
+    /// Short, stable, lowercase name: `[a-z][a-z0-9_]*` (`caller` answers
+    /// `invalid_input` otherwise). Changing it orphans the caller's threads and runs.
     const KIND: &'static str;
 }
 ```
@@ -237,7 +238,8 @@ Which group to mount in is the app's choice:
 - `api`: stateless; protect it with `Authenticate::via::<G>()` and a `RequestGuard`, for
   `krusta-client` and other servers.
 
-Not mounted: `/v1/health` (the app has its own `/up`) and custom
+`forward::<U>` handles several routes, so `route(forward::<U>)` URL generation is not
+available; apps link with the prefix they chose. Not mounted: `/v1/health` (the app has its own `/up`) and custom
 `ServerBuilder::routes` outside `/v1`. Other methods on the two explicit run routes get
 Laravel's `405`, not Krusta's error envelope.
 
@@ -289,8 +291,8 @@ crates and RFCs"):
 - Runs: the owner is stored with the run and checked for runs read from the store (live
   runs are already checked). Runs stored before owners existed are visible to no one in a
   scoped server.
-- Traces: `/v1/traces` answers `403` in a scoped server until traces carry an owner
-  (phase 3, Observe).
+- Traces: `/v1/traces` answers `unsupported` (501) in a scoped server until traces carry
+  an owner (phase 3, Observe), as AGENTS.md rule 22 asks when a rule cannot be followed.
 
 Scoping is a `RunManager` setting, not only a route check, so `Krusta::run` and
 `Krusta::dispatch` are scoped the same way. Tests cover each route and `run` with two
@@ -368,9 +370,9 @@ impl RunAgent {
   in-flight jobs.
 - What works for a queued run in phase 2: `GET /v1/runs/{id}` (owner-checked) and the
   thread's messages. It is not live in the web process, so `GET /v1/runs` does not list
-  it and there is no SSE; `cancel` and `resume` of a run that is not live answer
-  `conflict` after the owner check (today `cancel` overwrites the stored status; changed
-  below). A queued run that suspends (tool approval) stays suspended; resuming it from a
+  it and there is no SSE. After the owner check, `cancel` of a queued run that is still
+  `pending` cancels it (the job then skips it), `cancel` of one `running` on a worker
+  answers `conflict`, and `resume` answers `conflict` (see the changes table). A queued run that suspends (tool approval) stays suspended; resuming it from a
   `ResumeRun` job is phase 4 (durable workflows). The chat (#51) therefore starts runs with
   `POST /v1/agents/{id}/runs`, not with `dispatch`.
 - Krusta's `Queue` trait is **not** implemented on Laravel queues. Laravel Rust lets a
@@ -450,7 +452,7 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | Change | Where | Needed by |
 |---|---|---|
 | `Authenticator::authenticate_parts(&Parts)`, provided, default `authenticate(&parts.headers)`; the server calls it instead of `authenticate` | `krusta-server`, RFC 0006 | Auth bridge (#48) |
-| `ServerBuilder::scope_to_caller()`: per-caller threads, messages, runs; traces `403` (see "Per-caller scoping") | `krusta-server`, RFC 0006 | Every multi-user mount (#48) |
+| `ServerBuilder::scope_to_caller()`: per-caller threads, messages, runs; traces `unsupported` (see "Per-caller scoping") | `krusta-server`, RFC 0006 | Every multi-user mount (#48) |
 | `ServerBuilder::require_store()`: `build` fails without an explicit store | `krusta-server`, RFC 0006 | `Krusta::new` |
 | `RunManager::store_pending`, `RunManager::start_stored`, `StoredRunGuard` (types below) | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
 | Behaviour change: `cancel` of a run not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` in a scoped server answers `conflict`; otherwise as today. `resume` of a run not live answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
@@ -492,8 +494,15 @@ impl StoredRunGuard {
 ```
 
 The conditional write (`RunStore::transition_run(id, from: RunStatus, to: &Run) -> Result<bool>`,
-provided method answering `unsupported`) also keeps `failed` from overwriting a run that
-another delivery of the same job is still running.
+provided method answering `unsupported`) also keeps `failed` and a failed push from
+overwriting a run that already finished. A second live delivery of the same job is
+prevented by Laravel's reservation and heartbeats, not by this write. `store_pending`
+writes the input first, then the run, so a store without `put_pending_input` changes
+nothing. `wait` disarms the guard before it returns.
+
+On the `sync` queue (the default in Laravel's `testing` environment) `dispatch()` runs the
+job inline and returns the job's own error, so `Krusta::dispatch` returns a failed run's
+error; the run is already `failed` and the conditional write leaves it as is.
 
 The `krusta-server` changes wait for the open `krusta-server` fixes to merge.
 
@@ -503,7 +512,7 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 
 | Crate | Where | Why |
 |---|---|---|
-| `laravel-rust` (MIT, `default-features = false`, `database`) | `krusta-laravel` | The framework we integrate with; nothing else provides its provider, container, routing, DB and queue APIs. |
+| `laravel-rust` (MIT, `default-features = false`; a database driver only through the driver features) | `krusta-laravel` | The framework we integrate with; nothing else provides its provider, container, routing, DB and queue APIs. |
 | `krusta-core`, `krusta-server`, `axum` (and `axum::http`), `tower`, `async-trait`, `serde`, `serde_json` (already in the workspace) | `krusta-laravel` | Forwarding to Krusta's router, the `Authenticator` impl, the job payload. |
 
 `laravel-rust` is pre-1.0 and says minor releases may break APIs; `krusta-laravel` pins
