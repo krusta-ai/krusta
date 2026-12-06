@@ -103,9 +103,8 @@ macro_rules! define_hex_id {
                 let valid = value.len() == $len
                     && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
                 if !valid {
-                    return Err(crate::Error::invalid_input(format!(
-                        concat!($kind, " id must be ", stringify!($len), " lowercase hex characters, got {:?}"),
-                        value
+                    return Err(crate::Error::invalid_input(concat!(
+                        $kind, " id must be ", stringify!($len), " lowercase hex characters"
                     )));
                 }
                 Ok(Self(value))

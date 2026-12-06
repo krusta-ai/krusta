@@ -179,7 +179,7 @@ pub struct ResumeRunRequest {
 /// One trace in `GET /v1/traces`, newest first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceSummary {
-    /// The trace.
+    /// Id of the trace.
     pub trace_id: TraceId,
     /// Name of the root span.
     pub name: String,
@@ -202,7 +202,7 @@ pub struct TraceSummary {
 /// Body of `GET /v1/traces/{trace_id}`: every span of one trace, ordered by start time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TraceDetail {
-    /// The trace.
+    /// Id of the trace.
     pub trace_id: TraceId,
     /// The spans.
     pub spans: Vec<SpanRecord>,

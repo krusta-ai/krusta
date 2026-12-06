@@ -767,7 +767,7 @@ export interface components {
             start_time_unix_nano: components["schemas"]["UnixNanos"];
             /** @description Status of the root span. */
             status: components["schemas"]["SpanStatus"];
-            /** @description The trace. */
+            /** @description Id of the trace. */
             trace_id: components["schemas"]["TraceId"];
         };
         /** @description What a span represents. Maps to the `krusta.span.kind` attribute. */
@@ -804,7 +804,7 @@ export interface components {
         "TraceDetail.schema": {
             /** @description The spans. */
             spans: components["schemas"]["SpanRecord"][];
-            /** @description The trace. */
+            /** @description Id of the trace. */
             trace_id: components["schemas"]["TraceId"];
         };
     };

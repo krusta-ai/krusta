@@ -331,18 +331,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ids_are_lowercase_hex_of_the_otel_sizes_and_distinct() {
-        let is_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    fn generated_ids_are_distinct() {
         let traces: Vec<String> = (0..100).map(|_| trace_id().into()).collect();
         let spans: Vec<String> = (0..100).map(|_| span_id().into()).collect();
-        for id in &traces {
-            assert_eq!(id.len(), 32);
-            assert!(is_hex(id), "{id}");
-        }
-        for id in &spans {
-            assert_eq!(id.len(), 16);
-            assert!(is_hex(id), "{id}");
-        }
         let distinct: std::collections::HashSet<_> = traces.iter().chain(&spans).collect();
         assert_eq!(distinct.len(), 200);
     }

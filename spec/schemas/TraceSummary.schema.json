@@ -124,7 +124,7 @@
     },
     "trace_id": {
       "$ref": "#/$defs/TraceId",
-      "description": "The trace."
+      "description": "Id of the trace."
     }
   },
   "required": [
