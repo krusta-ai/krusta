@@ -160,10 +160,10 @@ struct Options {
 
 impl Options {
     fn parse(&mut self, meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
-        let slot = if meta.path.is_ident("name") {
-            &mut self.name
+        let (key, slot) = if meta.path.is_ident("name") {
+            ("name", &mut self.name)
         } else if meta.path.is_ident("description") {
-            &mut self.description
+            ("description", &mut self.description)
         } else if meta.path.is_ident("crate") {
             if self.krate.is_some() {
                 return Err(meta.error("duplicate `crate` argument"));
@@ -176,7 +176,7 @@ impl Options {
             );
         };
         if slot.is_some() {
-            return Err(meta.error("duplicate `#[tool]` argument"));
+            return Err(meta.error(format!("duplicate `{key}` argument")));
         }
         *slot = Some(meta.value()?.parse()?);
         Ok(())
@@ -392,7 +392,10 @@ fn check_tool_name(name: &str, span: Span) -> syn::Result<()> {
     } else {
         Err(syn::Error::new(
             span,
-            format!("invalid tool name `{name}`: use 1 to 64 characters among A-Z a-z 0-9 _ -"),
+            format!(
+                "invalid tool name `{name}`: use 1 to {MAX_TOOL_NAME_LEN} characters among \
+                 A-Z a-z 0-9 _ -"
+            ),
         ))
     }
 }
