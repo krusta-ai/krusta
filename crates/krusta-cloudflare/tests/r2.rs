@@ -15,9 +15,10 @@
 // Test helpers outside `#[test]` functions panic on failure on purpose.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use krusta_cloudflare::{R2BlobStore, R2Credentials};
+use krusta_cloudflare::{MAX_RESPONSE_BYTES, R2BlobStore, R2Credentials};
 use krusta_core::ErrorCode;
 use krusta_core::connector::BlobStore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -110,4 +111,73 @@ async fn stalled_requests_fail_with_timeout() {
 
     let zero = store.with_request_timeout(std::time::Duration::ZERO);
     assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+}
+
+/// A local server that answers every request with `head` and then `body_chunks` chunks of
+/// 1 MiB, in chunked encoding when `head` asks for it.
+async fn answering_server(head: String, body_chunks: usize) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let head = head.clone();
+            tokio::spawn(async move {
+                let mut request = [0_u8; 8192];
+                let _ = socket.read(&mut request).await;
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = vec![b'x'; 1024 * 1024];
+                for _ in 0..body_chunks {
+                    let frame = format!("{:x}\r\n", chunk.len());
+                    if socket.write_all(frame.as_bytes()).await.is_err()
+                        || socket.write_all(&chunk).await.is_err()
+                        || socket.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn offline_store(endpoint: &str) -> R2BlobStore {
+    let credentials = R2Credentials::new("key-id", "secret").unwrap();
+    R2BlobStore::with_endpoint(endpoint, credentials, "b", "auto").unwrap()
+}
+
+/// Runs without an S3 service: a listing larger than `MAX_RESPONSE_BYTES` fails instead of
+/// being buffered, whether or not the server announces its size.
+#[tokio::test]
+async fn oversized_listings_fail_with_backend() {
+    let page = krusta_core::page::PageRequest::first(10);
+
+    let announced = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n",
+        MAX_RESPONSE_BYTES + 1
+    );
+    let store = offline_store(&answering_server(announced, 0).await);
+    let err = store.list("", &page).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+
+    let chunked = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    let chunks = MAX_RESPONSE_BYTES / (1024 * 1024) + 1;
+    let store = offline_store(&answering_server(chunked, chunks).await);
+    let err = store.list("", &page).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("larger than"), "{err}");
+}
+
+/// Runs without an S3 service: a huge error body still gives the HTTP status's error.
+#[tokio::test]
+async fn huge_error_bodies_are_cut() {
+    let head = String::from("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n");
+    let store = offline_store(&answering_server(head, 40).await);
+    let err = store.get("k").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unauthorized, "{err}");
 }
