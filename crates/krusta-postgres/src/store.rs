@@ -1,11 +1,15 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use deadpool_postgres::Transaction;
-use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim, ensure_fence_for};
+use krusta_core::claim::{
+    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+};
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
     ensure_same_tenant, resource_owner_key,
 };
-use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -36,7 +40,9 @@ use crate::{Param, PgPool, execute, get, query, query_opt, to_i64};
 ///   run row (`FOR UPDATE`) before it reads the status and the claim, so claims of one run
 ///   are serialized; the fenced writes lock the claim row (`FOR SHARE`) in the
 ///   transaction of the write, so a claim waits for them and they never write under a
-///   generation that is no longer current.
+///   generation that is no longer current. `list_lapsed_claims` reads the claims through an index on
+///   unreleased claims by expiry; named leases are rows of `krusta_leases`, taken with one
+///   conditional upsert.
 /// - Queued-run records live in their own table, keyed by tenant and run id, with no
 ///   foreign key to the run: `delete_queued_run` never touches the run, and nothing
 ///   deletes a record but `delete_queued_run` (the store has no run deletion; checkpoints
@@ -645,6 +651,85 @@ impl RunStore for PostgresStore {
         tx.commit().await.map_err(Error::backend)?;
         Ok(updated > 0)
     }
+
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let grace = lapse_grace(grace)?;
+        let rows = query(
+            &self.pool,
+            "SELECT c.owner, c.generation, c.expires_at, c.takeovers, c.released, \
+             c.tenant_id, c.run_id \
+             FROM krusta_run_claims AS c \
+             JOIN krusta_runs AS r ON r.tenant_id = c.tenant_id AND r.id = c.run_id \
+             WHERE NOT c.released \
+             AND c.expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT - $1::BIGINT \
+             AND r.body->>'status' <> ALL($3::TEXT[]) \
+             ORDER BY c.expires_at, c.tenant_id, c.run_id LIMIT $2::BIGINT",
+            &[&grace, &i64::from(limit), &terminal_statuses()],
+        )
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let tenant: TenantId = decode_stored(get(row, 5)?, "claim tenant", "Postgres")?;
+                let run_id: RunId = decode_stored(get(row, 6)?, "claim run id", "Postgres")?;
+                Ok(claim_from_row(row, &tenant, &run_id)?.claim)
+            })
+            .collect()
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        // One statement: takes a free or expired lease, or keeps one `owner` holds, and
+        // changes nothing while another owner holds it live. Two workers racing on a new
+        // name both insert; the primary key makes one wait and then take the update path.
+        let row = query_opt(
+            &self.pool,
+            "INSERT INTO krusta_leases AS l (name, owner, expires_at) \
+             VALUES ($1::TEXT, $2::TEXT, \
+                     (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT + $3::BIGINT) \
+             ON CONFLICT (name) DO UPDATE SET owner = EXCLUDED.owner, \
+             expires_at = EXCLUDED.expires_at \
+             WHERE l.owner = EXCLUDED.owner \
+             OR l.expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT \
+             RETURNING expires_at",
+            &[&name.as_str(), &owner.as_str(), &ttl.as_millis()],
+        )
+        .await?;
+        row.map(|row| {
+            Ok(NamedLease::new(
+                name.clone(),
+                owner.clone(),
+                Timestamp(get(&row, 0)?),
+            ))
+        })
+        .transpose()
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        execute(
+            &self.pool,
+            "DELETE FROM krusta_leases WHERE name = $1::TEXT AND owner = $2::TEXT",
+            &[&name.as_str(), &owner.as_str()],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// The wire names of the statuses for which [`RunStatus::is_terminal`] holds, for SQL that
+/// filters on the stored status.
+fn terminal_statuses() -> Vec<&'static str> {
+    [
+        RunStatus::Completed,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+    ]
+    .into_iter()
+    .map(RunStatus::as_str)
+    .collect()
 }
 
 /// Inserts checkpoint `$2` of run `$1` in tenant `$5` only when it is the next one. Two
