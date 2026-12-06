@@ -143,7 +143,7 @@ impl Krusta {
     /// ends (finished or suspended). The run is live in this process like one started over
     /// HTTP: listed, streamed, resumed and cancelled through the API by its owner.
     ///
-    /// `caller` must have a user (from [`caller`]): a run without an owner is visible to no
+    /// `caller` must have a user principal (from [`caller`]): a run without an owner is visible to no
     /// API caller under `LaravelAuth`, so an empty context is `invalid_input`. The same holds
     /// for [`Krusta::dispatch`].
     ///
@@ -172,8 +172,8 @@ impl Krusta {
     ) -> krusta_core::Result<RunId>;
 }
 
-/// The caller of a Laravel request as Krusta sees it: `RequestContext::for_user` with
-/// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json`
+/// The caller of a Laravel request as Krusta sees it: `RequestContext::for_user` (a
+/// `Principal::User` in the `default` tenant) with the `UserId` `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json`
 /// (without quotes for string ids). `None` for a guest. [`forward`] uses it too, so a run started from a
 /// controller is visible to the same user through the API.
 pub async fn caller<U: KrustaUser>(
@@ -346,7 +346,8 @@ impl RunStore for LaravelStore { /* ... */ }
 ```rust
 /// Queued job that runs one stored, `pending` run on a Laravel queue worker.
 ///
-/// Carries ids only: the request and the caller's context are in the run's queued-run
+/// Carries ids only, the tenant and the run id (ids are unique per tenant, RFC 0011): the
+/// request and the caller's context are in the run's queued-run
 /// record, and the owner is on the run, so the
 /// payload stays small (SQS and some Redis setups cap message size) and no caller data
 /// lands in the jobs table.
