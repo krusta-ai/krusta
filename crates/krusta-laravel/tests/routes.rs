@@ -21,7 +21,7 @@ use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{ErrorCode, Result};
 use krusta_laravel::{Krusta, KrustaUser, routes};
-use krusta_server::Server;
+use krusta_server::{Server, TenancyMode};
 use laravel::Application;
 use laravel::auth::{Authenticatable, Authenticate, RequestGuard, UserProvider};
 use laravel::hash::PasswordHash;
@@ -81,6 +81,37 @@ impl Authenticatable for Admin {
 
 impl KrustaUser for Admin {
     const KIND: &'static str = "admin";
+}
+
+/// A third user type, with a tenant: its current team, if any.
+#[derive(Debug, Clone)]
+struct Member {
+    id: u64,
+    team: Option<&'static str>,
+}
+
+impl Authenticatable for Member {
+    type Id = u64;
+
+    fn auth_id(&self) -> u64 {
+        self.id
+    }
+
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl KrustaUser for Member {
+    const KIND: &'static str = "member";
+
+    fn tenant(&self) -> Option<String> {
+        self.team.map(|team| format!("team:{team}"))
+    }
 }
 
 /// The session guard's provider: every id is a user.
@@ -208,18 +239,24 @@ fn hello() -> Vec<RunEvent> {
 }
 
 fn krusta(agent: Arc<dyn AgentRunner>) -> Krusta {
+    krusta_in(agent, TenancyMode::Single)
+}
+
+fn krusta_in(agent: Arc<dyn AgentRunner>, mode: TenancyMode) -> Krusta {
     let builder = Server::builder()
         .agent(agent)
-        .store(Arc::new(MemoryStore::default()));
+        .store(Arc::new(MemoryStore::default()))
+        .tenancy(mode);
     Krusta::new(builder).unwrap()
 }
 
-/// A test app with Krusta mounted four times:
+/// A test app with Krusta mounted five times:
 ///
 /// - `/krusta`: `web` group behind `Authenticate`, for `User`;
 /// - `/open`: `web` group without `Authenticate` (an app mistake), for `User`;
 /// - `/api/krusta`: `api` group behind `Authenticate::via::<Tokens>()`, for `User`;
-/// - `/admin`: no group, for `Admin` (logged in with `acting_as`).
+/// - `/admin`: no group, for `Admin` (logged in with `acting_as`);
+/// - `/teams`: no group, for `Member` (logged in with `acting_as`).
 fn app(krusta: &Krusta) -> Application {
     let krusta = krusta.clone();
     Application::configure()
@@ -248,6 +285,7 @@ fn app(krusta: &Krusta) -> Application {
             });
             routing.routes(|route| {
                 route.prefix("/admin").group(routes::<Admin>);
+                route.prefix("/teams").group(routes::<Member>);
             });
         })
         .create()
@@ -623,4 +661,124 @@ async fn the_api_mount_rejects_unknown_tokens() {
         .header("authorization", "Bearer user-1")
         .await
         .assert_status(200);
+}
+
+/// Starts a run in the `/teams` mount as `member` and returns its id.
+async fn start_team_run(app: &Application, member: &Member) -> String {
+    let response = app
+        .post("/teams/v1/agents/echo/runs")
+        .json(run_body("oi"))
+        .acting_as(member)
+        .await;
+    response.assert_status(200);
+    let body = response.json();
+    body["run"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn teams_keep_their_runs_and_threads_apart() {
+    let app = app(&krusta_in(
+        FakeAgent::with(Script::Events(hello())),
+        TenancyMode::Multi,
+    ));
+    let in_a = Member {
+        id: 1,
+        team: Some("a"),
+    };
+    let run_id = start_team_run(&app, &in_a).await;
+    // The same user after switching to team b.
+    let in_b = Member {
+        id: 1,
+        team: Some("b"),
+    };
+    for path in [
+        format!("/teams/v1/runs/{run_id}"),
+        "/teams/v1/threads/thread-1".to_owned(),
+    ] {
+        app.get(&path).acting_as(&in_a).await.assert_successful();
+        app.get(&path).acting_as(&in_b).await.assert_status(404);
+    }
+    let runs = app.get("/teams/v1/runs").acting_as(&in_b).await.json();
+    assert_eq!(runs["items"].as_array().map(Vec::len), Some(0), "{runs}");
+    // Team b gets a thread of the same id; team a's keeps only its own messages.
+    let messages = async |member: &Member| {
+        let body = app
+            .get("/teams/v1/threads/thread-1/messages")
+            .acting_as(member)
+            .await
+            .json();
+        body["items"].as_array().map(Vec::len)
+    };
+    let before = messages(&in_a).await;
+    start_team_run(&app, &in_b).await;
+    assert_eq!(messages(&in_a).await, before);
+    assert_eq!(messages(&in_b).await, before);
+}
+
+#[tokio::test]
+async fn a_member_without_a_team_is_401_in_multi_tenant_mode() {
+    let app = app(&krusta_in(
+        FakeAgent::with(Script::Events(hello())),
+        TenancyMode::Multi,
+    ));
+    app.get("/teams/v1/runs")
+        .acting_as(&Member { id: 1, team: None })
+        .await
+        .assert_status(401);
+}
+
+#[tokio::test]
+async fn a_member_of_a_team_is_401_in_single_tenant_mode() {
+    let app = app(&krusta(FakeAgent::with(Script::Events(hello()))));
+    app.get("/teams/v1/runs")
+        .acting_as(&Member {
+            id: 1,
+            team: Some("a"),
+        })
+        .await
+        .assert_status(401);
+}
+
+#[tokio::test]
+async fn a_tenant_that_is_not_valid_is_400() {
+    let app = app(&krusta_in(
+        FakeAgent::with(Script::Events(hello())),
+        TenancyMode::Multi,
+    ));
+    app.get("/teams/v1/runs")
+        .acting_as(&Member {
+            id: 1,
+            team: Some("a b"),
+        })
+        .await
+        .assert_status(400);
+}
+
+#[tokio::test]
+async fn krusta_run_in_a_team_is_visible_to_that_team_through_the_api() {
+    let krusta = krusta_in(FakeAgent::with(Script::Events(hello())), TenancyMode::Multi);
+    let app = app(&krusta);
+    let request: CreateRunRequest = serde_json::from_value(run_body("oi")).unwrap();
+    let caller = RequestContext::new(krusta_core::principal::Caller::new(
+        Some(krusta_core::principal::Principal::User {
+            user_id: krusta_core::id::UserId::from_static("member:1"),
+        }),
+        krusta_core::scope::Scope::tenant(krusta_core::id::TenantId::try_from("team:a").unwrap()),
+    ));
+    let agent = AgentId::try_from("echo").unwrap();
+    let result = krusta.run(&agent, request, caller).await.unwrap();
+
+    let path = format!("/teams/v1/runs/{}", result.run.id);
+    let member = |team| Member {
+        id: 1,
+        team: Some(team),
+    };
+    app.get(&path)
+        .acting_as(&member("a"))
+        .await
+        .assert_status(200);
+    app.get(&path)
+        .acting_as(&member("b"))
+        .await
+        .assert_status(404);
 }
