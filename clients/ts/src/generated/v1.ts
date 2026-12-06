@@ -11,6 +11,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** Check that the server is up */
         get: operations["health"];
         put?: never;
         post?: never;
@@ -27,6 +28,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List agents */
         get: operations["listAgents"];
         put?: never;
         post?: never;
@@ -47,7 +49,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Starts a run. With `Accept: text/event-stream` the response is an SSE stream of EventEnvelope objects (SSE `id` = `seq`, SSE `event` = the envelope `type`); otherwise the call waits until the run finishes or suspends and returns the run with the new messages. The run keeps going if the client disconnects: reconnect with GET /v1/runs/{run_id}/events and `Last-Event-ID`. The run id is also sent in the `Krusta-Run-Id` response header. */
+        /**
+         * Start a run of an agent
+         * @description Starts a run. With `Accept: text/event-stream` the response is an SSE stream of EventEnvelope objects (SSE `id` = `seq`, SSE `event` = the envelope `type`); otherwise the call waits until the run finishes or suspends and returns the run with the new messages. The run keeps going if the client disconnects: reconnect with GET /v1/runs/{run_id}/events and `Last-Event-ID`. The run id is also sent in the `Krusta-Run-Id` response header.
+         */
         post: operations["createRun"];
         delete?: never;
         options?: never;
@@ -62,7 +67,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Runs this server keeps in memory (running, suspended, and recently finished), newest first, that the caller started (other callers' runs are not listed). Suspended runs carry the reason and payload they wait on, so a client can show pending approvals; while a resume or cancel is in progress a run has no `suspension` and is left out of `status=suspended`. `next_cursor` names the last run listed, so runs that start or change between two pages do not shift the next page. */
+        /**
+         * List runs
+         * @description Runs this server keeps in memory (running, suspended, and recently finished), newest first, that the caller started (other callers' runs are not listed). Suspended runs carry the reason and payload they wait on, so a client can show pending approvals; while a resume or cancel is in progress a run has no `suspension` and is left out of `status=suspended`. `next_cursor` names the last run listed, so runs that start or change between two pages do not shift the next page.
+         */
         get: operations["listRuns"];
         put?: never;
         post?: never;
@@ -81,6 +89,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** Get a run */
         get: operations["getRun"];
         put?: never;
         post?: never;
@@ -102,6 +111,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** Stream the events of a run */
         get: operations["streamRunEvents"];
         put?: never;
         post?: never;
@@ -122,7 +132,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Resumes a suspended run (for example after a human approval). */
+        /**
+         * Resume a suspended run
+         * @description Resumes a suspended run (for example after a human approval).
+         */
         post: operations["resumeRun"];
         delete?: never;
         options?: never;
@@ -141,6 +154,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Cancel a run */
         post: operations["cancelRun"];
         delete?: never;
         options?: never;
@@ -155,6 +169,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List the threads of a resource */
         get: operations["listThreads"];
         put?: never;
         post?: never;
@@ -173,9 +188,11 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** Get a thread */
         get: operations["getThread"];
         put?: never;
         post?: never;
+        /** Delete a thread */
         delete: operations["deleteThread"];
         options?: never;
         head?: never;
@@ -191,6 +208,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** List the messages of a thread */
         get: operations["listMessages"];
         put?: never;
         post?: never;
@@ -207,6 +225,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** List traces */
         get: operations["listTraces"];
         put?: never;
         post?: never;
@@ -225,6 +244,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** Get a trace */
         get: operations["getTrace"];
         put?: never;
         post?: never;
