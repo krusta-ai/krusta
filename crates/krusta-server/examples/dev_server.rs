@@ -202,7 +202,7 @@ async fn main() -> Result<()> {
     run.transition(RunStatus::Running)?;
     run.transition(RunStatus::Completed)?;
     store.put_run(&run).await?;
-    let traces = Arc::new(MemoryTraces::new(100));
+    let traces = Arc::new(MemoryTraces::new(100)?);
     traces.export(&[preloaded_trace(&run.id)]).await?;
     let echo = Echo {
         id: AgentId::try_from("echo")?,

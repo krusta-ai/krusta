@@ -31,6 +31,7 @@ mod auth;
 mod error;
 mod routes;
 mod runs;
+mod scoped;
 mod state;
 mod traces;
 
@@ -55,10 +56,11 @@ use krusta_core::{Error, ErrorCode, Result};
 use tower::{Layer, Service};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 
-pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth};
+pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth, TenancyMode};
 pub use error::ApiError;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
+pub use scoped::Scoped;
 pub use state::ServerState;
 pub use traces::{MemoryTraces, TraceQuery};
 
@@ -110,6 +112,7 @@ pub struct ServerBuilder {
     store: StoreChoice,
     traces: Option<Arc<dyn TraceQuery>>,
     auth: Option<Arc<dyn Authenticator>>,
+    tenancy: TenancyMode,
     streams: StreamConfig,
     cors: CorsConfig,
     routes: Vec<Router<ServerState>>,
@@ -122,6 +125,7 @@ impl std::fmt::Debug for ServerBuilder {
         f.debug_struct("ServerBuilder")
             .field("agents", &self.agents.len())
             .field("auth", &self.auth.is_some())
+            .field("tenancy", &self.tenancy)
             .finish_non_exhaustive()
     }
 }
@@ -170,6 +174,16 @@ impl ServerBuilder {
     /// Without it the API is open.
     pub fn auth(mut self, auth: Arc<dyn Authenticator>) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    /// How callers map to tenants. Default: [`TenancyMode::Single`], where every caller is
+    /// in the tenant `default`. With [`TenancyMode::Multi`] the [`Authenticator`] names the
+    /// tenant of each caller, and the `/v1` routes read and write the store only in that
+    /// tenant (traces are filtered by the runs they name); the store must keep tenants (a store that keeps only `default` answers writes in
+    /// another tenant with `unsupported`).
+    pub fn tenancy(mut self, mode: TenancyMode) -> Self {
+        self.tenancy = mode;
         self
     }
 
@@ -261,9 +275,16 @@ impl ServerBuilder {
         let runs = Arc::new(RunManager::new(Arc::clone(&store), self.streams));
         let state = ServerState::new(agents, store, runs, self.traces);
 
-        let auth_layer = axum::middleware::from_fn_with_state(self.auth, auth::require_auth);
+        let auth_state = auth::AuthState {
+            auth: self.auth,
+            tenancy: self.tenancy,
+        };
+        let auth_layer = axum::middleware::from_fn_with_state(auth_state, auth::require_auth);
         let api = routes::public()
             .merge(routes::protected().route_layer(auth_layer.clone()))
+            // A known path with a method it lacks is a route that does not exist either;
+            // Axum still sets the `Allow` header.
+            .method_not_allowed_fallback(routes::not_found)
             .fallback(routes::not_found);
         let mut app: Router<ServerState> = Router::new().nest("/v1", api);
         for custom in self.routes {
@@ -357,6 +378,7 @@ impl Server {
             store: StoreChoice::InMemory,
             traces: None,
             auth: None,
+            tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),
             cors: CorsConfig::default(),
             routes: Vec::new(),

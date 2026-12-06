@@ -50,7 +50,7 @@ pub async fn put_get_delete(store: impl BlobStore) {
 pub async fn put_replaces(store: impl BlobStore) {
     let key = format!("{}f.bin", folder("replace"));
     store
-        .put(&local(), &key, vec![1, 2, 3], None)
+        .put(&local(), &key, vec![1, 2, 3], Some("text/plain"))
         .await
         .expect("put");
     store
@@ -64,6 +64,11 @@ pub async fn put_replaces(store: impl BlobStore) {
         .expect("blob missing after put");
     assert_eq!(blob.bytes, [9]);
     assert_eq!(blob.meta.size, 1);
+    assert_eq!(
+        blob.meta.content_type.as_deref(),
+        Some("application/octet-stream"),
+        "content type not replaced"
+    );
 }
 
 /// Only keys under the prefix, sorted.
@@ -197,4 +202,62 @@ pub async fn single_tenant_stores_fail_closed(store: impl BlobStore) {
         .expect("get (default)")
         .expect("a write in acme removed the default file");
     assert_eq!(blob.bytes, b"default");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::Result;
+    use krusta_core::async_trait;
+    use krusta_core::connector::{Blob, BlobMeta};
+    use krusta_core::memory::MemoryBlobStore;
+    use krusta_core::page::Page;
+
+    /// Like [`MemoryBlobStore`], but a `put` over an existing file keeps its content type.
+    struct KeepsContentType(MemoryBlobStore);
+
+    #[async_trait]
+    impl BlobStore for KeepsContentType {
+        async fn put(
+            &self,
+            tenant: &TenantId,
+            key: &str,
+            bytes: Vec<u8>,
+            content_type: Option<&str>,
+        ) -> Result<BlobMeta> {
+            let previous = self.0.get(tenant, key).await?;
+            let kept = previous
+                .as_ref()
+                .and_then(|blob| blob.meta.content_type.as_deref());
+            self.0.put(tenant, key, bytes, kept.or(content_type)).await
+        }
+
+        async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+            self.0.get(tenant, key).await
+        }
+
+        async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+            self.0.delete(tenant, key).await
+        }
+
+        async fn list(
+            &self,
+            tenant: &TenantId,
+            prefix: &str,
+            page: &PageRequest,
+        ) -> Result<Page<BlobMeta>> {
+            self.0.list(tenant, prefix, page).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_memory_store_replaces_the_content_type() {
+        put_replaces(MemoryBlobStore::new()).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "content type not replaced")]
+    async fn a_kept_content_type_fails_the_check() {
+        put_replaces(KeepsContentType(MemoryBlobStore::new())).await;
+    }
 }

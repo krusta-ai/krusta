@@ -83,6 +83,58 @@ impl KrustaUser for Admin {
     const KIND: &'static str = "admin";
 }
 
+/// A user type whose `KIND` is not a valid kind (an app mistake).
+#[derive(Debug, Clone)]
+struct Misnamed {
+    id: u64,
+}
+
+impl Authenticatable for Misnamed {
+    type Id = u64;
+
+    fn auth_id(&self) -> u64 {
+        self.id
+    }
+
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl KrustaUser for Misnamed {
+    const KIND: &'static str = "User";
+}
+
+/// A user type with string ids, which may be too long for a `UserId`.
+#[derive(Debug, Clone)]
+struct Robot {
+    id: String,
+}
+
+impl Authenticatable for Robot {
+    type Id = String;
+
+    fn auth_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl KrustaUser for Robot {
+    const KIND: &'static str = "robot";
+}
+
 /// The session guard's provider: every id is a user.
 struct Users;
 
@@ -214,16 +266,23 @@ fn krusta(agent: Arc<dyn AgentRunner>) -> Krusta {
     Krusta::new(builder).unwrap()
 }
 
-/// A test app with Krusta mounted four times:
+/// A test app with Krusta mounted six times:
 ///
 /// - `/krusta`: `web` group behind `Authenticate`, for `User`;
 /// - `/open`: `web` group without `Authenticate` (an app mistake), for `User`;
 /// - `/api/krusta`: `api` group behind `Authenticate::via::<Tokens>()`, for `User`;
-/// - `/admin`: no group, for `Admin` (logged in with `acting_as`).
+/// - `/admin`: no group, for `Admin` (logged in with `acting_as`);
+/// - `/misnamed` and `/robots`: no group, for `Misnamed` and `Robot` (with `acting_as`).
 fn app(krusta: &Krusta) -> Application {
+    app_with_envs(krusta, [])
+}
+
+/// [`app`] with environment variables on top of the testing ones.
+fn app_with_envs<const N: usize>(krusta: &Krusta, envs: [(&str, &str); N]) -> Application {
     let krusta = krusta.clone();
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(envs)
         .with_services(move |app| {
             app.instance(Users);
             app.instance(Tokens);
@@ -248,6 +307,8 @@ fn app(krusta: &Krusta) -> Application {
             });
             routing.routes(|route| {
                 route.prefix("/admin").group(routes::<Admin>);
+                route.prefix("/misnamed").group(routes::<Misnamed>);
+                route.prefix("/robots").group(routes::<Robot>);
             });
         })
         .create()
@@ -438,7 +499,7 @@ async fn users_see_only_traces_of_their_own_runs() {
     use krusta_core::connector::TraceExporter;
     use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(10));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(10).unwrap());
     let builder = Server::builder()
         .agent(FakeAgent::with(Script::Events(hello())))
         .store(Arc::new(MemoryStore::default()))
@@ -509,6 +570,41 @@ async fn user_types_with_the_same_id_are_different_callers() {
         .acting_as(&admin)
         .await
         .assert_status(404);
+}
+
+#[tokio::test]
+async fn a_user_type_with_an_invalid_kind_answers_500() {
+    // Outside debug mode Laravel hides the message of a `500`.
+    let app = app_with_envs(
+        &krusta(FakeAgent::with(Script::Events(hello()))),
+        [("APP_DEBUG", "false")],
+    );
+
+    let response = app
+        .get("/misnamed/v1/runs")
+        .header("accept", "application/json")
+        .acting_as(&Misnamed { id: 1 })
+        .await;
+    response.assert_status(500);
+    let body = response.text();
+    assert!(!body.contains("KrustaUser::KIND"), "{body}");
+}
+
+#[tokio::test]
+async fn a_user_id_that_is_not_a_valid_user_id_answers_500() {
+    let app = app(&krusta(FakeAgent::with(Script::Events(hello()))));
+
+    app.get("/robots/v1/runs")
+        .header("accept", "application/json")
+        .acting_as(&Robot {
+            id: "r".repeat(1000),
+        })
+        .await
+        .assert_status(500);
+    app.get("/robots/v1/runs")
+        .acting_as(&Robot { id: "r2".into() })
+        .await
+        .assert_status(200);
 }
 
 #[tokio::test]
