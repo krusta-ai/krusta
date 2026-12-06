@@ -104,8 +104,9 @@ cannot read itself (model API keys, agent settings). Migrations follow the packa
 The app builds its agents in a service factory, where it can read config and resolve other
 services. `Krusta::new` takes the server **builder** and installs [`LaravelAuth`] itself, so
 an app cannot forget it and leave the API open to every logged-in user (with no
-authenticator, RFC 0006 makes every caller share one owner). It also turns on per-caller
-scoping (next sections), and calls `ServerBuilder::require_store()`, so `new` fails when
+authenticator, RFC 0006 makes every caller share one owner, so every logged-in user would
+see every thread). With `LaravelAuth` each Laravel user is a distinct owner (see
+"Ownership"). It also calls `ServerBuilder::require_store()`, so `new` fails when
 the app set no store: web and worker processes must share one (`LaravelStore` or another
 durable store), which the default `MemoryStore` is not.
 
@@ -128,9 +129,8 @@ pub struct Krusta { /* server: krusta_server::Server */ }
 impl std::fmt::Debug for Krusta { /* agent ids only */ }
 
 impl Krusta {
-    /// Builds the server with [`LaravelAuth`] as its authenticator and per-caller scoping
-    /// on (`ServerBuilder::scope_to_caller`). An authenticator set on `builder` is
-    /// replaced. Fails like `ServerBuilder::build` (duplicate agent ids, ...).
+    /// Builds the server with [`LaravelAuth`] as its authenticator. An authenticator set on
+    /// `builder` is replaced. Fails like `ServerBuilder::build` (duplicate agent ids, ...).
     pub fn new(builder: krusta_server::ServerBuilder) -> krusta_core::Result<Self>;
 
     /// The wrapped server (its state, run manager and store).
@@ -278,26 +278,24 @@ and mounts the routes a second time, in the `api` group, with that type. In the 
 group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails the
 `Auth<U>` extraction itself (a `500`) before `forward` runs.
 
-### Per-caller scoping
+### Ownership
 
-RFC 0006 serves one trust domain: every valid token sees every thread, and only live runs
-are owner-checked. A Laravel app has many users, so `Krusta::new` turns on
-`ServerBuilder::scope_to_caller` (a new `krusta-server` option, see "Changes to other
-crates and RFCs"):
+RFC 0006 ("Ownership") already scopes everything to the caller that created it: runs,
+threads, their messages, resources and traces belong to `Owner::of(context)`, and other
+callers get `404` or an empty listing. `krusta-laravel` adds nothing to that; it only
+makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
+`"<KIND>:<id>"` user ids). So:
 
-- Threads: `create_run` without a thread creates one with `resource_id` derived from the
-  caller (`user:<user_id>`, for example `user:user:5`, or `tenant:<tenant_id>` when set); a `resource_id` or
-  `thread_id` in a request must belong to the caller, otherwise `404`. `list_threads`,
-  `get_thread`, `delete_thread` and `list_messages` answer only the caller's threads.
-- Runs: the owner is stored with the run and checked for runs read from the store (live
-  runs are already checked). Runs stored before owners existed are visible to no one in a
-  scoped server.
-- Traces: `/v1/traces` answers `unsupported` (501) in a scoped server until traces carry
-  an owner (phase 3, Observe), as AGENTS.md rule 22 asks when a rule cannot be followed.
+- Threads and messages: only the user whose run created the thread sees them.
+- Resources: ids are global (RFC 0006, "Taken ids"), so apps use resource ids scoped per
+  user, for example the caller's user id, and generated thread ids.
+- Runs: owner-checked live and when read back from the store, so queued runs are too.
+- Traces: visible to the owner of every run they name.
+- `Krusta::run` and `Krusta::dispatch` go through `RunManager`, which records and checks
+  the owner like the `/v1` routes. App code that reads `ServerState::store()` directly
+  checks `Owner::owns` itself (RFC 0006).
 
-Scoping is a `RunManager` setting, not only a route check, so `Krusta::run` and
-`Krusta::dispatch` are scoped the same way. Tests cover each route and `run` with two
-users, and two user types with the same id.
+Tests cover each route and `run` with two users, and two user types with the same id.
 
 `authenticate_parts` is a new provided method on `krusta_server::Authenticator` (see
 "Changes to other crates and RFCs").
@@ -445,7 +443,7 @@ phase 2.
   invalid input fails in `dispatch` with nothing queued; a failed push stores the run as
   `failed`; `Krusta::new` without a store fails; a failing and
   a timed-out run are stored as `failed`; `failed` after a terminal run changes nothing.
-- Scoping: every thread, message and run route with two users; trace routes answer 501.
+- Ownership: every thread, message, run and trace route with two Laravel users.
 
 ## Changes to other crates and RFCs
 
@@ -455,12 +453,11 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | Change | Where | Needed by |
 |---|---|---|
 | `Authenticator::authenticate_parts(&Parts)`, provided, default `authenticate(&parts.headers)`; the server calls it instead of `authenticate` | `krusta-server`, RFC 0006 | Auth bridge (#48) |
-| `ServerBuilder::scope_to_caller()`: per-caller threads, messages, runs; traces `unsupported` (see "Per-caller scoping") | `krusta-server`, RFC 0006 | Every multi-user mount (#48) |
 | `ServerBuilder::require_store()`: `build` fails without an explicit store | `krusta-server`, RFC 0006 | `Krusta::new` |
 | `RunManager::store_pending`, `RunManager::start_stored`, `StoredRunGuard` (types below) | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
-| Behaviour change: `cancel` of a run not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` in a scoped server answers `conflict`; otherwise as today. `resume` of a run not live answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
+| Behaviour change: `cancel` of a run not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` on another process (a queue worker) answers `conflict`; otherwise as today. `resume` of a run not live answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
 | Spawned run tasks instrumented with the current span | `krusta-server` | Traces |
-| The run owner (`user_id`, `tenant_id`) stored with the run as an optional wire field (shown in responses to the owner only, who already knows it); `cargo xtask schema` and `spec/openapi/v1.yaml` updated. The pending input is **not** a wire field: stores keep it in a store-only record (`RunStore::put_pending_input`, `take_pending_input`, provided methods answering `unsupported`), deleted when the run starts | `krusta-core`, `krusta-server`, every store, RFC 0006 | Scoping, queued runs |
+| The pending input of a queued run, **not** a wire field: stores keep it in a store-only record (`RunStore::put_pending_input`, `take_pending_input`, provided methods answering `unsupported`), deleted when the run starts | `krusta-core`, `krusta-server`, every store, RFC 0006 | Queued runs (#50) |
 
 ```rust
 impl RunManager {
