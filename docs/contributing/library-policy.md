@@ -92,7 +92,8 @@ library feature we use), and updates every place that names it: the workspace
 - Every backend and model provider lives in its own crate (`krusta-<name>`) behind a Cargo
   feature of `krusta`. The core compiles without database drivers or cloud SDKs.
 - Features are additive: enabling one never removes or changes behaviour of another.
-- Every feature combination must build.
+- Every feature combination must build. CI checks the combinations it lists today; a full
+  feature-powerset check (`cargo hack`) is planned for phase 1.
 - Backends never depend on other backends.
 
 ## Dependencies

@@ -39,7 +39,7 @@ exploited, it is handled privately, never in a public issue:
 The weekly automated audit runs in public, so it never records details of an exploitable
 problem. When it suspects one, its run fails with "needs maintainer follow-up"; a
 maintainer then runs the same audit on a private copy of the repository and records what
-it finds as a draft advisory, as above. The run is not marked resolved until that is done.
+it finds as a draft advisory, as above. Once the advisory exists, the maintainer re-runs the audit.
 
 ## Supported versions
 
