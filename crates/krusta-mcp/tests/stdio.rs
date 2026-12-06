@@ -1,0 +1,297 @@
+//! Stdio transport against a real child process.
+//!
+//! This test binary is its own MCP server: started with `KRUSTA_MCP_TEST_SERVER=1` it
+//! serves [`common::TestServer`] on stdin/stdout. It has no libtest harness (libtest would
+//! write to stdout), so `main` runs the checks one after the other.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    clippy::panic
+)]
+
+mod common;
+
+use std::future::Future;
+use std::time::Duration;
+
+use common::{CANCEL_FILE_ENV, TestServer, ctx, eventually};
+use krusta_core::ErrorCode;
+use krusta_mcp::{McpClient, McpClientBuilder};
+use rmcp::ServiceExt;
+use serde_json::json;
+
+const SERVER_ENV: &str = "KRUSTA_MCP_TEST_SERVER";
+
+fn server(name: &str) -> McpClientBuilder {
+    let exe = std::env::current_exe().unwrap();
+    McpClient::builder(name)
+        .stdio(exe.to_str().unwrap(), Vec::<String>::new())
+        .env(SERVER_ENV, "1")
+}
+
+async fn call(
+    client: &McpClient,
+    name: &str,
+    input: serde_json::Value,
+) -> krusta_core::Result<serde_json::Value> {
+    let tool = client
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name.as_str() == name)
+        .unwrap_or_else(|| panic!("no tool {name}"));
+    tool.call(&ctx(), input).await
+}
+
+async fn lists_tools_with_prefix_and_schemas() {
+    let client = server("calc").connect().await.unwrap();
+    let mut names: Vec<_> = client
+        .tools()
+        .iter()
+        .map(|tool| tool.spec().name.as_str().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "calc_add",
+            "calc_echo",
+            "calc_env",
+            "calc_fail",
+            "calc_slow"
+        ]
+    );
+
+    let add = client
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name.as_str() == "calc_add")
+        .unwrap()
+        .spec();
+    assert_eq!(add.description, "Adds two integers.");
+    assert_eq!(add.input_schema, common::add_input_schema());
+    assert_eq!(
+        add.output_schema.unwrap()["properties"]["sum"]["type"],
+        "integer"
+    );
+
+    // `bad.name` is not a valid ToolName: skipped, not fatal.
+    let skipped = client.skipped_tools();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].name, "bad.name");
+    client.close().await.unwrap();
+}
+
+async fn no_prefix_keeps_server_names() {
+    let client = server("calc").no_prefix().connect().await.unwrap();
+    assert!(
+        client
+            .tools()
+            .iter()
+            .any(|tool| tool.spec().name.as_str() == "add")
+    );
+    client.close().await.unwrap();
+}
+
+async fn calls_succeed() {
+    let client = server("calc").connect().await.unwrap();
+    assert_eq!(
+        call(&client, "calc_add", json!({"a": 2, "b": 3}))
+            .await
+            .unwrap(),
+        json!({"sum": 5})
+    );
+    assert_eq!(
+        call(&client, "calc_echo", json!({"text": "olá"}))
+            .await
+            .unwrap(),
+        json!("olá")
+    );
+    client.close().await.unwrap();
+}
+
+async fn tool_errors_and_bad_arguments() {
+    let client = server("calc").connect().await.unwrap();
+    let err = call(&client, "calc_fail", json!({})).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Tool);
+    assert!(err.message().contains("boom: disk is full"), "{err}");
+
+    let err = call(&client, "calc_add", json!({"a": "x", "b": 1}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");
+
+    let err = call(&client, "calc_add", json!([1, 2])).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");
+    client.close().await.unwrap();
+}
+
+async fn call_timeout_is_timeout() {
+    let cancel_file = std::env::temp_dir().join(format!(
+        "krusta-mcp-cancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let client = server("calc")
+        .env(CANCEL_FILE_ENV, cancel_file.to_str().unwrap())
+        .call_timeout(Duration::from_millis(300))
+        .connect()
+        .await
+        .unwrap();
+    let err = call(&client, "calc_slow", json!({})).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+    // The server saw the request cancelled.
+    assert!(
+        eventually(|| std::fs::read_to_string(&cancel_file).is_ok_and(|s| s == "cancelled\n"))
+            .await,
+        "the server never saw the cancellation"
+    );
+    std::fs::remove_file(&cancel_file).unwrap();
+    // The session survives a timed-out call.
+    assert_eq!(
+        call(&client, "calc_add", json!({"a": 1, "b": 1}))
+            .await
+            .unwrap(),
+        json!({"sum": 2})
+    );
+    client.close().await.unwrap();
+}
+
+async fn child_gets_only_explicit_environment() {
+    assert!(std::env::var_os("PATH").is_some());
+    let client = server("calc")
+        .env("GREETING", "hi")
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&client, "calc_env", json!({"key": "GREETING"}))
+            .await
+            .unwrap(),
+        json!("hi")
+    );
+    assert_eq!(
+        call(&client, "calc_env", json!({"key": "PATH"}))
+            .await
+            .unwrap(),
+        json!("<unset>")
+    );
+    client.close().await.unwrap();
+
+    let client = server("calc")
+        .env_from_parent("PATH")
+        .connect()
+        .await
+        .unwrap();
+    let path = std::env::var("PATH").unwrap();
+    assert_eq!(
+        call(&client, "calc_env", json!({"key": "PATH"}))
+            .await
+            .unwrap(),
+        json!(path)
+    );
+    client.close().await.unwrap();
+}
+
+async fn refresh_and_close() {
+    let client = server("calc").connect().await.unwrap();
+    client.refresh().await.unwrap();
+    assert_eq!(client.tools().len(), 5);
+    let add = client.tools().into_iter().next().unwrap();
+    client.close().await.unwrap();
+    client.close().await.unwrap(); // idempotent
+    let err = add.call(&ctx(), json!({"a": 1, "b": 1})).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+}
+
+async fn missing_program_is_backend() {
+    let err = McpClient::builder("nope")
+        .stdio("/definitely/not/a/program", ["x"])
+        .connect()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+}
+
+async fn invalid_prefix_is_invalid_input() {
+    let err = server("calc")
+        .prefix("my.prefix")
+        .connect()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    // Prefix + name longer than 64 characters: those tools are skipped.
+    let client = server("calc")
+        .prefix("p".repeat(60))
+        .connect()
+        .await
+        .unwrap();
+    let names: Vec<_> = client
+        .tools()
+        .iter()
+        .map(|t| t.spec().name.as_str().to_owned())
+        .collect();
+    let p = "p".repeat(60);
+    assert_eq!(names, [format!("{p}_add"), format!("{p}_env")]);
+    assert_eq!(client.skipped_tools().len(), 4);
+    client.close().await.unwrap();
+}
+
+async fn run<F: Future<Output = ()>>(name: &str, check: F) {
+    print!("test {name} ... ");
+    check.await;
+    println!("ok");
+}
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if std::env::var_os(SERVER_ENV).is_some() {
+        runtime.block_on(async {
+            let server = TestServer {
+                cancel_file: std::env::var_os(CANCEL_FILE_ENV).map(Into::into),
+                ..TestServer::default()
+            };
+            let service = server.serve(rmcp::transport::stdio()).await.unwrap();
+            service.waiting().await.unwrap();
+        });
+        return;
+    }
+    runtime.block_on(async {
+        run(
+            "lists_tools_with_prefix_and_schemas",
+            lists_tools_with_prefix_and_schemas(),
+        )
+        .await;
+        run(
+            "no_prefix_keeps_server_names",
+            no_prefix_keeps_server_names(),
+        )
+        .await;
+        run("calls_succeed", calls_succeed()).await;
+        run(
+            "tool_errors_and_bad_arguments",
+            tool_errors_and_bad_arguments(),
+        )
+        .await;
+        run("call_timeout_is_timeout", call_timeout_is_timeout()).await;
+        run(
+            "child_gets_only_explicit_environment",
+            child_gets_only_explicit_environment(),
+        )
+        .await;
+        run("refresh_and_close", refresh_and_close()).await;
+        run("missing_program_is_backend", missing_program_is_backend()).await;
+        run(
+            "invalid_prefix_is_invalid_input",
+            invalid_prefix_is_invalid_input(),
+        )
+        .await;
+    });
+}

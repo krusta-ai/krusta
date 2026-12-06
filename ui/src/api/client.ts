@@ -1,6 +1,6 @@
 // Small fetch client for the Krusta API. The Studio is served by the same server as the
-// API, so requests use relative URLs. The bearer token comes from `?token=` in the URL the
-// CLI opens (then removed from the address bar) or from the settings form.
+// API, so requests use relative URLs. The bearer token comes from `?token=` in the URL
+// (then removed from the address bar) or from the Settings form.
 
 import { parseEnvelope, type StreamEvent } from "../lib/events";
 import { SseParser } from "../lib/sse";

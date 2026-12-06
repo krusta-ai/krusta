@@ -13,8 +13,8 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::api::{
-    Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SandboxDto, SandboxState,
-    SessionExecResponse,
+    Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SDK_COMPAT_VERSION, SandboxDto,
+    SandboxState, SessionExecResponse,
 };
 use crate::config::{DaytonaConfig, ImageSource};
 use crate::shell;
@@ -182,6 +182,10 @@ impl SandboxProvider for DaytonaProvider {
 ///   `runAsync` and polled until Daytona reports its exit code; stdout and stderr then come
 ///   from the command's logs. The session is deleted afterwards.
 /// - `cwd` becomes `cd '<cwd>' && ...`; stdin is `/dev/null`.
+/// - Daytona adds a newline to output that does not end with one. To return the bytes the
+///   command printed, the command line ends by printing one newline on each stream, and
+///   that newline is removed from the logs. A command stopped at its timeout never printed
+///   it, so its partial output may end with a newline Daytona added.
 /// - Output: the command's logs are read in one response of at most
 ///   [`DaytonaConfig::max_response_bytes`]; a command that printed more fails with
 ///   `backend` (cap the output inside the sandbox to get a partial result instead).
@@ -252,13 +256,22 @@ impl DaytonaSandbox {
             .api
             .send_json(
                 self.api
-                    .request(Method::GET, &format!("{command_url}/logs")),
+                    .request(Method::GET, &format!("{command_url}/logs"))
+                    .header("X-Daytona-SDK-Version", SDK_COMPAT_VERSION),
             )
             .await?;
+        // A finished command printed the sentinels (see `shell`); a killed one did not.
+        let (stdout, stderr) = match exit_code {
+            Some(_) => (
+                shell::strip_sentinel(logs.stdout),
+                shell::strip_sentinel(logs.stderr),
+            ),
+            None => (logs.stdout, logs.stderr),
+        };
         Ok(ExecOutput {
             exit_code,
-            stdout: logs.stdout,
-            stderr: logs.stderr,
+            stdout,
+            stderr,
         })
     }
 }

@@ -31,6 +31,8 @@ redis = ["dep:krusta-redis"]
 sqlite = ["dep:krusta-sqlite"]
 cloudflare = ["dep:krusta-cloudflare"]
 daytona = ["dep:krusta-daytona"]
+# Use the tools of MCP servers (stdio and streamable HTTP) as agent tools.
+mcp = ["dep:krusta-mcp"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
 
@@ -41,6 +43,7 @@ studio = ["dep:krusta-studio"]
 krusta-core = { workspace = true, default-features = false }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
+krusta-mcp = { workspace = true, optional = true }
 krusta-macros = { workspace = true, optional = true }
 krusta-memory.workspace = true
 krusta-model-rig = { workspace = true, optional = true }
