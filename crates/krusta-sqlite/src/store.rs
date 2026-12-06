@@ -10,7 +10,7 @@ use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
@@ -269,14 +269,46 @@ fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
 }
 
 /// Serializes a value to the JSON text stored in a column.
+///
+/// A value that cannot be serialized is a bug, not bad input, so the error is
+/// [`ErrorCode::Internal`].
 fn to_json(value: &impl serde::Serialize) -> Result<String> {
-    Ok(serde_json::to_string(value)?)
+    serde_json::to_string(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("cannot serialize value for SQLite: {err}"),
+        )
+        .with_source(err)
+    })
 }
 
-/// Decodes the JSON text of column `what`.
+/// Decodes the JSON text of column `what`. Text that does not decode is corrupt stored
+/// data, so the error is [`ErrorCode::Backend`].
 fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T> {
-    serde_json::from_str(text)
-        .map_err(|err| Error::backend(format!("corrupt {what} in SQLite: {err}")))
+    serde_json::from_str(text).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in SQLite: {err}"),
+        )
+        .with_source(err)
+    })
+}
+
+/// Re-validates an id read back from column `what`. An id that the newtype rejects is
+/// corrupt stored data, so the error is [`ErrorCode::Backend`], not
+/// [`ErrorCode::InvalidInput`].
+fn stored_id<T: TryFrom<String, Error = Error>>(
+    row: &Row<'_>,
+    idx: usize,
+    what: &str,
+) -> Result<T> {
+    T::try_from(get::<String>(row, idx)?).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in SQLite: {err}"),
+        )
+        .with_source(err)
+    })
 }
 
 /// Cursor of `list_threads`: the last thread's `created_at` and id.
@@ -309,8 +341,8 @@ const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
 fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
     let metadata: Map<String, Value> = from_json(&get::<String>(row, 3)?, "thread metadata")?;
     Ok(Thread {
-        id: ThreadId::try_from(get::<String>(row, 0)?)?,
-        resource_id: ResourceId::try_from(get::<String>(row, 1)?)?,
+        id: stored_id::<ThreadId>(row, 0, "thread id")?,
+        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
         created_at: Timestamp(get(row, 4)?),
@@ -620,7 +652,11 @@ mod tests {
     use std::thread::{self, ThreadId};
     use std::time::Duration;
 
-    use super::SqliteStore;
+    use krusta_core::ErrorCode;
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::ResourceId;
+
+    use super::{SqliteStore, backend};
 
     /// Installs the close hook on `store` and returns the receiving end.
     fn watch_close(store: &SqliteStore) -> mpsc::Receiver<ThreadId> {
@@ -660,5 +696,25 @@ mod tests {
         let closed = watch_close(&store);
         drop(store);
         assert_eq!(closed.try_recv().unwrap(), thread::current().id());
+    }
+
+    /// An id written to the database that the id newtype rejects is corrupt stored data:
+    /// `backend`, not `invalid_input`.
+    #[tokio::test]
+    async fn corrupt_stored_ids_are_backend_errors() {
+        let store = SqliteStore::in_memory().unwrap();
+        let thread = Thread::new(ResourceId::try_from("r").unwrap());
+        store.create_thread(&thread).await.unwrap();
+        store
+            .call(|conn| {
+                conn.execute("UPDATE krusta_threads SET resource_id = 'not an id'", [])
+                    .map_err(backend)
+            })
+            .await
+            .unwrap();
+
+        let err = store.get_thread(&thread.id).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
     }
 }

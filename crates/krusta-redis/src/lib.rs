@@ -59,7 +59,9 @@ pub use store::RedisStore;
 pub use redis;
 pub use redis::aio::ConnectionManager;
 
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// Hex digits of the order prefix of sorted-set members written as `<order>:<id>`
 /// (`%016x:` in Lua): thread index members in [`RedisStore`] and ready members in
@@ -73,4 +75,43 @@ const ORDER_DIGITS: usize = 16;
 pub async fn connect(url: &str) -> Result<ConnectionManager> {
     let client = redis::Client::open(url).map_err(Error::backend)?;
     ConnectionManager::new(client).await.map_err(Error::backend)
+}
+
+/// Serializes a value before writing it.
+///
+/// A value that cannot be serialized is a bug, not bad input, so the error is
+/// [`ErrorCode::Internal`], with the `serde_json` error as its source.
+fn encode<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("cannot serialize value for redis: {err}"),
+        )
+        .with_source(err)
+    })
+}
+
+/// Deserializes JSON read back from Redis.
+///
+/// Stored data that does not decode is corrupt or incompatible, so the error is
+/// [`ErrorCode::Backend`], not [`ErrorCode::InvalidInput`], with the `serde_json` error
+/// as its source.
+fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
+    serde_json::from_str(json).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("cannot decode value stored in redis: {err}"),
+        )
+        .with_source(err)
+    })
+}
+
+/// Turns the error of re-validating a value read back from Redis (such as an id) into
+/// [`ErrorCode::Backend`], keeping the original error as its source.
+fn corrupt(err: Error) -> Error {
+    Error::new(
+        ErrorCode::Backend,
+        format!("invalid value stored in redis: {err}"),
+    )
+    .with_source(err)
 }

@@ -333,3 +333,73 @@ async fn corrupt_thread_can_be_deleted() {
     assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
     redis.cleanup().await;
 }
+
+/// Corrupt data written straight into Redis is reported as `backend`, not as
+/// `invalid_input`: the caller's input was fine, the stored data is not.
+#[tokio::test]
+async fn corrupt_stored_data_is_a_backend_error() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::ResourceId;
+    use krusta_core::page::PageRequest;
+
+    let Some(redis) = TestRedis::connect("corrupt-data").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let queue = RedisQueue::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let mut conn = redis.conn.clone();
+    let set = |key: String, value: &str| {
+        let mut cmd = krusta_redis::redis::cmd("SET");
+        cmd.arg(key).arg(value);
+        cmd
+    };
+
+    let thread = Thread::new(ResourceId::try_from("user").unwrap());
+    store.create_thread(&thread).await.unwrap();
+    let () = set(format!("{prefix}thread:{}", thread.id), "{not json")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let err = store.get_thread(&thread.id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
+    let err = store
+        .list_threads(&thread.resource_id, &PageRequest::first(10))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+
+    let run = RunId::generate();
+    let () = set(format!("{prefix}run:{run}"), r#"{"id": 42}"#)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let err = store.get_run(&run).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+
+    // A ready member whose id is not a valid job id.
+    let () = krusta_redis::redis::cmd("ZADD")
+        .arg(format!("{prefix}queue:q:ready"))
+        .arg(0)
+        .arg("0000000000000000:not a job id")
+        .query_async(&mut conn)
+        .await
+        .map(|_: i64| ())
+        .unwrap();
+    let () = krusta_redis::redis::cmd("HSET")
+        .arg(format!("{prefix}queue:q:jobs"))
+        .arg("not a job id")
+        .arg(r#"{"payload":null,"enqueued_at":0}"#)
+        .query_async(&mut conn)
+        .await
+        .map(|_: i64| ())
+        .unwrap();
+    let err = queue
+        .reserve("q", Duration::from_secs(30))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
+    redis.cleanup().await;
+}
