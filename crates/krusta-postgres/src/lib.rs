@@ -133,7 +133,8 @@ pub mod schema {
     /// Keys every store table by tenant and adds `krusta_resources` (store version 4,
     /// RFC 0011). Existing rows move to the tenant recorded in their owner, or `default`.
     pub const STORE_TENANT: &str = include_str!("sql/store_0004_tenant.sql");
-    /// Adds the `krusta_run_claims` table, the run claims of RFC 0012 (store version 5).
+    /// Adds the `krusta_run_claims` and `krusta_leases` tables, the run claims and named
+    /// leases of RFC 0012 (store version 5).
     pub const STORE_RUN_CLAIMS: &str = include_str!("sql/store_0005_run_claims.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
