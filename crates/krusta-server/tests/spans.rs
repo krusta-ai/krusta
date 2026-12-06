@@ -2,7 +2,6 @@
 //! app exporting traces sees the run's work nested under its request.
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
     reason = "tests fail loudly on errors"
 )]
@@ -46,7 +45,7 @@ struct Step(String);
 impl Visit for Step {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "step" {
-            self.0 = value.to_owned();
+            value.clone_into(&mut self.0);
         }
     }
 
