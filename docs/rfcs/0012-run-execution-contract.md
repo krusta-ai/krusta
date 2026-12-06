@@ -28,8 +28,8 @@ agent that runs it.
   task, a connection or a slot. A wait may have a deadline, stored with it and fired by a
   queue job, with an action on timeout.
 - **Every run records the agent version that started it** (`AgentVersion`).
-- **Flow control has keys.** Limits on concurrency, requests and tokens are set per tenant,
-  project, provider key, agent and tool, and are checked before each call.
+- **Flow control has keys.** Limits on concurrency, requests and tokens are set per
+  tenant, project, provider key, agent and tool, and are checked before each call.
 
 Krusta runs this contract with its own engine. Adapters for external durable engines come
 after 0.1 (#162) and must keep the same contract.
@@ -93,31 +93,32 @@ A run alternates between **code** (the agent loop, a workflow step body) and **e
    written (`begin_step`), never earlier, so a call that is rejected before it runs leaves
    no gap. The calls of one step that passed the pipeline (steps 1 to 5 below) get
    consecutive numbers in call order, before any of them starts, so the numbering does not
-   depend on which call finishes first. An approval wait is recorded before the calls of
-   its step: `Wait { tool_approval }` at `n`, then every call of the step that will run,
-   those that needed no approval included, from `n + 1` in call order.
+   depend on which call finishes first. Approval waits are recorded before the calls of
+   their step: every call of the step that will run, those that needed no approval
+   included, is numbered after the step's last `Wait { tool_approval }`, in call order.
 
 Code between effects may differ between attempts: it is not replayed, only re-run. This is
-the opposite of deterministic replay, where the whole function is re-executed and must take
-the same path. It fits agents because the model's answer is itself a journaled effect: on
-replay, the same recorded answer drives the same tool calls.
+the opposite of deterministic replay, where the whole function is re-executed and must
+take the same path. It fits agents because the model's answer is itself a journaled
+effect: on replay, the same recorded answer drives the same tool calls.
 
 Replay does not run the pipeline again for a call that has a record: it uses the final
-arguments stored in the record, so a policy changed by a deploy cannot turn a run in flight
-into a mismatch. The decisions of a step's pipeline (which calls run, with which arguments,
-which wait for approval) are written to a checkpoint before its first `begin_step`, so a
-resume in the middle of a step reuses them instead of asking the policies again. The
-engine checks that a replayed effect is the one it recorded:
+arguments stored in the record, so a policy changed by a deploy cannot turn a run in
+flight into a mismatch. The decisions of a step's pipeline (which calls run, with which
+arguments, which wait for approval) are written to a checkpoint before its first
+`begin_step`, so a resume in the middle of a step reuses them instead of asking the
+policies again. The engine checks that a replayed effect is the one it recorded:
 
 - a tool call has the same `call_id`, tool name and `ArgumentsHash` of the final
   arguments;
-- a model call is a model call (the model id may change with a deploy and is not compared);
+- a model call is a model call (the model id may change with a deploy and is not
+  compared);
 - a wait has the same `WaitKind` variant.
 
 A mismatch means the code changed which effects a step makes after it already ran. The run
-fails with `conflict`, and the error names the `seq`: the stored journal conflicts with the
-current code, which is neither the caller's input nor a bug in Krusta (rule 31). The engine
-never runs a different call under a recorded `seq`.
+fails with `conflict`, and the error names the `seq`: the stored journal conflicts with
+the current code, which is neither the caller's input nor a bug in Krusta (rule 31). The
+engine never runs a different call under a recorded `seq`.
 
 ### The journal (`krusta_core::journal`)
 
@@ -180,8 +181,8 @@ pub enum StepState {
 }
 
 /// `sha256:<64 hex>` of the arguments in RFC 8785 canonical JSON. Built from a value with
-/// `ArgumentsHash::of(&Value)`; deserialization checks the format, and a bad value read from
-/// storage is `backend`. `AgentVersion` follows the same rules.
+/// `ArgumentsHash::of(&Value)`; deserialization checks the format, and a bad value read
+/// from storage is `backend`. `AgentVersion` follows the same rules.
 pub struct ArgumentsHash(String);
 
 /// A value stored inline or, above the size threshold, in the tenant's `BlobStore`.
@@ -245,15 +246,15 @@ pub trait RunStore: Send + Sync {
   `retry_step`, and only one `retry_step` per attempt succeeds.
 - Deleting a run deletes its journal. Retention of finished journals follows the run's
   retention (#387).
-- `Run` gains `usage_through_seq: Option<u64>`: the highest `seq` such that every record at
-  or below it is finished. `Run.usage` holds exactly the usage of those records; a record
-  that finishes out of order is added when the finished prefix reaches it. On resume the
-  engine recomputes the usage above `usage_through_seq` from the records, so a crash
-  between writing the step and writing the run (backends without transactions write the
-  step first) neither loses nor doubles recorded usage. `finish_step` calls of one run are
-  serialized by the worker that holds its lease, so two parallel finishes never overwrite
-  each other's run update.
-  The conformance suite kills a worker between the two writes.
+- `Run` gains `usage_through_seq: Option<u64>`: the highest `seq` such that every record
+  at or below it is finished. `Run.usage` holds exactly the usage of those records; a
+  record that finishes out of order is added when the finished prefix reaches it. On
+  resume the engine recomputes the usage above `usage_through_seq` from the records, so a
+  crash between writing the step and writing the run (backends without transactions write
+  the step first) neither loses nor doubles recorded usage. `finish_step` calls of one run
+  are serialized by the worker that holds its lease, so two parallel finishes never
+  overwrite each other's run update. The conformance suite kills a worker between the two
+  writes.
 - A separate `JournalStore`, for an app that wants the journal on another backend, is a
   possible later split through storage routing (#386). It is not part of this RFC.
 
@@ -321,35 +322,37 @@ pub struct ToolContext {
 
 `ToolSpec` is not `#[non_exhaustive]` today, so the types PR first gives it a constructor
 and makes it `#[non_exhaustive]`, then adds `effect`. `#[tool]` and `TypedTool` gain
-`EFFECT` (default `NonIdempotent`), and
-`AgentBuilder::tool_effect(name, effect)` sets it for tools the agent does not own. MCP
-tools are `non_idempotent`: MCP's `readOnlyHint` and `idempotentHint` come from the
-server and are untrusted, so they count only for a server the app marks as trusted.
+`EFFECT` (default `NonIdempotent`), and `AgentBuilder::tool_effect(name, effect)` sets it
+for tools the agent does not own. MCP tools are `non_idempotent`: MCP's `readOnlyHint` and
+`idempotentHint` come from the server and are untrusted, so they count only for a server
+the app marks as trusted.
 
 | Record on resume | `read_only` | `idempotent` | `non_idempotent` |
 |---|---|---|---|
 | `completed` or `failed` | Stored outcome | Stored outcome | Stored outcome |
 | `started` (the worker died or lost its lease mid-call) | `retry_step`, run again | `retry_step`, run again with the same `EffectKey` | Not run. The run pauses with `RunPause::UncertainEffect`; a person decides |
 
-The pause is entered only after the previous worker's lease has expired, and a worker whose
-lease renewal fails aborts its calls in flight, so a person never answers `NotHappened`
-while the effect may still be running.
+The pause is entered only after the previous worker's lease has expired, and a worker that
+cannot renew its lease before it expires, by its own clock with a margin, aborts its calls
+in flight. A person therefore never answers `NotHappened` while a worker may still be
+running the call. A request the remote side already received cannot be taken back, which
+is why the answer is a person's.
 
-A `cancelled` record belongs to a cancelled run, which is terminal and never resumes. A tool
-that runs out of time is `failed` with `timeout`, not `cancelled`.
+A `cancelled` record belongs to a cancelled run, which is terminal and never resumes. A
+tool that runs out of time is `failed` with `timeout`, not `cancelled`.
 
 The pause is on the run, not a journal record, so it takes no `seq` (a crash decides
 whether it happens, and a replay would not see it again). A person answers with an
 `UncertainEffectResolution` (it needs the same permission as approving a tool call, RFC
 0011 `Action::Approve`, because `Happened` puts text in front of the model), which is
-applied to the `started` record the pause names and written to the
-audit log (RFC 0011):
+applied to the `started` record the pause names and written to the audit log (RFC 0011):
 
 ```rust
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum UncertainEffectResolution {
-    /// It happened: `finish_step` records `completed` with this output, which the model sees.
+    /// It happened: `finish_step` records `completed` with this output, which the model
+    /// sees.
     Happened { output: Value },
     /// It did not happen: `retry_step`, then run it again with the same `EffectKey`.
     NotHappened,
@@ -378,25 +381,27 @@ RFC 0004:
    result. No person is ever asked to approve a call that fails here.
 3. **Policy.** The `ToolPolicy` chain (below).
 4. **Approval**, when the chain said `ask`: the run suspends with the existing
-   `ToolApprovalRequest`, whose `PendingToolCall` gains the optional `reason` of the `Ask`.
-5. **Before hooks** (#347). They may reject the call; they never change its arguments
-   (a change of arguments is a policy's `Rewrite`, so it is checked).
+   `ToolApprovalRequest`, whose `PendingToolCall` gains the optional `reason` of the
+   `Ask`.
+5. **Before hooks** (#347). They may reject the call; they never change its arguments (a
+   change of arguments is a policy's `Rewrite`, so it is checked).
 6. **Journal** `begin_step` with the final arguments, then **run** the tool, then
    `finish_step`.
 7. **After hooks** (#347), which may shape the result for the model and for the UI (#348).
 
 Error results from steps 1 and 2 count against `AgentBuilder::max_invalid_tool_calls`
-(default 3 per run, kept in the checkpoint). Past it the run fails with `model`, so a model
-that never produces valid arguments does not loop until `max_steps`. The assistant message
-and its error result stay in the history, so the transcript remains valid for the next
-turn. A call rejected in steps 1 to 5 gets no journal record and no `seq`.
+(default 3 per run, kept in the checkpoint). Past it the run fails with `model`, so a
+model that never produces valid arguments does not loop until `max_steps`. The assistant
+message and its error result stay in the history, so the transcript remains valid for the
+next turn. A call rejected in steps 1 to 5 gets no journal record and no `seq`.
 
 ```rust
 /// Decides whether a tool call may run. Checked by code, never by the model.
 #[async_trait]
 pub trait ToolPolicy: Send + Sync {
     /// Called after the arguments were parsed and validated.
-    async fn check(&self, call: &ProposedCall<'_>, ctx: &PolicyContext) -> Result<ToolDecision>;
+    async fn check(&self, call: &ProposedCall<'_>, ctx: &PolicyContext)
+        -> Result<ToolDecision>;
 }
 
 /// A call the model asked for, before it is allowed.
@@ -450,12 +455,12 @@ The chain:
 The default chain has one policy that reproduces today's behaviour:
 `ToolSpec::requires_approval` gives `Ask`, everything else `Allow`. RFC 0010's `Policy`
 becomes a `ToolPolicy` (its `check(&ToolRisk)` maps to `Allow`, `Ask` or `Deny`), and its
-protected actions keep needing a person whatever the other policies say. RFC 0004's private
-`CallDecision` stays private; only its input changes.
+protected actions keep needing a person whatever the other policies say. RFC 0004's
+private `CallDecision` stays private; only its input changes.
 
-Inside the engine, an allowed call is a separate type that only the pipeline can build, and
-only that type can run a tool. Skipping the policy is then a compile error, not a review
-finding.
+Inside the engine, an allowed call is a separate type that only the pipeline can build,
+and only that type can run a tool. Skipping the policy is then a compile error, not a
+review finding.
 
 A policy for repeated calls ships with the agent: the same tool with the same
 `ArgumentsHash` more than `n` times in a run is denied, with a reason that tells the model
@@ -578,27 +583,26 @@ pub enum ResumeVersion {
 ```
 
 `AgentBuilder::resume_version` sets it. Versioned agent definitions stored as data, with
-gradual rollout per tenant, build on `AgentVersion` later (#450, #452); they are not part of
-this RFC.
+gradual rollout per tenant, build on `AgentVersion` later (#450, #452); they are not part
+of this RFC.
 
 ### Events and cancellation
 
-RFC 0006 already numbers events with `seq`, resumes with `Last-Event-ID` and cancels on the
-server. This RFC adds:
+RFC 0006 already numbers events with `seq`, resumes with `Last-Event-ID` and cancels on
+the server. This RFC adds:
 
 - **Durable events** (Phase 4). The event log is written through `RunStore`
   (`append_events`, `list_events(tenant, run, after)`), so any server resumes any run's
   stream, and several clients follow the same run. RFC 0006 planned multi-instance resume
-  over a pub/sub backend (#122); with events in `RunStore`, resume no longer depends on it,
-  and pub/sub only speeds up live delivery between servers.
+  over a pub/sub backend (#122); with events in `RunStore`, resume no longer depends on
+  it, and pub/sub only speeds up live delivery between servers.
 - **Steps are visible.** `StepStarted { step_seq, kind }` comes before the events an
   effect produces, so a client knows which deltas and tool events belong to which journal
   step. `step_seq` is the journal's number; the envelope's `seq` stays the event's number.
 - **Retracted output.** When any step is attempted again after a crash (a model call, or a
   `read_only` or `idempotent` tool), the events of the failed attempt were already sent.
-  The engine emits `StepRetracted { step_seq }`
-  before the new attempt, and clients drop what they showed since the matching
-  `StepStarted`.
+  The engine emits `StepRetracted { step_seq }` before the new attempt, and clients drop
+  what they showed since the matching `StepStarted`.
 - **Version change.** `AgentVersionChanged { from, to }` when a run resumes on another
   version.
 - **Disconnect is not cancel.** Closing the stream only detaches the client. Only `POST
@@ -717,18 +721,18 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
 - **Before every model call** the engine acquires a permit for the tenant, the project,
   the provider key and the agent: tokens are estimated as the prompt's tokens plus the
   request's `max_tokens`, and settled with the real usage after the call. The budget tree
-  (RFC 0010 `Budget` per run, RFC 0011 limits per project and tenant) is checked at the same
-  point, with the projected spend, so a call that would cross a budget does not start
+  (RFC 0010 `Budget` per run, RFC 0011 limits per project and tenant) is checked at the
+  same point, with the projected spend, so a call that would cross a budget does not start
   (#374). The run then pauses for a person (the factory's `escalation`) or fails with
   `budget_exceeded` (RFC 0010), as configured.
 - **Before a step's tool calls** the same for each tool's key, after the pipeline allowed
-  them and any approval wait was answered, and before the first `ToolCall` `begin_step`:
-  all permits of the step or none, so a step never pauses with calls recorded as `started`
-  that did not run.
+  them, any approval wait was answered and the before hooks passed, and before the first
+  `ToolCall` `begin_step`: all permits of the step or none, so a step never pauses with
+  calls recorded as `started` that did not run.
 - A concurrency slot is held by a run segment (from start or resume to suspension or end),
   so a suspended run holds none.
-- When a limit is reached the run waits up to `AgentBuilder::rate_limit_wait` (default
-  30 s) for a permit, then pauses until `retry_after`. A run never spins on a full bucket.
+- When a limit is reached the run waits up to `AgentBuilder::rate_limit_wait` (default 30
+  s) for a permit, then pauses until `retry_after`. A run never spins on a full bucket.
 - **Pauses are not journal records.** Whether a limit is reached, or whether a worker
   crashed mid-call, depends on load and luck, not on the run's code, so a pause must not
   take a `seq` that a replay would not see again. The run's status becomes `suspended`
@@ -737,12 +741,14 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
   of the run is `started`, except uncertain ones. A step's `read_only` and `idempotent`
   records are retried and finished first; its uncertain `non_idempotent` records are then
   resolved one at a time, in `seq` order, each with its own pause, while the others stay
-  `started`.
+  `started`. Each resolution, a `NotHappened` re-run included, finishes before the next
+  pause. After `FailRun`, the remaining uncertain records are written as `cancelled`.
 - On the server, a paused run has a `Suspension` whose `reason` is the pause's `type` and
-  whose `payload` is the `RunPause`. Resuming a `rate_limited` run is `conflict` (it wakes up
-  by itself); a `budget_exceeded` run resumes with a new `Budget` (RFC 0010 `RaiseBudget`)
-  or is cancelled, and may have a timeout after which it fails with `budget_exceeded`; an
-  `uncertain_effect` run resumes with an `UncertainEffectResolution`.
+  whose `payload` is the `RunPause`. Resuming a `rate_limited` run is `conflict` (it wakes
+  up by itself); a `budget_exceeded` run resumes with a new `Budget` (RFC 0010
+  `RaiseBudget`) or is cancelled, and may have a timeout after which it fails with
+  `budget_exceeded`; an `uncertain_effect` run resumes with an
+  `UncertainEffectResolution`.
 
 ```rust
 pub struct Run {
@@ -763,8 +769,8 @@ pub enum RunPause {
 }
 ```
 
-- A provider's `429` and its rate-limit headers update the bucket with `observe` before the
-  retry, so the next calls wait instead of failing the same way.
+- A provider's `429` and its rate-limit headers update the bucket with `observe` before
+  the retry, so the next calls wait instead of failing the same way.
 - `RateLimiter` is a connector trait (RFC 0003) with an in-memory backend (one process)
   and shared backends (Redis, Postgres) in Phase 4, each with the conformance suite,
   including a slot that comes back after its permit expires.
@@ -800,8 +806,8 @@ pub enum MediaSource {
 ```
 
 - The engine stores a blob when it writes media in a message (`MediaSource`) or a journal
-  `Payload` above a threshold (default 256 KiB), and keeps the reference. Keys are
-  built by `krusta-core` under the owning record, `threads/<thread_id>/...` or
+  `Payload` above a threshold (default 256 KiB), and keeps the reference. Keys are built
+  by `krusta-core` under the owning record, `threads/<thread_id>/...` or
   `runs/<run_id>/...`, so deleting a thread or a run deletes its prefix.
 - In 0.1, `MediaSource::Blob` and `Payload::Blob` are written only by the server. A client
   request that contains a blob reference is `invalid_input`; an upload route that hands
@@ -828,12 +834,12 @@ Order of PRs, each small and with a test that fails without it:
    the journal types, `ArgumentsHash`, `Payload`, `BlobRef`, `WaitKind`, `WaitPolicy`,
    `ToolPolicy`, `PolicyContext`, `ToolDecision`, `AgentVersion`, `RateKey`, `SecretRef`,
    `FlowLimit`, `RunPause`, `UncertainEffectResolution`, `SignalName`, `BlobKey`, the new
-   fields and events, and the `policy_denied` and
-   `budget_exceeded` error codes of RFC 0010. Run `cargo xtask schema`.
+   fields and events, and the `policy_denied` and `budget_exceeded` error codes of RFC
+   0010. Run `cargo xtask schema`.
 4. Phase 4, after the run lease (#453): the journal in `RunStore` with the conformance
    suite (same `seq` twice, a stale fence, a record in another tenant, a worker killed
-   between `begin_step` and `finish_step` and between the step and the run), the
-   in-memory backend, then one PR per backend.
+   between `begin_step` and `finish_step` and between the step and the run), the in-memory
+   backend, then one PR per backend.
 5. Phase 4: the pipeline in `krusta-agent` with the default policy, then #347, #373 and
    #374 on top of it; durable waits; durable events; the `RateLimiter` backends.
 6. Phase 3: replay of a recorded run as an eval case, with tools served from the journal
@@ -845,17 +851,16 @@ Order of PRs, each small and with a test that fails without it:
 - **Deterministic replay of the whole function.** The engine re-executes the code from the
   start and must see the same sequence of effects. Rejected: agent code, prompts and tool
   lists change with every deploy, so every deploy would break running runs or force
-  version branches in the code. Journaled effects need the same records without that
-  rule.
+  version branches in the code. Journaled effects need the same records without that rule.
 - **A separate `JournalStore` trait.** Rejected for now: writing a step and the run in two
   stores loses the single transaction, and every backend would implement one more trait.
   Storage routing (#386) can split it later without changing the records.
-- **One checkpoint per turn.** Rejected: a crash after three tool calls of a turn would run
-  them again. **One per model token or delta**: rejected, it multiplies writes with no
+- **One checkpoint per turn.** Rejected: a crash after three tool calls of a turn would
+  run them again. **One per model token or delta**: rejected, it multiplies writes with no
   gain, since deltas are not effects.
-- **Idempotency as the tool's problem only.** Rejected: every tool author would rebuild the
-  same key and the same "did it happen" logic, and an `EffectKey` that is stable per step
-  is something only the engine can give.
+- **Idempotency as the tool's problem only.** Rejected: every tool author would rebuild
+  the same key and the same "did it happen" logic, and an `EffectKey` that is stable per
+  step is something only the engine can give.
 - **Limits checked after the call.** Rejected: it reports an overrun instead of preventing
   it, which is the failure mode of runaway loops.
 - **An external durable engine as the only engine.** Rejected before 0.1: it adds a server
@@ -864,15 +869,15 @@ Order of PRs, each small and with a test that fails without it:
 
 ## Open questions
 
-- **Provider data in messages.** Some providers return fields that must be sent back on the
-  next turn (reasoning items, signatures on tool calls). Should `ContentPart` carry an
+- **Provider data in messages.** Some providers return fields that must be sent back on
+  the next turn (reasoning items, signatures on tool calls). Should `ContentPart` carry an
   opaque `provider_metadata`, or should the model adapter keep it beside the message?
 - **Large text in messages.** `MediaSource::Blob` covers media; long text parts and tool
   outputs inside messages have no blob form yet. A `ContentPart` variant, or only the
   journal's `Payload`?
-- **Trusted MCP servers.** With every MCP tool `non_idempotent` by default, a crash mid-call
-  waits for a person. Is trusting annotations per server enough, or is a per-tool override
-  needed?
+- **Trusted MCP servers.** With every MCP tool `non_idempotent` by default, a crash
+  mid-call waits for a person. Is trusting annotations per server enough, or is a per-tool
+  override needed?
 - **Estimating tokens before the call** needs a tokenizer per provider, or a rough
   estimate settled afterwards. How rough may it be before a tenant's limit becomes unfair?
 - **`ResumeVersion::Pinned` routing.** A pinned run waits for a worker with its version.
