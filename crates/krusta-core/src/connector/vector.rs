@@ -106,7 +106,9 @@ pub struct VectorMatch {
 ///   direction); for [`DistanceMetric::DotProduct`] the dot product; for
 ///   [`DistanceMetric::Euclidean`] the negated distance.
 /// - [`Filter`]s compare metadata values with JSON equality. Strings, booleans and `null`
-///   compare the same on every backend. Numbers may follow the backend's native JSON
+///   compare the same on every backend that accepts them; a backend that cannot express a
+///   value (Cloudflare Vectorize rejects `null` and strings over 64 bytes) fails with
+///   `unsupported`. Numbers may follow the backend's native JSON
 ///   equality: Postgres `jsonb` compares them by value (`1` equals `1.0`), while the
 ///   in-memory backend compares [`serde_json::Value`]s (`1` differs from `1.0`). Store a
 ///   number always in the same form (all integers or all floats) to get the same results

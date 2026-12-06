@@ -61,8 +61,8 @@ pub trait SandboxProvider: Send + Sync {
 /// - A command still running after `timeout` is killed and returns `exit_code: None`.
 /// - A command killed by a signal *inside* the sandbox should return `exit_code: None`.
 ///   Allowed variation: a backend that only sees the exit status of a shell (Daytona) may
-///   return what the shell reports, `128 + signal`, and says so in its docs. Callers that
-///   need to tell a signal from a normal exit must not rely on either form.
+///   return what the shell reports, `128 + signal`, and says so in its docs. Callers must
+///   accept both `None` and `128 + signal` for a command killed by a signal.
 /// - `write_file` creates parent directories; `read_file` of a missing file fails with
 ///   `not_found`.
 /// - `destroy` is idempotent.
