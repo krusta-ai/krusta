@@ -542,4 +542,8 @@ async fn invalid_sandbox_id_from_daytona_is_a_backend_error() {
         panic!("an invalid sandbox id was accepted");
     };
     assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "the validation error is kept"
+    );
 }

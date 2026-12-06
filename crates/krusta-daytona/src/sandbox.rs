@@ -127,7 +127,7 @@ impl DaytonaProvider {
         let id = SandboxId::try_from(created.id.as_str()).map_err(|err| {
             Error::new(
                 ErrorCode::Backend,
-                format!("Daytona returned an invalid sandbox id `{}`", created.id),
+                format!("Daytona returned an invalid sandbox id {:?}", created.id),
             )
             .with_source(err)
         })?;
