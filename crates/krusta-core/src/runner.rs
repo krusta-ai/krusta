@@ -129,9 +129,8 @@ impl RequestContext {
 /// The stored shape of a [`RequestContext`]. Earlier releases stored `user_id` and
 /// `tenant_id` strings instead of `caller`; a `user_id` alone reads as a user in the local
 /// scope, and a `tenant_id` fails (RFC 0011, "Breaking changes").
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
-#[derive(Default)]
 struct RequestContextRepr {
     caller: Option<Caller>,
     values: Map<String, Value>,

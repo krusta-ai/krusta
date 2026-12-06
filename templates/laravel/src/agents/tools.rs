@@ -42,8 +42,8 @@ pub async fn send_feedback(ctx: &ToolContext, input: Feedback) -> krusta::Result
         .caller
         .principal
         .as_ref()
-        .and_then(|p| p.key())
-        .map(String::from);
+        .and_then(|p| p.user_id())
+        .map(ToString::to_string);
     let tenant = ctx.request.caller.scope.tenant_id.as_str();
     tracing::info!(
         run_id = %ctx.run_id,

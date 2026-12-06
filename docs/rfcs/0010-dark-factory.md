@@ -1195,8 +1195,8 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors.
 - **Who can approve.** "A person with write access" is checked against the forge. Does
   Krusta keep its own RBAC and how do the two combine? Leaning: the forge check is always
   required; a Krusta role, if one comes, can only narrow it, never replace it.
-- **Owner scope of tasks and approvals.** Runs and threads carry an `Owner` (user and
-  tenant, RFC 0006). `FactoryTask` and `Approval` will follow the same owner scope and any
+- **Owner scope of tasks and approvals.** Runs and threads carry a tenant and an owner
+  `Principal` (RFC 0006, RFC 0011). `FactoryTask` and `Approval` will follow the same owner scope and any
   later storage scoping; the fields are additive and are left out of this RFC until that
   scoping is decided.
 - **Path checks on `Sandbox`.** `ExecRequest::cwd` is a plain `String` today. Should

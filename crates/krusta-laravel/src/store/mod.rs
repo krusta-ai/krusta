@@ -3,7 +3,9 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant,
+};
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
@@ -197,8 +199,8 @@ fn thread_from_row(row: &AnyRow) -> Result<Thread> {
     let Json(metadata): Json<Map<String, serde_json::Value>> = get(row, 3)?;
     Ok(Thread {
         id: ThreadId::try_from(get::<String>(row, 0)?).map_err(|e| corrupt("thread id", e))?,
-        // No tenant column until the backend keys by tenant (RFC 0011): a thread of
-        // another tenant reads back in `default`, where its tenant's callers do not own it.
+        // No tenant column until the backend keys by tenant (RFC 0011); `create_thread`
+        // stores threads of `default` only.
         tenant_id: TenantId::local(),
         resource_id: ResourceId::try_from(get::<String>(row, 1)?)
             .map_err(|e| corrupt("resource id", e))?,
@@ -226,6 +228,7 @@ struct MessageRow<'a> {
 #[async_trait]
 impl ThreadStore for LaravelStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        ensure_local_tenant(&thread.tenant_id, "LaravelStore")?;
         let conn = &self.connection;
         let (id, resource_id) = (thread.id.as_str(), thread.resource_id.as_str());
         let title = thread.title.as_deref();

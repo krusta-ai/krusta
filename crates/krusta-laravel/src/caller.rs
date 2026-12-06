@@ -32,8 +32,9 @@ pub trait KrustaUser: Authenticatable {
 ///
 /// # Errors
 ///
-/// - `invalid_input` when `U::KIND` is not `[a-z][a-z0-9_]*`, or the id is neither a
-///   string nor a number.
+/// - `invalid_input` when `U::KIND` is not `[a-z][a-z0-9_]*`, the id is neither a
+///   string nor a number, or `<KIND>:<id>` is not a valid `UserId` (for example longer
+///   than 256 characters).
 /// - `backend` when Laravel fails to resolve the user (for example, the database is down).
 pub async fn caller<U: KrustaUser>(auth: &Auth<U>) -> Result<Option<RequestContext>> {
     let id = auth.id().await.map_err(Error::backend)?;

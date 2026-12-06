@@ -355,7 +355,7 @@
           "type": "null"
         }
       ],
-      "description": "Who started the run: the subject of the caller's principal, `None` when\nauthentication was off. Reads the owner object of earlier releases too."
+      "description": "Who started the run: the subject of the caller's principal; absent when\nauthentication was off."
     },
     "resource_id": {
       "anyOf": [

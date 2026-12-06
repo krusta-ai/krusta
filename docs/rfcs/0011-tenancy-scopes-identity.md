@@ -247,8 +247,10 @@ operator sees, never silently dropped); `{tenant_id}` alone becomes `owner: None
 tenant; `{user_id, tenant_id}` becomes `User` in that tenant. Until a backend's migration
 has moved its rows (order of work, step 4), `{user_id}` reads as `User` as it is, and an
 owner or a stored `RequestContext` that names a tenant fails with `backend`, so nothing
-lands silently in `default`. A thread read from a backend without a tenant column reads
-in `default`, where callers of other tenants do not own it.
+lands silently in `default`. A backend without a tenant column yet answers
+`create_thread` of any tenant but `default` with `unsupported`
+(`connector::ensure_local_tenant`), and the server, single-tenant until `TenancyMode`,
+answers a caller of another tenant with `unauthorized`.
 
 ### Threads, subthreads and runs (`krusta_core::connector::store`, `krusta_core::run`)
 

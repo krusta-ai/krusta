@@ -606,8 +606,8 @@ export interface components {
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /**
-             * @description Who started the run: the subject of the caller's principal, `None` when
-             *     authentication was off. Reads the owner object of earlier releases too.
+             * @description Who started the run: the subject of the caller's principal; absent when
+             *     authentication was off.
              */
             owner?: components["schemas"]["Principal"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
@@ -779,8 +779,8 @@ export interface components {
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /**
-             * @description Who started the run: the subject of the caller's principal, `None` when
-             *     authentication was off. Reads the owner object of earlier releases too.
+             * @description Who started the run: the subject of the caller's principal; absent when
+             *     authentication was off.
              */
             owner?: components["schemas"]["$defs-Principal"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
@@ -872,8 +872,8 @@ export interface components {
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /**
-             * @description Who started the run: the subject of the caller's principal, `None` when
-             *     authentication was off. Reads the owner object of earlier releases too.
+             * @description Who started the run: the subject of the caller's principal; absent when
+             *     authentication was off.
              */
             owner?: components["schemas"]["Run.schema_$defs-Principal"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
@@ -951,9 +951,9 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * @description Who created the thread: the subject of the caller's principal, `None` when
+             * @description Who created the thread: the subject of the caller's principal; absent when
              *     authentication was off. Stored and returned as is; servers show a thread only to
-             *     its owner. Reads the owner object of earlier releases too.
+             *     its owner.
              */
             owner?: components["schemas"]["Thread.schema_$defs-Principal"] | null;
             /**

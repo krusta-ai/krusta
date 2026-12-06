@@ -65,7 +65,7 @@ async fn latest_thread(
         let mine = page
             .items
             .into_iter()
-            .find(|thread| thread.owner.is_some() && context.caller.owns(thread.owner.as_ref()));
+            .find(|thread| thread.owner.is_some() && context.caller.owns(&thread.tenant_id, thread.owner.as_ref()));
         match (mine, page.next_cursor) {
             (Some(thread), _) => return Ok(Some(thread)),
             (None, Some(cursor)) => request.cursor = Some(cursor),

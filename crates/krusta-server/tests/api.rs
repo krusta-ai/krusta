@@ -1048,6 +1048,29 @@ async fn an_authenticated_context_without_a_principal_is_rejected() {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// The server is single-tenant (RFC 0006, `TenancyMode::Single`): a caller that an
+/// authenticator puts in another tenant is rejected, never served from `default`.
+#[tokio::test]
+async fn a_caller_of_another_tenant_is_rejected() {
+    struct Acme;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for Acme {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            let ana = Principal::User {
+                user_id: krusta_core::id::UserId::from_static("ana"),
+            };
+            let scope = krusta_core::scope::Scope::tenant("acme".try_into()?);
+            Ok(RequestContext::new(krusta_core::principal::Caller::new(
+                Some(ana),
+                scope,
+            )))
+        }
+    }
+    let server = Server::builder().auth(Arc::new(Acme)).build().unwrap();
+    let res = send(&server.router(), request(Method::GET, "/v1/agents", None)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// Issue #35: a custom route reaches an agent through the shared state, behind auth.
 #[tokio::test]
 async fn custom_routes_reach_agents_and_require_auth() {

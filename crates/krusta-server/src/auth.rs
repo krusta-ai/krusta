@@ -8,7 +8,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use krusta_core::id::UserId;
+use krusta_core::id::{TenantId, UserId};
 use krusta_core::runner::RequestContext;
 use krusta_core::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,8 @@ use crate::error::ApiError;
 ///
 /// Return `Ok(context)` to let the request in, or an error with code `unauthorized` to
 /// answer `401`. A context without a principal (`context.caller.principal` is `None`) is
-/// also answered `401`. Any other error code is answered with its own status.
+/// also answered `401`, and so is one in any tenant but `default`: the server is
+/// single-tenant until `TenancyMode` (RFC 0006). Any other error code is answered with its own status.
 ///
 /// The server calls [`authenticate_parts`](Self::authenticate_parts), which by default
 /// calls [`authenticate`](Self::authenticate) with the headers. Override it to read
@@ -213,6 +214,15 @@ pub(crate) async fn require_auth(
             Ok(context) if context.caller.principal.is_none() => {
                 return ApiError(Error::unauthorized("the authenticator named no caller"))
                     .into_response();
+            }
+            // Single-tenant mode, the only one until `TenancyMode` (RFC 0006, "Ownership"):
+            // a caller of another tenant fails loudly instead of reaching stores that keep
+            // only `default`.
+            Ok(context) if context.caller.scope.tenant_id != TenantId::local() => {
+                return ApiError(Error::unauthorized(
+                    "this server serves the `default` tenant only",
+                ))
+                .into_response();
             }
             Ok(context) => context,
             Err(err) => return ApiError(err).into_response(),

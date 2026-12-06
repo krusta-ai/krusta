@@ -161,8 +161,9 @@ pub struct Run {
     /// The tenant the run lives in; records of earlier releases read as `default`.
     #[serde(default = "TenantId::local")]
     pub tenant_id: TenantId,
-    /// Who started the run: the subject of the caller's principal, `None` when
-    /// authentication was off. Reads the owner object of earlier releases too.
+    /// Who started the run: the subject of the caller's principal; absent when
+    /// authentication was off.
+    // Also reads the owner object of earlier releases (`deserialize_stored_owner`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -18,6 +18,7 @@ use krusta_core::time::Timestamp;
 /// Runs every check against stores from `make` (fresh or shared).
 pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     create_and_get_thread(make()).await;
+    threads_keep_their_tenant(make()).await;
     duplicate_thread_is_conflict(make()).await;
     missing_thread_is_none(make()).await;
     threads_are_listed_per_resource_newest_first(make()).await;
@@ -53,6 +54,24 @@ fn thread_at(resource_id: &ResourceId, millis: i64) -> Thread {
     let mut thread = Thread::new(resource_id.clone());
     thread.created_at = Timestamp(millis);
     thread
+}
+
+/// A thread of another tenant than `default` reads back with its tenant, or its creation
+/// answers `unsupported` (a backend without a tenant column yet); it is never stored
+/// without its tenant.
+pub async fn threads_keep_their_tenant(store: impl Store) {
+    let mut thread = Thread::new(ResourceId::generate());
+    thread.tenant_id = TenantId::try_from("acme").expect("TenantId::try_from");
+    thread.owner = Some(user("ana"));
+    let created = store.create_thread(&thread).await;
+    if unsupported(&created) {
+        let missing = store.get_thread(&thread.id).await.expect("get_thread");
+        assert_eq!(missing, None, "an unsupported create stored the thread");
+        return;
+    }
+    created.expect("create_thread");
+    let read = store.get_thread(&thread.id).await.expect("get_thread");
+    assert_eq!(read.as_ref(), Some(&thread), "the thread lost its tenant");
 }
 
 /// A created thread reads back unchanged, with and without an owner, from `get_thread`

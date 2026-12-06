@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant,
+};
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
@@ -66,8 +68,8 @@ fn thread_from_row(row: &Row) -> Result<Thread> {
     let owner: Option<Json<StoredOwner>> = get(row, 5)?;
     Ok(Thread {
         id: stored_id::<ThreadId>(row, 0, "thread id")?,
-        // No tenant column until the backend keys by tenant (RFC 0011): a thread of
-        // another tenant reads back in `default`, where its tenant's callers do not own it.
+        // No tenant column until the backend keys by tenant (RFC 0011); `create_thread`
+        // stores threads of `default` only.
         tenant_id: TenantId::local(),
         resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
@@ -80,6 +82,7 @@ fn thread_from_row(row: &Row) -> Result<Thread> {
 #[async_trait]
 impl ThreadStore for PostgresStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        ensure_local_tenant(&thread.tenant_id, "PostgresStore")?;
         let inserted = execute(
             &self.pool,
             "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
