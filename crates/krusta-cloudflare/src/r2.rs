@@ -599,8 +599,16 @@ impl BlobStore for R2BlobStore {
                 start_after = Some(next);
                 continue;
             }
-            let next_cursor = next.strip_prefix(&root).map(str::to_owned);
-            return Ok(Page { items, next_cursor });
+            let next_cursor = next.strip_prefix(&root).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Backend,
+                    format!("listed key `{next}` is outside the tenant prefix"),
+                )
+            })?;
+            return Ok(Page {
+                items,
+                next_cursor: Some(next_cursor.to_owned()),
+            });
         }
     }
 }

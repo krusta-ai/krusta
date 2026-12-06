@@ -47,8 +47,17 @@ const TENANT_HASH_HEX: usize = 24;
 /// digits of the SHA-256 of the tenant id: Vectorize names allow only lowercase letters,
 /// digits, `_` and `-`, which tenant ids are not limited to. No index name may end like
 /// that (`invalid_input`), so a name of one tenant is never the Vectorize index of another.
+/// A name must also match Vectorize's pattern (`^[a-z][a-z0-9_-]*[a-z0-9]$`), checked here
+/// (`invalid_input`) so that no other spelling, such as upper case, can reach the index of
+/// another tenant should Vectorize ever match names without regard to case.
 /// A name that gets longer than Vectorize's 64 bytes fails with `unsupported`.
 fn vectorize_index(tenant: &TenantId, index: &str) -> Result<String> {
+    if !is_valid_index_name(index) {
+        return Err(Error::invalid_input(format!(
+            "Vectorize index names start with a lowercase letter, end with a lowercase letter \
+             or digit, and hold only lowercase letters, digits, `_` and `-`: `{index}`"
+        )));
+    }
     if is_tenant_index(index) {
         return Err(Error::invalid_input(format!(
             "index names cannot end with `{TENANT_MARK}` and {TENANT_HASH_HEX} hex digits, \
@@ -69,6 +78,20 @@ fn vectorize_index(tenant: &TenantId, index: &str) -> Result<String> {
         )));
     }
     Ok(name)
+}
+
+/// Whether `name` matches Vectorize's index name pattern `^[a-z][a-z0-9_-]*[a-z0-9]$`.
+fn is_valid_index_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    bytes.len() >= 2
+        && first.is_ascii_lowercase()
+        && (last.is_ascii_lowercase() || last.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Whether `name` ends like the Vectorize index of a tenant other than `default`.
@@ -820,8 +843,32 @@ mod tests {
         }
         // Only the exact shape is reserved.
         assert!(!is_tenant_index("docs__t822b33ad87c148a0a20a5ba"));
-        assert!(!is_tenant_index("docs__t822B33ad87c148a0a20a5ba7"));
         assert!(!is_tenant_index("docs__x822b33ad87c148a0a20a5ba7"));
+        // Another spelling of a tenant index is no way around it: upper case, as any name
+        // outside Vectorize's pattern, fails before any request.
+        for tenant in [TenantId::local(), TenantId::try_from("acme").unwrap()] {
+            for name in [
+                "docs__t822B33ad87c148a0a20a5ba7",
+                "DOCS__t822b33ad87c148a0a20a5ba7",
+            ] {
+                let err = vectorize_index(&tenant, name).unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_names_follow_the_vectorize_pattern() {
+        for name in ["docs", "kt-idem-123-0", "my_index-2", "a1"] {
+            assert!(is_valid_index_name(name), "{name}");
+        }
+        for name in [
+            "", "d", "Docs", "docS", "1docs", "-docs", "_docs", "docs-", "docs_", "do cs", "dócs",
+        ] {
+            assert!(!is_valid_index_name(name), "{name}");
+            let err = vectorize_index(&TenantId::local(), name).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}");
+        }
     }
 
     fn eq(field: &str, value: Value) -> Filter {
