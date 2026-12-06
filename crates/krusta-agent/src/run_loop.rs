@@ -220,6 +220,12 @@ impl RunState {
         for _ in 0..self.max_steps {
             let response = self.call_model(sink).await?;
             self.run.usage += response.usage;
+            // After the call's deltas and tool calls, before its `Message`: a consumer that
+            // stops here (or a cancelled run) still has the tokens of every finished call.
+            sink.emit(RunEvent::Usage {
+                usage: response.usage,
+            })
+            .await;
             let message = response.message;
             let calls = tool_calls(&message);
             sink.emit(RunEvent::Message {

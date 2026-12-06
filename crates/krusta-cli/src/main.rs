@@ -1,4 +1,4 @@
-//! The `krusta` command: `krusta dev` and `krusta build` (RFC 0005).
+//! The `krusta` command: `krusta new`, `krusta dev` and `krusta build` (RFC 0005).
 //!
 //! The CLI never links against the app. It builds it with Cargo and talks to it through
 //! environment variables (`KRUSTA_MODE`, `KRUSTA_ADDR`, `KRUSTA_PROJECT_DIR`) and
@@ -12,6 +12,7 @@ mod args;
 mod bundle;
 mod cargo;
 mod dev;
+mod new;
 mod project;
 mod watch;
 
@@ -52,6 +53,18 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         }
         Command::Version => {
             println!("krusta {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::New(new_args) => {
+            let cwd =
+                std::env::current_dir().map_err(io_error("cannot read the current directory"))?;
+            let dir = new::run(&new_args, &cwd)?;
+            say(&format!(
+                "created {} from the {} template. Next:\n\n  cd {}\n  export ANTHROPIC_API_KEY=...   # or change the model in krusta.json\n  krusta dev\n",
+                dir.display(),
+                new_args.template.name(),
+                new_args.name,
+            ));
             Ok(())
         }
         Command::Dev(dev_args) => dev::run(current_project()?, &dev_args),

@@ -171,7 +171,7 @@ calls `ModelProvider::stream`.
 3. **Each step** sends one `ModelRequest`: `system` = instructions, `messages` = the
    recalled history (see Memory), then the input, then every message the run created, `tools` = the agent's tool specs, `settings`
    = the options' settings or the agent's, `output_schema` only for `generate_as`. Its
-   usage is added to `run.usage`.
+   usage is added to `run.usage` and, when streaming, sent as a `Usage` event.
 4. **No tool calls** in the answer → the loop stops with `StopReason::Finished`,
    whatever the `finish_reason` (`length` and `content_filter` are reported, not errors).
 5. **Tool calls** → every call is checked (below), the allowed ones run **concurrently**
@@ -250,11 +250,19 @@ Events, in order:
 ```text
 run_started
   per step:  text_delta / reasoning_delta / tool_call   (as the model streams them)
+             usage { usage }                             (once, that model call's tokens)
              message (assistant)
              tool_result × N (call order, after all calls of the step finished)
              message (tool)                              (only when there were calls)
 run_finished { status, usage, error }                    (exactly once, always last)
 ```
+
+`Usage` is sent once per successful model call, right after the call's deltas and tool
+calls and before its assistant `Message`, so a consumer that drops the stream after it
+keeps that call's tokens. It is sent by the loop itself, so it covers every call that
+answered; structured-output retries (`generate_as`, not streamed) count in `run.usage` the
+same way, and after the `unsupported` fallback the retried call is the one counted (the
+rejected request has no usage). `RunFinished.usage` is the sum of every `Usage` event of the run.
 
 This is the `AgentRunner` contract of RFC 0006: no sequence numbers (the server adds
 them), `Message` once per completed assistant and tool message, `RunFinished` exactly once.

@@ -1,0 +1,9 @@
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+krusta = { {{krusta_source}}, features = [{{krusta_features}}] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
