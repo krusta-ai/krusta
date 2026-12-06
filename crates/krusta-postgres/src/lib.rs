@@ -1,6 +1,6 @@
 //! Postgres backends for [Krusta](https://krusta.ai).
 //!
-//! - [`PostgresStore`]: threads, messages, runs and checkpoints
+//! - [`PostgresStore`]: threads, messages, runs, checkpoints and queued-run records
 //!   ([`Store`](krusta_core::connector::Store)).
 //! - [`PostgresVectorStore`]: embeddings with [pgvector](https://github.com/pgvector/pgvector)
 //!   ([`VectorStore`](krusta_core::connector::VectorStore)).
@@ -20,8 +20,8 @@
 //! `migrate()` is idempotent and safe to run from several processes at once: it takes a
 //! transaction-level advisory lock and applies, in one transaction, only the migrations
 //! newer than the version recorded for that backend in the `krusta_schema_versions` table
-//! (one row per backend: `store`, `vector`, `queue`). The first migration only uses
-//! `CREATE ... IF NOT EXISTS` and later ones `ADD COLUMN IF NOT EXISTS`, so databases
+//! (one row per backend: `store`, `vector`, `queue`). Every migration only uses
+//! `CREATE ... IF NOT EXISTS` or `ADD COLUMN IF NOT EXISTS`, so databases
 //! created before versions were recorded are
 //! adopted as they are. A database whose recorded version is newer than this crate knows
 //! is an error instead of a guess. Tables are
@@ -109,12 +109,14 @@ use tokio_postgres::types::{FromSql, ToSql};
 
 /// The plain SQL of each backend's migrations, for teams that manage their schema with
 /// their own migration tool. Apply them in order: `STORE` is store version 1,
-/// `STORE_THREAD_OWNER` version 2.
+/// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3.
 pub mod schema {
     /// Tables of [`PostgresStore`](crate::PostgresStore) (store version 1).
     pub const STORE: &str = include_str!("sql/store.sql");
     /// Adds the `owner` column to `krusta_threads` (store version 2).
     pub const STORE_THREAD_OWNER: &str = include_str!("sql/store_0002_thread_owner.sql");
+    /// Adds the `krusta_queued_runs` table (store version 3).
+    pub const STORE_QUEUED_RUNS: &str = include_str!("sql/store_0003_queued_runs.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
@@ -224,7 +226,11 @@ impl Component {
     /// versions were recorded.
     fn migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Store => &[schema::STORE, schema::STORE_THREAD_OWNER],
+            Self::Store => &[
+                schema::STORE,
+                schema::STORE_THREAD_OWNER,
+                schema::STORE_QUEUED_RUNS,
+            ],
             Self::Vector => &[schema::VECTOR],
             Self::Queue => &[schema::QUEUE],
         }

@@ -2176,12 +2176,16 @@ name = "krusta-laravel"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "futures-util",
  "krusta-core",
+ "krusta-server",
  "krusta-testkit",
  "laravel-rust",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]

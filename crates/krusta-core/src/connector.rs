@@ -43,6 +43,6 @@ pub use model::{
 };
 pub use queue::{Job, Lease, NewJob, Queue};
 pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
-pub use store::{Checkpoint, RunStore, Store, Thread, ThreadStore};
+pub use store::{Checkpoint, QueuedRun, RunStore, Store, Thread, ThreadStore};
 pub use trace::TraceExporter;
 pub use vector::{DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore};

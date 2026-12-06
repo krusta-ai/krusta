@@ -1,10 +1,10 @@
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::owner::Owner;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
-use krusta_core::run::Run;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
@@ -20,6 +20,12 @@ use crate::{PgPool, execute, get, query, query_opt, stored_id, to_i64};
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
 ///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
 ///   other gets `conflict`.
+/// - `transition_run` is one conditional `UPDATE ... WHERE body->>'status' = $from`: the
+///   row lock makes a concurrent writer wait and re-check the status against the row it
+///   committed, so of two transitions from the same status exactly one wins.
+/// - Queued-run records live in their own table, keyed by run id, with no foreign key to
+///   the run: `delete_queued_run` never touches the run, and nothing deletes a record but
+///   `delete_queued_run` (the store has no run deletion; checkpoints are kept the same way).
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// See the [crate docs](crate) for constructors and migrations.
@@ -356,5 +362,58 @@ impl RunStore for PostgresStore {
             })
         })
         .transpose()
+    }
+
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        if to.id != *id {
+            return Err(Error::invalid_input(format!(
+                "transition_run: run `{}` given for id `{id}`",
+                to.id
+            )));
+        }
+        // One statement, so compare and replace are atomic: under READ COMMITTED a
+        // concurrent update of the same row makes this one wait, then re-evaluate the
+        // status against the committed row (and skip it if the status changed).
+        let updated = execute(
+            &self.pool,
+            "UPDATE krusta_runs SET body = $3::JSONB \
+             WHERE id = $1::TEXT AND body->>'status' = $2::TEXT",
+            &[&id.as_str(), &from.as_str(), &Json(to)],
+        )
+        .await?;
+        Ok(updated > 0)
+    }
+
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        execute(
+            &self.pool,
+            "INSERT INTO krusta_queued_runs (run_id, body) VALUES ($1::TEXT, $2::JSONB) \
+             ON CONFLICT (run_id) DO UPDATE SET body = EXCLUDED.body",
+            &[&id.as_str(), &Json(queued)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        // A stored body that no longer parses is a `backend` error (from `get`).
+        query_opt(
+            &self.pool,
+            "SELECT body FROM krusta_queued_runs WHERE run_id = $1::TEXT",
+            &[&id.as_str()],
+        )
+        .await?
+        .map(|row| get::<Json<QueuedRun>>(&row, 0).map(|Json(queued)| queued))
+        .transpose()
+    }
+
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        execute(
+            &self.pool,
+            "DELETE FROM krusta_queued_runs WHERE run_id = $1::TEXT",
+            &[&id.as_str()],
+        )
+        .await?;
+        Ok(())
     }
 }
