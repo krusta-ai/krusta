@@ -451,7 +451,7 @@ pub struct AppConfig {
     pub name: AppName,
     /// Agents the app serves, in display order. Ids are unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agents: Vec<AgentConfig>,
+    agents: Vec<AgentConfig>,
 }
 
 /// The shape of [`AppConfig`] before the cross-field checks. `schemars` requires it to
@@ -527,6 +527,30 @@ impl AppConfig {
             Some(dir) => Ok(dir),
             None => std::env::current_dir().map_err(Error::backend),
         }
+    }
+
+    /// Agents the app serves, in display order. Ids are unique.
+    ///
+    /// The list itself is private so that ids stay unique: add to it with
+    /// [`add_agent`](Self::add_agent).
+    ///
+    /// ```
+    /// use krusta_core::app::AppConfig;
+    ///
+    /// let config = AppConfig::from_json(r#"{"name":"demo","agents":[{"id":"a"},{"id":"b"}]}"#)?;
+    /// let ids: Vec<&str> = config.agents().iter().map(|agent| agent.id.as_str()).collect();
+    /// assert_eq!(ids, ["a", "b"]);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use krusta_core::app::{AppConfig, AppName};
+    /// let mut config = AppConfig::new(AppName::try_from("demo")?);
+    /// config.agents.clear(); // error: field `agents` is private
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn agents(&self) -> &[AgentConfig] {
+        &self.agents
     }
 
     /// The agent with this id, if declared.
@@ -821,7 +845,7 @@ mod tests {
         let mut config = AppConfig::new(AppName::try_from("demo").unwrap());
         config.add_agent(agent("a")).unwrap();
         assert!(config.add_agent(agent("a")).is_err());
-        assert_eq!(config.agents.len(), 1);
+        assert_eq!(config.agents().len(), 1);
     }
 
     #[test]
