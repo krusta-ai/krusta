@@ -14,7 +14,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, RunResult};
 use krusta_core::connector::{Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::RunId;
+use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
@@ -283,29 +283,9 @@ impl RunManager {
             .map(krusta_core::api::InputMessage::into_message)
             .collect::<Result<Vec<_>>>()?;
 
-        let mut resource_id = request.resource_id;
-        if let Some(thread_id) = &request.thread_id {
-            if let Some(thread) = self.store.get_thread(thread_id).await? {
-                match &resource_id {
-                    Some(given) if *given != thread.resource_id => {
-                        return Err(Error::conflict(format!(
-                            "thread `{thread_id}` belongs to another resource"
-                        )));
-                    }
-                    Some(_) => {}
-                    None => resource_id = Some(thread.resource_id),
-                }
-            } else {
-                let Some(owner) = resource_id.clone() else {
-                    return Err(Error::invalid_input(
-                        "`resource_id` is required to create a new thread",
-                    ));
-                };
-                let mut thread = Thread::new(owner);
-                thread.id = thread_id.clone();
-                self.store.create_thread(&thread).await?;
-            }
-        }
+        let resource_id = self
+            .resolve_thread(request.thread_id.as_ref(), request.resource_id)
+            .await?;
 
         let mut run = Run::for_agent(agent.id().clone());
         run.thread_id = request.thread_id.clone();
@@ -316,7 +296,11 @@ impl RunManager {
             .with_thread(request.thread_id)
             .with_resource(resource_id)
             .with_context(context);
-        let stream = match agent.start(input).await {
+        let started = AssertUnwindSafe(agent.start(input))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_panic| Err(Error::new(ErrorCode::Internal, "the agent panicked")));
+        let stream = match started {
             Ok(stream) => stream,
             Err(err) => {
                 run.fail(&Error::from(crate::error::public_body(&err)))?;
@@ -348,6 +332,36 @@ impl RunManager {
         self.spawn_drive(Arc::clone(&entry), stream);
         self.persist(&entry).await;
         Ok(run_id)
+    }
+
+    /// Checks the thread against the resource, creating it when missing. Returns the
+    /// resource of the run.
+    async fn resolve_thread(
+        &self,
+        thread_id: Option<&ThreadId>,
+        resource_id: Option<ResourceId>,
+    ) -> Result<Option<ResourceId>> {
+        let Some(thread_id) = thread_id else {
+            return Ok(resource_id);
+        };
+        if let Some(thread) = self.store.get_thread(thread_id).await? {
+            return match resource_id {
+                Some(given) if given != thread.resource_id => Err(Error::conflict(format!(
+                    "thread `{thread_id}` belongs to another resource"
+                ))),
+                Some(given) => Ok(Some(given)),
+                None => Ok(Some(thread.resource_id)),
+            };
+        }
+        let Some(owner) = resource_id else {
+            return Err(Error::invalid_input(
+                "`resource_id` is required to create a new thread",
+            ));
+        };
+        let mut thread = Thread::new(owner.clone());
+        thread.id = thread_id.clone();
+        self.store.create_thread(&thread).await?;
+        Ok(Some(owner))
     }
 
     /// Resumes a suspended run with `payload`.
@@ -415,7 +429,18 @@ impl RunManager {
         payload: Value,
         context: RequestContext,
     ) -> Result<Run> {
-        let result = agent.resume(run_id, payload, context).await;
+        // Catch a panic here, not in the caller: the caller may be gone. A cancel requested
+        // meanwhile stops waiting for the agent.
+        let mut cancel = entry.cancel.subscribe();
+        let result = tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => Err(Error::new(ErrorCode::Cancelled, "run cancelled")),
+            result = AssertUnwindSafe(agent.resume(run_id, payload, context)).catch_unwind() => {
+                result.unwrap_or_else(|_panic| {
+                    Err(Error::new(ErrorCode::Internal, "the agent panicked while resuming"))
+                })
+            }
+        };
         let max = self.config.max_events_per_run;
         let outcome = entry.update(|state| {
             state.resuming = false;
@@ -424,6 +449,10 @@ impl RunManager {
                     if state.cancel_requested {
                         // A cancel waits for this resume; record it now.
                         state.close(Outcome::Cancelled, max);
+                        return Err(Error::conflict(format!("run `{run_id}` was cancelled")));
+                    } else if err.code() == ErrorCode::Internal {
+                        // A broken agent: fail the run rather than leave it half-resumed.
+                        state.close(Outcome::Failed(err.to_body(), None), max);
                     }
                     Err(err)
                 }

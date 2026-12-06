@@ -41,6 +41,7 @@ struct FakeAgent {
     script: Script,
     resume_script: Vec<RunEvent>,
     resume_delay: Duration,
+    resume_panics: bool,
     resume_calls: AtomicUsize,
     seen: Mutex<Vec<RunInput>>,
 }
@@ -52,6 +53,7 @@ impl FakeAgent {
             script: Script::Events(events),
             resume_script: Vec::new(),
             resume_delay: Duration::ZERO,
+            resume_panics: false,
             resume_calls: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
         }
@@ -64,6 +66,7 @@ impl FakeAgent {
             script: Script::Channel(Mutex::new(Some(rx))),
             resume_script: Vec::new(),
             resume_delay: Duration::ZERO,
+            resume_panics: false,
             resume_calls: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
         };
@@ -107,6 +110,7 @@ impl AgentRunner for FakeAgent {
     ) -> Result<BoxStream<'static, RunEvent>> {
         self.resume_calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.resume_delay).await;
+        assert!(!self.resume_panics, "agent bug");
         if payload.get("approved") != Some(&Value::Bool(true)) {
             return Err(Error::invalid_input("expected approval"));
         }
@@ -933,4 +937,72 @@ async fn a_dropped_resume_does_not_wedge_the_run() {
     .await
     .expect("the run finishes on its own");
     assert_eq!(done.run.status(), RunStatus::Completed);
+}
+
+/// A resume that panics after its caller went away fails the run instead of wedging it.
+#[tokio::test]
+async fn a_panicking_resume_without_a_caller_fails_the_run() {
+    let mut agent = suspending_agent(Duration::from_millis(50));
+    agent.resume_panics = true;
+    let agent = Arc::new(agent);
+    let server = Server::builder().agent(agent.clone()).build().unwrap();
+    let state = server.state().clone();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    state.runs().wait(&id).await.unwrap();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(10),
+        state
+            .runs()
+            .resume(&id, json!({"approved": true}), RequestContext::default()),
+    )
+    .await;
+    assert!(dropped.is_err());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let run = state.runs().get(&id).await.unwrap().unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    let err = tokio::time::timeout(Duration::from_secs(2), state.runs().cancel(&id))
+        .await
+        .expect("cancel answers")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+}
+
+/// A cancel during a slow resume does not wait for the agent.
+#[tokio::test]
+async fn cancel_does_not_wait_for_a_hanging_resume() {
+    let agent = Arc::new(suspending_agent(Duration::from_secs(3600)));
+    let server = Server::builder().agent(agent.clone()).build().unwrap();
+    let state = server.state().clone();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    state.runs().wait(&id).await.unwrap();
+    let resume = state
+        .runs()
+        .resume(&id, json!({"approved": true}), RequestContext::default());
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        state.runs().cancel(&id).await
+    };
+    let (resumed, cancelled) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(resume, cancel)
+    })
+    .await
+    .expect("no hang");
+    assert!(resumed.is_err());
+    assert_eq!(cancelled.unwrap().status(), RunStatus::Cancelled);
 }
