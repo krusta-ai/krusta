@@ -285,7 +285,7 @@ group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails 
 ### Ownership
 
 RFC 0006 ("Ownership") already scopes everything to the caller that created it: runs,
-threads, their messages, resources and traces belong to `Owner::of(context)`, and other
+threads (per resource), their messages and traces belong to `Owner::of(context)`, and other
 callers get `404` or an empty listing. `krusta-laravel` adds nothing to that; it only
 makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
 `"<KIND>:<id>"` user ids). So:

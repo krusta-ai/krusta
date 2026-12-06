@@ -295,8 +295,8 @@ breaking change.
 - **Resources:** a resource id is scoped by its owner: two callers may use the same
   resource id, and each one only ever sees and runs in its own threads of it. Nothing
   claims a resource, so using a resource id never depends on what another caller did
-  with the same id. A run that names a resource, or creates a thread in one, needs no
-  check beyond the thread's own owner. `GET /v1/threads?resource_id=` lists only the
+  with the same id. A run that names a resource needs no check beyond the owner check of
+  the thread it names, if any. `GET /v1/threads?resource_id=` lists only the
   caller's threads of that resource; the listing filters each page, so a page can hold
   fewer than `limit` items, as for traces, and clients keep paging while `next_cursor` is
   set. Data kept per resource outside a thread (tool data, future working memory or
@@ -320,7 +320,8 @@ breaking change.
   never see it (fail closed). Backfilling `owner` is an operator task.
 - Ownership is enforced by the `/v1` routes and `RunManager` only. Custom routes and
   application code that use `ServerState::store()` must check `Owner::owns` with `Caller`
-  and set `Thread.owner` themselves. A thread recreated without an owner (for example by
+  and set `Thread.owner` themselves; code that lists a resource's threads keeps paging
+  past other callers' threads. A thread recreated without an owner (for example by
   memory after the thread was deleted mid-run) is hidden from callers with a user or
   tenant.
 
