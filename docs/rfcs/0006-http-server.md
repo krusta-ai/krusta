@@ -293,7 +293,8 @@ on any worker without repeating a finished effect. What changes for the server:
 - **Pauses.** A run paused by the engine has status `suspended`, holds no
   `max_live_runs` slot like every suspended run from Phase 4, and its `Suspension` has the
   pause's `type` as `reason` and the `RunPause` as `payload`. `Suspension.reason` then
-  selects the type of the resume payload, and its rustdoc says so. `POST /v1/runs/{id}/resume` takes, per reason:
+  selects the type of the resume payload, and its rustdoc says so.
+  `POST /v1/runs/{id}/resume` takes, per reason:
 
   | `reason` | Resume payload | Notes |
   |---|---|---|
@@ -308,8 +309,8 @@ on any worker without repeating a finished effect. What changes for the server:
 - **Blob references in client input.** A request whose messages contain a blob reference
   (`MediaSource::Blob`) or a media source this version does not know
   (`MediaSource::Unknown`) is `invalid_input`, from the PR that adds the variants: in 0.1
-  only the server writes references, so a client can never point a run at a blob it does not
-  own. An upload route that hands out references owned by a thread can come later.
+  only the server writes references, so a client can never point a run at a blob it does
+  not own. An upload route that hands out references owned by a thread can come later.
 
 ### Ownership
 
