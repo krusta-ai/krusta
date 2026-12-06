@@ -435,6 +435,16 @@ export interface components {
         /** @description Identifier of a run. */
         RunId: string;
         /**
+         * @description Who started a run: the caller's user and tenant (from
+         *     [`RequestContext`](crate::runner::RequestContext)). Servers show a run only to its owner.
+         */
+        RunOwner: {
+            /** @description The caller's tenant. */
+            tenant_id?: string | null;
+            /** @description The caller's user. */
+            user_id?: string | null;
+        };
+        /**
          * @description Lifecycle of a run.
          *
          *     ```text
@@ -499,6 +509,8 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
+            /** @description Who started the run, if a caller with a user or tenant did. */
+            owner?: components["schemas"]["RunOwner"] | null;
             /** @description Owner of the thread and memory, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -651,6 +663,8 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
+            /** @description Who started the run, if a caller with a user or tenant did. */
+            owner?: components["schemas"]["RunOwner"] | null;
             /** @description Owner of the thread and memory, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */

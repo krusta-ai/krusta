@@ -644,21 +644,18 @@ async fn cancelled_runs_are_listed_without_suspension() {
     assert!(cancelled.items[0].suspension.is_none());
 }
 
-#[tokio::test]
-async fn runs_of_other_users_are_hidden() {
-    let (router, id) = suspended_run().await;
-    let as_other = |method: Method, uri: String, body: Option<Value>| {
-        let mut req = request(method, &uri, body);
-        req.headers_mut().insert(
-            header::AUTHORIZATION,
-            format!("Bearer {OTHER_TOKEN}").parse().unwrap(),
-        );
-        req
-    };
-    let res = send(&router, as_other(Method::GET, "/v1/runs".into(), None)).await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let page: Page<RunInfo> = serde_json::from_value(json_body(res).await).unwrap();
-    assert_eq!(page.items.len(), 0);
+/// A request with the second user's token.
+fn as_other(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+    let mut req = request(method, uri, body);
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {OTHER_TOKEN}").parse().unwrap(),
+    );
+    req
+}
+
+/// Every route of run `id` answers 404 to the second user, like an unknown run.
+async fn assert_run_hidden_from_others(router: &Router, id: &RunId) {
     for (method, uri, body) in [
         (Method::GET, format!("/v1/runs/{id}"), None),
         (Method::GET, format!("/v1/runs/{id}/events"), None),
@@ -669,9 +666,53 @@ async fn runs_of_other_users_are_hidden() {
         ),
         (Method::POST, format!("/v1/runs/{id}/cancel"), None),
     ] {
-        let res = send(&router, as_other(method, uri.clone(), body)).await;
+        let res = send(router, as_other(method, &uri, body)).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+/// Issue #271: after a run leaves memory, the stored run is still only its owner's.
+#[tokio::test]
+async fn stored_runs_are_hidden_from_other_users() {
+    let hello = FakeAgent::new("hello", hello_script());
+    let router = server_with(
+        vec![Arc::new(hello)],
+        StreamConfig::default().retain_finished_for(Duration::ZERO),
+    );
+    let id = start_runs(&router, &["hello"]).await.remove(0);
+    // Listing prunes finished runs past the retention: the run now lives only in the store.
+    assert_eq!(list_runs(&router, "").await.items.len(), 0);
+
+    assert_run_hidden_from_others(&router, &id).await;
+
+    let res = send(
+        &router,
+        request(Method::GET, &format!("/v1/runs/{id}"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let run: Run = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(run.status(), RunStatus::Completed);
+    assert_eq!(
+        run.owner.and_then(|owner| owner.user_id).as_deref(),
+        Some("tester")
+    );
+    let res = send(
+        &router,
+        request(Method::GET, &format!("/v1/runs/{id}/events"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn runs_of_other_users_are_hidden() {
+    let (router, id) = suspended_run().await;
+    let res = send(&router, as_other(Method::GET, "/v1/runs", None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page: Page<RunInfo> = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(page.items.len(), 0);
+    assert_run_hidden_from_others(&router, &id).await;
     // The owner still sees it, untouched.
     let mine = list_runs(&router, "?status=suspended").await;
     assert_eq!(mine.items[0].run.id, id);

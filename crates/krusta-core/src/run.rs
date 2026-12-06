@@ -89,6 +89,38 @@ pub enum RunTarget {
     },
 }
 
+/// Who started a run: the caller's user and tenant (from
+/// [`RequestContext`](crate::runner::RequestContext)). Servers show a run only to its owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct RunOwner {
+    /// The caller's user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// The caller's tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+}
+
+impl RunOwner {
+    /// The owner of runs started by `context`; `None` when it has no user and no tenant.
+    ///
+    /// ```
+    /// use krusta_core::run::RunOwner;
+    /// use krusta_core::runner::RequestContext;
+    ///
+    /// let owner = RunOwner::of(&RequestContext::for_user("ana"));
+    /// assert_eq!(owner.and_then(|o| o.user_id).as_deref(), Some("ana"));
+    /// // A caller without user and tenant (authentication off) owns nothing.
+    /// assert_eq!(RunOwner::of(&RequestContext::default()), None);
+    /// ```
+    pub fn of(context: &crate::runner::RequestContext) -> Option<Self> {
+        (context.user_id.is_some() || context.tenant_id.is_some()).then(|| Self {
+            user_id: context.user_id.clone(),
+            tenant_id: context.tenant_id.clone(),
+        })
+    }
+}
+
 /// Token usage, summed over every model call of a run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
@@ -140,6 +172,9 @@ pub struct Run {
     /// Owner of the thread and memory, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<ResourceId>,
+    /// Who started the run, if a caller with a user or tenant did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RunOwner>,
     /// Token usage so far.
     #[serde(default)]
     pub usage: Usage,
@@ -167,6 +202,8 @@ pub struct RunRecord {
     pub thread_id: Option<ThreadId>,
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
+    #[serde(default)]
+    pub owner: Option<RunOwner>,
     #[serde(default)]
     pub usage: Usage,
     #[serde(default)]
@@ -197,6 +234,7 @@ impl TryFrom<RunRecord> for Run {
             status: r.status,
             thread_id: r.thread_id,
             resource_id: r.resource_id,
+            owner: r.owner,
             usage: r.usage,
             error: r.error,
             created_at: r.created_at,
@@ -215,6 +253,7 @@ impl Run {
             status: RunStatus::Pending,
             thread_id: None,
             resource_id: None,
+            owner: None,
             usage: Usage::default(),
             error: None,
             created_at: now,
