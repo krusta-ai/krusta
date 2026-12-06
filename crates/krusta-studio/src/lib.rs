@@ -129,8 +129,9 @@ async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Respons
             Body::from("invalid path"),
         );
     }
-    if let Some(file) = load::<E>(path.clone()).await {
-        let cache = if path.starts_with("assets/") {
+    let is_asset = path.starts_with("assets/");
+    if let Some(file) = load::<E>(path).await {
+        let cache = if is_asset {
             CACHE_IMMUTABLE
         } else {
             CACHE_REVALIDATE
@@ -142,7 +143,7 @@ async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Respons
             Body::from(file.data),
         );
     }
-    if path.starts_with("assets/") {
+    if is_asset {
         return respond(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
@@ -155,6 +156,8 @@ async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Respons
 
 /// Reads an embedded file. In debug builds `rust-embed` reads it from disk, which is
 /// blocking I/O, so the lookup runs on Tokio's blocking pool, never on a runtime worker.
+/// Release builds pay the same small hop on purpose, so both builds share one code path.
+/// A blocking task that fails (it cannot in practice) counts as a missing file.
 async fn load<E: RustEmbed + 'static>(path: String) -> Option<rust_embed::EmbeddedFile> {
     tokio::task::spawn_blocking(move || E::get(&path))
         .await
