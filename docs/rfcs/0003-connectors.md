@@ -15,7 +15,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | Trait | Holds or does | Key rules |
 |---|---|---|
 | `ThreadStore` | threads and messages | `get` returns `Option`; every field, `owner` included, reads back unchanged; `list_threads` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
-| `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict` |
+| `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict`; provided (default `unsupported`): `transition_run(id, from, to)` replaces atomically only from status `from` and returns whether it did, and `put`/`get`/`delete_queued_run` keep a store-only `QueuedRun` record (request and full `RequestContext`) per run, `delete` idempotent (RFC 0007) |
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
 | `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers |
 | `VectorStore` | embeddings | `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |

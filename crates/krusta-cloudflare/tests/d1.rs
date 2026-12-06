@@ -204,9 +204,10 @@ async fn fresh_store(fake: &FakeD1, addr: SocketAddr, id: &str) -> D1Store {
 #[tokio::test]
 async fn d1_store_conforms() {
     let (fake, addr) = start_fake().await;
-    // The suite's factory is synchronous: prepare one migrated database per check.
+    // The suite's factory is synchronous: prepare one migrated database per check, with
+    // room for checks the suite adds later (it calls the factory once per check).
     let mut stores = Vec::new();
-    for i in 0..16 {
+    for i in 0..32 {
         stores.push(fresh_store(&fake, addr, &format!("db-{i}")).await);
     }
     let stores = Mutex::new(stores);
