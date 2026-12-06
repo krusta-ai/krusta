@@ -225,20 +225,52 @@ pub(crate) fn trait_score(metric: DistanceMetric, raw: f32) -> f32 {
     }
 }
 
-/// Vectorize reports a missing index with an error rather than always with HTTP 404.
+/// Vectorize reports a missing or duplicate index with an error rather than always with
+/// HTTP 404 or 409. Cloudflare gives these failures a generic numeric code, so the error is
+/// recognized by its machine-readable identifier (`vectorize.index.not_found`,
+/// `vectorize.index.duplicate_name`), never by words in free text: an unrelated failure
+/// whose message mentions "not found" keeps the error its HTTP status maps to.
 fn vectorize_error(failure: ApiFailure) -> Error {
-    let message = failure.message();
-    let lower = message.to_lowercase();
-    if lower.contains("not_found")
-        || lower.contains("not found")
-        || lower.contains("does not exist")
+    let kinds = || failure.errors.iter().filter_map(|e| error_kind(&e.message));
+    let code = if kinds().any(|kind| kind == ErrorKind::NotFound) {
+        Some(ErrorCode::NotFound)
+    } else if kinds().any(|kind| kind == ErrorKind::Duplicate) {
+        Some(ErrorCode::Conflict)
+    } else {
+        None
+    };
+    match code {
+        Some(code) => Error::new(code, format!("Vectorize: {}", failure.message())),
+        None => failure.into_error(),
+    }
+}
+
+/// Vectorize failures that map to their own [`ErrorCode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    NotFound,
+    Duplicate,
+}
+
+/// Reads a Vectorize error identifier such as `vectorize.index.not_found`: dot-separated
+/// lower-case words under `vectorize.`, the last one naming the failure. The identifier is
+/// the message's first word, so `vectorize.index.not_found: index foo` matches too.
+fn error_kind(message: &str) -> Option<ErrorKind> {
+    let word = message
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .find(|word| !word.is_empty())?;
+    let rest = word.strip_prefix("vectorize.")?;
+    if !rest
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'))
     {
-        return Error::new(ErrorCode::NotFound, format!("Vectorize: {message}"));
+        return None;
     }
-    if lower.contains("already exists") || lower.contains("duplicate") {
-        return Error::conflict(format!("Vectorize: {message}"));
+    match rest.rsplit('.').next()? {
+        "not_found" => Some(ErrorKind::NotFound),
+        "duplicate_name" | "already_exists" => Some(ErrorKind::Duplicate),
+        _ => None,
     }
-    failure.into_error()
 }
 
 fn unsupported(why: &str) -> Error {
@@ -866,9 +898,50 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::NotFound);
         let err = vectorize_error(failure(409, "vectorize.index.duplicate_name"));
         assert_eq!(err.code(), ErrorCode::Conflict);
+        let err = vectorize_error(failure(400, "vectorize.index.not_found: index `docs`"));
+        assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             vectorize_error(failure(403, "nope")).code(),
             ErrorCode::Unauthorized
+        );
+    }
+
+    #[test]
+    fn free_text_mentioning_not_found_keeps_the_status_mapping() {
+        let failure = |status: u16, message: &str| ApiFailure {
+            status: StatusCode::from_u16(status).unwrap(),
+            errors: vec![crate::client::ApiError {
+                code: 3000,
+                message: message.into(),
+            }],
+        };
+        for (status, message, code) in [
+            (
+                500,
+                "metadata field not found in storage",
+                ErrorCode::Backend,
+            ),
+            (
+                400,
+                "duplicate vector ids in request",
+                ErrorCode::InvalidInput,
+            ),
+            (503, "upstream does not exist", ErrorCode::Backend),
+            (
+                400,
+                "vectorize.Index.Not_Found extra words",
+                ErrorCode::InvalidInput,
+            ),
+        ] {
+            assert_eq!(
+                vectorize_error(failure(status, message)).code(),
+                code,
+                "{message}"
+            );
+        }
+        assert_eq!(
+            vectorize_error(failure(404, "anything")).code(),
+            ErrorCode::NotFound
         );
     }
 }

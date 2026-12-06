@@ -104,8 +104,22 @@ impl fmt::Display for ErrorCode {
 /// The error type of Krusta.
 ///
 /// Build one with the constructors ([`Error::not_found`], [`Error::invalid_input`], ...)
-/// and inspect it with [`Error::code`]. Wrapped errors are reachable through
-/// [`std::error::Error::source`].
+/// and inspect it with [`Error::code`]. Every [`ErrorCode`] that Krusta sends has a
+/// constructor. Wrapped errors are reachable through [`std::error::Error::source`].
+///
+/// Keep the underlying cause with [`Error::with_source`]. [`Error::backend`] takes only
+/// the cause and uses its text as the message; when you want your own message as well,
+/// write `Error::new(ErrorCode::Backend, message).with_source(err)`:
+///
+/// ```
+/// use krusta_core::{Error, ErrorCode};
+///
+/// let io = std::io::Error::other("connection reset");
+/// let err = Error::new(ErrorCode::Backend, "cannot read thread `t_1`").with_source(io);
+/// assert_eq!(err.code(), ErrorCode::Backend);
+/// assert_eq!(err.message(), "cannot read thread `t_1`");
+/// assert!(std::error::Error::source(&err).is_some());
+/// ```
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct Error {
@@ -156,6 +170,97 @@ impl Error {
     /// The operation is not supported by this backend or provider.
     pub fn unsupported(what: impl Into<String>) -> Self {
         Self::new(ErrorCode::Unsupported, what)
+    }
+
+    /// The caller is not authenticated or not allowed to do this.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::unauthorized("missing bearer token");
+    /// assert_eq!(err.code(), ErrorCode::Unauthorized);
+    /// assert_eq!(err.message(), "missing bearer token");
+    /// ```
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unauthorized, message)
+    }
+
+    /// The operation did not finish in time.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::timeout("model call timed out after 30s");
+    /// assert_eq!(err.code(), ErrorCode::Timeout);
+    /// assert_eq!(err.message(), "model call timed out after 30s");
+    /// ```
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Timeout, message)
+    }
+
+    /// The operation was cancelled by the caller.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::cancelled("run cancelled");
+    /// assert_eq!(err.code(), ErrorCode::Cancelled);
+    /// assert_eq!(err.message(), "run cancelled");
+    /// ```
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Cancelled, message)
+    }
+
+    /// A rate limit or quota was hit. Retrying later may succeed.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::rate_limited("too many requests");
+    /// assert_eq!(err.code(), ErrorCode::RateLimited);
+    /// assert_eq!(err.message(), "too many requests");
+    /// ```
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RateLimited, message)
+    }
+
+    /// The model provider failed or returned something unusable.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::model("provider returned an empty response");
+    /// assert_eq!(err.code(), ErrorCode::Model);
+    /// assert_eq!(err.message(), "provider returned an empty response");
+    /// ```
+    pub fn model(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Model, message)
+    }
+
+    /// A tool failed while running.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::tool("`search` returned unserializable output");
+    /// assert_eq!(err.code(), ErrorCode::Tool);
+    /// assert_eq!(err.message(), "`search` returned unserializable output");
+    /// ```
+    pub fn tool(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Tool, message)
+    }
+
+    /// A bug in Krusta: an invariant was broken.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::internal("memory backend lock poisoned");
+    /// assert_eq!(err.code(), ErrorCode::Internal);
+    /// assert_eq!(err.message(), "memory backend lock poisoned");
+    /// ```
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
     }
 
     /// The stable error code.
@@ -247,6 +352,40 @@ mod tests {
     fn unknown_codes_do_not_fail() {
         let code: ErrorCode = serde_json::from_str("\"payment_required\"").unwrap();
         assert_eq!(code, ErrorCode::Unknown);
+    }
+
+    #[test]
+    fn every_constructor_sets_its_code_and_message() {
+        let cases = [
+            (Error::invalid_input("m"), ErrorCode::InvalidInput),
+            (Error::conflict("m"), ErrorCode::Conflict),
+            (Error::unauthorized("m"), ErrorCode::Unauthorized),
+            (Error::timeout("m"), ErrorCode::Timeout),
+            (Error::cancelled("m"), ErrorCode::Cancelled),
+            (Error::rate_limited("m"), ErrorCode::RateLimited),
+            (Error::model("m"), ErrorCode::Model),
+            (Error::tool("m"), ErrorCode::Tool),
+            (Error::unsupported("m"), ErrorCode::Unsupported),
+            (Error::internal("m"), ErrorCode::Internal),
+        ];
+        for (err, code) in cases {
+            assert_eq!(err.code(), code);
+            assert_eq!(err.message(), "m");
+            assert!(std::error::Error::source(&err).is_none());
+        }
+        assert_eq!(
+            Error::not_found("thread", "t_1").code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(Error::backend("down").code(), ErrorCode::Backend);
+    }
+
+    #[test]
+    fn backend_with_message_keeps_message_and_source() {
+        let err = Error::new(ErrorCode::Backend, "cannot read").with_source("disk full");
+        assert_eq!(err.message(), "cannot read");
+        let source = std::error::Error::source(&err).map(ToString::to_string);
+        assert_eq!(source.as_deref(), Some("disk full"));
     }
 
     #[test]
