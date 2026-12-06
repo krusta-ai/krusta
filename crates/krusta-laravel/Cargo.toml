@@ -22,14 +22,19 @@ default = ["queue"]
 queue = []
 # `LaravelStore` and the package migrations, on the app's database driver. Turn on the one
 # that matches the app's own `laravel-rust` driver feature.
-postgres = ["laravel/database-postgres", "dep:async-trait"]
-mysql = ["laravel/database-mysql", "dep:async-trait"]
-sqlite = ["laravel/database-sqlite", "dep:async-trait"]
+postgres = ["laravel/database-postgres"]
+mysql = ["laravel/database-mysql"]
+sqlite = ["laravel/database-sqlite"]
 
 [dependencies]
 krusta-core.workspace = true
-# `ThreadStore` and `RunStore` are `#[async_trait]` traits (driver features only).
-async-trait = { workspace = true, optional = true }
+krusta-server.workspace = true
+# `Krusta`'s authenticator and the store traits are `#[async_trait]` traits.
+async-trait.workspace = true
+# Forwarding to Krusta's router: the same axum and tower major versions as krusta-server
+# and laravel-rust.
+axum.workspace = true
+tower.workspace = true
 # The framework itself. No default features: the app decides on Inertia and views, and a
 # database driver comes only through the driver features above.
 # Renamed to its library name, `laravel`, so code and tools see the same name.
@@ -39,7 +44,9 @@ serde_json.workspace = true
 
 [dev-dependencies]
 krusta-testkit.workspace = true
-tokio.workspace = true
+# `test-util` pauses the clock, to test a run longer than Laravel's default 30 s timeout.
+tokio = { workspace = true, features = ["test-util"] }
+futures-util.workspace = true
 
 [lints]
 workspace = true
