@@ -349,6 +349,9 @@ async fn stream_event_order_is_deterministic_with_two_tool_calls() {
             RunEvent::TextDelta { text } => format!("text:{text}"),
             RunEvent::ToolCall { call_id, .. } => format!("call:{call_id}"),
             RunEvent::ToolResult { call_id, .. } => format!("result:{call_id}"),
+            RunEvent::Usage { usage } => {
+                format!("usage:{}/{}", usage.input_tokens, usage.output_tokens)
+            }
             RunEvent::Message { message } => format!("message:{:?}", message.role),
             RunEvent::RunFinished { status, .. } => format!("finished:{status:?}"),
             other => format!("{other:?}"),
@@ -360,11 +363,13 @@ async fn stream_event_order_is_deterministic_with_two_tool_calls() {
             "run_started",
             "call:c1",
             "call:c2",
+            "usage:5/1",
             "message:Assistant",
             "result:c1",
             "result:c2",
             "message:Tool",
             "text:done",
+            "usage:10/2",
             "message:Assistant",
             "finished:Completed",
         ]
@@ -373,6 +378,63 @@ async fn stream_event_order_is_deterministic_with_two_tool_calls() {
         events.last(),
         Some(RunEvent::RunFinished { usage: u, error: None, .. }) if *u == usage(15, 3)
     ));
+}
+
+#[tokio::test]
+async fn usage_events_sum_to_the_run_usage() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "echo", json!({"n": 1}))]),
+        calls(&[("c2", "echo", json!({"n": 2}))]),
+        text("done"),
+    ]);
+    let agent = agent(model).tool_arc(Echo::new("echo")).build().unwrap();
+
+    let events: Vec<RunEvent> = agent
+        .stream("Go", GenerateOptions::default())
+        .collect()
+        .await;
+
+    let per_call: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::Usage { usage } => Some(*usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(per_call, [usage(5, 1), usage(5, 1), usage(10, 2)]);
+    let sum = per_call.into_iter().fold(usage(0, 0), |mut total, u| {
+        total += u;
+        total
+    });
+    assert!(matches!(
+        events.last(),
+        Some(RunEvent::RunFinished { status: RunStatus::Completed, usage: u, .. }) if *u == sum
+    ));
+}
+
+#[tokio::test]
+async fn usage_of_the_first_call_reaches_a_consumer_that_drops_the_stream() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "slow", json!({"n": 1}))]),
+        text("never sent"),
+    ]);
+    let agent = agent(Arc::clone(&model))
+        .tool_arc(Echo::slow("slow", Duration::from_secs(5)))
+        .build()
+        .unwrap();
+
+    let mut stream = agent.stream("Go", GenerateOptions::default());
+    let mut seen = None;
+    while let Some(event) = stream.next().await {
+        if let RunEvent::Usage { usage } = event {
+            seen = Some(usage);
+            break;
+        }
+    }
+    drop(stream);
+
+    assert_eq!(seen, Some(usage(5, 1)));
+    assert_eq!(model.requests().len(), 1, "the second call never started");
 }
 
 #[tokio::test]
