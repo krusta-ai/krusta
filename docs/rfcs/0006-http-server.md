@@ -50,7 +50,10 @@ pub trait AgentRunner: Send + Sync {
 
 #[non_exhaustive]
 pub struct RequestContext { pub user_id: Option<String>, pub tenant_id: Option<String>,
-                            pub values: Map<String, Value> }
+                            pub values: Map<String, Value>,
+                            /// Typed values (one per type, shared in an `Arc`); not
+                            /// serialized, so a queued run read back from a store has none.
+                            #[serde(skip)] pub extensions: Extensions }
 #[non_exhaustive]
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
