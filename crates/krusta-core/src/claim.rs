@@ -211,7 +211,8 @@ pub enum ClaimOutcome {
     /// The caller now holds the run.
     Claimed(RunClaim),
     /// Another claim is live, the caller's own included: this one, unchanged. Try again
-    /// after its `expires_at`.
+    /// after its `expires_at`, with a margin for the
+    /// difference between the store's clock and yours.
     Held(RunClaim),
     /// The run is in a terminal status and is never claimed again.
     Finished,

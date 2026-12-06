@@ -391,15 +391,16 @@ pub trait ThreadStore: Send + Sync {
 ///   `release_claim`, `put_fenced_checkpoint` and `transition_fenced_run` come together or
 ///   not at all. A claim is kept per run in the run's tenant. A fence is *current* while
 ///   the run's claim has its generation and was not released; expiry alone does not make
-///   it stale. Expiry is measured by the store's clock (the database's where it has one).
+///   it stale. A claim is expired once the store's clock (the database's where it has one)
+///   reaches its `expires_at`.
 ///   - `claim_run` fails with `not_found` for a run missing in the tenant. For a run in a
 ///     terminal status it returns `Finished` and changes nothing. While a claim is live
 ///     (not released, not expired), whoever holds it, the caller included, it returns
 ///     `Held` with that claim and changes nothing. Otherwise (never claimed, released, or
 ///     expired) it atomically writes a claim for `owner` with the next generation (1 for
 ///     the first) that expires `ttl` from now, and returns `Claimed` with it. `takeovers`
-///     is the previous claim's plus one when that claim expired without a release, and 0
-///     otherwise.
+///     is the previous claim's plus one when that claim expired without a release (even
+///     when `owner` held it), and 0 otherwise.
 ///   - `renew_claim` fails with `not_found` for a run missing in the tenant and with
 ///     `conflict` when `fence` is not current; otherwise the claim expires `ttl` from now
 ///     and is returned, with its generation and `takeovers` unchanged.
@@ -409,6 +410,7 @@ pub trait ThreadStore: Send + Sync {
 ///     and `transition_run`, and also fail with `conflict`, writing nothing, when `fence`
 ///     is not current, checked in the same atomic step as the write. A `fence` of another
 ///     run than the one written is a bug in the caller: `internal`, nothing written.
+///     `transition_fenced_run` checks `to.id` first, like `transition_run`.
 ///   - `put_run` and `transition_run` do not touch a run's claim. A worker that holds a
 ///     claim writes the run only through the fenced methods.
 #[async_trait]
