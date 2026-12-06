@@ -5,6 +5,11 @@
 //! `crates/*/src`. Both store a `String` as the error's source, which loses the original
 //! error type and its own source chain. Pass the error instead: `Error::backend(err)`, or
 //! `Error::new(code, format!(..)).with_source(err)` to add context to the message.
+//!
+//! `--check` only silences the success line (the exit code is the same), for use inside
+//! `cargo xtask quality`. Known limits: only `format!` is caught, not `err.to_string()`
+//! or `String::from(..)`; `/* */` comments and string literals are not stripped, so a
+//! match inside one is reported (a false alarm, never a missed finding).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -120,9 +125,8 @@ fn find_calls(text: &str) -> Vec<(usize, &'static str)> {
     found
 }
 
-/// The text with every `//` comment replaced by spaces, so line numbers stay the same.
-/// String literals that contain `//` are rare in this code base and would only hide a
-/// finding on that line, never invent one.
+/// The text with every `//` comment cut, so line numbers stay the same. A string literal
+/// that contains `//` would hide a finding later on its line; such literals are rare here.
 fn strip_line_comments(text: &str) -> String {
     text.lines()
         .map(|line| match line.find("//") {

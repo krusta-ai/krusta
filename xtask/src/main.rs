@@ -29,7 +29,7 @@ usage: cargo xtask <command>
 commands:
   quality [--json] [--strict]   run every quality gate (--strict: missing tools fail)
   schema [--check]              regenerate spec/schemas (--check: fail if out of date)
-  error-sources [--check]       fail if an error source is a formatted string
+  error-sources [--check]       fail if an error source is a formatted string (--check: quiet on success)
   studio                        build the Studio UI into crates/krusta-studio/assets (needs pnpm)
 ";
 
