@@ -190,6 +190,92 @@ fn outside_a_project_is_an_input_error() {
     assert_eq!(unknown.status.code(), Some(2));
 }
 
+#[test]
+fn help_works_on_every_command_and_no_command_is_a_usage_error() {
+    let dir = std::env::temp_dir();
+    for args in [
+        &["help"][..],
+        &["-h"],
+        &["--help"],
+        &["dev", "--help"],
+        &["build", "--help"],
+        &["build", "-h"],
+        &["new", "--help"],
+    ] {
+        let output = Command::new(KRUSTA)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Usage:"),
+            "{args:?}: {output:?}"
+        );
+    }
+
+    let bare = Command::new(KRUSTA).current_dir(&dir).output().unwrap();
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    assert!(bare.stdout.is_empty(), "{bare:?}");
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("Usage:"));
+}
+
+/// Writes an executable shell script.
+#[cfg(unix)]
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A toolchain that misbehaves is not the user's mistake: exit 1, not the usage code 2.
+#[cfg(unix)]
+#[test]
+fn tool_failures_are_not_usage_errors() {
+    let project = Fixture::new("tools");
+    // `cargo metadata` is real; `cargo build` succeeds without building anything and
+    // reports `$FAKE_EXE` as the binary when it is set.
+    let cargo = project.dir.join("fake-cargo");
+    script(
+        &cargo,
+        r#"if [ "$1" = build ]; then
+  if [ -n "$FAKE_EXE" ]; then
+    printf '{"reason":"compiler-artifact","target":{"name":"demo","kind":["bin"]},"executable":"%s"}\n' "$FAKE_EXE"
+  fi
+  exit 0
+fi
+unset RUSTC
+exec "$REAL_CARGO" "$@""#,
+    );
+    let real_cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+    let no_binary = project
+        .krusta(&["build", "--out", "dist"])
+        .env("CARGO", &cargo)
+        .env("REAL_CARGO", &real_cargo)
+        .output()
+        .unwrap();
+    assert_eq!(no_binary.status.code(), Some(1), "{no_binary:?}");
+    assert!(String::from_utf8_lossy(&no_binary.stderr).contains("did not report a binary"));
+
+    // A binary is reported, but `rustc -vV` prints no host triple.
+    let exe = project.dir.join("demo-bin");
+    fs::write(&exe, "").unwrap();
+    let rustc = project.dir.join("fake-rustc");
+    script(&rustc, "exit 0");
+    let no_host = project
+        .krusta(&["build", "--out", "dist"])
+        .env("CARGO", &cargo)
+        .env("REAL_CARGO", &real_cargo)
+        .env("FAKE_EXE", &exe)
+        .env("RUSTC", &rustc)
+        .output()
+        .unwrap();
+    assert_eq!(no_host.status.code(), Some(1), "{no_host:?}");
+    assert!(String::from_utf8_lossy(&no_host.stderr).contains("host triple"));
+    assert!(!project.dir.join("dist").exists());
+}
+
 /// Body of `GET <path>`, if the server answers.
 fn get(addr: SocketAddr, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
