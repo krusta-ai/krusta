@@ -13,6 +13,13 @@
         "name": {
           "$ref": "#/$defs/ToolName",
           "description": "Tool the model wants to call."
+        },
+        "reason": {
+          "description": "Why approval is needed, from the [`ToolDecision::Ask`](crate::policy::ToolDecision)\nof a policy, shown to the approver. `None` when the tool simply requires approval.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

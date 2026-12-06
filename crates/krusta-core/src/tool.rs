@@ -354,6 +354,10 @@ pub struct PendingToolCall {
     pub name: ToolName,
     /// Arguments the model sent.
     pub arguments: Value,
+    /// Why approval is needed, from the [`ToolDecision::Ask`](crate::policy::ToolDecision)
+    /// of a policy, shown to the approver. `None` when the tool simply requires approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The resume payload that approves or declines the calls of a [`ToolApprovalRequest`].
@@ -429,6 +433,14 @@ pub struct ToolCallApproval {
     /// JSON `null` counts as absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
+    /// Run the call with these arguments instead of the model's: a person edited them
+    /// before approving. Not allowed with `output` or with `approved: false`. They are
+    /// validated and checked by the policies again, like the model's (RFC 0012).
+    ///
+    /// Not supported yet: an entry with `arguments` is refused with `unsupported` and the
+    /// run stays suspended, until runs resume from their journal (Phase 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
 }
 
 #[cfg(test)]

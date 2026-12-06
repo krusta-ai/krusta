@@ -734,6 +734,7 @@ fn code_for_status(status: StatusCode) -> ErrorCode {
     match status.as_u16() {
         400 | 422 => ErrorCode::InvalidInput,
         401 | 403 => ErrorCode::Unauthorized,
+        402 => ErrorCode::BudgetExceeded,
         404 => ErrorCode::NotFound,
         409 => ErrorCode::Conflict,
         429 => ErrorCode::RateLimited,

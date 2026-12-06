@@ -7,6 +7,9 @@
           "description": "Whether it may run.",
           "type": "boolean"
         },
+        "arguments": {
+          "description": "Run the call with these arguments instead of the model's: a person edited them\nbefore approving. Not allowed with `output` or with `approved: false`. They are\nvalidated and checked by the policies again, like the model's (RFC 0012).\n\nNot supported yet: an entry with `arguments` is refused with `unsupported` and the\nrun stays suspended, until runs resume from their journal (Phase 4)."
+        },
         "call_id": {
           "$ref": "#/$defs/ToolCallId",
           "description": "The pending call."

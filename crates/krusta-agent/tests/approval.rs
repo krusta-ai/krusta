@@ -18,7 +18,7 @@ use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::{
     TOOL_APPROVAL_REASON, ToolApprovalRequest, ToolApprovalResponse, ToolCallApproval,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{Echo, ScriptedModel, calls, results, text};
 
 fn agent(model: &Arc<ScriptedModel>, tools: &[&Arc<Echo>]) -> krusta_agent::AgentBuilder {
@@ -172,6 +172,7 @@ async fn one_step_mixes_free_approved_and_declined_calls_in_call_order() {
             approved: true,
             reason: None,
             output: None,
+            arguments: None,
         }],
     };
     let resumed = agent.resume(&output.run.id, response).await.unwrap();
@@ -206,6 +207,7 @@ async fn an_invalid_response_changes_nothing() {
             approved: true,
             reason: None,
             output: None,
+            arguments: None,
         }],
     };
     let err = agent.resume(&run_id, unknown).await.unwrap_err();
@@ -220,12 +222,14 @@ async fn an_invalid_response_changes_nothing() {
                 approved: true,
                 reason: None,
                 output: None,
+                arguments: None,
             },
             ToolCallApproval {
                 call_id: call_id("c1"),
                 approved: false,
                 reason: None,
                 output: None,
+                arguments: None,
             },
         ],
     };
@@ -595,9 +599,57 @@ async fn a_declined_call_with_an_output_is_invalid_and_changes_nothing() {
             approved: false,
             reason: None,
             output: Some(json!("Pro")),
+            arguments: None,
         }],
     };
     let err = agent.resume(&run_id, response).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert!(agent.pending_approval(&run_id).is_some());
+}
+
+#[tokio::test]
+async fn edited_arguments_are_refused_until_supported_and_change_nothing() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "refund", json!({"amount": 900}))]),
+        text("Ok."),
+    ]);
+    let refund = Echo::new("refund");
+    let agent = agent(&model, &[&refund])
+        .require_approval("refund")
+        .build()
+        .unwrap();
+    let run_id = agent
+        .generate("Refund", GenerateOptions::default())
+        .await
+        .unwrap()
+        .run
+        .id;
+    let edited = |approved: bool, output: Option<Value>| ToolApprovalResponse {
+        approved: true,
+        reason: None,
+        calls: vec![ToolCallApproval {
+            call_id: call_id("c1"),
+            approved,
+            reason: None,
+            output,
+            arguments: Some(json!({"amount": 500})),
+        }],
+    };
+
+    // Never ignored: running the model's arguments would run what nobody approved.
+    let err = agent.resume(&run_id, edited(true, None)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    let err = agent
+        .resume(&run_id, edited(false, None))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let err = agent
+        .resume(&run_id, edited(true, Some(json!("done"))))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+
+    assert!(refund.contexts.lock().unwrap().is_empty());
     assert!(agent.pending_approval(&run_id).is_some());
 }

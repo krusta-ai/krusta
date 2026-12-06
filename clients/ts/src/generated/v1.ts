@@ -284,7 +284,7 @@ export interface components {
          *     Serialized in `snake_case` (for example `"not_found"`) and part of the wire contract:
          *     adding a variant is a minor change, renaming or removing one is breaking.
          */
-        ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
+        ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "policy_denied" | "budget_exceeded" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
         /**
          * ErrorBody
          * @description Error as it travels on the wire (HTTP response bodies, `error` events).
