@@ -212,7 +212,7 @@ mod tests {
         let spans = [span(1, 1, None, "a"), span(2, 1, None, "b")];
         let off = SampledExporter::new(Arc::clone(&recorder), Sampler::AlwaysOff);
         off.export(&spans).await.unwrap();
-        assert!(batches(&recorder).is_empty());
+        assert_eq!(batches(&recorder).len(), 0);
         let on = SampledExporter::new(Arc::clone(&recorder), Sampler::default());
         on.export(&spans).await.unwrap();
         assert_eq!(batches(&recorder), [spans.to_vec()]);
