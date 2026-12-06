@@ -19,8 +19,12 @@ use krusta_core::message::{Message, Role};
 use krusta_core::run::RunStatus;
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::Tool;
+use serde_json::Value;
 use serde_json::json;
-use support::{Echo, Failing, Hanging, Rendezvous, ScriptedModel, calls, results, text, usage};
+use support::{
+    Counting, Echo, Failing, FailingWith, Hanging, Rendezvous, ScriptedModel, calls, results, text,
+    usage,
+};
 
 fn agent(model: Arc<ScriptedModel>) -> krusta_agent::AgentBuilder {
     Agent::builder("test").model_arc(model)
@@ -494,4 +498,105 @@ fn build_rejects_invalid_configuration() {
     assert_eq!(agent.max_steps(), krusta_agent::DEFAULT_MAX_STEPS);
     let clone = agent.clone();
     assert_eq!(clone.id(), agent.id());
+}
+
+#[tokio::test]
+async fn internal_and_backend_tool_errors_are_not_leaked_to_the_model() {
+    let model = ScriptedModel::new([
+        calls(&[
+            ("c1", "internal", json!({})),
+            ("c2", "backend", json!({})),
+            ("c3", "invalid", json!({})),
+        ]),
+        text("sorry"),
+    ]);
+    let agent = agent(Arc::clone(&model))
+        .tool(FailingWith {
+            name: "internal",
+            code: ErrorCode::Internal,
+            message: "panic at /srv/app/secret.rs",
+        })
+        .tool(FailingWith {
+            name: "backend",
+            code: ErrorCode::Backend,
+            message: "postgres://admin:hunter2@db/prod refused",
+        })
+        .tool(FailingWith {
+            name: "invalid",
+            code: ErrorCode::InvalidInput,
+            message: "city is required",
+        })
+        .build()
+        .unwrap();
+
+    agent
+        .generate("Go", GenerateOptions::default())
+        .await
+        .unwrap();
+
+    let sent = &model.requests()[1].messages[2];
+    assert_eq!(
+        results(sent),
+        [
+            (
+                "c1".to_owned(),
+                json!({"error": {"code": "internal", "message": "the tool failed (internal error)"}}),
+                true
+            ),
+            (
+                "c2".to_owned(),
+                json!({"error": {"code": "backend", "message": "the tool failed (backend error)"}}),
+                true
+            ),
+            (
+                "c3".to_owned(),
+                json!({"error": {"code": "invalid_input", "message": "city is required"}}),
+                true
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn max_parallel_tools_caps_concurrent_calls_and_keeps_order() {
+    let script_calls: Vec<(String, Value)> = (0..6).map(|i| (format!("c{i}"), json!(i))).collect();
+    let refs: Vec<(&str, &str, Value)> = script_calls
+        .iter()
+        .map(|(id, v)| (id.as_str(), "count", v.clone()))
+        .collect();
+    let counting = Counting::new();
+
+    for (cap, expected_peak) in [(2, 2), (8, 6)] {
+        counting.peak.store(0, Ordering::SeqCst);
+        let model = ScriptedModel::new([calls(&refs), text("done")]);
+        let agent = agent(Arc::clone(&model))
+            .tool_arc(Arc::clone(&counting) as Arc<dyn Tool>)
+            .max_parallel_tools(cap)
+            .build()
+            .unwrap();
+        assert_eq!(agent.max_parallel_tools(), cap);
+
+        let output = agent
+            .generate("Count", GenerateOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            counting.peak.load(Ordering::SeqCst),
+            expected_peak,
+            "cap {cap}"
+        );
+        let outputs: Vec<Value> = results(output.steps[0].tool_results.as_ref().unwrap())
+            .into_iter()
+            .map(|(_, output, _)| output)
+            .collect();
+        assert_eq!(outputs, (0..6).map(|i| json!(i)).collect::<Vec<_>>());
+    }
+
+    let err = Agent::builder("test")
+        .model_arc(ScriptedModel::new([]))
+        .max_parallel_tools(0)
+        .build()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }

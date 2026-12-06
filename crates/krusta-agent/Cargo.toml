@@ -13,6 +13,7 @@ categories = ["asynchronous"]
 
 [dependencies]
 krusta-core.workspace = true
+krusta-memory.workspace = true
 async-trait.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
@@ -24,6 +25,7 @@ serde_json.workspace = true
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+krusta-core = { workspace = true, features = ["memory"] }
 tokio.workspace = true
 
 [lints]

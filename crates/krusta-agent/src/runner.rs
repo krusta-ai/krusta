@@ -18,11 +18,16 @@ use crate::stream::AgentStream;
 
 /// Runs the agent for a server.
 ///
-/// `start` validates the input (it fails with `invalid_input` for an empty message list)
-/// and returns an [`AgentStream`], so the events follow the runner contract.
+/// `start` validates the input (it fails with `invalid_input` for an empty message list,
+/// or with memory for a thread without a resource), recalls the thread's history when the
+/// agent has [memory](crate::AgentBuilder::memory) (it fails with `not_found` for a thread
+/// of another resource), and returns an [`AgentStream`], so the events follow the runner
+/// contract.
 ///
-/// The agent has no memory yet, so it does **not** persist messages to the thread: until
-/// the memory integration lands, `thread_id` and `resource_id` only reach the tools.
+/// **Persistence.** With memory, a thread and a resource, the runner persists the input
+/// messages and every [`RunEvent::Message`] to the thread, in order, when the run
+/// completes; a failed run persists nothing. Without memory nothing is persisted, and
+/// `thread_id` and `resource_id` only reach the tools.
 #[async_trait]
 impl AgentRunner for Agent {
     fn id(&self) -> &AgentId {
@@ -49,13 +54,14 @@ impl AgentRunner for Agent {
         let mut options = GenerateOptions::default().with_context(context);
         options.thread_id = thread_id;
         options.resource_id = resource_id;
-        let state = RunState::new(
+        let mut state = RunState::new(
             Arc::clone(self.config()),
             run_id.clone(),
             AgentInput::new(messages),
             options,
             None,
         )?;
+        state.load_history().await?;
         Ok(Box::pin(AgentStream::new(run_id, Ok(state))))
     }
 }

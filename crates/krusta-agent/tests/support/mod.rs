@@ -245,3 +245,54 @@ impl ModelProvider for Hanging {
             .boxed())
     }
 }
+
+/// Always fails with the given code and message.
+pub struct FailingWith {
+    pub name: &'static str,
+    pub code: ErrorCode,
+    pub message: &'static str,
+}
+
+#[async_trait]
+impl Tool for FailingWith {
+    fn spec(&self) -> ToolSpec {
+        spec(self.name)
+    }
+
+    async fn call(&self, _ctx: &ToolContext, _input: Value) -> Result<Value> {
+        Err(Error::new(self.code, self.message))
+    }
+}
+
+/// Records how many of its calls run at the same time, at most.
+pub struct Counting {
+    running: std::sync::atomic::AtomicUsize,
+    pub peak: std::sync::atomic::AtomicUsize,
+}
+
+impl Counting {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            running: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for Counting {
+    fn spec(&self) -> ToolSpec {
+        spec("count")
+    }
+
+    async fn call(&self, _ctx: &ToolContext, input: Value) -> Result<Value> {
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        // Yield a few times so every call the loop allows is started before any finishes.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        Ok(input)
+    }
+}

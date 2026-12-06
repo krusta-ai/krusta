@@ -11,7 +11,8 @@ use krusta_agent::{Agent, GenerateOptions};
 use krusta_core::ErrorCode;
 use krusta_core::message::Role;
 use serde::Deserialize;
-use support::{ScriptedModel, text};
+use serde_json::json;
+use support::{ScriptedModel, calls, text};
 
 #[derive(Debug, PartialEq, Deserialize, schemars::JsonSchema)]
 struct Weather {
@@ -142,4 +143,26 @@ async fn unsupported_output_schema_falls_back_to_instructions() {
     let system = requests[1].system.as_deref().unwrap();
     assert!(system.starts_with("Report the weather."), "{system}");
     assert!(system.contains("JSON Schema") && system.contains("celsius"));
+}
+
+#[tokio::test]
+async fn max_steps_fails_without_a_retry() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "lookup", json!({}))]),
+        text(r#"{"city": "Recife", "celsius": 29}"#),
+    ]);
+
+    let err = agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default()
+                .with_max_steps(1)
+                .with_structured_retries(3),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), ErrorCode::Model);
+    assert!(err.message().contains("max_steps"), "{}", err.message());
+    assert_eq!(model.requests().len(), 1, "no retry after max_steps");
 }

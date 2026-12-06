@@ -9,8 +9,8 @@
 `krusta-agent` holds the agent runtime: an `Agent` (a model with instructions and tools)
 built by a typed builder, a tool loop with a step limit, streaming as a
 `futures::Stream` of `RunEvent`s, structured output parsed into a user type, and an
-`AgentRunner` impl so `krusta-server` (RFC 0006) can serve agents. It depends only on
-`krusta-core`; the facade re-exports it as `krusta::agent` behind the default feature
+`AgentRunner` impl so `krusta-server` (RFC 0006) can serve agents, and message history
+through `krusta-memory`. It depends on `krusta-core` and `krusta-memory`; the facade re-exports it as `krusta::agent` behind the default feature
 `agent`.
 
 ## Motivation
@@ -24,7 +24,8 @@ types: what it produces is already in `spec/schemas/`.
 
 ### Crate and dependencies
 
-`krusta-agent` depends on `krusta-core`, `async-trait`, `futures-core`, `futures-util`,
+`krusta-agent` depends on `krusta-core`, `krusta-memory` (message history, no third-party
+dependencies of its own), `async-trait`, `futures-core`, `futures-util`,
 `serde`, `serde_json`, `schemars` and `tokio` with only the `sync` feature (the bounded
 channel behind `AgentStream`). No new third-party crate. It never spawns a task, so it does
 not need a Tokio runtime feature; tests use the workspace `tokio`.
@@ -34,9 +35,11 @@ not need a Tokio runtime feature; tests use the workspace `tokio`.
 ```rust
 /// Default for `AgentBuilder::max_steps`.
 pub const DEFAULT_MAX_STEPS: u32 = 10;
+/// Default for `AgentBuilder::max_parallel_tools`.
+pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 
 /// A model with instructions and tools, run in a loop until it answers.
-/// Cheap to clone (Arc inside), Send + Sync.
+/// Cheap to clone (Arc inside), Send + Sync + Clone + 'static (asserted at compile time).
 #[derive(Clone)]
 pub struct Agent { /* Arc<config> */ }
 
@@ -47,6 +50,8 @@ impl Agent {
     pub fn description(&self) -> Option<&str>;
     pub fn tools(&self) -> Vec<ToolSpec>;          // registration order
     pub fn max_steps(&self) -> u32;
+    pub fn max_parallel_tools(&self) -> usize;
+    pub fn memory(&self) -> Option<&Memory>;
 
     pub async fn generate(&self, input: impl Into<AgentInput>, options: GenerateOptions)
         -> Result<AgentOutput>;
@@ -71,8 +76,11 @@ impl AgentBuilder {
     pub fn tool_arc(self, tool: Arc<dyn Tool>) -> Self;
     pub fn tools(self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self;
     pub fn max_steps(self, max_steps: u32) -> Self;                       // default 10
+    pub fn max_parallel_tools(self, max: usize) -> Self;                  // default 8
+    pub fn memory(self, memory: krusta_memory::Memory) -> Self;           // default none
     pub fn settings(self, settings: ModelSettings) -> Self;
-    /// invalid_input: invalid id, no model, max_steps 0, two tools with one name.
+    /// invalid_input: invalid id, no model, max_steps 0, max_parallel_tools 0,
+    /// two tools with one name.
     pub fn build(self) -> Result<Agent>;
 }
 
@@ -135,7 +143,7 @@ impl AgentOutput { pub fn usage(&self) -> Usage; }
 #[non_exhaustive]
 pub struct Structured<T> { pub value: T, pub output: AgentOutput }
 
-/// Stream<Item = RunEvent> + Send + Unpin + 'static.
+/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time).
 pub struct AgentStream { /* driver future + bounded receiver */ }
 impl AgentStream { pub fn run_id(&self) -> &RunId; }
 
@@ -153,24 +161,31 @@ One private implementation (`RunState::run_steps`) serves `generate`, `generate_
 events and calls `ModelProvider::generate`; `stream` sends events to a bounded channel and
 calls `ModelProvider::stream`.
 
-1. **Validate first.** Empty input or `max_steps` 0 → `invalid_input`, before any model
-   call. The run is `Run::for_agent(id)` with the chosen `run_id`, `thread_id` and
+1. **Validate first.** Empty input, `max_steps` 0, or (with memory) a `thread_id`
+   without a `resource_id` → `invalid_input`, before any model call. The run is `Run::for_agent(id)` with the chosen `run_id`, `thread_id` and
    `resource_id`, moved to `running`.
 2. **Instructions** are resolved once per run: the static text, or `instructions_fn`
    called with `GenerateOptions::context`. Empty text means no system prompt.
-3. **Each step** sends one `ModelRequest`: `system` = instructions, `messages` = input
-   followed by every message the run created, `tools` = the agent's tool specs, `settings`
+3. **Each step** sends one `ModelRequest`: `system` = instructions, `messages` = the
+   recalled history (see Memory), then the input, then every message the run created, `tools` = the agent's tool specs, `settings`
    = the options' settings or the agent's, `output_schema` only for `generate_as`. Its
    usage is added to `run.usage`.
 4. **No tool calls** in the answer → the loop stops with `StopReason::Finished`,
    whatever the `finish_reason` (`length` and `content_filter` are reported, not errors).
 5. **Tool calls** → every call is checked (below), the allowed ones run **concurrently**
-   in the same task (`futures_util::future::join_all`, no spawn), and one `Role::Tool`
-   message with one `ToolResult` per call, **in call order**, is appended.
+   in the same task, at most `max_parallel_tools` (default 8) at a time
+   (`futures_util::stream::iter(..).buffered(n)`, no spawn), and one `Role::Tool` message
+   with one `ToolResult` per call, **in call order**, is appended. The cap bounds the load
+   a model can put on tools and backends with one answer that asks for many calls.
 6. **Tool failures never fail the run.** A tool `Err` becomes a `ToolResult` with
    `is_error: true` and output `{"error": {"code", "message"}}` (the `ErrorBody` shape the
    HTTP API uses); an unknown tool becomes the same with code `not_found` and the list of
    available tools. The model sees it and can recover.
+   **Security:** for `internal` and `backend` errors the message is replaced by a generic
+   one ("the tool failed (internal error)" / "(backend error)"), keeping the code. Their
+   messages often hold internals (connection strings, hosts, paths, queries) that must not
+   reach the model, the transcript or the thread. A tool that wants the model to see a
+   reason uses another code (`tool`, `invalid_input`, ...).
 7. **Model failures fail the run**: `generate` returns the error; the stream ends with
    `RunFinished { status: failed, error }`.
 8. **`max_steps`** bounds model calls. When the last allowed call still asks for tools,
@@ -197,9 +212,37 @@ Tool approval (#19) adds `NeedsApproval`, which ends the stream with
 (RFC 0010, `ToolRisk`, protected actions) add `Deny`, which is fed back like `Reject`.
 Both change only this method and the code that acts on its result.
 
+### Memory
+
+`AgentBuilder::memory(Memory)` wires message history (`krusta-memory`, re-exported as
+`krusta::history`). A run uses it only when memory is configured **and** both `thread_id`
+and `resource_id` are set:
+
+1. **Recall** before any model call: `Memory::recall(thread, resource)` returns an
+   already-trimmed, model-valid window (empty for a missing thread). A thread of another
+   resource fails the run with `not_found` before the model is called (`generate`
+   returns it, `stream` ends with `RunFinished { failed }` right after `RunStarted`,
+   `AgentRunner::start` returns `Err`).
+2. Requests send **history + input + new messages**. Instructions are never part of the
+   history.
+3. **Save** when the run completes (`Finished` or `MaxSteps`): `Memory::save(thread,
+   resource, input + every new message in order)`, which creates the thread. A save error
+   fails the run. `AgentOutput::messages` stays the new messages only.
+4. **A failed run saves nothing**, not even the input. The thread then holds only complete
+   exchanges, and a caller retrying the request does not duplicate its input. (Recall
+   would drop a trailing unanswered user message anyway.) `generate_as` saves only when a
+   value was parsed; its correction messages are saved with the rest.
+5. A `thread_id` without a `resource_id` is `invalid_input` with memory (the thread's
+   owner is unknown); a `resource_id` without a `thread_id` uses no memory. Without
+   memory nothing is recalled or saved and the ids only reach tools and the `Run` record.
+
 ### Streaming
 
-`Agent::stream` returns `AgentStream: Stream<Item = RunEvent> + Send + Unpin + 'static`.
+`Agent::stream` returns `AgentStream: Stream<Item = RunEvent> + Send + Sync + Unpin +
+'static`. The driver future is only `Send` (`async_trait` futures of providers and tools
+are not `Sync`), so it sits in a `std::sync::Mutex` that is never locked: `poll_next`
+reaches it through `Mutex::get_mut`. This makes the stream `Sync` without `unsafe` and
+without a lock on the hot path.
 Events, in order:
 
 ```text
@@ -251,7 +294,13 @@ a fenced ```` ```json ```` block is accepted when the bare text does not parse.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
   the system prompt gets "Answer with only a JSON value that matches this JSON Schema …"
-  plus the schema. Parsing and retries are the same. A tool-call fallback (a synthetic
+  plus the schema. Parsing and retries are the same. The fallback triggers on **any**
+  `unsupported` error of such a request (the error's message is not inspected), at most
+  once per run; a later `unsupported` fails the run.
+- **`MaxSteps`.** A loop that stops with `StopReason::MaxSteps` has no final answer: the
+  run fails with `ErrorCode::Model` ("reached max_steps without a final answer") at once,
+  without a retry, since a correction message would only spend another budget on the
+  same tool loop. A tool-call fallback (a synthetic
   `final_answer` tool) is an open question.
 - `generate_as` has no streaming variant yet.
 
@@ -271,10 +320,9 @@ impl AgentRunner for Agent {
 ```
 
 **Persistence.** RFC 0006 makes the runner responsible for appending the input and every
-`RunEvent::Message` to the thread. The agent has no memory yet, so until the memory
-integration lands it does **not** persist anything; `thread_id` and `resource_id` only
-reach tools and the `Run` record. The server must not rely on threads being filled in the
-meantime.
+`RunEvent::Message` to the thread. With memory configured, `start` recalls the history
+(failing with `not_found` for another resource's thread) and the run saves input and
+messages when it completes (see Memory). Without memory the agent persists nothing.
 
 ### Facade
 
@@ -313,9 +361,16 @@ meantime.
   and `AgentRunner::resume`; needs suspended state to outlive the stream.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
   drainable from a detached task, which it is.
-- **Memory integration**: persisting input and messages to the thread, and loading
-  history, through the `krusta-memory` crate being designed separately. Until then the
-  runner does not persist (see `AgentRunner`).
+- **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the
+  input and the complete steps of a failed run would keep more context but needs a rule
+  for unanswered tool calls and for retries; revisit if users ask.
+- **Saving per step**: messages are saved at the end of the run, so a long run that is
+  dropped (client disconnect) loses all of them. Saving after each step is possible but
+  turns one atomic append into many.
+- **Memory per run**: memory is per agent; a `GenerateOptions` override (or opting out
+  for one run) is additive if needed.
+- **Tool error redaction** is by code only. A tool returning `tool` or `invalid_input`
+  with secrets in the message still leaks them; tools own their messages.
 - **`RequestContext` in `ToolContext`**: tools may need the caller (tenant, user). Adding
   a field to the `#[non_exhaustive]` `ToolContext` is additive but changes `krusta-core`.
 - **Tool result events** are sent in call order after all calls of a step finish, which

@@ -8,19 +8,23 @@ use krusta_core::connector::{ModelProvider, ModelSettings};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::runner::RequestContext;
 use krusta_core::tool::{Tool, ToolSpec};
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
+use krusta_memory::Memory;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
 use crate::input::AgentInput;
 use crate::options::GenerateOptions;
-use crate::output::{AgentOutput, Structured};
+use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
 use crate::structured;
 
 /// Default for [`AgentBuilder::max_steps`].
 pub const DEFAULT_MAX_STEPS: u32 = 10;
+
+/// Default for [`AgentBuilder::max_parallel_tools`].
+pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 
 /// Builds the system instructions of a run from its [`RequestContext`].
 type InstructionsFn = dyn Fn(&RequestContext) -> String + Send + Sync;
@@ -62,7 +66,9 @@ pub(crate) struct AgentConfig {
     pub(crate) instructions: Instructions,
     pub(crate) tools: Vec<AgentTool>,
     pub(crate) max_steps: u32,
+    pub(crate) max_parallel_tools: usize,
     pub(crate) settings: ModelSettings,
+    pub(crate) memory: Option<Memory>,
 }
 
 /// A model with instructions and tools, run in a loop until it answers.
@@ -71,9 +77,29 @@ pub(crate) struct AgentConfig {
 /// requests. See the [crate docs](crate) for an example.
 ///
 /// Each run calls the model; when the answer asks for tools, the agent runs them
-/// concurrently, appends one `tool` message with the results in call order, and calls the
-/// model again, at most `max_steps` times. Tool failures (and calls to unknown tools) are
-/// sent back to the model as error results; they never fail the run. Model failures do.
+/// concurrently (at most [`max_parallel_tools`](AgentBuilder::max_parallel_tools) at a
+/// time), appends one `tool` message with the results in call order, and calls the model
+/// again, at most `max_steps` times. Tool failures (and calls to unknown tools) are sent
+/// back to the model as error results; they never fail the run. Model failures do.
+///
+/// # Memory
+///
+/// With [`AgentBuilder::memory`], a run that has both a thread and a resource
+/// ([`GenerateOptions::with_thread`], [`GenerateOptions::with_resource`]) first recalls the
+/// thread's history (before any model call; a thread of another resource fails the run
+/// with `not_found`), sends history + input + new messages to the model, and when the run
+/// completes (including [`StopReason::MaxSteps`](crate::StopReason::MaxSteps)) saves the
+/// input and every new message, in order. A run that fails saves nothing. A thread without
+/// a resource is `invalid_input` when memory is configured; a resource without a thread
+/// uses no memory. Without memory, nothing is recalled or saved.
+///
+/// # Tool errors
+///
+/// A tool error is sent to the model as `{"error": {"code", "message"}}`. For `internal`
+/// and `backend` errors the message is replaced by a generic one (the code is kept), so
+/// connection strings, paths and other internals of a failing tool do not reach the model
+/// or the transcript. Tools that want the model to see a reason use another code, such as
+/// `tool` or `invalid_input`.
 #[derive(Clone)]
 pub struct Agent {
     config: Arc<AgentConfig>,
@@ -92,6 +118,8 @@ impl fmt::Debug for Agent {
             .field("model", &self.config.model.info())
             .field("tools", &tools)
             .field("max_steps", &self.config.max_steps)
+            .field("max_parallel_tools", &self.config.max_parallel_tools)
+            .field("memory", &self.config.memory)
             .finish_non_exhaustive()
     }
 }
@@ -122,11 +150,23 @@ impl Agent {
         self.config.max_steps
     }
 
+    /// Maximum number of tool calls of one step that run at the same time.
+    pub fn max_parallel_tools(&self) -> usize {
+        self.config.max_parallel_tools
+    }
+
+    /// The message history memory, if configured.
+    pub fn memory(&self) -> Option<&Memory> {
+        self.config.memory.as_ref()
+    }
+
     /// Runs the agent to completion.
     ///
-    /// Fails with `invalid_input` for empty input or `max_steps` of 0, and with the
-    /// model's error (usually `model`, `rate_limited` or `timeout`) when a model call
-    /// fails. Reaching `max_steps` is not an error: see [`StopReason::MaxSteps`].
+    /// Fails with `invalid_input` for empty input, `max_steps` of 0 or (with memory) a
+    /// thread without a resource; with the memory's error (`not_found` for a thread of
+    /// another resource) when recalling or saving the history fails; and with the model's
+    /// error (usually `model`, `rate_limited` or `timeout`) when a model call fails.
+    /// Reaching `max_steps` is not an error: see [`StopReason::MaxSteps`].
     ///
     /// [`StopReason::MaxSteps`]: crate::StopReason::MaxSteps
     pub async fn generate(
@@ -143,7 +183,7 @@ impl Agent {
             None,
         )?;
         let stop = state.run_steps(&Sink::Discard).await?;
-        state.finish(stop)
+        state.finish(stop).await
     }
 
     /// Runs the agent and streams its events.
@@ -211,8 +251,17 @@ impl Agent {
     /// instead. The last assistant text is parsed as JSON (a fenced ```` ```json ```` block is
     /// accepted). When it does not parse or does not match `T`, the agent tells the model
     /// what was wrong and asks again, up to [`GenerateOptions::structured_retries`] times;
-    /// after that it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model), with
-    /// the parse error and the raw text (truncated) in the message.
+    /// after that it fails with [`ErrorCode::Model`], with the parse error and the raw text
+    /// (truncated) in the message.
+    ///
+    /// A loop that ends with [`StopReason::MaxSteps`](crate::StopReason::MaxSteps) has no
+    /// final answer: it fails with [`ErrorCode::Model`] at once, without a retry.
+    ///
+    /// The fallback to schema-in-instructions happens at most once per run, on the first
+    /// `unsupported` error of a request with `output_schema`, whatever the error's message
+    /// says; a later `unsupported` fails the run.
+    ///
+    /// With memory, the history is saved only when a valid value was parsed.
     ///
     /// ```
     /// # use krusta_agent::{Agent, GenerateOptions};
@@ -269,10 +318,16 @@ impl Agent {
         )?;
         loop {
             let stop = state.run_steps(&Sink::Discard).await?;
+            if stop == StopReason::MaxSteps {
+                return Err(Error::new(
+                    ErrorCode::Model,
+                    "the run reached max_steps without a final answer to parse",
+                ));
+            }
             let text = state.last_text();
             match structured::parse::<T>(&text) {
                 Ok(value) => {
-                    let output = state.finish(stop)?;
+                    let output = state.finish(stop).await?;
                     return Ok(Structured { value, output });
                 }
                 Err(err) if retries > 0 => {
@@ -306,7 +361,9 @@ pub struct AgentBuilder {
     instructions: Instructions,
     tools: Vec<Arc<dyn Tool>>,
     max_steps: u32,
+    max_parallel_tools: usize,
     settings: ModelSettings,
+    memory: Option<Memory>,
 }
 
 impl fmt::Debug for AgentBuilder {
@@ -316,6 +373,8 @@ impl fmt::Debug for AgentBuilder {
             .field("model", &self.model.as_ref().map(ModelProvider::info))
             .field("tools", &self.tools.len())
             .field("max_steps", &self.max_steps)
+            .field("max_parallel_tools", &self.max_parallel_tools)
+            .field("memory", &self.memory)
             .finish_non_exhaustive()
     }
 }
@@ -329,7 +388,9 @@ impl AgentBuilder {
             instructions: Instructions::None,
             tools: Vec::new(),
             max_steps: DEFAULT_MAX_STEPS,
+            max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
             settings: ModelSettings::default(),
+            memory: None,
         }
     }
 
@@ -396,6 +457,23 @@ impl AgentBuilder {
         self
     }
 
+    /// Maximum number of tool calls of one step that run at the same time. Default
+    /// [`DEFAULT_MAX_PARALLEL_TOOLS`]; 0 is invalid.
+    ///
+    /// Calls beyond the cap wait for a running one to finish; results keep call order.
+    pub fn max_parallel_tools(mut self, max_parallel_tools: usize) -> Self {
+        self.max_parallel_tools = max_parallel_tools;
+        self
+    }
+
+    /// Message history memory: runs with a thread and a resource recall the thread's
+    /// history before calling the model and save their messages when they complete. See
+    /// [`Agent`] (section Memory).
+    pub fn memory(mut self, memory: Memory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
     /// Generation settings for every run.
     pub fn settings(mut self, settings: ModelSettings) -> Self {
         self.settings = settings;
@@ -405,7 +483,7 @@ impl AgentBuilder {
     /// Checks the configuration and builds the agent.
     ///
     /// Fails with `invalid_input` when the id is invalid, the model is missing,
-    /// `max_steps` is 0 or two tools share a name.
+    /// `max_steps` or `max_parallel_tools` is 0, or two tools share a name.
     pub fn build(self) -> Result<Agent> {
         let id = AgentId::try_from(self.id)?;
         let model = self
@@ -414,6 +492,11 @@ impl AgentBuilder {
         if self.max_steps == 0 {
             return Err(Error::invalid_input(format!(
                 "agent `{id}`: max_steps must be at least 1"
+            )));
+        }
+        if self.max_parallel_tools == 0 {
+            return Err(Error::invalid_input(format!(
+                "agent `{id}`: max_parallel_tools must be at least 1"
             )));
         }
         let mut names = HashSet::new();
@@ -436,7 +519,9 @@ impl AgentBuilder {
                 instructions: self.instructions,
                 tools,
                 max_steps: self.max_steps,
+                max_parallel_tools: self.max_parallel_tools,
                 settings: self.settings,
+                memory: self.memory,
             }),
         })
     }

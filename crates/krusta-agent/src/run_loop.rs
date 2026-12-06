@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use futures_util::future::join_all;
 use krusta_core::connector::{ModelEvent, ModelProvider, ModelRequest, ModelResponse};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
@@ -79,9 +78,16 @@ pub(crate) struct RunState {
     settings: krusta_core::connector::ModelSettings,
     tools: Vec<ToolSpec>,
     max_steps: u32,
-    /// Input followed by every message the run created.
+    /// Recalled history, then the input, then every message the run created.
     conversation: Vec<Message>,
-    input_len: usize,
+    /// Index of the first input message (the length of the recalled history).
+    input_start: usize,
+    /// Index of the first message the run created.
+    new_start: usize,
+    /// Where history is recalled from and saved to; `None` when the run uses no memory.
+    memory: Option<krusta_memory::Memory>,
+    /// Whether [`load_history`](Self::load_history) already ran.
+    history_loaded: bool,
     steps: Vec<Step>,
     output: Option<OutputSchema>,
 }
@@ -106,6 +112,16 @@ impl RunState {
         if max_steps == 0 {
             return Err(Error::invalid_input("max_steps must be at least 1"));
         }
+        let memory = match (&config.memory, &options.thread_id, &options.resource_id) {
+            (Some(_), Some(thread), None) => {
+                return Err(Error::invalid_input(format!(
+                    "agent `{}` has memory: thread `{thread}` needs a resource_id",
+                    config.id
+                )));
+            }
+            (Some(memory), Some(_), Some(_)) => Some(memory.clone()),
+            _ => None,
+        };
         let mut run = Run::for_agent(config.id.clone());
         run.id = run_id;
         run.thread_id = options.thread_id;
@@ -116,8 +132,11 @@ impl RunState {
             system: config.instructions.resolve(&options.context),
             settings: options.settings.unwrap_or_else(|| config.settings.clone()),
             tools: config.tools.iter().map(|t| t.spec.clone()).collect(),
-            input_len: conversation.len(),
+            input_start: 0,
+            new_start: conversation.len(),
             conversation,
+            memory,
+            history_loaded: false,
             max_steps,
             run,
             steps: Vec::new(),
@@ -136,7 +155,7 @@ impl RunState {
 
     /// Text of the last assistant message, empty if there is none.
     pub(crate) fn last_text(&self) -> String {
-        self.conversation[self.input_len..]
+        self.conversation[self.new_start..]
             .iter()
             .rev()
             .find(|m| m.role == Role::Assistant)
@@ -149,8 +168,40 @@ impl RunState {
         self.conversation.push(message);
     }
 
-    /// Runs the tool loop for at most `max_steps` model calls.
+    /// Recalls the thread's history and puts it before the input, once per run (later
+    /// calls do nothing). Without memory it only marks the history as loaded.
+    pub(crate) async fn load_history(&mut self) -> Result<()> {
+        if self.history_loaded {
+            return Ok(());
+        }
+        if let (Some(memory), Some(thread), Some(resource)) =
+            (&self.memory, &self.run.thread_id, &self.run.resource_id)
+        {
+            let history = memory.recall(thread, resource).await?;
+            let len = history.len();
+            self.conversation.splice(0..0, history);
+            self.input_start += len;
+            self.new_start += len;
+        }
+        self.history_loaded = true;
+        Ok(())
+    }
+
+    /// Saves the input and every new message to the thread, in order (with memory only).
+    async fn save_history(&self) -> Result<()> {
+        if let (Some(memory), Some(thread), Some(resource)) =
+            (&self.memory, &self.run.thread_id, &self.run.resource_id)
+        {
+            memory
+                .save(thread, resource, &self.conversation[self.input_start..])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Runs the tool loop for at most `max_steps` model calls, after loading the history.
     pub(crate) async fn run_steps(&mut self, sink: &Sink) -> Result<StopReason> {
+        self.load_history().await?;
         for _ in 0..self.max_steps {
             let response = self.call_model(sink).await?;
             self.run.usage += response.usage;
@@ -186,8 +237,10 @@ impl RunState {
         Ok(StopReason::MaxSteps)
     }
 
-    /// Completes the run and builds the output.
-    pub(crate) fn finish(mut self, stop: StopReason) -> Result<AgentOutput> {
+    /// Saves the history (with memory), completes the run and builds the output. A failed
+    /// save fails the run.
+    pub(crate) async fn finish(mut self, stop: StopReason) -> Result<AgentOutput> {
+        self.save_history().await?;
         self.run.transition(RunStatus::Completed)?;
         let text = self.last_text();
         let finish_reason = self
@@ -196,7 +249,7 @@ impl RunState {
             .map_or(krusta_core::connector::FinishReason::Other, |step| {
                 step.finish_reason
             });
-        let messages = self.conversation.split_off(self.input_len);
+        let messages = self.conversation.split_off(self.new_start);
         Ok(AgentOutput {
             run: self.run,
             messages,
@@ -207,8 +260,9 @@ impl RunState {
         })
     }
 
-    /// One model call. Falls back to schema-in-instructions once when the provider does not
-    /// support `output_schema`.
+    /// One model call. Falls back to schema-in-instructions once per run when a request with
+    /// `output_schema` fails with `unsupported` (any `unsupported` error, whatever its
+    /// message).
     async fn call_model(&mut self, sink: &Sink) -> Result<ModelResponse> {
         let request = self.request();
         match self.send(&request, sink).await {
@@ -314,10 +368,15 @@ impl RunState {
         ))
     }
 
-    /// Runs every call concurrently (no spawn: the futures are polled together) and returns
-    /// one `tool` message with the results in call order.
+    /// Runs the calls concurrently, at most `max_parallel_tools` at a time (no spawn: the
+    /// futures are polled together), and returns one `tool` message with the results in
+    /// call order.
     async fn run_tools(&self, calls: Vec<Call>, sink: &Sink) -> Message {
-        let results = join_all(calls.into_iter().map(|call| self.run_tool(call))).await;
+        let results: Vec<ContentPart> =
+            futures_util::stream::iter(calls.into_iter().map(|call| self.run_tool(call)))
+                .buffered(self.config.max_parallel_tools)
+                .collect()
+                .await;
         for part in &results {
             if let ContentPart::ToolResult {
                 call_id,
@@ -396,6 +455,14 @@ fn tool_calls(message: &Message) -> Vec<Call> {
 
 /// What the model sees when a call fails: `{"error": {"code", "message"}}`, the same shape
 /// as HTTP error bodies.
+///
+/// `internal` and `backend` messages often hold internals (hosts, paths, queries): the model
+/// gets a generic message with the code instead.
 fn error_output(err: &Error) -> Value {
-    json!({"error": {"code": err.code().as_str(), "message": err.message()}})
+    let message = match err.code() {
+        ErrorCode::Internal => "the tool failed (internal error)",
+        ErrorCode::Backend => "the tool failed (backend error)",
+        _ => err.message(),
+    };
+    json!({"error": {"code": err.code().as_str(), "message": message}})
 }

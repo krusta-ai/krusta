@@ -12,6 +12,8 @@
 //! - [`Agent::generate_as`] parses the answer into your own type ([`Structured`]).
 //! - `Agent` implements [`AgentRunner`](krusta_core::runner::AgentRunner), so a server can
 //!   run it.
+//! - With [`AgentBuilder::memory`] (a [`krusta_memory::Memory`]), runs on a thread recall
+//!   its history and save their messages.
 //!
 //! # Example
 //!
@@ -108,8 +110,17 @@ mod runner;
 mod stream;
 mod structured;
 
-pub use agent::{Agent, AgentBuilder, DEFAULT_MAX_STEPS};
+pub use agent::{Agent, AgentBuilder, DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_MAX_STEPS};
 pub use input::AgentInput;
 pub use options::GenerateOptions;
 pub use output::{AgentOutput, Step, StopReason, Structured};
 pub use stream::AgentStream;
+
+// Agents are shared between requests and streams are moved into server tasks: keep these
+// bounds (RFC 0004).
+const _: fn() = || {
+    fn shareable<T: Send + Sync + Clone + 'static>() {}
+    fn streamable<T: Send + Sync + Unpin + 'static>() {}
+    shareable::<Agent>();
+    streamable::<AgentStream>();
+};

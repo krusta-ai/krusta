@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
@@ -27,14 +28,21 @@ type Driver = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// message; when it asked for tools, one `ToolResult` per call (in call order, after all
 /// calls of the step finished) and `Message` with the `tool` message; finally exactly one
 /// `RunFinished`. A failure (including invalid input) ends the stream with
-/// `RunFinished { status: failed, error }`.
+/// `RunFinished { status: failed, error }`; with memory, a failed history recall ends the
+/// stream that way right after `RunStarted`, before any model call.
+///
+/// `Send + Sync + Unpin + 'static`: the run future is only `Send` (the futures of
+/// `async_trait` providers and tools are not `Sync`), so it is kept in a
+/// [`Mutex`] that is never locked, only reached through `&mut self` in `poll_next`.
 ///
 /// No task is spawned: the run is a future polled by [`poll_next`](Stream::poll_next)
 /// itself, so it only makes progress while the stream is polled, and dropping the stream
 /// drops the run, cancelling the model request and tool calls in flight.
 pub struct AgentStream {
     run_id: RunId,
-    driver: Option<Driver>,
+    /// `None` once the run finished. The `Mutex` only makes the stream `Sync`; it is never
+    /// locked (see `poll_next`).
+    driver: Option<Mutex<Driver>>,
     events: mpsc::Receiver<RunEvent>,
 }
 
@@ -53,7 +61,7 @@ impl AgentStream {
         let driver: Driver = Box::pin(drive(state, Sink::Channel(tx)));
         Self {
             run_id,
-            driver: Some(driver),
+            driver: Some(Mutex::new(driver)),
             events,
         }
     }
@@ -72,7 +80,12 @@ impl Stream for AgentStream {
         // Drive the run first so it can fill the buffer; it also registers `cx`'s waker,
         // so a run blocked on a full buffer is woken when `poll_recv` frees a slot.
         if let Some(driver) = this.driver.as_mut()
-            && driver.as_mut().poll(cx).is_ready()
+            && driver
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                .poll(cx)
+                .is_ready()
         {
             // The run dropped its sender: `poll_recv` ends after the buffered events.
             this.driver = None;
@@ -98,7 +111,11 @@ async fn drive(state: Result<RunState>, sink: Sink) {
     sink.emit(RunEvent::RunStarted).await;
     let result = state.run_steps(&sink).await;
     let usage = state.usage();
-    let finished = match result.and_then(|stop| state.finish(stop)) {
+    let finished = match result {
+        Ok(stop) => state.finish(stop).await,
+        Err(err) => Err(err),
+    };
+    let finished = match finished {
         Ok(output) => RunEvent::RunFinished {
             status: RunStatus::Completed,
             usage: output.usage(),

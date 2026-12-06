@@ -1195,6 +1195,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "krusta-core",
+ "krusta-memory",
  "schemars",
  "serde",
  "serde_json",
