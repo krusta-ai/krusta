@@ -1,6 +1,7 @@
 //! The app's agents and the `Krusta` service that serves them.
 
 mod echo;
+mod tools;
 
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use laravel::config::Section;
 use laravel::container::singleton;
 
 pub use echo::Echo;
+pub use tools::SendFeedback;
 
 use crate::config::krusta::Krusta as KrustaConfig;
 
@@ -37,13 +39,16 @@ async fn krusta(config: Section<KrustaConfig>) -> laravel::Result<Krusta> {
     Ok(Krusta::new(server)?)
 }
 
-/// The chat page's agent. Add tools here with `.tool(...)`.
+/// The chat page's agent. Add tools here with `.tool(...)`; `.require_approval(name)` makes
+/// the run wait until the user approves each call of that tool on the chat page.
 fn assistant(model: Arc<dyn ModelProvider>, memory: Memory) -> krusta::Result<Agent> {
     Agent::builder(ASSISTANT)
         .description("Answers the questions of the app's users.")
         .model_arc(model)
         .instructions(INSTRUCTIONS)
         .memory(memory)
+        .tool(SendFeedback)
+        .require_approval("send_feedback")
         .build()
 }
 
