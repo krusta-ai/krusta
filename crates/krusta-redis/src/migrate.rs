@@ -10,6 +10,13 @@
 //! Lua script that only moves a record still at its earlier key and still holding the
 //! value just read, so the migration is idempotent and two processes can run it at once:
 //! whichever moves a record first wins, the other skips it.
+//!
+//! Each script reads and checks the type of every key it touches before its first write,
+//! and none of its writes can fail on the type of a key, so a corrupt key never leaves a
+//! record half moved nor blocks later migrations: a thread, run or queued-run key that is
+//! not a string moves to `default` as it is, an index entry that is not a hash counts as
+//! no entry, and a resource index that is not a sorted set is left alone. Reading such a
+//! key keeps failing with `backend`, as before.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -44,38 +51,81 @@ return 1
     )
 });
 
+/// Reads an earlier record without failing on a key of another type.
+///
+/// KEYS: record, then optionally the earlier index entry of a thread. Returns the
+/// record's type, its value when it is a string, and the index entry's `index` and
+/// `member` when the entry is a hash (`false`, a nil reply, for what is absent).
+static READ: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local kind = redis.call('TYPE', KEYS[1]).ok
+local value = false
+if kind == 'string' then
+  value = redis.call('GET', KEYS[1])
+end
+local index, member = false, false
+if KEYS[2] and redis.call('TYPE', KEYS[2]).ok == 'hash' then
+  local entry = redis.call('HMGET', KEYS[2], 'index', 'member')
+  index, member = entry[1], entry[2]
+end
+return {kind, value, index, member}
+",
+    )
+});
+
 /// Moves a thread of the earlier layout, with its messages and its index member.
 ///
+/// Every read and type check comes before the first write, and no write can fail on the
+/// type of a key, so a corrupt key never leaves a thread half moved.
+///
 /// KEYS: earlier thread, earlier messages, earlier index entry, thread, messages, index
-/// entry. ARGV: the earlier thread value as read, the migrated thread value, the earlier
-/// index key prefix, the index key prefix. Returns 1 when moved, 0 when the earlier
-/// thread is gone (moved by another process), -1 when a key it would write exists, -2
-/// when the earlier value changed since it was read.
+/// entry, then optionally the earlier resource index (to remove the member from) and the
+/// resource index (to add it to). ARGV: the earlier thread value as read, the migrated
+/// thread value, the index entry's `index` and `member` as read (empty when absent).
+/// Returns 1 when moved, 0 when the earlier thread is gone (moved by another process),
+/// -1 when a key it would write exists, -2 when the earlier thread or index entry changed
+/// since it was read. An earlier resource index that is not a sorted set is left alone,
+/// and a resource index that is not a sorted set (or absent) gets no member: reading it
+/// fails with `backend` either way, as before.
 static MOVE_THREAD: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-local earlier = redis.call('GET', KEYS[1])
-if not earlier then
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'none' then
   return 0
 end
-if earlier ~= ARGV[1] then
+if kind ~= 'string' or redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return -2
+end
+local index, member = '', ''
+if redis.call('TYPE', KEYS[3]).ok == 'hash' then
+  local entry = redis.call('HMGET', KEYS[3], 'index', 'member')
+  index, member = entry[1] or '', entry[2] or ''
+end
+if index ~= ARGV[3] or member ~= ARGV[4] then
   return -2
 end
 if redis.call('EXISTS', KEYS[4], KEYS[5], KEYS[6]) > 0 then
   return -1
 end
+local remove = KEYS[7] and redis.call('TYPE', KEYS[7]).ok == 'zset'
+local add = false
+if KEYS[8] then
+  local target = redis.call('TYPE', KEYS[8]).ok
+  add = target == 'zset' or target == 'none'
+end
+local messages = redis.call('EXISTS', KEYS[2]) == 1
 redis.call('SET', KEYS[4], ARGV[2])
-if redis.call('EXISTS', KEYS[2]) == 1 then
+if messages then
   redis.call('RENAME', KEYS[2], KEYS[5])
 end
-local entry = redis.call('HMGET', KEYS[3], 'index', 'member')
-if entry[1] and entry[2] then
-  redis.call('ZREM', entry[1], entry[2])
-  if string.sub(entry[1], 1, #ARGV[3]) == ARGV[3] then
-    local index = ARGV[4] .. string.sub(entry[1], #ARGV[3] + 1)
-    redis.call('ZADD', index, 0, entry[2])
-    redis.call('HSET', KEYS[6], 'index', index, 'member', entry[2])
-  end
+if remove then
+  redis.call('ZREM', KEYS[7], ARGV[4])
+end
+if add then
+  redis.call('ZADD', KEYS[8], 0, ARGV[4])
+  redis.call('HSET', KEYS[6], 'index', KEYS[8], 'member', ARGV[4])
 end
 redis.call('DEL', KEYS[1], KEYS[3])
 return 1
@@ -84,24 +134,26 @@ return 1
 });
 
 /// Moves a run or a queued-run record of the earlier layout, and the run's checkpoints.
+/// Reads and checks every key before the first write, like [`MOVE_THREAD`].
 ///
 /// KEYS: earlier record, record, then optionally earlier checkpoints and checkpoints.
 /// ARGV: the earlier value as read, the migrated value. Returns like [`MOVE_THREAD`].
 static MOVE_RECORD: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-local earlier = redis.call('GET', KEYS[1])
-if not earlier then
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'none' then
   return 0
 end
-if earlier ~= ARGV[1] then
+if kind ~= 'string' or redis.call('GET', KEYS[1]) ~= ARGV[1] then
   return -2
 end
 if redis.call('EXISTS', KEYS[2]) == 1 or (KEYS[4] and redis.call('EXISTS', KEYS[4]) == 1) then
   return -1
 end
+local list = KEYS[3] and redis.call('EXISTS', KEYS[3]) == 1
 redis.call('SET', KEYS[2], ARGV[2])
-if KEYS[3] and redis.call('EXISTS', KEYS[3]) == 1 then
+if list then
   redis.call('RENAME', KEYS[3], KEYS[4])
 end
 redis.call('DEL', KEYS[1])
@@ -110,21 +162,29 @@ return 1
     )
 });
 
-/// Moves a list (messages, checkpoints) of the earlier layout whose thread or run does
-/// not exist to `default`. A list whose thread or run still exists in the earlier layout
-/// is left for that record's move.
+/// Moves a key of the earlier layout as it is, whatever its type, unless the key it
+/// moves to exists: a list whose thread or run is gone (messages, checkpoints), or a
+/// thread, run or queued-run key that is not a string. A list whose thread or run still
+/// exists in the earlier layout is left for that record's move. `RENAME` works on every
+/// type, so a corrupt key moves too, and reading it fails with `backend` as before.
 ///
-/// KEYS: earlier thread or run, earlier list, list. Returns like [`MOVE_THREAD`].
-static MOVE_ORPHAN: LazyLock<Script> = LazyLock::new(|| {
+/// KEYS: the key, the key it moves to, then optionally the earlier thread or run of a
+/// list. ARGV: the type the key had when read, or empty for any type. Returns like
+/// [`MOVE_THREAD`].
+static MOVE_AS_IS: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('EXISTS', KEYS[2]) == 0 then
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'none' or (KEYS[3] and redis.call('EXISTS', KEYS[3]) == 1) then
   return 0
 end
-if redis.call('EXISTS', KEYS[3]) == 1 then
+if ARGV[1] ~= '' and kind ~= ARGV[1] then
+  return -2
+end
+if redis.call('EXISTS', KEYS[2]) == 1 then
   return -1
 end
-redis.call('RENAME', KEYS[2], KEYS[3])
+redis.call('RENAME', KEYS[1], KEYS[2])
 return 1
 ",
     )
@@ -159,7 +219,7 @@ pub(crate) async fn migrate(conn: &ConnectionManager, prefix: &str) -> Result<()
 }
 
 /// Whether the store under `prefix` is at an earlier version than [`STORE_VERSION`].
-/// Fails with `backend` when a newer release wrote it.
+/// Fails with `backend` when a newer release wrote it, or the recorded version is negative.
 async fn needs_migration(
     conn: &mut ConnectionManager,
     version_key: &str,
@@ -169,11 +229,18 @@ async fn needs_migration(
     match version.unwrap_or(0) {
         STORE_VERSION => Ok(false),
         0 => Ok(true),
-        newer => Err(Error::new(
+        newer if newer > STORE_VERSION => Err(Error::new(
             ErrorCode::Backend,
             format!(
                 "the redis store under `{prefix}` is at version {newer}, written by a newer \
                  release; this release knows version {STORE_VERSION}"
+            ),
+        )),
+        unknown => Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "the redis store under `{prefix}` records version {unknown} in \
+                 `{version_key}`, which no release writes; versions start at 0"
             ),
         )),
     }
@@ -242,7 +309,7 @@ impl Layout<'_> {
         ];
         for (kind, ids, rewrite) in kinds {
             for id in ids {
-                if let Some(value) = self.read(conn, kind, id).await? {
+                if let Earlier::Value(value) = self.read(conn, kind, id).await?.record {
                     tenant_id(&self.earlier(kind, id), &rewrite(&value).0)?;
                 }
             }
@@ -271,41 +338,67 @@ impl Layout<'_> {
         }
         for (owner, list) in [("thread", "messages"), ("run", "checkpoints")] {
             for id in self.earlier_ids(conn, list).await? {
-                self.move_orphan(conn, owner, list, &id).await?;
+                let owner = self.earlier(owner, &id);
+                self.move_as_is(conn, list, &id, "", Some(owner)).await?;
             }
         }
         Ok(())
     }
 
-    /// The value of an earlier record, `None` when it is gone.
-    async fn read(
-        &self,
-        conn: &mut ConnectionManager,
-        kind: &str,
-        id: &str,
-    ) -> Result<Option<String>> {
-        conn.get(self.earlier(kind, id))
-            .await
-            .map_err(Error::backend)
+    /// An earlier record, and for a thread its index entry, read without failing on keys
+    /// of another type.
+    async fn read(&self, conn: &mut ConnectionManager, kind: &str, id: &str) -> Result<Read> {
+        let mut invocation = READ.key(self.earlier(kind, id));
+        if kind == "thread" {
+            invocation.key(self.earlier("thread_index", id));
+        }
+        let (kind, value, index, member): (String, Option<String>, Option<String>, Option<String>) =
+            invocation
+                .invoke_async(conn)
+                .await
+                .map_err(Error::backend)?;
+        let record = match (kind.as_str(), value) {
+            ("none", _) => Earlier::Gone,
+            ("string", Some(value)) => Earlier::Value(value),
+            _ => Earlier::Other(kind),
+        };
+        Ok(Read {
+            record,
+            index: index.zip(member),
+        })
     }
 
     async fn move_thread(&self, conn: &mut ConnectionManager, id: &str) -> Result<()> {
-        let Some(value) = self.read(conn, "thread", id).await? else {
-            return Ok(());
+        let read = self.read(conn, "thread", id).await?;
+        let value = match read.record {
+            Earlier::Gone => return Ok(()),
+            Earlier::Other(kind) => return self.move_as_is(conn, "thread", id, &kind, None).await,
+            Earlier::Value(value) => value,
         };
         let (tenant, migrated) = migrate_owned(&value);
         let tenant = tenant_id(&self.earlier("thread", id), &tenant)?;
-        let moved: i64 = MOVE_THREAD
+        let (index, member) = read.index.unwrap_or_default();
+        let mut invocation = MOVE_THREAD.prepare_invoke();
+        invocation
             .key(self.earlier("thread", id))
             .key(self.earlier("messages", id))
             .key(self.earlier("thread_index", id))
             .key(self.current(&tenant, "thread", id))
             .key(self.current(&tenant, "messages", id))
-            .key(self.current(&tenant, "thread_index", id))
+            .key(self.current(&tenant, "thread_index", id));
+        if !index.is_empty() && !member.is_empty() {
+            invocation.key(&index);
+            // An entry that points outside the earlier resource indexes gets no new one.
+            let earlier = format!("{}threads:", self.prefix);
+            if let Some(resource) = index.strip_prefix(&earlier) {
+                invocation.key(self.current(&tenant, "threads", resource));
+            }
+        }
+        let moved: i64 = invocation
             .arg(value)
             .arg(migrated)
-            .arg(format!("{}threads:", self.prefix))
-            .arg(self.current(&tenant, "threads", ""))
+            .arg(&index)
+            .arg(&member)
             .invoke_async(conn)
             .await
             .map_err(Error::backend)?;
@@ -319,8 +412,10 @@ impl Layout<'_> {
         id: &str,
         list: Option<&str>,
     ) -> Result<()> {
-        let Some(value) = self.read(conn, kind, id).await? else {
-            return Ok(());
+        let value = match self.read(conn, kind, id).await?.record {
+            Earlier::Gone => return Ok(()),
+            Earlier::Other(found) => return self.move_as_is(conn, kind, id, &found, None).await,
+            Earlier::Value(value) => value,
         };
         let (tenant, migrated) = if list.is_some() {
             migrate_owned(&value)
@@ -346,23 +441,48 @@ impl Layout<'_> {
         check_moved(moved, &self.earlier(kind, id), &tenant)
     }
 
-    async fn move_orphan(
+    /// Moves the earlier key `<kind>:<id>` of type `found` (any type when empty) to
+    /// `default` as it is, unless `owner` exists; see [`MOVE_AS_IS`].
+    async fn move_as_is(
         &self,
         conn: &mut ConnectionManager,
-        owner: &str,
-        list: &str,
+        kind: &str,
         id: &str,
+        found: &str,
+        owner: Option<String>,
     ) -> Result<()> {
         let local = TenantId::local();
-        let moved: i64 = MOVE_ORPHAN
-            .key(self.earlier(owner, id))
-            .key(self.earlier(list, id))
-            .key(self.current(&local, list, id))
+        let mut invocation = MOVE_AS_IS.prepare_invoke();
+        invocation
+            .key(self.earlier(kind, id))
+            .key(self.current(&local, kind, id));
+        if let Some(owner) = owner {
+            invocation.key(owner);
+        }
+        let moved: i64 = invocation
+            .arg(found)
             .invoke_async(conn)
             .await
             .map_err(Error::backend)?;
-        check_moved(moved, &self.earlier(list, id), &local)
+        check_moved(moved, &self.earlier(kind, id), &local)
     }
+}
+
+/// An earlier record as [`READ`] found it.
+enum Earlier {
+    /// The key is gone.
+    Gone,
+    /// A string: the record's value.
+    Value(String),
+    /// A key of another type (named), which moves to `default` as it is.
+    Other(String),
+}
+
+/// What [`Layout::read`] returns.
+struct Read {
+    record: Earlier,
+    /// A thread's earlier index entry (`index`, `member`), when it is a hash with both.
+    index: Option<(String, String)>,
 }
 
 /// Turns the answer of a move script into a result.

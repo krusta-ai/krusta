@@ -199,7 +199,8 @@ impl RedisStore {
         crate::migrate::migrate(&self.conn, &self.prefix).await
     }
 
-    /// Replaces the key prefix (default `krusta:`).
+    /// Replaces the key prefix (default `krusta:`). A [`RedisCache`](crate::RedisCache)
+    /// must not use the same prefix; see the [crate docs](crate#deployment-notes).
     #[must_use]
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();

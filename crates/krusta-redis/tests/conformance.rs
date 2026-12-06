@@ -966,3 +966,108 @@ async fn a_newer_store_version_fails_the_migration() {
     assert_eq!(err.code(), ErrorCode::Backend);
     redis.cleanup().await;
 }
+
+/// Keys of the wrong type in the earlier layout (an index entry that is not a hash, a
+/// resource index that is not a sorted set, a thread, run or queued run that is not a
+/// string) neither fail the migration nor leave a record half moved: each record moves,
+/// and only reading the corrupt key fails.
+#[tokio::test]
+async fn earlier_keys_of_the_wrong_type_do_not_block_the_migration() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::{ResourceId, ThreadId};
+    use krusta_core::message::Message;
+    use krusta_core::page::PageRequest;
+
+    let Some(redis) = TestRedis::connect("migration-types").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    seed_earlier_layout(&redis.conn, &prefix).await;
+    let thread = Thread::new(ResourceId::try_from("s").unwrap());
+    let user_owner = Some(r#"{"user_id": "dan"}"#);
+    let message = serde_json::to_string(&Message::user("oi")).unwrap();
+    let checkpoint =
+        serde_json::json!({"run_id": "run_hash", "seq": 0, "state": {}, "created_at": 1});
+    let mut pipe = krusta_redis::redis::pipe();
+    pipe.set(
+        format!("{prefix}thread:t_entry"),
+        earlier_record(&thread, "t_entry", user_owner),
+    )
+    .set(format!("{prefix}thread_index:t_entry"), "not a hash")
+    .set(
+        format!("{prefix}thread:t_index"),
+        earlier_record(&thread, "t_index", user_owner),
+    )
+    .hset_multiple(
+        format!("{prefix}thread_index:t_index"),
+        &[
+            ("index", format!("{prefix}threads:s")),
+            ("member", "0000000000000000:t_index".to_owned()),
+        ],
+    )
+    .set(format!("{prefix}threads:s"), "not a sorted set")
+    .rpush(format!("{prefix}thread:t_list"), "not a string")
+    .rpush(format!("{prefix}messages:t_list"), &message)
+    .hset(format!("{prefix}run:run_hash"), "not", "a string")
+    .rpush(
+        format!("{prefix}checkpoints:run_hash"),
+        checkpoint.to_string(),
+    )
+    .rpush(format!("{prefix}queued_run:q_list"), "not a string");
+    let () = pipe.query_async(&mut redis.conn.clone()).await.unwrap();
+
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    store.migrate().await.unwrap();
+    assert_migrated(&store).await;
+    // Only the corrupt resource index, left alone, remains of the earlier layout.
+    assert_eq!(earlier_keys(&redis.conn, &prefix).await, ["threads:s"]);
+
+    let local = TenantId::local();
+    let thread = |id: &str| ThreadId::try_from(id).unwrap();
+    let first = PageRequest::first(10);
+    for id in ["t_entry", "t_index"] {
+        let read = store.get_thread(&local, &thread(id)).await.unwrap();
+        assert_eq!(read.unwrap().owner, Some(user("dan")), "{id}");
+    }
+    let resource = ResourceId::try_from("s").unwrap();
+    let listed = store.list_threads(&local, &resource, &first).await.unwrap();
+    let ids: Vec<&str> = listed.items.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["t_index"]);
+
+    let err = store.get_thread(&local, &thread("t_list")).await;
+    assert_eq!(err.unwrap_err().code(), ErrorCode::Backend);
+    let messages = store.list_messages(&local, &thread("t_list"), &first).await;
+    assert_eq!(messages.unwrap().items.len(), 1);
+    let run = RunId::try_from("run_hash").unwrap();
+    let err = store.get_run(&local, &run).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    let checkpoint = store.latest_checkpoint(&local, &run).await.unwrap();
+    assert_eq!(checkpoint.map(|c| c.seq), Some(0));
+    let queued = RunId::try_from("q_list").unwrap();
+    let err = store.get_queued_run(&local, &queued).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+
+    store.migrate().await.unwrap();
+    redis.cleanup().await;
+}
+
+/// A negative recorded version fails the migration without blaming a newer release.
+#[tokio::test]
+async fn a_negative_store_version_fails_the_migration() {
+    let Some(redis) = TestRedis::connect("migration-negative").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let mut conn = redis.conn.clone();
+    let () = krusta_redis::redis::cmd("SET")
+        .arg(format!("{prefix}store_version"))
+        .arg(-1)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix);
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(!err.message().contains("newer"), "{}", err.message());
+    redis.cleanup().await;
+}
