@@ -423,12 +423,13 @@ pub trait ThreadStore: Send + Sync {
 ///     writing nothing, when it is not current. A `fence` of another run than the run
 ///     written (`record.run_id`, or the `run` argument of `retry_step`) is a bug in the
 ///     caller: `internal`, nothing written. So is a record (or `run` of `finish_step`)
-///     whose `tenant_id` differs from the `tenant` argument, or a `run` of `finish_step`
-///     that is not the record's run.
+///     whose `tenant_id` differs from the `tenant` argument. A `run` of `finish_step` that
+///     is not the record's run is `invalid_input`, like `to.id` of `transition_run`.
 ///   - Errors come in this order, and each writes nothing: first the checks of the
-///     arguments alone (`internal` for a tenant, run or fence mismatch, then
-///     `invalid_input` for a record's state or attempt), then the checks against storage
-///     (`conflict` for a stale fence, then `not_found`, then the `seq` or attempt
+///     arguments alone (`internal` for a tenant or fence mismatch, then `invalid_input`
+///     for a run mismatch or a record's state or attempt), then `unsupported` for a tenant
+///     the backend cannot keep ([`ensure_local_tenant`]), then the checks against storage
+///     (`conflict` for a stale fence, then `not_found`, then the state, `seq` or attempt
 ///     `conflict`).
 ///   - `begin_step` writes a `started` record. It fails with `conflict` when its `seq` is
 ///     not the run's next number (0 for the first, then the highest `seq + 1`, without
@@ -439,8 +440,9 @@ pub trait ThreadStore: Send + Sync {
 ///     database's where it has one); nothing else changes. `not_found` for a missing record;
 ///     `conflict` when it is not `started` or its attempt is not `expected_attempt`, so
 ///     only one of two workers retrying the same attempt succeeds.
-///   - `finish_step` replaces the `started` record of the same `seq` with `record`, whose
-///     state is no longer `started`, and replaces the run with `run` (usage,
+///   - `finish_step` writes the `state`, `finished_at` and `usage` of `record`, whose state
+///     is no longer `started`, into the `started` record of the same `seq`, keeping its
+///     stored `kind`, `attempt` and `started_at`, and replaces the run with `run` (usage,
 ///     `usage_through_seq`, status, `updated_at`) in the same transaction where the
 ///     backend has one. A backend without transactions writes the step first. `not_found`
 ///     for a missing record; `conflict` when the stored record is not `started` or has
