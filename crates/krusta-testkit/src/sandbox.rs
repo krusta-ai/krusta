@@ -47,7 +47,8 @@ where
     }
 }
 
-/// stdout, stderr and the exit code come back; non-zero is not an error.
+/// stdout, stderr and the exit code come back, the output byte for byte; non-zero is not
+/// an error.
 pub async fn exec_returns_output_and_exit_code(provider: &dyn SandboxProvider) {
     with_sandbox(provider, SandboxSpec::default(), |sb| {
         Box::pin(async move {
@@ -60,6 +61,14 @@ pub async fn exec_returns_output_and_exit_code(provider: &dyn SandboxProvider) {
                 .unwrap();
             assert_eq!(out.exit_code, Some(3));
             assert_eq!(out.stderr.trim_end(), "oops");
+            // Byte for byte: no newline added to output that does not end with one.
+            let out = sb
+                .exec(&exec(&["sh", "-c", "printf out; printf err >&2"]))
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout, "out");
+            assert_eq!(out.stderr, "err");
         })
     })
     .await;

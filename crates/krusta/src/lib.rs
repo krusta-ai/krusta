@@ -7,8 +7,8 @@
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends), the agent runtime (feature `agent`, on by default),
-//! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare` and
-//! `daytona`, message history memory for agents ([`history`]), agent tools for code
+//! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
+//! `daytona` and `mcp`, message history memory for agents ([`history`]), agent tools for code
 //! execution and workspace files on any sandbox behind `sandbox`, and the Studio web UI
 //! behind `studio`. The HTTP server and the CLI come next.
 //!
@@ -110,6 +110,11 @@ pub use krusta_cloudflare as cloudflare;
 /// Daytona `SandboxProvider`. Feature `daytona`.
 #[cfg(feature = "daytona")]
 pub use krusta_daytona as daytona;
+
+/// MCP client: the tools of MCP servers (stdio or streamable HTTP) as `Arc<dyn Tool>`.
+/// Feature `mcp`.
+#[cfg(feature = "mcp")]
+pub use krusta_mcp as mcp;
 
 /// Code execution and workspace file tools (`execute_code`, `read_file`, `write_file`,
 /// `list_dir`, `search`) over any `SandboxProvider`. Feature `sandbox`.
