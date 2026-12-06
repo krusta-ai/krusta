@@ -18,8 +18,8 @@ const HISTORY_LIMIT: usize = 1000;
 
 /// Shows the user's latest thread with its messages, or a new, empty thread.
 ///
-/// The thread's resource is the user's random `krusta_resource`, so each user's memory is
-/// their own. A new thread exists only once the first message is sent.
+/// The thread's resource is the user's `krusta_resource`; a resource id is scoped by its
+/// owner, so each user's memory is their own. A new thread exists only once the first message is sent.
 pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Krusta>) -> laravel::Result<Page> {
     let context = caller(&auth)
         .await

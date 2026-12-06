@@ -1,7 +1,8 @@
-//! Who may see what: threads, resources and traces belong to the caller that created
-//! them (RFC 0006, "Ownership"). Anything owned by another caller answers like an unknown
+//! Who may see what: runs, threads and traces belong to the caller that created them
+//! (RFC 0006, "Ownership"). Anything owned by another caller answers like an unknown
 //! id, so its existence is not revealed.
 
+use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
@@ -9,7 +10,6 @@ use krusta_core::owner::Owner;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
-use krusta_core::Result;
 
 use crate::runs::RunManager;
 use crate::traces::TraceQuery;

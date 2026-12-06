@@ -1132,6 +1132,14 @@ async fn threads_of_other_users_are_hidden() {
             "{thread:?}"
         );
     }
+    let res = send(
+        &router,
+        as_other(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    assert!(page.items.iter().all(|thread| thread["id"] != "t1"));
+    assert!(page.items.iter().any(|thread| thread["id"] == "t2"));
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t1"), Some("r2")).await,
         StatusCode::CONFLICT
@@ -1271,7 +1279,7 @@ async fn a_failing_store_is_not_an_empty_thread_listing() {
 #[tokio::test]
 async fn a_thread_id_taken_concurrently_is_not_found() {
     // The first read misses the thread; creating it then conflicts.
-    let router = racing_server("intruder").await;
+    let router = racing_server("other").await;
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
         StatusCode::NOT_FOUND
@@ -1303,7 +1311,7 @@ async fn a_resource_id_used_by_another_caller_stays_usable() {
 
     let store = Arc::new(krusta_core::memory::MemoryStore::default());
     let resource = krusta_core::id::ResourceId::try_from("r1").unwrap();
-    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "intruder", 2_000)] {
+    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "other", 2_000)] {
         let mut thread = krusta_core::connector::Thread::new(resource.clone());
         thread.id = ThreadId::try_from(id).unwrap();
         thread.owner = Some(Owner {

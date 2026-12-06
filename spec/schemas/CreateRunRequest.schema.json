@@ -272,7 +272,7 @@
           "type": "null"
         }
       ],
-      "description": "Owner of the thread and of the agent's memory."
+      "description": "Resource of the thread (whose memory the conversation feeds), scoped by its owner."
     },
     "thread_id": {
       "anyOf": [

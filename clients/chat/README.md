@@ -91,7 +91,7 @@ from `@krusta/chat/svelte/store` where no Svelte compiler runs (plain Node, othe
 | `client` | A `KrustaClient`. |
 | `agentId` | The agent that answers. |
 | `threadId` | Conversation to continue; created on the first message when it does not exist (needs `resourceId`). Without it, a chat with a `resourceId` uses a random thread for its lifetime, and a chat with neither keeps no memory between messages. Pass it to keep the conversation (and reattach) across page loads. |
-| `resourceId` | Owner of the thread and the agent's memory, for example the user id. |
+| `resourceId` | Resource of the thread (whose memory the conversation feeds), for example the user id. Scoped by the caller, so users never share one. |
 | `initialMessages` | History to show first (`GET /v1/threads/{id}/messages`). |
 | `storage` | `sessionStorage` or `localStorage`: remembers the run in progress so a reloaded page reattaches to it. Needs `threadId` (or `storageKey`). |
 | `storageKey` | Key in `storage`; defaults to `krusta-chat:<agentId>:<threadId>`. |

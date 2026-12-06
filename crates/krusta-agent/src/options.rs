@@ -217,7 +217,7 @@ pub struct GenerateOptions {
     pub run_id: Option<RunId>,
     /// Conversation the run belongs to, passed to tools.
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread, passed to tools.
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner; passed to tools.
     pub resource_id: Option<ResourceId>,
     /// Who is calling. Dynamic instructions are resolved from it.
     pub context: RequestContext,

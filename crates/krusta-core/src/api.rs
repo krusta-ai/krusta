@@ -138,7 +138,7 @@ pub struct CreateRunRequest {
     /// `resource_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread and of the agent's memory.
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<ResourceId>,
 }

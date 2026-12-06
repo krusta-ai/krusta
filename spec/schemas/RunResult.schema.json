@@ -408,7 +408,7 @@
               "type": "null"
             }
           ],
-          "description": "Owner of the thread and memory, if any."
+          "description": "Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any."
         },
         "status": {
           "$ref": "#/$defs/RunStatus",

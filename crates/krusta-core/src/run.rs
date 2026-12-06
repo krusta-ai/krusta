@@ -155,7 +155,7 @@ pub struct Run {
     /// Conversation the run reads and writes, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread and memory, if any.
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<ResourceId>,
     /// Who started the run, if a caller with a user or tenant did.
@@ -189,7 +189,7 @@ pub struct RunRecord {
     /// Conversation the run reads and writes, if any ([`Run::thread_id`]).
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread and memory, if any ([`Run::resource_id`]).
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any ([`Run::resource_id`]).
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
     /// Who started the run ([`Run::owner`]).
