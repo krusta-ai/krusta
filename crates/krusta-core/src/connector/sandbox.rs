@@ -30,6 +30,29 @@ pub struct ExecRequest {
     pub timeout: Option<Duration>,
 }
 
+impl ExecRequest {
+    /// A command with no working directory and no timeout.
+    ///
+    /// ```
+    /// use krusta_core::connector::ExecRequest;
+    ///
+    /// let request = ExecRequest::new(["echo", "hi"]);
+    /// assert_eq!(request.command, ["echo", "hi"]);
+    /// assert_eq!(request.cwd, None);
+    /// ```
+    pub fn new<I, S>(command: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            command: command.into_iter().map(Into::into).collect(),
+            cwd: None,
+            timeout: None,
+        }
+    }
+}
+
 /// Result of a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecOutput {

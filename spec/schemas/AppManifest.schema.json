@@ -119,7 +119,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/AppManifest.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "What `krusta build` produced: written as `krusta-manifest.json` at the\nroot of the bundle, next to the binary.\n\nThe bundle is everything the app needs to run: the release binary, `krusta.json` and\nthe instructions files it references. Every file is listed with its digest, so a\ndeployer can check the bundle before running it.",
+  "description": "What `krusta build` produced: written as `krusta-manifest.json` at the\nroot of the bundle, next to the binary.\n\nThe bundle is everything the app needs to run: the release binary, `krusta.json` and\nthe instructions files it references. Every file is listed with its digest, so a\ndeployer can check the bundle before running it.\n\nParsing rejects a manifest that breaks the rules its field docs state. Unknown fields\nare ignored.",
   "properties": {
     "agents": {
       "default": [],

@@ -4,6 +4,7 @@
 //! truth for which transitions are legal, and [`Run::transition`] refuses the rest, so no
 //! backend or caller can put a run in an impossible state.
 
+use std::fmt;
 use std::ops::{Add, AddAssign};
 
 use schemars::JsonSchema;
@@ -74,6 +75,13 @@ impl RunStatus {
             Suspended => matches!(next, Running | Failed | Cancelled),
             Completed | Failed | Cancelled => false,
         }
+    }
+}
+
+impl fmt::Display for RunStatus {
+    /// Writes the wire name, as [`RunStatus::as_str`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -202,22 +210,32 @@ pub struct Run {
 /// Convert with `Run::try_from(record)`, which checks the same invariants as
 /// deserialization.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[expect(missing_docs, reason = "the fields mirror `Run`, documented there")]
 pub struct RunRecord {
+    /// Unique id ([`Run::id`]).
     pub id: RunId,
+    /// What runs ([`Run::target`]).
     pub target: RunTarget,
+    /// Current status ([`Run::status`]).
     pub status: RunStatus,
+    /// Conversation the run reads and writes, if any ([`Run::thread_id`]).
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
+    /// Owner of the thread and memory, if any ([`Run::resource_id`]).
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
+    /// Who started the run ([`Run::owner`]).
     #[serde(default)]
     pub owner: Option<RunOwner>,
+    /// Token usage so far ([`Run::usage`]).
     #[serde(default)]
     pub usage: Usage,
+    /// Why the run failed ([`Run::error`]). Must be set exactly when `status` is `failed`,
+    /// or the conversion to [`Run`] fails.
     #[serde(default)]
     pub error: Option<ErrorBody>,
+    /// Creation time ([`Run::created_at`]).
     pub created_at: Timestamp,
+    /// Time of the last change ([`Run::updated_at`]).
     pub updated_at: Timestamp,
 }
 
@@ -308,7 +326,7 @@ impl Run {
     fn check_transition(&self, next: RunStatus) -> Result<()> {
         if !self.status.can_transition_to(next) {
             return Err(Error::conflict(format!(
-                "run `{}` cannot go from {:?} to {next:?}",
+                "run `{}` cannot go from {} to {next}",
                 self.id, self.status
             )));
         }
@@ -345,6 +363,24 @@ mod tests {
         RunStatus::Failed,
         RunStatus::Cancelled,
     ];
+
+    #[test]
+    fn display_is_the_wire_name() {
+        for status in ALL {
+            assert_eq!(status.to_string(), status.as_str());
+        }
+    }
+
+    #[test]
+    fn conflict_message_uses_wire_names() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let err = run.transition(RunStatus::Completed).unwrap_err();
+        assert!(
+            err.message().contains("from pending to completed"),
+            "{}",
+            err.message()
+        );
+    }
 
     #[test]
     fn terminal_states_never_move() {
