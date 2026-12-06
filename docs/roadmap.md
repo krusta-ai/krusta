@@ -33,7 +33,7 @@ A useful agent runs locally, with a playground, traces and a sandbox.
 - Tool approval: a person approves or rejects a tool call before it runs.
 - Basic memory (history per thread) and storage backends: in-memory, SQLite, Postgres
   (with pgvector), Redis and Cloudflare D1, R2 and Vectorize.
-- Custom lints (for example, no blocking I/O inside `async fn`) a check that every feature
+- Custom lints (for example, no blocking I/O inside `async fn`), a check that every feature
   combination builds, and semver checks once crates are published.
 - Daytona sandbox: a code-execution tool and filesystem access.
 - OpenAPI spec for the HTTP API `v1`.
