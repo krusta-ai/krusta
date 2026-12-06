@@ -22,7 +22,8 @@ use crate::{Krusta, to_laravel_error};
 ///
 /// The job is named `krusta.run_agent`, so payloads already queued keep resolving if the
 /// type moves. It is tried once (a model call is not idempotent) with a 10 minute timeout,
-/// like [`RUN_TIMEOUT`](crate::RUN_TIMEOUT).
+/// like [`RUN_TIMEOUT`](crate::RUN_TIMEOUT). So a worker whose run table is full
+/// (`rate_limited`) fails the run for good rather than retrying it later.
 #[derive(Debug, Clone, Serialize, Deserialize, Queueable)]
 pub struct RunAgent {
     /// The run that [`Krusta::dispatch`] stored as `pending`.
@@ -47,7 +48,8 @@ impl RunAgent {
     ///
     /// A suspended run is left as it is: nothing is stuck, it waits for a person. A run
     /// that another worker is still driving can show `failed` for a moment, until that
-    /// worker stores how it ended.
+    /// worker stores how it ended. After a timeout the run may show this hook's error
+    /// rather than `timeout`; it ends `failed` either way.
     async fn failed(self, _error: &laravel::Error, krusta: Inject<Krusta>) -> laravel::Result<()> {
         // A fixed message: the run's owner reads it. Laravel reports the job's error.
         let stored = Error::internal("the queued job failed");
@@ -78,11 +80,18 @@ async fn run_stored(krusta: &Krusta, run_id: &RunId) -> Result<()> {
     let agent = krusta
         .agent(agent_id)
         .ok_or_else(|| Error::not_found("agent", agent_id))?;
-    match state.runs().start_stored(agent, run_id).await? {
-        Some(guard) => guard.wait().await.map(drop),
-        // No longer pending: another delivery started it, or it was cancelled.
-        None => Ok(()),
+    if let Some(guard) = state.runs().start_stored(agent, run_id).await? {
+        return guard.wait().await.map(drop);
     }
+    // No longer pending: another delivery started it, or it was cancelled. A run that
+    // ended before it started (cancelled) leaves its record behind: delete it.
+    let store = state.store();
+    if let Some(run) = store.get_run(run_id).await?
+        && run.status().is_terminal()
+    {
+        store.delete_queued_run(run_id).await?;
+    }
+    Ok(())
 }
 
 /// Which statuses [`fail_run`] treats as stuck.

@@ -548,6 +548,25 @@ async fn a_job_delivered_twice_runs_once() {
 }
 
 #[tokio::test]
+async fn a_run_cancelled_before_its_job_runs_leaves_no_record() {
+    let krusta = krusta(Behaviour::Answer);
+    let app = app(&krusta);
+    let run_id = dispatch_without_running(&app, &krusta).await;
+
+    let runs = krusta.server().state().runs();
+    runs.cancel(&run_id, &ana()).await.unwrap();
+    app.job(RunAgent {
+        run_id: run_id.clone(),
+    })
+    .await
+    .assert_succeeded();
+
+    assert_eq!(status(&krusta, &run_id).await, RunStatus::Cancelled);
+    let store = krusta.server().state().store();
+    assert!(store.get_queued_run(&run_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn a_job_for_a_missing_run_fails() {
     let krusta = krusta(Behaviour::Answer);
     let app = app(&krusta);
