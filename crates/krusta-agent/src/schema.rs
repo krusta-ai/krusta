@@ -67,13 +67,11 @@ impl SchemaPrompt {
                          `{FINAL_ANSWER_TOOL}` tool, and give it only that way."
                     ),
                 ));
-                request.tools.push(ToolSpec {
-                    name: FINAL_ANSWER_TOOL,
-                    description: "Gives the final answer. Its arguments are the answer.".to_owned(),
-                    input_schema: self.tool_schema(),
-                    output_schema: None,
-                    requires_approval: false,
-                });
+                request.tools.push(ToolSpec::new(
+                    FINAL_ANSWER_TOOL,
+                    "Gives the final answer. Its arguments are the answer.",
+                    self.tool_schema(),
+                ));
                 Applied {
                     inline: None,
                     tool: true,

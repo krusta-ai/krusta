@@ -132,13 +132,11 @@ pub fn results(message: &Message) -> Vec<(String, Value, bool)> {
 }
 
 fn spec(name: &str) -> ToolSpec {
-    ToolSpec {
-        name: ToolName::try_from(name).unwrap(),
-        description: format!("Test tool `{name}`."),
-        input_schema: json!({"type": "object"}),
-        output_schema: None,
-        requires_approval: false,
-    }
+    ToolSpec::new(
+        ToolName::try_from(name).unwrap(),
+        format!("Test tool `{name}`."),
+        json!({"type": "object"}),
+    )
 }
 
 /// Returns `{"echo": <input>}` after an optional delay, and records each context.

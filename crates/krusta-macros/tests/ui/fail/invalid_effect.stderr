@@ -1,0 +1,5 @@
+error: invalid tool effect; expected "read_only", "idempotent" or "non_idempotent"
+ --> tests/ui/fail/invalid_effect.rs:6:40
+  |
+6 | #[tool(crate = ::krusta_core, effect = "readonly")]
+  |                                        ^^^^^^^^^^

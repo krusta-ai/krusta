@@ -249,7 +249,7 @@ pub mod prelude {
     pub use krusta_core::connector::{Cache, CacheExt, ModelProvider, Store};
     pub use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId, ToolName};
     pub use krusta_core::message::{ContentPart, Message, Role};
-    pub use krusta_core::tool::{Tool, ToolContext, TypedTool};
+    pub use krusta_core::tool::{Tool, ToolContext, ToolEffect, TypedTool};
     pub use krusta_core::{Error, ErrorCode, Result, async_trait};
     #[cfg(feature = "macros")]
     #[cfg_attr(docsrs, doc(cfg(feature = "macros")))]

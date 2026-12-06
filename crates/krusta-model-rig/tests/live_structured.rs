@@ -64,17 +64,15 @@ struct Temperature;
 #[async_trait]
 impl Tool for Temperature {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "temperature".try_into().unwrap(),
-            description: "The current temperature of a city, in degrees Celsius.".into(),
-            input_schema: json!({
+        ToolSpec::new(
+            "temperature".try_into().unwrap(),
+            "The current temperature of a city, in degrees Celsius.",
+            json!({
                 "type": "object",
                 "properties": {"city": {"type": "string"}},
                 "required": ["city"]
             }),
-            output_schema: None,
-            requires_approval: false,
-        }
+        )
     }
 
     async fn call(&self, _ctx: &ToolContext, _input: Value) -> Result<Value> {
