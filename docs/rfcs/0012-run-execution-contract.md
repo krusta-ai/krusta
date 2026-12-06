@@ -649,7 +649,9 @@ pub enum RateKey {
     Unknown,
 }
 
-/// A model provider's name (`anthropic`, `openai`, ...), validated like `ToolName`.
+/// A model provider's name, as in OpenTelemetry's `gen_ai.provider.name` (`anthropic`,
+/// `gcp.gemini`, ...): 1 to 64 characters among `A-Z a-z 0-9 _ - .`, not only dots.
+/// `ModelInfo::provider_name` converts the name a model provider reports.
 pub struct ProviderName(String);
 
 /// A reference to a stored secret, never its value. Where it is defined decides who may
