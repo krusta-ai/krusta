@@ -160,6 +160,18 @@ impl Error {
         Self::new(ErrorCode::NotFound, format!("{kind} `{id}` not found"))
     }
 
+    /// The request path matches no route of the HTTP API.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::route_not_found("no such route");
+    /// assert_eq!(err.code(), ErrorCode::RouteNotFound);
+    /// ```
+    pub fn route_not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RouteNotFound, message)
+    }
+
     /// The operation conflicts with the current state.
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Conflict, message)
@@ -363,6 +375,7 @@ mod tests {
     fn every_constructor_sets_its_code_and_message() {
         let cases = [
             (Error::invalid_input("m"), ErrorCode::InvalidInput),
+            (Error::route_not_found("m"), ErrorCode::RouteNotFound),
             (Error::conflict("m"), ErrorCode::Conflict),
             (Error::unauthorized("m"), ErrorCode::Unauthorized),
             (Error::timeout("m"), ErrorCode::Timeout),
