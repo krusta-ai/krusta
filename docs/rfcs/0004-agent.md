@@ -319,7 +319,7 @@ step. A `Deny` is fed back like `Reject`, with code
 **Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its
 validate step already runs for calls that need approval: before `check_call` returns
 `NeedsApproval`, it passes the arguments to `Tool::check_input`, and an error becomes
-`Reject`: the model receives it as the call's result (`invalid_input`). Each tool decides
+`Reject`: the model receives it as the call's result (normally `invalid_input`). Each tool decides
 what it accepts, exactly as its `call` would: every `TypedTool` parses its `Input`, and an
 MCP tool accepts a JSON object or `null` (no arguments), as `McpTool::call` does. A tool
 that keeps the default accepts everything, so only tools that implement the check are
@@ -480,7 +480,7 @@ in this crate uses them in Phase 4. What changes here:
   person with the permission to approve tool calls says whether it happened.
 - **Pipeline.** Every tool call is parsed, validated, checked by the `ToolPolicy` chain,
   approved when a policy asks, passed through before hooks, journaled and run, then passed
-  through after hooks. Arguments that are not valid JSON, or that fail the input schema,
+  through after hooks. Arguments that are not valid JSON, or that the tool's `check_input` rejects,
   give the model an `invalid_input` result instead of failing the run; more than
   `max_invalid_tool_calls` of them (default 3 per run) fail the run with `model`. The
   default chain reproduces today's behaviour: `requires_approval` asks, everything else

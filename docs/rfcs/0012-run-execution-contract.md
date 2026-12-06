@@ -377,12 +377,15 @@ call needs approval; effect decides whether it may be repeated. A forge comment 
 Every new tool call goes through the same steps, in this order, inside the tool loop of
 RFC 0004:
 
-1. **Parse.** The arguments must be a JSON object. Arguments that are not valid JSON (a
-   truncated stream, a model that wrote prose) do not fail the run: the call gets an error
-   result with code `invalid_input` and the parser's message, so the model can try again.
+1. **Parse.** The arguments must be valid JSON; which shapes a tool accepts (an object,
+   `null` for no arguments, ...) is the tool's decision in step 2. Arguments that are not
+   valid JSON (a truncated stream, a model that wrote prose) do not fail the run: the call
+   gets an error result with code `invalid_input` and the parser's message, so the model
+   can try again.
    Unknown tools keep RFC 0004's `not_found` result.
-2. **Validate** against the tool's input schema, as `TypedTool` does today. Same error
-   result. No person is ever asked to approve a call that fails here.
+2. **Validate** with the tool's `Tool::check_input` (RFC 0004: for a `TypedTool`, parsing
+   `Input` plus `TypedTool::validate`; no JSON Schema validator). Same error result. No
+   person is ever asked to approve a call that fails here.
 3. **Policy.** The `ToolPolicy` chain (below).
 4. **Approval**, when the chain said `ask`: the run suspends with the existing
    `ToolApprovalRequest`, whose `PendingToolCall` gains the optional `reason` of the
