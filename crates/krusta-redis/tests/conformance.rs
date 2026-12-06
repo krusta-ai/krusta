@@ -118,6 +118,20 @@ async fn redis_queue_conforms() {
     redis.cleanup().await;
 }
 
+/// `Debug` shows the key prefix and leaves the connection out.
+#[tokio::test]
+async fn debug_shows_the_prefix_only() {
+    let Some(redis) = TestRedis::connect("debug").await else {
+        return;
+    };
+    let cache = RedisCache::new(redis.conn.clone()).with_prefix("p:");
+    assert_eq!(format!("{cache:?}"), r#"RedisCache { prefix: "p:", .. }"#);
+    let queue = RedisQueue::new(redis.conn.clone()).with_prefix("p:");
+    assert_eq!(format!("{queue:?}"), r#"RedisQueue { prefix: "p:", .. }"#);
+    let store = RedisStore::new(redis.conn.clone()).with_prefix("p:");
+    assert_eq!(format!("{store:?}"), r#"RedisStore { prefix: "p:", .. }"#);
+}
+
 /// Concurrent writers of the same checkpoint seq: exactly one wins, every time.
 #[tokio::test]
 async fn concurrent_put_checkpoint_has_one_winner() {

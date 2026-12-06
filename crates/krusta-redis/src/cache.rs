@@ -26,6 +26,7 @@ pub struct RedisCache {
     prefix: String,
 }
 
+// The connection is left out: its state is not useful in logs.
 impl std::fmt::Debug for RedisCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisCache")
@@ -33,6 +34,7 @@ impl std::fmt::Debug for RedisCache {
             .finish_non_exhaustive()
     }
 }
+
 impl RedisCache {
     /// A cache on an existing connection.
     pub fn new(conn: ConnectionManager) -> Self {

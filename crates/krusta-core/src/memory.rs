@@ -81,12 +81,14 @@ pub struct MemoryStore {
     state: Mutex<StoreState>,
 }
 
-// Hand-written so that formatting never takes the lock.
+// Hand-written so that formatting never takes the lock (the same for every
+// in-memory backend below).
 impl fmt::Debug for MemoryStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryStore").finish_non_exhaustive()
     }
 }
+
 impl MemoryStore {
     /// An empty store.
     pub fn new() -> Self {
@@ -211,12 +213,12 @@ pub struct MemoryCache {
     entries: Mutex<HashMap<String, CacheEntry>>,
 }
 
-// Hand-written so that formatting never takes the lock.
 impl fmt::Debug for MemoryCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryCache").finish_non_exhaustive()
     }
 }
+
 impl MemoryCache {
     /// An empty cache.
     pub fn new() -> Self {
@@ -263,12 +265,12 @@ pub struct MemoryVectorStore {
     indexes: Mutex<HashMap<String, VectorIndex>>,
 }
 
-// Hand-written so that formatting never takes the lock.
 impl fmt::Debug for MemoryVectorStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryVectorStore").finish_non_exhaustive()
     }
 }
+
 impl MemoryVectorStore {
     /// An empty vector store.
     pub fn new() -> Self {
@@ -409,12 +411,12 @@ pub struct MemoryBlobStore {
     blobs: Mutex<BTreeMap<String, Blob>>,
 }
 
-// Hand-written so that formatting never takes the lock.
 impl fmt::Debug for MemoryBlobStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryBlobStore").finish_non_exhaustive()
     }
 }
+
 impl MemoryBlobStore {
     /// An empty blob store.
     pub fn new() -> Self {
@@ -475,12 +477,12 @@ pub struct MemoryQueue {
     leases: std::sync::atomic::AtomicU64,
 }
 
-// Hand-written so that formatting never takes the lock.
 impl fmt::Debug for MemoryQueue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryQueue").finish_non_exhaustive()
     }
 }
+
 impl MemoryQueue {
     /// An empty queue.
     pub fn new() -> Self {
@@ -569,7 +571,7 @@ impl Queue for MemoryQueue {
 }
 
 #[cfg(test)]
-mod debug_tests {
+mod tests {
     use super::*;
 
     #[test]
