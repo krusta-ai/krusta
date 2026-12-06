@@ -2,9 +2,9 @@
 
 **A Rust-first framework for AI agents, durable workflows and observability.**
 
-> Status: **phase 0**. The core contracts are in place (wire types, errors, connector traits,
-> conformance suites). Agents, the HTTP server and the CLI arrive in phase 1. Nothing is
-> published on crates.io yet.
+> Status: **0.1.0-alpha.1**, the pre-release that closes phase 1 (agents, tools, MCP,
+> storage backends, the HTTP server, the CLI and Studio v0). Pre-releases may break anything:
+> pin the exact version, `krusta = "=0.1.0-alpha.1"`. See [`CHANGELOG.md`](CHANGELOG.md).
 
 ## What is here
 
