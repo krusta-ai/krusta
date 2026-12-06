@@ -4,7 +4,8 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Blob, BlobMeta, BlobStore};
+use krusta_core::connector::{Blob, BlobMeta, BlobStore, ensure_local_tenant};
+use krusta_core::id::TenantId;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -93,12 +94,15 @@ impl R2Credentials {
 /// ```no_run
 /// use krusta_cloudflare::R2BlobStore;
 /// use krusta_core::connector::BlobStore;
+/// use krusta_core::id::TenantId;
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// // CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY_ID, CLOUDFLARE_R2_SECRET_ACCESS_KEY.
 /// let blobs = R2BlobStore::from_env("my-bucket")?;
-/// blobs.put("reports/1.txt", b"hello".to_vec(), Some("text/plain")).await?;
-/// let blob = blobs.get("reports/1.txt").await?;
+/// // Files are kept per tenant; this store keeps `default` only for now.
+/// let tenant = TenantId::local();
+/// blobs.put(&tenant, "reports/1.txt", b"hello".to_vec(), Some("text/plain")).await?;
+/// let blob = blobs.get(&tenant, "reports/1.txt").await?;
 /// assert_eq!(blob.map(|b| b.bytes), Some(b"hello".to_vec()));
 /// # Ok(())
 /// # }
@@ -380,7 +384,14 @@ fn invalid_listing(err: impl std::error::Error + Send + Sync + 'static) -> Error
 
 #[async_trait]
 impl BlobStore for R2BlobStore {
-    async fn put(&self, key: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Result<BlobMeta> {
+    async fn put(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<BlobMeta> {
+        ensure_local_tenant(tenant, "R2BlobStore")?;
         check_key(key)?;
         let size = bytes.len() as u64;
         let response = self
@@ -398,7 +409,10 @@ impl BlobStore for R2BlobStore {
         })
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Blob>> {
+    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         check_key(key)?;
         let response = self
             .send(Method::GET, Some(key), &[], Vec::new(), None)
@@ -430,7 +444,8 @@ impl BlobStore for R2BlobStore {
         }))
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
+    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+        ensure_local_tenant(tenant, "R2BlobStore")?;
         check_key(key)?;
         let response = self
             .send(Method::DELETE, Some(key), &[], Vec::new(), None)
@@ -446,7 +461,18 @@ impl BlobStore for R2BlobStore {
         Err(s3_error(status, &error))
     }
 
-    async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>> {
+    async fn list(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+        page: &PageRequest,
+    ) -> Result<Page<BlobMeta>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let mut query = vec![
             ("list-type", "2".to_owned()),
             ("max-keys", page.effective_limit().to_string()),

@@ -122,20 +122,31 @@ macro_rules! forward {
         impl<T: VectorStore + ?Sized> VectorStore for $wrapper<T> {
             async fn create_index(
                 &self,
+                tenant: &TenantId,
                 index: &str,
                 dimensions: usize,
                 metric: DistanceMetric,
             ) -> Result<()> {
-                (**self).create_index(index, dimensions, metric).await
+                (**self).create_index(tenant, index, dimensions, metric).await
             }
-            async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
-                (**self).upsert(index, records).await
+            async fn upsert(
+                &self,
+                tenant: &TenantId,
+                index: &str,
+                records: &[VectorRecord],
+            ) -> Result<()> {
+                (**self).upsert(tenant, index, records).await
             }
-            async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
-                (**self).query(index, query).await
+            async fn query(
+                &self,
+                tenant: &TenantId,
+                index: &str,
+                query: &VectorQuery,
+            ) -> Result<Vec<VectorMatch>> {
+                (**self).query(tenant, index, query).await
             }
-            async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
-                (**self).delete(index, ids).await
+            async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
+                (**self).delete(tenant, index, ids).await
             }
         }
 
@@ -143,20 +154,26 @@ macro_rules! forward {
         impl<T: BlobStore + ?Sized> BlobStore for $wrapper<T> {
             async fn put(
                 &self,
+                tenant: &TenantId,
                 key: &str,
                 bytes: Vec<u8>,
                 content_type: Option<&str>,
             ) -> Result<BlobMeta> {
-                (**self).put(key, bytes, content_type).await
+                (**self).put(tenant, key, bytes, content_type).await
             }
-            async fn get(&self, key: &str) -> Result<Option<Blob>> {
-                (**self).get(key).await
+            async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+                (**self).get(tenant, key).await
             }
-            async fn delete(&self, key: &str) -> Result<()> {
-                (**self).delete(key).await
+            async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+                (**self).delete(tenant, key).await
             }
-            async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>> {
-                (**self).list(prefix, page).await
+            async fn list(
+                &self,
+                tenant: &TenantId,
+                prefix: &str,
+                page: &PageRequest,
+            ) -> Result<Page<BlobMeta>> {
+                (**self).list(tenant, prefix, page).await
             }
         }
 

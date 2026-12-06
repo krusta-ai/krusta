@@ -344,7 +344,7 @@ struct VectorIndex {
 /// A [`VectorStore`] in process memory, with exact (brute force) search.
 #[derive(Default)]
 pub struct MemoryVectorStore {
-    indexes: Mutex<HashMap<String, VectorIndex>>,
+    indexes: Mutex<HashMap<Key<String>, VectorIndex>>,
 }
 
 impl fmt::Debug for MemoryVectorStore {
@@ -409,12 +409,14 @@ fn filter_matches(filter: &Filter, metadata: &Map<String, Value>) -> bool {
 impl VectorStore for MemoryVectorStore {
     async fn create_index(
         &self,
+        tenant: &TenantId,
         index: &str,
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
         let mut indexes = lock(&self.indexes)?;
-        match indexes.get(index) {
+        let name = (tenant.clone(), index.to_owned());
+        match indexes.get(&name) {
             Some(existing) if existing.dimensions == dimensions && existing.metric == metric => {
                 Ok(())
             }
@@ -423,7 +425,7 @@ impl VectorStore for MemoryVectorStore {
             ))),
             None => {
                 indexes.insert(
-                    index.to_owned(),
+                    name,
                     VectorIndex {
                         dimensions,
                         metric,
@@ -435,10 +437,10 @@ impl VectorStore for MemoryVectorStore {
         }
     }
 
-    async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+    async fn upsert(&self, tenant: &TenantId, index: &str, records: &[VectorRecord]) -> Result<()> {
         let mut indexes = lock(&self.indexes)?;
         let target = indexes
-            .get_mut(index)
+            .get_mut(&(tenant.clone(), index.to_owned()))
             .ok_or_else(|| Error::not_found("index", index))?;
         for record in records {
             check_dimensions(index, target.dimensions, &record.vector)?;
@@ -449,10 +451,15 @@ impl VectorStore for MemoryVectorStore {
         Ok(())
     }
 
-    async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
+    async fn query(
+        &self,
+        tenant: &TenantId,
+        index: &str,
+        query: &VectorQuery,
+    ) -> Result<Vec<VectorMatch>> {
         let indexes = lock(&self.indexes)?;
         let target = indexes
-            .get(index)
+            .get(&(tenant.clone(), index.to_owned()))
             .ok_or_else(|| Error::not_found("index", index))?;
         check_dimensions(index, target.dimensions, &query.vector)?;
         let mut matches: Vec<VectorMatch> = target
@@ -475,10 +482,10 @@ impl VectorStore for MemoryVectorStore {
         Ok(matches)
     }
 
-    async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
+    async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
         let mut indexes = lock(&self.indexes)?;
         let target = indexes
-            .get_mut(index)
+            .get_mut(&(tenant.clone(), index.to_owned()))
             .ok_or_else(|| Error::not_found("index", index))?;
         for id in ids {
             target.records.remove(id);
@@ -487,10 +494,10 @@ impl VectorStore for MemoryVectorStore {
     }
 }
 
-/// A [`BlobStore`] in process memory.
+/// A [`BlobStore`] in process memory. Files are kept under their tenant.
 #[derive(Default)]
 pub struct MemoryBlobStore {
-    blobs: Mutex<BTreeMap<String, Blob>>,
+    blobs: Mutex<BTreeMap<Key<String>, Blob>>,
 }
 
 impl fmt::Debug for MemoryBlobStore {
@@ -508,7 +515,13 @@ impl MemoryBlobStore {
 
 #[async_trait]
 impl BlobStore for MemoryBlobStore {
-    async fn put(&self, key: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Result<BlobMeta> {
+    async fn put(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<BlobMeta> {
         let meta = BlobMeta {
             key: key.to_owned(),
             size: bytes.len() as u64,
@@ -519,24 +532,32 @@ impl BlobStore for MemoryBlobStore {
             meta: meta.clone(),
             bytes,
         };
-        lock(&self.blobs)?.insert(key.to_owned(), blob);
+        lock(&self.blobs)?.insert((tenant.clone(), key.to_owned()), blob);
         Ok(meta)
     }
 
-    async fn get(&self, key: &str) -> Result<Option<Blob>> {
-        Ok(lock(&self.blobs)?.get(key).cloned())
+    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+        Ok(lock(&self.blobs)?
+            .get(&(tenant.clone(), key.to_owned()))
+            .cloned())
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
-        lock(&self.blobs)?.remove(key);
+    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+        lock(&self.blobs)?.remove(&(tenant.clone(), key.to_owned()));
         Ok(())
     }
 
-    async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>> {
+    async fn list(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+        page: &PageRequest,
+    ) -> Result<Page<BlobMeta>> {
         let blobs = lock(&self.blobs)?;
+        // Keys sort by tenant first, so one tenant's files are one contiguous range.
         let metas: Vec<BlobMeta> = blobs
-            .range(prefix.to_owned()..)
-            .take_while(|(key, _)| key.starts_with(prefix))
+            .range((tenant.clone(), prefix.to_owned())..)
+            .take_while(|((owner, key), _)| owner == tenant && key.starts_with(prefix))
             .map(|(_, blob)| blob.meta.clone())
             .collect();
         paginate(&metas, page)
