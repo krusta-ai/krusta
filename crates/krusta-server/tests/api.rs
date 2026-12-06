@@ -966,6 +966,56 @@ async fn threads_are_created_listed_and_deleted() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
+/// An authenticator can trust a request extension that an outer layer set (RFC 0007's
+/// auth bridge) through `authenticate_parts`; clients cannot set extensions.
+#[tokio::test]
+async fn authenticate_parts_can_read_request_extensions() {
+    #[derive(Clone)]
+    struct Forwarded(String);
+    struct ForwardedAuth;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for ForwardedAuth {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            Err(Error::unauthorized("no forwarded user"))
+        }
+        async fn authenticate_parts(
+            &self,
+            parts: &axum::http::request::Parts,
+        ) -> Result<RequestContext> {
+            match parts.extensions.get::<Forwarded>() {
+                Some(Forwarded(user)) => Ok(RequestContext::for_user(user.clone())),
+                None => self.authenticate(&parts.headers).await,
+            }
+        }
+    }
+    async fn whoami(Caller(caller): Caller) -> String {
+        caller.user_id.unwrap_or_default()
+    }
+    let server = Server::builder()
+        .auth(Arc::new(ForwardedAuth))
+        .routes(Router::new().route("/whoami", get(whoami)))
+        .build()
+        .unwrap();
+    let router = server.router();
+
+    let mut forwarded = Request::get("/whoami").body(Body::empty()).unwrap();
+    forwarded.extensions_mut().insert(Forwarded("ana".into()));
+    let res = send(&router, forwarded).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"ana");
+
+    let mut api = Request::get("/v1/agents").body(Body::empty()).unwrap();
+    api.extensions_mut().insert(Forwarded("ana".into()));
+    assert_eq!(send(&router, api).await.status(), StatusCode::OK);
+
+    let plain = Request::get("/v1/agents").body(Body::empty()).unwrap();
+    assert_eq!(
+        send(&router, plain).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 /// Issue #35: a custom route reaches an agent through the shared state, behind auth.
 #[tokio::test]
 async fn custom_routes_reach_agents_and_require_auth() {
