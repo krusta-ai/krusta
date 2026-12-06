@@ -108,7 +108,7 @@ pub struct VectorMatch {
 ///   [`DistanceMetric::Euclidean`] the negated distance.
 /// - [`Filter`]s compare metadata values with JSON equality. Strings, booleans and `null`
 ///   compare the same on every backend that accepts them; a backend that cannot express a
-///   value (Cloudflare Vectorize rejects `null` and strings over 64 bytes) fails with
+///   value (Cloudflare Vectorize rejects `null`, arrays, objects and strings over 64 bytes) fails with
 ///   `unsupported`. Numbers may follow the backend's native JSON
 ///   equality: Postgres `jsonb` compares them by value (`1` equals `1.0`), while the
 ///   in-memory backend compares [`serde_json::Value`]s (`1` differs from `1.0`). Store a
@@ -119,7 +119,8 @@ pub struct VectorMatch {
 ///   [`Filter::And`], but may reject a specific form it cannot express exactly (Cloudflare
 ///   Vectorize: the same field twice in one `And`, an empty `In`, field names that are
 ///   empty, contain `.` or start with `$`). [`Filter::Or`] and [`Filter::Not`] may fail
-///   with `unsupported` as a whole (Vectorize rejects both).
+///   with `unsupported` as a whole (Vectorize rejects both). Backend caveats, such as
+///   Vectorize fields without a metadata index, are documented on the backend.
 /// - `delete` ignores missing ids.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
