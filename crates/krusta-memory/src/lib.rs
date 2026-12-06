@@ -245,7 +245,7 @@ impl Memory {
     /// see the crate docs on thread ids.
     ///
     /// Two first calls can race to create the thread; the loser gets `conflict` from
-    /// `create_thread`, reads the winner's thread and checks its owner like any other.
+    /// `create_thread`, reads the winner's thread and checks its resource like any other.
     async fn ensure_thread(&self, id: &ThreadId, resource: &ResourceId) -> Result<()> {
         if let Some(existing) = self.store.get_thread(id).await? {
             return check_resource(&existing, resource);
