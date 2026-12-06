@@ -92,11 +92,21 @@ impl CorsConfig {
 
 type RouterFn = Box<dyn FnOnce(Router) -> Router + Send>;
 
+/// Which store [`ServerBuilder::build`] uses.
+enum StoreChoice {
+    /// None given: an in-memory store.
+    InMemory,
+    /// None given yet, and [`ServerBuilder::require_store`] forbids the in-memory default.
+    Required,
+    /// The store given to [`ServerBuilder::store`].
+    Given(Arc<dyn Store>),
+}
+
 /// Configures a [`Server`]. Start with [`Server::builder`].
 #[must_use]
 pub struct ServerBuilder {
     agents: Vec<Arc<dyn AgentRunner>>,
-    store: Option<Arc<dyn Store>>,
+    store: StoreChoice,
     traces: Option<Arc<dyn TraceQuery>>,
     auth: Option<Arc<dyn Authenticator>>,
     streams: StreamConfig,
@@ -125,7 +135,27 @@ impl ServerBuilder {
 
     /// Where threads, messages and runs live. Default: an in-memory store.
     pub fn store(mut self, store: Arc<dyn Store>) -> Self {
-        self.store = Some(store);
+        self.store = StoreChoice::Given(store);
+        self
+    }
+
+    /// Makes [`build`](Self::build) fail with `invalid_input` unless [`store`](Self::store)
+    /// was called (before or after), instead of falling back to an in-memory store.
+    ///
+    /// For integrations whose runs must outlive the process or be seen by other processes
+    /// (for example queued runs started by a worker), where an in-memory store would lose
+    /// data without any error.
+    ///
+    /// ```
+    /// use krusta_server::Server;
+    ///
+    /// let err = Server::builder().require_store().build().unwrap_err();
+    /// assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+    /// ```
+    pub fn require_store(mut self) -> Self {
+        if matches!(self.store, StoreChoice::InMemory) {
+            self.store = StoreChoice::Required;
+        }
         self
     }
 
@@ -199,9 +229,19 @@ impl ServerBuilder {
     }
 
     /// Builds the server. Fails with `conflict` on duplicate agent ids or overlapping
-    /// routes, and with `invalid_input` on an invalid [`StreamConfig`].
+    /// routes, and with `invalid_input` on an invalid [`StreamConfig`] or when
+    /// [`require_store`](Self::require_store) was called without a store.
     pub fn build(self) -> Result<Server> {
         self.streams.validate()?;
+        let store: Arc<dyn Store> = match self.store {
+            StoreChoice::Given(store) => store,
+            StoreChoice::InMemory => Arc::new(MemoryStore::default()),
+            StoreChoice::Required => {
+                return Err(Error::invalid_input(
+                    "a store is required: call `ServerBuilder::store`",
+                ));
+            }
+        };
         let mut agents = BTreeMap::new();
         for agent in self.agents {
             match agents.entry(agent.id().clone()) {
@@ -217,9 +257,6 @@ impl ServerBuilder {
             }
         }
         let has_auth = self.auth.is_some();
-        let store = self
-            .store
-            .unwrap_or_else(|| Arc::new(MemoryStore::default()));
         let runs = Arc::new(RunManager::new(Arc::clone(&store), self.streams));
         let state = ServerState::new(agents, store, runs, self.traces);
 
@@ -288,7 +325,7 @@ impl Server {
     pub fn builder() -> ServerBuilder {
         ServerBuilder {
             agents: Vec::new(),
-            store: None,
+            store: StoreChoice::InMemory,
             traces: None,
             auth: None,
             streams: StreamConfig::default(),

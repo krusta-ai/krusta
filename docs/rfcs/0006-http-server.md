@@ -114,6 +114,8 @@ pub struct ServerBuilder { /* … */ }
 impl ServerBuilder {
     pub fn agent(self, agent: Arc<dyn AgentRunner>) -> Self;   // duplicate id: build() fails with conflict
     pub fn store(self, store: Arc<dyn Store>) -> Self;          // default: MemoryStore
+    /// build() fails with invalid_input unless `store` was called (no MemoryStore fallback).
+    pub fn require_store(self) -> Self;
     pub fn traces(self, traces: Arc<dyn TraceQuery>) -> Self;   // default: none (501 unsupported)
     pub fn auth(self, auth: Arc<dyn Authenticator>) -> Self;    // default: none (open API)
     pub fn streams(self, config: StreamConfig) -> Self;
