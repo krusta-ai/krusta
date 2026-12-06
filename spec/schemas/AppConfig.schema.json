@@ -1,7 +1,7 @@
 {
   "$defs": {
     "AgentConfig": {
-      "description": "One agent declared in [`krusta.json`](CONFIG_FILE).\n\nOnly what you want to change without recompiling lives here. Tools, memory and\neverything else stay in Rust code.",
+      "description": "One agent declared in `krusta.json`.\n\nOnly what you want to change without recompiling lives here. Tools, memory and\neverything else stay in Rust code.",
       "properties": {
         "description": {
           "description": "What the agent does, for people (Studio, the agent list).",
@@ -75,16 +75,16 @@
       "type": "object"
     },
     "ProjectPath": {
-      "description": "Path relative to the project root, with `/` separators; never leaves the root.",
+      "description": "Path relative to the project root, with `/` separators. No segment is empty, ends with `.` or a space, or is a Windows device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, with any extension, in any case).",
       "maxLength": 512,
       "minLength": 1,
-      "pattern": "^(?!/)(?!.*(^|/)\\.{1,2}(/|$))(?!.*//)[^\\\\:\\u0000-\\u001f\\u007f]+$",
+      "pattern": "^[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f. ](/[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f. ])*$",
       "type": "string"
     }
   },
   "$id": "https://krusta.ai/spec/v1/schemas/AppConfig.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Contents of [`krusta.json`](CONFIG_FILE), the project file.\n\nDeserializing checks that agent ids are unique. Unknown fields are ignored, so a file\nwritten for a newer Krusta still loads (fields are only ever added within `v1`).",
+  "description": "Contents of `krusta.json`, the project file.\n\nDeserializing checks that agent ids are unique. Unknown fields are ignored, so a file\nwritten for a newer Krusta still loads (fields are only ever added within `v1`).",
   "properties": {
     "agents": {
       "default": [],

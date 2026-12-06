@@ -1,7 +1,7 @@
 {
   "$defs": {
     "AgentConfig": {
-      "description": "One agent declared in [`krusta.json`](CONFIG_FILE).\n\nOnly what you want to change without recompiling lives here. Tools, memory and\neverything else stay in Rust code.",
+      "description": "One agent declared in `krusta.json`.\n\nOnly what you want to change without recompiling lives here. Tools, memory and\neverything else stay in Rust code.",
       "properties": {
         "description": {
           "description": "What the agent does, for people (Studio, the agent list).",
@@ -100,10 +100,10 @@
       "type": "object"
     },
     "ProjectPath": {
-      "description": "Path relative to the project root, with `/` separators; never leaves the root.",
+      "description": "Path relative to the project root, with `/` separators. No segment is empty, ends with `.` or a space, or is a Windows device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, with any extension, in any case).",
       "maxLength": 512,
       "minLength": 1,
-      "pattern": "^(?!/)(?!.*(^|/)\\.{1,2}(/|$))(?!.*//)[^\\\\:\\u0000-\\u001f\\u007f]+$",
+      "pattern": "^[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f. ](/[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\:*?\"<>|\\x00-\\x1f\\x7f-\\x9f. ])*$",
       "type": "string"
     },
     "Sha256Hex": {
@@ -119,7 +119,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/AppManifest.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "What `krusta build` produced: written as [`krusta-manifest.json`](MANIFEST_FILE) at the\nroot of the bundle, next to the binary.\n\nThe bundle is everything the app needs to run: the release binary, `krusta.json` and\nthe instructions files it references. Every file is listed with its digest, so a\ndeployer can check the bundle before running it.",
+  "description": "What `krusta build` produced: written as `krusta-manifest.json` at the\nroot of the bundle, next to the binary.\n\nThe bundle is everything the app needs to run: the release binary, `krusta.json` and\nthe instructions files it references. Every file is listed with its digest, so a\ndeployer can check the bundle before running it.",
   "properties": {
     "agents": {
       "default": [],
@@ -138,7 +138,7 @@
       "description": "Path of the binary inside the bundle."
     },
     "files": {
-      "description": "Every file of the bundle except the manifest itself, sorted by path.",
+      "description": "Every file of the bundle except the manifest itself, sorted by path (byte order).",
       "items": {
         "$ref": "#/$defs/ManifestFile"
       },
@@ -161,7 +161,7 @@
       "type": "string"
     },
     "wire_version": {
-      "description": "Wire version of this manifest ([`WIRE_VERSION`](crate::WIRE_VERSION)).",
+      "description": "Wire version of this manifest (`v1`).",
       "type": "string"
     }
   },

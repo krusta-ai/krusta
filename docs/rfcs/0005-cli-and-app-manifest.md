@@ -40,7 +40,7 @@ the Krusta server:
 | `KRUSTA_PROJECT_DIR` | `krusta dev` | Directory that holds `krusta.json`. |
 
 Readiness: the CLI polls `GET /v1/health` (OpenAPI v1) until it answers 200. The server
-reads `KRUSTA_ADDR` in `Server::serve_from_env()` (RFC 0006).
+reads `KRUSTA_ADDR` in `Server::serve_from_env()` (server RFC, in progress).
 
 ### Types (`krusta_core::app`)
 
@@ -56,7 +56,7 @@ pub const MAX_FILE_LEN: u64 = 1024 * 1024;
 pub enum RunMode { Dev, Production }          // from_env(), parse(Option<&str>), as_str()
 
 pub struct AppName(String);                   // ^[a-z][a-z0-9_-]{0,63}$, TryFrom
-pub struct ProjectPath(String);               // relative, `/`-separated, never leaves the root
+pub struct ProjectPath(String);               // relative, `/`-separated, lexically inside the root
 pub struct Sha256Hex(String);                 // ^[0-9a-f]{64}$
 
 /// krusta.json. Unknown fields are ignored; agent ids are unique (checked on deserialize).
@@ -99,6 +99,10 @@ pub struct AppManifest {
     pub files: Vec<ManifestFile>,             // sorted by path, manifest excluded
 }
 
+impl AppManifest {
+    pub fn validate(&self) -> Result<()>;     // v1, sorted, unique, entrypoint listed
+}
+
 pub struct ManifestFile {
     pub path: ProjectPath,
     pub sha256: Sha256Hex,
@@ -107,10 +111,16 @@ pub struct ManifestFile {
 ```
 
 `AppConfig` and `AppManifest` are exported to `spec/schemas/`. `ProjectPath` makes it safe
-to resolve paths from a file written by someone else: it rejects absolute paths, `..`, `.`,
-empty segments, `\`, `:` and control characters. Files are read with a 1 MiB cap.
+to join a path from a file written by someone else to a root, and keeps bundles portable:
+it has 1 to 512 characters, and rejects empty segments (so absolute paths), segments that
+end in `.` or a space (so `.` and `..`, and names Windows trims), `\ : * ? " < > |`,
+control characters (C0 and C1) and Windows device names (`CON`, `NUL`, `COM1`, ... with
+any extension). The check is lexical: symbolic links are not followed, so the CLI checks
+that every file it copies into a bundle resolves inside the project. The JSON Schema
+pattern has no look-around so Go (RE2) validators accept it; device names are checked in
+code only. Files are read with a 1 MiB cap and must be regular files.
 
-How an app uses it (the agent builder is RFC 0004):
+How an app uses it (the agent builder is specified in a separate RFC, in progress):
 
 ```rust,ignore
 let dir = AppConfig::project_dir_from_env()?;
@@ -174,7 +184,7 @@ answers.
   three commands and a dev loop that polls a handful of files; can be added with approval.
 - **In-process reload** (an HTTP endpoint that re-reads `krusta.json` without restarting):
   keeps in-memory threads across reloads. Deferred: a restart is simple, works for any app,
-  and the in-memory store is a dev convenience. Revisit with the server (RFC 0006).
+  and the in-memory store is a dev convenience. Revisit with the server RFC.
 - **Generating the manifest by running the binary** (`app --krusta-manifest`): would list
   agents defined only in code. Deferred: needs every app to implement the flag; the
   project file is enough for phase 1.

@@ -76,6 +76,11 @@ pub enum RunMode {
 
 impl RunMode {
     /// Reads [`ENV_MODE`].
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(ENV_MODE).ok().as_deref())
+    }
+
+    /// Maps the value of [`ENV_MODE`] to a mode. Only the exact string `dev` means dev.
     ///
     /// ```
     /// use krusta_core::app::RunMode;
@@ -84,11 +89,6 @@ impl RunMode {
     /// assert_eq!(RunMode::parse(Some("DEV ")), RunMode::Production);
     /// assert_eq!(RunMode::parse(None), RunMode::Production);
     /// ```
-    pub fn from_env() -> Self {
-        Self::parse(std::env::var(ENV_MODE).ok().as_deref())
-    }
-
-    /// Maps the value of [`ENV_MODE`] to a mode. Only the exact string `dev` means dev.
     pub fn parse(value: Option<&str>) -> Self {
         match value {
             Some("dev") => Self::Dev,
@@ -198,15 +198,26 @@ impl JsonSchema for AppName {
 
 /// A path inside the project (or inside a build bundle), relative to its root.
 ///
-/// Always written with `/`, whatever the operating system. It can never leave the root:
-/// absolute paths, `..`, `.`, empty segments, backslashes and control characters are
-/// rejected, so joining it to the root is safe even when the file comes from someone else.
+/// Always written with `/`, whatever the operating system. Lexically it can never leave
+/// the root, and it names the same file on Linux, macOS and Windows:
+///
+/// - 1 to 512 characters, segments separated by `/`, no empty segment (so no leading or
+///   trailing `/`);
+/// - none of `\ : * ? " < > |` and no control character (C0 or C1), which rules out drive
+///   letters, UNC paths and alternate data streams;
+/// - no segment ends with `.` or a space, which rules out `.` and `..` and the names
+///   Windows would silently trim;
+/// - no segment is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`,
+///   `LPT1` to `LPT9`), with or without an extension, in any case.
+///
+/// Symbolic links are not looked at: code that copies or serves files from a path someone
+/// else wrote must also check that the file it reaches stays inside the root.
 ///
 /// ```
 /// use krusta_core::app::ProjectPath;
 ///
 /// assert!(ProjectPath::try_from("agents/support.md").is_ok());
-/// for bad in ["/etc/passwd", "../secret", "a//b", "a\\b", "./a", ""] {
+/// for bad in ["/etc/passwd", "../secret", "a//b", "a\\b", "./a", "", "agents/con.md"] {
 ///     assert!(ProjectPath::try_from(bad).is_err(), "{bad}");
 /// }
 /// ```
@@ -214,8 +225,14 @@ impl JsonSchema for AppName {
 #[serde(try_from = "String", into = "String")]
 pub struct ProjectPath(String);
 
-/// Maximum length of a [`ProjectPath`], in bytes.
+/// Maximum length of a [`ProjectPath`], in characters (Unicode scalar values).
 pub const MAX_PROJECT_PATH_LEN: usize = 512;
+
+/// Pattern of one path segment in the JSON Schema: allowed characters, not ending in `.` or
+/// a space. No look-around, so it works in ECMAScript and in Go (RE2). Device names are
+/// checked in code and described in the schema.
+const PROJECT_PATH_SEGMENT: &str =
+    r#"[^/\\:*?"<>|\x00-\x1f\x7f-\x9f]*[^/\\:*?"<>|\x00-\x1f\x7f-\x9f. ]"#;
 
 impl ProjectPath {
     /// The path as a string slice, with `/` separators.
@@ -231,25 +248,50 @@ impl ProjectPath {
     }
 }
 
+fn is_forbidden_path_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9` or `LPT1`-`LPT9`, ignoring case and anything
+/// after the first `.`.
+fn is_windows_device_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .to_ascii_uppercase();
+    match stem.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => (b'1'..=b'9').contains(digit),
+        _ => false,
+    }
+}
+
+fn project_path_problem(value: &str) -> Option<&'static str> {
+    let len = value.chars().count();
+    if len == 0 || len > MAX_PROJECT_PATH_LEN {
+        return Some("must have 1 to 512 characters");
+    }
+    if value.chars().any(is_forbidden_path_char) {
+        return Some("must not contain control characters or any of \\ : * ? \" < > |");
+    }
+    let mut segments = value.split('/');
+    if segments
+        .clone()
+        .any(|s| s.is_empty() || s.ends_with('.') || s.ends_with(' '))
+    {
+        return Some("must be relative, with no empty segment and none ending in `.` or a space");
+    }
+    if segments.any(is_windows_device_name) {
+        return Some("must not use a Windows device name (CON, NUL, COM1, ...) as a segment");
+    }
+    None
+}
+
 impl TryFrom<String> for ProjectPath {
     type Error = Error;
     fn try_from(value: String) -> Result<Self> {
-        let reason = if value.is_empty() || value.len() > MAX_PROJECT_PATH_LEN {
-            Some(format!("must have 1 to {MAX_PROJECT_PATH_LEN} bytes"))
-        } else if value
-            .chars()
-            .any(|c| c.is_control() || c == '\\' || c == ':')
-        {
-            Some("must not contain control characters, `\\` or `:`".to_owned())
-        } else if value
-            .split('/')
-            .any(|segment| matches!(segment, "" | "." | ".."))
-        {
-            Some("must be relative, without empty, `.` or `..` segments".to_owned())
-        } else {
-            None
-        };
-        match reason {
+        match project_path_problem(&value) {
             Some(reason) => Err(Error::invalid_input(format!("path {value:?} {reason}"))),
             None => Ok(Self(value)),
         }
@@ -294,12 +336,13 @@ impl JsonSchema for ProjectPath {
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let pattern = format!("^{PROJECT_PATH_SEGMENT}(/{PROJECT_PATH_SEGMENT})*$");
         schemars::json_schema!({
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_PROJECT_PATH_LEN,
-            "pattern": "^(?!/)(?!.*(^|/)\\.{1,2}(/|$))(?!.*//)[^\\\\:\\u0000-\\u001f\\u007f]+$",
-            "description": "Path relative to the project root, with `/` separators; never leaves the root."
+            "pattern": pattern,
+            "description": "Path relative to the project root, with `/` separators. No segment is empty, ends with `.` or a space, or is a Windows device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, with any extension, in any case)."
         })
     }
 }
@@ -366,7 +409,7 @@ impl JsonSchema for Sha256Hex {
     }
 }
 
-/// One agent declared in [`krusta.json`](CONFIG_FILE).
+/// One agent declared in `krusta.json`.
 ///
 /// Only what you want to change without recompiling lives here. Tools, memory and
 /// everything else stay in Rust code.
@@ -397,7 +440,7 @@ impl AgentConfig {
     }
 }
 
-/// Contents of [`krusta.json`](CONFIG_FILE), the project file.
+/// Contents of `krusta.json`, the project file.
 ///
 /// Deserializing checks that agent ids are unique. Unknown fields are ignored, so a file
 /// written for a newer Krusta still loads (fields are only ever added within `v1`).
@@ -411,11 +454,10 @@ pub struct AppConfig {
     pub agents: Vec<AgentConfig>,
 }
 
-/// The shape of [`AppConfig`] before the cross-field checks. Its JSON Schema is the one
-/// published as `AppConfig`, so its docs are the field docs readers see.
+/// The shape of [`AppConfig`] before the cross-field checks. `schemars` requires it to
+/// implement `JsonSchema` because of `#[serde(try_from)]`; the published schema keeps the
+/// name and description of `AppConfig`.
 #[derive(Deserialize, JsonSchema)]
-#[schemars(rename = "AppConfig")]
-/// Contents of `krusta.json`, the Krusta project file. Agent ids are unique.
 struct RawAppConfig {
     /// Name of the app; also the Cargo package and binary name.
     name: AppName,
@@ -523,7 +565,7 @@ pub struct ManifestFile {
     pub size_bytes: u64,
 }
 
-/// What `krusta build` produced: written as [`krusta-manifest.json`](MANIFEST_FILE) at the
+/// What `krusta build` produced: written as `krusta-manifest.json` at the
 /// root of the bundle, next to the binary.
 ///
 /// The bundle is everything the app needs to run: the release binary, `krusta.json` and
@@ -531,7 +573,7 @@ pub struct ManifestFile {
 /// deployer can check the bundle before running it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppManifest {
-    /// Wire version of this manifest ([`WIRE_VERSION`](crate::WIRE_VERSION)).
+    /// Wire version of this manifest (`v1`).
     pub wire_version: String,
     /// Name of the app.
     pub name: AppName,
@@ -548,8 +590,40 @@ pub struct AppManifest {
     /// Agents declared in `krusta.json` when the bundle was built.
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
-    /// Every file of the bundle except the manifest itself, sorted by path.
+    /// Every file of the bundle except the manifest itself, sorted by path (byte order).
     pub files: Vec<ManifestFile>,
+}
+
+impl AppManifest {
+    /// Checks the rules the field docs state: wire version `v1`, files sorted by path
+    /// without duplicates, and the entrypoint listed among the files.
+    ///
+    /// `krusta build` calls it before writing; a deployer calls it before trusting a bundle.
+    pub fn validate(&self) -> Result<()> {
+        if self.wire_version != crate::WIRE_VERSION {
+            return Err(Error::invalid_input(format!(
+                "manifest wire version {:?} is not {:?}",
+                self.wire_version,
+                crate::WIRE_VERSION
+            )));
+        }
+        if self
+            .files
+            .windows(2)
+            .any(|pair| pair[0].path >= pair[1].path)
+        {
+            return Err(Error::invalid_input(
+                "manifest files must be sorted by path, without duplicates",
+            ));
+        }
+        if !self.files.iter().any(|file| file.path == self.entrypoint) {
+            return Err(Error::invalid_input(format!(
+                "manifest entrypoint {:?} is not among its files",
+                self.entrypoint.as_str()
+            )));
+        }
+        check_unique_agents(&self.agents)
+    }
 }
 
 /// Reads a UTF-8 file of at most [`MAX_FILE_LEN`] bytes.
@@ -558,12 +632,22 @@ fn read_small_file(path: &Path) -> Result<String> {
 
     let describe = |err: std::io::Error| {
         let message = format!("cannot read {}: {err}", path.display());
-        if err.kind() == std::io::ErrorKind::NotFound {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+        ) {
             Error::invalid_input(message)
         } else {
             Error::new(crate::error::ErrorCode::Backend, message).with_source(err)
         }
     };
+    // Refuse FIFOs, devices and directories before opening: reading them could block.
+    if !std::fs::metadata(path).map_err(describe)?.is_file() {
+        return Err(Error::invalid_input(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     let file = std::fs::File::open(path).map_err(describe)?;
     let mut text = String::new();
     file.take(MAX_FILE_LEN + 1)
@@ -603,12 +687,54 @@ mod tests {
 
     #[test]
     fn project_paths() {
-        for ok in ["a", "agents/support.md", "a/b/c.txt", "..a", "a.."] {
+        for ok in [
+            "a",
+            "agents/support.md",
+            "a/b/c.txt",
+            "..a",
+            ".env",
+            "console.md",
+            "com10",
+            "lpt0.txt",
+            "\u{e9}",
+        ] {
             assert!(ProjectPath::try_from(ok).is_ok(), "{ok}");
         }
         for bad in [
-            "", "/a", "a/", "a//b", "../a", "a/../b", "a/..", ".", "./a", "a/./b", "a\\b", "C:/x",
-            "c:x", "a\nb", "a\0b",
+            "",
+            "/a",
+            "a/",
+            "a//b",
+            "../a",
+            "a/../b",
+            "a/..",
+            ".",
+            "./a",
+            "a/./b",
+            "a\\b",
+            "C:/x",
+            "c:x",
+            "a\nb",
+            "a\0b",
+            "a\u{85}b",
+            "a.",
+            "a ",
+            "a./b",
+            "...",
+            "a..",
+            "CON",
+            "agents/con.md",
+            "Nul.txt.md",
+            "aux",
+            "COM1",
+            "lpt9.md",
+            "a*b",
+            "a?b",
+            "a|b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "//srv/share",
         ] {
             assert!(ProjectPath::try_from(bad).is_err(), "{bad:?}");
         }
@@ -619,6 +745,50 @@ mod tests {
             resolved,
             Path::new("root").join("agents").join("support.md")
         );
+    }
+
+    #[test]
+    fn path_length_counts_characters() {
+        assert!(ProjectPath::try_from("\u{e9}".repeat(MAX_PROJECT_PATH_LEN)).is_ok());
+        assert!(ProjectPath::try_from("\u{e9}".repeat(MAX_PROJECT_PATH_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn path_schema_pattern_has_no_look_around() {
+        let schema = serde_json::to_value(schemars::schema_for!(ProjectPath)).unwrap();
+        let pattern = schema["pattern"].as_str().unwrap();
+        assert!(!pattern.contains("(?"), "{pattern}");
+    }
+
+    #[test]
+    fn manifest_validation() {
+        let digest = Sha256Hex::try_from("0".repeat(64)).unwrap();
+        let file = |path: &str| ManifestFile {
+            path: ProjectPath::try_from(path).unwrap(),
+            sha256: digest.clone(),
+            size_bytes: 1,
+        };
+        let mut manifest = AppManifest {
+            wire_version: crate::WIRE_VERSION.to_owned(),
+            name: AppName::try_from("demo").unwrap(),
+            version: "0.1.0".to_owned(),
+            krusta_version: "0.0.0".to_owned(),
+            built_at: Timestamp(0),
+            target: "x86_64-unknown-linux-gnu".to_owned(),
+            entrypoint: ProjectPath::try_from("demo").unwrap(),
+            agents: vec![],
+            files: vec![file("demo"), file("krusta.json")],
+        };
+        assert!(manifest.validate().is_ok());
+        manifest.files.reverse();
+        assert!(manifest.validate().is_err(), "unsorted");
+        manifest.files = vec![file("demo"), file("demo")];
+        assert!(manifest.validate().is_err(), "duplicate");
+        manifest.files = vec![file("krusta.json")];
+        assert!(manifest.validate().is_err(), "entrypoint missing");
+        manifest.files = vec![file("demo")];
+        manifest.wire_version = "v2".to_owned();
+        assert!(manifest.validate().is_err(), "wire version");
     }
 
     #[test]
