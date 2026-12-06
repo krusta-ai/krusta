@@ -188,6 +188,147 @@ define_id!(
     "sbx"
 );
 
+define_id!(
+    /// Identifies a tenant: the isolation boundary inside one app (RFC 0011). Every stored
+    /// record carries one, and ids of other kinds are unique only within their tenant.
+    ///
+    /// ```
+    /// use krusta_core::id::TenantId;
+    ///
+    /// assert_eq!(TenantId::local().as_str(), "default");
+    /// assert!(TenantId::try_from("acme").is_ok());
+    /// ```
+    TenantId,
+    "tenant",
+    "ten"
+);
+define_id!(
+    /// Identifies a project inside a tenant: an optional grouping of threads, knowledge,
+    /// sources, budget and keys (RFC 0011).
+    ProjectId,
+    "project",
+    "prj"
+);
+define_id!(
+    /// Identifies a knowledge source in a tenant: a repository, a document collection, a
+    /// site (RFC 0011).
+    SourceId,
+    "source",
+    "src"
+);
+define_id!(
+    /// Identifies a service account in a tenant: the identity behind an API key (RFC 0011).
+    ServiceAccountId,
+    "service account",
+    "svc"
+);
+
+/// The tenant of local use and single-tenant servers.
+const LOCAL_TENANT: &str = "default";
+
+impl TenantId {
+    /// The implicit tenant of local use and single-tenant servers: `default`.
+    pub fn local() -> Self {
+        Self(LOCAL_TENANT.to_owned())
+    }
+}
+
+/// Maximum length of a [`UserId`], in bytes.
+pub const MAX_USER_ID_LEN: usize = 256;
+
+/// A user, as the application's authenticator names it (RFC 0011).
+///
+/// Not a `define_id!` id: user ids come from identity providers (emails, `auth0|123`), so
+/// the rule is 1 to 256 bytes with no control characters. Validated by [`TryFrom`], also
+/// on the wire.
+///
+/// ```
+/// use krusta_core::id::UserId;
+///
+/// assert!(UserId::try_from("auth0|123").is_ok());
+/// assert!(UserId::try_from("ana@example.com").is_ok());
+/// assert!(UserId::try_from("").is_err());
+/// assert!(UserId::try_from("line\nbreak").is_err());
+/// ```
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct UserId(String);
+
+impl UserId {
+    /// The id as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for UserId {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self, Error> {
+        if value.is_empty() || value.len() > MAX_USER_ID_LEN {
+            return Err(Error::invalid_input(format!(
+                "user id must have 1 to {MAX_USER_ID_LEN} bytes, got {}",
+                value.len()
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Error::invalid_input(
+                "user id must not contain control characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl TryFrom<&str> for UserId {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self, Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl std::str::FromStr for UserId {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        Self::try_from(value)
+    }
+}
+
+impl From<UserId> for String {
+    fn from(id: UserId) -> String {
+        id.0
+    }
+}
+
+impl AsRef<str> for UserId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl schemars::JsonSchema for UserId {
+    fn schema_name() -> Cow<'static, str> {
+        "UserId".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_USER_ID_LEN,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "description": "A user, as the application's authenticator names it: 1 to 256 bytes with no control characters."
+        })
+    }
+}
+
 /// Name of a tool as the model sees it.
 ///
 /// Stricter than ids because model providers are: 1 to 64 characters among
@@ -373,5 +514,27 @@ mod tests {
         assert!(ToolName::try_from("get_weather").is_ok());
         assert!(ToolName::try_from("get.weather").is_err());
         assert!(ToolName::try_from("x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn user_ids_allow_provider_formats() {
+        for ok in [
+            "auth0|123",
+            "ana@example.com",
+            "José",
+            &"x".repeat(MAX_USER_ID_LEN),
+        ] {
+            assert!(UserId::try_from(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "tab\there", "nul\0", &"x".repeat(MAX_USER_ID_LEN + 1)] {
+            let err = UserId::try_from(bad).unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{bad:?}");
+        }
+        assert!(serde_json::from_str::<UserId>("\"\"").is_err());
+    }
+
+    #[test]
+    fn the_local_tenant_is_a_valid_id() {
+        assert_eq!(TenantId::try_from("default").unwrap(), TenantId::local());
     }
 }

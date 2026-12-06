@@ -5,10 +5,11 @@ use serde_json::{Map, Value};
 
 use crate::api::CreateRunRequest;
 use crate::error::{Error, Result};
-use crate::id::{ResourceId, RunId, ThreadId};
+use crate::id::{ResourceId, RunId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::owner::Owner;
 use crate::page::{Page, PageRequest};
+use crate::principal::Principal;
 use crate::run::{Run, RunStatus};
 use crate::runner::RequestContext;
 use crate::time::Timestamp;
@@ -44,6 +45,103 @@ impl Thread {
             title: None,
             metadata: Map::new(),
             owner: None,
+            created_at: Timestamp::now(),
+        }
+    }
+}
+
+/// Where a subthread hangs in its tree (RFC 0011): a subagent's conversation, a workflow
+/// step, a fork. A subthread has its root's tenant and project.
+///
+/// ```
+/// use krusta_core::connector::{SubthreadKind, ThreadParent};
+/// use krusta_core::id::ThreadId;
+///
+/// let root = ThreadId::try_from("t1")?;
+/// // A direct child: the parent is the root.
+/// let parent = ThreadParent::new(root.clone(), root, SubthreadKind::Subagent);
+/// assert_eq!(parent.run_id, None);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ThreadParent {
+    /// The parent thread.
+    pub thread_id: ThreadId,
+    /// The root of the tree (the parent itself for a direct child), so a whole tree loads
+    /// with one query.
+    pub root_id: ThreadId,
+    /// The run that created the subthread, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    /// Why the subthread exists.
+    pub kind: SubthreadKind,
+}
+
+impl ThreadParent {
+    /// A parent link with no run.
+    pub fn new(thread_id: ThreadId, root_id: ThreadId, kind: SubthreadKind) -> Self {
+        Self {
+            thread_id,
+            root_id,
+            run_id: None,
+            kind,
+        }
+    }
+
+    /// The same link, created by `run_id`.
+    #[must_use]
+    pub fn with_run(self, run_id: RunId) -> Self {
+        Self {
+            run_id: Some(run_id),
+            ..self
+        }
+    }
+}
+
+/// Why a subthread exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SubthreadKind {
+    /// The conversation of a subagent that a run delegated to.
+    Subagent,
+    /// A step of a workflow.
+    WorkflowStep,
+    /// A copy of a conversation that continues on its own.
+    Fork,
+    /// A kind this version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A stored resource: whose long-term memory a conversation feeds (RFC 0011). Keyed by
+/// `(tenant, owner, id)`, so two owners may use the same id without seeing each other's
+/// memory (RFC 0006, "Resources"). A resource labels memory; it grants no access.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct Resource {
+    /// The tenant the resource lives in.
+    pub tenant_id: TenantId,
+    /// The id, unique per tenant and owner.
+    pub id: ResourceId,
+    /// Who the resource belongs to (the subject of the principal that created it); `None`
+    /// when authentication is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Principal>,
+    /// Creation time.
+    pub created_at: Timestamp,
+}
+
+impl Resource {
+    /// A new resource created now. `owner` is reduced to its
+    /// [`subject`](Principal::subject): a resource an agent creates belongs to the user or
+    /// service account it acts for.
+    pub fn new(tenant_id: TenantId, id: ResourceId, owner: Option<&Principal>) -> Self {
+        Self {
+            tenant_id,
+            id,
+            owner: owner.map(|principal| principal.subject().clone()),
             created_at: Timestamp::now(),
         }
     }
