@@ -141,5 +141,5 @@ Voice agents and the first release that is not a pre-release.
 - Business integrations: Microsoft Teams, email and calendar, documents, project management
   and CRM.
 - Long-tail integrations on demand.
-- `krusta` 0.1.0: from here on, a breaking change bumps the minor version (`0.2.0`), and 1.0
-  is planned after it.
+- `krusta` 0.1.0: from here on, a breaking change bumps the minor version (`0.2.0`). 1.0 comes
+  later.
