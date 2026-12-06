@@ -522,3 +522,24 @@ async fn start_timeout_deletes_the_sandbox() {
         .expect("create must fail");
     assert_eq!(err.code(), ErrorCode::Timeout);
 }
+
+#[tokio::test]
+async fn invalid_sandbox_id_from_daytona_is_a_backend_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": "not/an id", "state": "started" })),
+        )
+        .mount(&server)
+        .await;
+    let Err(err) = DaytonaProvider::new(config(&server))
+        .unwrap()
+        .create(&SandboxSpec::default())
+        .await
+    else {
+        panic!("an invalid sandbox id was accepted");
+    };
+    assert_eq!(err.code(), ErrorCode::Backend);
+}

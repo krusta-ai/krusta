@@ -123,7 +123,14 @@ impl DaytonaProvider {
     }
 
     async fn finish_create(&self, created: SandboxDto) -> Result<DaytonaSandbox> {
-        let id = SandboxId::try_from(created.id.as_str())?;
+        // A malformed id is Daytona's fault, not the caller's.
+        let id = SandboxId::try_from(created.id.as_str()).map_err(|err| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("Daytona returned an invalid sandbox id `{}`", created.id),
+            )
+            .with_source(err)
+        })?;
         let started = self.wait_started(created).await?;
         let proxy = match started.toolbox_proxy_url.filter(|u| !u.is_empty()) {
             Some(url) => url,
