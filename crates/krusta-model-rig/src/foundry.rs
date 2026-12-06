@@ -547,17 +547,12 @@ impl Foundry {
         deployment: &DeploymentName,
         dimensions: usize,
     ) -> Result<RigEmbedding> {
-        if dimensions == 0 {
-            return Err(Error::invalid_input(
-                "embedding dimensions must be positive",
-            ));
-        }
         let deployment = deployment.as_str();
-        Ok(RigEmbedding::new(
+        RigEmbedding::new(
             self.embedding_model(deployment, dimensions)?,
             model_info(deployment),
             dimensions,
-        ))
+        )
     }
 
     fn chat_model(&self, deployment: &str, kind: DeploymentKind) -> Result<DynModel<Completion>> {
