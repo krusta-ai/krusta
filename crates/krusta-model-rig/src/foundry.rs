@@ -250,9 +250,9 @@ impl TryFrom<&str> for DeploymentName {
 
     fn try_from(value: &str) -> Result<Self> {
         let value = value.trim();
-        if value.is_empty() || value.contains(['/', '?', '#']) {
+        if value.is_empty() || value.contains(['/', '?', '#']) || value.contains(char::is_control) {
             return Err(Error::invalid_input(format!(
-                "invalid Foundry deployment name `{value}`: it must be non-empty and contain no `/`, `?` or `#`"
+                "invalid Foundry deployment name {value:?}: it must be non-empty and contain no `/`, `?`, `#` or control characters"
             )));
         }
         Ok(Self(value.to_owned()))
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn invalid_deployments_and_dimensions_are_refused() {
-        for bad in ["", "  ", "a/b", "a?b", "a#b"] {
+        for bad in ["", "  ", "a/b", "a?b", "a#b", "a\nb", "a\u{1b}[31mb"] {
             assert_eq!(
                 DeploymentName::try_from(bad).unwrap_err().code(),
                 ErrorCode::InvalidInput,
