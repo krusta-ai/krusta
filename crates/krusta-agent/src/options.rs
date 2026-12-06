@@ -1,5 +1,5 @@
 //! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`], [`StructuringModel`],
-//! [`StructuringInput`].
+//! [`StructuringInput`], [`SchemaInjection`], [`SchemaFormat`].
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -42,6 +42,50 @@ pub enum OnInvalidOutput {
     /// `invalid_input` at once). The result's
     /// [`invalid`](crate::Structured::invalid) says why the model's answer was not used.
     Fallback(Value),
+}
+
+/// How [`Agent::generate_as`](crate::Agent::generate_as) gives the model the output schema.
+///
+/// ```
+/// use krusta_agent::{GenerateOptions, SchemaFormat, SchemaInjection};
+///
+/// // A model without native JSON schema support that follows the last message best.
+/// let opts = GenerateOptions::default()
+///     .with_schema_injection(SchemaInjection::LastUserMessage)
+///     .with_schema_format(SchemaFormat::Compact);
+/// assert_eq!(opts.schema_injection, SchemaInjection::LastUserMessage);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SchemaInjection {
+    /// `ModelRequest::output_schema` while the provider takes it; after its first
+    /// `unsupported` answer, [`System`](Self::System) for the rest of the run. The default:
+    /// the provider's answer is the capability check.
+    #[default]
+    Auto,
+    /// Always `ModelRequest::output_schema`; an `unsupported` answer fails the run.
+    Native,
+    /// Instructions with the schema appended to the system instructions, no
+    /// `output_schema`.
+    System,
+    /// Instructions with the schema appended to the last user message of each request
+    /// (not to the stored conversation), no `output_schema`. Some models follow the last
+    /// message better than the system instructions.
+    LastUserMessage,
+}
+
+/// How the schema is written in the instructions of [`SchemaInjection::System`] and
+/// [`SchemaInjection::LastUserMessage`] (and after an `Auto` fallback). The native
+/// `output_schema` is always the full JSON Schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SchemaFormat {
+    /// The full JSON Schema. The default.
+    #[default]
+    Full,
+    /// A short type sketch such as `{ city: string, celsius: number }`: fewer tokens,
+    /// without descriptions, formats or numeric bounds.
+    Compact,
 }
 
 /// A second model that turns the agent's final answer into the output type of
@@ -184,6 +228,10 @@ pub struct GenerateOptions {
     /// A second model that turns the answer into the output type of `generate_as`. `None`
     /// (the default): the agent's own model answers with the schema.
     pub structuring: Option<StructuringModel>,
+    /// How `generate_as` gives the model the schema. Default [`SchemaInjection::Auto`].
+    pub schema_injection: SchemaInjection,
+    /// How the schema is written in instructions. Default [`SchemaFormat::Full`].
+    pub schema_format: SchemaFormat,
 }
 
 impl Default for GenerateOptions {
@@ -199,6 +247,8 @@ impl Default for GenerateOptions {
             structured_retries: 1,
             on_invalid_output: OnInvalidOutput::Strict,
             structuring: None,
+            schema_injection: SchemaInjection::Auto,
+            schema_format: SchemaFormat::Full,
         }
     }
 }
@@ -216,6 +266,8 @@ impl fmt::Debug for GenerateOptions {
             .field("structured_retries", &self.structured_retries)
             .field("on_invalid_output", &self.on_invalid_output)
             .field("structuring", &self.structuring)
+            .field("schema_injection", &self.schema_injection)
+            .field("schema_format", &self.schema_format)
             .finish()
     }
 }
@@ -287,6 +339,20 @@ impl GenerateOptions {
     #[must_use]
     pub fn with_on_invalid_output(mut self, strategy: OnInvalidOutput) -> Self {
         self.on_invalid_output = strategy;
+        self
+    }
+
+    /// Sets how `generate_as` gives the model the schema.
+    #[must_use]
+    pub fn with_schema_injection(mut self, injection: SchemaInjection) -> Self {
+        self.schema_injection = injection;
+        self
+    }
+
+    /// Sets how the schema is written in instructions.
+    #[must_use]
+    pub fn with_schema_format(mut self, format: SchemaFormat) -> Self {
+        self.schema_format = format;
         self
     }
 
