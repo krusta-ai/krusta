@@ -27,10 +27,10 @@ pub(crate) async fn owned_thread(
         .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
-/// The threads of `resource` in `store`'s tenant (the caller's) that `caller`
-/// owns. A resource id is
-/// scoped by its owner (RFC 0006, "Resources"): other callers' threads of the same id are
-/// left out, so a page can hold fewer than `page.limit` items while `next_cursor` is set.
+/// The threads of `resource` in `store`'s tenant (the caller's) that `caller` owns. A
+/// resource id is scoped by its owner (RFC 0006, "Resources"): other callers' threads of
+/// the same id are left out, so a page can hold fewer than `page.limit` items while
+/// `next_cursor` is set.
 pub(crate) async fn list_owned_threads(
     store: &Scoped<'_, dyn Store>,
     resource: &ResourceId,
