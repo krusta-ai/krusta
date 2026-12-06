@@ -124,12 +124,17 @@ catch mistakes in our own code early.
 2. **The engine checks the diff, not the tool calls.** Before every push and before
    `verify`, the engine lists the files changed between `base` and the head
    (`git diff --name-only`) and scans the added lines. Any change under
-   `Policy::protected_paths` (default: `.github/`, `xtask/`, `AGENTS.md`, `deny.toml`,
-   `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`), any change to dependencies or
-   `[workspace.lints]` in a `Cargo.toml`, and any added `#[ignore]` or `#[allow(` suspends
-   the task for a `change_ci_or_policy` approval. Checking the diff covers changes made by
-   any route (`exec`, `build.rs`, a script), not only the file tools. Because these paths
-   are unchanged when `verify` runs, the quality command it runs is the base revision's.
+   `Policy::protected_paths` (always including the defaults: `.github/`, `.cargo/`,
+   `xtask/`, `AGENTS.md`, `deny.toml`, `clippy.toml`, `rustfmt.toml`,
+   `rust-toolchain.toml`), any change to dependencies or `[workspace.lints]` in a
+   `Cargo.toml`, any change to the root `Cargo.toml` outside a member's own dependencies
+   (`[workspace]` members, `[patch]`, `[profile]`, `[workspace.lints]`), and any added lint
+   or test exception (`#[allow(`, `#![allow(`, `#[expect(`, `#[ignore`, and the same inside
+   `cfg_attr(...)`) suspends the task for a `change_ci_or_policy` approval. Checking the
+   diff covers changes made by any route (`exec`, `build.rs`, a script), not only the file
+   tools. As a second line, the verify checkout restores every protected path from the
+   base revision before running the quality command, so the command and its configuration
+   are the base revision's even if the diff check missed something.
 3. **The forge enforces the merge gate.** Repository rulesets that the factory requires
    before it runs on a repository: the default branch needs a pull request with an
    approving review from a person with write access, stale approvals are dismissed on
@@ -161,7 +166,8 @@ that can pass work on its own.
   `skipped`); the command is configurable per repository (`VerifyConfig::command`, argv).
 - Its JSON output is parsed into `QualityReport`, which has **exactly the shape** the
   command already prints: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"?}]}`.
-  A command that does not print a valid report counts as a failed check, not as a pass.
+  The command must exit with status 0 **and** print a valid report; anything else (a
+  timeout, a kill, a non-zero exit, unparsable output) counts as a failed check.
 - `ok: true` and every blocking check `pass` is required to leave `verify`. The engine
   computes this itself from `checks` (it does not trust `ok` alone).
 - The diff must also add or change at least one test unless the task kind is `docs` or
@@ -466,7 +472,7 @@ impl FactoryTask {
     /// |---|---|---|---|
     /// | `plan` | `running`, enters `implement` | `failed` | refused by `decide` |
     /// | `merge` | `running`, stays in `merge` (the engine then calls `Forge::merge`) | `failed` | refused |
-    /// | `escalation` | `running`, same stage | `failed` | `running`, enters the named stage |
+    /// | `escalation` | `running`, same stage | `failed` | `running`, enters the named stage (`RaiseBudget`: same stage, new budget) |
     /// | `tool_call` | `running`; the engine runs the held call | `running`; the call returns a "denied" result to the agent | refused |
     pub fn resume(&mut self, decided: &Approval) -> Result<()>;
     /// Terminal transition. `completed` only from stage `merge`. `error` is required for
@@ -563,7 +569,13 @@ pub enum Decision {
     Approved,
     Rejected { reason: String },
     /// Escalation only: resume at `stage` with `note` added to the agent's context.
+    /// `stage` may be `spec`, `plan` or `implement` only: a redirect never skips a gate,
+    /// `verify`, `review` or CI. Going back to `spec` or `plan` clears the plan approval,
+    /// so the `plan` gate runs again. Other stages are refused with `invalid_input`.
     Redirect { stage: Stage, note: String },
+    /// Escalation for an exceeded budget only: resume with a larger budget. Each field
+    /// must be greater than or equal to the current one.
+    RaiseBudget { budget: Budget, note: String },
     #[serde(other)]
     Unknown,
 }
@@ -571,19 +583,21 @@ pub enum Decision {
 /// A request for a human decision, and its answer. Deserialized through
 /// `#[serde(try_from = ...)]`, which checks that `decision` is consistent (a decided
 /// approval has a human `by`; `Redirect` only on `escalation`).
+///
+/// Every field is private, with getters: what was asked cannot change after it is asked.
 pub struct Approval {
-    pub id: ApprovalId,
-    pub task_id: TaskId,
-    pub gate: GateKind,
+    id: ApprovalId,
+    task_id: TaskId,
+    gate: GateKind,
     /// What the person is asked, for display.
-    pub question: String,
+    question: String,
     /// The pull request this approval is about (gate `merge`), pinned to its head commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_request: Option<PullRequestRef>,
+    pull_request: Option<PullRequestRef>,
     /// The protected action, when the gate is `tool_call`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<ProtectedAction>,
-    pub requested_at: Timestamp,
+    action: Option<ProtectedAction>,
+    requested_at: Timestamp,
     /// `None` while pending.
     decision: Option<Decided>,
 }
@@ -611,10 +625,23 @@ impl VerifiedHuman {
 }
 
 impl Approval {
-    pub fn request(task_id: TaskId, gate: GateKind, question: impl Into<String>) -> Self;
+    /// Gates `plan` and `escalation`. `invalid_input` for `merge` and `tool_call`.
+    pub fn request(task_id: TaskId, gate: GateKind, question: impl Into<String>) -> Result<Self>;
+    /// Gate `merge`, pinned to `pr` (including its head commit).
+    pub fn request_merge(task_id: TaskId, pr: PullRequestRef, question: impl Into<String>) -> Self;
+    /// Gate `tool_call` for a protected action.
+    pub fn request_action(task_id: TaskId, action: ProtectedAction, question: impl Into<String>) -> Self;
+    pub fn id(&self) -> &ApprovalId;
+    pub fn task_id(&self) -> &TaskId;
+    pub fn gate(&self) -> GateKind;
+    pub fn question(&self) -> &str;
+    pub fn pull_request(&self) -> Option<&PullRequestRef>;
+    pub fn action(&self) -> Option<ProtectedAction>;
+    pub fn requested_at(&self) -> Timestamp;
     pub fn decision(&self) -> Option<&Decided>;
     /// Records the decision. `conflict` if already decided; `invalid_input` for
-    /// `Redirect` on a gate other than `escalation`.
+    /// `Redirect` or `RaiseBudget` on a gate other than `escalation`, or for a `Redirect`
+    /// to a stage it may not target.
     pub fn decide(&mut self, decision: Decision, by: &VerifiedHuman, at: Timestamp) -> Result<()>;
     /// The only way to get a `MergeAuthorization`. Checks: gate is `merge`, decision is
     /// `approved` by a human, and `pr` equals `self.pull_request` including the head
@@ -657,6 +684,7 @@ pub enum ToolRisk {
     External,
     /// One of the protected actions: always needs a human approval.
     Protected { action: ProtectedAction },
+    /// A risk added by a newer version. Treated like `protected`: always needs approval.
     #[serde(other)]
     Unknown,
 }
@@ -693,9 +721,9 @@ pub struct Policy {
     /// Hosts the sandbox may reach. Empty means no network except the forge and the
     /// package registries listed here.
     pub allowed_hosts: Vec<String>,
-    /// Paths whose change needs a `change_ci_or_policy` approval (defaults in "How it is
-    /// enforced", layer 2). Checked on the diff by the engine, and also by the file tools
-    /// for early feedback. A policy can add paths; the defaults cannot be removed.
+    /// Extra paths whose change needs a `change_ci_or_policy` approval. `check_diff` and
+    /// `check_write` always add the defaults ("How it is enforced", layer 2) to this list,
+    /// so a policy can add paths but cannot remove the defaults.
     pub protected_paths: Vec<WorkspacePath>,
 }
 
@@ -887,8 +915,10 @@ pub struct GitBundle {
 After `implement`, the engine calls `bundle`, applies it to a fresh checkout it owns (a new
 sandbox, not the agent's workspace), computes the `ChangeSummary` there and runs
 `Policy::check_diff`. `verify` runs in that same fresh checkout, so nothing the agent left
-behind in its own sandbox (changed tools, caches, processes) affects the result. Only then
-does the engine call `Forge::push_branch`.
+behind in its own sandbox (changed tools, caches, processes) affects the result. That
+sandbox runs code the agent wrote (tests, `build.rs`), so it gets no credentials at all and
+the same network policy as the agent's sandbox. Only then does the engine call
+`Forge::push_branch`.
 
 ### Forge (`krusta_core::connector::forge`)
 
@@ -1117,7 +1147,7 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
 - **Push directly to the default branch behind a check.** Rejected: pull requests give a
   place for human review, CI and an audit trail for free on every forge.
 - **Put the factory types in `krusta-factory` only.** Rejected for the records, events and
-  `ProtectedAction`: they cross process boundaries (API, Studio, Cloud, Go clients), so
+  `ProtectedAction`: they cross process boundaries (API, Studio, other runtimes, Go clients), so
   they are wire types and live in `krusta-core` (RFC 0001). The engine stays out of core.
 - **Mirror Mastra's local workspace default (commands on the host).** Rejected as the
   default for the factory: the factory always uses a sandbox. `LocalWorkspace` exists for
@@ -1140,5 +1170,7 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
 - **Path checks on `Sandbox`.** `ExecRequest::cwd` is a plain `String` today. Should
   `Sandbox` also get a validated path type, or is `WorkspacePath` at the `Workspace` level
   enough?
+- **Raising budgets.** `Decision::RaiseBudget` lets a person continue an over-budget task.
+  Should there also be an organisation-level ceiling that a single approval cannot exceed?
 - **Monorepos.** One task touching several crates is fine; one task touching several
   repositories is out of scope for now.
