@@ -24,17 +24,15 @@ use crate::providers::{anthropic_on, gemini_on, ollama_on, openai_on};
 // --- fixtures -------------------------------------------------------------------------
 
 fn weather_tool() -> ToolSpec {
-    ToolSpec {
-        name: ToolName::from_static("get_weather"),
-        description: "Current weather in a city.".into(),
-        input_schema: json!({
+    ToolSpec::new(
+        ToolName::from_static("get_weather"),
+        "Current weather in a city.",
+        json!({
             "type": "object",
             "properties": {"city": {"type": "string"}},
             "required": ["city"]
         }),
-        output_schema: None,
-        requires_approval: false,
-    }
+    )
 }
 
 fn weather_call() -> ContentPart {
@@ -554,10 +552,10 @@ fn body_of(request: &CapturedHttpRequest) -> Value {
 
 /// A schemars-style input schema: a `$schema` dialect and a `$defs` reference.
 fn schemars_tool() -> ToolSpec {
-    ToolSpec {
-        name: ToolName::from_static("plan_trip"),
-        description: "Plan a trip.".into(),
-        input_schema: json!({
+    ToolSpec::new(
+        ToolName::from_static("plan_trip"),
+        "Plan a trip.",
+        json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "title": "PlanTrip",
             "type": "object",
@@ -565,9 +563,7 @@ fn schemars_tool() -> ToolSpec {
             "required": ["to"],
             "$defs": {"City": {"type": "string", "enum": ["Recife", "Olinda"]}}
         }),
-        output_schema: None,
-        requires_approval: false,
-    }
+    )
 }
 
 #[tokio::test]

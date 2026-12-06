@@ -1,7 +1,7 @@
 //! `#[tool]` generates the same tool as a hand-written `TypedTool` impl.
 
 use krusta_core::id::{RunId, ToolCallId, ToolName};
-use krusta_core::tool::{Tool, ToolContext, TypedTool};
+use krusta_core::tool::{Tool, ToolContext, ToolEffect, TypedTool};
 use krusta_core::{Error, ErrorCode, Result};
 use krusta_macros::tool;
 use schemars::JsonSchema;
@@ -91,4 +91,23 @@ async fn works_as_dyn_tool_and_function_stays_callable() {
 
     let direct = divide(&ctx(), DivideInput { a: 9, b: 3 }).await.unwrap();
     assert_eq!(direct.quotient, 3);
+}
+
+/// Looks a number up.
+#[tool(crate = ::krusta_core, effect = "read_only")]
+async fn look_up(_ctx: &ToolContext, input: DivideInput) -> Result<DivideOutput> {
+    divide_impl(&input)
+}
+
+/// Charges a card.
+#[tool(crate = ::krusta_core, effect = "idempotent")]
+async fn charge(_ctx: &ToolContext, input: DivideInput) -> Result<DivideOutput> {
+    divide_impl(&input)
+}
+
+#[test]
+fn effect_argument_sets_the_effect() {
+    assert_eq!(LookUp.spec().effect, ToolEffect::ReadOnly);
+    assert_eq!(Charge.spec().effect, ToolEffect::Idempotent);
+    assert_eq!(Divide.spec().effect, ToolEffect::NonIdempotent);
 }

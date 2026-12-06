@@ -103,13 +103,11 @@ struct Watching {
 #[krusta_core::async_trait]
 impl Tool for Watching {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: ToolName::from_static("watch"),
-            description: "Blocks.".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-            requires_approval: false,
-        }
+        ToolSpec::new(
+            ToolName::from_static("watch"),
+            "Blocks.",
+            json!({"type": "object"}),
+        )
     }
 
     async fn call(&self, ctx: &ToolContext, _input: Value) -> krusta_core::Result<Value> {

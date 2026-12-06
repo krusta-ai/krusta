@@ -83,10 +83,10 @@ struct Echo {
 #[async_trait]
 impl Tool for Echo {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: ToolName::try_from(self.name.as_str()).unwrap(),
-            description: format!("Looks things up in the `{}` index. ", self.name).repeat(8),
-            input_schema: json!({
+        ToolSpec::new(
+            ToolName::try_from(self.name.as_str()).unwrap(),
+            format!("Looks things up in the `{}` index. ", self.name).repeat(8),
+            json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "What to look for."},
@@ -94,9 +94,7 @@ impl Tool for Echo {
                 },
                 "required": ["query"],
             }),
-            output_schema: None,
-            requires_approval: false,
-        }
+        )
     }
 
     async fn call(&self, _ctx: &ToolContext, input: Value) -> Result<Value> {

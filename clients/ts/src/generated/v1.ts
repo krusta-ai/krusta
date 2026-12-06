@@ -295,14 +295,67 @@ export interface components {
             /** @description Human-readable message. Not stable: do not parse it. */
             message: string;
         };
+        /**
+         * @description Whether a tool call may run again with the same arguments. Declared in
+         *     [`ToolSpec::effect`].
+         *
+         *     When a run resumes after its worker stopped in the middle of a call, the engine runs a
+         *     `read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`
+         *     call happened instead of repeating it (RFC 0012). Effects are declared now and acted
+         *     on once runs resume from their journal (Phase 4). Declare the weakest effect that is
+         *     true: a wrong `read_only` can repeat a payment.
+         *
+         *     It answers a different question than approval: approval decides whether a call may
+         *     run at all; the effect decides whether it may run twice. Posting a comment needs no
+         *     approval and is `non_idempotent`; a search is `read_only`.
+         *
+         *     ```
+         *     use krusta_core::tool::ToolEffect;
+         *
+         *     let effect: ToolEffect = serde_json::from_str("\"read_only\"")?;
+         *     assert_eq!(effect, ToolEffect::ReadOnly);
+         *     // A value written by a newer version is treated as `non_idempotent`.
+         *     let newer: ToolEffect = serde_json::from_str("\"reversible\"")?;
+         *     assert!(newer.is_non_idempotent());
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        ToolEffect: "read_only" | "idempotent" | "non_idempotent" | "unknown";
         /** @description Name of a tool as the model sees it. */
         ToolName: string;
         /** @description Identifier of a agent. */
         AgentId: string;
-        /** @description What the model is told about a tool. */
+        /**
+         * @description What the model is told about a tool.
+         *
+         *     Built with [`ToolSpec::new`] and the `with_*` methods; new fields are added over time,
+         *     so it cannot be built with a struct literal outside this crate.
+         *
+         *     ```
+         *     use krusta_core::id::ToolName;
+         *     use krusta_core::tool::{ToolEffect, ToolSpec};
+         *     use serde_json::json;
+         *
+         *     let spec = ToolSpec::new(
+         *         ToolName::try_from("search")?,
+         *         "Searches the catalog.",
+         *         json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+         *     )
+         *     .with_effect(ToolEffect::ReadOnly);
+         *     assert_eq!(spec.effect, ToolEffect::ReadOnly);
+         *     assert!(!spec.requires_approval);
+         *     # Ok::<(), krusta_core::Error>(())
+         *     ```
+         */
         ToolSpec: {
             /** @description When and how to use the tool. Models rely heavily on this text. */
             description: string;
+            /**
+             * @description Whether a call may run again with the same arguments, for example when a run
+             *     resumes after a crash. Default [`ToolEffect::NonIdempotent`], left out of the JSON.
+             *     Model providers ignore it.
+             */
+            effect?: components["schemas"]["ToolEffect"];
             /** @description JSON Schema of the arguments. */
             input_schema: unknown;
             /** @description Name the model uses to call the tool. */

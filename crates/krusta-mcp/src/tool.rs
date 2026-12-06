@@ -53,16 +53,17 @@ impl McpTool {
             .map(std::borrow::Cow::into_owned)
             .or(remote.title)
             .unwrap_or_default();
-        let spec = ToolSpec {
+        // An agent asks for approval with `AgentBuilder::require_approval`. The effect
+        // stays `non_idempotent`: the server's `readOnlyHint` and `idempotentHint` are
+        // not trusted.
+        let mut spec = ToolSpec::new(
             name,
             description,
-            input_schema: Value::Object((*remote.input_schema).clone()),
-            output_schema: remote
-                .output_schema
-                .map(|schema| Value::Object((*schema).clone())),
-            // An agent asks for approval with `AgentBuilder::require_approval`.
-            requires_approval: false,
-        };
+            Value::Object((*remote.input_schema).clone()),
+        );
+        spec.output_schema = remote
+            .output_schema
+            .map(|schema| Value::Object((*schema).clone()));
         Ok(Self {
             shared,
             remote_name,
