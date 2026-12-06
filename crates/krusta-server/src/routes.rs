@@ -129,7 +129,7 @@ pub(crate) fn public() -> Router<ServerState> {
     Router::new().route("/health", get(health))
 }
 
-/// Answer for unknown paths under `/v1`.
+/// Answer for unknown paths under `/v1`, and for known paths with a method they lack.
 pub(crate) async fn not_found() -> ApiError {
     ApiError(Error::route_not_found("no such route"))
 }
@@ -343,8 +343,8 @@ async fn list_threads(
 ) -> ApiResult<Json<Page<Thread>>> {
     let resource: ResourceId = id(query.resource_id)?;
     let page = page(query.limit, query.cursor)?;
-    let threads =
-        access::list_owned_threads(state.store().as_ref(), &resource, &page, &context).await?;
+    let store = state.scoped(&context.caller);
+    let threads = access::list_owned_threads(&store, &resource, &page, &context).await?;
     Ok(Json(threads))
 }
 
@@ -354,7 +354,8 @@ async fn get_thread(
     CallerContext(context): CallerContext,
 ) -> ApiResult<Json<Thread>> {
     let thread_id: ThreadId = id(thread_id)?;
-    let thread = access::owned_thread(state.store().as_ref(), &thread_id, &context)
+    let store = state.scoped(&context.caller);
+    let thread = access::owned_thread(&store, &thread_id, &context)
         .await?
         .ok_or_else(|| Error::not_found("thread", &thread_id))?;
     Ok(Json(thread))
@@ -367,14 +368,12 @@ async fn delete_thread(
 ) -> ApiResult<StatusCode> {
     let thread_id: ThreadId = id(thread_id)?;
     // Another caller's thread answers like a missing one: `204`, and nothing is deleted.
-    if access::owned_thread(state.store().as_ref(), &thread_id, &context)
+    let store = state.scoped(&context.caller);
+    if access::owned_thread(&store, &thread_id, &context)
         .await?
         .is_some()
     {
-        state
-            .store()
-            .delete_thread(&context.caller.scope.tenant_id, &thread_id)
-            .await?;
+        store.delete_thread(&thread_id).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -387,16 +386,14 @@ async fn list_messages(
 ) -> ApiResult<Json<Page<Message>>> {
     let thread_id: ThreadId = id(thread_id)?;
     let page = page(query.limit, query.cursor)?;
-    if access::owned_thread(state.store().as_ref(), &thread_id, &context)
+    let store = state.scoped(&context.caller);
+    if access::owned_thread(&store, &thread_id, &context)
         .await?
         .is_none()
     {
         return Err(ApiError(Error::not_found("thread", &thread_id)));
     }
-    let messages = state
-        .store()
-        .list_messages(&context.caller.scope.tenant_id, &thread_id, &page)
-        .await?;
+    let messages = store.list_messages(&thread_id, &page).await?;
     Ok(Json(messages))
 }
 

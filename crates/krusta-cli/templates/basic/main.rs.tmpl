@@ -112,7 +112,7 @@ fn secure(server: ServerBuilder) -> krusta::Result<ServerBuilder> {
 /// them to your own exporter with `Agent::builder(..).traces(..)`.
 fn dev_traces() -> Option<Arc<MemoryTraces>> {
     match RunMode::from_env() {
-        RunMode::Dev => Some(Arc::new(MemoryTraces::new(1000))),
+        RunMode::Dev => Some(Arc::new(MemoryTraces::default())),
         RunMode::Production => None,
     }
 }
