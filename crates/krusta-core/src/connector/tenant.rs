@@ -103,8 +103,8 @@ impl<C: Cache> Cache for TenantCache<C> {
 ///
 /// Jobs and leases come back with the queue name as given, without the tenant, so a
 /// worker sees the same names it enqueued to. `ack` and `nack` send the lease under this
-/// tenant's queue name, so a lease of another tenant fails as long as the backend matches
-/// a lease on its queue as well as its job id and token (`MemoryQueue` does).
+/// tenant's queue name, so a lease of another tenant fails with `conflict` (the [`Queue`]
+/// contract matches a lease on its queue).
 ///
 /// ```
 /// use std::time::Duration;
