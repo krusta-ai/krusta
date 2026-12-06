@@ -139,8 +139,9 @@ let Some(tool) = self.tools.get(&call.name) else {
 Normalize and validate a value once, in one place: its newtype's `TryFrom`, or the
 builder's `build()`. Store the normalized value, so every later comparison sees the same
 thing (trimming a token for the emptiness check but hashing the untrimmed value is a bug).
-Never "fix" invalid settings silently: a zero where zero makes no sense is an
-`invalid_input` error from `build()`, not a quiet clamp to 1. When a validator already
+Never "fix" invalid settings silently: a zero where zero makes no sense is unrepresentable
+(`NonZeroU32`, `NonZeroUsize`) or, when that is not possible, an `invalid_input` error from
+`build()`, never a quiet clamp to 1. When a validator already
 exists (`ToolName`, `AgentId`, a shared file reader in `krusta-core`), call it; do not
 write a second copy that drifts.
 

@@ -85,7 +85,7 @@ fn build_agent(
     let model = config.model.as_ref().ok_or_else(|| {
         Error::invalid_input(format!("agent {} has no model in krusta.json", config.id))
     })?;
-    let mut agent = Agent::builder(config.id.as_str());
+    let mut agent = Agent::builder(config.id.clone());
     if let Some(description) = &config.description {
         agent = agent.description(description);
     }

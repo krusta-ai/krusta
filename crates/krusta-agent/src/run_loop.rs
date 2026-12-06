@@ -4,6 +4,7 @@
 //! the [`Sink`] they pass: `generate` discards events (and calls `ModelProvider::generate`),
 //! `stream` sends them to a bounded channel (and calls `ModelProvider::stream`).
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -91,7 +92,7 @@ pub(crate) struct RunState {
     /// Moved into each [`ModelRequest`] and back after the call (see
     /// [`call_model`](Self::call_model)).
     tools: Vec<ToolSpec>,
-    max_steps: u32,
+    max_steps: NonZeroU32,
     /// Recalled history, then the input, then every message the run created. Moved into
     /// each [`ModelRequest`] and back after the call, never cloned.
     conversation: Vec<Message>,
@@ -126,9 +127,6 @@ impl RunState {
             )));
         }
         let max_steps = options.max_steps.unwrap_or(config.max_steps);
-        if max_steps == 0 {
-            return Err(Error::invalid_input("max_steps must be at least 1"));
-        }
         let memory = match (&config.memory, &options.thread_id, &options.resource_id) {
             (Some(_), Some(thread), None) => {
                 return Err(Error::invalid_input(format!(
@@ -231,7 +229,7 @@ impl RunState {
     /// Runs the tool loop for at most `max_steps` model calls, after loading the history.
     pub(crate) async fn run_steps(&mut self, sink: &Sink) -> Result<StopReason> {
         self.load_history().await?;
-        for _ in 0..self.max_steps {
+        for _ in 0..self.max_steps.get() {
             let response = self.call_model(sink).await?;
             self.run.usage += response.usage;
             // After the call's deltas and tool calls, before its `Message`: a consumer that
@@ -421,7 +419,7 @@ impl RunState {
     async fn run_tools(&self, calls: Vec<Call>, sink: &Sink) -> Message {
         let results: Vec<ContentPart> =
             futures_util::stream::iter(calls.into_iter().map(|call| self.run_tool(call)))
-                .buffered(self.config.max_parallel_tools)
+                .buffered(self.config.max_parallel_tools.get())
                 .collect()
                 .await;
         for part in &results {
