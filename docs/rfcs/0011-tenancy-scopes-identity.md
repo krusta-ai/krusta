@@ -166,7 +166,8 @@ impl Default for Scope { /* Scope::local() */ }
 
 ```rust
 /// Who acts. Open enum. `Unknown` never matches an owner and is never allowed.
-/// `on_behalf_of` nests at most 8 levels; deeper chains are `invalid_input`.
+/// `on_behalf_of` nests at most 8 levels; deeper chains are `invalid_input` from a
+/// caller and `backend` when read back from storage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -180,7 +181,7 @@ pub enum Principal {
 }
 
 impl Principal {
-    /// The user or service account at the end of the `on_behalf_of` chain.
+    /// The user or service account (or `Unknown`) at the end of the `on_behalf_of` chain.
     pub fn subject(&self) -> &Principal;
     /// The canonical key of `subject()`, used in storage keys. `None` when the subject is
     /// `Unknown`; `OwnerOnly` then denies.
@@ -293,8 +294,8 @@ pub struct Resource {
 
 ### Storage traits
 
-Every method of `ThreadStore`, `RunStore`, `VectorStore`, `BlobStore` and the future
-knowledge stores takes the tenant (or a `Scope` for listings) as its first argument:
+Every write and read of `ThreadStore`, `RunStore`, `VectorStore`, `BlobStore` and the future
+knowledge stores takes the tenant (or a `Scope` for listings), as its first argument or inside the record it writes:
 
 ```rust
 #[async_trait]
@@ -318,6 +319,8 @@ pub struct ThreadFilter {
     /// Matches `(owner, resource_id)`; without `owner`, the resource that has no owner
     /// (as `get_resource(.., None, ..)`).
     pub resource_id: Option<ResourceId>,
+    /// Only threads whose `owner.key()` is this. A thread's resource is
+    /// `(tenant_id, owner.key(), resource_id)`; there is no separate resource owner.
     pub owner: Option<PrincipalKey>,
     /// The tree under this root, the root itself included.
     pub root_id: Option<ThreadId>,
@@ -345,6 +348,11 @@ pub trait RunStore: Send + Sync {
 
 Contract additions (checked by `krusta_testkit`):
 
+- A write whose tenant argument differs from the tenant inside its record
+  (`transition_run`, `put_queued_run`) fails with `internal` and changes nothing.
+- A resource with no owner is stored under an empty owner key, so SQL primary keys never
+  hold NULL.
+
 - A record written under tenant A is never returned, listed, updated or deleted through
   tenant B, even with the same id. The suite writes the same ids into two tenants.
 - `create_thread` fails with `conflict` only when the id exists in the same tenant.
@@ -357,9 +365,10 @@ The `/v1` routes do not call the traits directly. They get a handle bound to the
 caller's tenant, so a route cannot name another tenant:
 
 ```rust
-/// A store handle bound to one tenant. `create_thread`, `put_run`, `put_resource` and
-/// `put_queued_run` through it fail with `internal` (a bug in server or route code) when
-/// the record's tenant is not the handle's; for a queued run that is
+/// A store handle bound to one tenant. Every write through it whose record carries a
+/// tenant (`create_thread`, `put_run`, `transition_run`, `put_resource`,
+/// `put_queued_run`) fails with `internal` (a bug in server or route code) when the
+/// record's tenant is not the handle's; for a queued run that is
 /// `queued.context.caller.scope.tenant_id`.
 pub struct Scoped<'a, S: ?Sized> { store: &'a S, tenant: TenantId }
 
@@ -558,8 +567,9 @@ there is. Agent, tool and workflow code is the same in both modes; tools read th
 from `ToolContext` only if they need it.
 
 Moving up is a data change, not a schema change: in single-tenant mode every record is
-written with `tenant_id = 'default'`, and switching to multi-tenant mode keeps them in
-that tenant (which an operator may rename to the first customer). Projects stay optional
+written with `tenant_id = 'default'`. Before switching to multi-tenant mode, the
+operator moves them to the first customer's tenant with one command
+(`krusta tenant move default <tenant>`), because `Multi` rejects callers in `default`. Projects stay optional
 forever. The `/v1` routes are the same in both modes, because the tenant comes from the
 credential and not from the URL.
 
@@ -577,7 +587,10 @@ All in unpublished v1 code:
 - `list_threads` lists by `Scope` and `ThreadFilter` instead of per resource.
 - `RunManager::start_stored` takes the tenant with the run id.
 - Every storage trait method takes the tenant; every backend changes.
-- `Thread`, `Run` and `RunRecord` gain `tenant_id` (read as `default` when absent).
+- `Thread`, `Run` and `RunRecord` gain `tenant_id` (read as `default` when absent), and
+  `Thread` becomes `#[non_exhaustive]`.
+- `RequestContext::for_user` becomes `Caller::new(Some(Principal::User { .. }), scope)`
+  with a validated `UserId`; `SimpleAuth` changes with it.
 
 ### Impact on other RFCs and order of work
 
