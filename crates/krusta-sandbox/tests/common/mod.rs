@@ -234,10 +234,20 @@ impl Sandbox for LocalSandbox {
     async fn destroy(&self) -> Result<()> {
         tokio::time::sleep(self.destroy_delay).await;
         let failing = &self.counters.failing_destroys;
-        if failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        // A compare-exchange loop instead of `fetch_update`, which is deprecated on
+        // current stable while its replacement is newer than the MSRV.
+        let mut current = failing.load(Ordering::SeqCst);
+        let mut fail = false;
+        while let Some(next) = current.checked_sub(1) {
+            match failing.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => {
+                    fail = true;
+                    break;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+        if fail {
             return Err(Error::new(ErrorCode::Backend, "destroy failed"));
         }
         if !self.destroyed.swap(true, Ordering::SeqCst) {
