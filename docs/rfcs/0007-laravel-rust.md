@@ -158,8 +158,8 @@ impl Krusta {
     ) -> krusta_core::Result<RunResult>;
 
     /// Validates `request` (agent exists, messages not empty, thread and resource
-    /// consistent and owned by `caller`), stores a `pending` run owned by `caller` with its
-    /// input, queues a [`RunAgent`] job that carries only ids on the app's default queue
+    /// consistent and owned by `caller`), stores a queued-run record and a `pending` run owned by
+    /// `caller`, queues a [`RunAgent`] job that carries only ids on the app's default queue
     /// connection, and returns the run id. Feature `queue`.
     ///
     /// Invalid input fails here, before anything is queued. If the queue push fails, the
@@ -341,7 +341,8 @@ impl RunStore for LaravelStore { /* ... */ }
 ```rust
 /// Queued job that runs one stored, `pending` run on a Laravel queue worker.
 ///
-/// Carries ids only: the run's input and owner are stored with the pending run, so the
+/// Carries ids only: the request and the caller's context are in the run's queued-run
+/// record, and the owner is on the run, so the
 /// payload stays small (SQS and some Redis setups cap message size) and no caller data
 /// lands in the jobs table.
 #[derive(Debug, Clone, laravel::queue::Queueable)]
@@ -448,7 +449,10 @@ phase 2.
   invalid input fails in `dispatch` with nothing queued; a failed push stores the run as
   `failed`; `Krusta::new` without a store fails; a failing and
   a timed-out run are stored as `failed`; `failed` after a terminal run changes nothing.
-- Ownership: every thread, message, run and trace route with two Laravel users.
+- Ownership: every thread, message, run and trace route with two Laravel users, and two
+  user types with the same id; an empty context is `invalid_input` in `run` and
+  `dispatch`; `cancel` of a queued run that is `pending` (cancelled, the job skips it) and
+  `running` (`conflict`).
 
 ## Changes to other crates and RFCs
 
@@ -460,7 +464,7 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | `Authenticator::authenticate_parts(&Parts)`, provided, default `authenticate(&parts.headers)`; the server calls it instead of `authenticate` | `krusta-server`, RFC 0006 | Auth bridge (#48) |
 | `ServerBuilder::require_store()`: `build` fails without an explicit store | `krusta-server`, RFC 0006 | `Krusta::new` |
 | `RunManager::store_pending`, `RunManager::start_stored`, `StoredRunGuard` (types below) | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
-| Behaviour change: `cancel` of a queued run (one with a queued-run record) that is not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` answers `conflict`, because a worker owns it (a worker that dies has its job fail, and `failed` stores the run as failed). Runs without the record keep today's behaviour (a stored `running` run left by a previous process is cancelled). `resume` of a run that is not live already answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
+| Behaviour change: `cancel` of a queued run (one with a queued-run record) that is not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` answers `conflict`, because a worker owns it (a worker that dies has its job fail, and `failed` stores the run as failed). Other statuses keep today's behaviour (a `suspended` queued run is cancelled and its record deleted). Runs without the record keep today's behaviour (a stored `running` run left by a previous process is cancelled). `resume` of a run that is not live already answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
 | Spawned run tasks instrumented with the current span | `krusta-server` | Traces |
 | The queued-run record, **not** a wire field: the validated request and the caller's full `RequestContext` (`values` included, so the agent sees the same context as with `start`), kept by stores in a store-only record (`RunStore::put_queued_run`, `get_queued_run`, `delete_queued_run`, provided methods answering `unsupported`). Written by `store_pending`, read by `start_stored`, deleted when the run reaches a terminal status | `krusta-core`, `krusta-server`, every store, RFC 0006 | Queued runs (#50) |
 
