@@ -60,7 +60,8 @@ pub enum OnInvalidOutput {
 pub enum SchemaInjection {
     /// `ModelRequest::output_schema` while the provider takes it; after its first
     /// `unsupported` answer, [`System`](Self::System) for the rest of the run. The default:
-    /// the provider's answer is the capability check.
+    /// the provider's answer is the capability check. A non-object schema is wrapped as in
+    /// [`Native`](Self::Native).
     #[default]
     Auto,
     /// Always `ModelRequest::output_schema`; an `unsupported` answer fails the run.

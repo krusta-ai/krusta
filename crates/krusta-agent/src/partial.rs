@@ -370,6 +370,14 @@ mod tests {
         other.set_wrapped(true);
         let progress = other.push_text(r#"{"a": 1}"#);
         assert_eq!(progress.partial, Some(json!({"a": 1})));
+
+        // Like the final unwrapping: another key makes the whole object the answer.
+        let mut extra = PartialAnswer::default();
+        extra.set_wrapped(true);
+        let progress = extra.push_text(r#"{"value": [1], "ot"#);
+        assert_eq!(progress.partial, Some(json!([1])));
+        let progress = extra.push_text(r#"her": 2}"#);
+        assert_eq!(progress.partial, Some(json!({"value": [1], "other": 2})));
     }
 
     fn parse_partial_bare(text: &str) -> Option<Value> {

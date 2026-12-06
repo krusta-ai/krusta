@@ -450,6 +450,26 @@ mod tests {
     use krusta_core::message::Message;
     use schemars::JsonSchema;
 
+    #[test]
+    fn unwrap_answer_takes_only_a_single_value_key() {
+        let schema = crate::structured::output_schema::<Vec<i64>>();
+        let auto = SchemaPrompt::new(schema.clone(), SchemaInjection::Auto, SchemaFormat::Full);
+        let unwrap = |text: &str| auto.unwrap_answer(text.to_owned());
+        assert_eq!(unwrap(r#"{"value": [1]}"#), "[1]");
+        assert_eq!(unwrap("Here:\n```json\n{\"value\": [2]}\n```"), "[2]");
+        assert_eq!(
+            unwrap(r#"{"value": [1], "x": 2}"#),
+            r#"{"value": [1], "x": 2}"#
+        );
+        assert_eq!(unwrap("[3]"), "[3]");
+        let system = SchemaPrompt::new(schema, SchemaInjection::System, SchemaFormat::Full);
+        assert_eq!(
+            system.unwrap_answer(r#"{"value": [1]}"#.to_owned()),
+            r#"{"value": [1]}"#,
+            "instructions are not wrapped"
+        );
+    }
+
     #[derive(JsonSchema)]
     #[expect(dead_code, reason = "only its schema is used")]
     struct Weather {
