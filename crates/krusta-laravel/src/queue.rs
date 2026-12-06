@@ -107,25 +107,33 @@ impl Stuck {
     }
 }
 
-/// Stores run `run_id` as failed with `error` if its status is `stuck`, and deletes its
-/// queued-run record. A run that changed in between (another worker moved it on) is left
-/// as it is. `error` is stored as is, so its owner reads it: give it a fixed message.
+/// Stores run `run_id` as failed with `error` if its status is `stuck`, and then deletes
+/// its queued-run record. A run that is not stuck, or that changed in between (another
+/// worker moved it on), is left as it is with its record: a record is kept until its run
+/// ends. The record of a run that already ended, or is missing, is deleted. `error` is
+/// stored as is, so its owner reads it: give it a fixed message.
 async fn fail_run(
     store: &Arc<dyn Store>,
     run_id: &RunId,
     error: &Error,
     stuck: Stuck,
 ) -> Result<()> {
-    if let Some(run) = store.get_run(run_id).await?
-        && stuck.covers(run.status())
-    {
-        let from = run.status();
-        let mut failed = run;
-        failed.fail(error)?;
-        // `false`: the run moved on since it was read, so its new state stands.
-        store.transition_run(run_id, from, &failed).await?;
+    let ended = match store.get_run(run_id).await? {
+        None => true,
+        Some(run) if run.status().is_terminal() => true,
+        Some(run) if stuck.covers(run.status()) => {
+            let from = run.status();
+            let mut failed = run;
+            failed.fail(error)?;
+            // `false`: the run moved on since it was read, so its new state stands.
+            store.transition_run(run_id, from, &failed).await?
+        }
+        Some(_) => false,
+    };
+    if ended {
+        store.delete_queued_run(run_id).await?;
     }
-    store.delete_queued_run(run_id).await
+    Ok(())
 }
 
 /// Fails a dispatched run whose job was never pushed: armed while `dispatch` pushes the
@@ -182,6 +190,10 @@ impl Krusta {
     ///
     /// Dropping the future before the push ends stores the run as `failed` (code
     /// `cancelled`), so no `pending` run is left without a job.
+    ///
+    /// Inside a database transaction, Laravel pushes the job only when the transaction
+    /// commits. If it rolls back, the job is discarded but the run, stored outside the
+    /// transaction, stays `pending`: dispatch after the transaction instead.
     pub async fn dispatch(
         &self,
         agent: &AgentId,
@@ -301,14 +313,23 @@ mod tests {
         }
     }
 
+    /// A run that is not stuck keeps its status and its record, which it needs until it
+    /// ends.
     #[tokio::test]
-    async fn a_push_cleanup_leaves_a_started_run_alone() {
-        let (store, run_id) = stored(RunStatus::Running).await;
-        fail_run(&store, &run_id, &Error::internal("push"), Stuck::Pending)
-            .await
-            .expect("nothing to fail");
-        let run = store.get_run(&run_id).await.expect("read").expect("exists");
-        assert_eq!(run.status(), RunStatus::Running);
+    async fn a_run_that_is_not_stuck_keeps_its_record() {
+        for (status, stuck) in [
+            (RunStatus::Suspended, Stuck::PendingOrRunning),
+            (RunStatus::Running, Stuck::Pending),
+        ] {
+            let (store, run_id) = stored(status).await;
+            fail_run(&store, &run_id, &Error::internal("late"), stuck)
+                .await
+                .expect("nothing to fail");
+            let run = store.get_run(&run_id).await.expect("read").expect("exists");
+            assert_eq!(run.status(), status);
+            let record = store.get_queued_run(&run_id).await.expect("read");
+            assert!(record.is_some(), "{status} keeps its record");
+        }
     }
 
     #[tokio::test]

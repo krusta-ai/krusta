@@ -18,7 +18,7 @@ features = ["sqlite"]
 [features]
 default = ["queue"]
 # The `RunAgent` job and `Krusta::dispatch` (RFC 0007). Needs no database driver.
-queue = []
+queue = ["dep:tokio"]
 # `LaravelStore` and the package migrations, on the app's database driver. Turn on the one
 # that matches the app's own `laravel-rust` driver feature.
 postgres = ["laravel/database-postgres"]
@@ -36,7 +36,7 @@ axum.workspace = true
 tower.workspace = true
 # `Handle::try_current` for cleanup that a dropped `Krusta::dispatch` spawns (AGENTS.md rule
 # 33). Already in the tree through krusta-server and laravel-rust.
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 # The framework itself. No default features: the app decides on Inertia and views, and a
 # database driver comes only through the driver features above.
 # Renamed to its library name, `laravel`, so code and tools see the same name.
