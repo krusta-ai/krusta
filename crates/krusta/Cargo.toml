@@ -23,6 +23,7 @@ rig = ["dep:krusta-model-rig"]
 # Pluggable backends (one crate each, see RFC 0003).
 postgres = ["dep:krusta-postgres"]
 redis = ["dep:krusta-redis"]
+sqlite = ["dep:krusta-sqlite"]
 cloudflare = ["dep:krusta-cloudflare"]
 daytona = ["dep:krusta-daytona"]
 
@@ -33,6 +34,7 @@ krusta-daytona = { workspace = true, optional = true }
 krusta-model-rig = { workspace = true, optional = true }
 krusta-postgres = { workspace = true, optional = true }
 krusta-redis = { workspace = true, optional = true }
+krusta-sqlite = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -20,6 +20,7 @@ krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
 krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
 krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
 krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
+krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
 
 async-trait = "0.1"
 futures-core = "0.3"
@@ -36,6 +37,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime", "with-serde_json-1"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+# SQLite driver for krusta-sqlite (and the D1 test double), with SQLite compiled in.
+rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
@@ -47,7 +50,6 @@ sha2 = "0.10"
 
 # Test-only.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
 wiremock = "0.6"
 
 [workspace.lints.rust]

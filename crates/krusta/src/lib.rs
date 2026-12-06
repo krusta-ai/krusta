@@ -7,7 +7,7 @@
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
-//! `redis`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
+//! `redis`, `sqlite`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -34,6 +34,10 @@ pub use krusta_postgres as postgres;
 /// Redis backends: `Cache`, `Store` and `Queue`. Feature `redis`.
 #[cfg(feature = "redis")]
 pub use krusta_redis as redis;
+
+/// `SQLite` `Store`, in a local file or in memory. Feature `sqlite`.
+#[cfg(feature = "sqlite")]
+pub use krusta_sqlite as sqlite;
 
 /// Cloudflare backends over the public APIs: D1 `Store`, R2 `BlobStore`, Vectorize
 /// `VectorStore`. Feature `cloudflare`.

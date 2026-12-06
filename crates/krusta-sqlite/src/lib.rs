@@ -1,0 +1,68 @@
+//! `SQLite` backend for [Krusta](https://krusta.ai).
+//!
+//! [`SqliteStore`] keeps threads, messages, runs and checkpoints
+//! ([`Store`](krusta_core::connector::Store)) in a single `SQLite` file, or in memory. It
+//! suits local apps, CLIs, tests and single-node servers that want durable state without
+//! running a database server.
+//!
+//! # Opening and migrations
+//!
+//! - [`SqliteStore::open`] opens (or creates) a database file with write-ahead logging
+//!   (`journal_mode = WAL`), a busy timeout of 5 seconds and foreign keys on.
+//! - [`SqliteStore::in_memory`] opens a private in-memory database, gone when the last
+//!   clone of the store is dropped.
+//!
+//! Both apply the embedded migrations before returning. Migrations are versioned with
+//! `PRAGMA user_version`: each one runs once, in a write transaction, so opening is
+//! idempotent and safe from several processes at once. Opening a database written by a
+//! newer version of this crate (a higher `user_version`) fails instead of guessing.
+//! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
+//!
+//! # Concurrency
+//!
+//! A store holds one connection behind a mutex, and every call runs on Tokio's blocking
+//! thread pool (`spawn_blocking`), so async tasks are never blocked by disk I/O. Clones
+//! share the connection. Writes run in `BEGIN IMMEDIATE` transactions, so several stores
+//! (or processes) on the same file serialize their writes and wait up to the busy timeout
+//! for each other.
+//!
+//! # Example
+//!
+//! ```
+//! use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+//! use krusta_core::id::{ResourceId, RunId};
+//! use krusta_core::message::Message;
+//! use krusta_core::page::PageRequest;
+//! use krusta_core::time::Timestamp;
+//! use krusta_core::ErrorCode;
+//! use krusta_sqlite::SqliteStore;
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> krusta_core::Result<()> {
+//!     // `SqliteStore::open("app.db").await?` for a file.
+//!     let store = SqliteStore::in_memory()?;
+//!
+//!     let thread = Thread::new(ResourceId::try_from("user_1")?);
+//!     store.create_thread(&thread).await?;
+//!     let message = Message::user("Olá!");
+//!     store.append_messages(&thread.id, &[message.clone()]).await?;
+//!     let page = store.list_messages(&thread.id, &PageRequest::first(10)).await?;
+//!     assert_eq!(page.items, vec![message]);
+//!
+//!     let checkpoint = Checkpoint {
+//!         run_id: RunId::generate(),
+//!         seq: 0,
+//!         state: serde_json::json!({ "step": 1 }),
+//!         created_at: Timestamp::now(),
+//!     };
+//!     store.put_checkpoint(&checkpoint).await?;
+//!     // Writing the same `seq` again is a conflict.
+//!     let err = store.put_checkpoint(&checkpoint).await.unwrap_err();
+//!     assert_eq!(err.code(), ErrorCode::Conflict);
+//!     Ok(())
+//! }
+//! ```
+
+mod store;
+
+pub use store::SqliteStore;

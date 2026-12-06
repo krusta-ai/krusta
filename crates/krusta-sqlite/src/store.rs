@@ -1,0 +1,508 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::error::BoxError;
+use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::message::Message;
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::Run;
+use krusta_core::time::Timestamp;
+use krusta_core::{Error, Result};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde_json::{Map, Value};
+
+/// Embedded migrations, in order. Migration `i` brings the schema from `user_version = i`
+/// to `i + 1`. Never edit one that has shipped: add a new file instead.
+const MIGRATIONS: &[&str] = &[include_str!("sql/0001_store.sql")];
+
+/// How long a write waits for another connection to release the database.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A [`Store`](krusta_core::connector::Store) on `SQLite`.
+///
+/// - Messages are numbered per thread. `append_messages` runs in one write transaction,
+///   so it writes all messages or none and concurrent appends never interleave.
+/// - `put_checkpoint` is a conditional insert guarded by the primary key on
+///   `(run_id, seq)`, in a write transaction: of several writers racing on the same `seq`,
+///   exactly one wins and the others get `conflict`.
+/// - Pagination uses keyset cursors (stable while rows are added).
+///
+/// Cloning is cheap: clones share the connection. See the [crate docs](crate) for
+/// migrations and concurrency.
+#[derive(Debug, Clone)]
+pub struct SqliteStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteStore {
+    /// Opens the database file at `path`, creating it if needed, and applies the
+    /// migrations. Uses WAL journaling, a 5 second busy timeout and foreign keys.
+    ///
+    /// ```no_run
+    /// # async fn run() -> krusta_core::Result<()> {
+    /// let store = krusta_sqlite::SqliteStore::open("krusta.db").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_owned();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            let mut conn = Connection::open(&path).map_err(backend)?;
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(backend)?;
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(backend)?;
+            configure(&mut conn)?;
+            Ok(conn)
+        })
+        .await
+        .map_err(backend)??;
+        Ok(Self::from_connection(conn))
+    }
+
+    /// Opens a private in-memory database and applies the migrations. Its data is lost
+    /// when the last clone of the store is dropped.
+    ///
+    /// ```
+    /// let store = krusta_sqlite::SqliteStore::in_memory()?;
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn in_memory() -> Result<Self> {
+        let mut conn = Connection::open_in_memory().map_err(backend)?;
+        configure(&mut conn)?;
+        Ok(Self::from_connection(conn))
+    }
+
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+        }
+    }
+
+    /// Runs `f` with the connection on the blocking thread pool.
+    async fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn
+                .lock()
+                .map_err(|_| Error::backend("SQLite connection lock poisoned"))?;
+            f(&mut conn)
+        })
+        .await
+        .map_err(backend)?
+    }
+
+    /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
+    /// back otherwise.
+    async fn write<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        self.call(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(backend)?;
+            let value = f(&tx)?;
+            tx.commit().map_err(backend)?;
+            Ok(value)
+        })
+        .await
+    }
+}
+
+/// Turns on foreign keys and applies the pending migrations.
+fn configure(conn: &mut Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", true)
+        .map_err(backend)?;
+    migrate(conn)
+}
+
+/// Applies the migrations newer than the database's `user_version`, in one write
+/// transaction, so concurrent openers cannot both apply the same one.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(backend)?;
+    let current: i64 = tx
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(backend)?;
+    // Migration `i` (from 0) brings the schema to version `i + 1`.
+    let versions = (1_i64..).zip(MIGRATIONS);
+    let latest = versions.clone().last().map_or(0, |(version, _)| version);
+    if current > latest || current < 0 {
+        return Err(Error::backend(format!(
+            "database schema version {current} is not supported by this version of \
+             krusta-sqlite (latest is {latest})"
+        )));
+    }
+    if current == latest {
+        return Ok(());
+    }
+    for (_, sql) in versions.filter(|(version, _)| *version > current) {
+        tx.execute_batch(sql).map_err(backend)?;
+    }
+    tx.pragma_update(None, "user_version", latest)
+        .map_err(backend)?;
+    tx.commit().map_err(backend)
+}
+
+/// Wraps a driver error as a `backend` error.
+// Takes the error by value so it can be passed to `map_err` directly.
+#[allow(clippy::needless_pass_by_value)]
+fn backend(err: impl Into<BoxError>) -> Error {
+    Error::backend(err)
+}
+
+/// Reads column `idx` of `row`.
+fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
+    row.get(idx).map_err(backend)
+}
+
+/// Serializes a value to the JSON text stored in a column.
+fn to_json(value: &impl serde::Serialize) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+/// Decodes the JSON text of column `what`.
+fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T> {
+    serde_json::from_str(text)
+        .map_err(|err| Error::backend(format!("corrupt {what} in SQLite: {err}")))
+}
+
+/// Cursor of `list_threads`: the last thread's `created_at` and id.
+fn thread_cursor(thread: &Thread) -> String {
+    format!("{}:{}", thread.created_at.as_millis(), thread.id)
+}
+
+fn parse_thread_cursor(cursor: &str) -> Result<(i64, String)> {
+    cursor
+        .split_once(':')
+        .and_then(|(millis, id)| Some((millis.parse().ok()?, id.to_owned())))
+        .ok_or_else(|| Error::invalid_input("invalid cursor"))
+}
+
+fn parse_message_cursor(cursor: &str) -> Result<i64> {
+    cursor
+        .parse()
+        .map_err(|_| Error::invalid_input("invalid cursor"))
+}
+
+/// Page size as a SQL `LIMIT`, plus one extra row to know whether a next page exists.
+fn limit_plus_one(page: &PageRequest) -> i64 {
+    // `effective_limit` is at most `MAX_PAGE_SIZE`, so this never saturates.
+    i64::try_from(page.effective_limit()).unwrap_or(i64::MAX) + 1
+}
+
+/// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
+const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
+
+fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
+    let metadata: Map<String, Value> = from_json(&get::<String>(row, 3)?, "thread metadata")?;
+    Ok(Thread {
+        id: ThreadId::try_from(get::<String>(row, 0)?)?,
+        resource_id: ResourceId::try_from(get::<String>(row, 1)?)?,
+        title: get(row, 2)?,
+        metadata,
+        created_at: Timestamp(get(row, 4)?),
+    })
+}
+
+/// Collects the rows of a query, converting each with `convert`.
+fn collect_rows<T>(
+    rows: &mut rusqlite::Rows<'_>,
+    convert: impl Fn(&Row<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    while let Some(row) = rows.next().map_err(backend)? {
+        items.push(convert(row)?);
+    }
+    Ok(items)
+}
+
+#[async_trait]
+impl ThreadStore for SqliteStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        let metadata = to_json(&thread.metadata)?;
+        let thread = thread.clone();
+        self.write(move |tx| {
+            let inserted = tx
+                .prepare_cached(
+                    "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        thread.id.as_str(),
+                        thread.resource_id.as_str(),
+                        thread.title,
+                        metadata,
+                        thread.created_at.as_millis(),
+                    ])
+                })
+                .map_err(backend)?;
+            if inserted == 0 {
+                return Err(Error::conflict(format!(
+                    "thread `{}` already exists",
+                    thread.id
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        let id = id.clone();
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
+                ))
+                .map_err(backend)?;
+            let mut rows = stmt.query([id.as_str()]).map_err(backend)?;
+            rows.next()
+                .map_err(backend)?
+                .map(thread_from_row)
+                .transpose()
+        })
+        .await
+    }
+
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        let after = page
+            .cursor
+            .as_deref()
+            .map(parse_thread_cursor)
+            .transpose()?;
+        let (after_millis, after_id) = after.unzip();
+        let resource = resource.clone();
+        let limit = page.effective_limit();
+        let fetch = limit_plus_one(page);
+        let mut items = self
+            .call(move |conn| {
+                // Newest first, the id breaks ties (same order as `MemoryStore`). Without a
+                // cursor the keyset condition is skipped.
+                let mut stmt = conn
+                    .prepare_cached(&format!(
+                        "SELECT {THREAD_COLUMNS} FROM krusta_threads \
+                         WHERE resource_id = ?1 AND (?2 IS NULL \
+                             OR created_at < ?2 OR (created_at = ?2 AND id > ?3)) \
+                         ORDER BY created_at DESC, id ASC LIMIT ?4"
+                    ))
+                    .map_err(backend)?;
+                let mut rows = stmt
+                    .query(params![resource.as_str(), after_millis, after_id, fetch])
+                    .map_err(backend)?;
+                collect_rows(&mut rows, thread_from_row)
+            })
+            .await?;
+        let next_cursor = if items.len() > limit {
+            items.truncate(limit);
+            items.last().map(thread_cursor)
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        let id = id.clone();
+        self.write(move |tx| {
+            // `ON DELETE CASCADE` removes the messages too; deleting them explicitly keeps
+            // a database opened elsewhere without foreign keys clean as well.
+            tx.execute(
+                "DELETE FROM krusta_messages WHERE thread_id = ?1",
+                [id.as_str()],
+            )
+            .map_err(backend)?;
+            tx.execute("DELETE FROM krusta_threads WHERE id = ?1", [id.as_str()])
+                .map_err(backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        let bodies = messages.iter().map(to_json).collect::<Result<Vec<_>>>()?;
+        let thread = thread.clone();
+        self.write(move |tx| {
+            let exists = tx
+                .prepare_cached("SELECT 1 FROM krusta_threads WHERE id = ?1")
+                .and_then(|mut stmt| stmt.exists([thread.as_str()]))
+                .map_err(backend)?;
+            if !exists {
+                return Err(Error::not_found("thread", &thread));
+            }
+            // The write transaction holds the database lock until commit, so positions are
+            // dense and follow commit order.
+            let next: i64 = tx
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM krusta_messages \
+                     WHERE thread_id = ?1",
+                )
+                .and_then(|mut stmt| stmt.query_row([thread.as_str()], |row| row.get(0)))
+                .map_err(backend)?;
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO krusta_messages (thread_id, position, body) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(backend)?;
+            for (position, body) in (next..).zip(&bodies) {
+                insert
+                    .execute(params![thread.as_str(), position, body])
+                    .map_err(backend)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        let after = page
+            .cursor
+            .as_deref()
+            .map(parse_message_cursor)
+            .transpose()?;
+        let thread = thread.clone();
+        let limit = page.effective_limit();
+        let fetch = limit_plus_one(page);
+        let rows = self
+            .call(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT position, body FROM krusta_messages \
+                         WHERE thread_id = ?1 AND (?2 IS NULL OR position > ?2) \
+                         ORDER BY position LIMIT ?3",
+                    )
+                    .map_err(backend)?;
+                let mut rows = stmt
+                    .query(params![thread.as_str(), after, fetch])
+                    .map_err(backend)?;
+                collect_rows(&mut rows, |row| {
+                    Ok((get::<i64>(row, 0)?, get::<String>(row, 1)?))
+                })
+            })
+            .await?;
+        let next_cursor = if rows.len() > limit {
+            rows.get(limit - 1)
+                .map(|(position, _)| position.to_string())
+        } else {
+            None
+        };
+        let items = rows
+            .iter()
+            .take(limit)
+            .map(|(_, body)| from_json(body, "message"))
+            .collect::<Result<_>>()?;
+        Ok(Page { items, next_cursor })
+    }
+}
+
+#[async_trait]
+impl RunStore for SqliteStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        let id = run.id.clone();
+        let body = to_json(run)?;
+        self.write(move |tx| {
+            tx.prepare_cached(
+                "INSERT INTO krusta_runs (id, body) VALUES (?1, ?2) \
+                 ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+            )
+            .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
+            .map_err(backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        let id = id.clone();
+        let body = self
+            .call(move |conn| {
+                conn.prepare_cached("SELECT body FROM krusta_runs WHERE id = ?1")
+                    .and_then(|mut stmt| {
+                        stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
+                            .optional()
+                    })
+                    .map_err(backend)
+            })
+            .await?;
+        body.map(|body| from_json(&body, "run")).transpose()
+    }
+
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let seq = i64::try_from(checkpoint.seq).map_err(|_| {
+            Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
+        })?;
+        let state = to_json(&checkpoint.state)?;
+        let run_id = checkpoint.run_id.clone();
+        let created_at = checkpoint.created_at.as_millis();
+        self.write(move |tx| {
+            // Inserts only when `seq` is the next one. The write transaction serializes
+            // writers, and the primary key backs the check up (`DO NOTHING`).
+            let inserted = tx
+                .prepare_cached(
+                    "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
+                     SELECT ?1, ?2, ?3, ?4 \
+                     WHERE ?2 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
+                                 WHERE run_id = ?1) \
+                     ON CONFLICT (run_id, seq) DO NOTHING",
+                )
+                .and_then(|mut stmt| stmt.execute(params![run_id.as_str(), seq, state, created_at]))
+                .map_err(backend)?;
+            if inserted == 0 {
+                return Err(Error::conflict(format!(
+                    "checkpoint seq {seq} for run `{run_id}` is not the next one"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        let run_id = run.clone();
+        let row = self
+            .call(move |conn| {
+                conn.prepare_cached(
+                    "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = ?1 \
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row([run_id.as_str()], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()
+                })
+                .map_err(backend)
+            })
+            .await?;
+        row.map(|(seq, state, created_at)| {
+            Ok(Checkpoint {
+                run_id: run.clone(),
+                seq: u64::try_from(seq)
+                    .map_err(|_| Error::backend(format!("negative checkpoint seq {seq}")))?,
+                state: from_json(&state, "checkpoint state")?,
+                created_at: Timestamp(created_at),
+            })
+        })
+        .transpose()
+    }
+}

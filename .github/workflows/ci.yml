@@ -53,7 +53,7 @@ jobs:
       # `+1.89` overrides rust-toolchain.toml, which pins stable for development.
       # krusta-model-rig (and the `rig` feature of `krusta`) need Rust 1.97.1 because of
       # rig-core; the quality job on stable covers them. Everything else keeps 1.89.
-      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona
+      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-sqlite -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/sqlite,krusta/cloudflare,krusta/daytona
 
   backends:
     name: Backend conformance (Postgres, Redis)
