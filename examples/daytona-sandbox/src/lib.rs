@@ -71,6 +71,10 @@ pub trait Approver: Send + Sync {
 /// until the provider's own expiry (by default Daytona stops a sandbox after 15 idle
 /// minutes and then deletes it); call [`Workspace::shutdown`] before exiting.
 ///
+/// The cleanup also waits for the approver: a sandbox created earlier in the run (by
+/// `write_file`, say) stays alive while [`Approver::decide`] waits, so an approver that
+/// asks a person should give up after a time limit of its own.
+///
 /// Fails with the run's or the approver's error, or else with the error of destroying the
 /// sandbox: a cleanup error never hides the run's. Fails with `internal` if the task
 /// panicked.

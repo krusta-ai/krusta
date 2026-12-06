@@ -47,7 +47,16 @@ impl Approver for Terminal {
         })
         .await
         .map_err(|err| Error::internal("the stdin reader panicked").with_source(err))?
-        .map_err(|err| Error::internal("cannot read stdin").with_source(err))?;
+        .map_err(|err| {
+            // Text that is not UTF-8 is the person's input; any other failure means no
+            // one can answer, so the run is cancelled rather than approved.
+            let code = if err.kind() == std::io::ErrorKind::InvalidData {
+                ErrorCode::InvalidInput
+            } else {
+                ErrorCode::Cancelled
+            };
+            Error::new(code, "cannot read the answer from stdin").with_source(err)
+        })?;
         Ok(if answer.trim().eq_ignore_ascii_case("y") {
             ToolApprovalResponse::approve_all()
         } else {
