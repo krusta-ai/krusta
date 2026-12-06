@@ -70,6 +70,18 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     Do not split a function just to silence a number; do split one that is hard to read.
 25. When refactoring, start with dead code and the most complex, most changed files.
 
+### Workflow (details: CONTRIBUTING.md, docs/contributing/)
+26. Branches are `<type>/<issue>-<short-description>` with `type` in `feat`, `fix`,
+    `refactor`, `style`, `perf`, `test`, `docs`, `chore` (`<type>/<short-description>` when
+    there is no issue). No personal or tool prefixes.
+27. Commit subjects and PR titles are `<crate or area>: <imperative summary>`. PR bodies
+    use the template and say `Fixes #N`. PRs are squash-merged after review and green CI.
+28. Every issue and PR has exactly one `type:*` label and the `crate:*` or `area:*` labels it
+    touches; issues also get one `priority:p0..p3`. Labels are defined in
+    `.github/labels.json`; never create one ad hoc.
+29. Issues stand on their own: title `<crate or area>: <summary>`, body with Problem,
+    Location and Suggested fix. Security problems go through `SECURITY.md`, not issues.
+
 ## Layout
 
 - `crates/krusta`: facade users depend on. Re-exports only.
@@ -79,3 +91,4 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
 - `spec/`: language-neutral contract (JSON Schema, OpenAPI).
 - `xtask/`: repository automation.
 - `docs/rfcs/`: design decisions.
+- `docs/contributing/`: Rust style guide, library policy, labels.

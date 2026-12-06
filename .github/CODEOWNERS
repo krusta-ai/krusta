@@ -1,0 +1,13 @@
+# Owners are asked to review pull requests that touch these paths.
+# The last matching pattern wins. See CONTRIBUTING.md for the review process.
+
+*                       @welsonplay
+
+# Contracts: wire types, the generated spec and design decisions.
+/crates/krusta-core/    @welsonplay
+/spec/                  @welsonplay
+/docs/rfcs/             @welsonplay
+
+# Repository automation and CI.
+/.github/               @welsonplay
+/xtask/                 @welsonplay

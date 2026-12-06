@@ -1,0 +1,34 @@
+name: Design proposal (RFC)
+description: Propose a public type, trait, wire format or architecture decision before coding it.
+title: "RFC: "
+labels: ["type:rfc", "status:needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An RFC is needed for new or changed public types and traits, wire format changes and
+        new connector traits. See docs/contributing/library-policy.md. Discuss here first,
+        then open a pull request that adds `docs/rfcs/NNNN-short-title.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: The problem, and who has it.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Design sketch
+      description: The types (structs, enums, traits, errors) as far as you know them.
+      render: rust
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

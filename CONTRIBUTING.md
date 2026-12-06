@@ -1,0 +1,123 @@
+# Contributing to Krusta
+
+Thanks for helping. This page is the whole workflow, from picking an issue to the merge.
+The detailed rules live in three companion pages:
+
+- [Rust style guide](docs/contributing/rust-style.md): how code in this repository is written.
+- [Library policy](docs/contributing/library-policy.md): public API, RFCs, semver, MSRV,
+  features and dependencies.
+- [Labels](docs/contributing/labels.md): how issues and pull requests are labelled.
+
+[`AGENTS.md`](AGENTS.md) is the short version of all of this, for coding agents and for
+reviewers who want a checklist. If anything here disagrees with an RFC in [`docs/rfcs/`](docs/rfcs)
+(Proposed or Accepted), the RFC wins and this page has a bug.
+
+## Before you start
+
+1. **Find or open an issue.** Every change starts from an issue, except typo fixes. Use the
+   issue forms: they apply the first labels for you. Issues labelled
+   [`good first issue`](https://github.com/krusta-ai/krusta/labels/good%20first%20issue) are
+   small and well described; [`help wanted`](https://github.com/krusta-ai/krusta/labels/help%20wanted)
+   means maintainers would welcome an outside pull request.
+2. **Say you are on it.** Comment on the issue so nobody duplicates the work. A maintainer
+   assigns it to you.
+3. **Design first when the public API changes.** A new public type or trait, a change to a
+   wire type, or a new connector needs an RFC or an RFC amendment before the code (see the
+   [library policy](docs/contributing/library-policy.md#rfcs)).
+4. **Security problems are not issues.** Report them privately, as described in
+   [`SECURITY.md`](SECURITY.md).
+
+## Set up
+
+You need the Rust toolchain from [`rust-toolchain.toml`](rust-toolchain.toml) (stable, with
+`rustfmt` and `clippy`; `rustup` installs it on first use). The minimum supported Rust
+version is 1.89. Optional tools that the quality gate runs when present:
+
+```sh
+cargo install cargo-deny cargo-machete --locked
+```
+
+The TypeScript parts (the Studio UI in `ui/` and the client in `clients/ts/`) use pnpm
+(`pnpm install` at the repository root); see [`clients/ts/README.md`](clients/ts/README.md).
+
+## Branches
+
+`main` is always releasable. Nobody pushes to it directly: every change lands through a
+pull request.
+
+Name your branch `<type>/<issue>-<short-description>`, in lowercase with hyphens:
+
+| Type | Use for | Example |
+|---|---|---|
+| `feat` | a new capability | `feat/142-redis-cache-ttl` |
+| `fix` | a bug fix | `fix/231-sqlite-busy-timeout` |
+| `refactor` | structure or idiom, same behaviour | `refactor/240-core-error-builders` |
+| `style` | lints, formatting, naming, doc comments | `style/245-agent-doc-comments` |
+| `perf` | performance, with a benchmark | `perf/250-trace-batching` |
+| `test` | tests only | `test/252-server-sse-cancel` |
+| `docs` | documentation and examples | `docs/260-quick-start` |
+| `chore` | CI, release, tooling, dependencies | `chore/contributor-guide` |
+
+The type matches the issue's `type:*` label. Leave out the number only when there is no
+issue. Do not put personal names, tool names or dates in branch names. Branches are deleted
+when their pull request merges.
+
+## Commits
+
+- Write the subject as `<crate or area>: <imperative summary>`, at most 72 characters, with
+  no trailing period: `krusta-core: reject empty tool names`,
+  `ci: cache the cargo registry`, `docs: explain thread ids`.
+- Use the body for the *why*, wrapped at 72 columns.
+- Keep each commit buildable. You do not need to squash while you work: the pull request is
+  squash-merged, and its title becomes the commit subject on `main`.
+- Sign off is not required. By contributing you agree that your work is dual licensed under
+  MIT and Apache-2.0, as stated in the [README](README.md#license).
+
+## Pull requests
+
+1. **One concern per pull request.** Behaviour parity first, improvements in a separate
+   pull request. A reviewer should be able to read it in one sitting.
+2. **Title** like a commit subject (`krusta-agent: stop the tool loop on cancellation`).
+3. **Body**: fill in the template. Link the issue with `Fixes #N` so it closes on merge.
+4. **Tests**: every behaviour change comes with a test that fails without it.
+5. **Quality gate**: run it before you ask for review.
+
+   ```sh
+   cargo xtask quality --json   # must print "ok": true
+   ```
+
+   It runs fmt, clippy, tests and doctests, rustdoc, schema drift, cargo-deny and
+   cargo-machete. CI runs the same command with `--strict`, plus MSRV, templates, backend
+   conformance and the TypeScript client.
+6. **Wire types**: if you changed one, run `cargo xtask schema` and commit `spec/schemas/`.
+   Never edit `spec/schemas/` by hand.
+7. **Labels**: the pull request carries the same `type:*` and `crate:*` labels as its issue,
+   plus `semver:breaking` if it breaks public API or the wire format.
+8. **Draft** pull requests are welcome for early feedback. Mark ready when CI is green.
+
+### Review
+
+- Every pull request needs a review before it merges. Reviewers check the code against the
+  RFCs, the [style guide](docs/contributing/rust-style.md) and `AGENTS.md`, and look for a
+  failing-then-passing test.
+- Review comments are either blocking (must change) or prefixed with `nit:` (optional).
+  Resolve a thread when you have addressed it, or reply why not.
+- Push new commits instead of force-pushing while a review is in progress, so reviewers see
+  what changed. Rebase on `main` only when there is a conflict.
+- Maintainers merge with **squash merge** once CI is green and the review is approved.
+- A maintainer's own pull request is reviewed by another maintainer. While the project has
+  a single maintainer, an independent automated review stands in: its findings are fixed
+  (security findings always for real, never waived) and it reviews again before the merge.
+
+## Issues
+
+A good issue stands on its own: someone who has never seen the discussion that led to it
+can pick it up. Write titles as `<crate or area>: <imperative summary>` and, for problems,
+use the sections **Problem** (what is wrong and why it matters), **Location** (file and line,
+when known) and **Suggested fix**. Maintainers triage new issues within a few days: they set
+`type:*`, `priority:*`, the area and, for roadmap work, the `phase:N` label and milestone.
+
+## Code of conduct
+
+Be kind and assume good intent. Critique code, not people. Maintainers may hide comments or
+block users who make the project unwelcoming.
