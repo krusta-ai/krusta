@@ -58,7 +58,8 @@
 //! - **JSON-RPC errors** from the server: `invalid params` is
 //!   [`InvalidInput`](krusta_core::ErrorCode::InvalidInput), anything else
 //!   [`Tool`](krusta_core::ErrorCode::Tool).
-//! - **HTTP 401/403**: [`Unauthorized`](krusta_core::ErrorCode::Unauthorized).
+//! - **HTTP 401/403**, with or without a `WWW-Authenticate` challenge:
+//!   [`Unauthorized`](krusta_core::ErrorCode::Unauthorized).
 //! - **Transport failures** (process exited, connection lost, closed client):
 //!   [`Backend`](krusta_core::ErrorCode::Backend).
 //!
@@ -68,6 +69,17 @@
 //!   environment plus the variables given explicitly.
 //! - The bearer token and environment values never appear in `Debug` output or error
 //!   messages, and the token is not sent on redirects to another origin.
+//! - A bearer token is only accepted with `https://`, or with `http://` to a loopback
+//!   host (`localhost`, `127.0.0.0/8`, `::1`); anything else is
+//!   [`InvalidInput`](krusta_core::ErrorCode::InvalidInput), so the token never crosses
+//!   the network in clear text.
+//! - The user name, password, query and fragment of the server URL are redacted in
+//!   `Debug` output and error messages; when the URL has any of them, transport errors
+//!   are reported without their source chain, which quotes the full URL.
+//! - The stdio child's stderr is inherited: whatever the server logs there shows up in
+//!   this process's stderr.
+//! - `rmcp` logs through `tracing`; at `trace` level it may log full protocol messages
+//!   (tool arguments and results). Keep that level off for `rmcp` in production.
 //! - Tool descriptions and results come from the server: treat them as untrusted input
 //!   to the model, like any tool output.
 //!

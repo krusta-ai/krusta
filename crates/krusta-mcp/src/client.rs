@@ -7,11 +7,17 @@ use krusta_core::tool::Tool;
 use krusta_core::{Error, ErrorCode, Result};
 use rmcp::model::Tool as RemoteTool;
 use rmcp::service::{ClientInitializeError, RunningService, ServiceError};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::DynamicTransportError;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{Peer, RoleClient, ServiceExt};
+use url::Url;
 
-use crate::config::{HttpServer, McpClientBuilder, StdioServer, Transport, ValidConfig};
+use crate::config::{
+    HttpServer, McpClientBuilder, StdioServer, Transport, ValidConfig, redact_url,
+};
 use crate::tool::{McpTool, Shared};
 
 type Service = RunningService<RoleClient, ()>;
@@ -88,15 +94,24 @@ impl McpClient {
             call_timeout,
             connect_timeout,
         } = config;
+        let redaction = match &transport {
+            Transport::Http(server) => UrlRedaction::of(&server.url),
+            Transport::Stdio(_) => None,
+        };
         let start = async {
             let service = match transport {
                 Transport::Stdio(server) => start_stdio(&name, server).await?,
-                Transport::Http(server) => start_http(&name, server).await?,
+                Transport::Http(server) => start_http(&name, redaction.as_ref(), server).await?,
             };
-            let listed =
-                service.peer().list_all_tools().await.map_err(|err| {
-                    service_error(&name, "listing tools", err, ErrorCode::Backend)
-                })?;
+            let listed = service.peer().list_all_tools().await.map_err(|err| {
+                service_error(
+                    &name,
+                    redaction.as_ref(),
+                    "listing tools",
+                    err,
+                    ErrorCode::Backend,
+                )
+            })?;
             Ok::<_, Error>((service, listed))
         };
         let (service, listed) = tokio::time::timeout(connect_timeout, start)
@@ -109,6 +124,7 @@ impl McpClient {
             })??;
         let shared = Arc::new(Shared {
             server: name,
+            redaction,
             peer: service.peer().clone(),
             call_timeout,
         });
@@ -158,6 +174,7 @@ impl McpClient {
             .map_err(|err| {
                 service_error(
                     &self.shared.server,
+                    self.shared.redaction.as_ref(),
                     "listing tools",
                     err,
                     ErrorCode::Backend,
@@ -211,10 +228,14 @@ async fn start_stdio(name: &str, server: StdioServer) -> Result<Service> {
     })?;
     ().serve(transport)
         .await
-        .map_err(|err| init_error(name, err))
+        .map_err(|err| init_error(name, None, err))
 }
 
-async fn start_http(name: &str, server: HttpServer) -> Result<Service> {
+async fn start_http(
+    name: &str,
+    redaction: Option<&UrlRedaction>,
+    server: HttpServer,
+) -> Result<Service> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(server.url);
     if let Some(token) = server.bearer {
         config = config.auth_header(token.expose());
@@ -224,22 +245,32 @@ async fn start_http(name: &str, server: HttpServer) -> Result<Service> {
     let transport = StreamableHttpClientTransport::from_config(config);
     ().serve(transport)
         .await
-        .map_err(|err| init_error(name, err))
+        .map_err(|err| init_error(name, redaction, err))
 }
 
-fn init_error(name: &str, err: ClientInitializeError) -> Error {
-    let code = if err.is_authorization_required() || err.auth_challenge().is_some() {
+fn init_error(name: &str, redaction: Option<&UrlRedaction>, err: ClientInitializeError) -> Error {
+    let rejected = match &err {
+        ClientInitializeError::TransportError { error, .. } => credentials_rejected(error),
+        _ => false,
+    };
+    let code = if rejected || err.is_authorization_required() || err.auth_challenge().is_some() {
         ErrorCode::Unauthorized
     } else {
         ErrorCode::Backend
     };
-    Error::new(code, format!("MCP server `{name}` handshake failed: {err}")).with_source(err)
+    build_error(
+        code,
+        format!("MCP server `{name}` handshake failed: {err}"),
+        redaction,
+        err,
+    )
 }
 
 /// Maps a request failure. `protocol` is the code for a JSON-RPC error answered by the
 /// server (other than invalid params).
 pub(crate) fn service_error(
     server: &str,
+    redaction: Option<&UrlRedaction>,
     what: &str,
     err: ServiceError,
     protocol: ErrorCode,
@@ -251,12 +282,97 @@ pub(crate) fn service_error(
             ErrorCode::InvalidInput
         }
         ServiceError::McpError(_) => protocol,
+        ServiceError::TransportSend(error) if credentials_rejected(error) => {
+            ErrorCode::Unauthorized
+        }
         _ if err.is_authorization_required() || err.auth_challenge().is_some() => {
             ErrorCode::Unauthorized
         }
         _ => ErrorCode::Backend,
     };
-    Error::new(code, format!("MCP server `{server}`, {what}: {err}")).with_source(err)
+    build_error(
+        code,
+        format!("MCP server `{server}`, {what}: {err}"),
+        redaction,
+        err,
+    )
+}
+
+/// Builds the error. When the URL holds secrets, the message is scrubbed and `source` is
+/// dropped: transport errors quote the full request URL.
+fn build_error<E>(
+    code: ErrorCode,
+    message: String,
+    redaction: Option<&UrlRedaction>,
+    source: E,
+) -> Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match redaction {
+        Some(redaction) => Error::new(code, redaction.scrub(&message)),
+        None => Error::new(code, message).with_source(source),
+    }
+}
+
+/// Whether the HTTP server rejected the credentials: a 401 or 403, with or without a
+/// `WWW-Authenticate` challenge.
+///
+/// rmcp turns a 401/403 *with* a challenge into `AuthRequired`/`InsufficientScope`, and
+/// one *without* into `UnexpectedServerResponse("HTTP 401 Unauthorized: <body>")`; both
+/// count. The transport error is only reachable by downcasting, so the client type is
+/// taken from `StreamableHttpClientTransport::from_config`, the constructor used by
+/// [`start_http`].
+fn credentials_rejected(error: &DynamicTransportError) -> bool {
+    fn check_for<C: StreamableHttpClient>(
+        _constructor: fn(StreamableHttpClientTransportConfig) -> StreamableHttpClientTransport<C>,
+        error: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        let mut current = Some(error);
+        while let Some(error) = current {
+            if let Some(http) = error.downcast_ref::<StreamableHttpError<C::Error>>() {
+                return match http {
+                    StreamableHttpError::AuthRequired(_)
+                    | StreamableHttpError::InsufficientScope(_) => true,
+                    StreamableHttpError::HttpStatus(status) => {
+                        matches!(status.status, 401 | 403)
+                    }
+                    StreamableHttpError::UnexpectedServerResponse(message) => {
+                        message.starts_with("HTTP 401 ") || message.starts_with("HTTP 403 ")
+                    }
+                    _ => false,
+                };
+            }
+            current = error.source();
+        }
+        false
+    }
+    check_for(
+        StreamableHttpClientTransport::from_config,
+        error.error.as_ref(),
+    )
+}
+
+/// Replaces the server URL in messages by its [redacted](redact_url) form, for URLs that
+/// carry a user name, password, query or fragment.
+#[derive(Debug, Clone)]
+pub(crate) struct UrlRedaction {
+    full: String,
+    shown: String,
+}
+
+impl UrlRedaction {
+    /// `None` when `url` holds nothing to hide (or does not parse; it was validated).
+    fn of(url: &str) -> Option<Self> {
+        let url = Url::parse(url).ok()?;
+        let shown = redact_url(&url);
+        let full: String = url.into();
+        (shown != full).then_some(Self { full, shown })
+    }
+
+    fn scrub(&self, message: &str) -> String {
+        message.replace(&self.full, &self.shown)
+    }
 }
 
 /// Turns a tool listing into Krusta tools, skipping names that do not fit.

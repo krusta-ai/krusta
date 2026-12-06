@@ -10,13 +10,15 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool as R
 use rmcp::{Peer, RoleClient};
 use serde_json::Value;
 
-use crate::client::service_error;
+use crate::client::{UrlRedaction, service_error};
 
 /// What every tool of one client shares.
 #[derive(Debug)]
 pub(crate) struct Shared {
     /// Client name, for messages.
     pub(crate) server: String,
+    /// Hides the secrets of the server URL in messages.
+    pub(crate) redaction: Option<UrlRedaction>,
     pub(crate) peer: Peer<RoleClient>,
     pub(crate) call_timeout: Duration,
 }
@@ -109,6 +111,7 @@ impl Tool for McpTool {
             .map_err(|err| {
                 service_error(
                     &self.shared.server,
+                    self.shared.redaction.as_ref(),
                     &format!("calling `{}`", self.remote_name),
                     err,
                     ErrorCode::Tool,

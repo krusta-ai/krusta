@@ -1269,6 +1269,7 @@ dependencies = [
  "rmcp",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

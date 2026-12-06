@@ -16,7 +16,7 @@ mod common;
 use std::future::Future;
 use std::time::Duration;
 
-use common::{TestServer, ctx};
+use common::{CANCEL_FILE_ENV, TestServer, ctx, eventually};
 use krusta_core::ErrorCode;
 use krusta_mcp::{McpClient, McpClientBuilder};
 use rmcp::ServiceExt;
@@ -128,13 +128,29 @@ async fn tool_errors_and_bad_arguments() {
 }
 
 async fn call_timeout_is_timeout() {
+    let cancel_file = std::env::temp_dir().join(format!(
+        "krusta-mcp-cancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let client = server("calc")
+        .env(CANCEL_FILE_ENV, cancel_file.to_str().unwrap())
         .call_timeout(Duration::from_millis(300))
         .connect()
         .await
         .unwrap();
     let err = call(&client, "calc_slow", json!({})).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+    // The server saw the request cancelled.
+    assert!(
+        eventually(|| std::fs::read_to_string(&cancel_file).is_ok_and(|s| s == "cancelled\n"))
+            .await,
+        "the server never saw the cancellation"
+    );
+    std::fs::remove_file(&cancel_file).unwrap();
     // The session survives a timed-out call.
     assert_eq!(
         call(&client, "calc_add", json!({"a": 1, "b": 1}))
@@ -238,7 +254,11 @@ fn main() {
         .unwrap();
     if std::env::var_os(SERVER_ENV).is_some() {
         runtime.block_on(async {
-            let service = TestServer.serve(rmcp::transport::stdio()).await.unwrap();
+            let server = TestServer {
+                cancel_file: std::env::var_os(CANCEL_FILE_ENV).map(Into::into),
+                ..TestServer::default()
+            };
+            let service = server.serve(rmcp::transport::stdio()).await.unwrap();
             service.waiting().await.unwrap();
         });
         return;

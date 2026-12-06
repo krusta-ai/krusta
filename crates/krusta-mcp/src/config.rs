@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use krusta_core::id::MAX_TOOL_NAME_LEN;
 use krusta_core::{Error, Result};
+use url::{Host, Url};
 
 use crate::client::McpClient;
 
@@ -52,10 +53,98 @@ pub(crate) struct StdioServer {
 }
 
 /// A server reached over streamable HTTP.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct HttpServer {
+    /// As given before validation; normalized ([`Url::as_str`]) after.
     pub(crate) url: String,
     pub(crate) bearer: Option<Secret>,
+}
+
+impl fmt::Debug for HttpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = Url::parse(&self.url)
+            .map_or_else(|_| "<invalid URL>".to_owned(), |url| redact_url(&url));
+        f.debug_struct("HttpServer")
+            .field("url", &url)
+            .field("bearer", &self.bearer)
+            .finish()
+    }
+}
+
+/// `url` without what may hold secrets: the user name and password, the query and the
+/// fragment are replaced by `redacted`.
+pub(crate) fn redact_url(url: &Url) -> String {
+    let mut shown = url.clone();
+    if !shown.username().is_empty() || shown.password().is_some() {
+        // Fails only for URLs without a host, which `http(s)` URLs always have.
+        let _ = shown.set_password(None);
+        let _ = shown.set_username("redacted");
+    }
+    if shown.query().is_some() {
+        shown.set_query(Some("redacted"));
+    }
+    if shown.fragment().is_some() {
+        shown.set_fragment(Some("redacted"));
+    }
+    shown.into()
+}
+
+/// Whether `url` points at this machine: `localhost`, `127.0.0.0/8` or `::1`.
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Parses the server URL: `https://`, or `http://` when there is no bearer token or the
+/// host is loopback. Errors never quote the user name, password, query or fragment.
+fn check_http_url(raw: &str, has_bearer: bool) -> Result<Url> {
+    // The parse error never quotes the input.
+    let url = Url::parse(raw)
+        .map_err(|err| Error::invalid_input(format!("MCP server URL is not a valid URL: {err}")))?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if !has_bearer || is_loopback(&url) => Ok(url),
+        "http" => Err(Error::invalid_input(format!(
+            "`bearer` needs https:// unless the server is on this machine \
+             (localhost, 127.0.0.0/8, ::1); got `{}`",
+            redact_url(&url)
+        ))),
+        _ => Err(Error::invalid_input(format!(
+            "MCP server URL `{}` must start with http:// or https://",
+            redact_url(&url)
+        ))),
+    }
+}
+
+/// Checks the names of all variables and the values set explicitly (no NUL).
+fn check_env(env: &[(String, Secret)], from_parent: &[String]) -> Result<()> {
+    for key in from_parent {
+        check_env_key(key)?;
+    }
+    for (key, value) in env {
+        check_env_key(key)?;
+        if value.expose().contains('\0') {
+            // Never echo the value.
+            return Err(Error::invalid_input(format!(
+                "environment variable `{key}` has a NUL byte in its value"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An environment variable name the OS accepts: non-empty, without `=` or NUL.
+fn check_env_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.contains(['=', '\0']) {
+        return Err(Error::invalid_input(format!(
+            "environment variable name {key:?} must be non-empty, without `=` or NUL"
+        )));
+    }
+    Ok(())
 }
 
 /// Builds an [`McpClient`]. Start with [`McpClient::builder`].
@@ -68,10 +157,15 @@ pub(crate) struct HttpServer {
 /// - [`bearer`](Self::bearer) is used with stdio, or [`env`](Self::env),
 ///   [`env_from_parent`](Self::env_from_parent) or [`current_dir`](Self::current_dir)
 ///   with HTTP;
-/// - the URL is not `http://` or `https://`, or the token is empty or not visible ASCII;
+/// - the URL does not parse, or is not `http://` or `https://`;
+/// - the token is empty or not visible ASCII, or is used with a plain `http://` URL whose
+///   host is not loopback (`localhost`, `127.0.0.0/8`, `::1`): it would cross the network
+///   in clear text;
+/// - an environment variable name is empty or holds `=` or NUL, or a value holds NUL;
 /// - a timeout is zero.
 ///
-/// `Debug` never prints the bearer token or environment values.
+/// `Debug` never prints the bearer token or environment values, and shows the URL
+/// without its user name, password, query and fragment. Errors do the same.
 ///
 /// [`ErrorCode::InvalidInput`]: krusta_core::ErrorCode::InvalidInput
 #[derive(Debug, Clone)]
@@ -126,7 +220,8 @@ impl McpClientBuilder {
     }
 
     /// Connects to a streamable HTTP server at `url` (for example
-    /// `https://example.com/mcp`).
+    /// `https://example.com/mcp`). Plain `http://` is meant for servers on this machine:
+    /// with [`bearer`](Self::bearer) it is only accepted for a loopback host.
     ///
     /// Same-origin `307`/`308` redirects are followed; any other redirect, and every
     /// redirect to another origin, fails the request, so the bearer token is never sent
@@ -141,7 +236,7 @@ impl McpClientBuilder {
     }
 
     /// HTTP only: sends `Authorization: Bearer <token>` with every request. Pass the token
-    /// without the `Bearer ` prefix.
+    /// without the `Bearer ` prefix. Requires `https://`, or `http://` to a loopback host.
     #[must_use]
     pub fn bearer(mut self, token: impl Into<String>) -> Self {
         self.bearer = Some(Secret(token.into()));
@@ -256,6 +351,7 @@ impl McpClientBuilder {
                 if server.program.is_empty() {
                     return Err(Error::invalid_input("MCP server program is empty"));
                 }
+                check_env(&self.env, &self.env_from_parent)?;
                 server.env = self.env;
                 server.env_from_parent = self.env_from_parent;
                 server.cwd = self.cwd;
@@ -267,12 +363,7 @@ impl McpClientBuilder {
                         "`env`, `env_from_parent` and `current_dir` only apply to stdio MCP servers",
                     ));
                 }
-                if !(server.url.starts_with("http://") || server.url.starts_with("https://")) {
-                    return Err(Error::invalid_input(format!(
-                        "MCP server URL `{}` must start with http:// or https://",
-                        server.url
-                    )));
-                }
+                server.url = check_http_url(&server.url, self.bearer.is_some())?.into();
                 if let Some(token) = &self.bearer {
                     let valid = !token.expose().is_empty()
                         && token.expose().bytes().all(|b| b.is_ascii_graphic());
@@ -384,8 +475,8 @@ mod tests {
             builder().http("http://h/mcp").env("A", "b"),
             builder().http("http://h/mcp").current_dir("/tmp"),
             builder().http("ftp://h/mcp"),
-            builder().http("http://h/mcp").bearer("has space"),
-            builder().http("http://h/mcp").bearer(""),
+            builder().http("https://h/mcp").bearer("has space"),
+            builder().http("https://h/mcp").bearer(""),
             builder().stdio("", Vec::<String>::new()),
             builder().stdio("x", ["y"]).call_timeout(Duration::ZERO),
         ];
@@ -397,10 +488,102 @@ mod tests {
     #[test]
     fn bearer_error_does_not_echo_the_token() {
         let err = builder()
-            .http("http://h/mcp")
+            .http("https://h/mcp")
             .bearer("secret value")
             .validate()
             .unwrap_err();
         assert!(!err.to_string().contains("secret value"));
+    }
+
+    #[test]
+    fn bearer_over_plain_http_needs_a_loopback_host() {
+        for url in [
+            "http://127.0.0.1:8080/mcp",
+            "http://127.1.2.3/mcp",
+            "http://[::1]:8080/mcp",
+            "http://localhost/mcp",
+            "http://LocalHost:9/mcp",
+            "https://example.com/mcp",
+        ] {
+            assert!(builder().http(url).bearer("t").validate().is_ok(), "{url}");
+        }
+        for url in [
+            "http://example.com/mcp",
+            "http://10.0.0.1/mcp",
+            "http://[::2]/mcp",
+            "http://localhost.example.com/mcp",
+        ] {
+            let err = builder().http(url).bearer("t").validate().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{url}");
+        }
+        // Without a token, plain HTTP to any host is allowed.
+        assert!(builder().http("http://example.com/mcp").validate().is_ok());
+    }
+
+    #[test]
+    fn malformed_urls_are_invalid_input() {
+        for url in [
+            "",
+            "not a url",
+            "http://",
+            "http://exa mple.com/",
+            "mcp.example.com/mcp",
+            "http://[::1/mcp",
+        ] {
+            let err = builder().http(url).validate().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn url_secrets_are_redacted_in_errors_and_debug() {
+        let url = "ftp://alice:pa55word@h/mcp?api_key=k3y#frag";
+        let err = builder().http(url).validate().unwrap_err();
+        let debug = format!("{:?}", builder().http(url));
+        for text in [err.to_string(), debug] {
+            for secret in ["alice", "pa55word", "k3y", "frag"] {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+            assert!(text.contains("redacted"), "{text}");
+        }
+        let err = builder()
+            .http("http://alice:pa55word@example.com/mcp?api_key=k3y")
+            .bearer("t")
+            .validate()
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            !text.contains("pa55word") && !text.contains("k3y"),
+            "{text}"
+        );
+        assert!(text.contains("example.com"), "{text}");
+    }
+
+    #[test]
+    fn env_names_and_values_are_checked() {
+        let cases = [
+            builder().stdio("x", ["y"]).env("", "v"),
+            builder().stdio("x", ["y"]).env("A=B", "v"),
+            builder().stdio("x", ["y"]).env("A\0B", "v"),
+            builder().stdio("x", ["y"]).env("A", "v\0w"),
+            builder().stdio("x", ["y"]).env_from_parent(""),
+            builder().stdio("x", ["y"]).env_from_parent("PA=TH"),
+        ];
+        for case in cases {
+            assert_eq!(case.validate().unwrap_err().code(), ErrorCode::InvalidInput);
+        }
+        let err = builder()
+            .stdio("x", ["y"])
+            .env("TOKEN", "se\0cret")
+            .validate()
+            .unwrap_err();
+        assert!(!err.to_string().contains("cret"), "{err}");
+        assert!(
+            builder()
+                .stdio("x", ["y"])
+                .env("A_B", "v=w")
+                .validate()
+                .is_ok()
+        );
     }
 }
