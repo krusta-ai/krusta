@@ -530,7 +530,84 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   `generate_as` after the agent's run was saved, since that run did complete. This is
   also the way to combine tools with structured output on providers that cannot send
   both in one request.
-- `generate_as` has no streaming variant yet.
+- **Streaming (`stream_as`).** `Agent::stream_as::<T>(input, options)` runs like
+  `generate_as` (same options, schema modes, retries, fallback, structuring model) but
+  returns a `StructuredStream<T>` (`Stream<Item = StructuredEvent<T>>`, `Send + Sync +
+  Unpin + 'static`, fused, driven by polling like `AgentStream`, with `run_id()`; dropping
+  it cancels the run). `stream_as<T>` requires `T: JsonSchema + DeserializeOwned + Send +
+  'static`; `Sync` is not needed, since the driver sits in the never-locked `Mutex` as in
+  `AgentStream`. `StructuredStream<T>` implements `Debug` for every `T` (by hand).
+
+  ```rust
+  #[derive(Debug)]               // when T: Debug; not Clone or PartialEq (holds Error)
+  #[non_exhaustive]
+  pub enum StructuredEvent<T> {
+      /// A run event, exactly as `stream` yields it, except `RunFinished` (see `Done`)
+      /// and `Suspended` (never yielded).
+      Run(RunEvent),
+      /// The answer of the current model request so far, parsed leniently: open
+      /// strings, arrays and objects are closed; a trailing partial number, key, literal
+      /// or escape sequence is dropped. Sent only when it changed. Not validated
+      /// against `T`.
+      Partial(Value),
+      /// The parsed answer's root is an array (for `final_answer`, after unwrapping
+      /// `{ value }`), and element `index` is complete (another element or the closing
+      /// bracket followed it). Once per element, in order, since the last `Reset`.
+      Element { index: usize, value: Value },
+      /// The `Partial` and `Element` values sent since the last `Reset` are not the
+      /// answer: the model request that produced them ended with tool calls other than
+      /// an answering `final_answer` call, or was sent again, or they came from the text
+      /// of a request whose `final_answer` call is the answer (the call's arguments
+      /// follow) — all in the same attempt — or a correction starts a new attempt (`attempt` + 1; the
+      /// first attempt is 1). Later `Partial` and `Element` events start again from an
+      /// empty answer and index 0.
+      Reset { attempt: u32 },
+      /// The last event: what `generate_as` would have returned.
+      Done(Result<Structured<T>>),
+  }
+  ```
+
+  `Partial` and `Element` describe one model request; each request starts from an empty
+  answer, and the text deltas of a request are no longer parsed once it sent a tool call.
+  Order: the events a request adds at its end (its `Reset`, if any, then for an
+  answering `final_answer` call its `Partial` and `Element`s) come right before that
+  request's assistant `Run(Message)`, or, for a structuring call, which yields no
+  `Run(Message)`, right before its `Run(Usage)`. The `Reset` of a re-sent request comes
+  before the second request's first event. A correction's `Reset { attempt }` comes
+  after the failed request's last event and before the next request's first. A
+  correction always sends `Reset { attempt }` (and its user message is not yielded as a
+  `Run(Message)`, as with `stream`). A request that ended with tool calls or was sent
+  again sends `Reset` only when a `Partial` or `Element` was sent since the last `Reset`;
+  this holds for the agent's own requests and for structuring calls, including the `Auto`
+  re-send after `unsupported`.
+  The answer is found in the text with the same rule as `parse`: bare JSON while the
+  trimmed text starts with `{` or `[`, otherwise the first fenced block, whatever its
+  language tag, once its opening line is complete. (Prose that starts with `[` and later
+  holds a fence streams useless partials but still parses at the end, like `parse`.) With
+  `FinalAnswerTool`, a request whose calls include `final_answer` is the answer: if its
+  text already produced `Partial` or `Element` events, one `Reset` (same attempt) comes
+  first, then one `Partial` with the arguments (after unwrapping `{ value }`, like
+  `Element`), then every `Element` at once, since `ModelEvent` carries a tool call only
+  once it is complete. No `Reset` follows unless the arguments fail to parse and a
+  correction starts the next attempt. Each delta re-parses
+  the request's text from the start; that is quadratic in the answer's length, which is
+  acceptable for answers of a few kilobytes and can become incremental later without an
+  API change. Partials are `Value`s, not `T`: a half-written object rarely deserializes
+  into a type with required fields. The lenient parser is a private function in
+  `krusta-agent`, without a new dependency.
+
+  With a structuring model, `stream_as` streams the structuring calls and the partials
+  come from them (the agent's own text appears only as `Run(TextDelta)`). Each
+  structuring call is a streamed `chat` span. Structuring calls yield no `Run` events
+  except one `Run(Usage)` per call (none for a call that failed, as with `stream`), so the sum
+  of `Run(Usage)` events is the run's usage, also when the stream ends with `Done(Err)`.
+  A structuring correction sends `Reset`. The agent's own run ends without an event of
+  its own: it was saved before the structuring calls, as with `generate_as`.
+
+  Invalid input, including a fallback that does not fit `T`, yields only
+  `Done(Err(invalid_input))`, without `Run(RunStarted)`. The trace is exported before
+  `Done`, as before `RunFinished`. A tool approval cannot suspend a structured run (as
+  with `generate_as`): it ends with `Done(Err(unsupported))`.
 
 ### `AgentRunner`
 
@@ -765,7 +842,10 @@ Rules of `http_fetch`:
   Emitting on completion is possible if clients ask for it.
 - **Tool timeouts and cancellation of a single call**: none today; a tool that hangs hangs
   the run until the stream is dropped.
-- **A streaming `generate_as`.**
+- **Partial values over HTTP.** `StructuredEvent` is a Rust API; the server streams
+  `RunEvent`s only, and neither `Partial`, `Element`, `Reset` nor `Done` has a wire form.
+  The server would send `RunFinished` plus a new `RunEvent` variant for partial values (an
+  additive change) once a client asks for them.
 - **`final_answer` calls in saved history.** A thread answered with `FinalAnswerTool`
   keeps the `final_answer` call and its result. A later run on that thread that does not
   offer the tool (for example an agent without tools) sends tool parts with no tools,
