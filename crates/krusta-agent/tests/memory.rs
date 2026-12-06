@@ -7,7 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
 use krusta_core::ErrorCode;
 use krusta_core::connector::ThreadStore;
 use krusta_core::event::RunEvent;
@@ -290,4 +290,41 @@ async fn a_run_completed_by_the_structured_fallback_is_saved() {
     );
     assert_eq!(saved[0].1, "Temperature?");
     assert_eq!(saved[3].1, "Still hot.");
+}
+
+#[tokio::test]
+async fn a_failed_structuring_call_keeps_the_saved_agent_run() {
+    let store = Arc::new(MemoryStore::new());
+    let model = ScriptedModel::new([text("29 degrees.")]);
+    let structurer = ScriptedModel::new([Err(krusta_core::Error::model("overloaded"))]);
+    let agent = Agent::builder("mem")
+        .model_arc(Arc::clone(&model) as _)
+        .memory(Memory::new(Arc::clone(&store) as _))
+        .build()
+        .unwrap();
+    let (thread, resource) = ids();
+
+    let err = agent
+        .generate_as::<i64>(
+            "Temperature?",
+            options(&thread, &resource)
+                .with_structuring_model(StructuringModel::from_arc(structurer as _)),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), ErrorCode::Model);
+    assert_eq!(
+        err.message(),
+        "overloaded",
+        "the structuring error comes back as is"
+    );
+    assert_eq!(
+        stored(&store, &thread).await,
+        [
+            (Role::User, "Temperature?".to_owned()),
+            (Role::Assistant, "29 degrees.".to_owned())
+        ],
+        "the agent's run completed before structuring"
+    );
 }

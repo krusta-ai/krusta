@@ -124,14 +124,22 @@ pub struct GenerateOptions {
 // (all #[must_use])
 
 /// A second model that turns the agent's answer into generate_as's output type.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug)]                 // Debug by hand: prints model.info()
 #[non_exhaustive]
 pub struct StructuringModel {
     pub model: Arc<dyn ModelProvider>,
     pub instructions: Option<String>,   // None: a built-in "convert this answer" prompt
-    pub include_history: bool,          // default false: only the final answer
+    pub input: StructuringInput,        // default Answer
 }
-// new, from_arc, with_instructions, with_history
+// new, from_arc, with_instructions, with_input
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StructuringInput {
+    #[default]
+    Answer,         // only the final answer
+    Conversation,   // plus the run's input and messages, as a plain-text transcript
+}
 
 /// What generate_as does once the retries are spent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -434,9 +442,13 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
 - **Structuring model.** With `structuring` set, the agent's own requests carry no
   `output_schema`: the agent answers in prose, with its tools, and its run completes as
   with `generate` (saved to memory at that point). Then the `StructuringModel` gets one
-  request: its instructions (or the built-in prompt), the run's input and new messages
-  when `include_history` is set, and a user message with the final answer; no tools; the
-  schema as `output_schema`. Parsing, `structured_retries` (the invalid reply and the
+  request: its instructions (or the built-in prompt), one user message with the final
+  answer (preceded, with `StructuringInput::Conversation`, by a plain-text transcript of
+  the run's input and messages, without history recalled from memory and without the
+  final answer twice), no tools, default `ModelSettings`, and the schema as
+  `output_schema`. The transcript is text because providers reject tool-call and
+  tool-result parts in a request that defines no tools; tool calls and results appear as
+  `[call to tool ...]` / `[tool result: ...]`, reasoning is left out. Parsing, `structured_retries` (the invalid reply and the
   correction are appended to the structuring request, the agent's run is not repeated),
   the schema-in-instructions fallback on `unsupported` and `on_invalid_output` apply to
   these calls. Their usage is added to `run.usage`; they are `chat` spans of the run's

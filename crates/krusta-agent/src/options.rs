@@ -1,4 +1,5 @@
-//! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`], [`StructuringModel`].
+//! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`], [`StructuringModel`],
+//! [`StructuringInput`].
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -49,11 +50,12 @@ pub enum OnInvalidOutput {
 /// Useful when the agent's model is good at the task (tools, reasoning) but poor at
 /// following a JSON Schema, or cannot combine tools with structured output: the agent runs
 /// without an output schema and answers in prose, then the structuring model receives
-/// that answer (and, with [`with_history`](Self::with_history), the run's conversation)
-/// with the schema.
+/// that answer (and, with [`StructuringInput::Conversation`], the run's conversation)
+/// with the schema. The structuring call has no tools and the provider's default
+/// [`ModelSettings`].
 ///
 /// ```
-/// use krusta_agent::{GenerateOptions, StructuringModel};
+/// use krusta_agent::{GenerateOptions, StructuringInput, StructuringModel};
 /// # use krusta_core::connector::*;
 /// # struct Small;
 /// # #[krusta_core::async_trait]
@@ -65,8 +67,10 @@ pub enum OnInvalidOutput {
 /// # }
 ///
 /// let opts = GenerateOptions::default()
-///     .with_structuring_model(StructuringModel::new(Small).with_history(true));
-/// assert!(opts.structuring.unwrap().include_history);
+///     .with_structuring_model(
+///         StructuringModel::new(Small).with_input(StructuringInput::Conversation),
+///     );
+/// assert_eq!(opts.structuring.unwrap().input, StructuringInput::Conversation);
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
@@ -76,9 +80,22 @@ pub struct StructuringModel {
     /// System instructions of the structuring call. `None` uses a built-in prompt that
     /// asks for the answer's content as JSON, without adding information.
     pub instructions: Option<String>,
-    /// Whether the structuring model also sees the run's input and messages, not only the
-    /// final answer. Default `false`.
-    pub include_history: bool,
+    /// What the structuring model sees besides the schema. Default
+    /// [`StructuringInput::Answer`].
+    pub input: StructuringInput,
+}
+
+/// What a [`StructuringModel`] receives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StructuringInput {
+    /// Only the agent's final answer. The default.
+    #[default]
+    Answer,
+    /// The final answer and, before it, the run's input and messages as a plain-text
+    /// transcript (tool calls and results included as text, reasoning left out), so the
+    /// request carries no tool parts. History recalled from memory is not included.
+    Conversation,
 }
 
 impl fmt::Debug for StructuringModel {
@@ -86,7 +103,7 @@ impl fmt::Debug for StructuringModel {
         f.debug_struct("StructuringModel")
             .field("model", &self.model.info())
             .field("instructions", &self.instructions)
-            .field("include_history", &self.include_history)
+            .field("input", &self.input)
             .finish()
     }
 }
@@ -102,7 +119,7 @@ impl StructuringModel {
         Self {
             model,
             instructions: None,
-            include_history: false,
+            input: StructuringInput::Answer,
         }
     }
 
@@ -113,10 +130,10 @@ impl StructuringModel {
         self
     }
 
-    /// Sets whether the structuring model sees the run's conversation.
+    /// Sets what the structuring model sees.
     #[must_use]
-    pub fn with_history(mut self, include_history: bool) -> Self {
-        self.include_history = include_history;
+    pub fn with_input(mut self, input: StructuringInput) -> Self {
+        self.input = input;
         self
     }
 }

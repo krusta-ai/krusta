@@ -1,7 +1,7 @@
 //! Helpers for structured output (`Agent::generate_as`).
 
 use krusta_core::connector::{ModelRequest, ModelResponse, ModelSettings};
-use krusta_core::message::Message;
+use krusta_core::message::{ContentPart, Message};
 use krusta_core::run::Usage;
 use krusta_core::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::input::AgentInput;
-use crate::options::{GenerateOptions, StructuringModel};
+use crate::options::{GenerateOptions, StructuringInput, StructuringModel};
 use crate::output::{AgentOutput, InvalidAnswer, Structured};
 use crate::trace::{RunTracer, SpanError};
 
@@ -110,7 +110,7 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
         let structuring = options.structuring.take();
         let history = structuring
             .as_ref()
-            .filter(|s| s.include_history)
+            .filter(|s| s.input == StructuringInput::Conversation)
             .map(|_| input.messages().to_vec());
         Self {
             schema: output_schema::<T>(),
@@ -148,14 +148,16 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
                 "generate_as: structuring without a structuring model",
             ));
         };
-        let mut messages = self.history.take().unwrap_or_default();
-        if structuring.include_history {
-            messages.extend(output.messages.iter().cloned());
-        }
+        let transcript = self.history.take().map(|mut history| {
+            // The final answer is quoted on its own: leave it out of the transcript.
+            let new = output.messages.len().saturating_sub(1);
+            history.extend(output.messages.iter().take(new).cloned());
+            transcript(&history)
+        });
         let attempt = structure::<T>(
             structuring,
             &self.schema,
-            messages,
+            transcript.as_deref(),
             &output.text,
             self.retries,
             self.tracer.as_deref(),
@@ -211,7 +213,7 @@ pub(crate) struct Attempt<T> {
 pub(crate) async fn structure<T: DeserializeOwned>(
     structuring: &StructuringModel,
     schema: &Value,
-    mut messages: Vec<Message>,
+    transcript: Option<&str>,
     answer: &str,
     mut retries: u32,
     tracer: Option<&RunTracer>,
@@ -220,12 +222,16 @@ pub(crate) async fn structure<T: DeserializeOwned>(
         .instructions
         .clone()
         .unwrap_or_else(|| STRUCTURING_INSTRUCTIONS.to_owned());
-    messages.push(Message::user(format!(
-        "Convert this answer into the JSON value:\n\n{answer}"
-    )));
+    let prompt = match transcript {
+        Some(transcript) => format!(
+            "Conversation so far:\n\n{transcript}\n\nConvert this final answer into the JSON \
+             value:\n\n{answer}"
+        ),
+        None => format!("Convert this answer into the JSON value:\n\n{answer}"),
+    };
     let mut request = ModelRequest {
         system: Some(system),
-        messages,
+        messages: vec![Message::user(prompt)],
         tools: Vec::new(),
         output_schema: Some(schema.clone()),
         settings: ModelSettings::default(),
@@ -265,6 +271,38 @@ pub(crate) async fn structure<T: DeserializeOwned>(
             }
         }
     }
+}
+
+/// `messages` as a plain-text transcript, one `role: content` block per message. Tool calls
+/// and results become text so the structuring request carries no tool parts (providers
+/// reject those in a request without tools); reasoning is left out.
+fn transcript(messages: &[Message]) -> String {
+    let blocks: Vec<String> = messages
+        .iter()
+        .map(|message| {
+            let parts: Vec<String> = message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    ContentPart::ToolCall {
+                        name, arguments, ..
+                    } => Some(format!("[call to tool `{name}` with {arguments}]")),
+                    ContentPart::ToolResult {
+                        output, is_error, ..
+                    } => Some(if *is_error {
+                        format!("[tool error: {output}]")
+                    } else {
+                        format!("[tool result: {output}]")
+                    }),
+                    ContentPart::Image { .. } => Some("[image]".to_owned()),
+                    _ => None,
+                })
+                .collect();
+            format!("{}: {}", message.role.as_str(), parts.join("\n"))
+        })
+        .collect();
+    blocks.join("\n\n")
 }
 
 /// One structuring call, in a `chat` span when tracing.

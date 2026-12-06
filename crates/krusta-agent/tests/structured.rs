@@ -7,12 +7,12 @@ mod support;
 
 use std::sync::Arc;
 
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringInput, StructuringModel};
 use krusta_core::ErrorCode;
 use krusta_core::message::Role;
 use serde::Deserialize;
 use serde_json::json;
-use support::{ScriptedModel, calls, text};
+use support::{Echo, ScriptedModel, calls, text};
 
 #[derive(Debug, PartialEq, Deserialize, schemars::JsonSchema)]
 struct Weather {
@@ -345,16 +345,24 @@ async fn a_structuring_model_turns_the_answer_into_the_value() {
 }
 
 #[tokio::test]
-async fn a_structuring_model_can_see_the_history_and_its_own_instructions() {
-    let main = ScriptedModel::new([text("Hot.")]);
+async fn a_structuring_model_can_see_the_conversation_as_text_and_its_own_instructions() {
+    let main = ScriptedModel::new([
+        calls(&[("c1", "lookup", json!({"city": "Recife"}))]),
+        text("Hot."),
+    ]);
     let structurer = ScriptedModel::new([text(r#"{"city": "Recife", "celsius": 31}"#)]);
+    let agent = Agent::builder("structured")
+        .model_arc(Arc::clone(&main) as _)
+        .tool_arc(Echo::new("lookup"))
+        .build()
+        .unwrap();
 
-    agent(&main)
+    agent
         .generate_as::<Weather>(
             "Weather in Recife?",
             GenerateOptions::default().with_structuring_model(
                 structuring(&structurer)
-                    .with_history(true)
+                    .with_input(StructuringInput::Conversation)
                     .with_instructions("Extract the weather."),
             ),
         )
@@ -362,10 +370,23 @@ async fn a_structuring_model_can_see_the_history_and_its_own_instructions() {
         .unwrap();
 
     let request = &structurer.requests()[0];
-    let roles: Vec<Role> = request.messages.iter().map(|m| m.role).collect();
-    assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
-    assert_eq!(request.messages[0].text(), "Weather in Recife?");
     assert_eq!(request.system.as_deref(), Some("Extract the weather."));
+    assert_eq!(request.messages.len(), 1, "one plain-text user message");
+    let message = &request.messages[0];
+    assert_eq!(message.role, Role::User);
+    assert!(
+        message.content.iter().all(|part| part.as_text().is_some()),
+        "no tool parts: {message:?}"
+    );
+    let prompt = message.text();
+    assert!(prompt.contains("user: Weather in Recife?"), "{prompt}");
+    assert!(prompt.contains("[call to tool `lookup`"), "{prompt}");
+    assert!(prompt.contains("[tool result:"), "{prompt}");
+    assert_eq!(
+        prompt.matches("Hot.").count(),
+        1,
+        "the answer is quoted once: {prompt}"
+    );
 }
 
 #[tokio::test]
