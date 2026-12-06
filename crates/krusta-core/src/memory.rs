@@ -556,6 +556,7 @@ impl BlobStore for MemoryBlobStore {
             meta: meta.clone(),
             bytes,
         };
+        // The map keys by `String`, not `BlobKey`, so `list` can range over a plain prefix.
         lock(&self.blobs)?.insert((tenant.clone(), key.as_str().to_owned()), blob);
         Ok(meta)
     }

@@ -204,6 +204,26 @@ async fn oversized_listings_fail_with_backend() {
     assert!(err.to_string().contains("larger than"), "{err}");
 }
 
+/// Runs without an S3 service: an object that another client wrote under a key that is
+/// not a valid `BlobKey` fails the listing with `backend`, keeping the key error as its
+/// source, instead of reaching callers as a key Krusta would never build.
+#[tokio::test]
+async fn a_listed_key_that_is_not_a_blob_key_fails_with_backend() {
+    let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents>\
+        <Key>../x</Key><Size>1</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+        </Contents></ListBucketResult>";
+    // One chunk holding the whole listing; the helper sends the closing chunk.
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{xml}\r\n",
+        xml.len()
+    );
+    let store = offline_store(&answering_server(head, 0).await);
+    let page = krusta_core::page::PageRequest::first(10);
+    let err = store.list(&TenantId::local(), "", &page).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(std::error::Error::source(&err).is_some(), "{err}");
+}
+
 /// Runs without an S3 service: a huge error body still gives the HTTP status's error. (Only
 /// its first 64 KiB are read; this test checks the mapping, not the memory bound.)
 #[tokio::test]
