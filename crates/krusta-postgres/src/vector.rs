@@ -5,11 +5,11 @@ use async_trait::async_trait;
 use krusta_core::connector::{
     DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::types::{Json, ToSql};
 
-use crate::{Param, PgPool, backend, execute, get, query_opt};
+use crate::{Param, PgPool, execute, get, query_opt};
 
 /// Largest dimension pgvector stores in a `vector` column.
 const MAX_DIMENSIONS: usize = 16_000;
@@ -66,8 +66,13 @@ impl PostgresVectorStore {
         .ok_or_else(|| Error::not_found("index", index))?;
         let dimensions: i32 = get(&row, 0)?;
         let metric: String = get(&row, 1)?;
-        let dimensions = usize::try_from(dimensions)
-            .map_err(|_| Error::backend(format!("index `{index}` has negative dimensions")))?;
+        let dimensions = usize::try_from(dimensions).map_err(|err| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("index `{index}` has negative dimensions"),
+            )
+            .with_source(err)
+        })?;
         Ok((dimensions, parse_metric(&metric)?))
     }
 }
@@ -85,9 +90,10 @@ fn parse_metric(name: &str) -> Result<DistanceMetric> {
         "cosine" => Ok(DistanceMetric::Cosine),
         "euclidean" => Ok(DistanceMetric::Euclidean),
         "dot_product" => Ok(DistanceMetric::DotProduct),
-        other => Err(Error::backend(format!(
-            "unknown metric `{other}` in registry"
-        ))),
+        other => Err(Error::new(
+            ErrorCode::Backend,
+            format!("unknown metric `{other}` in registry"),
+        )),
     }
 }
 
@@ -226,7 +232,12 @@ impl VectorStore for PostgresVectorStore {
             &[&index, &dims, &metric_name(metric)],
         )
         .await?
-        .ok_or_else(|| Error::backend("upsert of the index registry returned no row"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Backend,
+                "upsert of the index registry returned no row",
+            )
+        })?;
         let existing_dims: i32 = get(&row, 0)?;
         let existing_metric: String = get(&row, 1)?;
         if existing_dims == dims && existing_metric == metric_name(metric) {
@@ -301,11 +312,11 @@ impl VectorStore for PostgresVectorStore {
         );
 
         // Filters make many distinct statements, so this one is not cached per connection.
-        let client = self.pool.get().await.map_err(backend)?;
+        let client = self.pool.get().await.map_err(Error::backend)?;
         client
             .query(&sql.sql, &sql.params())
             .await
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .iter()
             .map(|row| {
                 let Json(metadata): Json<Map<String, Value>> = get(row, 2)?;

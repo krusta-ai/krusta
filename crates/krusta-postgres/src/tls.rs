@@ -7,19 +7,17 @@ use std::ops::Range;
 use std::str::CharIndices;
 use std::sync::Arc;
 
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::backend;
-
 /// Parses `url` and builds its TLS connector. Blocking: may read the OS root store.
 pub(crate) fn config(url: &str) -> Result<(tokio_postgres::Config, MakeRustlsConnect)> {
     let (url, certificates) = to_tokio_postgres(url)?;
-    let config = url.parse().map_err(backend)?;
+    let config = url.parse().map_err(Error::backend)?;
     Ok((config, MakeRustlsConnect::new(client_config(certificates)?)))
 }
 
@@ -230,7 +228,7 @@ fn client_config(certificates: Certificates) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     Ok(match certificates {
         Certificates::AcceptAny => builder
             .dangerous()
@@ -248,10 +246,13 @@ fn native_roots() -> Result<RootCertStore> {
     let native = rustls_native_certs::load_native_certs();
     let (added, _) = roots.add_parsable_certificates(native.certs);
     if added == 0 {
-        return Err(Error::backend(format!(
-            "no usable root certificates in the OS store ({} errors)",
-            native.errors.len()
-        )));
+        return Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "no usable root certificates in the OS store ({} errors)",
+                native.errors.len()
+            ),
+        ));
     }
     Ok(roots)
 }

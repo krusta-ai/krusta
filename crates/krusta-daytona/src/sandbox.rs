@@ -108,13 +108,10 @@ impl DaytonaProvider {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "Daytona sandbox {} did not start within {:?}",
-                        sandbox.id, self.config.start_timeout
-                    ),
-                ));
+                return Err(Error::timeout(format!(
+                    "Daytona sandbox {} did not start within {:?}",
+                    sandbox.id, self.config.start_timeout
+                )));
             }
             tokio::time::sleep(delay.min(deadline - now)).await;
             delay = (delay * 2).min(START_POLL_MAX);
