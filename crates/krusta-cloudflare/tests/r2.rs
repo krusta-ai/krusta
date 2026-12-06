@@ -177,7 +177,7 @@ async fn oversized_listings_fail_with_backend() {
 /// Runs without an S3 service: a huge error body still gives the HTTP status's error. (Only
 /// its first 64 KiB are read; this test checks the mapping, not the memory bound.)
 #[tokio::test]
-async fn huge_error_bodies_are_cut() {
+async fn huge_error_bodies_keep_the_status_error() {
     let head = String::from("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n");
     let store = offline_store(&answering_server(head, 40).await);
     let err = store.get("k").await.unwrap_err();
