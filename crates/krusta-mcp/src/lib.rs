@@ -85,6 +85,10 @@
 //!   this process's stderr.
 //! - `rmcp` logs through `tracing`; at `trace` level it may log full protocol messages
 //!   (tool arguments and results). Keep that level off for `rmcp` in production.
+//!   At `error` and `warn` level it logs some HTTP transport errors as reqwest prints
+//!   them, with the full request URL: a secret in the URL query can show up there,
+//!   out of Krusta's reach. Prefer `bearer` to query secrets, or filter the `rmcp`
+//!   `tracing` target.
 //! - Tool descriptions and results come from the server: treat them as untrusted input
 //!   to the model, like any tool output.
 //!

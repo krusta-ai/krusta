@@ -360,10 +360,19 @@ fn credentials_rejected(error: &DynamicTransportError) -> bool {
 /// Transport errors do not always quote the URL as given (reqwest drops the user name
 /// and password), so several forms are replaced: the full URL, the URL without user
 /// name and password, then the bare `?<query>` and `#<fragment>`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct UrlRedaction {
     /// `(secret form, shown form)`, longest forms first.
     replacements: Vec<(String, String)>,
+}
+
+/// Shows only the redacted forms, never the secret ones.
+impl std::fmt::Debug for UrlRedaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.replacements.iter().map(|(_, shown)| shown))
+            .finish()
+    }
 }
 
 impl UrlRedaction {
@@ -444,5 +453,15 @@ mod tests {
             }
         }
         assert!(UrlRedaction::of("http://example.com/mcp").is_none());
+    }
+
+    #[test]
+    fn redaction_debug_shows_no_secret() {
+        let redaction =
+            UrlRedaction::of("http://alice:pw@example.com:8080/mcp?api_key=k3y#fr4g").unwrap();
+        let debug = format!("{redaction:?}");
+        for secret in ["alice", "pw@", "k3y", "fr4g"] {
+            assert!(!debug.contains(secret), "{secret} in {debug}");
+        }
     }
 }
