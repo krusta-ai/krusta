@@ -199,6 +199,7 @@ fn client(server: &TestServer) -> Client {
     Client::new(&server.url)
         .unwrap()
         .with_token(TOKEN)
+        .unwrap()
         .with_reconnect(
             ReconnectPolicy::default()
                 .initial_backoff(Duration::from_millis(10))
@@ -243,6 +244,7 @@ async fn health_agents_and_auth() {
     let err = Client::new(&server.url)
         .unwrap()
         .with_token("wrong")
+        .unwrap()
         .list_agents()
         .await
         .unwrap_err();
@@ -535,7 +537,8 @@ async fn a_wrong_base_url_is_an_error_not_absence() {
     let server = start_server(no_cut()).await;
     let client = Client::new(&format!("{}/api", server.url))
         .unwrap()
-        .with_token(TOKEN);
+        .with_token(TOKEN)
+        .unwrap();
     let run = RunId::try_from("run_nope").unwrap();
     assert!(client.get_run(&run).await.is_err());
     let thread = ThreadId::try_from("t_nope").unwrap();
@@ -549,7 +552,8 @@ async fn a_base_url_ending_in_v1_is_an_error_not_absence() {
     let server = start_server(no_cut()).await;
     let client = Client::new(&format!("{}/v1", server.url))
         .unwrap()
-        .with_token(TOKEN);
+        .with_token(TOKEN)
+        .unwrap();
     let run = RunId::try_from("run_nope").unwrap();
     let err = client.get_run(&run).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::RouteNotFound);
