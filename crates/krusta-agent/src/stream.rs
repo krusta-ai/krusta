@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
+use futures_core::stream::FusedStream;
 use krusta_core::Result;
 use krusta_core::event::RunEvent;
 use krusta_core::id::RunId;
@@ -43,12 +44,18 @@ type Driver = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// drops the run, cancelling the model request and tool calls in flight. (With
 /// [tracing](crate::AgentBuilder::traces), the dropped run's spans are then exported, closed
 /// as `cancelled`, from a task spawned on the current Tokio runtime.)
+///
+/// A [`FusedStream`]: once it has returned `None`, it keeps returning `None` and
+/// [`is_terminated`](FusedStream::is_terminated) is `true`.
+#[must_use = "streams do nothing unless polled"]
 pub struct AgentStream {
     run_id: RunId,
     /// `None` once the run finished. The `Mutex` only makes the stream `Sync`; it is never
     /// locked (see `poll_next`).
     driver: Option<Mutex<Driver>>,
     events: mpsc::Receiver<RunEvent>,
+    /// `true` once `poll_next` returned `None`.
+    terminated: bool,
 }
 
 impl fmt::Debug for AgentStream {
@@ -56,6 +63,7 @@ impl fmt::Debug for AgentStream {
         f.debug_struct("AgentStream")
             .field("run_id", &self.run_id)
             .field("running", &self.driver.is_some())
+            .field("terminated", &self.terminated)
             .finish_non_exhaustive()
     }
 }
@@ -68,6 +76,7 @@ impl AgentStream {
             run_id,
             driver: Some(Mutex::new(driver)),
             events,
+            terminated: false,
         }
     }
 
@@ -82,6 +91,9 @@ impl Stream for AgentStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<RunEvent>> {
         let this = self.get_mut();
+        if this.terminated {
+            return Poll::Ready(None);
+        }
         // Drive the run first so it can fill the buffer; it also registers `cx`'s waker,
         // so a run blocked on a full buffer is woken when `poll_recv` frees a slot.
         if let Some(driver) = this.driver.as_mut()
@@ -95,7 +107,18 @@ impl Stream for AgentStream {
             // The run dropped its sender: `poll_recv` ends after the buffered events.
             this.driver = None;
         }
-        this.events.poll_recv(cx)
+        let next = this.events.poll_recv(cx);
+        // The channel only closes after the run dropped its sender, so `None` is final.
+        if let Poll::Ready(None) = next {
+            this.terminated = true;
+        }
+        next
+    }
+}
+
+impl FusedStream for AgentStream {
+    fn is_terminated(&self) -> bool {
+        self.terminated
     }
 }
 

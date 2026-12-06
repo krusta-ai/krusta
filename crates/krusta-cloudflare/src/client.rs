@@ -1,14 +1,33 @@
 //! The shared HTTP client for Cloudflare's REST API (`api.cloudflare.com/client/v4`).
 
 use std::fmt;
+use std::time::Duration;
 
 use krusta_core::{Error, ErrorCode, Result};
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 /// Default base URL of the Cloudflare REST API.
 pub const DEFAULT_API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+/// Default limit for a whole request (connect, send, response body). A stalled D1, R2 or
+/// Vectorize call fails with `timeout` instead of hanging the caller.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default limit for opening a connection.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest response body read from Cloudflare (API envelopes, R2 listings), in bytes.
+/// A larger body fails with `backend` without being buffered past this size. Object bodies
+/// returned by [`R2BlobStore::get`](krusta_core::connector::BlobStore::get) are not capped.
+pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bytes of an error body read to build an error message; the rest is ignored.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Length of a Cloudflare account id: 32 hexadecimal characters.
+const ACCOUNT_ID_LEN: usize = 32;
 
 /// Environment variable holding the Cloudflare account id.
 pub const ENV_ACCOUNT_ID: &str = "CLOUDFLARE_ACCOUNT_ID";
@@ -52,13 +71,12 @@ impl fmt::Debug for CloudflareClient {
 impl CloudflareClient {
     /// A client for `account_id`, authenticated with an API token.
     ///
-    /// Fails with `invalid_input` when either value is empty.
+    /// Fails with `invalid_input` when the API token is empty or the account id is not
+    /// 32 hexadecimal characters (the id goes into URL paths and the R2 host name).
     pub fn new(account_id: impl Into<String>, api_token: impl Into<String>) -> Result<Self> {
         let account_id = account_id.into();
         let api_token = api_token.into();
-        if account_id.trim().is_empty() {
-            return Err(Error::invalid_input("Cloudflare account id is empty"));
-        }
+        check_account_id(&account_id)?;
         if api_token.trim().is_empty() {
             return Err(Error::invalid_input("Cloudflare API token is empty"));
         }
@@ -66,8 +84,18 @@ impl CloudflareClient {
             account_id,
             api_token,
             api_base: DEFAULT_API_BASE.to_owned(),
-            http: http_client()?,
+            http: http_client(DEFAULT_REQUEST_TIMEOUT)?,
         })
+    }
+
+    /// Replaces the limit for a whole request (default [`DEFAULT_REQUEST_TIMEOUT`]). A
+    /// request past it fails with `timeout`. Clones, and stores built from this client
+    /// before the call, keep the old limit and connection pool.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.http = http_client(timeout)?;
+        Ok(self)
     }
 
     /// A client from the `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` environment
@@ -113,7 +141,11 @@ impl CloudflareClient {
     ) -> Result<T> {
         let response = request.send().await.map_err(network_error)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(network_error)?;
+        let body = if status.is_success() {
+            read_body(response).await?
+        } else {
+            read_error_body(response).await
+        };
         let envelope: Envelope<T> = match serde_json::from_slice(&body) {
             Ok(envelope) => envelope,
             Err(err) if status.is_success() => {
@@ -139,9 +171,68 @@ impl CloudflareClient {
     }
 }
 
-/// Builds the shared `reqwest` client (rustls, native root certificates).
-pub(crate) fn http_client() -> Result<reqwest::Client> {
+/// Checks that `account_id` is a Cloudflare account id: 32 hexadecimal characters.
+pub(crate) fn check_account_id(account_id: &str) -> Result<()> {
+    if account_id.len() != ACCOUNT_ID_LEN || !account_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::invalid_input(format!(
+            "Cloudflare account id must be {ACCOUNT_ID_LEN} hexadecimal characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads a whole response body, failing with `backend` past [`MAX_RESPONSE_BYTES`]
+/// without buffering more than that.
+pub(crate) async fn read_body(response: Response) -> Result<Vec<u8>> {
+    read_limited(response, MAX_RESPONSE_BYTES, false).await
+}
+
+/// Reads the first [`MAX_ERROR_BODY_BYTES`] of an error body; a body that cannot be read
+/// gives an empty message rather than hiding the HTTP status.
+pub(crate) async fn read_error_body(response: Response) -> Vec<u8> {
+    read_limited(response, MAX_ERROR_BODY_BYTES, true)
+        .await
+        .unwrap_or_default()
+}
+
+/// Reads at most `limit` bytes of `response`. With `truncate`, a longer body is cut;
+/// without it, a longer body fails with `backend`.
+async fn read_limited(mut response: Response, limit: usize, truncate: bool) -> Result<Vec<u8>> {
+    let too_large = || Error::backend(format!("Cloudflare response is larger than {limit} bytes"));
+    if !truncate
+        && response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            if truncate {
+                body.extend_from_slice(&chunk[..room]);
+                return Ok(body);
+            }
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Builds the shared `reqwest` client (rustls, native root certificates), with
+/// [`DEFAULT_CONNECT_TIMEOUT`] and a limit of `timeout` for each request.
+/// Fails with `invalid_input` when `timeout` is zero.
+pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_input(
+            "Cloudflare request timeout must not be zero",
+        ));
+    }
     reqwest::Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
         .build()
         .map_err(|err| Error::backend(format!("cannot build HTTP client: {err}")))
 }
@@ -217,7 +308,8 @@ pub(crate) fn status_error(status: StatusCode, message: &str) -> Error {
     Error::new(code, format!("Cloudflare HTTP {status}: {message}"))
 }
 
-/// Transport errors (DNS, TLS, connection reset, timeout) are `backend`, which is retryable.
+/// Transport errors (DNS, TLS, connection reset) are `backend`, which is retryable;
+/// timeouts are `timeout`.
 pub(crate) fn network_error(err: reqwest::Error) -> Error {
     if err.is_timeout() {
         Error::new(
@@ -264,18 +356,35 @@ mod tests {
 
     #[test]
     fn debug_hides_the_token() {
-        let client = CloudflareClient::new("acc", "secret-token").unwrap();
+        let client = CloudflareClient::new(ACCOUNT, "secret-token").unwrap();
         let debug = format!("{client:?}");
         assert!(!debug.contains("secret-token"), "{debug}");
-        assert!(debug.contains("acc"));
+        assert!(debug.contains(ACCOUNT));
     }
+
+    const ACCOUNT: &str = "0123456789abcdef0123456789ABCDEF";
 
     #[test]
     fn empty_credentials_are_invalid_input() {
         let err = CloudflareClient::new("", "t").unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
-        let err = CloudflareClient::new("a", " ").unwrap_err();
+        let err = CloudflareClient::new(ACCOUNT, " ").unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn account_ids_must_be_32_hex_characters() {
+        for bad in [
+            "acc",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef/../456789abcdef",
+            "0123456789abcdef0123456789abcdef.evil.example",
+        ] {
+            let err = CloudflareClient::new(bad, "t").unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{bad}");
+        }
+        assert!(CloudflareClient::new(ACCOUNT, "t").is_ok());
     }
 
     #[test]

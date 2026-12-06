@@ -9,6 +9,10 @@ import type {
   CreateRunRequest,
   ErrorBody,
   Page,
+  Run,
+  RunInfo,
+  RunStatus,
+  ToolDecision,
   TraceDetail,
   TraceSummary,
 } from "./types";
@@ -47,6 +51,19 @@ export class ApiError extends Error {
     this.status = status;
     this.code = body?.code ?? (status === 0 ? "network" : "unknown");
   }
+}
+
+/** True when the server answered 404, for example an older server without an endpoint. */
+export function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
+/**
+ * A TanStack Query `refetchInterval` that polls every `ms` until the server answers 404
+ * (an endpoint this server does not have), then stops asking.
+ */
+export function pollUnlessNotFound(ms: number): (query: { state: { error: unknown } }) => number | false {
+  return (query) => (isNotFound(query.state.error) ? false : ms);
 }
 
 function headers(extra: Record<string, string> = {}): Headers {
@@ -112,6 +129,24 @@ export function listTraces(
 /** `GET /v1/traces/{trace_id}`. */
 export function getTrace(traceId: string, signal?: AbortSignal): Promise<TraceDetail> {
   return getJson(`/v1/traces/${encodeURIComponent(traceId)}`, signal);
+}
+
+/** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */
+export function listRuns(
+  params: { status?: RunStatus | undefined; agent_id?: string | undefined; limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<RunInfo>> {
+  return getJson(`/v1/runs${query(params)}`, signal);
+}
+
+/** `POST /v1/runs/{run_id}/resume` with tool decisions. */
+export async function resumeRun(runId: string, decisions: ToolDecision[]): Promise<Run> {
+  const response = await send(`/v1/runs/${encodeURIComponent(runId)}/resume`, {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ payload: { decisions } }),
+  });
+  return (await response.json()) as Run;
 }
 
 /** `POST /v1/runs/{run_id}/cancel`. */

@@ -7,7 +7,7 @@ SDK compatible. See [RFC 0001](../docs/rfcs/0001-architecture-and-contracts.md).
 | Path | What | Source of truth |
 |---|---|---|
 | `schemas/*.schema.json` | JSON Schema (2020-12) of every wire type | Generated from `krusta-core` by `cargo xtask schema` |
-| `openapi/v1.yaml` | HTTP API (OpenAPI 3.1), references the schemas | Hand-written, status: **draft** until RFC 0006 is accepted |
+| `openapi/v1.yaml` | HTTP API (OpenAPI 3.1), references the schemas | Hand-written (RFC 0006, Accepted), linted by Redocly (`cargo xtask quality`, check `openapi`) |
 
 Rules:
 

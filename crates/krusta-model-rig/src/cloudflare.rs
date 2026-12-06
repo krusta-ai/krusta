@@ -121,7 +121,7 @@ const fn quirks() -> Quirks {
 /// assert!(AccountId::try_from("0123456789abcdef0123456789abcdef").is_ok());
 /// assert!(AccountId::try_from("not-an-account").is_err());
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AccountId(String);
 
 impl AccountId {
@@ -167,12 +167,6 @@ impl fmt::Display for AccountId {
     }
 }
 
-impl fmt::Debug for AccountId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AccountId").field(&self.0).finish()
-    }
-}
-
 /// An AI Gateway id: 1 to 64 ASCII letters, digits, `-` or `_` (for example `default`).
 ///
 /// ```
@@ -181,7 +175,7 @@ impl fmt::Debug for AccountId {
 /// assert!(GatewayId::try_from("my-gateway").is_ok());
 /// assert!(GatewayId::try_from("a/b").is_err());
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GatewayId(String);
 
 impl GatewayId {
@@ -228,12 +222,6 @@ impl FromStr for GatewayId {
 impl fmt::Display for GatewayId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-impl fmt::Debug for GatewayId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("GatewayId").field(&self.0).finish()
     }
 }
 
@@ -301,7 +289,7 @@ pub enum CachePolicy {
 }
 
 /// One `cf-aig-metadata` value. AI Gateway takes strings, numbers and booleans, not objects.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataValue {
     /// A string.
     String(String),
@@ -669,7 +657,7 @@ impl AiGateway {
         http: impl HttpClientExt + 'static,
     ) -> Result<(DynModel<Completion>, ModelInfo)> {
         let info = match ModelRef::parse(model)? {
-            ModelRef::ThirdParty(model) => ModelRef::ThirdParty(model).info(),
+            third_party @ ModelRef::ThirdParty(_) => third_party.info(),
             ModelRef::WorkersAi(_) => {
                 return Err(Error::invalid_input(format!(
                     "AI Gateway names Workers AI models `workers-ai/{model}`"

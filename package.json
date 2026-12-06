@@ -2,5 +2,13 @@
   "name": "krusta-workspace",
   "private": true,
   "packageManager": "pnpm@10.24.0",
-  "engines": { "node": ">=22" }
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "lint:openapi": "redocly lint --config redocly.yaml spec/openapi/v1.yaml"
+  },
+  "devDependencies": {
+    "@redocly/cli": "2.86.0"
+  }
 }

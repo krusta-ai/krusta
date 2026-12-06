@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, backend, execute, get, query, query_opt, schema, to_i64};
+use crate::{PgPool, backend, execute, get, query, query_opt, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -30,7 +30,7 @@ pub struct PostgresStore {
 impl PostgresStore {
     /// Connects to `url` and runs [`migrate`](Self::migrate).
     pub async fn connect(url: &str) -> Result<Self> {
-        let store = Self::from_pool(crate::connect(url).await?);
+        let store = Self::from_pool(crate::connect_pool(url).await?);
         store.migrate().await?;
         Ok(store)
     }
@@ -40,39 +40,15 @@ impl PostgresStore {
         Self { pool }
     }
 
-    /// Creates the tables if they do not exist. Idempotent.
+    /// Applies the pending schema migrations and records the schema version. Idempotent.
     pub async fn migrate(&self) -> Result<()> {
-        crate::migrate(&self.pool, schema::STORE).await
+        crate::migrate(&self.pool, crate::Component::Store).await
     }
 
     /// The underlying pool.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
-}
-
-/// Cursor of `list_threads`: the last thread's `created_at` and id.
-fn thread_cursor(thread: &Thread) -> String {
-    format!("{}:{}", thread.created_at.as_millis(), thread.id)
-}
-
-fn parse_thread_cursor(cursor: &str) -> Result<(i64, String)> {
-    cursor
-        .split_once(':')
-        .and_then(|(millis, id)| Some((millis.parse().ok()?, id.to_owned())))
-        .ok_or_else(|| Error::invalid_input("invalid cursor"))
-}
-
-fn parse_message_cursor(cursor: &str) -> Result<i64> {
-    cursor
-        .parse()
-        .map_err(|_| Error::invalid_input("invalid cursor"))
-}
-
-/// Page size as a SQL `LIMIT`, plus one extra row to know whether a next page exists.
-fn limit_plus_one(page: &PageRequest) -> i64 {
-    // `effective_limit` is at most `MAX_PAGE_SIZE`, so this never saturates.
-    i64::try_from(page.effective_limit()).unwrap_or(i64::MAX) + 1
 }
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
@@ -135,35 +111,54 @@ impl ThreadStore for PostgresStore {
         let after = page
             .cursor
             .as_deref()
-            .map(parse_thread_cursor)
+            .map(ThreadCursor::try_from)
             .transpose()?;
-        let (after_millis, after_id) = after.unzip();
-        // Newest first, the id breaks ties (same order as `MemoryStore`). Without a cursor
-        // the keyset condition is skipped.
-        let rows = query(
-            &self.pool,
-            &format!(
-                "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                 WHERE resource_id = $1::TEXT \
-                   AND ($2::BIGINT IS NULL OR created_at < $2 \
-                        OR (created_at = $2 AND id > $3::TEXT)) \
-                 ORDER BY created_at DESC, id ASC LIMIT $4::BIGINT"
-            ),
-            &[
-                &resource.as_str(),
-                &after_millis,
-                &after_id,
-                &limit_plus_one(page),
-            ],
-        )
-        .await?;
+        // Newest first, the id breaks ties (same order as `MemoryStore`). The first page and
+        // the following ones use separate statements, so the keyset bound is a plain
+        // condition the index on (resource_id, created_at DESC, id) serves, even with a
+        // generic plan.
+        let rows = match after {
+            None => {
+                query(
+                    &self.pool,
+                    &format!(
+                        "SELECT {THREAD_COLUMNS} FROM krusta_threads \
+                         WHERE resource_id = $1::TEXT \
+                         ORDER BY created_at DESC, id ASC LIMIT $2::BIGINT"
+                    ),
+                    &[&resource.as_str(), &page.limit_plus_one()],
+                )
+                .await?
+            }
+            Some(ThreadCursor { created_at, id }) => {
+                query(
+                    &self.pool,
+                    &format!(
+                        "SELECT {THREAD_COLUMNS} FROM krusta_threads \
+                         WHERE resource_id = $1::TEXT \
+                           AND (created_at < $2::BIGINT \
+                                OR (created_at = $2::BIGINT AND id > $3::TEXT)) \
+                         ORDER BY created_at DESC, id ASC LIMIT $4::BIGINT"
+                    ),
+                    &[
+                        &resource.as_str(),
+                        &created_at.as_millis(),
+                        &id,
+                        &page.limit_plus_one(),
+                    ],
+                )
+                .await?
+            }
+        };
         let mut items = rows
             .iter()
             .map(thread_from_row)
             .collect::<Result<Vec<_>>>()?;
         let next_cursor = if items.len() > page.effective_limit() {
             items.truncate(page.effective_limit());
-            items.last().map(thread_cursor)
+            items
+                .last()
+                .map(|thread| ThreadCursor::after(thread).to_string())
         } else {
             None
         };
@@ -186,7 +181,9 @@ impl ThreadStore for PostgresStore {
             .iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<Value>, _>>()?;
-        let count = to_i64(bodies.len() as u64, "message count")?;
+        let count = i64::try_from(bodies.len()).map_err(|_| {
+            Error::invalid_input(format!("message count {} is too large", bodies.len()))
+        })?;
 
         let mut client = self.pool.get().await.map_err(backend)?;
         let tx = client.transaction().await.map_err(backend)?;
@@ -227,16 +224,32 @@ impl ThreadStore for PostgresStore {
         let after = page
             .cursor
             .as_deref()
-            .map(parse_message_cursor)
+            .map(MessageCursor::try_from)
             .transpose()?;
-        let rows = query(
-            &self.pool,
-            "SELECT position, body FROM krusta_messages \
-             WHERE thread_id = $1::TEXT AND ($2::BIGINT IS NULL OR position > $2) \
-             ORDER BY position LIMIT $3::BIGINT",
-            &[&thread.as_str(), &after, &limit_plus_one(page)],
-        )
-        .await?
+        // Separate statements for the first page and the following ones, so the bound is a
+        // plain `position > $2` that seeks the primary key (thread_id, position), even with
+        // a generic plan.
+        let rows = match after {
+            None => {
+                query(
+                    &self.pool,
+                    "SELECT position, body FROM krusta_messages WHERE thread_id = $1::TEXT \
+                     ORDER BY position LIMIT $2::BIGINT",
+                    &[&thread.as_str(), &page.limit_plus_one()],
+                )
+                .await?
+            }
+            Some(MessageCursor(position)) => {
+                query(
+                    &self.pool,
+                    "SELECT position, body FROM krusta_messages \
+                     WHERE thread_id = $1::TEXT AND position > $2::BIGINT \
+                     ORDER BY position LIMIT $3::BIGINT",
+                    &[&thread.as_str(), &position, &page.limit_plus_one()],
+                )
+                .await?
+            }
+        }
         .iter()
         .map(|row| Ok((get::<i64>(row, 0)?, get::<Json<Message>>(row, 1)?)))
         .collect::<Result<Vec<_>>>()?;
@@ -250,7 +263,7 @@ impl ThreadStore for PostgresStore {
             })
             .collect();
         let next_cursor = if has_more {
-            last.map(|position| position.to_string())
+            last.map(|position| MessageCursor(position).to_string())
         } else {
             None
         };

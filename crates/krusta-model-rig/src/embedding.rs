@@ -46,7 +46,7 @@ use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
 
 use crate::convert;
-use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, non_empty};
+use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, env_key, non_empty};
 
 /// Any Rig embedding model, used as a Krusta
 /// [`EmbeddingModel`].
@@ -95,7 +95,7 @@ impl RigEmbedding {
     /// An OpenAI embedding model from `OPENAI_API_KEY` and the optional
     /// `OPENAI_BASE_URL` (any OpenAI-compatible endpoint).
     ///
-    /// Fails with `invalid_input` when the key is missing or `model` is empty.
+    /// Fails with `invalid_input` when the key is missing or blank, or `model` is empty.
     ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
@@ -106,6 +106,16 @@ impl RigEmbedding {
     /// ```
     pub fn openai_from_env(model: impl Into<String>, dimensions: Option<usize>) -> Result<Self> {
         let config = OpenAIConfig::from_env().map_err(env_error)?;
+        Self::openai_from_env_config(config, model, dimensions)
+    }
+
+    /// [`Self::openai_from_env`] once the environment is read.
+    fn openai_from_env_config(
+        mut config: OpenAIConfig,
+        model: impl Into<String>,
+        dimensions: Option<usize>,
+    ) -> Result<Self> {
+        config.api_key = env_key("OPENAI_API_KEY", &config.api_key)?;
         Self::openai_on(&config.client(), model, dimensions)
     }
 
@@ -131,7 +141,7 @@ impl RigEmbedding {
 
     /// A Gemini API embedding model from `GEMINI_API_KEY`.
     ///
-    /// Fails with `invalid_input` when the key is missing or `model` is empty.
+    /// Fails with `invalid_input` when the key is missing or blank, or `model` is empty.
     ///
     /// ```no_run
     /// # fn run() -> krusta_core::Result<()> {
@@ -142,6 +152,16 @@ impl RigEmbedding {
     /// ```
     pub fn gemini_from_env(model: impl Into<String>, dimensions: Option<usize>) -> Result<Self> {
         let config = GeminiConfig::from_env().map_err(env_error)?;
+        Self::gemini_from_env_config(config, model, dimensions)
+    }
+
+    /// [`Self::gemini_from_env`] once the environment is read.
+    fn gemini_from_env_config(
+        mut config: GeminiConfig,
+        model: impl Into<String>,
+        dimensions: Option<usize>,
+    ) -> Result<Self> {
+        config.api_key = env_key("GEMINI_API_KEY", &config.api_key)?;
         Self::gemini_on(&config.client(), model, dimensions)
     }
 
@@ -250,7 +270,10 @@ impl RigEmbedding {
             .map(|embedding| {
                 if embedding.vec.len() == self.dimensions {
                     // Narrowing to f32 is the point: Krusta vectors are f32.
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Krusta vectors are f32; narrowing is the point"
+                    )]
                     Ok(embedding.vec.into_iter().map(|x| x as f32).collect())
                 } else {
                     Err(Error::backend(format!(

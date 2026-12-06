@@ -82,7 +82,7 @@ impl Project {
     pub(crate) fn config_files(&self) -> Vec<PathBuf> {
         let instructions = self
             .config
-            .agents
+            .agents()
             .iter()
             .filter_map(|agent| agent.instructions.as_ref())
             .map(|path| path.resolve(&self.root));

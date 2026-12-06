@@ -8,7 +8,7 @@ use krusta_core::{Error, Result};
 use serde_json::Value;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, execute, get, query_opt, schema};
+use crate::{PgPool, execute, get, query_opt};
 
 /// A [`Queue`] on Postgres.
 ///
@@ -28,7 +28,7 @@ pub struct PostgresQueue {
 impl PostgresQueue {
     /// Connects to `url` and runs [`migrate`](Self::migrate).
     pub async fn connect(url: &str) -> Result<Self> {
-        let queue = Self::from_pool(crate::connect(url).await?);
+        let queue = Self::from_pool(crate::connect_pool(url).await?);
         queue.migrate().await?;
         Ok(queue)
     }
@@ -38,9 +38,9 @@ impl PostgresQueue {
         Self { pool }
     }
 
-    /// Creates the tables if they do not exist. Idempotent.
+    /// Applies the pending schema migrations and records the schema version. Idempotent.
     pub async fn migrate(&self) -> Result<()> {
-        crate::migrate(&self.pool, schema::QUEUE).await
+        crate::migrate(&self.pool, crate::Component::Queue).await
     }
 
     /// The underlying pool.
