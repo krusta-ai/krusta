@@ -13,8 +13,8 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::api::{
-    Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SandboxDto, SandboxState,
-    SessionExecResponse,
+    Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SDK_COMPAT_VERSION, SandboxDto,
+    SandboxState, SessionExecResponse,
 };
 use crate::config::{DaytonaConfig, ImageSource};
 use crate::shell;
@@ -256,7 +256,8 @@ impl DaytonaSandbox {
             .api
             .send_json(
                 self.api
-                    .request(Method::GET, &format!("{command_url}/logs")),
+                    .request(Method::GET, &format!("{command_url}/logs"))
+                    .header("X-Daytona-SDK-Version", SDK_COMPAT_VERSION),
             )
             .await?;
         // A finished command printed the sentinels (see `shell`); a killed one did not.

@@ -152,6 +152,22 @@ mod tests {
         assert_eq!(strip_sentinel(String::new()), "");
     }
 
+    /// A missing `cwd` fails the line with `cd`'s status and message, and still prints the
+    /// sentinels, so the stripped streams hold only `cd`'s error.
+    #[test]
+    fn failing_cd_reports_its_status() {
+        let line = command_line(&argv(&["echo", "never"]), Some("/no/such/dir")).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&line)
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0), "{line}");
+        assert_eq!(strip_sentinel(String::from_utf8(out.stdout).unwrap()), "");
+        let stderr = strip_sentinel(String::from_utf8(out.stderr).unwrap());
+        assert!(stderr.contains("/no/such/dir"), "{stderr:?}");
+    }
+
     #[test]
     fn rejects_empty_argv_and_nul() {
         assert_eq!(
