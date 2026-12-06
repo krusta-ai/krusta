@@ -16,13 +16,14 @@ use serde_json::{Map, Value};
 
 use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
-    Queue, QueuedRun, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord,
-    VectorStore, ensure_same_tenant,
+    Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
+    VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, ResourceId, RunId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
+use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
 use crate::time::Timestamp;
 
@@ -67,6 +68,8 @@ struct StoreState {
     runs: HashMap<Key<RunId>, Run>,
     checkpoints: HashMap<Key<RunId>, BTreeMap<u64, Checkpoint>>,
     queued_runs: HashMap<Key<RunId>, QueuedRun>,
+    /// Resources by `(tenant, owner key, id)`; the owner key is empty for no owner.
+    resources: HashMap<(TenantId, String, ResourceId), Resource>,
 }
 
 /// A [`Store`](crate::connector::Store) in process memory. Data is lost on exit. Every
@@ -190,6 +193,27 @@ impl ThreadStore for MemoryStore {
             .map(Vec::as_slice)
             .unwrap_or_default();
         paginate(messages, page)
+    }
+
+    async fn put_resource(&self, resource: &Resource) -> Result<()> {
+        let owner = resource.owner_key()?;
+        let key = (resource.tenant_id.clone(), owner, resource.id.clone());
+        lock(&self.state)?.resources.insert(key, resource.clone());
+        Ok(())
+    }
+
+    async fn get_resource(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&PrincipalKey>,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>> {
+        let key = (
+            tenant.clone(),
+            resource_owner_key(owner).to_owned(),
+            id.clone(),
+        );
+        Ok(lock(&self.state)?.resources.get(&key).cloned())
     }
 }
 

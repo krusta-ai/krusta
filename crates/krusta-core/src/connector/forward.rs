@@ -13,13 +13,14 @@ use futures_core::stream::BoxStream;
 use super::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
     ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
-    Queue, QueuedRun, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore,
-    TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
+    ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
 use crate::error::Result;
 use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
+use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
 use crate::trace::SpanRecord;
 
@@ -59,6 +60,17 @@ macro_rules! forward {
                 page: &PageRequest,
             ) -> Result<Page<Message>> {
                 (**self).list_messages(tenant, thread, page).await
+            }
+            async fn put_resource(&self, resource: &Resource) -> Result<()> {
+                (**self).put_resource(resource).await
+            }
+            async fn get_resource(
+                &self,
+                tenant: &TenantId,
+                owner: Option<&PrincipalKey>,
+                id: &ResourceId,
+            ) -> Result<Option<Resource>> {
+                (**self).get_resource(tenant, owner, id).await
             }
         }
 
