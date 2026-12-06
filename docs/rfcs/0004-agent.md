@@ -588,14 +588,15 @@ pub struct AskUserInput {
     pub selection_mode: SelectionMode,    // default single_select
 }
 pub struct AskUserOption { pub label: String, pub description: Option<String>, pub recommended: bool }
-#[non_exhaustive]
 pub enum SelectionMode { SingleSelect, MultiSelect }   // "single_select" | "multi_select"
 #[serde(untagged)]
 pub enum AskUserAnswer { Text(String), Choices(Vec<String>) }   // a string or a list
 ```
 
 - A call suspends the run (`tool_approval`); the pending call's `arguments` are the
-  `AskUserInput`, so the suspend payload carries the structured question.
+  `AskUserInput`, so the suspend payload carries the structured question. The arguments
+  are not checked before the run suspends (#521, a pre-approval check for every tool), so
+  clients handle a malformed question, for example by declining it with a reason.
 - The client resumes with the answer as the call's `output`: a string (free text or single
   select) or a list of strings (multi select). Answers are not checked against the options,
   so a custom ("other") answer is allowed. Declining tells the model nobody answered.

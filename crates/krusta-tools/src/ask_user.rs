@@ -1,5 +1,7 @@
 //! The `ask_user` tool: the model asks a person a question and waits for the answer.
 
+use std::collections::HashSet;
+
 use krusta_core::id::ToolName;
 use krusta_core::tool::{ToolContext, TypedTool};
 use krusta_core::{Error, Result, async_trait};
@@ -19,6 +21,9 @@ use serde::{Deserialize, Serialize};
 /// not answer.
 ///
 /// The arguments come from the model: a client shows them as plain text, never as markup.
+/// They are not checked before the run suspends (#521), so a client must handle a
+/// malformed question (missing `question`, unknown `selection_mode`, ...), for example by
+/// declining the call with a reason the model can act on.
 ///
 /// When the tool runs without an answer (approved without an `output`, or called outside
 /// a run), it returns a readable fallback with the question and options, so the model can
@@ -81,7 +86,6 @@ pub struct AskUserOption {
 /// How many options a person may pick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum SelectionMode {
     /// Exactly one option (the default). The answer is a string.
     #[default]
@@ -91,7 +95,8 @@ pub enum SelectionMode {
 }
 
 /// What `ask_user` returns: the person's answer, or a fallback text when nobody could
-/// answer. On the wire, a string or a list of strings.
+/// answer. On the wire, a string or a list of strings; the fallback is a plain string too,
+/// worded for the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum AskUserAnswer {
@@ -137,7 +142,7 @@ fn validate(input: &AskUserInput) -> Result<()> {
             "every ask_user option needs a `label`",
         ));
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     if let Some(option) = input
         .options
         .iter()

@@ -102,8 +102,9 @@ async fn ask(arguments: Value, answer: ToolCallApproval) -> Arc<Scripted> {
     let resumed = agent
         .resume(
             &output.run.id,
+            // `answer` decides the only pending call; the top-level decision covers none.
             ToolApprovalResponse {
-                approved: false,
+                approved: true,
                 reason: None,
                 calls: vec![answer],
             },
