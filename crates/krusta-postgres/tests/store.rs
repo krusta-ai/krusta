@@ -33,6 +33,33 @@ async fn store_conforms() {
     db.drop().await;
 }
 
+/// Run claims are implemented: the first claim of a run is taken, not `unsupported`, so
+/// the claim suite checks every rule instead of skipping.
+#[tokio::test]
+async fn run_claims_conform() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let outcome = store
+        .claim_run(
+            &TenantId::local(),
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)), "{outcome:?}");
+    krusta_testkit::store::claims::run_all(|| store.clone(), tokio::time::sleep).await;
+    db.drop().await;
+}
+
 /// A small queued-run record for `user`.
 fn queued_run(user: &str) -> QueuedRun {
     QueuedRun::new(
@@ -341,9 +368,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(4));
+    assert_eq!(schema_version(&db, "store").await, Some(5));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(4));
+    assert_eq!(schema_version(&db, "store").await, Some(5));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -374,7 +401,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(4));
+    assert_eq!(schema_version(&db, "store").await, Some(5));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(
         store
