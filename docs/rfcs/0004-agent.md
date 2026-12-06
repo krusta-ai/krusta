@@ -243,7 +243,12 @@ pub struct ToolApprovalResponse {
     pub reason: Option<String>,         // shown to the model when declined
     pub calls: Vec<ToolCallApproval>,   // per-call decisions
 }
-pub struct ToolCallApproval { pub call_id: ToolCallId, pub approved: bool, pub reason: Option<String> }
+pub struct ToolCallApproval {
+    pub call_id: ToolCallId,
+    pub approved: bool,
+    pub reason: Option<String>,
+    pub output: Option<Value>,          // result provided by the client (#516)
+}
 
 // krusta_agent
 pub enum StopReason { Finished, MaxSteps, Suspended }
@@ -273,11 +278,13 @@ impl AgentBuilder {
    `ToolApprovalResponse`, otherwise `invalid_input`) run the pending step: approved calls
    run, declined ones become an error result with code `cancelled` and the message "a person
    declined this call of `<tool>`: <reason>", then the loop continues with the remaining
-   `max_steps` budget (none left → `StopReason::MaxSteps`). The resumed stream starts with
+   `max_steps` budget (none left → `StopReason::MaxSteps`). An approved entry of `calls`
+   with an `output` does not run its tool: the model receives `output` as a successful
+   result (how `ask_user` returns a person's answer; JSON `null` counts as absent). The resumed stream starts with
    the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
-   names one twice, is `invalid_input`. Both leave the run suspended.
+   names one twice, or declines a call and gives it an `output`, is `invalid_input`. Both leave the run suspended.
 5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
    `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
    most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). They do

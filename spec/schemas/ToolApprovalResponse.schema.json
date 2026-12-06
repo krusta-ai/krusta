@@ -11,6 +11,9 @@
           "$ref": "#/$defs/ToolCallId",
           "description": "The pending call."
         },
+        "output": {
+          "description": "The call's result, provided by the client: with `approved: true` the tool does not\nrun and the model receives this value as a successful result (for example the\nanswer a person gave to an `ask_user` question). Not allowed with `approved: false`.\nJSON `null` counts as absent."
+        },
         "reason": {
           "description": "Why it was declined, shown to the model. Ignored when approved.",
           "type": [
