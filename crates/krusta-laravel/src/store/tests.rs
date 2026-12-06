@@ -189,6 +189,36 @@ async fn creating_the_tables_again_changes_nothing() {
     }
 }
 
+#[tokio::test]
+async fn postgres_tables_without_owner_are_adopted() {
+    let Some(db) = postgres().await else {
+        return;
+    };
+    let conn = &db.store.connection;
+    // `krusta_threads` as a `krusta-postgres` release before owners created it.
+    conn.query("DROP TABLE krusta_messages, krusta_threads")
+        .statement()
+        .await
+        .unwrap();
+    conn.query(
+        "CREATE TABLE krusta_threads (id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, \
+         title TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at BIGINT NOT NULL, \
+         next_message BIGINT NOT NULL DEFAULT 0)",
+    )
+    .statement()
+    .await
+    .unwrap();
+    schema::create_tables(conn).await.unwrap();
+    let mut thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    thread.owner = Some(krusta_core::owner::Owner {
+        user_id: Some("user:5".into()),
+        tenant_id: None,
+    });
+    db.store.create_thread(&thread).await.unwrap();
+    assert_eq!(db.store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    db.drop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
     for db in databases().await {

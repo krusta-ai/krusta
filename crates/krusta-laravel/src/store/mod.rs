@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::owner::Owner;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
@@ -190,6 +191,7 @@ fn thread_from_row(row: &AnyRow) -> Result<Thread> {
         title: get(row, 2)?,
         metadata,
         created_at: Timestamp(get(row, 4)?),
+        owner: get::<Option<Json<Owner>>>(row, 5)?.map(|Json(owner)| owner),
     })
 }
 
@@ -215,13 +217,15 @@ impl ThreadStore for LaravelStore {
         let title = thread.title.as_deref();
         let metadata = Value::json(&thread.metadata);
         let created_at = thread.created_at.as_millis();
+        // SQL NULL, not JSON `null`, for a thread without an owner.
+        let owner = thread.owner.as_ref().map_or(Value::Json(None), Value::json);
         let result = match self.dialect() {
             // `DO NOTHING` instead of an error: on PostgreSQL a failed statement would also
             // abort a Laravel transaction that the caller has open on this connection.
             Dialect::Postgres | Dialect::Sqlite => db::query!(
                 conn,
-                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at}) \
+                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
+                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at}, {owner}) \
                  ON CONFLICT (id) DO NOTHING"
             ),
             // A plain insert that the primary key rejects: an `ON DUPLICATE KEY` no-op cannot
@@ -229,8 +233,8 @@ impl ThreadStore for LaravelStore {
             // A failed statement does not abort a MySQL transaction.
             Dialect::MySql => db::query!(
                 conn,
-                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at})"
+                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
+                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at}, {owner})"
             ),
         }
         .insert()
@@ -250,7 +254,7 @@ impl ThreadStore for LaravelStore {
         let id = id.as_str();
         db::query!(
             conn,
-            "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
+            "SELECT id, resource_id, title, metadata, created_at, owner FROM krusta_threads \
              WHERE id = {id}"
         )
         .use_write_connection()
@@ -283,7 +287,7 @@ impl ThreadStore for LaravelStore {
         let query = match &after {
             None => db::query!(
                 conn,
-                "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
+                "SELECT id, resource_id, title, metadata, created_at, owner FROM krusta_threads \
                  WHERE resource_id = {resource} \
                  ORDER BY created_at DESC, id ASC LIMIT {limit}"
             ),
@@ -291,7 +295,7 @@ impl ThreadStore for LaravelStore {
                 let created_at = created_at.as_millis();
                 db::query!(
                     conn,
-                    "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
+                    "SELECT id, resource_id, title, metadata, created_at, owner FROM krusta_threads \
                      WHERE resource_id = {resource} \
                        AND (created_at < {created_at} \
                             OR (created_at = {created_at} AND id > {id})) \
