@@ -157,3 +157,81 @@ async fn filters_treat_missing_fields_like_memory() {
     assert_eq!(ids, ["untagged"]);
     db.drop().await;
 }
+
+/// The conformance checks for tenants skip a store answering `unsupported`; this proves
+/// `PostgresVectorStore` keeps an index per tenant, so the checks of
+/// `vector_store_conforms` really run.
+#[tokio::test]
+async fn indexes_in_another_tenant_are_supported() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let acme = TenantId::try_from("acme").unwrap();
+    let query = VectorQuery {
+        vector: vec![1.0, 0.0],
+        top_k: 10,
+        filter: None,
+    };
+    store
+        .create_index(&acme, "docs", 2, DistanceMetric::Cosine)
+        .await
+        .unwrap();
+    store
+        .upsert(&acme, "docs", &[record("a", vec![1.0, 0.0])])
+        .await
+        .unwrap();
+    let matches = store.query(&acme, "docs", &query).await.unwrap();
+    assert_eq!(matches.len(), 1);
+    let err = store
+        .query(&TenantId::local(), "docs", &query)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), krusta_core::ErrorCode::NotFound);
+    db.drop().await;
+}
+
+/// Indexes and records written before tenants stay in `default` after the migration.
+#[tokio::test]
+async fn the_tenant_migration_keeps_existing_indexes_in_default() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let client = db.pool.get().await.unwrap();
+    client
+        .batch_execute(krusta_postgres::schema::VECTOR)
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO krusta_vector_indexes (name, dimensions, metric) \
+             VALUES ('docs', 2, 'cosine'); \
+             INSERT INTO krusta_vectors (index_name, id, embedding) \
+             VALUES ('docs', 'a', '[1,0]');",
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let store = store(&db).await;
+    let query = VectorQuery {
+        vector: vec![1.0, 0.0],
+        top_k: 10,
+        filter: None,
+    };
+    let matches = store
+        .query(&TenantId::local(), "docs", &query)
+        .await
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    // The same name in another tenant is another index.
+    store
+        .create_index(
+            &TenantId::try_from("acme").unwrap(),
+            "docs",
+            3,
+            DistanceMetric::Euclidean,
+        )
+        .await
+        .unwrap();
+    db.drop().await;
+}
