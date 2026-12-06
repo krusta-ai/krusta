@@ -58,9 +58,9 @@ match; a PR that needs a different shape changes this RFC first (AGENTS.md rule 
 |---|---|---|---|---|
 | `intake` | Read the issue, its comments, linked issues and `AGENTS.md`; classify (bug, feature, dependency update, docs); reject what is out of scope for the factory | `TaskSource`, `TaskKind` | `Forge` connector, agent with structured output | 1 (agent), 6 (Forge) |
 | `spec` | Write acceptance criteria, out-of-scope list and open questions | `Spec` | Agent + structured output, memory of past decisions (ADRs, RFCs, PRs) | 1, 5 (recall) |
-| `plan` | Write the data structures first (types, traits, errors) and the steps; list files to touch | `Plan` | Agent in a read-only `Workspace` (code index, LSP) | 1 (sandbox), 6 (LSP) |
+| `plan` | Write the data structures first (types, traits, errors) and the steps; list files to touch | `Plan` | Agent in a read-only `RepoWorkspace` (code index, LSP) | 1 (sandbox), 6 (LSP) |
 | gate `plan` | A person approves or rejects the plan | `Approval` | Workflow suspend/resume, human-in-the-loop | 4 |
-| `implement` | Edit files, run tests locally in the workspace, commit on the work branch | commits on a `WorkBranch` | Coding agent: `Workspace` tools (files, shell, git) inside a `Sandbox` | 1 (sandbox), 6 (coding agent) |
+| `implement` | Edit files, run tests locally in the workspace, commit on the work branch | commits on a `WorkBranch` | Coding agent: `RepoWorkspace` tools (files, shell, git) inside a `Sandbox` | 1 (sandbox), 6 (coding agent) |
 | `verify` | Run the repository's quality command and tests; turn the report into a `Verdict` | `Verification` | `Verifier` trait, `QualityReport` (same JSON as `cargo xtask quality --json`), evals as scorers | 1 (sandbox), 3 (evals) |
 | `review` | Open or update the pull request; a reviewer agent with a different prompt (and ideally a different model) reviews the diff against the spec and plan | `PullRequestRef`, `Review` | `Forge` connector, second agent, CI checks read back through `Forge` | 6 |
 | gate `merge` | A person approves the merge | `MergeAuthorization` | Workflow suspend/resume, `Forge::merge` | 4, 6 |
@@ -197,8 +197,9 @@ by the quality command), not the full log, to keep the agent's context small.
 
 | Crate | Holds | Phase |
 |---|---|---|
-| `krusta-core` | Wire types and records (`factory` module), `ProtectedAction`, `ToolRisk`, ids, the `Workspace`, `Forge` and `Verifier` traits (`connector` module), new `ErrorCode`s | Types now (this RFC); added to the code when first used |
-| `krusta-workspace` | `SandboxWorkspace` (a `Workspace` over any `Sandbox`: clone, files, exec, git), `LocalWorkspace` (git worktree on disk, for `krusta dev`) | 1 to 6 |
+| `krusta-core` | Wire types and records (`factory` module), `ProtectedAction`, `ToolRisk`, ids, the `RepoWorkspace`, `Forge` and `Verifier` traits (`connector` module), new `ErrorCode`s | Types now (this RFC); added to the code when first used |
+| `krusta-sandbox` | Already ships `krusta_sandbox::Workspace` (sandboxes per thread or run, with `execute_code`, `read_file`, `write_file`, `list_dir` and `search` tools). Adds `SandboxRepoWorkspace` (a `RepoWorkspace` over any `Sandbox`: clone, files, exec, git), reusing its path confinement and output caps | 1 (shipped) to 6 |
+| `krusta-cli` | `LocalRepoWorkspace` (git worktree on disk, for `krusta dev`) | 6 |
 | `krusta-agent` | `coding` module: coding-agent builder with workspace tools, goals | 6 |
 | `krusta-harness` | `AgentController` equivalent (sessions, modes, approvals, steering), `Goal` | 4 to 6 |
 | `krusta-github`, `krusta-gitlab` | `Forge` backends | 6 |
@@ -259,7 +260,7 @@ pub struct CommitSha(String);
 
 /// A path relative to the workspace root: `/`-separated, no leading `/`, no `..`
 /// segment, no NUL. The empty path is the root. Tools take `WorkspacePath`, so an agent
-/// cannot name a file outside the checkout (symlinks are handled by the `Workspace`
+/// cannot name a file outside the checkout (symlinks are handled by the `RepoWorkspace`
 /// contract).
 pub struct WorkspacePath(String);
 
@@ -859,14 +860,16 @@ pub struct ReviewComment {
 }
 ```
 
-### Workspace (`krusta_core::connector::workspace`)
+### RepoWorkspace (`krusta_core::connector::repo_workspace`)
 
-A workspace is a repository checkout the agent works in: files plus a shell plus git,
-usually inside a `Sandbox`.
+A repository workspace is a git checkout the agent works in: files plus a shell plus git,
+usually inside a `Sandbox`. It is named `RepoWorkspace`, not `Workspace`, because
+`krusta_sandbox::Workspace` already names the per-thread sandbox and file tools that
+ship today; `SandboxRepoWorkspace` builds on it rather than replacing it.
 
 ```rust
 /// What workspace to open.
-pub struct WorkspaceSpec {
+pub struct RepoWorkspaceSpec {
     pub repo: RepoSlug,
     /// Clone URL. The provider passes a read-only token scoped to `repo` through git's
     /// credential helper, never in the URL and never as a forge-write credential.
@@ -878,18 +881,18 @@ pub struct WorkspaceSpec {
     pub sandbox: SandboxSpec,
 }
 
-/// Opens workspaces (`SandboxWorkspace` over any `SandboxProvider`, `LocalWorkspace`
+/// Opens workspaces (`SandboxRepoWorkspace` over any `SandboxProvider`, `LocalRepoWorkspace`
 /// over a git worktree).
 #[async_trait]
-pub trait WorkspaceProvider: Send + Sync {
+pub trait RepoWorkspaceProvider: Send + Sync {
     /// Clones `repo` at `base` and checks out `branch`. Fails with `not_found` if the
     /// repository or base branch does not exist.
-    async fn open(&self, spec: &WorkspaceSpec) -> Result<Box<dyn Workspace>>;
+    async fn open(&self, spec: &RepoWorkspaceSpec) -> Result<Box<dyn RepoWorkspace>>;
 }
 
 /// A checkout an agent can read, edit, run commands in and commit to.
 ///
-/// # Contract (checked by `krusta_testkit::workspace`)
+/// # Contract (checked by `krusta_testkit::repo_workspace`)
 ///
 /// - Every path is a `WorkspacePath`, relative to the checkout root; there is no way to
 ///   name a file outside it. A path whose resolution goes through a symlink that points
@@ -902,7 +905,7 @@ pub trait WorkspaceProvider: Send + Sync {
 ///   commits since `base` for the engine, which checks and pushes them.
 /// - `close` destroys the sandbox and is idempotent.
 #[async_trait]
-pub trait Workspace: Send + Sync {
+pub trait RepoWorkspace: Send + Sync {
     fn id(&self) -> &WorkspaceId;
     fn branch(&self) -> &WorkBranch;
     async fn read_file(&self, path: &WorkspacePath) -> Result<Option<Vec<u8>>>;
@@ -1019,7 +1022,7 @@ transport is out of scope here.
 /// Runs verification in a workspace.
 #[async_trait]
 pub trait Verifier: Send + Sync {
-    async fn verify(&self, workspace: &dyn Workspace, task: &FactoryTask) -> Result<Verification>;
+    async fn verify(&self, workspace: &dyn RepoWorkspace, task: &FactoryTask) -> Result<Verification>;
 }
 
 /// The default: runs `VerifyConfig::command`, parses `QualityReport`, adds eval scores.
@@ -1048,7 +1051,7 @@ pub enum StageOutcome {
 /// Everything a stage needs. Built by the engine for each stage.
 pub struct StageContext<'a> {
     pub task: &'a mut FactoryTask,
-    pub workspace: Option<&'a dyn Workspace>,
+    pub workspace: Option<&'a dyn RepoWorkspace>,
     pub forge: &'a dyn Forge,
     pub policy: &'a Policy,
     pub models: &'a ModelRouter,
@@ -1113,7 +1116,7 @@ about what an agent may do, which callers need to tell apart in the UI.
 
 | Building block | What it does | Krusta | Crate | Phase |
 |---|---|---|---|---|
-| Workspace | Filesystem, shell and git given to an agent | `Workspace` / `WorkspaceProvider` traits; `SandboxWorkspace` (any `Sandbox`), `LocalWorkspace` (git worktree). A local workspace still runs commands through `Policy` | `krusta-core` (traits), `krusta-workspace` | 1 (Sandbox) to 6 |
+| Workspace | Filesystem, shell and git given to an agent | Today: `krusta_sandbox::Workspace` and its file and code tools. For the factory: `RepoWorkspace` / `RepoWorkspaceProvider` traits; `SandboxRepoWorkspace` (any `Sandbox`), `LocalRepoWorkspace` (git worktree). A local workspace still runs commands through `Policy` | `krusta-core` (traits), `krusta-sandbox`, `krusta-cli` | 1 (shipped) to 6 |
 | Coding agent | Agent with workspace tools, task tracking, retries and an optional goal | `krusta_agent::coding::CodingAgent::builder(model)` adds workspace tools (`read_file`, `write_file`, `list`, `exec`, `diff`, `commit`) each with a `ToolRisk`, plus task tracking and default retry policies. Plain builder output: everything it adds can be done by hand | `krusta-agent` | 6 |
 | Agent controller | Sessions around a shared agent runtime with modes, state, approvals, steering, queueing and stop | `krusta_harness::Controller`: sessions keyed by `ThreadId`, `Mode` (for example `plan` read-only vs `build`), approvals through `Approval` + `GateKind::ToolCall`, steering through signals, `cancel` | `krusta-harness` | 4 to 6 |
 | Goals | Keep working on a thread-scoped objective until done or out of budget | `krusta_harness::Goal { objective, judge: Box<dyn GoalJudge>, budget: Budget }`. In the factory the judge is **not** a model: the `verify` stage's `QualityReport::passes` is the judge for `implement` | `krusta-harness` | 4 to 6 |
@@ -1125,7 +1128,7 @@ about what an agent may do, which callers need to tell apart in the UI.
 ```rust
 let factory = Factory::builder()
     .forge(GithubForge::from_env()?)
-    .workspaces(SandboxWorkspace::new(DaytonaProvider::from_env()?))
+    .workspaces(SandboxRepoWorkspace::new(DaytonaProvider::from_env()?))
     .store(store.clone())
     .policy(Policy::default())               // auto-approves `sandboxed`, never `protected`
     .verifier(QualityVerifier::default())   // cargo xtask quality --json
@@ -1146,16 +1149,17 @@ let task = factory
 
 ## What Phase 1 should anticipate
 
-None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
+None of this needs factory code in Phase 1. It needs Phase 1 not to close doors. The
+"Today" column says where the code stands.
 
-| Phase 1 area | Ask |
-|---|---|
-| Agent and tools | `ToolSpec` gets an additive `risk: ToolRisk` field (Phase 1 can default it and ignore it). The tool loop should have one place where a call is checked before it runs, so `Policy` and approvals plug in there and suspend the run with `RunEvent::Suspended` instead of failing. Enforce a per-run token limit (`max_tokens`) and stop with `budget_exceeded` once the code exists. |
-| Sandbox (Daytona) | Keep `SandboxSpec` additive: Phase 6 adds optional `resources` (cpu, memory, disk), `network` (allowed hosts) and `auto_stop_ms`. `exec` must keep env, cwd and timeout working, because `SandboxWorkspace` runs `git` and the quality command through it. Make sure a sandbox can `git clone` over HTTPS with a read-only token given through a credential helper, not in the URL. |
-| Store and runs | `RunTarget` is `#[non_exhaustive]`; Phase 4 adds `Workflow`, and the factory runs as a workflow. Keep checkpoints opaque JSON so a whole `FactoryTask` fits in one. |
-| Server | `POST /v1/runs/{id}/resume` takes `{"payload": <any JSON>}`; the approval flow sends its decision there. Keep the event log and SSE generic over the event type (`RunEvent` now, `FactoryEvent` later). The routes `/v1/factory/...` and `/v1/approvals/{id}` are defined by this RFC but enter `spec/openapi/v1.yaml` only with their implementation, because every route in the spec must be served and contract-tested. |
-| CLI | Reserve the `krusta factory` subcommand name. |
-| Studio | Render unknown event types without failing (they will include factory events) and plan a place for suspended runs waiting for approval. |
+| Phase 1 area | Ask | Today |
+|---|---|---|
+| Agent and tools | `ToolSpec` gets an additive `risk: ToolRisk` field (Phase 1 can default it and ignore it). The tool loop should have one place where a call is checked before it runs, so `Policy` and approvals plug in there and suspend the run with `RunEvent::Suspended` instead of failing. Enforce a per-run token limit (`max_tokens`) and stop with `budget_exceeded` once the code exists. | The single check exists (`CallDecision` in `krusta-agent`, RFC 0004); `RunEvent::Suspended` is on the wire. `ToolSpec::risk`, the token limit and the two error codes are not in the code yet. |
+| Sandbox (Daytona) | Keep `SandboxSpec` additive: Phase 6 adds optional `resources` (cpu, memory, disk), `network` (allowed hosts) and `auto_stop_ms`. `exec` must keep env, cwd and timeout working, because `SandboxRepoWorkspace` runs `git` and the quality command through it. Make sure a sandbox can `git clone` over HTTPS with a read-only token given through a credential helper, not in the URL. | `SandboxSpec` has `image` and `env` and is not `#[non_exhaustive]`, so a new field breaks Rust callers that build it with a struct literal (semver-checked) while staying additive on the wire; mark it `#[non_exhaustive]` before the Phase 6 fields land. `ExecRequest` keeps `command`, `cwd` and `timeout`. |
+| Store and runs | `RunTarget` is `#[non_exhaustive]`; Phase 4 adds `Workflow`, and the factory runs as a workflow. Keep checkpoints opaque JSON so a whole `FactoryTask` fits in one. | Holds: `RunTarget` is `#[non_exhaustive]`, `RunStore::put_checkpoint` stores opaque checkpoints. |
+| Server | `POST /v1/runs/{id}/resume` takes `{"payload": <any JSON>}`; the approval flow sends its decision there. Keep the event log and SSE generic over the event type (`RunEvent` now, `FactoryEvent` later). The routes `/v1/factory/...` and `/v1/approvals/{id}` are defined by this RFC but enter `spec/openapi/v1.yaml` only with their implementation, because every route in the spec must be served and contract-tested. | `POST /v1/runs/{run_id}/resume` is in `spec/openapi/v1.yaml` with `ResumeRunRequest { payload }`. |
+| CLI | Reserve the `krusta factory` subcommand name. | Done: `krusta factory` returns `unsupported`. |
+| Studio | Render unknown event types without failing (they will include factory events) and plan a place for suspended runs waiting for approval. | Studio has an approvals view for suspended runs. |
 
 ## Alternatives considered
 
@@ -1174,7 +1178,7 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
 - **Put the factory types in `krusta-factory` only.** Rejected for the records, events and
   `ProtectedAction`: they cross process boundaries (API, Studio, other runtimes, Go clients), so
   they are wire types and live in `krusta-core` (RFC 0001). The engine stays out of core.
-- **Run commands directly on the host by default.** Rejected for the factory: the factory always uses a sandbox. `LocalWorkspace` exists for
+- **Run commands directly on the host by default.** Rejected for the factory: the factory always uses a sandbox. `LocalRepoWorkspace` exists for
   `krusta dev` and still goes through `Policy`.
 
 ## Open questions
@@ -1190,9 +1194,14 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
 - **Transactions.** Updating a `FactoryTask` and appending a checkpoint should be atomic;
   this is the same question RFC 0003 leaves open for `ThreadStore` + `RunStore`.
 - **Who can approve.** "A person with write access" is checked against the forge. Does
-  Krusta keep its own RBAC and how do the two combine?
+  Krusta keep its own RBAC and how do the two combine? Leaning: the forge check is always
+  required; a Krusta role, if one comes, can only narrow it, never replace it.
+- **Owner scope of tasks and approvals.** Runs and threads carry an `Owner` (user and
+  tenant, RFC 0006). `FactoryTask` and `Approval` will follow the same owner scope and any
+  later storage scoping; the fields are additive and are left out of this RFC until that
+  scoping is decided.
 - **Path checks on `Sandbox`.** `ExecRequest::cwd` is a plain `String` today. Should
-  `Sandbox` also get a validated path type, or is `WorkspacePath` at the `Workspace` level
+  `Sandbox` also get a validated path type, or is `WorkspacePath` at the `RepoWorkspace` level
   enough?
 - **Scope of a `change_ci_or_policy` approval.** It is pinned to the head commit it was
   given for; a later push with a different `ChangeSummary` asks again. Should an unchanged
