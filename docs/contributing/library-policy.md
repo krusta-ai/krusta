@@ -93,10 +93,17 @@ traces) is specified in [`spec/`](../../spec), generated from the Rust types in
 The MSRV is declared in the workspace `Cargo.toml` (`rust-version`) and in `clippy.toml`,
 and tested in CI. Raising it is a minor-version change, needs a reason (a language or
 library feature we use), and updates every place that names it: the workspace
-`Cargo.toml`, `clippy.toml`, the MSRV job in `.github/workflows/ci.yml`, the README,
-`CONTRIBUTING.md` and RFC 0002. A crate behind an optional feature may declare a higher
-`rust-version` when a dependency requires it (today `krusta-model-rig`, because of
-`rig-core`, and `krusta-laravel`, because of `laravel-rust`); the MSRV job then leaves that crate out and says why.
+`Cargo.toml`, `clippy.toml`, the README, `CONTRIBUTING.md` and RFC 0002. A crate behind an
+optional feature may declare a higher `rust-version` when a dependency requires it (today
+`krusta-model-rig`, because of `rig-core`, and `krusta-laravel`, because of
+`laravel-rust`), with a comment that says why.
+
+`cargo xtask msrv` checks every package with the version it declares, and the MSRV job in
+`.github/workflows/ci.yml` runs it on every pull request. It reads `rust-version` from
+`cargo metadata`, so new crates and features need no list to be updated. Each feature is
+built with the highest version among its package and the workspace crates it turns on (the
+`rig` feature of `krusta` with 1.97.1, for example). `--install` makes `rustup` install the
+missing toolchains.
 
 ## Cargo features
 
