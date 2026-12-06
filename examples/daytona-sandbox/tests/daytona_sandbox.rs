@@ -5,6 +5,7 @@
 
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,9 @@ use krusta::sandbox::{Lifecycle, Workspace};
 use krusta::serde_json::{Value, json};
 use krusta::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_example_common::{Scripted, tool_results};
-use krusta_example_daytona_sandbox::{Approver, coder, decide_from_answer, run_task, workspace};
+use krusta_example_daytona_sandbox::{
+    AnswerLines, Approver, coder, decide_from_answer, run_task, workspace,
+};
 
 /// Creates [`Local`] sandboxes and counts how many were created and are alive.
 #[derive(Default)]
@@ -426,4 +429,51 @@ async fn an_unanswered_prompt_declines_the_calls_after_the_time_limit() {
     assert!(!no.unwrap().approved);
     let failed = decide_from_answer(async { Err(Error::cancelled("stdin closed")) }, limit).await;
     assert_eq!(failed.unwrap_err().code(), ErrorCode::Cancelled);
+}
+
+#[tokio::test]
+async fn a_line_typed_before_the_prompt_answers_it() {
+    let answers = AnswerLines::spawn(std::io::Cursor::new("y\n"));
+    // Let the reader take the line before the prompt.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let yes = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(yes.approved);
+    // End of input: no one is left to approve.
+    let eof = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(!eof.approved);
+}
+
+#[tokio::test]
+async fn a_late_answer_does_not_answer_the_next_prompt() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let answers = AnswerLines::spawn(std::io::BufReader::new(reader));
+    let silent = answers.decide(Duration::from_millis(50)).await.unwrap();
+    assert!(!silent.approved);
+
+    // The answer to the prompt that timed out arrives before the next prompt.
+    writeln!(writer, "y").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = answers.decide(Duration::from_millis(200)).await.unwrap();
+    assert!(!next.approved, "the late `y` answered the next prompt");
+    assert!(next.reason.unwrap().contains("no answer"));
+
+    // An answer typed while a prompt waits still counts.
+    let typing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        writeln!(writer, "y").unwrap();
+        writer
+    });
+    let yes = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(yes.approved);
+    drop(typing.join().unwrap());
+}
+
+#[tokio::test]
+async fn prompts_after_a_read_error_are_declined() {
+    let answers = AnswerLines::spawn(std::io::Cursor::new(vec![0xff, b'\n', b'y', b'\n']));
+    let err = answers.decide(Duration::from_secs(5)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let next = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(!next.approved);
+    assert!(next.reason.unwrap().contains("cannot be read"));
 }

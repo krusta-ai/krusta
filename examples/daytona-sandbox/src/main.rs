@@ -21,9 +21,8 @@ use krusta::prelude::*;
 use krusta::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_example_common::model_from_env;
 use krusta_example_daytona_sandbox::{
-    ANSWER_TIME_LIMIT, Approver, coder, decide_from_answer, run_task, workspace,
+    ANSWER_TIME_LIMIT, AnswerLines, Approver, coder, run_task, workspace,
 };
-use tokio::sync::{Mutex, mpsc};
 
 const SAMPLE: &str = "What is the sum of the prime numbers below 1000?";
 
@@ -31,39 +30,14 @@ const SAMPLE: &str = "What is the sum of the prime numbers below 1000?";
 /// comes within [`ANSWER_TIME_LIMIT`].
 #[derive(Debug)]
 struct Terminal {
-    /// Lines read from stdin by a thread of their own; see [`Terminal::new`].
-    lines: Mutex<mpsc::UnboundedReceiver<std::io::Result<String>>>,
-}
-
-impl Terminal {
-    /// Reads stdin on a plain thread, not `spawn_blocking`: a read still waiting after the
-    /// time limit would keep the runtime, and so the program, from exiting.
-    fn new() -> Self {
-        let (sender, lines) = mpsc::unbounded_channel();
-        std::thread::spawn(move || {
-            loop {
-                let mut line = String::new();
-                let read = std::io::stdin().read_line(&mut line);
-                // Stop at end of input, on an error, or once nobody listens.
-                let last = !matches!(read, Ok(n) if n > 0);
-                if sender.send(read.map(|_| line)).is_err() || last {
-                    return;
-                }
-            }
-        });
-        Self {
-            lines: Mutex::new(lines),
-        }
-    }
+    /// The lines typed on stdin.
+    answers: AnswerLines,
 }
 
 #[async_trait]
 impl Approver for Terminal {
     #[expect(clippy::print_stdout, reason = "an example asks on the terminal")]
     async fn decide(&self, request: &ToolApprovalRequest) -> Result<ToolApprovalResponse> {
-        let mut lines = self.lines.lock().await;
-        // A line typed after an earlier prompt timed out does not answer this one.
-        while matches!(lines.try_recv(), Ok(Ok(_))) {}
         for call in &request.calls {
             let language = call.arguments["language"].as_str().unwrap_or("?");
             let code = call.arguments["code"].as_str().unwrap_or_default();
@@ -76,23 +50,7 @@ impl Approver for Terminal {
             "approve> Run it? [y/N] (declined after {} minutes without an answer)",
             ANSWER_TIME_LIMIT.as_secs() / 60
         );
-        let answer = async {
-            match lines.recv().await {
-                // End of input: no one is there to approve.
-                None => Ok(String::new()),
-                Some(read) => read.map_err(|err| {
-                    // Text that is not UTF-8 is the person's input; any other failure means
-                    // no one can answer, so the run is cancelled rather than approved.
-                    let code = if err.kind() == std::io::ErrorKind::InvalidData {
-                        ErrorCode::InvalidInput
-                    } else {
-                        ErrorCode::Cancelled
-                    };
-                    Error::new(code, "cannot read the answer from stdin").with_source(err)
-                }),
-            }
-        };
-        decide_from_answer(answer, ANSWER_TIME_LIMIT).await
+        self.answers.decide(ANSWER_TIME_LIMIT).await
     }
 }
 
@@ -110,7 +68,15 @@ async fn main() -> Result<()> {
     let agent = coder(model_from_env()?, &workspace)?;
 
     println!("task> {task}");
-    let result = run_task(&agent, &workspace, Arc::new(Terminal::new()), &task).await;
+    let result = run_task(
+        &agent,
+        &workspace,
+        Arc::new(Terminal {
+            answers: AnswerLines::spawn(std::io::BufReader::new(std::io::stdin())),
+        }),
+        &task,
+    )
+    .await;
     // Destroy any sandbox left behind; the task's error wins.
     let shutdown = workspace.shutdown().await;
     let output = result?;
