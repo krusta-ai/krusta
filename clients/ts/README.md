@@ -101,11 +101,18 @@ npm run generate         # regenerate src/generated/v1.ts from ../../spec/openap
 npm run check-generated  # fail if src/generated/v1.ts is stale (CI)
 npm run build            # tsc -> dist/
 npm test                 # typecheck + unit tests (mocked fetch)
-KRUSTA_E2E_URL=http://localhost:4111 KRUSTA_E2E_TOKEN=... KRUSTA_E2E_AGENT=echo npm test
+npm run test:e2e         # end-to-end and contract tests against the dev server (needs cargo)
 ```
 
-The end-to-end tests (`test/e2e.test.ts`) run only when `KRUSTA_E2E_URL` is set.
-`KRUSTA_E2E_AGENT` defaults to the first listed agent.
+`npm run test:e2e` starts `cargo run -p krusta-server --example dev_server` (agent `echo`,
+token `dev-token`, one preloaded trace), runs `test/e2e/` against it and stops it. To use a
+server you started yourself, set `KRUSTA_E2E_URL` (and `KRUSTA_E2E_TOKEN`, default
+`dev-token`); it must be the dev server, since the tests rely on its agent and trace.
+
+`test/e2e/contract.test.ts` calls every operation of `spec/openapi/v1.yaml` through this
+client and validates every response (status, headers, JSON body, each SSE event) against
+the spec and `spec/schemas/` with Ajv (JSON Schema 2020-12). It fails when an operation is
+never answered with 2xx, or a protected one never with 401.
 
 `src/generated/v1.ts` is generated: never edit it. `scripts/generate.mjs` drops the JSON
 Schema `$defs` keyword, which `openapi-typescript` would otherwise emit as a required

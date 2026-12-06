@@ -1,5 +1,5 @@
-# TypeScript packages of the repository. `ui` is the Studio/Observe SPA embedded in the
-# binary by crates/krusta-studio; `clients/ts` is the generated API client.
+# TypeScript packages of the repository built with pnpm. `ui` is the Studio/Observe SPA
+# embedded in the binary by crates/krusta-studio. `clients/ts` (the API client) is not a
+# member: it is published on its own and uses npm (clients/ts/package-lock.json).
 packages:
   - ui
-  - clients/*

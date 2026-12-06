@@ -344,9 +344,9 @@ export interface components {
          * @description A message sent by a client. The server assigns `id` and `created_at`.
          *
          *     Only the `user` role is accepted: letting callers send `system`, `assistant` or `tool`
-         *     messages would let them inject instructions or fake tool results. Parts of type
-         *     `unknown` are rejected too: their content was lost when an older reader parsed them, so
-         *     they must never be stored.
+         *     messages would let them inject instructions or fake tool results. For the same reason
+         *     only `text` and `image` parts are accepted; `unknown` parts are rejected too, because
+         *     their content was lost when an older reader parsed them.
          */
         InputMessage: {
             /** @description Ordered parts. */

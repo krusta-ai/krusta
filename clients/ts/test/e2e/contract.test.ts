@@ -1,0 +1,349 @@
+/// <reference types="vite/client" />
+/**
+ * Contract tests: every operation of `spec/openapi/v1.yaml` is called through this client
+ * against the dev server, and every response (status, headers, JSON body, each SSE event)
+ * is validated against the spec and the JSON Schemas in `spec/schemas/`.
+ *
+ * Every request goes through a recording `fetch`, so validation does not depend on what a
+ * test chooses to check. The last test fails if an operation was never answered with 2xx,
+ * or if a protected one was never answered with 401.
+ */
+import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import specText from "../../../../spec/openapi/v1.yaml?raw";
+import { KrustaError, parseSse } from "../../src/index.js";
+import { client } from "./context.js";
+
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+type JsonObject = { [key: string]: Json };
+
+const schemaFiles = import.meta.glob<JsonObject>("../../../../spec/schemas/*.json", {
+  eager: true,
+  import: "default",
+});
+const spec = parse(specText) as JsonObject;
+
+// ---------------------------------------------------------------------------------------
+// Schemas
+
+const SCHEMA_BASE = "https://krusta.ai/spec/v1/schemas/";
+const COMPONENTS_ID = "urn:krusta:openapi:components";
+const METHODS = ["get", "put", "post", "delete", "patch", "head", "options"] as const;
+
+const ajv = new Ajv2020({ allErrors: true, strict: true });
+// Numeric formats emitted by schemars.
+const integerFormat = (min: number, max: number) => ({
+  type: "number" as const,
+  validate: (n: number) => Number.isInteger(n) && n >= min && n <= max,
+});
+ajv.addFormat("int64", integerFormat(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER));
+ajv.addFormat("uint64", integerFormat(0, Number.MAX_SAFE_INTEGER));
+ajv.addFormat("uint32", integerFormat(0, 2 ** 32 - 1));
+
+for (const [path, schema] of Object.entries(schemaFiles)) {
+  const file = path.split("/").at(-1)!;
+  if (schema.$id !== `${SCHEMA_BASE}${file}`) throw new Error(`${file}: unexpected $id ${String(schema.$id)}`);
+  ajv.addSchema(schema);
+}
+
+/** Rewrites the spec's relative `$ref`s to ids Ajv knows. */
+function rewriteRefs(value: Json): Json {
+  if (Array.isArray(value)) return value.map(rewriteRefs);
+  if (value === null || typeof value !== "object") return value;
+  const out: JsonObject = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (key === "$ref" && typeof v === "string") {
+      if (v.startsWith("../schemas/")) out[key] = SCHEMA_BASE + v.slice("../schemas/".length);
+      else if (v.startsWith("#/components/schemas/"))
+        out[key] = `${COMPONENTS_ID}#/$defs/${v.slice("#/components/schemas/".length)}`;
+      else throw new Error(`unsupported $ref ${v}`);
+    } else {
+      out[key] = rewriteRefs(v);
+    }
+  }
+  return out;
+}
+
+const components = spec.components as JsonObject;
+ajv.addSchema({ $id: COMPONENTS_ID, $defs: rewriteRefs(components.schemas!) as JsonObject });
+
+const compiled = new Map<string, ValidateFunction>();
+function validator(schema: Json): ValidateFunction {
+  const key = JSON.stringify(schema);
+  let validate = compiled.get(key);
+  if (!validate) {
+    validate = ajv.compile(rewriteRefs(schema) as JsonObject);
+    compiled.set(key, validate);
+  }
+  return validate;
+}
+
+/** Follows a local `$ref` such as `#/components/responses/Error`. */
+function deref(value: Json): JsonObject {
+  let current = value as JsonObject;
+  while (typeof current.$ref === "string") {
+    const ref: string = current.$ref;
+    if (!ref.startsWith("#/")) throw new Error(`unsupported $ref ${ref}`);
+    current = ref
+      .slice(2)
+      .split("/")
+      .reduce<JsonObject>((node, part) => node[part] as JsonObject, spec);
+    if (current === undefined) throw new Error(`dangling $ref ${ref}`);
+  }
+  return current;
+}
+
+// ---------------------------------------------------------------------------------------
+// Operations of the spec
+
+interface Operation {
+  /** For example `GET /v1/runs/{run_id}`. */
+  key: string;
+  method: string;
+  pattern: RegExp;
+  responses: JsonObject;
+  /** Needs a bearer token (no `security: []` override). */
+  protected: boolean;
+}
+
+const operations: Operation[] = Object.entries(spec.paths as JsonObject).flatMap(([path, item]) =>
+  METHODS.filter((m) => (item as JsonObject)[m] !== undefined).map((method) => {
+    const op = (item as JsonObject)[method] as JsonObject;
+    const security = (op.security ?? spec.security) as Json[];
+    return {
+      key: `${method.toUpperCase()} ${path}`,
+      method: method.toUpperCase(),
+      pattern: new RegExp(`^${path.replace(/\{[^}]+\}/g, "[^/]+")}$`),
+      responses: op.responses as JsonObject,
+      protected: security.length > 0,
+    };
+  }),
+);
+
+function operationOf(method: string, pathname: string): Operation | undefined {
+  return operations.find((op) => op.method === method && op.pattern.test(pathname));
+}
+
+// ---------------------------------------------------------------------------------------
+// Recording fetch
+
+/** Status codes seen per operation key. */
+const seen = new Map<string, Set<number>>();
+/** Validation problems, as `METHOD path status: message`. */
+const problems: string[] = [];
+/** Validations still reading a body (SSE streams end with the run). */
+const pending: Promise<void>[] = [];
+
+function schemaErrors(validate: ValidateFunction): string {
+  return ajv.errorsText(validate.errors, { separator: "; " });
+}
+
+/** Checks one response against the operation's spec; returns problems. */
+async function check(op: Operation, response: Response): Promise<string[]> {
+  const out: string[] = [];
+  const declared = op.responses[String(response.status)] ?? op.responses.default;
+  if (declared === undefined) return [`status ${response.status} is not in the spec`];
+  const spec = deref(declared);
+
+  for (const [name, header] of Object.entries((spec.headers ?? {}) as JsonObject)) {
+    const schema = (header as JsonObject).schema as JsonObject;
+    const value = response.headers.get(name);
+    if (value === null) {
+      if (schema.const !== undefined) out.push(`missing header ${name}`);
+    } else if (!validator(schema)(value)) {
+      out.push(`header ${name}=${value}: ${schemaErrors(validator(schema))}`);
+    }
+  }
+
+  const content = spec.content as JsonObject | undefined;
+  if (content === undefined) {
+    const text = await response.text();
+    if (text !== "") out.push(`expected no body, got ${text.slice(0, 200)}`);
+    return out;
+  }
+  const mediaType = (response.headers.get("content-type") ?? "").split(";")[0]!.trim();
+  const media = content[mediaType] as JsonObject | undefined;
+  if (media === undefined) return [...out, `content type ${mediaType} is not in the spec`];
+  const validate = validator(media.schema!);
+
+  if (mediaType === "text/event-stream") {
+    let events = 0;
+    for await (const message of parseSse(response.body!)) {
+      const data = JSON.parse(message.data) as JsonObject;
+      events += 1;
+      if (!validate(data)) out.push(`event ${message.data}: ${schemaErrors(validate)}`);
+      if (message.id !== String(data.seq)) out.push(`SSE id ${message.id} != seq ${String(data.seq)}`);
+      if (message.event !== data.type) out.push(`SSE event ${message.event} != type ${String(data.type)}`);
+    }
+    if (events === 0) out.push("empty event stream");
+  } else {
+    const body = (await response.json()) as Json;
+    if (!validate(body)) out.push(`body ${JSON.stringify(body).slice(0, 500)}: ${schemaErrors(validate)}`);
+  }
+  return out;
+}
+
+const recordingFetch: typeof globalThis.fetch = async (input, init) => {
+  const request = input instanceof Request ? input : new Request(input, init);
+  const response = await globalThis.fetch(request);
+  const { pathname } = new URL(request.url);
+  const op = operationOf(request.method, pathname);
+  if (op === undefined) {
+    problems.push(`${request.method} ${pathname}: no operation in the spec`);
+    return response;
+  }
+  if (!seen.has(op.key)) seen.set(op.key, new Set());
+  seen.get(op.key)!.add(response.status);
+  const copy = response.clone();
+  pending.push(
+    check(op, copy).then(
+      (found) => {
+        problems.push(...found.map((p) => `${op.key} ${response.status}: ${p}`));
+      },
+      (error: unknown) => {
+        problems.push(`${op.key} ${response.status}: ${String(error)}`);
+      },
+    ),
+  );
+  return response;
+};
+
+// ---------------------------------------------------------------------------------------
+// Tests
+
+const krusta = client({ fetch: recordingFetch });
+const anonymous = client({ fetch: recordingFetch, token: undefined });
+const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const resourceId = `contract-resource-${unique}`;
+const threadId = `contract-thread-${unique}`;
+const input = (text: string) => ({
+  thread_id: threadId,
+  resource_id: resourceId,
+  messages: [{ role: "user" as const, content: [{ type: "text" as const, text }] }],
+});
+
+async function rejects(promise: Promise<unknown>, status: number, code: string): Promise<void> {
+  const error = await promise.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(KrustaError);
+  expect((error as KrustaError).status).toBe(status);
+  expect((error as KrustaError).code).toBe(code);
+}
+
+async function drain<T>(events: AsyncIterable<T>): Promise<T[]> {
+  const out: T[] = [];
+  for await (const event of events) out.push(event);
+  return out;
+}
+
+describe("contract: spec/openapi/v1.yaml against the dev server", () => {
+  let completedRun = "";
+
+  it("health is public", async () => {
+    expect((await anonymous.health()).status).toBe("ok");
+  });
+
+  it("agents", async () => {
+    expect((await krusta.listAgents()).map((a) => a.id)).toContain("echo");
+  });
+
+  it("runs: create (JSON and SSE), get, replay events", async () => {
+    const result = await krusta.createRun("echo", input("first"));
+    expect(result.run.status).toBe("completed");
+    completedRun = result.run.id;
+
+    const events = await drain(krusta.streamRun("echo", input("second")));
+    expect(events.at(-1)?.type).toBe("run_finished");
+
+    expect((await krusta.getRun(completedRun)).id).toBe(completedRun);
+    const replay = await drain(krusta.streamRunEvents(completedRun));
+    expect(replay.map((e) => e.seq)).toEqual(replay.map((_, i) => i));
+  });
+
+  it("runs: suspend, resume", async () => {
+    const result = await krusta.createRun("echo", input("suspend"));
+    expect(result.run.status).toBe("suspended");
+    const resumed = await krusta.raw.POST("/v1/runs/{run_id}/resume", {
+      params: { path: { run_id: result.run.id } },
+      body: { payload: { approved: true } },
+    });
+    expect(resumed.response.status).toBe(202);
+    // From the start, the stream ends at `suspended`; resuming after it continues the run.
+    const upToSuspend = await drain(krusta.streamRunEvents(result.run.id));
+    const suspended = upToSuspend.at(-1)!;
+    expect(suspended.type).toBe("suspended");
+    const rest = await drain(krusta.streamRunEvents(result.run.id, { lastEventId: suspended.seq }));
+    expect(rest[0]?.seq).toBe(suspended.seq + 1);
+    expect(rest.at(-1)?.type).toBe("run_finished");
+  });
+
+  it("runs: cancel", async () => {
+    const result = await krusta.createRun("echo", input("suspend"));
+    const cancelled = await krusta.cancelRun(result.run.id);
+    expect(cancelled.status).toBe("cancelled");
+  });
+
+  it("threads and messages", async () => {
+    const threads = await krusta.listThreads(resourceId);
+    expect(threads.items.map((t) => t.id)).toEqual([threadId]);
+    expect((await krusta.getThread(threadId)).resource_id).toBe(resourceId);
+
+    const first = await krusta.listMessages(threadId, { limit: 1 });
+    expect(first.items).toHaveLength(1);
+    expect(first.next_cursor).toBeDefined();
+    const all = await krusta.listMessages(threadId);
+    expect(all.items.length).toBeGreaterThan(4);
+
+    await krusta.deleteThread(threadId);
+    await rejects(krusta.getThread(threadId), 404, "not_found");
+  });
+
+  it("traces", async () => {
+    const traces = await krusta.listTraces({ agentId: "echo", limit: 10 });
+    expect(traces.items.length).toBeGreaterThan(0);
+    const traceId = traces.items[0]!.trace_id;
+    const detail = await krusta.getTrace(traceId);
+    expect(detail.spans.length).toBeGreaterThan(0);
+  });
+
+  it("errors use the Error response of each route family", async () => {
+    await rejects(krusta.createRun("no-such-agent", input("x")), 404, "not_found");
+    await rejects(krusta.getRun("no-such-run"), 404, "not_found");
+    await rejects(krusta.resumeRun(completedRun, { payload: {} }), 409, "conflict");
+    await rejects(krusta.listThreads(resourceId, { limit: 0 }), 400, "invalid_input");
+    await rejects(krusta.listMessages("no-such-thread"), 404, "not_found");
+    await rejects(krusta.getTrace("0".repeat(32)), 404, "not_found");
+  });
+
+  it("protected operations answer 401 without a token", async () => {
+    const run = "no-such-run";
+    const calls: (() => Promise<unknown>)[] = [
+      () => anonymous.listAgents(),
+      () => anonymous.createRun("echo", input("x")),
+      () => anonymous.getRun(run),
+      () => drain(anonymous.streamRunEvents(run)),
+      () => anonymous.resumeRun(run, {}),
+      () => anonymous.cancelRun(run),
+      () => anonymous.listThreads(resourceId),
+      () => anonymous.getThread(threadId),
+      () => anonymous.deleteThread(threadId),
+      () => anonymous.listMessages(threadId),
+      () => anonymous.listTraces(),
+      () => anonymous.getTrace("0".repeat(32)),
+    ];
+    for (const call of calls) await rejects(call(), 401, "unauthorized");
+  });
+
+  it("every operation was exercised and every response matched the spec", async () => {
+    await Promise.all(pending);
+    expect(problems).toEqual([]);
+    const statuses = (op: Operation) => [...(seen.get(op.key) ?? [])];
+    const without2xx = operations.filter((op) => !statuses(op).some((s) => s >= 200 && s < 300));
+    expect(without2xx.map((op) => op.key)).toEqual([]);
+    const without401 = operations.filter((op) => op.protected && !statuses(op).includes(401));
+    expect(without401.map((op) => op.key)).toEqual([]);
+  });
+});
