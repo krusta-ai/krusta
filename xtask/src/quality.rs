@@ -214,7 +214,7 @@ fn run_check(check: &Check, root: &std::path::Path, strict: bool) -> CheckResult
 /// How to install a required tool.
 fn install_hint(tool: &str) -> String {
     match tool {
-        "pnpm" => "install Node.js 22+ and run `corepack enable`".to_owned(),
+        "pnpm" => "install Node.js 22.12+ and run `corepack enable`".to_owned(),
         _ => format!("cargo install {tool} --locked"),
     }
 }

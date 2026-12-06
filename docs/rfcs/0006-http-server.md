@@ -272,7 +272,7 @@ PR that adds it (AGENTS.md rule 5):
 | `tokio` (`net`, `signal`), `futures-util` | `krusta-server` | Already used; `net` and `signal` features for binding and graceful shutdown. |
 | `sha2` (already a workspace dependency) | `krusta-server` | Fixed-length digests for the constant-time token compare. No `subtle`: the compare is a short hand-written fold. |
 | `reqwest` (already a workspace dependency) | `krusta-client` | HTTP client with rustls and streaming bodies for SSE. |
-| `@redocly/cli` (npm, dev only) | root `package.json` | Lints `spec/openapi/v1.yaml` in `cargo xtask quality` (check `openapi`, rules in `redocly.yaml`). It resolves the external `$ref`s to `spec/schemas/` that the TypeScript generator also reads; there is no maintained OpenAPI 3.1 linter in Rust. Telemetry is turned off by the check. |
+| `@redocly/cli` (npm, dev only) | root `package.json` | Lints `spec/openapi/v1.yaml` in `cargo xtask quality` (check `openapi`, rules in `redocly.yaml`). It resolves the external `$ref`s to `spec/schemas/` that the TypeScript generator also reads; there is no maintained OpenAPI 3.1 linter in Rust. Telemetry is turned off in `redocly.yaml`. |
 | `openapi-typescript`, `openapi-fetch` (npm) | `clients/ts` | Type generation from the spec and a typed fetch wrapper; zero runtime dependencies besides `openapi-fetch`. |
 
 ## Alternatives considered
