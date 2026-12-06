@@ -27,7 +27,7 @@
 //! // CLOUDFLARE_R2_ACCESS_KEY_ID and CLOUDFLARE_R2_SECRET_ACCESS_KEY.
 //! let blobs = R2BlobStore::new(client.clone(), R2Credentials::from_env()?, "my-bucket")?;
 //!
-//! let vectors = VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(60));
+//! let vectors = VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(60))?;
 //! # let _ = (blobs, vectors);
 //! # Ok(())
 //! # }
