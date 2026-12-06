@@ -17,7 +17,8 @@ against the latest `vX.Y.Z` tag once one exists) and prints a JSON report: `{"ve
 Run it before saying a change is done. `ok: false` means not done. CI runs it with `--strict`.
 
 Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing a wire type),
-`cargo test -p <crate>` (fast loop).
+`cargo test -p <crate>` (fast loop), `cargo xtask metrics --json` (coverage, complexity,
+hotspots; guidance only, never fails).
 
 ## Rules
 
@@ -74,7 +75,10 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
 ### Metrics
 24. Clippy complexity warnings (`cognitive_complexity`, `too_many_lines`) are guidance.
     Do not split a function just to silence a number; do split one that is hard to read.
-25. When refactoring, start with dead code and the most complex, most changed files.
+25. When refactoring, start with dead code and the most complex, most changed files:
+    `cargo xtask metrics` lists them under `hotspots` (file cognitive complexity times the
+    commits that touched it), next to the 20 most complex functions and test coverage. CI
+    uploads the report as the `metrics-report` artifact.
 
 ### Workflow (details: CONTRIBUTING.md, docs/contributing/)
 26. Branches are `<type>/<issue>-<short-description>` with `type` in `feat`, `fix`,
