@@ -313,7 +313,7 @@ async fn corrupt_thread_can_be_deleted() {
         .list_threads(&resource, &PageRequest::first(10))
         .await
         .unwrap();
-    assert!(page.items.is_empty());
+    assert_eq!(page.items, Vec::new());
     assert_eq!(page.next_cursor, None);
     store.create_thread(&thread).await.unwrap();
     assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
