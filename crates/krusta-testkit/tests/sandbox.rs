@@ -1,6 +1,6 @@
 //! `krusta_testkit::sandbox` reports a failed `destroy` without hiding a check's own panic.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, reason = "tests fail loudly on errors")]
 
 use std::future::Future;
 use std::pin::Pin;

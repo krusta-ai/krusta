@@ -21,6 +21,7 @@
 #![expect(
     clippy::panic,
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::missing_panics_doc,
     reason = "this crate only runs inside tests, where a failed check panics"
 )]

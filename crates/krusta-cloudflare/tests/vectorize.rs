@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use krusta_cloudflare::{CloudflareClient, VectorizeStore};
 use krusta_core::ErrorCode;
-use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
+use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorStore};
 use krusta_testkit::vector;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 #[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
 fn store() -> Option<VectorizeStore> {
@@ -29,41 +29,21 @@ fn store() -> Option<VectorizeStore> {
 }
 
 /// The whole conformance suite. Its filter check accepts `unsupported` for `Or` and `Not`,
-/// which Vectorize cannot express; the test below checks that Vectorize says so.
+/// which Vectorize cannot express; `or_and_not_filters_are_unsupported` checks that
+/// Vectorize says so.
 #[tokio::test]
 async fn vectorize_store_conforms() {
     let Some(store) = store() else { return };
     vector::run_all(|| store.clone()).await;
 }
 
-fn record(id: &str, vector: [f32; 3], metadata: Value) -> VectorRecord {
-    VectorRecord {
-        id: id.into(),
-        vector: vector.to_vec(),
-        metadata: match metadata {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        },
-    }
-}
-
+/// `run_all` covers `Eq`, `In` and `And`; Vectorize cannot express `Or` or `Not`.
 #[tokio::test]
-async fn supported_filters_select_and_others_are_unsupported() {
+async fn or_and_not_filters_are_unsupported() {
     let Some(store) = store() else { return };
     let index = vector::index_name("filter");
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
-        .await
-        .unwrap();
-    store
-        .upsert(
-            &index,
-            &[
-                record("a", [1.0, 0.0, 0.0], json!({ "lang": "pt", "tier": 1 })),
-                record("b", [1.0, 0.1, 0.0], json!({ "lang": "en", "tier": 1 })),
-                record("c", [1.0, 0.2, 0.0], json!({ "lang": "es", "tier": 2 })),
-            ],
-        )
         .await
         .unwrap();
     let eq = |field: &str, value: Value| Filter::Eq {
@@ -79,22 +59,9 @@ async fn supported_filters_select_and_others_are_unsupported() {
                 top_k: 10,
                 filter: Some(filter),
             };
-            store
-                .query(&index, &query)
-                .await
-                .map(|m| m.into_iter().map(|m| m.id).collect::<Vec<_>>())
+            store.query(&index, &query).await.map(|m| m.len())
         }
     };
-    assert_eq!(run(eq("lang", json!("pt"))).await.unwrap(), ["a"]);
-    let within = Filter::In {
-        field: "lang".into(),
-        values: vec![json!("en"), json!("es")],
-    };
-    assert_eq!(run(within).await.unwrap(), ["b", "c"]);
-    let both = Filter::And {
-        filters: vec![eq("tier", json!(1)), eq("lang", json!("en"))],
-    };
-    assert_eq!(run(both).await.unwrap(), ["b"]);
     let either = Filter::Or {
         filters: vec![eq("lang", json!("pt")), eq("tier", json!(2))],
     };

@@ -57,7 +57,10 @@ where
 }
 
 /// Prints a `destroy` error that would otherwise be lost behind the check's own panic.
-#[allow(clippy::print_stderr)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the panic of the failed check hides this error otherwise"
+)]
 fn report_destroy_error(err: &krusta_core::Error) {
     eprintln!("destroy after the failed check also failed: {err}");
 }
