@@ -620,7 +620,11 @@ Order of PRs, each small and with a test that fails without it:
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
    resources, per-tenant limits.
 6. CLI: `krusta tenant move`, after every backend keys by tenant. It moves every record
-   the stores hold for the tenant (threads, messages, runs, resources, vectors, blobs).
+   of `ThreadStore`, `RunStore`, `VectorStore` and `BlobStore` (checkpoints and queued
+   runs included) and rewrites tenant fields inside records, such as a queued run's
+   `context.caller.scope.tenant_id`. Each trait gets a provided
+   `move_tenant(from, to)` method that answers `unsupported` by default; the backend PRs
+   (step 4) implement it in one transaction where the backend allows.
 7. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
 8. Phase 4: audit sink. Phase 5: projects, sources and knowledge scopes. Phase 6:
    `Authorizer` and built-in roles.
