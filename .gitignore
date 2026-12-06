@@ -4,3 +4,5 @@
 # Krusta Studio UI, built by Vite (`cargo xtask studio`).
 /crates/krusta-studio/assets/
 node_modules/
+# Coverage profiles (`cargo xtask metrics`).
+*.profraw

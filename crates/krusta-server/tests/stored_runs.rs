@@ -833,3 +833,288 @@ async fn wait_reports_a_failed_final_write() {
     let err = guard.wait().await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 }
+
+/// A queued run still `pending` (no worker took it yet) is cancelled from any process; the
+/// job then skips it.
+#[tokio::test]
+async fn a_pending_queued_run_is_cancelled_and_then_skipped() {
+    let (server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let cancelled = runs.cancel(&id, &caller()).await.unwrap();
+    assert_eq!(cancelled.status(), RunStatus::Cancelled);
+    assert_eq!(
+        server.state().store().get_queued_run(&id).await.unwrap(),
+        None
+    );
+    assert!(
+        runs.start_stored(as_runner(&agent), &id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a cancelled run started"
+    );
+    assert_eq!(agent.starts(), 0);
+}
+
+/// A queued run `running` on a worker (not live in this process) cannot be cancelled here:
+/// writing `cancelled` would race the worker's own writes.
+#[tokio::test]
+async fn a_queued_run_running_elsewhere_answers_conflict() {
+    let (server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    // Another process (a worker) started it.
+    let store = server.state().store();
+    let mut running = store.get_run(&id).await.unwrap().unwrap();
+    running.transition(RunStatus::Running).unwrap();
+    assert!(
+        store
+            .transition_run(&id, RunStatus::Pending, &running)
+            .await
+            .unwrap()
+    );
+
+    let err = runs.cancel(&id, &caller()).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    assert_eq!(
+        store.get_run(&id).await.unwrap().unwrap().status(),
+        RunStatus::Running
+    );
+    assert!(store.get_queued_run(&id).await.unwrap().is_some());
+}
+
+/// A queued run that suspended (and left the worker's table) is cancelled and its record
+/// deleted.
+#[tokio::test]
+async fn a_suspended_queued_run_is_cancelled_and_its_record_deleted() {
+    let (server, runs) = manager();
+    let agent = suspending_agent();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        guard.wait().await.unwrap().run.status(),
+        RunStatus::Suspended
+    );
+    let cancelled = runs.cancel(&id, &caller()).await.unwrap();
+    assert_eq!(cancelled.status(), RunStatus::Cancelled);
+    let store = server.state().store();
+    assert_eq!(
+        store.get_run(&id).await.unwrap().unwrap().status(),
+        RunStatus::Cancelled
+    );
+    assert_eq!(store.get_queued_run(&id).await.unwrap(), None);
+}
+
+/// Another caller cannot cancel (or learn about) a queued run.
+#[tokio::test]
+async fn a_queued_run_of_another_caller_is_not_found() {
+    let (_server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let err = runs
+        .cancel(&id, &RequestContext::for_user("bia"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+/// What another process does to a stored run, once, while this process is in a cancel or
+/// a `start_stored`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    /// On the first `get_queued_run`: a worker runs the whole run and deletes the record.
+    WorkerFinishes,
+    /// On the first `get_queued_run`: a worker starts the run (the record stays).
+    WorkerStarts,
+    /// On the first `get_run`: answers the run as read, then a cancel elsewhere stores it
+    /// as cancelled and deletes the record.
+    CancelledElsewhere,
+}
+
+/// A memory store with one [`Hook`].
+struct HookStore {
+    inner: MemoryStore,
+    hook: Hook,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl HookStore {
+    fn new(hook: Hook) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryStore::new(),
+            hook,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Whether `hook` is this store's hook and has not fired yet; marks it fired.
+    fn fires(&self, hook: Hook) -> bool {
+        self.hook == hook && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stores a pending queued run of the `hello` agent, bypassing the hook.
+    async fn queued(&self) -> Run {
+        let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
+        run.owner = krusta_core::owner::Owner::of(&caller());
+        self.inner.put_run(&run).await.unwrap();
+        self.inner
+            .put_queued_run(&run.id, &QueuedRun::new(request(), caller()))
+            .await
+            .unwrap();
+        run
+    }
+
+    async fn status(&self, id: &RunId) -> RunStatus {
+        self.inner.get_run(id).await.unwrap().unwrap().status()
+    }
+}
+
+#[async_trait::async_trait]
+impl ThreadStore for HookStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        self.inner.create_thread(thread).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        self.inner.list_threads(resource, page).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(id).await
+    }
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        self.inner.append_messages(thread, messages).await
+    }
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        self.inner.list_messages(thread, page).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RunStore for HookStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        self.inner.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        let read = self.inner.get_run(id).await?;
+        if self.fires(Hook::CancelledElsewhere) {
+            let mut run = read.clone().expect("the run is stored");
+            run.transition(RunStatus::Cancelled)?;
+            self.inner.put_run(&run).await?;
+            self.inner.delete_queued_run(id).await?;
+        }
+        Ok(read)
+    }
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(checkpoint).await
+    }
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(run).await
+    }
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        self.inner.transition_run(id, from, to).await
+    }
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        self.inner.put_queued_run(id, queued).await
+    }
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        if self.fires(Hook::WorkerFinishes) {
+            let mut run = self.inner.get_run(id).await?.expect("the run is stored");
+            run.transition(RunStatus::Running)?;
+            run.transition(RunStatus::Completed)?;
+            self.inner.put_run(&run).await?;
+            self.inner.delete_queued_run(id).await?;
+        }
+        if self.fires(Hook::WorkerStarts) {
+            let mut run = self.inner.get_run(id).await?.expect("the run is stored");
+            run.transition(RunStatus::Running)?;
+            self.inner.put_run(&run).await?;
+        }
+        self.inner.get_queued_run(id).await
+    }
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        self.inner.delete_queued_run(id).await
+    }
+}
+
+/// A cancel that finds the queued record gone, because a worker finished the run
+/// meanwhile, never overwrites the finished run.
+#[tokio::test]
+async fn a_cancel_never_overwrites_a_run_that_finished_meanwhile() {
+    let store = HookStore::new(Hook::WorkerFinishes);
+    let (_server, runs) = manager_on(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>);
+    let run = store.queued().await;
+
+    let err = runs.cancel(&run.id, &caller()).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    assert_eq!(store.status(&run.id).await, RunStatus::Completed);
+}
+
+/// A cancel that read a queued run as `pending` while a worker started it answers
+/// `conflict` and leaves the run and its record to the worker.
+#[tokio::test]
+async fn a_cancel_racing_a_worker_start_answers_conflict() {
+    let store = HookStore::new(Hook::WorkerStarts);
+    let (_server, runs) = manager_on(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>);
+    let run = store.queued().await;
+
+    let err = runs.cancel(&run.id, &caller()).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    assert_eq!(store.status(&run.id).await, RunStatus::Running);
+    assert!(store.inner.get_queued_run(&run.id).await.unwrap().is_some());
+}
+
+/// `start_stored` skips a run cancelled between its read of the run and its read of the
+/// record.
+#[tokio::test]
+async fn a_run_cancelled_while_starting_is_skipped() {
+    let store = HookStore::new(Hook::CancelledElsewhere);
+    let (_server, runs) = manager_on(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>);
+    let agent = FakeAgent::hello();
+    let run = store.queued().await;
+
+    let started = runs.start_stored(as_runner(&agent), &run.id).await.unwrap();
+    assert!(started.is_none());
+    assert_eq!(agent.starts(), 0);
+    assert_eq!(store.status(&run.id).await, RunStatus::Cancelled);
+}
+
+/// On a store without conditional writes, a cancel still cancels a `running` run left by
+/// a previous process.
+#[tokio::test]
+async fn a_leftover_running_run_is_cancelled_without_conditional_writes() {
+    let store = Arc::new(PlainStore(MemoryStore::new()));
+    let (_server, runs) = manager_on(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>);
+    let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
+    run.owner = krusta_core::owner::Owner::of(&caller());
+    run.transition(RunStatus::Running).unwrap();
+    store.0.put_run(&run).await.unwrap();
+
+    runs.cancel(&run.id, &caller()).await.unwrap();
+    assert_eq!(
+        store.0.get_run(&run.id).await.unwrap().unwrap().status(),
+        RunStatus::Cancelled
+    );
+}

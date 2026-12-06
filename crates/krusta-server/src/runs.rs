@@ -285,6 +285,12 @@ impl EntryState {
     }
 }
 
+fn changed_during_cancel(run_id: &RunId) -> Error {
+    Error::conflict(format!(
+        "run `{run_id}` changed while it was being cancelled"
+    ))
+}
+
 fn log_store_error(run_id: &RunId, err: &Error, what: &str) {
     tracing::error!(run_id = %run_id, error = %err, "{what}");
 }
@@ -576,7 +582,14 @@ impl RunManager {
             return Ok(None);
         }
         let Some(queued) = self.store.get_queued_run(&run_id).await? else {
-            return Err(Error::not_found("queued run", &run_id));
+            // Cancelled (which deletes the record) since the run was read: skip it.
+            return match self.store.get_run(&run_id).await? {
+                None => Err(Error::not_found("run", &run_id)),
+                Some(run) if run.status() == RunStatus::Pending => {
+                    Err(Error::not_found("queued run", &run_id))
+                }
+                Some(_) => Ok(None),
+            };
         };
         let for_agent = match &run.target {
             RunTarget::Agent { agent_id } => agent_id == agent.id(),
@@ -861,7 +874,9 @@ impl RunManager {
     }
 
     /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
-    /// cancelled run. A live run started by another caller is `not_found`. A stored run
+    /// cancelled run. A live run started by another caller is `not_found`. A queued run that
+    /// is `running` on a queue worker (not live here), or a stored run whose status changes
+    /// during the cancel, answers `conflict`. A stored run
     /// whose target this server does not know ([`RunTarget::Unknown`]) is `unsupported`
     /// and left unchanged.
     pub async fn cancel(self: &Arc<Self>, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
@@ -878,22 +893,7 @@ impl RunManager {
         let entry = match self.entry_for(run_id, caller) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
-            Lookup::NotLive => {
-                // Not live in this process: a run left over by a previous process.
-                let Some(mut run) = self.stored_run(run_id, caller).await? else {
-                    return Err(Error::not_found("run", run_id));
-                };
-                // A target this version does not know lost its fields when read: writing
-                // the run back would replace the real target with `unknown`.
-                if run.target == RunTarget::Unknown {
-                    return Err(Error::unsupported(format!(
-                        "run `{run_id}` has a target this server does not know and cannot be cancelled here"
-                    )));
-                }
-                run.transition(RunStatus::Cancelled)?;
-                self.store.put_run(&run).await?;
-                return Ok(run);
-            }
+            Lookup::NotLive => return self.cancel_stored(run_id, caller).await,
         };
         let max = self.config.max_events_per_run;
         let mut version = entry.version.subscribe();
@@ -922,6 +922,69 @@ impl RunManager {
         self.persist(&entry).await;
         let run = entry.lock().run.clone();
         Ok(run)
+    }
+
+    /// Cancels a run that is not live in this process.
+    ///
+    /// A queued run (one with a queued-run record) is cancelled with a conditional write,
+    /// so a queue worker starting it at the same moment never loses its `running` state:
+    /// `pending` and `suspended` runs are cancelled and their record deleted; a `running`
+    /// one answers `conflict`, because a worker owns it. A run without the record is one
+    /// left over by a previous process and is cancelled from any non-terminal status, with
+    /// a conditional write too where the store has one. A run whose status changes during
+    /// the cancel answers `conflict`.
+    async fn cancel_stored(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
+        let Some(run) = self.stored_run(run_id, caller).await? else {
+            return Err(Error::not_found("run", run_id));
+        };
+        // A target this version does not know lost its fields when read: writing the run
+        // back would replace the real target with `unknown`.
+        if run.target == RunTarget::Unknown {
+            return Err(Error::unsupported(format!(
+                "run `{run_id}` has a target this server does not know and cannot be cancelled here"
+            )));
+        }
+        let from = run.status();
+        let mut cancelled = run;
+        if !self.is_queued(run_id).await? {
+            cancelled.transition(RunStatus::Cancelled)?;
+            // Conditional where the store can: a queued run may have finished (and lost
+            // its record) since it was read, and must not be overwritten.
+            let written = match self.store.transition_run(run_id, from, &cancelled).await {
+                Ok(written) => written,
+                Err(err) if err.code() == ErrorCode::Unsupported => {
+                    self.store.put_run(&cancelled).await?;
+                    true
+                }
+                Err(err) => return Err(err),
+            };
+            if !written {
+                return Err(changed_during_cancel(run_id));
+            }
+            return Ok(cancelled);
+        }
+        if from == RunStatus::Running {
+            return Err(Error::conflict(format!(
+                "run `{run_id}` is running on a queue worker and cannot be cancelled here"
+            )));
+        }
+        cancelled.transition(RunStatus::Cancelled)?;
+        if !self.store.transition_run(run_id, from, &cancelled).await? {
+            // A worker started (or another request cancelled) it meanwhile.
+            return Err(changed_during_cancel(run_id));
+        }
+        self.delete_queued_run(run_id).await;
+        Ok(cancelled)
+    }
+
+    /// Whether run `run_id` has a queued-run record. A store that cannot keep them has
+    /// none.
+    async fn is_queued(&self, run_id: &RunId) -> Result<bool> {
+        match self.store.get_queued_run(run_id).await {
+            Ok(record) => Ok(record.is_some()),
+            Err(err) if err.code() == ErrorCode::Unsupported => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Runs of `caller` whose logs this server keeps (live, suspended, and finished within

@@ -419,7 +419,7 @@ fn install_hint(tool: &str) -> String {
 /// cargo (`cargo hack --version`). Tools differ: `cargo-hack` rejects a direct
 /// `cargo-hack --version`, and `cargo-machete` misreads `cargo machete --version` when run
 /// under `cargo run`.
-fn is_installed(tool: &str) -> bool {
+pub(crate) fn is_installed(tool: &str) -> bool {
     let answers = |command: &mut Command| {
         command
             .arg("--version")
@@ -432,7 +432,8 @@ fn is_installed(tool: &str) -> bool {
             .is_some_and(|subcommand| answers(Command::new("cargo").arg(subcommand)))
 }
 
-fn tail(text: &str, lines: usize) -> String {
+/// The last `lines` lines of `text`.
+pub(crate) fn tail(text: &str, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
