@@ -24,9 +24,9 @@ logs users in and owns the database; Krusta runs the agents and keeps their conv
 ## Rules
 
 - A user's conversations live under their own resource, `users.krusta_resource`: a random
-  UUID set when the user is created. Never use a predictable resource id such as the user's
-  numeric id: a resource belongs to whoever creates its first thread, so another user could
-  claim it first and lock the owner out.
+  UUID set when the user is created. A resource id is scoped by its owner, so each user only
+  sees their own threads of it. App code that lists a resource's threads from the store
+  keeps paging past other users' threads (see `latest_thread` in the chat handler).
 - Build agents only in the `krusta` service factory. It runs on first use, so `laravel migrate`
   and other commands never need model credentials.
 - Every Krusta call made from app code (`krusta.run(...)`) passes the caller from

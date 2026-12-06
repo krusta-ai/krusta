@@ -197,7 +197,7 @@ pub struct RunInput {
     pub run_id: RunId,
     /// Conversation the run continues, if any.
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread and memory, if any.
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any.
     pub resource_id: Option<ResourceId>,
     /// New messages for this run, usually one user message.
     pub messages: Vec<Message>,

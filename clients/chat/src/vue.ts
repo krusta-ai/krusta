@@ -136,7 +136,7 @@ export const KrustaChat = defineComponent({
     agentId: { type: String, required: true },
     /** Conversation to continue. */
     threadId: { type: String, default: undefined },
-    /** Owner of the thread and of the agent's memory. */
+    /** Resource of the thread (whose memory the conversation feeds), scoped by the caller. */
     resourceId: { type: String, default: undefined },
     /** History to show first. */
     initialMessages: { type: Array as PropType<readonly Message[]>, default: undefined },

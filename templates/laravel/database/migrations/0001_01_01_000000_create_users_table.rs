@@ -9,8 +9,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.timestamp("email_verified_at").nullable();
             table.string("password");
             table.remember_token();
-            // The user's Krusta resource: a random id that groups their conversations. Other
-            // users cannot guess it, so they cannot claim it before the user's first chat.
+            // The user's Krusta resource: a random id that groups their conversations.
             table.uuid("krusta_resource").unique();
             table.timestamps();
         })

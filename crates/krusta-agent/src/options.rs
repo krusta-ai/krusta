@@ -217,7 +217,8 @@ pub struct GenerateOptions {
     pub run_id: Option<RunId>,
     /// Conversation the run belongs to, passed to tools.
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread, passed to tools.
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner;
+    /// passed to tools.
     pub resource_id: Option<ResourceId>,
     /// Who is calling. Dynamic instructions are resolved from it.
     pub context: RequestContext,
@@ -295,7 +296,7 @@ impl GenerateOptions {
         self
     }
 
-    /// Sets the resource (owner of the thread).
+    /// Sets the resource of the thread (whose memory the conversation feeds).
     #[must_use]
     pub fn with_resource(mut self, resource_id: ResourceId) -> Self {
         self.resource_id = Some(resource_id);

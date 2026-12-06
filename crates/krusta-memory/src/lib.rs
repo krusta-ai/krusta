@@ -38,20 +38,21 @@
 //!
 //! # Resource isolation
 //!
-//! Every call names the thread *and* the resource (user, tenant) it acts for. A thread owned
-//! by another resource is never read or written: the call fails with
-//! [`ErrorCode::NotFound`].
+//! Every call names the thread *and* the resource it acts for. A thread of another
+//! resource is never read or written: the call fails with [`ErrorCode::NotFound`]. A
+//! resource is not an owner: who may use a thread is checked by the caller of `Memory`
+//! (the server checks the thread's owner before a run), and a resource id is scoped by
+//! that owner (RFC 0006, "Resources").
 //!
 //! # Thread ids
 //!
-//! [`save`](Memory::save) creates a missing thread, owned by the calling resource, and
+//! [`save`](Memory::save) creates a missing thread in the calling resource, and
 //! [`recall`](Memory::recall) of a missing thread returns an empty history. So a caller
-//! *can* tell another resource's thread (`not_found`) from a missing one (empty history,
-//! or a successful `save`), and the first resource to save under an id owns it. With
-//! caller-chosen ids this is an existence oracle and allows id squatting: someone who
-//! guesses a future id can claim it first. Thread ids must therefore be unguessable (for
-//! example [`ThreadId::generate`]) or scoped per resource (for example derived from the
-//! resource id), never taken unchecked from end-user input.
+//! can tell a thread of another resource (`not_found`) from a missing one (empty history,
+//! or a successful `save`), and the first resource to save under an id gets the thread.
+//! Thread ids must therefore be unguessable (for example [`ThreadId::generate`]) or scoped
+//! per resource (for example derived from the resource id), never taken unchecked from
+//! end-user input.
 //!
 //! # System messages
 //!
@@ -61,10 +62,10 @@
 //!
 //! # Open questions
 //!
-//! - [`save`](Memory::save) checks the owner, then appends. The store's append is not
-//!   scoped to a resource, so if the thread is deleted and recreated by another resource
-//!   between the check and the append, the messages land in the new owner's thread. Closing
-//!   this needs an owner-scoped append in [`ThreadStore`] (an RFC change).
+//! - [`save`](Memory::save) checks the thread's resource, then appends. The store's append
+//!   is not scoped to a resource, so if the thread is deleted and recreated in another
+//!   resource between the check and the append, the messages land in the new thread.
+//!   Closing this needs a resource-scoped append in [`ThreadStore`] (an RFC change).
 //! - Tool results are matched to calls by call id anywhere later in the window. If a
 //!   provider reuses a call id, a later result can "answer" an earlier, unanswered call,
 //!   which is then kept. Matching only up to the next assistant message would be stricter.
@@ -180,7 +181,7 @@ impl Memory {
         let Some(before) = self.store.get_thread(thread).await? else {
             return Ok(Vec::new());
         };
-        check_owner(&before, resource)?;
+        check_resource(&before, resource)?;
         if self.last_messages == 0 {
             return Ok(Vec::new());
         }
@@ -239,15 +240,15 @@ impl Memory {
 
     /// Makes sure `id` exists and belongs to `resource`, creating it if missing.
     ///
-    /// A thread owned by another resource yields `not_found` rather than `unauthorized`,
-    /// so the caller is not told who owns it. This does not hide that the id is taken:
+    /// A thread of another resource yields `not_found` rather than `unauthorized`, so the
+    /// caller is not told which resource it is in. This does not hide that the id is taken:
     /// see the crate docs on thread ids.
     ///
     /// Two first calls can race to create the thread; the loser gets `conflict` from
-    /// `create_thread`, reads the winner's thread and checks its owner like any other.
+    /// `create_thread`, reads the winner's thread and checks its resource like any other.
     async fn ensure_thread(&self, id: &ThreadId, resource: &ResourceId) -> Result<()> {
         if let Some(existing) = self.store.get_thread(id).await? {
-            return check_owner(&existing, resource);
+            return check_resource(&existing, resource);
         }
         let mut created = Thread::new(resource.clone());
         created.id = id.clone();
@@ -259,7 +260,7 @@ impl Memory {
                         "thread `{id}` was created and deleted concurrently"
                     ))
                 })?;
-                check_owner(&winner, resource)
+                check_resource(&winner, resource)
             }
             Err(err) => Err(err),
         }
@@ -302,7 +303,7 @@ impl Memory {
 }
 
 /// `Ok` if `thread` belongs to `resource`, `not_found` otherwise (see `ensure_thread`).
-fn check_owner(thread: &Thread, resource: &ResourceId) -> Result<()> {
+fn check_resource(thread: &Thread, resource: &ResourceId) -> Result<()> {
     if thread.resource_id == *resource {
         Ok(())
     } else {

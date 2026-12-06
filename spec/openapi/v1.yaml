@@ -194,9 +194,9 @@ paths:
       operationId: listThreads
       summary: List the threads of a resource
       description: >
-        Threads of the resource that the caller owns, newest first. Another caller's
-        resource lists nothing. A page can hold fewer than `limit` items; keep paging
-        while `next_cursor` is set.
+        Threads of the resource that the caller owns, newest first. A resource id is
+        scoped by its owner, so only the caller's threads of it are listed. A page can
+        hold fewer than `limit` items; keep paging while `next_cursor` is set.
       parameters:
         - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }

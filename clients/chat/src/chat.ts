@@ -71,7 +71,11 @@ export interface ChatOptions {
    * run without memory of the previous ones.
    */
   threadId?: string;
-  /** Owner of the thread and of the agent's memory, for example the signed-in user's id. */
+  /**
+   * Resource of the thread (whose memory the conversation feeds), for example the signed-in
+   * user's id. Scoped by the caller: two users may pass the same id and still never see each
+   * other's threads.
+   */
   resourceId?: string;
   /** History to show first, for example the thread's messages passed as an Inertia prop. */
   initialMessages?: readonly Message[];

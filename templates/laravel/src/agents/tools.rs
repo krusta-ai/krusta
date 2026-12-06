@@ -21,8 +21,10 @@ const MAX_FEEDBACK: usize = 2_000;
 
 // The doc comment below is the tool's description for the model, so notes for developers go
 // here: this writes the feedback to the app's log (send it to your inbox or tracker instead),
-// tagged with the conversation's resource, `users.krusta_resource`. `assistant` asks the user
-// to approve every call, because the words leave the conversation.
+// tagged with the signed-in user, their tenant and the conversation's resource,
+// `users.krusta_resource`. A resource id is scoped by its owner (user and tenant), so log all
+// three: the resource alone does not say who wrote it. `assistant` asks the user to approve
+// every call, because the words leave the conversation.
 
 /// Sends the user's feedback about this app to the team that runs it. Use it only when the
 /// user asks to send feedback.
@@ -35,7 +37,16 @@ pub async fn send_feedback(ctx: &ToolContext, input: Feedback) -> krusta::Result
         )));
     }
     let resource = ctx.resource_id.as_ref().map(ToString::to_string);
-    tracing::info!(run_id = %ctx.run_id, resource, feedback = message, "feedback from a user");
+    let user = ctx.request.user_id.as_deref();
+    let tenant = ctx.request.tenant_id.as_deref();
+    tracing::info!(
+        run_id = %ctx.run_id,
+        user,
+        tenant,
+        resource,
+        feedback = message,
+        "feedback from a user"
+    );
     Ok(Sent { sent: true })
 }
 

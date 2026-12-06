@@ -171,7 +171,7 @@ export interface paths {
         };
         /**
          * List the threads of a resource
-         * @description Threads of the resource that the caller owns, newest first. Another caller's resource lists nothing. A page can hold fewer than `limit` items; keep paging while `next_cursor` is set.
+         * @description Threads of the resource that the caller owns, newest first. A resource id is scoped by its owner, so only the caller's threads of it are listed. A page can hold fewer than `limit` items; keep paging while `next_cursor` is set.
          */
         get: operations["listThreads"];
         put?: never;
@@ -418,7 +418,7 @@ export interface components {
         "CreateRunRequest.schema": {
             /** @description New input for the agent, usually one user message. Must not be empty. */
             messages: components["schemas"]["InputMessage"][];
-            /** @description Owner of the thread and of the agent's memory. */
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /**
              * @description Conversation to continue. Created when it does not exist yet, which then needs
@@ -529,7 +529,7 @@ export interface components {
             id: components["schemas"]["RunId"];
             /** @description Who started the run, if a caller with a user or tenant did. */
             owner?: components["schemas"]["Owner"] | null;
-            /** @description Owner of the thread and memory, if any. */
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
@@ -683,7 +683,7 @@ export interface components {
             id: components["schemas"]["RunId"];
             /** @description Who started the run, if a caller with a user or tenant did. */
             owner?: components["schemas"]["Owner"] | null;
-            /** @description Owner of the thread and memory, if any. */
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];

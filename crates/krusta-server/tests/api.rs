@@ -1089,8 +1089,8 @@ async fn run_in_thread(
     send(router, req).await.status()
 }
 
-/// Issue #290: threads, their messages and resources belong to the caller that created
-/// them; other callers get the answers of an unknown id.
+/// Issue #290: threads and their messages belong to the caller that created them; other
+/// callers get the answers of an unknown id.
 #[tokio::test]
 async fn threads_of_other_users_are_hidden() {
     let router = server(vec![Arc::new(FakeAgent::new("hello", hello_script()))]);
@@ -1114,20 +1114,32 @@ async fn threads_of_other_users_are_hidden() {
     let res = send(&router, as_other(Method::DELETE, "/v1/threads/t1", None)).await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
-    // Another caller cannot run in the thread or the resource, even with a mismatched
-    // resource (which would be a `conflict` for the owner).
-    for (thread, resource) in [
-        (Some("t1"), None),
-        (Some("t1"), Some("r2")),
-        (Some("t2"), Some("r1")),
-        (None, Some("r1")),
-    ] {
+    // Another caller cannot run in the thread, even with a mismatched resource (which
+    // would be a `conflict` for the owner).
+    for resource in [None, Some("r2"), Some("r1")] {
         assert_eq!(
-            run_in_thread(&router, OTHER_TOKEN, thread, resource).await,
+            run_in_thread(&router, OTHER_TOKEN, Some("t1"), resource).await,
             StatusCode::NOT_FOUND,
-            "{thread:?} {resource:?}"
+            "{resource:?}"
         );
     }
+    // A resource id is scoped by its owner: the other caller uses `r1` too, in its own
+    // threads, and still lists none of the owner's.
+    for thread in [Some("t2"), None] {
+        assert_eq!(
+            run_in_thread(&router, OTHER_TOKEN, thread, Some("r1")).await,
+            StatusCode::OK,
+            "{thread:?}"
+        );
+    }
+    let res = send(
+        &router,
+        as_other(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    assert!(page.items.iter().all(|thread| thread["id"] != "t1"));
+    assert!(page.items.iter().any(|thread| thread["id"] == "t2"));
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t1"), Some("r2")).await,
         StatusCode::CONFLICT
@@ -1239,7 +1251,7 @@ async fn racing_server(owner: &str) -> Router {
         .router()
 }
 
-/// A store failure while checking a resource is an error, not an empty listing.
+/// A store failure while listing a resource's threads is an error, not an empty listing.
 #[tokio::test]
 async fn a_failing_store_is_not_an_empty_thread_listing() {
     let store = Arc::new(RacingStore {
@@ -1266,8 +1278,8 @@ async fn a_failing_store_is_not_an_empty_thread_listing() {
 /// id, not `409`.
 #[tokio::test]
 async fn a_thread_id_taken_concurrently_is_not_found() {
-    // A fresh resource passes the resource check; creating the thread then conflicts.
-    let router = racing_server("intruder").await;
+    // The first read misses the thread; creating it then conflicts.
+    let router = racing_server("other").await;
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
         StatusCode::NOT_FOUND
@@ -1290,15 +1302,16 @@ async fn a_thread_created_concurrently_by_the_caller_is_used() {
     );
 }
 
-/// A resource whose newest thread belongs to another caller (two callers claimed it at
-/// the same moment) is not usable, even through the caller's own older thread.
+/// A resource id is scoped by its owner (RFC 0006, "Resources"): another caller's newer
+/// thread under the same resource id changes nothing for the caller, who keeps running in
+/// its own thread, starts new ones there, and lists only its own.
 #[tokio::test]
-async fn a_resource_held_by_another_caller_is_not_found() {
+async fn a_resource_id_used_by_another_caller_stays_usable() {
     use krusta_core::connector::ThreadStore;
 
     let store = Arc::new(krusta_core::memory::MemoryStore::default());
     let resource = krusta_core::id::ResourceId::try_from("r1").unwrap();
-    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "intruder", 2_000)] {
+    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "other", 2_000)] {
         let mut thread = krusta_core::connector::Thread::new(resource.clone());
         thread.id = ThreadId::try_from(id).unwrap();
         thread.owner = Some(Owner {
@@ -1319,10 +1332,32 @@ async fn a_resource_held_by_another_caller_is_not_found() {
     for resource in [Some("r1"), None] {
         assert_eq!(
             run_in_thread(&router, TOKEN, Some("t1"), resource).await,
-            StatusCode::NOT_FOUND,
+            StatusCode::OK,
             "{resource:?}"
         );
     }
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t3"), Some("r1")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        run_in_thread(&router, TOKEN, None, Some("r1")).await,
+        StatusCode::OK
+    );
+    let res = send(
+        &router,
+        request(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut ids: Vec<String> = json_body(res).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["t1", "t3"]);
 }
 
 /// A span of `trace` that names `run`.

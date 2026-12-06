@@ -54,7 +54,9 @@ pub struct ToolContext {
     pub call_id: ToolCallId,
     /// Thread of the run, if any.
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread, if any. Use it for authorization inside the tool.
+    /// Resource of the thread (whose memory the conversation feeds), if any. A resource id
+    /// is scoped by its owner, so data a tool keeps per resource is keyed by the owner in
+    /// [`request`](Self::request) and the resource together. Authorize with `request`.
     pub resource_id: Option<ResourceId>,
     /// Agent that runs the tool, when an agent runs it.
     pub agent_id: Option<AgentId>,

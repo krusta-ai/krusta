@@ -191,7 +191,7 @@ impl Krusta {
     ///
     /// - `invalid_input` when `caller` has no user, and for an invalid request (empty
     ///   messages, ...). Nothing is queued.
-    /// - `not_found` for an unknown agent, or another caller's thread or resource.
+    /// - `not_found` for an unknown agent, or another caller's thread.
     /// - `unsupported` when the store cannot keep queued runs.
     /// - `backend` when the job could not be pushed; the run is then stored as `failed`.
     ///   On the `sync` connection (tests, local tools) the job runs inside the push, so a

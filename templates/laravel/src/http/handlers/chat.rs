@@ -18,8 +18,9 @@ const HISTORY_LIMIT: usize = 1000;
 
 /// Shows the user's latest thread with its messages, or a new, empty thread.
 ///
-/// The thread's resource is the user's random `krusta_resource`, so each user's memory is
-/// their own. A new thread exists only once the first message is sent.
+/// The thread's resource is the user's `krusta_resource`; a resource id is scoped by its
+/// owner, so each user's memory is their own. A new thread exists only once the first message
+/// is sent.
 pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Krusta>) -> laravel::Result<Page> {
     let context = caller(&auth)
         .await
@@ -56,16 +57,23 @@ async fn latest_thread(
     resource: &ResourceId,
     context: &RequestContext,
 ) -> laravel::Result<Option<Thread>> {
-    let page = store
-        .list_threads(resource, &PageRequest::first(1))
-        .await
-        .map_err(to_laravel_error)?;
-    Ok(page.items.into_iter().find(|thread| {
-        thread
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.user_id == context.user_id && owner.tenant_id == context.tenant_id)
-    }))
+    // A resource id is scoped by its owner, so other users' threads of the same id are
+    // skipped: page until the user's newest one.
+    let mut request = PageRequest::first(MAX_PAGE_SIZE);
+    loop {
+        let page = store.list_threads(resource, &request).await.map_err(to_laravel_error)?;
+        let mine = page.items.into_iter().find(|thread| {
+            thread
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.user_id == context.user_id && owner.tenant_id == context.tenant_id)
+        });
+        match (mine, page.next_cursor) {
+            (Some(thread), _) => return Ok(Some(thread)),
+            (None, Some(cursor)) => request.cursor = Some(cursor),
+            (None, None) => return Ok(None),
+        }
+    }
 }
 
 /// The thread's messages, oldest first: the newest [`HISTORY_LIMIT`] of them. The store lists

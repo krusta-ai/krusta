@@ -1,7 +1,8 @@
-//! Who may see what: threads, resources and traces belong to the caller that created
-//! them (RFC 0006, "Ownership"). Anything owned by another caller answers like an unknown
+//! Who may see what: runs, threads and traces belong to the caller that created them
+//! (RFC 0006, "Ownership"). Anything owned by another caller answers like an unknown
 //! id, so its existence is not revealed.
 
+use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
@@ -9,7 +10,6 @@ use krusta_core::owner::Owner;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
-use krusta_core::{Error, ErrorCode, Result};
 
 use crate::runs::RunManager;
 use crate::traces::TraceQuery;
@@ -27,46 +27,16 @@ pub(crate) async fn owned_thread(
         .filter(|thread| Owner::owns(thread.owner.as_ref(), caller)))
 }
 
-/// Fails with `not_found` unless `caller` may use `resource`: a resource belongs to the
-/// owner of its threads, and a resource without threads is free to claim.
-///
-/// Every thread of a resource has the same owner (checked before each thread is created),
-/// so the newest thread decides.
-pub(crate) async fn check_resource(
-    store: &dyn Store,
-    resource: &ResourceId,
-    caller: &RequestContext,
-) -> Result<()> {
-    let newest = store.list_threads(resource, &PageRequest::first(1)).await?;
-    match newest.items.first() {
-        Some(thread) if !Owner::owns(thread.owner.as_ref(), caller) => {
-            Err(Error::not_found("resource", resource))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// The threads of `resource` that `caller` may see: an empty page for another caller's
-/// resource.
+/// The threads of `resource` that `caller` owns. A resource id is scoped by its owner
+/// (RFC 0006, "Resources"): other callers' threads of the same id are left out, so a page
+/// can hold fewer than `page.limit` items while `next_cursor` is set.
 pub(crate) async fn list_owned_threads(
     store: &dyn Store,
     resource: &ResourceId,
     page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<Thread>> {
-    match check_resource(store, resource, caller).await {
-        Ok(()) => {}
-        // Another caller's resource lists nothing; store failures stay errors.
-        Err(err) if err.code() == ErrorCode::NotFound => {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
-        Err(err) => return Err(err),
-    }
     let mut threads = store.list_threads(resource, page).await?;
-    // Defence in depth: threads created before owners were recorded have none.
     threads
         .items
         .retain(|thread| Owner::owns(thread.owner.as_ref(), caller));
