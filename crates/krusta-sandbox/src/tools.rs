@@ -84,6 +84,7 @@ grep -r -n -H -I -Z -E --devices=skip "$@" -e "$pattern" -- "$target" 2>/dev/nul
 /// Programming language of an `execute_code` script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Language {
     /// Python 3, run as `python3 -I <script>.py`: isolated mode, so `PYTHON*` variables,
     /// the user's site-packages and the working directory cannot change which modules
@@ -148,6 +149,7 @@ pub struct ExecuteCodeInput {
 
 /// Result of `execute_code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ExecuteCodeOutput {
     /// Exit code; `null` when the program was killed for its time limit. A program killed
     /// by a signal reports `128 + signal`, as in a shell.
@@ -284,6 +286,7 @@ pub struct ReadFileInput {
 
 /// Result of `read_file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ReadFileOutput {
     /// The file, relative to the workspace root.
     pub path: String,
@@ -362,6 +365,7 @@ pub struct WriteFileInput {
 
 /// Result of `write_file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct WriteFileOutput {
     /// The file, relative to the workspace root.
     pub path: String,
@@ -460,6 +464,7 @@ impl EntryKind {
 
 /// One entry of a `list_dir` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct DirEntry {
     /// Path relative to the workspace root.
     pub path: String,
@@ -469,6 +474,7 @@ pub struct DirEntry {
 
 /// Result of `list_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ListDirOutput {
     /// Entries, sorted by path. When `truncated`, they are the first ones `find` met,
     /// not the first ones by path. Names that are not valid UTF-8 are decoded lossily
@@ -570,6 +576,7 @@ pub struct SearchInput {
 
 /// One line matched by `search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct SearchMatch {
     /// File, relative to the workspace root.
     pub path: String,
@@ -581,6 +588,7 @@ pub struct SearchMatch {
 
 /// Result of `search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct SearchOutput {
     /// Matching lines.
     pub matches: Vec<SearchMatch>,
