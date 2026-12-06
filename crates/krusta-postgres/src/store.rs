@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, backend, execute, get, query, query_opt, schema, to_i64};
+use crate::{PgPool, backend, execute, get, query, query_opt, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -30,7 +30,7 @@ pub struct PostgresStore {
 impl PostgresStore {
     /// Connects to `url` and runs [`migrate`](Self::migrate).
     pub async fn connect(url: &str) -> Result<Self> {
-        let store = Self::from_pool(crate::connect(url).await?);
+        let store = Self::from_pool(crate::connect_pool(url).await?);
         store.migrate().await?;
         Ok(store)
     }
@@ -40,9 +40,9 @@ impl PostgresStore {
         Self { pool }
     }
 
-    /// Creates the tables if they do not exist. Idempotent.
+    /// Applies the pending schema migrations and records the schema version. Idempotent.
     pub async fn migrate(&self) -> Result<()> {
-        crate::migrate(&self.pool, schema::STORE).await
+        crate::migrate(&self.pool, crate::Component::Store).await
     }
 
     /// The underlying pool.
@@ -186,7 +186,9 @@ impl ThreadStore for PostgresStore {
             .iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<Value>, _>>()?;
-        let count = to_i64(bodies.len() as u64, "message count")?;
+        let count = i64::try_from(bodies.len()).map_err(|_| {
+            Error::invalid_input(format!("message count {} is too large", bodies.len()))
+        })?;
 
         let mut client = self.pool.get().await.map_err(backend)?;
         let tx = client.transaction().await.map_err(backend)?;

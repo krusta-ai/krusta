@@ -12,6 +12,8 @@ use krusta_core::{Error, Result};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, RedisResult, Script};
 
+use crate::ORDER_DIGITS;
+
 /// Default key prefix of [`RedisStore`].
 const DEFAULT_PREFIX: &str = "krusta:";
 
@@ -135,16 +137,16 @@ impl RedisStore {
 fn index_member(thread: &Thread) -> String {
     // Map i64 to u64 keeping the order (flip the sign bit), then invert it so that a
     // larger `created_at` gives a smaller member.
-    let ordered = u64::from_ne_bytes(thread.created_at.as_millis().to_ne_bytes()) ^ (1 << 63);
-    format!("{:016x}:{}", !ordered, thread.id)
+    let ordered = thread.created_at.as_millis().cast_unsigned() ^ (1 << 63);
+    format!("{:0ORDER_DIGITS$x}:{}", !ordered, thread.id)
 }
 
 /// Checks that a thread cursor looks like an index member.
 fn check_thread_cursor(cursor: &str) -> Result<()> {
-    let valid = cursor.len() > 17
-        && cursor.as_bytes().get(16) == Some(&b':')
+    let valid = cursor.len() > ORDER_DIGITS + 1
+        && cursor.as_bytes().get(ORDER_DIGITS) == Some(&b':')
         && cursor
-            .get(..16)
+            .get(..ORDER_DIGITS)
             .is_some_and(|order| order.bytes().all(|b| b.is_ascii_hexdigit()));
     if valid {
         Ok(())
@@ -233,7 +235,7 @@ impl ThreadStore for RedisStore {
         };
         let keys: Vec<String> = members
             .iter()
-            .filter_map(|member| member.get(17..))
+            .filter_map(|member| member.get(ORDER_DIGITS + 1..))
             .map(|id| self.key("thread", id))
             .collect();
         let items = if keys.is_empty() {
@@ -396,6 +398,18 @@ mod tests {
         for member in &members {
             check_thread_cursor(member).unwrap();
         }
+    }
+
+    #[test]
+    fn index_members_put_the_id_after_the_order_digits() {
+        let member = index_member(&thread(5, "thread_1"));
+        assert_eq!(member.len(), ORDER_DIGITS + 1 + "thread_1".len());
+        assert_eq!(member.get(ORDER_DIGITS + 1..), Some("thread_1"));
+        assert_eq!(
+            index_member(&thread(0, "a")),
+            "7fffffffffffffff:a",
+            "the sign bit is flipped, then every bit inverted"
+        );
     }
 
     #[test]
