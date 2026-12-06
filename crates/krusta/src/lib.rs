@@ -10,7 +10,8 @@
 //! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
 //! `daytona` and `mcp`, message history memory for agents ([`history`]), agent tools for code
 //! execution and workspace files on any sandbox behind `sandbox`, and the Studio web UI
-//! behind `studio`. The HTTP server and the CLI come next.
+//! behind `studio`, the HTTP API v1 server behind `server` and its Rust client behind
+//! `client`. The CLI is the `krusta-cli` crate.
 //!
 //! ```
 //! use krusta::prelude::*;
