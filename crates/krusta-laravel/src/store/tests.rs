@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId};
+use krusta_core::id::{AgentId, ResourceId, RunId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use laravel::config::database::{ConnectionConfig, Database};
 use laravel::db::{AnyConnection, DatabaseManager};
@@ -83,6 +84,7 @@ fn manager() -> DatabaseManager {
 
 async fn store_on(connection: AnyConnection) -> LaravelStore {
     schema::create_tables(&connection).await.unwrap();
+    schema::create_queued_runs_table(&connection).await.unwrap();
     LaravelStore::new(connection)
 }
 
@@ -415,6 +417,102 @@ async fn corrupt_rows_are_backend_errors() {
     db.drop().await;
 }
 
+/// The conformance checks of the optional `RunStore` methods pass without checking anything
+/// on a store that answers `unsupported`: this proves they ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_runs_and_transitions_are_supported() {
+    for db in databases().await {
+        let store = &db.store;
+        assert_eq!(
+            store.get_queued_run(&RunId::generate()).await.unwrap(),
+            None
+        );
+        store.delete_queued_run(&RunId::generate()).await.unwrap();
+        let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+        store.put_run(&pending).await.unwrap();
+        let mut running = pending.clone();
+        running.transition(RunStatus::Running).unwrap();
+        assert!(
+            store
+                .transition_run(&pending.id, RunStatus::Pending, &running)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+        db.drop().await;
+    }
+}
+
+/// MySQL reports changed rows unless the client asks for matched ones: a transition that
+/// writes the stored run again must still answer `true`, on every database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transition_that_changes_nothing_still_succeeds() {
+    for db in databases().await {
+        let store = &db.store;
+        let run = Run::for_agent(AgentId::try_from("support").unwrap());
+        store.put_run(&run).await.unwrap();
+        assert!(
+            store
+                .transition_run(&run.id, RunStatus::Pending, &run)
+                .await
+                .unwrap(),
+            "{:?}",
+            store.connection.driver()
+        );
+        assert_eq!(store.get_run(&run.id).await.unwrap(), Some(run));
+        db.drop().await;
+    }
+}
+
+/// Of many processes moving the same run out of `pending` at once, exactly one wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_transitions_let_exactly_one_win() {
+    for db in databases().await {
+        let store = &db.store;
+        for _ in 0..10 {
+            let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+            store.put_run(&pending).await.unwrap();
+            let mut running = pending.clone();
+            running.transition(RunStatus::Running).unwrap();
+            let mut cancelled = pending.clone();
+            cancelled.transition(RunStatus::Cancelled).unwrap();
+            let (a, b, c) = tokio::join!(
+                store.transition_run(&pending.id, RunStatus::Pending, &running),
+                store.transition_run(&pending.id, RunStatus::Pending, &cancelled),
+                store.transition_run(&pending.id, RunStatus::Pending, &running),
+            );
+            let won = [a.unwrap(), b.unwrap(), c.unwrap()];
+            assert_eq!(won.iter().filter(|won| **won).count(), 1, "{won:?}");
+            let stored = store.get_run(&pending.id).await.unwrap().unwrap();
+            let expected = if won[1] { &cancelled } else { &running };
+            assert_eq!(&stored, expected);
+        }
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_queued_runs_are_backend_errors() {
+    for db in databases().await {
+        db.store
+            .connection
+            .query(
+                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ('broken', '{\"not\": 1}')",
+            )
+            .statement()
+            .await
+            .unwrap();
+        let error = db
+            .store
+            .get_queued_run(&RunId::try_from("broken").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&error).is_some(), "{error:?}");
+        db.drop().await;
+    }
+}
+
 #[tokio::test]
 async fn debug_shows_the_driver_and_name_only() {
     let db = sqlite().await;
@@ -441,12 +539,15 @@ fn constructors_fail_outside_an_app() {
 }
 
 #[test]
-fn the_package_ships_one_migration() {
+fn the_package_ships_its_migrations_in_order() {
     let migrations = super::migrations();
     migrations.validate().unwrap();
     assert_eq!(
         migrations.by_name().into_keys().collect::<Vec<_>>(),
-        ["2026_12_06_000000_create_krusta_tables"]
+        [
+            "2026_12_06_000000_create_krusta_tables",
+            "2026_12_06_000100_create_krusta_queued_runs_table",
+        ]
     );
 }
 

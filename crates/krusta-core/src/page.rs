@@ -188,7 +188,7 @@ impl TryFrom<&str> for MessageCursor {
         cursor
             .parse()
             .map(Self)
-            .map_err(|_| Error::invalid_input("invalid cursor"))
+            .map_err(|err| Error::invalid_input("invalid cursor").with_source(err))
     }
 }
 
@@ -210,6 +210,17 @@ impl fmt::Display for MessageCursor {
 mod tests {
     use super::*;
     use crate::ErrorCode;
+
+    #[test]
+    fn an_invalid_message_cursor_keeps_the_parse_error_as_source() {
+        let err = MessageCursor::try_from("x").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let source = std::error::Error::source(&err).expect("the parse error is kept");
+        assert!(
+            source.downcast_ref::<std::num::ParseIntError>().is_some(),
+            "{source:?}"
+        );
+    }
 
     #[test]
     fn thread_cursor_round_trips_ids_with_colons() {

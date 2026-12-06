@@ -28,8 +28,17 @@
 //! ```
 //!
 //! Errors keep the code the server answered with (`{"error": ErrorBody}`); network
-//! failures are `backend` errors, or `timeout` when a timeout set on the
-//! [`reqwest::Client`] elapsed.
+//! failures are `backend` errors, or `timeout` when a timeout elapsed.
+//!
+//! Every call has a time limit: opening a connection ([`DEFAULT_CONNECT_TIMEOUT`]), a
+//! whole request ([`DEFAULT_REQUEST_TIMEOUT`], or [`DEFAULT_RUN_TIMEOUT`] for
+//! [`Client::create_run`], which waits for the run), and the silence between two reads of
+//! an event stream ([`DEFAULT_STREAM_IDLE_TIMEOUT`]). Event streams have no total limit:
+//! a run streams for as long as it lasts.
+//!
+//! Every body has a size limit too: a response read whole ([`DEFAULT_MAX_RESPONSE_BYTES`])
+//! and one event of an event stream ([`DEFAULT_MAX_EVENT_BYTES`]). A body past its limit
+//! fails with `backend`.
 
 mod sse;
 mod stream;
@@ -56,6 +65,30 @@ pub use reqwest;
 pub use stream::RunStream;
 
 pub use krusta_core::api::RUN_ID_HEADER;
+
+/// Default limit for opening a connection.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default limit for a whole request that is not a run or an event stream (lookups,
+/// listings, `resume_run`, `cancel_run`, ...).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default limit for [`Client::create_run`], which waits until the run finishes or
+/// suspends.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Default limit for the silence of an event stream: waiting for its response headers,
+/// then between two reads of its body. The server sends a keep-alive comment every 15
+/// seconds by default, so an idle but healthy stream never reaches it.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default limit for the size of a response body read whole (every call but the event
+/// streams), including error bodies: 16 MiB.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default limit for the size of one event of an event stream: about 1 MiB (the count
+/// includes field names and newlines). An event stream has no total size limit.
+pub const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 /// How a [`RunStream`] reconnects after its connection drops.
 ///
@@ -117,12 +150,37 @@ impl ReconnectPolicy {
 }
 
 /// A client of one Krusta server. Cheap to clone; clones share the connection pool.
+///
+/// Time limits, each changed by its `with_*` method:
+///
+/// | Limit | Default | Applies to |
+/// |---|---|---|
+/// | connect | [`DEFAULT_CONNECT_TIMEOUT`] | opening a connection (fixed; see [`Client::with_http`]) |
+/// | request | [`DEFAULT_REQUEST_TIMEOUT`] | every call but `create_run` and the event streams |
+/// | run | [`DEFAULT_RUN_TIMEOUT`] | [`Client::create_run`] |
+/// | stream idle | [`DEFAULT_STREAM_IDLE_TIMEOUT`] | the headers, then each read, of an event stream |
+///
+/// A call past its limit fails with `timeout`.
+///
+/// Size limits, changed the same way:
+///
+/// | Limit | Default | Applies to |
+/// |---|---|---|
+/// | response | [`DEFAULT_MAX_RESPONSE_BYTES`] | a response body read whole, error bodies included |
+/// | event | [`DEFAULT_MAX_EVENT_BYTES`] | one event of an event stream |
+///
+/// A body past its limit fails with `backend`.
 #[derive(Clone)]
 pub struct Client {
     base: Url,
     http: reqwest::Client,
     token: Option<String>,
     reconnect: ReconnectPolicy,
+    request_timeout: Duration,
+    run_timeout: Duration,
+    stream_idle_timeout: Duration,
+    max_response_bytes: usize,
+    max_event_bytes: usize,
 }
 
 impl std::fmt::Debug for Client {
@@ -131,6 +189,11 @@ impl std::fmt::Debug for Client {
             .field("base", &self.base.as_str())
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("reconnect", &self.reconnect)
+            .field("request_timeout", &self.request_timeout)
+            .field("run_timeout", &self.run_timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_event_bytes", &self.max_event_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -169,12 +232,20 @@ impl Client {
         base.set_fragment(None);
         let trimmed = base.path().trim_end_matches('/').to_owned();
         base.set_path(&trimmed);
-        let http = reqwest::Client::builder().build().map_err(network_error)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .build()
+            .map_err(network_error)?;
         Ok(Self {
             base,
             http,
             token: None,
             reconnect: ReconnectPolicy::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            run_timeout: DEFAULT_RUN_TIMEOUT,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         })
     }
 
@@ -185,7 +256,13 @@ impl Client {
         self
     }
 
-    /// Uses `http` for requests, for example one with timeouts or a proxy.
+    /// Uses `http` for requests, for example one with a proxy.
+    ///
+    /// The request, run and stream idle limits of this client still apply: on normal calls
+    /// and [`Client::create_run`] they replace any total `timeout` set on `http`. Event
+    /// streams set no total limit, so a total `timeout` on `http` still applies to them and
+    /// cuts them when it elapses (they then reconnect); leave it unset. The connect limit
+    /// is the one set on `http` (none unless it sets one).
     #[must_use]
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
@@ -199,12 +276,103 @@ impl Client {
         self
     }
 
+    /// Replaces the limit for a whole request (default [`DEFAULT_REQUEST_TIMEOUT`]), for
+    /// every call but [`Client::create_run`] and the event streams.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let client = krusta_client::Client::new("http://localhost:4111")?
+    ///     .with_request_timeout(Duration::from_secs(5))?;
+    /// assert!(client.with_request_timeout(Duration::ZERO).is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.request_timeout = non_zero(timeout, "request timeout")?;
+        Ok(self)
+    }
+
+    /// Replaces the limit for [`Client::create_run`] (default [`DEFAULT_RUN_TIMEOUT`]),
+    /// which waits until the run finishes or suspends. Past it the call fails with
+    /// `timeout`; the run keeps going on the server.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_run_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.run_timeout = non_zero(timeout, "run timeout")?;
+        Ok(self)
+    }
+
+    /// Replaces the limit for the silence of an event stream (default
+    /// [`DEFAULT_STREAM_IDLE_TIMEOUT`]): waiting for its response headers, then between two
+    /// reads of its body. Keep it above the server's keep-alive interval. A stream that
+    /// stays silent past it reconnects like after a dropped connection, and yields a
+    /// `timeout` error when no attempt is left.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.stream_idle_timeout = non_zero(timeout, "stream idle timeout")?;
+        Ok(self)
+    }
+
+    /// Replaces the limit for the size of a response body read whole (default
+    /// [`DEFAULT_MAX_RESPONSE_BYTES`]), for every call but the event streams. A larger
+    /// success body fails the call with `backend`; a larger error body is not read, and
+    /// the error is built from the HTTP status alone.
+    ///
+    /// Fails with `invalid_input` when `bytes` is zero.
+    ///
+    /// ```
+    /// let client = krusta_client::Client::new("http://localhost:4111")?
+    ///     .with_max_response_bytes(1024 * 1024)?;
+    /// assert!(client.with_max_response_bytes(0).is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_max_response_bytes(mut self, bytes: usize) -> Result<Self> {
+        self.max_response_bytes = non_zero_size(bytes, "max response bytes")?;
+        Ok(self)
+    }
+
+    /// Replaces the limit for the size of one event of an event stream (default
+    /// [`DEFAULT_MAX_EVENT_BYTES`]). A larger event ends the [`RunStream`] with a
+    /// `backend` error, without reconnecting; the events before it are still yielded.
+    ///
+    /// The limit is approximate: it counts the event's data together with its field names
+    /// (`data:`) and the newlines between its lines, so the largest data it lets through
+    /// is a few bytes smaller.
+    ///
+    /// Fails with `invalid_input` when `bytes` is zero.
+    ///
+    /// ```
+    /// let client = krusta_client::Client::new("http://localhost:4111")?
+    ///     .with_max_event_bytes(64 * 1024)?;
+    /// assert!(client.with_max_event_bytes(0).is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_max_event_bytes(mut self, bytes: usize) -> Result<Self> {
+        self.max_event_bytes = non_zero_size(bytes, "max event bytes")?;
+        Ok(self)
+    }
+
+    pub(crate) const fn max_event_bytes(&self) -> usize {
+        self.max_event_bytes
+    }
+
     /// The base URL requests go to.
     pub fn base_url(&self) -> &Url {
         &self.base
     }
 
+    /// A request limited to [`Client::with_request_timeout`] as a whole.
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.untimed_request(method, path)
+            .timeout(self.request_timeout)
+    }
+
+    /// A request with no total limit, for event streams (their idle limit is applied by
+    /// [`Client::send_stream`] and [`RunStream`]).
+    fn untimed_request(&self, method: Method, path: &str) -> RequestBuilder {
         let url = format!("{}{path}", self.base.as_str().trim_end_matches('/'));
         let builder = self.http.request(method, url);
         match &self.token {
@@ -213,50 +381,84 @@ impl Client {
         }
     }
 
+    /// Sends the request of an event stream, waiting for its headers at most the stream
+    /// idle limit.
+    async fn send_stream(&self, builder: RequestBuilder) -> Result<Response> {
+        tokio::time::timeout(self.stream_idle_timeout, self.send(builder))
+            .await
+            .map_err(|elapsed| {
+                Error::timeout(format!(
+                    "the event stream did not answer within {:?}",
+                    self.stream_idle_timeout
+                ))
+                .with_source(elapsed)
+            })?
+    }
+
+    pub(crate) const fn stream_idle_timeout(&self) -> Duration {
+        self.stream_idle_timeout
+    }
+
     /// `GET /v1/health`. Needs no token.
     pub async fn health(&self) -> Result<HealthResponse> {
-        json(send(self.request(Method::GET, "/v1/health")).await?).await
+        self.json(self.send(self.request(Method::GET, "/v1/health")).await?)
+            .await
     }
 
     /// `GET /v1/agents`: the agents registered in the app.
     pub async fn list_agents(&self) -> Result<Vec<AgentInfo>> {
-        let items: Items<AgentInfo> =
-            json(send(self.request(Method::GET, "/v1/agents")).await?).await?;
+        let items: Items<AgentInfo> = self
+            .json(self.send(self.request(Method::GET, "/v1/agents")).await?)
+            .await?;
         Ok(items.items)
     }
 
     /// `POST /v1/agents/{agent_id}/runs`: starts a run and waits until it finishes or
     /// suspends.
+    ///
+    /// Past [`Client::with_run_timeout`] the call fails with `timeout`, but the run keeps
+    /// going on the server and its id is lost. For runs that may last long, use
+    /// [`Client::stream_run`], which has no total limit and reports the run id first.
     pub async fn create_run(
         &self,
         agent_id: &AgentId,
         request: &CreateRunRequest,
     ) -> Result<RunResult> {
         let path = format!("/v1/agents/{agent_id}/runs");
-        json(send(self.request(Method::POST, &path).json(request)).await?).await
+        let builder = self
+            .untimed_request(Method::POST, &path)
+            .timeout(self.run_timeout)
+            .json(request);
+        self.json(self.send(builder).await?).await
     }
 
     /// `POST /v1/agents/{agent_id}/runs` with `Accept: text/event-stream`: starts a run
     /// and streams its events. The stream resumes by itself after a dropped connection.
+    ///
+    /// When the response headers do not come within the stream idle limit, the call fails
+    /// with `timeout` and is not retried (`POST` is not idempotent): the run may be going
+    /// on the server without its id.
     pub async fn stream_run(
         &self,
         agent_id: &AgentId,
         request: &CreateRunRequest,
     ) -> Result<RunStream> {
         let path = format!("/v1/agents/{agent_id}/runs");
-        let response = send(
-            self.request(Method::POST, &path)
-                .header(ACCEPT, "text/event-stream")
-                .json(request),
-        )
-        .await?;
+        let response = self
+            .send_stream(
+                self.untimed_request(Method::POST, &path)
+                    .header(ACCEPT, "text/event-stream")
+                    .json(request),
+            )
+            .await?;
         let run_id = run_id_header(response.headers());
         Ok(RunStream::new(self.clone(), run_id, None, response))
     }
 
     /// `GET /v1/runs/{run_id}`. `None` when the server does not know the run.
     pub async fn get_run(&self, run_id: &RunId) -> Result<Option<Run>> {
-        optional(self.request(Method::GET, &format!("/v1/runs/{run_id}"))).await
+        self.optional(self.request(Method::GET, &format!("/v1/runs/{run_id}")))
+            .await
     }
 
     /// `GET /v1/runs`: the runs the server keeps in memory, newest first, optionally of one
@@ -274,7 +476,11 @@ impl Client {
         if let Some(agent) = agent_id {
             query.push(("agent_id", agent.to_string()));
         }
-        json(send(self.request(Method::GET, "/v1/runs").query(&query)).await?).await
+        self.json(
+            self.send(self.request(Method::GET, "/v1/runs").query(&query))
+                .await?,
+        )
+        .await
     }
 
     /// `GET /v1/runs/{run_id}/events`: the events of a run after `after` (a `seq`), or from
@@ -291,12 +497,12 @@ impl Client {
 
     pub(crate) async fn open_events(&self, run_id: &RunId, after: Option<u64>) -> Result<Response> {
         let mut builder = self
-            .request(Method::GET, &format!("/v1/runs/{run_id}/events"))
+            .untimed_request(Method::GET, &format!("/v1/runs/{run_id}/events"))
             .header(ACCEPT, "text/event-stream");
         if let Some(seq) = after {
             builder = builder.header("last-event-id", seq.to_string());
         }
-        send(builder).await
+        self.send_stream(builder).await
     }
 
     pub(crate) const fn reconnect_policy(&self) -> &ReconnectPolicy {
@@ -307,13 +513,18 @@ impl Client {
     /// [`Client::stream_run_events`].
     pub async fn resume_run(&self, run_id: &RunId, request: &ResumeRunRequest) -> Result<Run> {
         let path = format!("/v1/runs/{run_id}/resume");
-        json(send(self.request(Method::POST, &path).json(request)).await?).await
+        self.json(
+            self.send(self.request(Method::POST, &path).json(request))
+                .await?,
+        )
+        .await
     }
 
     /// `POST /v1/runs/{run_id}/cancel`.
     pub async fn cancel_run(&self, run_id: &RunId) -> Result<Run> {
         let path = format!("/v1/runs/{run_id}/cancel");
-        json(send(self.request(Method::POST, &path)).await?).await
+        self.json(self.send(self.request(Method::POST, &path)).await?)
+            .await
     }
 
     /// `GET /v1/threads`: threads of `resource`, newest first.
@@ -324,17 +535,23 @@ impl Client {
     ) -> Result<Page<Thread>> {
         let mut query = page_query(page);
         query.push(("resource_id", resource.to_string()));
-        json(send(self.request(Method::GET, "/v1/threads").query(&query)).await?).await
+        self.json(
+            self.send(self.request(Method::GET, "/v1/threads").query(&query))
+                .await?,
+        )
+        .await
     }
 
     /// `GET /v1/threads/{thread_id}`. `None` when it does not exist.
     pub async fn get_thread(&self, thread_id: &ThreadId) -> Result<Option<Thread>> {
-        optional(self.request(Method::GET, &format!("/v1/threads/{thread_id}"))).await
+        self.optional(self.request(Method::GET, &format!("/v1/threads/{thread_id}")))
+            .await
     }
 
     /// `DELETE /v1/threads/{thread_id}`. Succeeds when it did not exist.
     pub async fn delete_thread(&self, thread_id: &ThreadId) -> Result<()> {
-        send(self.request(Method::DELETE, &format!("/v1/threads/{thread_id}"))).await?;
+        self.send(self.request(Method::DELETE, &format!("/v1/threads/{thread_id}")))
+            .await?;
         Ok(())
     }
 
@@ -345,7 +562,11 @@ impl Client {
         page: &PageRequest,
     ) -> Result<Page<Message>> {
         let path = format!("/v1/threads/{thread_id}/messages");
-        json(send(self.request(Method::GET, &path).query(&page_query(page))).await?).await
+        self.json(
+            self.send(self.request(Method::GET, &path).query(&page_query(page)))
+                .await?,
+        )
+        .await
     }
 
     /// `GET /v1/traces`: recent traces, newest first, optionally of one agent.
@@ -358,13 +579,34 @@ impl Client {
         if let Some(agent) = agent_id {
             query.push(("agent_id", agent.to_string()));
         }
-        json(send(self.request(Method::GET, "/v1/traces").query(&query)).await?).await
+        self.json(
+            self.send(self.request(Method::GET, "/v1/traces").query(&query))
+                .await?,
+        )
+        .await
     }
 
     /// `GET /v1/traces/{trace_id}`. `None` when it does not exist.
     pub async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
-        optional(self.request(Method::GET, &format!("/v1/traces/{trace_id}"))).await
+        self.optional(self.request(Method::GET, &format!("/v1/traces/{trace_id}")))
+            .await
     }
+}
+
+/// `timeout`, or `invalid_input` naming `what` when it is zero.
+fn non_zero(timeout: Duration, what: &str) -> Result<Duration> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_input(format!("{what} must not be zero")));
+    }
+    Ok(timeout)
+}
+
+/// `bytes`, or `invalid_input` naming `what` when it is zero.
+fn non_zero_size(bytes: usize, what: &str) -> Result<usize> {
+    if bytes == 0 {
+        return Err(Error::invalid_input(format!("{what} must not be zero")));
+    }
+    Ok(bytes)
 }
 
 fn page_query(page: &PageRequest) -> Vec<(&'static str, String)> {
@@ -382,63 +624,98 @@ pub(crate) fn run_id_header(headers: &HeaderMap) -> Option<RunId> {
         .and_then(|v| RunId::try_from(v).ok())
 }
 
-/// Sends the request and turns a non-success status into an error.
-async fn send(builder: RequestBuilder) -> Result<Response> {
-    let response = builder.send().await.map_err(network_error)?;
-    if response.status().is_success() {
-        Ok(response)
-    } else {
-        Err(error_from_response(response).await)
-    }
-}
-
-/// Sends a lookup: `Ok(None)` when the server answered `404` with its own error envelope
-/// and code `not_found`, the body on success, an error otherwise.
-///
-/// A `404` without the envelope (a proxy, or a base URL that misses the server) and the
-/// server's `route_not_found` (a base URL that lands on the server but on no route) stay
-/// errors, so a wrong base URL never reads as absence.
-async fn optional<T: DeserializeOwned>(builder: RequestBuilder) -> Result<Option<T>> {
-    let response = builder.send().await.map_err(network_error)?;
-    let status = response.status();
-    if status.is_success() {
-        return json(response).await.map(Some);
-    }
-    match error_body(response).await? {
-        Some(body) if status == StatusCode::NOT_FOUND && body.code == ErrorCode::NotFound => {
-            Ok(None)
+impl Client {
+    /// Sends the request and turns a non-success status into an error.
+    async fn send(&self, builder: RequestBuilder) -> Result<Response> {
+        let response = builder.send().await.map_err(network_error)?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(self.error_from_response(response).await)
         }
-        body => Err(error_from_parts(status, body)),
+    }
+
+    /// Sends a lookup: `Ok(None)` when the server answered `404` with its own error
+    /// envelope and code `not_found`, the body on success, an error otherwise.
+    ///
+    /// A `404` without the envelope (a proxy, or a base URL that misses the server) and the
+    /// server's `route_not_found` (a base URL that lands on the server but on no route)
+    /// stay errors, so a wrong base URL never reads as absence.
+    async fn optional<T: DeserializeOwned>(&self, builder: RequestBuilder) -> Result<Option<T>> {
+        let response = builder.send().await.map_err(network_error)?;
+        let status = response.status();
+        if status.is_success() {
+            return self.json(response).await.map(Some);
+        }
+        match self.error_body(response).await? {
+            Some(body) if status == StatusCode::NOT_FOUND && body.code == ErrorCode::NotFound => {
+                Ok(None)
+            }
+            body => Err(error_from_parts(status, body)),
+        }
+    }
+
+    /// The JSON body of `response`, read up to the response size limit.
+    async fn json<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
+        let limit = self.max_response_bytes;
+        let bytes = read_limited(response, limit).await?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Backend,
+                format!(
+                    "the server sent a body larger than the {limit} byte limit \
+                     (max_response_bytes)"
+                ),
+            )
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("the server sent an unexpected body: {e}"),
+            )
+            .with_source(e)
+        })
+    }
+
+    /// The error of a non-success response: its `{"error": ErrorBody}`, or one built from
+    /// the status when the body is not in that shape (for example from a proxy) or is over
+    /// the response size limit.
+    async fn error_from_response(&self, response: Response) -> Error {
+        let status = response.status();
+        match self.error_body(response).await {
+            Ok(body) => error_from_parts(status, body),
+            Err(err) => err,
+        }
+    }
+
+    /// The `ErrorBody` of a response, or `None` when its body is not
+    /// `{"error": ErrorBody}` or is over the response size limit.
+    async fn error_body(&self, response: Response) -> Result<Option<ErrorBody>> {
+        let Some(bytes) = read_limited(response, self.max_response_bytes).await? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice::<ErrorEnvelope>(&bytes)
+            .ok()
+            .map(|envelope| envelope.error))
     }
 }
 
-async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
-    let bytes = response.bytes().await.map_err(network_error)?;
-    serde_json::from_slice(&bytes).map_err(|e| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("the server sent an unexpected body: {e}"),
-        )
-        .with_source(e)
-    })
-}
-
-/// The error of a non-success response: its `{"error": ErrorBody}`, or one built from the
-/// status when the body is not in that shape (for example from a proxy).
-async fn error_from_response(response: Response) -> Error {
-    let status = response.status();
-    match error_body(response).await {
-        Ok(body) => error_from_parts(status, body),
-        Err(err) => err,
+/// The body of `response`, read in chunks; `None` as soon as it is known to be longer
+/// than `limit` bytes (from `Content-Length`, or once the chunks read pass it).
+async fn read_limited(mut response: Response, limit: usize) -> Result<Option<Vec<u8>>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Ok(None);
     }
-}
-
-/// The `ErrorBody` of a response, or `None` when its body is not `{"error": ErrorBody}`.
-async fn error_body(response: Response) -> Result<Option<ErrorBody>> {
-    let bytes = response.bytes().await.map_err(network_error)?;
-    Ok(serde_json::from_slice::<ErrorEnvelope>(&bytes)
-        .ok()
-        .map(|envelope| envelope.error))
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if chunk.len() > limit - body.len() {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
 }
 
 /// The error of a response with `status` and, when it had one, its `ErrorBody`.
@@ -495,6 +772,49 @@ mod tests {
             .unwrap()
             .with_token("s3cret");
         assert!(!format!("{client:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn zero_timeouts_are_invalid_input() {
+        let client = Client::new("http://localhost").unwrap();
+        for result in [
+            client.clone().with_request_timeout(Duration::ZERO),
+            client.clone().with_run_timeout(Duration::ZERO),
+            client.clone().with_stream_idle_timeout(Duration::ZERO),
+        ] {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+        }
+        let client = client
+            .with_request_timeout(Duration::from_secs(1))
+            .unwrap()
+            .with_run_timeout(Duration::from_secs(2))
+            .unwrap()
+            .with_stream_idle_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(client.request_timeout, Duration::from_secs(1));
+        assert_eq!(client.run_timeout, Duration::from_secs(2));
+        assert_eq!(client.stream_idle_timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn size_limits_must_not_be_zero() {
+        let client = Client::new("http://localhost").unwrap();
+        for result in [
+            client.clone().with_max_response_bytes(0),
+            client.clone().with_max_event_bytes(0),
+        ] {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+        }
+        assert_eq!(client.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
+        let client = client
+            .with_max_response_bytes(10)
+            .unwrap()
+            .with_max_event_bytes(20)
+            .unwrap();
+        assert_eq!(
+            (client.max_response_bytes, client.max_event_bytes),
+            (10, 20)
+        );
     }
 
     #[test]

@@ -413,7 +413,7 @@ impl RunManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move { manager.start_detached(agent, request, context).await })
             .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "starting the run panicked"))?
+            .map_err(|err| Error::internal("starting the run panicked").with_source(err))?
     }
 
     async fn start_detached(
@@ -462,10 +462,7 @@ impl RunManager {
     fn check_capacity(&self) -> Result<()> {
         self.prune();
         if self.runs().len() >= self.config.max_live_runs {
-            return Err(Error::new(
-                ErrorCode::RateLimited,
-                "too many live runs; retry later",
-            ));
+            return Err(Error::rate_limited("too many live runs; retry later"));
         }
         Ok(())
     }
@@ -563,7 +560,7 @@ impl RunManager {
         let run_id = run_id.clone();
         tokio::spawn(async move { manager.start_stored_detached(agent, run_id).await })
             .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "starting the stored run panicked"))?
+            .map_err(|_| Error::internal("starting the stored run panicked"))?
     }
 
     async fn start_stored_detached(
@@ -779,17 +776,17 @@ impl RunManager {
         });
         match task.await {
             Ok(result) => result,
-            Err(_panic) => {
+            Err(join_err) => {
                 let max = self.config.max_events_per_run;
                 entry.update(|state| {
                     state.phase = Phase::Closed;
                     if state.run.status() == RunStatus::Suspended {
-                        let err = Error::new(ErrorCode::Internal, "resuming the run panicked");
+                        let err = Error::internal("resuming the run panicked");
                         state.close(Outcome::Failed(err.to_body(), None), max);
                     }
                 });
                 self.persist(&entry).await;
-                Err(Error::new(ErrorCode::Internal, "resuming the run panicked"))
+                Err(Error::internal("resuming the run panicked").with_source(join_err))
             }
         }
     }
@@ -807,10 +804,10 @@ impl RunManager {
         let mut cancel = entry.cancel.subscribe();
         let result = tokio::select! {
             biased;
-            () = cancelled(&mut cancel) => Err(Error::new(ErrorCode::Cancelled, "run cancelled")),
+            () = cancelled(&mut cancel) => Err(Error::cancelled("run cancelled")),
             result = AssertUnwindSafe(async { agent.resume(run_id, payload, context).await }).catch_unwind() => {
                 result.unwrap_or_else(|_panic| {
-                    Err(Error::new(ErrorCode::Internal, "the agent panicked while resuming"))
+                    Err(Error::internal("the agent panicked while resuming"))
                 })
             }
         };
@@ -868,7 +865,7 @@ impl RunManager {
         let caller = caller.clone();
         tokio::spawn(async move { manager.cancel_detached(&run_id, &caller).await })
             .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "cancelling the run panicked"))?
+            .map_err(|err| Error::internal("cancelling the run panicked").with_source(err))?
     }
 
     async fn cancel_detached(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
@@ -1016,8 +1013,8 @@ impl RunManager {
                     });
                 }
             }
-            if version.changed().await.is_err() {
-                return Err(Error::new(ErrorCode::Internal, "run task stopped"));
+            if let Err(err) = version.changed().await {
+                return Err(Error::internal("run task stopped").with_source(err));
             }
         }
     }
@@ -1179,11 +1176,11 @@ impl RunManager {
             let event = match next {
                 Ok(Some(event)) => event,
                 Ok(None) => {
-                    let err = Error::new(ErrorCode::Internal, "agent stream ended early");
+                    let err = Error::internal("agent stream ended early");
                     break Outcome::Failed(err.to_body(), None);
                 }
                 Err(_panic) => {
-                    let err = Error::new(ErrorCode::Internal, "agent panicked");
+                    let err = Error::internal("agent panicked");
                     break Outcome::Failed(err.to_body(), None);
                 }
             };
@@ -1203,9 +1200,7 @@ impl RunManager {
                         | RunStatus::Pending
                         | RunStatus::Running
                         | RunStatus::Suspended => Outcome::Failed(
-                            error.unwrap_or_else(|| {
-                                Error::new(ErrorCode::Internal, "run failed").to_body()
-                            }),
+                            error.unwrap_or_else(|| Error::internal("run failed").to_body()),
                             Some(usage),
                         ),
                     };
@@ -1280,7 +1275,7 @@ impl StoredRunGuard {
             if ended.is_err() {
                 // The task died (a panic, or the runtime shutting down) before storing the
                 // run: fail it and store it here.
-                let err = Error::new(ErrorCode::Internal, "the run's task stopped unexpectedly");
+                let err = Error::internal("the run's task stopped unexpectedly");
                 self.manager.abandon(&self.entry, &err);
                 return Err(err);
             }
@@ -1303,8 +1298,7 @@ impl Drop for StoredRunGuard {
     fn drop(&mut self) {
         if let Some(drive) = self.drive.take() {
             drive.abort();
-            let err = Error::new(
-                ErrorCode::Timeout,
+            let err = Error::timeout(
                 "the run was stopped before it finished: its worker stopped waiting for it",
             );
             self.manager.abandon(&self.entry, &err);
@@ -1356,7 +1350,7 @@ async fn start_agent(
     AssertUnwindSafe(agent.start(input))
         .catch_unwind()
         .await
-        .unwrap_or_else(|_panic| Err(Error::new(ErrorCode::Internal, "the agent panicked")))
+        .unwrap_or_else(|_panic| Err(Error::internal("the agent panicked")))
 }
 
 enum Outcome {
@@ -1385,7 +1379,26 @@ fn cancelled_event(usage: Usage) -> RunEvent {
 fn parse_run_cursor(cursor: &str) -> Result<(Timestamp, RunId)> {
     let invalid = || Error::invalid_input("invalid cursor");
     let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
-    let millis = millis.parse::<i64>().map_err(|_| invalid())?;
-    let id = RunId::try_from(id).map_err(|_| invalid())?;
+    let millis = millis
+        .parse::<i64>()
+        .map_err(|err| invalid().with_source(err))?;
+    let id = RunId::try_from(id).map_err(|err| invalid().with_source(err))?;
     Ok((Timestamp(millis), id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_run_cursors_keep_the_parse_error_as_source() {
+        let err = parse_run_cursor("soon:r_1").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert_eq!(err.message(), "invalid cursor");
+        let source = std::error::Error::source(&err).expect("the parse error is kept");
+        assert!(
+            source.downcast_ref::<std::num::ParseIntError>().is_some(),
+            "{source:?}"
+        );
+    }
 }
