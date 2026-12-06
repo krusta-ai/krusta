@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, backend, execute, get, query, query_opt, stored_id, to_i64};
+use crate::{PgPool, execute, get, query, query_opt, stored_id, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -187,18 +187,14 @@ impl ThreadStore for PostgresStore {
             .collect::<Result<Vec<Value>, _>>()
             .map_err(|err| {
                 // A message that cannot be serialized is a bug, not bad input.
-                Error::new(
-                    ErrorCode::Internal,
-                    format!("cannot serialize message: {err}"),
-                )
-                .with_source(err)
+                Error::internal(format!("cannot serialize message: {err}")).with_source(err)
             })?;
         let count = i64::try_from(bodies.len()).map_err(|_| {
             Error::invalid_input(format!("message count {} is too large", bodies.len()))
         })?;
 
-        let mut client = self.pool.get().await.map_err(backend)?;
-        let tx = client.transaction().await.map_err(backend)?;
+        let mut client = self.pool.get().await.map_err(Error::backend)?;
+        let tx = client.transaction().await.map_err(Error::backend)?;
         // Reserves `count` positions and locks the thread row until commit, so appends to
         // one thread are serialized and positions follow commit order.
         let reserve = tx
@@ -207,11 +203,11 @@ impl ThreadStore for PostgresStore {
                  WHERE id = $1::TEXT RETURNING next_message - $2::BIGINT",
             )
             .await
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let first = tx
             .query_opt(&reserve, &[&thread.as_str(), &count])
             .await
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let Some(first) = first else {
             return Err(Error::not_found("thread", thread));
         };
@@ -224,12 +220,12 @@ impl ThreadStore for PostgresStore {
                      FROM UNNEST($3::JSONB[]) WITH ORDINALITY AS t(body, ord)",
                 )
                 .await
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             tx.execute(&insert, &[&thread.as_str(), &first, &bodies])
                 .await
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
         }
-        tx.commit().await.map_err(backend)
+        tx.commit().await.map_err(Error::backend)
     }
 
     async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
@@ -350,8 +346,10 @@ impl RunStore for PostgresStore {
             let created_at: i64 = get(&row, 2)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: u64::try_from(seq)
-                    .map_err(|_| Error::backend(format!("negative checkpoint seq {seq}")))?,
+                seq: u64::try_from(seq).map_err(|err| {
+                    Error::new(ErrorCode::Backend, format!("negative checkpoint seq {seq}"))
+                        .with_source(err)
+                })?,
                 state,
                 created_at: Timestamp(created_at),
             })

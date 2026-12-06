@@ -513,8 +513,9 @@ impl AppConfig {
 
     /// Parses the contents of a project file.
     pub fn from_json(json: &str) -> Result<Self> {
-        serde_json::from_str(json)
-            .map_err(|err| Error::invalid_input(format!("invalid {CONFIG_FILE}: {err}")))
+        serde_json::from_str(json).map_err(|err| {
+            Error::invalid_input(format!("invalid {CONFIG_FILE}: {err}")).with_source(err)
+        })
     }
 
     /// Reads `<project_dir>/krusta.json`.
@@ -591,7 +592,7 @@ impl AppConfig {
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(self)
             .map(|json| json + "\n")
-            .map_err(|err| Error::new(ErrorCode::Internal, err.to_string()).with_source(err))
+            .map_err(|err| Error::internal(err.to_string()).with_source(err))
     }
 }
 
@@ -749,7 +750,7 @@ pub fn read_small_file(path: &Path) -> Result<String> {
             err.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
         ) {
-            Error::invalid_input(message)
+            Error::invalid_input(message).with_source(err)
         } else {
             Error::new(ErrorCode::Backend, message).with_source(err)
         }
@@ -953,6 +954,18 @@ mod tests {
         assert!(AppConfig::from_json(dup).is_err());
         let escape = r#"{"name":"demo","agents":[{"id":"a","instructions":"../x.md"}]}"#;
         assert!(AppConfig::from_json(escape).is_err());
+    }
+
+    #[test]
+    fn config_parse_errors_keep_their_source() {
+        let err = AppConfig::from_json("not json").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(std::error::Error::source(&err).is_some());
+
+        let missing = std::env::temp_dir().join("krusta-no-such-file-228.json");
+        let err = read_small_file(&missing).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]

@@ -279,10 +279,13 @@ impl Memory {
             if let Some(next) = &result.next_cursor
                 && (result.items.is_empty() || page.cursor.as_ref() == Some(next))
             {
-                return Err(Error::backend(format!(
-                    "list_messages of thread `{thread}` did not advance: \
-                     a page returned no items or repeated its cursor"
-                )));
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!(
+                        "list_messages of thread `{thread}` did not advance: \
+                         a page returned no items or repeated its cursor"
+                    ),
+                ));
             }
             for message in result.items {
                 if window.len() == n {

@@ -83,11 +83,7 @@ pub async fn connect(url: &str) -> Result<ConnectionManager> {
 /// [`ErrorCode::Internal`], with the `serde_json` error as its source.
 fn encode<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|err| {
-        Error::new(
-            ErrorCode::Internal,
-            format!("cannot serialize value for redis: {err}"),
-        )
-        .with_source(err)
+        Error::internal(format!("cannot serialize value for redis: {err}")).with_source(err)
     })
 }
 

@@ -53,10 +53,9 @@ pub trait CacheExt: Cache {
         ttl: Option<Duration>,
     ) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|err| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("cannot serialize value for cache key `{key}`: {err}"),
-            )
+            Error::internal(format!(
+                "cannot serialize value for cache key `{key}`: {err}"
+            ))
             .with_source(err)
         })?;
         self.set(key, bytes, ttl).await

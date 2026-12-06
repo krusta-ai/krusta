@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::error::BoxError;
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
@@ -72,7 +71,7 @@ impl OwnedConnection {
     fn get_mut(&mut self) -> Result<&mut Connection> {
         self.conn
             .as_mut()
-            .ok_or_else(|| Error::backend("SQLite connection already closed"))
+            .ok_or_else(|| Error::new(ErrorCode::Backend, "SQLite connection already closed"))
     }
 }
 
@@ -117,14 +116,14 @@ impl SqliteStore {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
-            let mut conn = Connection::open(&path).map_err(backend)?;
-            conn.busy_timeout(BUSY_TIMEOUT).map_err(backend)?;
+            let mut conn = Connection::open(&path).map_err(Error::backend)?;
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(Error::backend)?;
             enable_wal(&conn)?;
             configure(&mut conn)?;
             Ok(conn)
         })
         .await
-        .map_err(backend)??;
+        .map_err(Error::backend)??;
         Ok(Self::from_connection(conn))
     }
 
@@ -136,7 +135,7 @@ impl SqliteStore {
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
     pub fn in_memory() -> Result<Self> {
-        let mut conn = Connection::open_in_memory().map_err(backend)?;
+        let mut conn = Connection::open_in_memory().map_err(Error::backend)?;
         configure(&mut conn)?;
         Ok(Self::from_connection(conn))
     }
@@ -157,11 +156,11 @@ impl SqliteStore {
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
-                .map_err(|_| Error::backend("SQLite connection lock poisoned"))?;
+                .map_err(|_| Error::new(ErrorCode::Backend, "SQLite connection lock poisoned"))?;
             f(conn.get_mut()?)
         })
         .await
-        .map_err(backend)?
+        .map_err(Error::backend)?
     }
 
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
@@ -174,9 +173,9 @@ impl SqliteStore {
         self.call(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             let value = f(&tx)?;
-            tx.commit().map_err(backend)?;
+            tx.commit().map_err(Error::backend)?;
             Ok(value)
         })
         .await
@@ -188,20 +187,21 @@ impl SqliteStore {
 fn enable_wal(conn: &Connection) -> Result<()> {
     let mode: String = conn
         .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     if mode.eq_ignore_ascii_case("wal") {
         Ok(())
     } else {
-        Err(Error::backend(format!(
-            "SQLite could not enable WAL journaling (journal_mode is `{mode}`)"
-        )))
+        Err(Error::new(
+            ErrorCode::Backend,
+            format!("SQLite could not enable WAL journaling (journal_mode is `{mode}`)"),
+        ))
     }
 }
 
 /// Turns on foreign keys and applies the pending migrations.
 fn configure(conn: &mut Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", true)
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     migrate(conn)
 }
 
@@ -217,7 +217,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(backend)?;
+        .map_err(Error::backend)?;
     let current = user_version(&tx)?;
     if schema_is_current(current)? {
         // Dropping the transaction rolls it back: nothing was written.
@@ -228,11 +228,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         .zip(MIGRATIONS)
         .filter(|(version, _)| *version > current)
     {
-        tx.execute_batch(sql).map_err(backend)?;
+        tx.execute_batch(sql).map_err(Error::backend)?;
     }
     tx.pragma_update(None, "user_version", latest_version())
-        .map_err(backend)?;
-    tx.commit().map_err(backend)
+        .map_err(Error::backend)?;
+    tx.commit().map_err(Error::backend)
 }
 
 /// Schema version after applying every embedded migration.
@@ -243,7 +243,7 @@ fn latest_version() -> i64 {
 /// Reads `PRAGMA user_version`.
 fn user_version(conn: &Connection) -> Result<i64> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(backend)
+        .map_err(Error::backend)
 }
 
 /// Whether schema version `current` needs no migration; an error if this crate does not
@@ -251,22 +251,20 @@ fn user_version(conn: &Connection) -> Result<i64> {
 fn schema_is_current(current: i64) -> Result<bool> {
     let latest = latest_version();
     if current > latest || current < 0 {
-        return Err(Error::backend(format!(
-            "database schema version {current} is not supported by this version of \
+        return Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "database schema version {current} is not supported by this version of \
              krusta-sqlite (latest is {latest})"
-        )));
+            ),
+        ));
     }
     Ok(current == latest)
 }
 
-/// Wraps a driver error as a `backend` error.
-fn backend(err: impl Into<BoxError>) -> Error {
-    Error::backend(err)
-}
-
 /// Reads column `idx` of `row`.
 fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
-    row.get(idx).map_err(backend)
+    row.get(idx).map_err(Error::backend)
 }
 
 /// Serializes a value to the JSON text stored in a column.
@@ -275,11 +273,7 @@ fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
 /// [`ErrorCode::Internal`].
 fn to_json(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|err| {
-        Error::new(
-            ErrorCode::Internal,
-            format!("cannot serialize value for SQLite: {err}"),
-        )
-        .with_source(err)
+        Error::internal(format!("cannot serialize value for SQLite: {err}")).with_source(err)
     })
 }
 
@@ -344,7 +338,7 @@ fn collect_rows<T>(
     convert: impl Fn(&Row<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
     let mut items = Vec::new();
-    while let Some(row) = rows.next().map_err(backend)? {
+    while let Some(row) = rows.next().map_err(Error::backend)? {
         items.push(convert(row)?);
     }
     Ok(items)
@@ -373,7 +367,7 @@ impl ThreadStore for SqliteStore {
                         owner,
                     ])
                 })
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             if inserted == 0 {
                 return Err(Error::conflict(format!(
                     "thread `{}` already exists",
@@ -395,7 +389,7 @@ impl ThreadStore for SqliteStore {
                 stmt.query_row([id.as_str()], |row| Ok(thread_from_row(row)))
                     .optional()
             })
-            .map_err(backend)?
+            .map_err(Error::backend)?
             .transpose()
         })
         .await
@@ -431,7 +425,7 @@ impl ThreadStore for SqliteStore {
                          ORDER BY created_at DESC, id ASC LIMIT ?4"
                     )),
                 }
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
                 let mut rows = match after {
                     None => stmt.query(params![resource.as_str(), fetch]),
                     Some(ThreadCursor { created_at, id }) => stmt.query(params![
@@ -441,7 +435,7 @@ impl ThreadStore for SqliteStore {
                         fetch
                     ]),
                 }
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
                 collect_rows(&mut rows, thread_from_row)
             })
             .await?;
@@ -465,9 +459,9 @@ impl ThreadStore for SqliteStore {
                 "DELETE FROM krusta_messages WHERE thread_id = ?1",
                 [id.as_str()],
             )
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
             tx.execute("DELETE FROM krusta_threads WHERE id = ?1", [id.as_str()])
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             Ok(())
         })
         .await
@@ -480,7 +474,7 @@ impl ThreadStore for SqliteStore {
             let exists = tx
                 .prepare_cached("SELECT 1 FROM krusta_threads WHERE id = ?1")
                 .and_then(|mut stmt| stmt.exists([thread.as_str()]))
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             if !exists {
                 return Err(Error::not_found("thread", &thread));
             }
@@ -492,16 +486,16 @@ impl ThreadStore for SqliteStore {
                      WHERE thread_id = ?1",
                 )
                 .and_then(|mut stmt| stmt.query_row([thread.as_str()], |row| row.get(0)))
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             let mut insert = tx
                 .prepare_cached(
                     "INSERT INTO krusta_messages (thread_id, position, body) VALUES (?1, ?2, ?3)",
                 )
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             for (position, body) in (next..).zip(&bodies) {
                 insert
                     .execute(params![thread.as_str(), position, body])
-                    .map_err(backend)?;
+                    .map_err(Error::backend)?;
             }
             Ok(())
         })
@@ -526,14 +520,14 @@ impl ThreadStore for SqliteStore {
                     None => conn.prepare_cached(FIRST_MESSAGES),
                     Some(_) => conn.prepare_cached(NEXT_MESSAGES),
                 }
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
                 let mut rows = match after {
                     None => stmt.query(params![thread.as_str(), fetch]),
                     Some(MessageCursor(position)) => {
                         stmt.query(params![thread.as_str(), position, fetch])
                     }
                 }
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
                 collect_rows(&mut rows, |row| {
                     Ok((get::<i64>(row, 0)?, get::<String>(row, 1)?))
                 })
@@ -565,7 +559,7 @@ impl RunStore for SqliteStore {
                  ON CONFLICT (id) DO UPDATE SET body = excluded.body",
             )
             .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
             Ok(())
         })
         .await
@@ -580,7 +574,7 @@ impl RunStore for SqliteStore {
                         stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
                             .optional()
                     })
-                    .map_err(backend)
+                    .map_err(Error::backend)
             })
             .await?;
         body.map(|body| from_json(&body, "run")).transpose()
@@ -605,7 +599,7 @@ impl RunStore for SqliteStore {
                      ON CONFLICT (run_id, seq) DO NOTHING",
                 )
                 .and_then(|mut stmt| stmt.execute(params![run_id.as_str(), seq, state, created_at]))
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             if inserted == 0 {
                 return Err(Error::conflict(format!(
                     "checkpoint seq {seq} for run `{run_id}` is not the next one"
@@ -634,14 +628,16 @@ impl RunStore for SqliteStore {
                     })
                     .optional()
                 })
-                .map_err(backend)
+                .map_err(Error::backend)
             })
             .await?;
         row.map(|(seq, state, created_at)| {
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: u64::try_from(seq)
-                    .map_err(|_| Error::backend(format!("negative checkpoint seq {seq}")))?,
+                seq: u64::try_from(seq).map_err(|err| {
+                    Error::new(ErrorCode::Backend, format!("negative checkpoint seq {seq}"))
+                        .with_source(err)
+                })?,
                 state: from_json(&state, "checkpoint state")?,
                 created_at: Timestamp(created_at),
             })
@@ -656,12 +652,12 @@ mod tests {
     use std::thread::{self, ThreadId};
     use std::time::Duration;
 
-    use krusta_core::ErrorCode;
     use krusta_core::connector::{Thread, ThreadStore};
     use krusta_core::id::ResourceId;
+    use krusta_core::{Error, ErrorCode};
     use rusqlite::params;
 
-    use super::{FIRST_MESSAGES, NEXT_MESSAGES, SqliteStore, backend};
+    use super::{FIRST_MESSAGES, NEXT_MESSAGES, SqliteStore};
 
     /// Installs the close hook on `store` and returns the receiving end.
     fn watch_close(store: &SqliteStore) -> mpsc::Receiver<ThreadId> {
@@ -713,7 +709,7 @@ mod tests {
         store
             .call(|conn| {
                 conn.execute("UPDATE krusta_threads SET resource_id = 'not an id'", [])
-                    .map_err(backend)
+                    .map_err(Error::backend)
             })
             .await
             .unwrap();
