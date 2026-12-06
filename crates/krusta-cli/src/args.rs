@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use krusta_core::app::DEFAULT_ADDR;
+use krusta_core::app::{AppName, DEFAULT_ADDR};
 use krusta_core::{Error, Result};
 
 /// Help text for `krusta help`.
@@ -14,12 +14,15 @@ pub(crate) const USAGE: &str = "\
 krusta: create, run and build Krusta apps
 
 Usage:
+  krusta new <name> [--template basic|mcp|daytona] [--krusta-path <dir>]
   krusta dev [--addr <host:port>] [--open] [--release]
   krusta build [--out <dir>] [--target <triple>]
   krusta help | --help
   krusta version | --version
 
 Commands:
+  new      Create a project in ./<name> from a template (default: basic).
+           --krusta-path depends on a local Krusta checkout instead of the git repo.
   dev      Build and run the app; restart on change. Changes to krusta.json and
            instructions files restart the binary without recompiling.
   build    Build a release bundle: binary, krusta.json, instructions files and
@@ -31,6 +34,8 @@ Run inside a Krusta project (a directory with krusta.json and Cargo.toml).
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
+    /// `krusta new`.
+    New(NewArgs),
     /// `krusta dev`.
     Dev(DevArgs),
     /// `krusta build`.
@@ -39,6 +44,51 @@ pub(crate) enum Command {
     Help,
     /// `krusta version`.
     Version,
+}
+
+/// Options of `krusta new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewArgs {
+    /// Name of the app and of its directory.
+    pub(crate) name: AppName,
+    /// Which project to generate.
+    pub(crate) template: Template,
+    /// Where the generated project gets the `krusta` crate from.
+    pub(crate) krusta: KrustaSource,
+}
+
+/// Project templates of `krusta new`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Template {
+    /// One agent served over HTTP, with Studio in dev.
+    Basic,
+    /// The basic app plus the tools of an MCP server.
+    Mcp,
+    /// The basic app plus code execution and file tools in a Daytona sandbox.
+    Daytona,
+}
+
+impl Template {
+    /// Every template, for help and tests.
+    pub(crate) const ALL: [Self; 3] = [Self::Basic, Self::Mcp, Self::Daytona];
+
+    /// Name used on the command line.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Mcp => "mcp",
+            Self::Daytona => "daytona",
+        }
+    }
+}
+
+/// Where the generated `Cargo.toml` takes `krusta` from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KrustaSource {
+    /// The Git repository (default until the crate is published).
+    Git,
+    /// A local checkout: the repository root or `crates/krusta`.
+    Path(PathBuf),
 }
 
 /// Options of `krusta dev`.
@@ -85,6 +135,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let Some(command) = args.next() else {
         return Ok(Command::Help);
     };
+    if command == "new" {
+        let name = args
+            .next()
+            .filter(|name| !name.starts_with('-'))
+            .ok_or_else(|| Error::invalid_input("`krusta new` needs a name: krusta new <name>"))?;
+        return parse_new(&name, Flags::split(args)?);
+    }
     let flags = Flags::split(args)?;
     match command.as_str() {
         "dev" => parse_dev(flags),
@@ -98,6 +155,31 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             "unknown command {other:?}; run `krusta help`"
         ))),
     }
+}
+
+fn parse_new(name: &str, mut flags: Flags) -> Result<Command> {
+    let name = AppName::try_from(name)?;
+    let template = match flags.value("--template").as_deref() {
+        None => Template::Basic,
+        Some(value) => Template::ALL
+            .into_iter()
+            .find(|template| template.name() == value)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "unknown template {value:?}; use basic, mcp or daytona"
+                ))
+            })?,
+    };
+    let krusta = match flags.value("--krusta-path") {
+        Some(path) => KrustaSource::Path(PathBuf::from(path)),
+        None => KrustaSource::Git,
+    };
+    flags.none_left()?;
+    Ok(Command::New(NewArgs {
+        name,
+        template,
+        krusta,
+    }))
 }
 
 fn parse_dev(mut flags: Flags) -> Result<Command> {
@@ -148,7 +230,8 @@ struct Flags(Vec<(String, Option<String>)>);
 
 impl Flags {
     /// Known flags that take a value.
-    const WITH_VALUE: [&'static str; 3] = ["--addr", "--out", "--target"];
+    const WITH_VALUE: [&'static str; 5] =
+        ["--addr", "--out", "--target", "--template", "--krusta-path"];
 
     fn split(args: impl Iterator<Item = String>) -> Result<Self> {
         let mut flags = Vec::new();
@@ -241,6 +324,32 @@ mod tests {
                 target: Some("x86_64-unknown-linux-musl".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn new_command() {
+        let Command::New(new) = parse_str("new demo").unwrap() else {
+            panic!("not new")
+        };
+        assert_eq!(new.name.as_str(), "demo");
+        assert_eq!(new.template, Template::Basic);
+        assert_eq!(new.krusta, KrustaSource::Git);
+        let Command::New(new) =
+            parse_str("new demo --template daytona --krusta-path ../k").unwrap()
+        else {
+            panic!("not new")
+        };
+        assert_eq!(new.template, Template::Daytona);
+        assert_eq!(new.krusta, KrustaSource::Path(PathBuf::from("../k")));
+        for bad in [
+            "new",
+            "new --template mcp",
+            "new Demo",
+            "new demo --template x",
+            "new demo x",
+        ] {
+            assert!(parse_str(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
