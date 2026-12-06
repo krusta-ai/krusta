@@ -305,7 +305,7 @@ fn stored_id<T: TryFrom<String, Error = Error>>(
     T::try_from(get::<String>(row, idx)?).map_err(|err| {
         Error::new(
             ErrorCode::Backend,
-            format!("corrupt {what} in SQLite: {err}"),
+            format!("corrupt {what} in SQLite: {}", err.message()),
         )
         .with_source(err)
     })

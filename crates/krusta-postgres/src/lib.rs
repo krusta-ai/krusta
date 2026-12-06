@@ -326,7 +326,7 @@ fn stored_id<T: TryFrom<String, Error = Error>>(row: &Row, idx: usize, what: &st
     T::try_from(get::<String>(row, idx)?).map_err(|err| {
         Error::new(
             ErrorCode::Backend,
-            format!("corrupt {what} in Postgres: {err}"),
+            format!("corrupt {what} in Postgres: {}", err.message()),
         )
         .with_source(err)
     })

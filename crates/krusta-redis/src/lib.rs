@@ -111,7 +111,7 @@ fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
 fn corrupt(err: Error) -> Error {
     Error::new(
         ErrorCode::Backend,
-        format!("invalid value stored in redis: {err}"),
+        format!("invalid value stored in redis: {}", err.message()),
     )
     .with_source(err)
 }
