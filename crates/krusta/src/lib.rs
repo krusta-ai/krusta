@@ -7,7 +7,8 @@
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
-//! `redis`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
+//! `redis`, `cloudflare` and `daytona`, and the Studio web UI behind `studio`. Agents,
+//! the HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -43,6 +44,10 @@ pub use krusta_cloudflare as cloudflare;
 /// Daytona `SandboxProvider`. Feature `daytona`.
 #[cfg(feature = "daytona")]
 pub use krusta_daytona as daytona;
+
+/// Krusta Studio, the web UI, as an axum `Router` under `/studio`. Feature `studio`.
+#[cfg(feature = "studio")]
+pub use krusta_studio as studio;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {

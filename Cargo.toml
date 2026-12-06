@@ -20,6 +20,7 @@ krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
 krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
 krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
 krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
+krusta-studio = { path = "crates/krusta-studio", version = "0.0.0" }
 
 async-trait = "0.1"
 futures-core = "0.3"
@@ -45,8 +46,13 @@ quick-xml = { version = "0.41", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "multipart"] }
 sha2 = "0.10"
 
+# Krusta Studio (krusta-studio): the web UI, embedded in the binary. Crates add the axum
+# features they need (for example `http1` and `tokio` to serve, `json` for test servers).
+axum = { version = "0.8", default-features = false }
+rust-embed = { version = "8", features = ["mime-guess"] }
+
 # Test-only.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 wiremock = "0.6"
 
