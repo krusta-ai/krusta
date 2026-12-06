@@ -102,13 +102,13 @@ cannot read itself (model API keys, agent settings). Migrations follow the packa
 ### The `Krusta` service
 
 The app builds its agents in a service factory, where it can read config and resolve other
-services. `Krusta::new` takes the server **builder** and installs [`LaravelAuth`] itself, so
-an app cannot forget it and leave the API open to every logged-in user (with no
-authenticator, RFC 0006 makes every caller share one owner, so every logged-in user would
-see every thread). With `LaravelAuth` each Laravel user is a distinct owner (see
-"Ownership"). It also calls `ServerBuilder::require_store()`, so `new` fails when
-the app set no store: web and worker processes must share one (`LaravelStore` or another
-durable store), which the default `MemoryStore` is not.
+services. `Krusta::new` takes the server **builder** and installs [`LaravelAuth`] itself,
+so an app cannot forget it and leave the API open to every logged-in user (with no
+authenticator, every caller has no principal and shares the ownerless data under RFC 0006,
+so every logged-in user would see every thread). With `LaravelAuth` each Laravel user is a
+distinct owner (see "Ownership"). It also calls `ServerBuilder::require_store()`, so `new`
+fails when the app set no store: web and worker processes must share one (`LaravelStore`
+or another durable store), which the default `MemoryStore` is not.
 
 ```rust
 /// Krusta inside a Laravel Rust app: the configured server, its agents and its store.
@@ -143,9 +143,9 @@ impl Krusta {
     /// ends (finished or suspended). The run is live in this process like one started over
     /// HTTP: listed, streamed, resumed and cancelled through the API by its owner.
     ///
-    /// `caller` must have a user (from [`caller`]): a run without an owner is visible to no
-    /// API caller under `LaravelAuth`, so an empty context is `invalid_input`. The same holds
-    /// for [`Krusta::dispatch`].
+    /// `caller` must hold a user principal (from [`caller`]): a run without an owner is
+    /// visible to no API caller under `LaravelAuth`, so an empty context is
+    /// `invalid_input`. The same holds for [`Krusta::dispatch`].
     ///
     /// A controller that calls this inside a request is bound by the route's `Timeout`
     /// (30 s by default in Laravel Rust); raise it on that route for long runs, or use
@@ -172,10 +172,12 @@ impl Krusta {
     ) -> krusta_core::Result<RunId>;
 }
 
-/// The caller of a Laravel request as Krusta sees it: `RequestContext::for_user` with
-/// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json`
-/// (without quotes for string ids). `None` for a guest. [`forward`] uses it too, so a run started from a
-/// controller is visible to the same user through the API.
+/// The caller of a Laravel request as Krusta sees it: a `RequestContext` whose `caller` is
+/// `Caller::new(Some(Principal::User { user_id }), Scope::local())` (what
+/// `RequestContext::for_user` builds), with the `UserId` `"<U::KIND>:<id>"`, where `id` is
+/// `Auth<U>::id()` serialized with `serde_json` (without quotes for string ids). An id that
+/// fails `UserId` is `invalid_input`. `None` for a guest. [`forward`] uses it too, so a run
+/// started from a controller is visible to the same user through the API.
 pub async fn caller<U: KrustaUser>(
     auth: &laravel::auth::Auth<U>,
 ) -> krusta_core::Result<Option<RequestContext>>;
@@ -285,10 +287,10 @@ group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails 
 ### Ownership
 
 RFC 0006 ("Ownership") already scopes everything to the caller that created it: runs,
-threads (per resource), their messages and traces belong to `Owner::of(context)`, and other
-callers get `404` or an empty listing. `krusta-laravel` adds nothing to that; it only
-makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
-`"<KIND>:<id>"` user ids). So:
+threads (per resource), their messages and traces belong to the caller's owner
+(`Caller::owner`, a `Principal`, in the caller's tenant), and other callers get `404` or
+an empty listing. `krusta-laravel` adds nothing to that; it only makes sure each Laravel
+user is a distinct, non-empty owner (`LaravelAuth` with `"<KIND>:<id>"` user ids). So:
 
 - Threads and messages: only the user whose run created the thread sees them.
 - Resources: a resource id is scoped by its owner (RFC 0006, "Resources"), so any id
@@ -299,8 +301,8 @@ makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
 - Traces: visible only to a caller that owns every run they name (a trace naming no run is
   visible to no Laravel user).
 - `Krusta::run` and `Krusta::dispatch` go through `RunManager`, which records and checks
-  the owner like the `/v1` routes. App code that reads `ServerState::store()` directly
-  checks `Owner::owns` itself (RFC 0006).
+  the owner like the `/v1` routes. App code uses `ServerState::scoped(&caller)` (RFC 0006)
+  and checks `Caller::owns` itself.
 
 Tests cover each route and `run` with two users, and two user types with the same id.
 
@@ -329,14 +331,16 @@ impl RunStore for LaravelStore { /* ... */ }
 // `Store` comes from krusta-core's blanket impl.
 ```
 
-- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`, and
-  `krusta_queued_runs` (`run_id` primary key and a JSON `body`: one queued-run record per
-  run, with no foreign key to the run, added by a second package migration). On
-  PostgreSQL the columns and types match `krusta-postgres` (`JSONB` payloads), so an app can
-  switch between the two stores on the same database; the migrations use
-  `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and ids are
-  `VARCHAR(255)` (MySQL cannot index a `TEXT` primary key); on SQLite payloads are `TEXT`,
-  like `krusta-sqlite`. Timestamps are integer milliseconds everywhere.
+- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`,
+  `krusta_resources` (`(tenant_id, owner, resource_id)` primary key, owner `''` when there
+  is none) and `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON `body`:
+  one queued-run record per run, with no foreign key to the run, added by a second package
+  migration). Every table carries `tenant_id` as the first column of its primary key and
+  indexes (RFC 0011). On PostgreSQL the columns and types match `krusta-postgres` (`JSONB`
+  payloads), so an app can switch between the two stores on the same database; the
+  migrations use `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and
+  ids are `VARCHAR(255)` (MySQL cannot index a `TEXT` primary key); on SQLite payloads are
+  `TEXT`, like `krusta-sqlite`. Timestamps are integer milliseconds everywhere.
 - SQL is written per `laravel::db::Driver` where dialects differ (upserts, keyset
   pagination). Queries use bound parameters only.
 
@@ -345,21 +349,24 @@ impl RunStore for LaravelStore { /* ... */ }
 ```rust
 /// Queued job that runs one stored, `pending` run on a Laravel queue worker.
 ///
-/// Carries ids only: the request and the caller's context are in the run's queued-run
-/// record, and the owner is on the run, so the
-/// payload stays small (SQS and some Redis setups cap message size) and no caller data
-/// lands in the jobs table.
+/// Carries only ids (the tenant and the run id; run ids are unique per tenant, RFC 0011):
+/// the request and the caller's context are in the run's queued-run record, and the owner
+/// is on the run, so the payload stays small (SQS and some Redis setups cap message size)
+/// and no caller data lands in the jobs table.
 #[derive(Debug, Clone, laravel::queue::Queueable)]
 pub struct RunAgent {
+    /// The tenant of the run, from the caller's `scope`.
+    pub tenant_id: TenantId,
     /// The run that `Krusta::dispatch` stored as `pending`.
     pub run_id: RunId,
 }
 
 #[laravel::queue::job(name = "krusta.run_agent", tries = 1, timeout = 10.minutes())] // same as RUN_TIMEOUT
 impl RunAgent {
-    /// Starts the stored run with `RunManager::start_stored` and waits for its segment to
-    /// end. A run that is missing (for example a `MemoryStore` in the worker) fails with
-    /// `not_found`; one that is no longer `pending` is skipped.
+    /// Starts the stored run with `RunManager::start_stored(agent, &self.tenant_id,
+    /// &self.run_id)` and waits for its segment to end. A run that is missing (for example
+    /// a `MemoryStore` in the worker) fails with `not_found`; one that is no longer
+    /// `pending` is skipped.
     async fn handle(self, krusta: Inject<Krusta>) -> laravel::Result<()>;
     /// Marks the run `failed` unless it is already terminal (idempotent).
     async fn failed(self, error: &laravel::Error, krusta: Inject<Krusta>) -> laravel::Result<()>;
@@ -470,7 +477,7 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | `RunManager::store_pending`, `RunManager::start_stored`, `StoredRunGuard` (types below) | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
 | Behaviour change: `cancel` of a queued run (one with a queued-run record) that is not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` answers `conflict`, because a worker owns it (a worker that dies has its job fail, and `failed` stores the run as failed). Other statuses keep today's behaviour (a `suspended` queued run is cancelled and its record deleted). Runs without the record keep today's behaviour (a stored `running` run left by a previous process is cancelled). `resume` of a run that is not live already answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
 | Spawned run tasks instrumented with the current span | `krusta-server` | Traces |
-| The queued-run record, **not** a wire field: the validated request and the caller's full `RequestContext` (`values` included, so the agent sees the same context as with `start`), kept by stores in a store-only record (`RunStore::put_queued_run`, `get_queued_run`, `delete_queued_run`, provided methods answering `unsupported`). Written by `store_pending`, read by `start_stored`, deleted when the run reaches a terminal status | `krusta-core`, `krusta-server`, every store, RFC 0006 | Queued runs (#50) |
+| The queued-run record, **not** a wire field: the validated request and the caller's full `RequestContext` (`values` included, so the agent sees the same context as with `start`), kept by stores in a store-only record (`RunStore::put_queued_run`, `get_queued_run`, `delete_queued_run`, provided methods answering `unsupported`; each takes the tenant, RFC 0011). Written by `store_pending`, read by `start_stored`, deleted when the run reaches a terminal status | `krusta-core`, `krusta-server`, every store, RFC 0006 | Queued runs (#50) |
 
 ```rust
 impl RunManager {
@@ -493,6 +500,7 @@ impl RunManager {
     pub async fn start_stored(
         self: &Arc<Self>,
         agent: Arc<dyn AgentRunner>,
+        tenant: &TenantId,
         run_id: &RunId,
     ) -> Result<Option<StoredRunGuard>>;
 }
@@ -510,7 +518,8 @@ impl StoredRunGuard {
 }
 ```
 
-The conditional write (`RunStore::transition_run(id, from: RunStatus, to: &Run) -> Result<bool>`,
+The conditional write
+(`RunStore::transition_run(tenant, id, from: RunStatus, to: &Run) -> Result<bool>`,
 provided method answering `unsupported`) also keeps `failed` and a failed push from
 overwriting a run that already finished. A second live delivery of the same job is
 prevented by Laravel's reservation and heartbeats, not by this write. `store_pending`
@@ -562,9 +571,9 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 
 ## Open questions
 
-- `tenant_id` from Laravel (team, organization): a hook on `LaravelAuth`, or apps wrap it
-  in their own `Authenticator` (which must override `authenticate_parts`, not only
-  `authenticate`).
+- The tenant from Laravel (team, organization; `caller.scope` of RFC 0011): a hook on
+  `LaravelAuth`, or apps wrap it in their own `Authenticator` (which must override
+  `authenticate_parts`, not only `authenticate`).
 - Live events for queued runs before phase 6 (Laravel broadcasting is an option).
 - Serving the Studio inside the app (under the same prefix, behind the app's auth).
 - Where the starter kit lives: a directory in this repository or its own repository.

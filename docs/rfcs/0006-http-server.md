@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Phase: 1
-- Issues: #31, #32, #33, #34, #35, #36, #18, #547, #552
+- Issues: #31, #32, #33, #34, #35, #36, #18, #531, #547, #552
 
 ## Summary
 
@@ -49,11 +49,18 @@ pub trait AgentRunner: Send + Sync {
 }
 
 #[non_exhaustive]
-pub struct RequestContext { pub user_id: Option<String>, pub tenant_id: Option<String>,
+pub struct RequestContext { /// Who calls, in which tenant and project, with which roles
+                            /// (RFC 0011). Filled by the `Authenticator`.
+                            pub caller: Caller,
                             pub values: Map<String, Value>,
                             /// Typed values (one per type, shared in an `Arc`); not
                             /// serialized, so a queued run read back from a store has none.
                             #[serde(skip)] pub extensions: Extensions }
+impl RequestContext {
+    /// A user in the local scope: `Caller::new(Some(Principal::User { user_id }),
+    /// Scope::local())`.
+    pub fn for_user(user_id: UserId) -> Self;
+}
 #[non_exhaustive]
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
@@ -63,7 +70,12 @@ pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
 `Extensions` (#349) is `Debug + Clone + Default` and holds at most one value per type, in an
 `Arc`. Two maps are equal when they hold the same types with the same shared values (clones
 are equal). `RequestContext` is not a wire type, so the HTTP API, `spec/schemas/` and the
-wire format do not change.
+wire format do not change. It replaced its `user_id` and `tenant_id` strings with `caller`
+(RFC 0011). A context stored by an earlier release (a queued run) with only a `user_id`
+reads as that user in the `default` tenant. One that names a tenant fails with `backend`
+until the backend migration of RFC 0011 (order of work, step 4) converts it; one whose
+`user_id` is not a valid `UserId` fails with `backend` and is a migration error the
+operator sees. Nothing runs under the wrong caller.
 
 `RunEvent` gains an additive variant, `Message { message: Message }`, sent once per
 completed assistant or tool-results message. The non-streaming response (`RunResult`) is
@@ -126,6 +138,8 @@ impl ServerBuilder {
     pub fn require_store(self) -> Self;
     pub fn traces(self, traces: Arc<dyn TraceQuery>) -> Self;   // default: none (501 unsupported)
     pub fn auth(self, auth: Arc<dyn Authenticator>) -> Self;    // default: none (open API)
+    /// How callers map to tenants (see Ownership). Default: `TenancyMode::Single`.
+    pub fn tenancy(self, mode: TenancyMode) -> Self;
     pub fn streams(self, config: StreamConfig) -> Self;
     pub fn cors(self, cors: CorsConfig) -> Self;
     /// Custom routes with access to ServerState; behind auth, outside /v1.
@@ -143,15 +157,21 @@ pub struct ServerState { /* Arc inside */ }
 impl ServerState {
     pub fn agent(&self, id: &AgentId) -> Option<Arc<dyn AgentRunner>>;
     pub fn agents(&self) -> impl Iterator<Item = &Arc<dyn AgentRunner>>;
+    /// The store, not bound to a tenant: for operators and migrations. Routes use `scoped`.
     pub fn store(&self) -> &Arc<dyn Store>;
+    /// The store bound to `caller.scope.tenant_id` (RFC 0011 `Scoped`): what the `/v1`
+    /// routes and custom routes use.
+    pub fn scoped(&self, caller: &Caller) -> Scoped<'_, dyn Store>;
     /// An `Arc`, so a handler can move a clone into a spawned task.
     pub fn runs(&self) -> &Arc<RunManager>;
     /// The trace reader given to `ServerBuilder::traces`, if any.
     pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>>;
 }
 
-/// Request context extractor for custom routes (the authenticated caller).
-pub struct Caller(pub RequestContext);
+/// Request context extractor for custom routes (the authenticated request). Named
+/// `CallerContext` so it does not clash with `krusta_core::principal::Caller`, which it
+/// holds in `.0.caller`.
+pub struct CallerContext(pub RequestContext);
 ```
 
 ### Runs and streams (issue #18)
@@ -220,8 +240,9 @@ impl RunManager {
         caller: RequestContext) -> Result<RunId>;
     /// `pending -> running` with `RunStore::transition_run`, then starts the agent with the
     /// record's request and context. `Ok(None)` when the run is no longer `pending`.
-    pub async fn start_stored(self: &Arc<Self>, agent: Arc<dyn AgentRunner>, run_id: &RunId)
-        -> Result<Option<StoredRunGuard>>;
+    /// Runs live in a tenant (ids are unique per tenant), so a stored run is named by both.
+    pub async fn start_stored(self: &Arc<Self>, agent: Arc<dyn AgentRunner>,
+        tenant: &TenantId, run_id: &RunId) -> Result<Option<StoredRunGuard>>;
 }
 
 #[must_use]
@@ -314,78 +335,115 @@ on any worker without repeating a finished effect. What changes for the server:
 
 ### Ownership
 
-Everything a caller creates through the API belongs to that caller. Reading another
-caller's data answers as for an unknown id (`404`, or an empty listing), so reads never
-reveal that someone else's data exists.
+Everything a caller creates through the API belongs to that caller, in the caller's
+tenant. Reading another caller's data answers as for an unknown id (`404`, or an empty
+listing), so reads never reveal that someone else's data exists. Data of another tenant
+is never read at all.
 
 ```rust
-// krusta_core::owner (new module; replaces the unreleased `run::RunOwner`, same JSON shape)
-pub struct Owner { pub user_id: Option<String>, pub tenant_id: Option<String> }
-impl Owner {
-    /// None when the context has no user and no tenant.
-    pub fn of(context: &RequestContext) -> Option<Owner>;
-    /// `owner == Owner::of(context)`. A context with a user or tenant never owns what has
-    /// no owner; a context with neither owns only what has no owner.
-    pub fn owns(owner: Option<&Owner>, context: &RequestContext) -> bool;
+// krusta_core::principal (RFC 0011; `owner` and `owns` are added here and go into RFC
+// 0011 with their code)
+pub enum Principal { User { user_id }, ServiceAccount { service_account_id },
+                     Agent { agent_id, run_id, on_behalf_of: Box<Principal> }, Unknown }
+pub struct Caller { pub principal: Option<Principal>, pub scope: Scope,
+                   pub roles: Vec<ProjectRole> }
+impl Caller {
+    /// The owner of what the caller creates: `principal.subject()`, so what an agent
+    /// creates belongs to the user or service account it acts for. None without a
+    /// principal (authentication off).
+    pub fn owner(&self) -> Option<Principal>;
+    /// Whether the caller owns a record of `tenant` owned by `owner`: the caller's tenant
+    /// and the same subject. A caller without a principal owns only what has no owner; a
+    /// principal whose subject is `Unknown` owns nothing.
+    pub fn owns(&self, tenant: &TenantId, owner: Option<&Principal>) -> bool;
 }
-// Additive, optional wire fields:
-pub struct Run    { /* ... */ pub owner: Option<Owner> }
-pub struct Thread { /* ... */ pub owner: Option<Owner> }
+// Wire fields (v1 is unpublished, so the shape change from the earlier untagged
+// `{user_id, tenant_id}` object is allowed; see RFC 0001):
+pub struct Run    { /* ... */ pub tenant_id: TenantId, pub owner: Option<Principal> }
+pub struct Thread { /* ... */ pub tenant_id: TenantId, pub owner: Option<Principal> }
 ```
 
-v1 is not published yet (no release, no crates), so renaming `RunOwner` to `Owner` is not a
-breaking change.
+Stored owners of earlier releases still read: `{user_id}` reads as `Principal::User`, and
+a `user_id` that is not a valid `UserId` fails with `backend`. The backend migration that
+adds the tenant column (RFC 0011, order of work, step 4) moves a record whose earlier
+owner names a tenant to that tenant and converts the owner as RFC 0011 describes; until
+then such an owner fails to read with `backend`, never silently in `default`.
 
-- **Runs:** the server records `Owner::of(context)` in `Run.owner` when it creates the run.
-  Only the owner lists, reads, streams, resumes or cancels it, live or read back from the
-  store.
-- **Threads:** the server records the owner in `Thread.owner` when it creates the thread
+- **Tenants (RFC 0011):** every stored record carries its `tenant_id`, and every storage
+  key starts with it. Ids are unique per tenant: the same thread id in two tenants names
+  two unrelated threads. The `/v1` routes reach the store through
+  `ServerState::scoped(&caller)`, a handle bound to `caller.scope.tenant_id`, so no route
+  can name another tenant; a write through it whose record carries another tenant fails
+  with `internal`. `ServerState::store()` is not bound to a tenant and stays for
+  operators and migrations.
+- **Tenancy mode:** `TenancyMode::Single` (the default) puts every caller in
+  `TenantId::local()` (`default`) and rejects with `unauthorized` a caller whose
+  authenticator set another tenant. `TenancyMode::Multi` takes the tenant from the
+  authenticator and rejects with `unauthorized` a caller left in `default`, unless
+  authentication is off. The routes are the same in both modes: the tenant comes from the
+  credential, never from the URL or the body.
+- **Runs:** the server records `caller.owner()` and the caller's tenant in the run when it
+  creates it. Only the owner lists, reads, streams, resumes or cancels it, live or read
+  back from the store.
+- **Threads:** the server records the owner and the tenant when it creates the thread
   (on the first run that names it). `GET`/`DELETE /v1/threads/{id}` and
   `GET /v1/threads/{id}/messages` answer as for an unknown thread to anyone else (`DELETE`
   stays `204` and deletes nothing). A run that names another caller's thread is `404`;
   this check comes before the resource-mismatch `conflict`, which is only for the caller's
   own threads. `ThreadStore` backends store and
   return `owner` unchanged (conformance suite); SQL backends add a nullable `owner` column
-  in a new migration.
+  in a new migration, and `tenant_id` as the first column of every key (RFC 0011,
+  "Storage traits").
 - **Resources:** a resource id is scoped by its owner: two callers may use the same
   resource id, and each one only ever sees and runs in its own threads of it. Nothing
-  claims a resource, so using a resource id never depends on what another caller did
-  with the same id. A run that names a resource needs no check beyond the owner check of
-  the thread it names, if any. `GET /v1/threads?resource_id=` lists only the
-  caller's threads of that resource; the listing filters each page, so a page can hold
-  fewer than `limit` items, as for traces, and clients keep paging while `next_cursor` is
-  set. Data kept per resource outside a thread (tool data, future working memory or
-  semantic recall) is keyed by the owner and the resource together; `ToolContext`
-  carries both (`resource_id` and the run's `RequestContext`). RFC 0011 moves this into
-  the storage keys: stored resources keyed by `(tenant, owner, resource)` and a thread
-  listing filtered by owner in the store.
-- **Taken ids:** thread ids are global, so creating a thread under an id that another
-  caller already uses answers `404`. Applications use generated thread ids
+  claims a resource, so using a resource id never depends on what another caller did with
+  the same id. A run that names a resource needs no check beyond the owner check of the
+  thread it names, if any. `GET /v1/threads?resource_id=` lists only the caller's threads
+  of that resource. Until stores filter by owner (`ThreadFilter.owner`, below), the
+  listing filters each page, so a page can hold fewer than `limit` items, as for traces,
+  and clients keep paging while `next_cursor` is set. Data kept per resource outside a
+  thread (tool data, future working memory or semantic recall) is keyed by the owner and
+  the resource together; `ToolContext` carries both (`resource_id` and the run's
+  `RequestContext`). The storage keys follow the same rule: a stored `Resource` is keyed
+  by `(tenant, owner, resource)`, the owner being `PrincipalKey` (`user:<id>` or
+  `service_account:<id>`, never an agent), and the thread listing filters by owner in the
+  store (`ThreadFilter.owner`).
+- **Taken ids:** thread ids are unique per tenant, so creating a thread under an id that
+  another caller of the same tenant already uses answers `404`; ids in other tenants
+  never collide. Applications use generated thread ids
   (`ThreadId::generate`). Resource ids are not taken this way (see Resources).
 - **Traces:** a trace is visible only to a caller that owns every run named by a
   `krusta.run.id` attribute in its spans; a run that cannot be read back counts as not
   owned. To find those runs, the listing reads each trace on the page (`get_trace`). A
-  trace that names no run is visible only to callers without user and tenant.
+  trace that names no run is visible only to callers without a principal. Spans carry
+  `krusta.tenant.id` (and `krusta.project.id` when set). The server filters every trace
+  it reads on that attribute before any other rule: a trace of another tenant answers as
+  unknown (`404`, or left out of a listing). `TraceQuery` itself takes no tenant.
   `TraceSummary.run_id` stays the root span's run. The listing filters each page, so a
   page can hold fewer than `limit` items, even none while `next_cursor` is set: clients
   keep paging.
-- **Callers without user and tenant** (authentication off, or an `Authenticator` that sets
-  neither) see only what has no owner, and share it with each other.
-- Data stored before owners were recorded has no owner, so callers with a user or tenant
-  never see it (fail closed). Backfilling `owner` is an operator task.
+- **Callers without a principal** (authentication off) see only what has no owner in
+  their tenant, and share it with each other. With an authenticator set, a context
+  without a principal is answered `401 unauthorized`, so an authenticator that forgets the
+  principal fails loudly instead of sharing the ownerless data.
+- Data stored before owners were recorded has no owner, so callers with a principal never
+  see it (fail closed). Backfilling `owner` is an operator task.
 - Ownership is enforced by the `/v1` routes and `RunManager` only. Custom routes and
-  application code that use `ServerState::store()` must check `Owner::owns` with `Caller`
-  and set `Thread.owner` themselves; code that lists a resource's threads keeps paging
-  past other callers' threads. A thread recreated without an owner (for example by
-  memory after the thread was deleted mid-run) is hidden from callers with a user or
-  tenant.
+  application code use `ServerState::scoped(&caller)` (or, for operators,
+  `ServerState::store()`), check `Caller::owns` and set `Thread.owner` themselves; until
+  stores filter by owner, code that lists a resource's threads keeps paging past other
+  callers' threads. A thread recreated without an owner (for example by memory after the
+  thread was deleted mid-run) is hidden from callers with a principal.
 
 ### Authentication and middleware (issue #34)
 
 ```rust
 #[async_trait]
 pub trait Authenticator: Send + Sync {
-    /// Ok(context) to let the request in; Err(unauthorized) to answer 401.
+    /// Ok(context) to let the request in; Err(unauthorized) to answer 401. The context's
+    /// `caller` (principal, tenant, project, roles) comes from the credential (a token
+    /// claim, an API key, an extension set by trusted code), never from a request body or
+    /// a header the client chooses.
     async fn authenticate(&self, headers: &http::HeaderMap) -> Result<RequestContext>;
     /// What the server calls. Provided: `self.authenticate(&parts.headers)`. Override it
     /// to read the method, URI or request extensions, which clients cannot set (the
@@ -402,7 +460,8 @@ pub trait Authenticator: Send + Sync {
 pub struct SimpleAuth { /* digests and user ids */ }
 impl SimpleAuth {
     pub fn new() -> Self;
-    /// Accepts `token`, as user `user_id`. Empty tokens are rejected (invalid_input).
+    /// Accepts `token`, as user `user_id` in the `default` tenant. Empty tokens and user
+    /// ids that are not a valid `UserId` are rejected (invalid_input).
     pub fn token(self, token: impl Into<String>, user_id: impl Into<String>) -> Result<Self>;
     /// Reads KRUSTA_API_KEY (one token, user "default"); Ok(None) when unset.
     pub fn from_env() -> Result<Option<Self>>;
@@ -494,9 +553,6 @@ PR that adds it (AGENTS.md rule 5):
 
 ## Open questions
 
-- A thread listing by resource filters by owner after reading from the store, so a
-  resource that many callers use costs more pages for each of them. RFC 0011 filters by
-  owner in the store (`ThreadFilter`).
 - Sharing between users of the same tenant.
 - Filtering a trace listing reads each trace (`get_trace`) and each run it names
   (`get_run`); a `TraceQuery` that returns run ids per trace would avoid this.
