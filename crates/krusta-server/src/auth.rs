@@ -58,11 +58,22 @@ impl SimpleAuth {
         Self::default()
     }
 
-    /// Accepts `token` as user `user_id`. Empty tokens are rejected with `invalid_input`.
+    /// Accepts `token` as user `user_id`.
+    ///
+    /// Surrounding whitespace is trimmed (as it is from the `Authorization` header), so a
+    /// token read from a file with a trailing newline still matches. After trimming, the
+    /// token must be non-empty visible ASCII without spaces, or `invalid_input` is
+    /// returned: anything else could never be sent in an HTTP header.
     pub fn token(mut self, token: impl Into<String>, user_id: impl Into<String>) -> Result<Self> {
         let token = token.into();
-        if token.trim().is_empty() {
+        let token = token.trim();
+        if token.is_empty() {
             return Err(Error::invalid_input("API token must not be empty"));
+        }
+        if !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::invalid_input(
+                "API token must be visible ASCII, without spaces",
+            ));
         }
         self.tokens.push((digest(token.as_bytes()), user_id.into()));
         Ok(self)
@@ -193,6 +204,21 @@ mod tests {
     #[test]
     fn empty_tokens_are_rejected() {
         assert!(SimpleAuth::new().token("  ", "x").is_err());
+    }
+
+    #[tokio::test]
+    async fn configured_tokens_are_trimmed() {
+        let auth = SimpleAuth::new().token(" alpha\n", "ana").unwrap();
+        let ctx = auth.authenticate(&headers("Bearer alpha")).await.unwrap();
+        assert_eq!(ctx.user_id.as_deref(), Some("ana"));
+    }
+
+    #[test]
+    fn tokens_that_cannot_be_sent_in_a_header_are_rejected() {
+        for bad in ["al pha", "alpha\nbeta", "tok\u{e9}n", "a\tb", "nul\0"] {
+            let err = SimpleAuth::new().token(bad, "x").unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{bad:?}");
+        }
     }
 
     #[test]
