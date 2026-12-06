@@ -28,18 +28,12 @@ fn store() -> Option<VectorizeStore> {
     Some(VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(120)))
 }
 
-/// Every conformance check except `filters_select_by_metadata`, whose `Or` and `Not` cases
-/// Vectorize cannot express (they fail with `unsupported`, checked below).
+/// The whole conformance suite. Its filter check accepts `unsupported` for `Or` and `Not`,
+/// which Vectorize cannot express; the test below checks that Vectorize says so.
 #[tokio::test]
 async fn vectorize_store_conforms() {
     let Some(store) = store() else { return };
-    vector::create_index_is_idempotent(store.clone()).await;
-    vector::unknown_index_is_not_found(store.clone()).await;
-    vector::wrong_dimensions_are_rejected(store.clone()).await;
-    vector::query_orders_by_similarity(store.clone()).await;
-    vector::upsert_replaces_by_id(store.clone()).await;
-    vector::delete_ignores_missing_ids(store.clone()).await;
-    vector::every_metric_ranks_the_same_vector_first(store).await;
+    vector::run_all(|| store.clone()).await;
 }
 
 fn record(id: &str, vector: [f32; 3], metadata: Value) -> VectorRecord {

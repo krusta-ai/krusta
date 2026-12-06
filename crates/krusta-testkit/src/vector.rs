@@ -7,7 +7,7 @@ use krusta_core::ErrorCode;
 use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
 use serde_json::{Map, Value, json};
 
-/// Runs every check against fresh stores from `make`.
+/// Runs every check against stores from `make` (fresh or shared).
 pub async fn run_all<V: VectorStore, F: Fn() -> V>(make: F) {
     create_index_is_idempotent(make()).await;
     unknown_index_is_not_found(make()).await;
@@ -21,10 +21,7 @@ pub async fn run_all<V: VectorStore, F: Fn() -> V>(make: F) {
 
 /// A unique index name, so checks never collide on a shared backend.
 pub fn index_name(check: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let millis = krusta_core::time::Timestamp::now().as_millis() % 100_000_000;
-    format!("kt-{check}-{millis}-{}", N.fetch_add(1, Ordering::Relaxed))
+    crate::unique_name(check)
 }
 
 fn record(id: &str, vector: [f32; 3], metadata: Value) -> VectorRecord {
@@ -51,7 +48,7 @@ async fn ids(store: &impl VectorStore, index: &str, q: &VectorQuery) -> Vec<Stri
     store
         .query(index, q)
         .await
-        .unwrap()
+        .expect("query")
         .into_iter()
         .map(|m| m.id)
         .collect()
@@ -63,20 +60,20 @@ pub async fn create_index_is_idempotent(store: impl VectorStore) {
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     let err = store
         .create_index(&index, 4, DistanceMetric::Cosine)
         .await
-        .unwrap_err();
+        .expect_err("create_index with other dimensions succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "other dimensions");
     let err = store
         .create_index(&index, 3, DistanceMetric::Euclidean)
         .await
-        .unwrap_err();
+        .expect_err("create_index with another metric succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "other metric");
 }
 
@@ -86,12 +83,12 @@ pub async fn unknown_index_is_not_found(store: impl VectorStore) {
     let err = store
         .upsert(&index, &[record("a", [1.0, 0.0, 0.0], json!({}))])
         .await
-        .unwrap_err();
+        .expect_err("upsert to a missing index succeeded");
     assert_eq!(err.code(), ErrorCode::NotFound, "upsert");
     let err = store
         .query(&index, &query([1.0, 0.0, 0.0], 1, None))
         .await
-        .unwrap_err();
+        .expect_err("query on a missing index succeeded");
     assert_eq!(err.code(), ErrorCode::NotFound, "query");
 }
 
@@ -101,7 +98,7 @@ pub async fn wrong_dimensions_are_rejected(store: impl VectorStore) {
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     let bad = VectorRecord {
         id: "bad".into(),
         vector: vec![1.0, 0.0],
@@ -110,7 +107,7 @@ pub async fn wrong_dimensions_are_rejected(store: impl VectorStore) {
     let err = store
         .upsert(&index, &[record("good", [1.0, 0.0, 0.0], json!({})), bad])
         .await
-        .unwrap_err();
+        .expect_err("upsert with wrong dimensions succeeded");
     assert_eq!(err.code(), ErrorCode::InvalidInput, "upsert");
     assert!(
         ids(&store, &index, &query([1.0, 0.0, 0.0], 10, None))
@@ -128,7 +125,7 @@ pub async fn wrong_dimensions_are_rejected(store: impl VectorStore) {
             },
         )
         .await
-        .unwrap_err();
+        .expect_err("query with wrong dimensions succeeded");
     assert_eq!(err.code(), ErrorCode::InvalidInput, "query");
 }
 
@@ -138,7 +135,7 @@ pub async fn query_orders_by_similarity(store: impl VectorStore) {
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     store
         .upsert(
             &index,
@@ -149,11 +146,11 @@ pub async fn query_orders_by_similarity(store: impl VectorStore) {
             ],
         )
         .await
-        .unwrap();
+        .expect("upsert");
     let matches = store
         .query(&index, &query([1.0, 0.1, 0.0], 2, None))
         .await
-        .unwrap();
+        .expect("query");
     let got: Vec<_> = matches.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(got, ["x", "xy"], "best first, top_k respected");
     assert!(matches[0].score >= matches[1].score, "scores descending");
@@ -166,19 +163,19 @@ pub async fn upsert_replaces_by_id(store: impl VectorStore) {
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     store
         .upsert(&index, &[record("a", [1.0, 0.0, 0.0], json!({ "v": 1 }))])
         .await
-        .unwrap();
+        .expect("upsert");
     store
         .upsert(&index, &[record("a", [0.0, 1.0, 0.0], json!({ "v": 2 }))])
         .await
-        .unwrap();
+        .expect("upsert");
     let matches = store
         .query(&index, &query([0.0, 1.0, 0.0], 10, None))
         .await
-        .unwrap();
+        .expect("query");
     assert_eq!(matches.len(), 1, "upsert duplicated a record");
     assert_eq!(matches[0].metadata.get("v"), Some(&json!(2)));
     assert!(
@@ -187,13 +184,14 @@ pub async fn upsert_replaces_by_id(store: impl VectorStore) {
     );
 }
 
-/// Every portable [`Filter`] operator.
+/// Every portable [`Filter`] operator. `Or` and `Not` may fail with `unsupported` instead
+/// (RFC 0003: a backend that cannot follow a rule says so rather than differ).
 pub async fn filters_select_by_metadata(store: impl VectorStore) {
     let index = index_name("filter");
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     store
         .upsert(
             &index,
@@ -204,12 +202,13 @@ pub async fn filters_select_by_metadata(store: impl VectorStore) {
             ],
         )
         .await
-        .unwrap();
+        .expect("upsert");
     let eq = |field: &str, value: Value| Filter::Eq {
         field: field.into(),
         value,
     };
-    let cases = [
+    // Every backend must support these.
+    let required = [
         (eq("lang", json!("pt")), vec!["a"]),
         (
             Filter::In {
@@ -224,6 +223,9 @@ pub async fn filters_select_by_metadata(store: impl VectorStore) {
             },
             vec!["b"],
         ),
+    ];
+    // A backend that cannot express these fails with `unsupported` instead.
+    let optional = [
         (
             Filter::Or {
                 filters: vec![eq("lang", json!("pt")), eq("tier", json!(2))],
@@ -237,7 +239,7 @@ pub async fn filters_select_by_metadata(store: impl VectorStore) {
             vec!["b", "c"],
         ),
     ];
-    for (filter, expected) in cases {
+    for (filter, expected) in required {
         let got = ids(
             &store,
             &index,
@@ -245,6 +247,20 @@ pub async fn filters_select_by_metadata(store: impl VectorStore) {
         )
         .await;
         assert_eq!(got, expected, "filter {filter:?}");
+    }
+    for (filter, expected) in optional {
+        let q = query([1.0, 0.0, 0.0], 10, Some(filter.clone()));
+        match store.query(&index, &q).await {
+            Ok(matches) => {
+                let got: Vec<_> = matches.into_iter().map(|m| m.id).collect();
+                assert_eq!(got, expected, "filter {filter:?}");
+            }
+            Err(err) => assert_eq!(
+                err.code(),
+                ErrorCode::Unsupported,
+                "filter {filter:?} failed with {err}"
+            ),
+        }
     }
 }
 
@@ -254,7 +270,7 @@ pub async fn delete_ignores_missing_ids(store: impl VectorStore) {
     store
         .create_index(&index, 3, DistanceMetric::Cosine)
         .await
-        .unwrap();
+        .expect("create_index");
     store
         .upsert(
             &index,
@@ -264,11 +280,11 @@ pub async fn delete_ignores_missing_ids(store: impl VectorStore) {
             ],
         )
         .await
-        .unwrap();
+        .expect("upsert");
     store
         .delete(&index, &["a".into(), "missing".into()])
         .await
-        .unwrap();
+        .expect("delete");
     assert_eq!(
         ids(&store, &index, &query([1.0, 0.0, 0.0], 10, None)).await,
         ["b"]
@@ -283,7 +299,10 @@ pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
         DistanceMetric::DotProduct,
     ] {
         let index = index_name("metric");
-        store.create_index(&index, 3, metric).await.unwrap();
+        store
+            .create_index(&index, 3, metric)
+            .await
+            .expect("create_index");
         store
             .upsert(
                 &index,
@@ -293,7 +312,7 @@ pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
                 ],
             )
             .await
-            .unwrap();
+            .expect("upsert");
         let got = ids(&store, &index, &query([2.0, 2.0, 0.0], 2, None)).await;
         assert_eq!(got, ["near", "far"], "{metric:?}");
     }
