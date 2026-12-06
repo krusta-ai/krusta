@@ -403,6 +403,18 @@ by another executor) those spans are dropped, without a panic. A stream dropped 
 is ever polled still exports its root span, `cancelled`, with no children. This is the
 only task the agent spawns, and it only runs the exporter.
 
+**Sampling.** `krusta_core::connector::SampledExporter` wraps any exporter and forwards
+only the traces a `krusta_core::trace::Sampler` keeps: `AlwaysOn` (the default), `AlwaysOff`,
+`Ratio(SampleRatio)` (OpenTelemetry's `TraceIdRatioBased` rule on the last 8 bytes of the
+trace id) or `Custom(Arc<dyn Sample>)`, a closure that receives a `SamplingContext` (the
+trace id and the root span, whose attributes carry the agent name, run id and conversation
+id). `Sampler::from_env` reads `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`;
+`parentbased_*` behave like their root sampler, since a run always starts its own trace,
+and other names are `unsupported`. The decision is a pure function of the trace id (and the
+root span for `Custom`), so the spans of one trace are kept or dropped together, in any
+batch. Sampling happens at export: an unsampled run is still recorded, which keeps the
+agent's tracing path unchanged and costs a few allocations per span.
+
 ### Facade
 
 `krusta` gets feature `agent` (in `default`) → `pub use krusta_agent as agent;` and
@@ -437,6 +449,10 @@ only task the agent spawns, and it only runs the exporter.
   (`gen_ai.input.messages` and friends). Opt-in content capture needs a redaction story.
 - **Trace context propagation**: a run always starts a new trace. Joining a caller's trace
   (W3C `traceparent` in `RequestContext`) and spans for memory recall/save are additive.
+- **Sampling inputs**: the custom sampler sees the root span, not the caller's
+  `RequestContext` (user, tenant, values). Passing the context needs the tracer to receive
+  it when the run starts; additive. A suspended run that resumes (#19) must keep its trace
+  id for a ratio decision to carry over.
 - **Export of cancelled runs without Tokio**: spans of a run dropped outside a Tokio
   runtime are lost; a blocking fallback would stall the dropping thread.
 - **Tool approval** (#19): `CallDecision::NeedsApproval`, `RunEvent::Suspended` payload
