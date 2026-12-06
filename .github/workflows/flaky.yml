@@ -1,0 +1,100 @@
+# Weekly hunt for flaky tests: tests that pass and fail on the same code.
+#
+# Builds once, then runs the whole test suite (Postgres and Redis backends included) five
+# times. A test that fails in some runs but not all is flaky; one that fails in every run is
+# broken. Either way the job keeps one open issue, labelled `scheduled-check`, listing them,
+# and closes it when all five runs pass.
+name: Flaky tests
+
+on:
+  schedule:
+    - cron: "0 9 * * 6" # Saturdays 09:00 UTC (06:00 in Fortaleza)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: flaky
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUNS: "5"
+
+jobs:
+  flaky:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: krusta
+          POSTGRES_DB: krusta
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      KRUSTA_TEST_POSTGRES_URL: postgres://postgres:krusta@localhost:5432/krusta
+      KRUSTA_TEST_REDIS_URL: redis://127.0.0.1:6379
+      KRUSTA_TEST_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build tests
+        run: cargo test --workspace --all-features --no-run
+      - name: Run the suite ${{ env.RUNS }} times
+        run: |
+          for i in $(seq 1 "$RUNS"); do
+            echo "::group::run $i"
+            cargo test --workspace --all-features --no-fail-fast 2>&1 | tee "run-$i.log" || true
+            echo "::endgroup::"
+          done
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Flaky or failing tests found by the weekly run"
+          # "test path::name ... FAILED" -> one line per failure, then count runs per test.
+          sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' run-*.log | sort | uniq -c | sort -rn > failures.txt || true
+          if [[ ! -s failures.txt ]]; then
+            .github/scripts/report-issue.sh close "$title" scheduled-check
+            exit 0
+          fi
+          {
+            echo "The weekly run executed the whole test suite $RUNS times on the same commit."
+            echo "Tests that failed in some runs but not all are flaky; tests that failed in every"
+            echo "run are broken."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo "| Test | Failed runs |"
+            echo "| --- | --- |"
+            while read -r count name; do
+              echo "| \`$name\` | $count of $RUNS |"
+            done < failures.txt
+            echo
+            echo "## Suggested fix"
+            echo
+            echo "Look for shared state between tests (same database rows, keys, ports or files), timing"
+            echo "assumptions (sleeps, timeouts) and ordering assumptions. Give each test its own"
+            echo "namespace or wait on a condition instead of a fixed delay."
+          } > body.md
+          .github/scripts/report-issue.sh open "$title" scheduled-check body.md
+          exit 1

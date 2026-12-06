@@ -1,0 +1,62 @@
+# Weekly check for broken links in the Markdown files (README, RFCs, learning docs).
+#
+# Keeps one open issue, labelled `scheduled-check`, listing the broken links, and closes it
+# when they are fixed.
+name: Links
+
+on:
+  schedule:
+    - cron: "0 9 * * 3" # Wednesdays 09:00 UTC (06:00 in Fortaleza)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: links
+  cancel-in-progress: false
+
+jobs:
+  links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: lychee
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: >-
+            --no-progress
+            --exclude-all-private
+            --exclude-path target
+            --max-retries 3
+            './**/*.md'
+          output: lychee.md
+          fail: false
+          token: ${{ github.token }}
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXIT_CODE: ${{ steps.lychee.outputs.exit_code }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Broken links in the documentation"
+          if [[ "$EXIT_CODE" == "0" ]]; then
+            .github/scripts/report-issue.sh close "$title" scheduled-check
+            exit 0
+          fi
+          {
+            echo "The weekly link check found links that do not resolve."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            cat lychee.md
+          } > body.md
+          .github/scripts/report-issue.sh open "$title" scheduled-check body.md
+          exit 1

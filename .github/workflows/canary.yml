@@ -1,0 +1,124 @@
+# Weekly canary: does Krusta still build and pass its tests with what users will get next?
+#
+# - latest-deps: `cargo update` to the newest semver-compatible versions, then the full test
+#   suite on stable. Users of a library do not get our Cargo.lock, so this is what they build.
+# - beta: the full test suite on the next Rust release.
+# - msrv: the MSRV check from CI (Rust 1.89, and 1.97.1 for krusta-model-rig, which rig-core
+#   needs) after `cargo update`, to catch a dependency that raised its minimum Rust version.
+#
+# Each job keeps one open issue, labelled `scheduled-check`, while it fails, and closes it
+# when it passes again.
+name: Canary
+
+on:
+  schedule:
+    - cron: "0 9 * * 0" # Sundays 09:00 UTC (06:00 in Fortaleza)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+
+jobs:
+  canary:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: latest-deps
+            title: "Canary: tests fail with the latest dependency versions"
+          - name: beta
+            title: "Canary: tests fail on the Rust beta toolchain"
+          - name: msrv
+            title: "Canary: MSRV check fails with the latest dependency versions"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - if: matrix.name == 'latest-deps'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - if: matrix.name == 'beta'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: beta
+      - if: matrix.name == 'msrv'
+        uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89
+        with:
+          toolchain: "1.89"
+      - if: matrix.name == 'msrv'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: canary-${{ matrix.name }}
+      - id: run
+        name: Run
+        continue-on-error: true
+        env:
+          JOB: ${{ matrix.name }}
+        run: |
+          set -o pipefail
+          {
+            case "$JOB" in
+              latest-deps)
+                cargo update && cargo test --workspace --all-features
+                ;;
+              beta)
+                cargo +beta test --workspace --all-features
+                ;;
+              msrv)
+                cargo update \
+                  && cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona \
+                  && cargo +1.97.1 check -p krusta-model-rig --all-targets
+                ;;
+            esac
+          } 2>&1 | tee run.log
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OUTCOME: ${{ steps.run.outcome }}
+          TITLE: ${{ matrix.title }}
+          JOB: ${{ matrix.name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$OUTCOME" == "success" ]]; then
+            .github/scripts/report-issue.sh close "$TITLE" scheduled-check
+            exit 0
+          fi
+          {
+            echo "The weekly canary job '$JOB' failed. Nothing on main changed the result: the"
+            echo "cause is a newer dependency or toolchain, so users will hit it soon."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo "## Suggested fix"
+            echo
+            echo "Reproduce locally with the commands of the '$JOB' job in .github/workflows/canary.yml,"
+            echo "then fix the code, pin the dependency to a working version range, or raise the"
+            echo "documented minimum Rust version in a separate PR."
+            echo
+            echo "## Output (last 150 lines)"
+            echo
+            echo "~~~~text"
+            tail -n 150 run.log
+            echo "~~~~"
+          } > body.md
+          .github/scripts/report-issue.sh open "$TITLE" scheduled-check body.md
+          exit 1

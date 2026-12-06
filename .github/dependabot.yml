@@ -1,4 +1,7 @@
-# Keeps the commit-SHA pins in .github/workflows up to date, one grouped PR a week.
+# Weekly dependency update PRs.
+# - github-actions: keeps the commit-SHA pins in .github/workflows up to date, one grouped PR.
+# - cargo: one grouped PR for minor and patch updates of the Rust crates; each major update
+#   (for example a new rig-core 0.x) gets its own PR, because it may need code changes.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -8,3 +11,12 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
