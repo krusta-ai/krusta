@@ -4,11 +4,12 @@ use std::collections::HashSet;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Duration;
 
 use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
-use krusta_core::id::{AgentId, RunId};
+use krusta_core::id::{AgentId, RunId, ToolName};
 use krusta_core::runner::RequestContext;
-use krusta_core::tool::{Tool, ToolSpec};
+use krusta_core::tool::{Tool, ToolApprovalRequest, ToolApprovalResponse, ToolSpec};
 use krusta_core::{Error, Result};
 use krusta_memory::Memory;
 use schemars::JsonSchema;
@@ -20,6 +21,7 @@ use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
 use crate::structured;
+use crate::suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL, SuspendedRuns};
 use crate::trace::{RunTracer, SpanError};
 
 /// Default for [`AgentBuilder::max_steps`]: 10.
@@ -112,9 +114,88 @@ pub(crate) struct AgentConfig {
 /// connection strings, paths and other internals of a failing tool do not reach the model
 /// or the transcript. Tools that want the model to see a reason use another code, such as
 /// `tool` or `invalid_input`.
+///
+/// # Tool approval
+///
+/// A call to a tool whose spec has
+/// [`requires_approval`](krusta_core::tool::ToolSpec::requires_approval) (set by the tool,
+/// or by [`AgentBuilder::require_approval`]) suspends the run before any call of that step
+/// runs: [`generate`](Self::generate) returns with [`StopReason::Suspended`] and the calls
+/// in [`AgentOutput::approval`], [`stream`](Self::stream) ends with a `suspended` event
+/// whose payload is a [`ToolApprovalRequest`]. [`resume`](Self::resume) (or
+/// [`resume_stream`](Self::resume_stream)) continues the run with a
+/// [`ToolApprovalResponse`]: approved calls run, declined ones send the model an error
+/// result (code `cancelled`) with the reason, and the loop goes on. Suspended runs are kept
+/// in memory by the agent (and its clones), at most
+/// [`max_suspended_runs`](AgentBuilder::max_suspended_runs) for at most
+/// [`suspended_run_ttl`](AgentBuilder::suspended_run_ttl); they do not survive a restart.
+///
+/// ```
+/// # use krusta_agent::{Agent, GenerateOptions, StopReason};
+/// # use krusta_core::connector::*;
+/// # use krusta_core::id::{ToolCallId, ToolName};
+/// # use krusta_core::message::{ContentPart, Message, Role};
+/// # use krusta_core::run::{RunStatus, Usage};
+/// # use krusta_core::tool::{ToolApprovalResponse, ToolContext, TypedTool};
+/// # use serde_json::json;
+/// # struct Model;
+/// # #[krusta_core::async_trait]
+/// # impl ModelProvider for Model {
+/// #     fn info(&self) -> ModelInfo {
+/// #         ModelInfo { provider: "fake".into(), model: "fake".into() }
+/// #     }
+/// #     async fn generate(&self, request: &ModelRequest) -> krusta_core::Result<ModelResponse> {
+/// #         let message = if request.messages.len() == 1 {
+/// #             Message::new(Role::Assistant, vec![ContentPart::ToolCall {
+/// #                 call_id: ToolCallId::try_from("call_1")?,
+/// #                 name: ToolName::try_from("refund")?,
+/// #                 arguments: json!({"order": "A1"}),
+/// #             }])
+/// #         } else {
+/// #             Message::assistant("Refunded.")
+/// #         };
+/// #         Ok(ModelResponse { message, finish_reason: FinishReason::Stop, usage: Usage::default() })
+/// #     }
+/// # }
+/// #[derive(serde::Deserialize, schemars::JsonSchema)]
+/// struct RefundInput {
+///     order: String,
+/// }
+///
+/// struct Refund;
+///
+/// #[krusta_core::async_trait]
+/// impl TypedTool for Refund {
+///     type Input = RefundInput;
+///     type Output = String;
+///     const NAME: ToolName = ToolName::from_static("refund");
+///     const DESCRIPTION: &'static str = "Refunds an order.";
+///     const REQUIRES_APPROVAL: bool = true;
+///
+///     async fn run(&self, _: &ToolContext, input: RefundInput) -> krusta_core::Result<String> {
+///         Ok(format!("order {} refunded", input.order))
+///     }
+/// }
+///
+/// # tokio::runtime::Runtime::new()?.block_on(async {
+/// let agent = Agent::builder("support").model(Model).tool(Refund).build()?;
+/// let output = agent.generate("Refund order A1", GenerateOptions::default()).await?;
+/// assert_eq!(output.stop, StopReason::Suspended);
+/// assert_eq!(output.run.status(), RunStatus::Suspended);
+/// let approval = output.approval.as_ref().expect("waits for approval");
+/// assert_eq!(approval.calls[0].arguments, json!({"order": "A1"}));
+///
+/// // Later, once a person approved:
+/// let output = agent.resume(&output.run.id, ToolApprovalResponse::approve_all()).await?;
+/// assert_eq!(output.text, "Refunded.");
+/// # Ok::<(), krusta_core::Error>(())
+/// # })?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone)]
 pub struct Agent {
     config: Arc<AgentConfig>,
+    suspended: Arc<SuspendedRuns>,
 }
 
 impl fmt::Debug for Agent {
@@ -133,6 +214,7 @@ impl fmt::Debug for Agent {
             .field("max_parallel_tools", &self.config.max_parallel_tools)
             .field("memory", &self.config.memory)
             .field("traces", &self.config.traces.is_some())
+            .field("suspended", &self.suspended)
             .finish_non_exhaustive()
     }
 }
@@ -218,11 +300,78 @@ impl Agent {
         let tracer = state.tracer();
         let result = async {
             let stop = state.run_steps(&Sink::Discard).await?;
-            state.finish(stop).await
+            self.settle(state, stop)
         }
         .await;
+        let result = match result {
+            Ok(settled) => settled.finish().await,
+            Err(err) => Err(err),
+        };
         end_trace(tracer, result.as_ref().err().map(SpanError::Run)).await;
         result
+    }
+
+    /// Continues a run suspended for tool approval (see [Tool approval](Self#tool-approval))
+    /// and runs it until it completes or suspends again.
+    ///
+    /// Fails with `not_found` when this agent keeps no suspended run `run_id` (unknown,
+    /// already resumed, or expired), and with `invalid_input` when `response` names a call
+    /// that does not wait for approval or names one twice; in both cases nothing changes and
+    /// the run can still be resumed. Otherwise fails like [`generate`](Self::generate).
+    pub async fn resume(
+        &self,
+        run_id: &RunId,
+        response: ToolApprovalResponse,
+    ) -> Result<AgentOutput> {
+        let mut state = self.suspended.take(run_id, &response)?;
+        let result = state.resume_steps(&response, &Sink::Discard).await;
+        // The resumed segment has its own trace, opened by `resume_steps`.
+        let tracer = state.tracer();
+        let result = match result.and_then(|stop| self.settle(state, stop)) {
+            Ok(settled) => settled.finish().await,
+            Err(err) => Err(err),
+        };
+        end_trace(tracer, result.as_ref().err().map(SpanError::Run)).await;
+        result
+    }
+
+    /// Like [`resume`](Self::resume), but streams the events of the resumed run. The stream
+    /// starts with the `ToolResult` events of the decided calls (no new `RunStarted`) and
+    /// ends with `RunFinished` or another `suspended`.
+    ///
+    /// Fails before streaming, and without changing the run, with `not_found` or
+    /// `invalid_input` like [`resume`](Self::resume).
+    pub fn resume_stream(
+        &self,
+        run_id: &RunId,
+        response: ToolApprovalResponse,
+    ) -> Result<AgentStream> {
+        let state = self.suspended.take(run_id, &response)?;
+        Ok(AgentStream::resumed(
+            run_id.clone(),
+            state,
+            response,
+            Arc::clone(&self.suspended),
+        ))
+    }
+
+    /// The calls a suspended run waits for, `None` when this agent keeps no suspended run
+    /// `run_id`.
+    pub fn pending_approval(&self, run_id: &RunId) -> Option<ToolApprovalRequest> {
+        self.suspended.approval_request(run_id)
+    }
+
+    /// Ends a run segment that stopped with `stop`: a suspended run is kept for
+    /// [`resume`](Self::resume), any other is finished by [`Settled::finish`].
+    fn settle(&self, state: RunState, stop: StopReason) -> Result<Settled> {
+        if stop != StopReason::Suspended {
+            return Ok(Settled::Finish(Box::new(state), stop));
+        }
+        let mut state = state;
+        state.suspend()?;
+        let output = state.suspended_output();
+        self.suspended.insert(state)?;
+        Ok(Settled::Suspended(Box::new(output)))
     }
 
     /// Runs the agent and streams its events.
@@ -284,7 +433,7 @@ impl Agent {
             options,
             None,
         );
-        AgentStream::new(run_id, state)
+        AgentStream::new(run_id, state, Arc::clone(&self.suspended))
     }
 
     /// Runs the agent and parses its answer as `T`.
@@ -305,6 +454,10 @@ impl Agent {
     /// says; a later `unsupported` fails the run.
     ///
     /// With memory, the history is saved only when a valid value was parsed.
+    ///
+    /// A call to a tool that needs approval fails the run with `unsupported`: a structured
+    /// run cannot be suspended yet. Use [`generate`](Self::generate) or
+    /// [`stream`](Self::stream) with such tools.
     ///
     /// ```
     /// # use krusta_agent::{Agent, GenerateOptions};
@@ -365,6 +518,11 @@ impl Agent {
         let result = async {
             loop {
                 let stop = state.run_steps(&Sink::Discard).await?;
+                if stop == StopReason::Suspended {
+                    return Err(Error::unsupported(
+                        "generate_as cannot wait for tool approval; use generate or stream",
+                    ));
+                }
                 if stop == StopReason::MaxSteps {
                     return Err(Error::model(
                         "the run reached max_steps without a final answer to parse",
@@ -399,6 +557,29 @@ impl Agent {
     pub(crate) fn config(&self) -> &Arc<AgentConfig> {
         &self.config
     }
+
+    pub(crate) fn suspended(&self) -> &Arc<SuspendedRuns> {
+        &self.suspended
+    }
+}
+
+/// How a run segment ended, from [`Agent::settle`].
+enum Settled {
+    /// Completed (or reached `max_steps`): history still to save and output to build.
+    Finish(Box<RunState>, StopReason),
+    /// Kept for a resume: the snapshot to return.
+    Suspended(Box<AgentOutput>),
+}
+
+impl Settled {
+    /// The run's output: saves the history and completes the run, or the suspended
+    /// snapshot.
+    async fn finish(self) -> Result<AgentOutput> {
+        match self {
+            Self::Finish(state, stop) => state.finish(stop).await,
+            Self::Suspended(output) => Ok(*output),
+        }
+    }
 }
 
 /// Ends the run's trace with its outcome and exports its spans (no-op without tracing).
@@ -432,6 +613,10 @@ pub struct AgentBuilder {
     settings: ModelSettings,
     memory: Option<Memory>,
     traces: Option<Arc<dyn TraceExporter>>,
+    /// Tools named here need approval, whatever their spec says (checked by `build`).
+    require_approval: Vec<std::result::Result<ToolName, Arc<Error>>>,
+    max_suspended_runs: NonZeroUsize,
+    suspended_run_ttl: Duration,
 }
 
 impl fmt::Debug for AgentBuilder {
@@ -444,6 +629,9 @@ impl fmt::Debug for AgentBuilder {
             .field("max_parallel_tools", &self.max_parallel_tools)
             .field("memory", &self.memory)
             .field("traces", &self.traces.is_some())
+            .field("require_approval", &self.require_approval)
+            .field("max_suspended_runs", &self.max_suspended_runs)
+            .field("suspended_run_ttl", &self.suspended_run_ttl)
             .finish_non_exhaustive()
     }
 }
@@ -461,6 +649,9 @@ impl AgentBuilder {
             settings: ModelSettings::default(),
             memory: None,
             traces: None,
+            require_approval: Vec::new(),
+            max_suspended_runs: DEFAULT_MAX_SUSPENDED_RUNS,
+            suspended_run_ttl: DEFAULT_SUSPENDED_RUN_TTL,
         }
     }
 
@@ -595,6 +786,40 @@ impl AgentBuilder {
         self
     }
 
+    /// Makes every call of the tool `name` wait for a person's approval, also when its
+    /// spec does not ask for it (for example an MCP tool). See
+    /// [Tool approval](Agent#tool-approval).
+    ///
+    /// `build` fails with `invalid_input` when `name` is not a valid tool name or no tool
+    /// of the agent has it.
+    ///
+    /// ```
+    /// # use krusta_agent::Agent;
+    /// let builder = Agent::builder("support").require_approval("delete_account");
+    /// ```
+    pub fn require_approval(mut self, name: impl TryInto<ToolName, Error: Into<Error>>) -> Self {
+        self.require_approval
+            .push(name.try_into().map_err(|err| Arc::new(err.into())));
+        self
+    }
+
+    /// How many runs suspended for tool approval the agent keeps at once. Default
+    /// [`DEFAULT_MAX_SUSPENDED_RUNS`](crate::DEFAULT_MAX_SUSPENDED_RUNS) (1,000). A run that
+    /// would suspend beyond it fails with `rate_limited`.
+    pub fn max_suspended_runs(mut self, max: NonZeroUsize) -> Self {
+        self.max_suspended_runs = max;
+        self
+    }
+
+    /// How long a run suspended for tool approval can wait to be resumed. Default
+    /// [`DEFAULT_SUSPENDED_RUN_TTL`](crate::DEFAULT_SUSPENDED_RUN_TTL) (24 hours). An
+    /// expired run can no longer be resumed (`not_found`). `build` fails with
+    /// `invalid_input` for zero.
+    pub fn suspended_run_ttl(mut self, ttl: Duration) -> Self {
+        self.suspended_run_ttl = ttl;
+        self
+    }
+
     /// Generation settings for every run.
     pub fn settings(mut self, settings: ModelSettings) -> Self {
         self.settings = settings;
@@ -604,7 +829,9 @@ impl AgentBuilder {
     /// Checks the configuration and builds the agent.
     ///
     /// Fails with `invalid_input` when the id given to [`Agent::builder`] is invalid, the
-    /// model is missing, or two tools share a name.
+    /// model is missing, two tools share a name, a name given to
+    /// [`require_approval`](Self::require_approval) is invalid or names no tool, or
+    /// [`suspended_run_ttl`](Self::suspended_run_ttl) is zero.
     pub fn build(self) -> Result<Agent> {
         // A builder cloned before `build` shares the error: that copy keeps its code and
         // message but not its source.
@@ -627,6 +854,23 @@ impl AgentBuilder {
             }
             tools.push(AgentTool { spec, tool });
         }
+        for name in self.require_approval {
+            let name = name.map_err(|err| Error::new(err.code(), err.message()))?;
+            let tool = tools
+                .iter_mut()
+                .find(|t| t.spec.name == name)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "agent `{id}` requires approval for `{name}`, but has no such tool"
+                    ))
+                })?;
+            tool.spec.requires_approval = true;
+        }
+        if self.suspended_run_ttl.is_zero() {
+            return Err(Error::invalid_input(format!(
+                "agent `{id}`: suspended_run_ttl must be greater than zero"
+            )));
+        }
         let tool_specs = tools.iter().map(|t| t.spec.clone()).collect();
         Ok(Agent {
             config: Arc::new(AgentConfig {
@@ -642,6 +886,10 @@ impl AgentBuilder {
                 memory: self.memory,
                 traces: self.traces,
             }),
+            suspended: Arc::new(SuspendedRuns::new(
+                self.max_suspended_runs,
+                self.suspended_run_ttl,
+            )),
         })
     }
 }

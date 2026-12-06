@@ -1162,6 +1162,7 @@ mod tests {
                     "required": ["city"]
                 }),
                 output_schema: None,
+                requires_approval: false,
             }],
             output_schema: None,
             settings: ModelSettings {

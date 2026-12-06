@@ -207,15 +207,75 @@ Every tool call passes through one private method before it runs:
 ```rust
 enum CallDecision {
     Allow(Arc<dyn Tool>),
-    Reject(Error),        // today: unknown tool
+    Reject(Error),                 // unknown tool, declined call
+    NeedsApproval(Arc<dyn Tool>),  // spec.requires_approval
 }
 fn check_call(&self, call: &Call) -> CallDecision;
 ```
 
-Tool approval (#19) adds `NeedsApproval`, which ends the stream with
-`RunEvent::Suspended` and continues through `AgentRunner::resume`; Dark Factory policies
-(RFC 0010, `ToolRisk`, protected actions) add `Deny`, which is fed back like `Reject`.
-Both change only this method and the code that acts on its result.
+Dark Factory policies (RFC 0010, `ToolRisk`, protected actions) will add `Deny`, which is
+fed back like `Reject`, changing only this method and the code that acts on its result.
+
+#### Tool approval (#19)
+
+A tool needs approval when its `ToolSpec::requires_approval` is set: by the tool
+(`TypedTool::REQUIRES_APPROVAL`, default `false`) or by the agent
+(`AgentBuilder::require_approval(name)`, for tools it does not own such as MCP tools;
+`build` fails with `invalid_input` for a name that is invalid or names no tool). The field is
+on the wire (`GET /v1/agents`), so clients can show which tools ask for approval.
+
+```rust
+// krusta_core::tool (wire types)
+pub const TOOL_APPROVAL_REASON: &str = "tool_approval";
+pub struct ToolApprovalRequest { pub calls: Vec<PendingToolCall> }
+pub struct PendingToolCall { pub call_id: ToolCallId, pub name: ToolName, pub arguments: Value }
+pub struct ToolApprovalResponse {
+    pub approved: bool,                 // for every call not listed in `calls`
+    pub reason: Option<String>,         // shown to the model when declined
+    pub calls: Vec<ToolCallApproval>,   // per-call decisions
+}
+pub struct ToolCallApproval { pub call_id: ToolCallId, pub approved: bool, pub reason: Option<String> }
+
+// krusta_agent
+pub enum StopReason { Finished, MaxSteps, Suspended }
+pub struct AgentOutput { /* ... */ pub approval: Option<ToolApprovalRequest> }
+impl Agent {
+    pub async fn resume(&self, run_id: &RunId, response: ToolApprovalResponse) -> Result<AgentOutput>;
+    pub fn resume_stream(&self, run_id: &RunId, response: ToolApprovalResponse) -> Result<AgentStream>;
+    pub fn pending_approval(&self, run_id: &RunId) -> Option<ToolApprovalRequest>;
+}
+impl AgentBuilder {
+    pub fn require_approval(self, name: impl TryInto<ToolName>) -> Self;
+    pub fn max_suspended_runs(self, max: NonZeroUsize) -> Self;   // default 1,000
+    pub fn suspended_run_ttl(self, ttl: Duration) -> Self;        // default 24 h, > 0
+}
+```
+
+1. **The whole step waits.** When any call of a step needs approval, the step's assistant
+   message is appended (and streamed), no call of the step runs, and the run becomes
+   `suspended`. Running the free calls first would split the step's results; waiting keeps
+   one `tool` message in call order.
+2. **Suspension.** `generate` returns `StopReason::Suspended` with the pending calls in
+   `AgentOutput::approval` and `run.status = suspended`; `stream` and `AgentRunner::start`
+   end with `RunEvent::Suspended { reason: "tool_approval", payload: ToolApprovalRequest }`
+   (no `RunFinished`). The trace of that segment ends (root span `ok`); a resume opens a new
+   trace with the same `krusta.run.id`. Nothing is saved to memory until the run completes.
+3. **Resume.** `Agent::resume` / `resume_stream` / `AgentRunner::resume` (payload parsed as a
+   `ToolApprovalResponse`, otherwise `invalid_input`) run the pending step: approved calls
+   run, declined ones become an error result with code `cancelled` and the message "a person
+   declined this call of `<tool>`: <reason>", then the loop continues with the remaining
+   `max_steps` budget (none left → `StopReason::MaxSteps`). The resumed stream starts with
+   the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
+4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
+   `not_found`; a response whose `calls` names a call that does not wait for approval, or
+   names one twice, is `invalid_input`. Both leave the run suspended.
+5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
+   `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
+   most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). They do
+   not survive a restart; durable suspension belongs with durable workflows.
+6. `generate_as` cannot suspend yet: a call that needs approval fails it with `unsupported`.
+7. The resume's `RequestContext` is not used: the run keeps the instructions it resolved when
+   it started. Ownership of a run is checked by the server (RFC 0006), not by the agent.
 
 ### Memory
 
@@ -329,7 +389,9 @@ impl AgentRunner for Agent {
     /// Options from RunInput: run_id, thread_id, resource_id, context.
     /// Err(invalid_input) for empty messages; otherwise an AgentStream.
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
-    // resume: default (unsupported) until tool approval lands.
+    /// Payload: a ToolApprovalResponse. See Tool approval.
+    async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
+        -> Result<BoxStream<'static, RunEvent>>;
 }
 ```
 
@@ -428,8 +490,10 @@ only task the agent spawns, and it only runs the exporter.
   (W3C `traceparent` in `RequestContext`) and spans for memory recall/save are additive.
 - **Export of cancelled runs without Tokio**: spans of a run dropped outside a Tokio
   runtime are lost; a blocking fallback would stall the dropping thread.
-- **Tool approval** (#19): `CallDecision::NeedsApproval`, `RunEvent::Suspended` payload
-  and `AgentRunner::resume`; needs suspended state to outlive the stream.
+- **Tool approval, follow-ups**: approvals that survive a restart (a store for suspended
+  runs, listing them per agent and thread), conditional approval from the call's arguments
+  and `RequestContext`, suspension from inside a tool with typed resume data, a
+  `tool_call_resumed` event, `generate_as` suspension, and approvals of subagent tools.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
   drainable from a detached task, which it is.
 - **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the
