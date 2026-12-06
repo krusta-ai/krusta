@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use krusta_core::connector::{ModelProvider, ModelSettings};
+use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::runner::RequestContext;
 use krusta_core::tool::{Tool, ToolSpec};
@@ -19,6 +19,7 @@ use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
 use crate::structured;
+use crate::trace::RunTracer;
 
 /// Default for [`AgentBuilder::max_steps`].
 pub const DEFAULT_MAX_STEPS: u32 = 10;
@@ -69,6 +70,7 @@ pub(crate) struct AgentConfig {
     pub(crate) max_parallel_tools: usize,
     pub(crate) settings: ModelSettings,
     pub(crate) memory: Option<Memory>,
+    pub(crate) traces: Option<Arc<dyn TraceExporter>>,
 }
 
 /// A model with instructions and tools, run in a loop until it answers.
@@ -120,6 +122,7 @@ impl fmt::Debug for Agent {
             .field("max_steps", &self.config.max_steps)
             .field("max_parallel_tools", &self.config.max_parallel_tools)
             .field("memory", &self.config.memory)
+            .field("traces", &self.config.traces.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -182,8 +185,14 @@ impl Agent {
             options,
             None,
         )?;
-        let stop = state.run_steps(&Sink::Discard).await?;
-        state.finish(stop).await
+        let tracer = state.tracer();
+        let result = async {
+            let stop = state.run_steps(&Sink::Discard).await?;
+            state.finish(stop).await
+        }
+        .await;
+        end_trace(tracer, result.as_ref().err()).await;
+        result
     }
 
     /// Runs the agent and streams its events.
@@ -316,31 +325,44 @@ impl Agent {
             options,
             Some(structured::output_schema::<T>()),
         )?;
-        loop {
-            let stop = state.run_steps(&Sink::Discard).await?;
-            if stop == StopReason::MaxSteps {
-                return Err(Error::new(
-                    ErrorCode::Model,
-                    "the run reached max_steps without a final answer to parse",
-                ));
-            }
-            let text = state.last_text();
-            match structured::parse::<T>(&text) {
-                Ok(value) => {
-                    let output = state.finish(stop).await?;
-                    return Ok(Structured { value, output });
+        let tracer = state.tracer();
+        let result = async {
+            loop {
+                let stop = state.run_steps(&Sink::Discard).await?;
+                if stop == StopReason::MaxSteps {
+                    return Err(Error::new(
+                        ErrorCode::Model,
+                        "the run reached max_steps without a final answer to parse",
+                    ));
                 }
-                Err(err) if retries > 0 => {
-                    retries -= 1;
-                    state.push_message(structured::retry_message(&err));
+                let text = state.last_text();
+                match structured::parse::<T>(&text) {
+                    Ok(value) => {
+                        let output = state.finish(stop).await?;
+                        return Ok(Structured { value, output });
+                    }
+                    Err(err) if retries > 0 => {
+                        retries -= 1;
+                        state.push_message(structured::retry_message(&err));
+                    }
+                    Err(err) => return Err(structured::invalid_output(err, &text)),
                 }
-                Err(err) => return Err(structured::invalid_output(err, &text)),
             }
         }
+        .await;
+        end_trace(tracer, result.as_ref().err()).await;
+        result
     }
 
     pub(crate) fn config(&self) -> &Arc<AgentConfig> {
         &self.config
+    }
+}
+
+/// Ends the run's trace with its outcome and exports its spans (no-op without tracing).
+pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<&Error>) {
+    if let Some(tracer) = tracer {
+        tracer.end(error).await;
     }
 }
 
@@ -364,6 +386,7 @@ pub struct AgentBuilder {
     max_parallel_tools: usize,
     settings: ModelSettings,
     memory: Option<Memory>,
+    traces: Option<Arc<dyn TraceExporter>>,
 }
 
 impl fmt::Debug for AgentBuilder {
@@ -375,6 +398,7 @@ impl fmt::Debug for AgentBuilder {
             .field("max_steps", &self.max_steps)
             .field("max_parallel_tools", &self.max_parallel_tools)
             .field("memory", &self.memory)
+            .field("traces", &self.traces.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -391,6 +415,7 @@ impl AgentBuilder {
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
             settings: ModelSettings::default(),
             memory: None,
+            traces: None,
         }
     }
 
@@ -474,6 +499,53 @@ impl AgentBuilder {
         self
     }
 
+    /// Records OpenTelemetry-shaped trace spans of every run and sends them to `exporter`.
+    /// Default: no tracing (and no tracing overhead).
+    ///
+    /// Each run produces one trace: a root `invoke_agent <agent id>` span
+    /// ([`SpanKind::Agent`]) with the run id, the thread (as `gen_ai.conversation.id`) and
+    /// the total token usage; one child `chat <model>` span ([`SpanKind::Model`]) per model
+    /// call with the provider, the model and the call's usage; and one child
+    /// `execute_tool <tool>` span ([`SpanKind::Tool`]) per tool call with the tool name and
+    /// call id. Attribute keys are those of [`krusta_core::trace::attr`] (OpenTelemetry
+    /// GenAI conventions). A failed model call, tool call or run gets
+    /// [`SpanStatus::Error`]; a tool error's message is redacted like the one the model
+    /// sees (see [`Agent`], Tool errors). Runs rejected before they start (invalid input)
+    /// are not traced.
+    ///
+    /// **Export.** Spans are buffered per run and exported in one batch when the run ends
+    /// (before a stream's `RunFinished`). Export errors are ignored: tracing never fails a
+    /// run. A run that is dropped before it ends (a dropped [`AgentStream`] or `generate`
+    /// future) closes its open spans with the error `cancelled` and exports them from a
+    /// task spawned on the current Tokio runtime; without a runtime they are dropped.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use krusta_agent::Agent;
+    /// # use krusta_core::connector::TraceExporter;
+    /// # use krusta_core::trace::SpanRecord;
+    /// struct Stdout;
+    ///
+    /// #[krusta_core::async_trait]
+    /// impl TraceExporter for Stdout {
+    ///     async fn export(&self, spans: &[SpanRecord]) -> krusta_core::Result<()> {
+    ///         let _ = spans; // send them to an OTLP endpoint, Krusta Observe, ...
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let builder = Agent::builder("support").traces(Arc::new(Stdout));
+    /// ```
+    ///
+    /// [`SpanKind::Agent`]: krusta_core::trace::SpanKind::Agent
+    /// [`SpanKind::Model`]: krusta_core::trace::SpanKind::Model
+    /// [`SpanKind::Tool`]: krusta_core::trace::SpanKind::Tool
+    /// [`SpanStatus::Error`]: krusta_core::trace::SpanStatus::Error
+    pub fn traces(mut self, exporter: Arc<dyn TraceExporter>) -> Self {
+        self.traces = Some(exporter);
+        self
+    }
+
     /// Generation settings for every run.
     pub fn settings(mut self, settings: ModelSettings) -> Self {
         self.settings = settings;
@@ -522,6 +594,7 @@ impl AgentBuilder {
                 max_parallel_tools: self.max_parallel_tools,
                 settings: self.settings,
                 memory: self.memory,
+                traces: self.traces,
             }),
         })
     }

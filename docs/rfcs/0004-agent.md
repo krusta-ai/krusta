@@ -27,8 +27,9 @@ types: what it produces is already in `spec/schemas/`.
 `krusta-agent` depends on `krusta-core`, `krusta-memory` (message history, no third-party
 dependencies of its own), `async-trait`, `futures-core`, `futures-util`,
 `serde`, `serde_json`, `schemars` and `tokio` with only the `sync` feature (the bounded
-channel behind `AgentStream`). No new third-party crate. It never spawns a task, so it does
-not need a Tokio runtime feature; tests use the workspace `tokio`.
+channel behind `AgentStream`) and the `rt` feature (only `Handle::try_current` and
+`Handle::spawn`, to export the spans of a dropped run; see Tracing). No new third-party
+crate. The run itself never spawns a task; tests use the workspace `tokio`.
 
 ### Public types
 
@@ -78,6 +79,7 @@ impl AgentBuilder {
     pub fn max_steps(self, max_steps: u32) -> Self;                       // default 10
     pub fn max_parallel_tools(self, max: usize) -> Self;                  // default 8
     pub fn memory(self, memory: krusta_memory::Memory) -> Self;           // default none
+    pub fn traces(self, exporter: Arc<dyn TraceExporter>) -> Self;        // default none
     pub fn settings(self, settings: ModelSettings) -> Self;
     /// invalid_input: invalid id, no model, max_steps 0, max_parallel_tools 0,
     /// two tools with one name.
@@ -264,7 +266,8 @@ Invalid input from `Agent::stream` ends the stream with only `RunFinished { fail
 the receiver with the same waker. Consequences:
 
 - **Cancellation by drop.** Dropping the stream drops the driver, which drops the model
-  request and tool calls in flight. Nothing keeps running in the background.
+  request and tool calls in flight. Nothing keeps running in the background (except,
+  with tracing, the one-shot export of the cancelled run's spans; see Tracing).
 - **Backpressure.** When the consumer is slower than the model, the driver waits on the
   full channel; memory is bounded by the channel size. There is no unbounded buffer.
 - **No runtime coupling.** Progress happens only while the stream is polled, on the
@@ -324,6 +327,47 @@ impl AgentRunner for Agent {
 (failing with `not_found` for another resource's thread) and the run saves input and
 messages when it completes (see Memory). Without memory the agent persists nothing.
 
+### Tracing
+
+`AgentBuilder::traces(Arc<dyn TraceExporter>)` (optional) makes every run produce
+OpenTelemetry-shaped `SpanRecord`s (`krusta_core::trace`) following the GenAI semantic
+conventions. `generate`, `generate_as`, `stream` and `AgentRunner::start` all trace, through
+the same loop. Without an exporter nothing is recorded and the only cost is a branch on an
+`Option` per model and tool call.
+
+One trace per run (new random trace id), all children parented to the root:
+
+| Span | Kind | Attributes | Status |
+|------|------|------------|--------|
+| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind` | `ok`, or `error` with the run's error message |
+| `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` with the provider's message |
+| `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` with the message the model sees |
+
+- A structured-output fallback (`unsupported`, then a retry without `output_schema`) is
+  two `chat` spans, the first with an error. A rejected call (unknown tool) still gets an
+  `execute_tool` span with the `not_found` error.
+- **Tool error messages** in spans follow the same redaction as the results fed to the
+  model: generic for `internal` and `backend`.
+- **Runs rejected before they start** (invalid input) are not traced: there is no run.
+- **Ids** are lowercase hex (trace 32 characters, span 16), never zero, from the same
+  source as `krusta-core` ids (the standard library's randomly seeded `RandomState`, a
+  process-wide counter and the clock): unique enough for tracing, not secrets, no `rand`.
+  Timestamps are `SystemTime` nanoseconds (`UnixNanos`).
+
+**Export.** Finished spans are buffered per run (a `Mutex<Vec<_>>`, never held across an
+`.await`) and exported in **one batch when the run ends**: awaited inline at the end of
+`generate` / `generate_as`, and in the stream's driver **before** `RunFinished`, so a
+consumer that saw `RunFinished` (the Studio) can already read the trace. An export error is
+ignored: tracing never fails a run. An exporter that is slow delays the end of the run by
+its own latency, which is why `TraceExporter` implementations must not retry forever.
+
+**Cancellation.** A run dropped before it ends (a dropped `AgentStream` or `generate`
+future) drops its tracer, whose `Drop` closes every open span (root, model call or tool
+calls in flight) with `error` `"cancelled"` and exports them with
+`tokio::runtime::Handle::try_current()` + `spawn`. Without a current runtime (a run driven
+by another executor) those spans are dropped. This is the only task the agent spawns, and
+it only runs the exporter.
+
 ### Facade
 
 `krusta` gets feature `agent` (in `default`) → `pub use krusta_agent as agent;` and
@@ -354,9 +398,12 @@ messages when it completes (see Memory). Without memory the agent persists nothi
 
 ## Open questions
 
-- **Trace spans** with the OpenTelemetry GenAI conventions (`invoke_agent`, `chat`,
-  `execute_tool`, `gen_ai.usage.*`): follow-up once the trace pipeline is wired into the
-  runtime.
+- **Trace content**: spans carry no prompts, answers, tool arguments or results
+  (`gen_ai.input.messages` and friends). Opt-in content capture needs a redaction story.
+- **Trace context propagation**: a run always starts a new trace. Joining a caller's trace
+  (W3C `traceparent` in `RequestContext`) and spans for memory recall/save are additive.
+- **Export of cancelled runs without Tokio**: spans of a run dropped outside a Tokio
+  runtime are lost; a blocking fallback would stall the dropping thread.
 - **Tool approval** (#19): `CallDecision::NeedsApproval`, `RunEvent::Suspended` payload
   and `AgentRunner::resume`; needs suspended state to outlive the stream.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be

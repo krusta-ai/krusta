@@ -10,7 +10,7 @@ use krusta_core::id::AgentId;
 use krusta_core::runner::{AgentRunner, RunInput};
 use krusta_core::tool::ToolSpec;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, end_trace};
 use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::run_loop::RunState;
@@ -61,7 +61,10 @@ impl AgentRunner for Agent {
             options,
             None,
         )?;
-        state.load_history().await?;
+        if let Err(err) = state.load_history().await {
+            end_trace(state.tracer(), Some(&err)).await;
+            return Err(err);
+        }
         Ok(Box::pin(AgentStream::new(run_id, Ok(state))))
     }
 }
