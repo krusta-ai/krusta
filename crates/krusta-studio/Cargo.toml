@@ -18,6 +18,8 @@ include = ["src/**", "assets/**", "build.rs", "Cargo.toml", "README.md"]
 [dependencies]
 axum.workspace = true
 rust-embed.workspace = true
+# `spawn_blocking` for embedded-file reads, which touch the disk in debug builds.
+tokio.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
