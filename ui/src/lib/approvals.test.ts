@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import type { RunInfo } from "../api/types";
+import { decideAll, formatWaiting, pendingToolCalls } from "./approvals";
+
+function info(suspension: RunInfo["suspension"]): RunInfo {
+  return {
+    run: { id: "r1", target: { type: "agent", agent_id: "a" }, status: "suspended", created_at: 0, updated_at: 0 },
+    ...(suspension ? { suspension } : {}),
+  };
+}
+
+describe("pendingToolCalls", () => {
+  it("reads the calls of a tool approval", () => {
+    const calls = [{ call_id: "c1", name: "get_weather", arguments: { city: "Lisbon" } }];
+    expect(pendingToolCalls(info({ reason: "tool_approval", payload: { type: "tool_approval", calls } }))).toEqual(
+      calls,
+    );
+  });
+
+  it("returns null for other reasons and malformed payloads", () => {
+    expect(pendingToolCalls(info(undefined))).toBeNull();
+    expect(pendingToolCalls(info({ reason: "human_input", payload: { calls: [] } }))).toBeNull();
+    expect(pendingToolCalls(info({ reason: "tool_approval" }))).toBeNull();
+    expect(pendingToolCalls(info({ reason: "tool_approval", payload: { calls: "x" } }))).toBeNull();
+  });
+
+  it("drops calls without an id or a name", () => {
+    const payload = { calls: [{ call_id: "c1", name: "t", arguments: null }, { name: "t" }, 3] };
+    expect(pendingToolCalls(info({ reason: "tool_approval", payload }))).toHaveLength(1);
+  });
+});
+
+describe("decideAll", () => {
+  const calls = [
+    { call_id: "c1", name: "a", arguments: {} },
+    { call_id: "c2", name: "b", arguments: {} },
+  ];
+
+  it("makes one decision per call", () => {
+    expect(decideAll(calls, true, "  ")).toEqual([
+      { call_id: "c1", approved: true },
+      { call_id: "c2", approved: true },
+    ]);
+  });
+
+  it("adds the trimmed note", () => {
+    expect(decideAll(calls, false, " too much ")[1]).toEqual({ call_id: "c2", approved: false, note: "too much" });
+  });
+});
+
+describe("formatWaiting", () => {
+  it.each([
+    [0, "now"],
+    [59_000, "now"],
+    [6 * 60_000, "6 min"],
+    [3 * 3_600_000 + 5, "3 h"],
+    [50 * 3_600_000, "2 d"],
+    [-10_000, "now"],
+  ])("%d ms → %s", (elapsed, label) => {
+    expect(formatWaiting(1_000_000_000, 1_000_000_000 + elapsed)).toBe(label);
+  });
+});

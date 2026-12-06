@@ -1,95 +1,154 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
+import { ChevronLeft, ChevronRight, Copy, Play } from "lucide-react";
 import { useState } from "react";
-import { getTrace } from "../api/client";
-import type { SpanRecord } from "../api/types";
-import { ErrorNotice, Json, SpanBadge } from "../components/common";
-import { buildWaterfall, durationMs, formatDuration } from "../lib/trace";
+import { getTrace } from "@/api/client";
+import type { Page, TraceSummary } from "@/api/types";
+import { ErrorNotice } from "@/components/common";
+import { CrumbSep, PageBody, PageTitle, TopBar } from "@/components/page";
+import { formatCount, StatCard, statusText } from "@/components/traces/parts";
+import { SpanPanel } from "@/components/traces/span-panel";
+import { Waterfall } from "@/components/traces/waterfall";
+import { Button } from "@/components/ui/button";
+import { buildWaterfall, durationMs, formatDuration, nanosToMs } from "@/lib/trace";
+import { adjacent, ATTR, attrString, traceBounds, traceUsage } from "@/lib/traces";
+
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+/** Trace ids of the first cached trace list that holds `traceId`, in list order. */
+function useListNeighbours(traceId: string) {
+  const client = useQueryClient();
+  const lists = client.getQueriesData<InfiniteData<Page<TraceSummary>>>({ queryKey: ["traces"] });
+  for (const [, data] of lists) {
+    const ids = data?.pages.flatMap((p) => p.items.map((t) => t.trace_id)) ?? [];
+    if (ids.includes(traceId)) return adjacent(ids, traceId);
+  }
+  return {};
+}
 
 /** One trace: span waterfall and the selected span's details. */
 export function TracePage() {
   const { traceId } = useParams({ from: "/traces/$traceId" });
   const trace = useQuery({ queryKey: ["trace", traceId], queryFn: ({ signal }) => getTrace(traceId, signal) });
   const [selected, setSelected] = useState<string | null>(null);
-  const rows = trace.data ? buildWaterfall(trace.data.spans) : [];
-  const span = rows.find((r) => r.span.span_id === selected)?.span ?? rows[0]?.span;
-  const total = rows[0] ? formatDuration(totalMs(rows.map((r) => r.span))) : "";
+  const [copied, setCopied] = useState(false);
+  const { previous, next } = useListNeighbours(traceId);
+
+  const spans = trace.data?.spans ?? [];
+  const rows = buildWaterfall(spans);
+  const root = rows[0]?.span;
+  const span = rows.find((r) => r.span.span_id === selected)?.span ?? root;
+  const bounds = traceBounds(spans);
+  const totalMs = bounds ? durationMs(bounds.start, bounds.end) : 0;
+  const usage = traceUsage(spans);
+  const tools = spans.filter((s) => s.kind === "tool").length;
+  const agent = spans.map((s) => attrString(s, ATTR.agent)).find((a) => a !== undefined);
+  const runId = spans.map((s) => attrString(s, ATTR.runId)).find((r) => r !== undefined);
+  const title = root?.name ?? "Trace";
+
+  const copy = () => {
+    if (!trace.data) return;
+    void navigator.clipboard.writeText(JSON.stringify(trace.data, null, 2)).then(() => {
+      setCopied(true);
+      window.setTimeout(() => {
+        setCopied(false);
+      }, 1500);
+    });
+  };
 
   return (
-    <section className="page">
-      <header className="page-header">
-        <p className="crumbs">
-          <Link to="/traces">Traces</Link> /
-        </p>
-        <h1>{rows[0]?.span.name ?? "Trace"}</h1>
-        <p className="muted">
-          <code>{traceId}</code>
-          {total && ` · ${rows.length} spans · ${total}`}
-        </p>
-      </header>
-      {trace.isPending && <p className="muted">Loading trace…</p>}
-      {trace.isError && <ErrorNotice error={trace.error} />}
-      {rows.length > 0 && (
-        <div className="trace-layout">
-          <ol className="waterfall" aria-label="Spans">
-            {rows.map((row) => (
-              <li key={row.span.span_id}>
-                <button
-                  type="button"
-                  className={`span-row${row.span.span_id === span?.span_id ? " selected" : ""}`}
-                  onClick={() => {
-                    setSelected(row.span.span_id);
-                  }}
-                >
-                  <span className="span-name" style={{ paddingLeft: `${row.depth * 14}px` }}>
-                    <span className={`kind kind-${row.span.kind}`}>{row.span.kind}</span>
-                    {row.span.name}
+    <>
+      <TopBar
+        crumbs={
+          <>
+            <Link to="/traces" className="hover:text-foreground">
+              Traces
+            </Link>
+            <CrumbSep />
+            <span className="truncate">{title}</span>
+          </>
+        }
+      >
+        <NeighbourLink id={previous} label="Previous trace" icon="previous" />
+        <NeighbourLink id={next} label="Next trace" icon="next" />
+        <Button onClick={copy} disabled={!trace.data}>
+          <Copy aria-hidden />
+          {copied ? "Copied" : "Copy JSON"}
+        </Button>
+        {agent && (
+          <Button variant="primary" asChild>
+            <Link to="/agents/$agentId" params={{ agentId: agent }}>
+              <Play aria-hidden />
+              Open in playground
+            </Link>
+          </Button>
+        )}
+      </TopBar>
+      <PageBody>
+        <PageTitle
+          title={title}
+          subtitle={
+            <>
+              <span className="font-mono text-xs">{traceId}</span>
+              {agent && ` · ${agent}`}
+              {runId && (
+                <>
+                  {" · "}
+                  <span className="font-mono text-xs">{runId}</span>
+                </>
+              )}
+              {bounds && ` · ${timeFormat.format(nanosToMs(bounds.start))}`}
+            </>
+          }
+        />
+        {trace.isPending && <p className="text-subtle">Loading trace…</p>}
+        {trace.isError && <ErrorNotice error={trace.error} />}
+        {root && span && bounds && (
+          <>
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-3">
+              <StatCard label="Duration" value={formatDuration(totalMs)} />
+              <StatCard label="Spans" value={spans.length} />
+              <StatCard label="Tokens" value={usage ? formatCount(usage.input + usage.output) : "—"}>
+                {usage && (
+                  <span className="font-mono text-xs text-subtle">
+                    {formatCount(usage.input)} in / {formatCount(usage.output)} out
                   </span>
-                  <span className="span-bar-track">
-                    <span
-                      className={`span-bar${row.span.status.type === "error" ? " error" : ""}`}
-                      style={{ left: `${row.offset}%`, width: `${row.width}%` }}
-                    />
-                  </span>
-                  <span className="span-duration">{formatDuration(row.duration_ms)}</span>
-                </button>
-              </li>
-            ))}
-          </ol>
-          {span && <SpanDetail span={span} />}
-        </div>
-      )}
-    </section>
+                )}
+              </StatCard>
+              <StatCard label="Tool calls" value={tools} />
+              <StatCard label="Status" value={<span className={statusText(root.status)}>{root.status.type}</span>} />
+            </div>
+            <div className="flex flex-wrap items-start gap-4">
+              <Waterfall rows={rows} totalMs={totalMs} selected={span.span_id} onSelect={setSelected} />
+              <SpanPanel span={span} traceStart={bounds.start} />
+            </div>
+          </>
+        )}
+      </PageBody>
+    </>
   );
 }
 
-function totalMs(spans: SpanRecord[]): number {
-  const start = spans.map((s) => s.start_time_unix_nano).reduce((a, b) => (BigInt(b) < BigInt(a) ? b : a));
-  const end = spans.map((s) => s.end_time_unix_nano).reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a));
-  return durationMs(start, end);
-}
-
-function SpanDetail({ span }: { span: SpanRecord }) {
+function NeighbourLink({ id, label, icon }: { id: string | undefined; label: string; icon: "previous" | "next" }) {
+  const Icon = icon === "previous" ? ChevronLeft : ChevronRight;
+  if (id === undefined) {
+    return (
+      <Button variant="ghost" size="icon" aria-label={label} disabled>
+        <Icon aria-hidden />
+      </Button>
+    );
+  }
   return (
-    <aside className="span-detail" aria-label="Span details">
-      <h2>{span.name}</h2>
-      <dl>
-        <dt>Kind</dt>
-        <dd>{span.kind}</dd>
-        <dt>Status</dt>
-        <dd>
-          <SpanBadge status={span.status} />
-          {span.status.type === "error" && <span className="error-text"> {span.status.message}</span>}
-        </dd>
-        <dt>Duration</dt>
-        <dd>{formatDuration(durationMs(span.start_time_unix_nano, span.end_time_unix_nano))}</dd>
-        <dt>Span id</dt>
-        <dd>
-          <code>{span.span_id}</code>
-        </dd>
-      </dl>
-      <h3>Attributes</h3>
-      <Json value={span.attributes ?? {}} />
-    </aside>
+    <Button variant="ghost" size="icon" asChild>
+      <Link to="/traces/$traceId" params={{ traceId: id }} aria-label={label}>
+        <Icon aria-hidden />
+      </Link>
+    </Button>
   );
 }

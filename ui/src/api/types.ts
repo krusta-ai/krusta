@@ -76,6 +76,7 @@ export type RunEvent =
   | { type: "reasoning_delta"; text: string }
   | { type: "tool_call"; call_id: string; name: string; arguments: unknown }
   | { type: "tool_result"; call_id: string; output: unknown; is_error?: boolean }
+  | { type: "usage"; usage: Usage }
   | { type: "message"; message: Message }
   | { type: "suspended"; reason: string; payload?: unknown }
   | { type: "run_finished"; status: RunStatus; usage: Usage; error?: ErrorBody | null };
@@ -122,4 +123,49 @@ export interface TraceDetail {
 export interface Page<T> {
   items: T[];
   next_cursor?: string;
+}
+
+/** What a run executes. */
+interface RunTarget {
+  type: "agent";
+  agent_id: string;
+}
+
+/** A run (`Run.schema.json`). Timestamps are milliseconds. */
+export interface Run {
+  id: string;
+  target: RunTarget;
+  status: RunStatus;
+  thread_id?: string;
+  resource_id?: string;
+  usage?: Usage;
+  error?: ErrorBody | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Why a run is suspended. Tool approvals use `ToolApprovalPayload`. */
+interface Suspension {
+  reason: string;
+  payload?: unknown;
+}
+
+/** One row of `GET /v1/runs`: the run and, when suspended, why. */
+export interface RunInfo {
+  run: Run;
+  suspension?: Suspension;
+}
+
+/** A tool call waiting for approval (`reason: "tool_approval"`). */
+export interface PendingToolCall {
+  call_id: string;
+  name: string;
+  arguments: unknown;
+}
+
+/** Decision on one pending tool call, sent to `POST /v1/runs/{id}/resume`. */
+export interface ToolDecision {
+  call_id: string;
+  approved: boolean;
+  note?: string;
 }

@@ -9,6 +9,10 @@ import type {
   CreateRunRequest,
   ErrorBody,
   Page,
+  Run,
+  RunInfo,
+  RunStatus,
+  ToolDecision,
   TraceDetail,
   TraceSummary,
 } from "./types";
@@ -112,6 +116,24 @@ export function listTraces(
 /** `GET /v1/traces/{trace_id}`. */
 export function getTrace(traceId: string, signal?: AbortSignal): Promise<TraceDetail> {
   return getJson(`/v1/traces/${encodeURIComponent(traceId)}`, signal);
+}
+
+/** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */
+export function listRuns(
+  params: { status?: RunStatus | undefined; agent_id?: string | undefined; limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<RunInfo>> {
+  return getJson(`/v1/runs${query(params)}`, signal);
+}
+
+/** `POST /v1/runs/{run_id}/resume` with tool decisions. */
+export async function resumeRun(runId: string, decisions: ToolDecision[]): Promise<Run> {
+  const response = await send(`/v1/runs/${encodeURIComponent(runId)}/resume`, {
+    method: "POST",
+    headers: headers({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ payload: { decisions } }),
+  });
+  return (await response.json()) as Run;
 }
 
 /** `POST /v1/runs/{run_id}/cancel`. */

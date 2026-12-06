@@ -1,6 +1,8 @@
 import { createRootRoute, createRoute, createRouter, redirect } from "@tanstack/react-router";
 import { Layout } from "./routes/layout";
 import { AgentsPage } from "./routes/agents";
+import { ApprovalsPage } from "./routes/approvals";
+import { PlaygroundIndexPage } from "./routes/playground-index";
 import { PlaygroundPage } from "./routes/playground";
 import { SettingsPage } from "./routes/settings";
 import { TraceListPage } from "./routes/trace-list";
@@ -25,6 +27,14 @@ export const playgroundRoute = createRoute({
   component: PlaygroundPage,
 });
 
+const playgroundIndexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/playground",
+  component: PlaygroundIndexPage,
+});
+
+const approvalsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/approvals", component: ApprovalsPage });
+
 export const traceListRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/traces",
@@ -45,6 +55,8 @@ const routeTree = rootRoute.addChildren([
   indexRoute,
   agentsRoute,
   playgroundRoute,
+  playgroundIndexRoute,
+  approvalsRoute,
   traceListRoute,
   traceRoute,
   settingsRoute,
