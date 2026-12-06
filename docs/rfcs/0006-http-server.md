@@ -56,6 +56,11 @@ pub struct RequestContext { /// Who calls, in which tenant and project, with whi
                             /// Typed values (one per type, shared in an `Arc`); not
                             /// serialized, so a queued run read back from a store has none.
                             #[serde(skip)] pub extensions: Extensions }
+impl RequestContext {
+    /// A user in the local scope: `Caller::new(Some(Principal::User { user_id }),
+    /// Scope::local())`.
+    pub fn for_user(user_id: UserId) -> Self;
+}
 #[non_exhaustive]
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
@@ -377,9 +382,8 @@ then such an owner fails to read with `backend`, never silently in `default`.
   authentication is off. The routes are the same in both modes: the tenant comes from the
   credential, never from the URL or the body.
 - **Runs:** the server records `caller.owner()` and the caller's tenant in the run when it
-  creates it.
-  Only the owner lists, reads, streams, resumes or cancels it, live or read back from the
-  store.
+  creates it. Only the owner lists, reads, streams, resumes or cancels it, live or read
+  back from the store.
 - **Threads:** the server records the owner and the tenant when it creates the thread
   (on the first run that names it). `GET`/`DELETE /v1/threads/{id}` and
   `GET /v1/threads/{id}/messages` answer as for an unknown thread to anyone else (`DELETE`
@@ -398,9 +402,8 @@ then such an owner fails to read with `backend`, never silently in `default`.
   below), the listing filters each page, so a page can hold fewer than `limit` items, as
   for traces, and clients keep paging while `next_cursor` is set. Data kept per resource
   outside a thread (tool data, future working memory or semantic recall) is keyed by the
-  owner and the resource together; `ToolContext`
-  carries both (`resource_id` and the run's `RequestContext`). The storage keys follow
-  the same rule: a stored `Resource` is keyed by `(tenant, owner, resource)`, the owner
+  owner and the resource together; `ToolContext` carries both (`resource_id` and the
+  run's `RequestContext`). The storage keys follow the same rule: a stored `Resource` is keyed by `(tenant, owner, resource)`, the owner
   being `PrincipalKey` (`user:<id>` or `service_account:<id>`, never an agent), and the
   thread listing filters by owner in the store (`ThreadFilter.owner`).
 - **Taken ids:** thread ids are unique per tenant, so creating a thread under an id that
