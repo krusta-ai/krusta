@@ -20,6 +20,8 @@ use crate::client::{ApiFailure, CloudflareClient};
 pub const MAX_TOP_K: u32 = 50;
 /// Most metadata indexes per Vectorize index (Vectorize limit).
 pub const MAX_METADATA_INDEXES: usize = 10;
+/// Dimension counts an index may have (Vectorize limit).
+const DIMENSION_RANGE: std::ops::RangeInclusive<usize> = 32..=1536;
 /// Longest vector id, in bytes (Vectorize limit).
 const MAX_ID_BYTES: usize = 64;
 /// Vectorize filters only see the first 64 bytes of an indexed string.
@@ -94,8 +96,9 @@ struct IndexInfo {
 ///   `euclidean` and the negated dot product for `dot-product`. The latter two are negated
 ///   so that higher is more similar, as the trait requires.
 /// - **Limits**: `top_k` above [`MAX_TOP_K`] fails with `unsupported` (Vectorize caps
-///   queries that return metadata at 50); ids are 1 to 64 bytes; at most 1536 dimensions;
-///   an upsert of more than 5000 records is sent in several requests and is not atomic.
+///   queries that return metadata at 50); ids are 1 to 64 bytes; an index has 32 to 1536
+///   dimensions (`create_index` fails with `unsupported` outside that range); an upsert of
+///   more than 5000 records is sent in several requests and is not atomic.
 ///
 /// ```no_run
 /// use std::time::Duration;
@@ -105,10 +108,10 @@ struct IndexInfo {
 /// # async fn demo() -> krusta_core::Result<()> {
 /// let store = VectorizeStore::new(CloudflareClient::from_env()?)
 ///     .with_mutation_wait(Duration::from_secs(60));
-/// store.create_index("docs", 3, DistanceMetric::Cosine).await?;
-/// let record = VectorRecord { id: "a".into(), vector: vec![1.0, 0.0, 0.0], metadata: Default::default() };
+/// store.create_index("docs", 32, DistanceMetric::Cosine).await?;
+/// let record = VectorRecord { id: "a".into(), vector: vec![0.5; 32], metadata: Default::default() };
 /// store.upsert("docs", &[record]).await?;
-/// let query = VectorQuery { vector: vec![1.0, 0.0, 0.0], top_k: 5, filter: None };
+/// let query = VectorQuery { vector: vec![0.5; 32], top_k: 5, filter: None };
 /// let matches = store.query("docs", &query).await?;
 /// # Ok(())
 /// # }
@@ -571,6 +574,13 @@ impl VectorStore for VectorizeStore {
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
+        if !DIMENSION_RANGE.contains(&dimensions) {
+            return Err(Error::unsupported(format!(
+                "Vectorize indexes have {} to {} dimensions, asked for {dimensions}",
+                DIMENSION_RANGE.start(),
+                DIMENSION_RANGE.end()
+            )));
+        }
         let compare = |info: IndexInfo| {
             if info.dimensions == dimensions && info.metric == metric {
                 Ok(info)
@@ -690,6 +700,33 @@ impl VectorStore for VectorizeStore {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    /// A store whose client points at a closed port: any request would fail with a
+    /// transport error, so an `unsupported` answer proves no request was sent.
+    fn offline_store() -> VectorizeStore {
+        let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token")
+            .unwrap()
+            .with_api_base("http://127.0.0.1:9");
+        VectorizeStore::new(client)
+    }
+
+    #[tokio::test]
+    async fn dimensions_outside_the_vectorize_range_are_unsupported() {
+        let store = offline_store();
+        for dimensions in [0, 3, 31, 1537] {
+            let err = store
+                .create_index("docs", dimensions, DistanceMetric::Cosine)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Unsupported, "{dimensions}");
+        }
+        // In range: the request is sent and fails on the closed port instead.
+        let err = store
+            .create_index("docs", 32, DistanceMetric::Cosine)
+            .await
+            .unwrap_err();
+        assert_ne!(err.code(), ErrorCode::Unsupported);
+    }
 
     fn eq(field: &str, value: Value) -> Filter {
         Filter::Eq {
