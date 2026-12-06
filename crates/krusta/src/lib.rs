@@ -7,7 +7,7 @@
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
-//! `redis`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
+//! `redis`, `cloudflare`, `daytona` and `mcp`. Agents, the HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -43,6 +43,11 @@ pub use krusta_cloudflare as cloudflare;
 /// Daytona `SandboxProvider`. Feature `daytona`.
 #[cfg(feature = "daytona")]
 pub use krusta_daytona as daytona;
+
+/// MCP client: the tools of MCP servers (stdio or streamable HTTP) as `Arc<dyn Tool>`.
+/// Feature `mcp`.
+#[cfg(feature = "mcp")]
+pub use krusta_mcp as mcp;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {
