@@ -327,7 +327,9 @@ impl RunStore for LaravelStore { /* ... */ }
 // `Store` comes from krusta-core's blanket impl.
 ```
 
-- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`. On
+- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`, and
+  `krusta_queued_runs` (`run_id` primary key and a JSON `body`: one queued-run record per
+  run, with no foreign key to the run, added by a second package migration). On
   PostgreSQL the columns and types match `krusta-postgres` (`JSONB` payloads), so an app can
   switch between the two stores on the same database; the migrations use
   `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and ids are
