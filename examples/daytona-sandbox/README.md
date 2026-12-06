@@ -19,8 +19,11 @@ Needs `DAYTONA_API_KEY`; `DAYTONA_API_URL` and `DAYTONA_TARGET` are optional. Wi
   created on the first tool call of a run.
 - **Any provider**: the agent only sees `Arc<dyn SandboxProvider>`. `main.rs` passes
   `DaytonaProvider::from_env()`; the tests pass a local stand-in.
-- **Cleanup**: `run_task` destroys the run's sandbox even when the run fails, and `main`
-  calls `workspace.shutdown()` before it exits. Sandboxes cost money until destroyed.
+- **Cleanup**: `run_task` destroys the run's sandbox even when the run fails or its
+  future is dropped (the run and the cleanup happen in a spawned task), and `main` calls
+  `workspace.shutdown()` before it exits. Sandboxes cost money until destroyed; if the
+  process dies mid-run, Daytona's own expiry is the backstop (by default it stops a
+  sandbox after 15 idle minutes and then deletes it).
 - **Confinement**: the file tools refuse paths outside the workspace root, such as
   `../../etc/passwd`.
 

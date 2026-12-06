@@ -11,7 +11,7 @@
 //! bearer token when set. Each argument is one message to the agent.
 
 use krusta::prelude::*;
-use krusta_example_common::model_from_env;
+use krusta_example_common::{env_var, model_from_env};
 use krusta_example_mcp_agent::{NotesServer, connect, notes_agent, start_notes_server};
 
 const SAMPLE: &[&str] = &[
@@ -26,22 +26,25 @@ async fn main() -> Result<()> {
     if messages.is_empty() {
         messages = SAMPLE.iter().map(|message| (*message).to_owned()).collect();
     }
-    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    // Everything that can fail before the MCP session opens comes first, so that a
+    // failure never leaves the session open.
+    let model = model_from_env()?;
+    let token = env_var("MCP_SERVER_TOKEN")?;
 
     // Keep the bundled server alive until the end of `main`: dropping it stops it.
-    let (url, _bundled) = if let Some(url) = var("MCP_SERVER_URL") {
+    let (url, _bundled) = if let Some(url) = env_var("MCP_SERVER_URL")? {
         (url, None)
     } else {
         let server = start_notes_server(NotesServer::new()).await?;
         (server.url().to_owned(), Some(server))
     };
-    let client = connect(&url, var("MCP_SERVER_TOKEN")).await?;
+    let client = connect(&url, token).await?;
     for tool in client.tools() {
         println!("tool: {}", tool.spec().name);
     }
 
-    let agent = notes_agent(model_from_env()?, client.tools())?;
     let result = async {
+        let agent = notes_agent(model, client.tools())?;
         for message in messages {
             println!("you> {message}");
             let output = agent

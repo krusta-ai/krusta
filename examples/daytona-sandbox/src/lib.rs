@@ -48,14 +48,25 @@ pub fn coder(model: Arc<dyn ModelProvider>, workspace: &Workspace) -> Result<Age
 
 /// Runs `task` and destroys the run's sandbox afterwards.
 ///
+/// The run and the cleanup happen in a spawned task, so dropping this future (a timeout,
+/// a cancelled request) does not skip the cleanup: the run goes on to the end and its
+/// sandbox is destroyed. A process that exits mid-run still leaves the sandbox behind
+/// until the provider's own expiry (by default Daytona stops a sandbox after 15 idle
+/// minutes and then deletes it); call [`Workspace::shutdown`] before exiting.
+///
 /// Fails with the run's error, or else with the error of destroying the sandbox: a
-/// cleanup error never hides the run's.
+/// cleanup error never hides the run's. Fails with `internal` if the task panicked.
 pub async fn run_task(agent: &Agent, workspace: &Workspace, task: &str) -> Result<AgentOutput> {
-    let run = RunId::generate();
-    let options = GenerateOptions::default().with_run_id(run.clone());
-    let output = agent.generate(task, options).await;
-    let destroyed = workspace.destroy_run(&run).await;
-    let output = output?;
-    destroyed?;
-    Ok(output)
+    let (agent, workspace, task) = (agent.clone(), workspace.clone(), task.to_owned());
+    let run = tokio::spawn(async move {
+        let run = RunId::generate();
+        let options = GenerateOptions::default().with_run_id(run.clone());
+        let output = agent.generate(task, options).await;
+        let destroyed = workspace.destroy_run(&run).await;
+        let output = output?;
+        destroyed?;
+        Ok(output)
+    });
+    run.await
+        .map_err(|err| Error::internal("the task's run panicked").with_source(err))?
 }

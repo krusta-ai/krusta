@@ -2,25 +2,9 @@
 //! model: real MCP over HTTP, no API key.
 
 use krusta::prelude::*;
-use krusta::serde_json::{Value, json};
-use krusta_example_common::Scripted;
+use krusta::serde_json::json;
+use krusta_example_common::{Scripted, tool_results};
 use krusta_example_mcp_agent::{NotesServer, connect, notes_agent, start_notes_server};
-
-/// The outputs of every tool call in `output`, as `(output, is_error)`.
-fn tool_results(output: &krusta::agent::AgentOutput) -> Vec<(Value, bool)> {
-    output
-        .steps
-        .iter()
-        .filter_map(|step| step.tool_results.as_ref())
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolResult {
-                output, is_error, ..
-            } => Some((output.clone(), *is_error)),
-            _ => None,
-        })
-        .collect()
-}
 
 #[tokio::test]
 async fn lists_the_server_tools_with_a_prefix() {

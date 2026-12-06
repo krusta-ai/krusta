@@ -23,11 +23,13 @@ Every example reads `KRUSTA_MODEL` ([`common`](common)):
   cargo run -p krusta-example-support-bot
   ```
 
-  Providers: `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gemini`
-  (`GEMINI_API_KEY`) and `ollama` (`OLLAMA_API_BASE_URL`, optional, defaults to `http://localhost:11434`).
+  Providers: `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`), `gcp.gemini`
+  (`GEMINI_API_KEY`, for example `gcp.gemini/gemini-2.5-pro`) and `ollama` (`OLLAMA_API_BASE_URL`, optional, defaults to `http://localhost:11434`).
 
 The tests use `Scripted` from the same crate, a model that plays back fixed answers, so
 they can make the agent call its tools.
 
-`cargo test -p krusta-example-support-bot -p krusta-example-mcp-agent -p
-krusta-example-daytona-sandbox` runs them all.
+```sh
+cargo test -p krusta-example-common -p krusta-example-support-bot \
+    -p krusta-example-mcp-agent -p krusta-example-daytona-sandbox
+```

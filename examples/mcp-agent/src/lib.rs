@@ -22,6 +22,7 @@ use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
+use tokio::sync::oneshot;
 
 /// The agent's id.
 pub const AGENT_ID: &str = "notes-agent";
@@ -79,6 +80,9 @@ impl NotesServer {
     }
 
     /// The notes saved so far, oldest first.
+    ///
+    /// A lock poisoned by a panicking thread is recovered: every push leaves the list
+    /// valid, so there is nothing to report.
     pub fn notes(&self) -> Vec<String> {
         self.notes
             .lock()
@@ -86,17 +90,15 @@ impl NotesServer {
             .clone()
     }
 
-    fn add(&self, text: &str) -> Result<usize, ErrorData> {
+    /// Saves `text`; returns how many notes there are, or why the note was refused.
+    fn add(&self, text: &str) -> Result<usize, String> {
         let text = text.trim();
         if text.is_empty() {
-            return Err(ErrorData::invalid_params("`text` must not be empty", None));
+            return Err("the note is empty".to_owned());
         }
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         if notes.len() >= MAX_NOTES {
-            return Err(ErrorData::invalid_params(
-                format!("the server keeps at most {MAX_NOTES} notes"),
-                None,
-            ));
+            return Err(format!("the server keeps at most {MAX_NOTES} notes"));
         }
         notes.push(text.to_owned());
         Ok(notes.len())
@@ -132,6 +134,10 @@ fn tools() -> Vec<McpTool> {
 
 impl NotesServer {
     /// Runs one tool call. Synchronous: the notes live in memory.
+    ///
+    /// A note the tool refuses is a tool result with `isError: true`, as the MCP spec
+    /// asks, so the model reads why and can try again. Only an unknown tool or arguments
+    /// that do not match the schema are protocol errors.
     fn call(&self, request: &CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
         let structured = match request.name.as_ref() {
             "add_note" => {
@@ -141,7 +147,12 @@ impl NotesServer {
                     .and_then(|arguments| arguments.get("text"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| ErrorData::invalid_params("`text` must be a string", None))?;
-                json!({"count": self.add(text)?})
+                match self.add(text) {
+                    Ok(count) => json!({"count": count}),
+                    Err(reason) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
+                    }
+                }
             }
             "list_notes" => json!({"notes": self.notes()}),
             other => {
@@ -180,12 +191,14 @@ impl ServerHandler for NotesServer {
     }
 }
 
-/// A [`NotesServer`] served over streamable HTTP. Dropping it stops the server.
+/// A [`NotesServer`] served over streamable HTTP. Dropping it stops the server: it
+/// stops accepting connections, ends the open MCP sessions and closes their connections.
 #[derive(Debug)]
 pub struct RunningNotesServer {
     url: String,
     notes: NotesServer,
-    task: tokio::task::JoinHandle<()>,
+    /// Dropping the sender wakes the server's shutdown.
+    _stop: oneshot::Sender<()>,
 }
 
 impl RunningNotesServer {
@@ -200,12 +213,6 @@ impl RunningNotesServer {
     }
 }
 
-impl Drop for RunningNotesServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 /// Serves `notes` at `/mcp` on a free port of `127.0.0.1`.
 ///
 /// Fails with `backend` when no port can be bound.
@@ -214,20 +221,31 @@ pub async fn start_notes_server(notes: NotesServer) -> Result<RunningNotesServer
         .await
         .map_err(Error::backend)?;
     let addr = listener.local_addr().map_err(Error::backend)?;
+    let config = StreamableHttpServerConfig::default();
+    // Cancelling this token ends every MCP session, and with them their open streams.
+    let sessions = config.cancellation_token.clone();
     let shared = notes.clone();
     let service = StreamableHttpService::new(
         move || Ok(shared.clone()),
         Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        config,
     );
     let router = axum::Router::new().nest_service("/mcp", service);
-    let task = tokio::spawn(async move {
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let shutdown = async move {
+            // Resolves when `RunningNotesServer` is dropped (the sender goes away).
+            let _ = stopped.await;
+            sessions.cancel();
+        };
         // `serve` only returns on an accept error; the example has no one to tell.
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await;
     });
     Ok(RunningNotesServer {
         url: format!("http://{addr}/mcp"),
         notes,
-        task,
+        _stop: stop,
     })
 }

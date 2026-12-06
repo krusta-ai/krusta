@@ -8,24 +8,27 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use krusta::connector::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
 use krusta::id::SandboxId;
 use krusta::prelude::*;
 use krusta::sandbox::{Lifecycle, Workspace};
 use krusta::serde_json::{Value, json};
-use krusta_example_common::Scripted;
+use krusta_example_common::{Scripted, tool_results};
 use krusta_example_daytona_sandbox::{coder, run_task, workspace};
 
-/// Creates [`Local`] sandboxes and counts how many are alive.
+/// Creates [`Local`] sandboxes and counts how many were created and are alive.
 #[derive(Default)]
 struct LocalProvider {
+    created: AtomicUsize,
     alive: Arc<AtomicUsize>,
 }
 
 #[async_trait]
 impl SandboxProvider for LocalProvider {
     async fn create(&self, _spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
+        self.created.fetch_add(1, Ordering::SeqCst);
         self.alive.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Local {
             id: SandboxId::try_from("local")?,
@@ -125,16 +128,11 @@ fn local_workspace(provider: Arc<LocalProvider>, root: &TempDir) -> Workspace {
         .unwrap()
 }
 
-fn tool_outputs(output: &krusta::agent::AgentOutput) -> Vec<Value> {
-    output
-        .steps
-        .iter()
-        .filter_map(|step| step.tool_results.as_ref())
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolResult { output, .. } => Some(output.clone()),
-            _ => None,
-        })
+/// The outputs of every tool call of `output`, in order.
+fn outputs(output: &krusta::agent::AgentOutput) -> Vec<Value> {
+    tool_results(output)
+        .into_iter()
+        .map(|(output, _)| output)
         .collect()
 }
 
@@ -163,7 +161,7 @@ async fn the_agent_writes_and_runs_code_then_the_sandbox_is_destroyed() {
         .unwrap();
 
     assert_eq!(output.text, "The sum of the primes below 10 is 17.");
-    let outputs = tool_outputs(&output);
+    let outputs = outputs(&output);
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[1]["exit_code"], 0);
     assert_eq!(outputs[1]["stdout"].as_str().unwrap().trim(), "17");
@@ -209,6 +207,38 @@ async fn the_sandbox_is_destroyed_when_the_run_fails() {
 }
 
 #[tokio::test]
+async fn the_sandbox_is_destroyed_when_the_caller_stops_waiting() {
+    let root = TempDir::new("dropped");
+    let provider = Arc::new(LocalProvider::default());
+    let workspace = local_workspace(Arc::clone(&provider), &root);
+    let model = Scripted::new([
+        Scripted::call(
+            "execute_code",
+            json!({"language": "shell", "code": "sleep 0.3"}),
+        )
+        .unwrap(),
+        Scripted::answer("Done."),
+    ]);
+    let agent = coder(model, &workspace).unwrap();
+
+    // Give up while the code is still running: the `run_task` future is dropped.
+    let task = run_task(&agent, &workspace, "Wait a bit");
+    let timed_out = tokio::time::timeout(Duration::from_millis(100), task).await;
+    assert!(timed_out.is_err());
+
+    // The run finishes in its own task and destroys its sandbox.
+    for _ in 0..100 {
+        if provider.created.load(Ordering::SeqCst) == 1
+            && provider.alive.load(Ordering::SeqCst) == 0
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the sandbox of the dropped run was not destroyed");
+}
+
+#[tokio::test]
 async fn the_file_tools_stay_inside_the_workspace() {
     let root = TempDir::new("escape");
     let provider = Arc::new(LocalProvider::default());
@@ -223,13 +253,16 @@ async fn the_file_tools_stay_inside_the_workspace() {
         .await
         .unwrap();
 
-    let refused = output
-        .steps
-        .iter()
-        .filter_map(|step| step.tool_results.as_ref())
-        .flat_map(|message| &message.content)
-        .any(|part| matches!(part, ContentPart::ToolResult { is_error: true, .. }));
-    assert!(refused);
+    let results = tool_results(&output);
+    assert_eq!(results.len(), 1);
+    let (result, is_error) = &results[0];
+    assert!(is_error);
+    let result = result.to_string();
+    assert!(result.contains("outside the workspace"), "{result}");
+    assert!(
+        !result.contains("root:"),
+        "no content of /etc/passwd came back"
+    );
 }
 
 #[test]

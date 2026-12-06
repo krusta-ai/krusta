@@ -7,27 +7,21 @@ use std::sync::Arc;
 use krusta::memory::MemoryStore;
 use krusta::prelude::*;
 use krusta::serde_json::{Value, json};
-use krusta_example_common::Scripted;
+use krusta_example_common::{Scripted, tool_results};
 use krusta_example_support_bot::{Priority, TicketDesk, support_bot};
-
-/// The outputs of every tool call in `output`, in order.
-fn tool_outputs(output: &krusta::agent::AgentOutput) -> Vec<Value> {
-    output
-        .steps
-        .iter()
-        .filter_map(|step| step.tool_results.as_ref())
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolResult { output, .. } => Some(output.clone()),
-            _ => None,
-        })
-        .collect()
-}
 
 fn options(thread: &ThreadId) -> GenerateOptions {
     GenerateOptions::default()
         .with_thread(thread.clone())
         .with_resource(ResourceId::try_from("customer-42").unwrap())
+}
+
+/// The outputs of every tool call of `output`, in order.
+fn outputs(output: &krusta::agent::AgentOutput) -> Vec<Value> {
+    tool_results(output)
+        .into_iter()
+        .map(|(output, _)| output)
+        .collect()
 }
 
 #[tokio::test]
@@ -52,7 +46,7 @@ async fn answers_from_the_faq() {
         output.text,
         "Request it from Billing > Invoices within 30 days."
     );
-    let outputs = tool_outputs(&output);
+    let outputs = outputs(&output);
     assert_eq!(outputs.len(), 1);
     assert_eq!(
         outputs[0]["matches"][0]["question"],
@@ -89,7 +83,7 @@ async fn opens_a_ticket_for_the_customer() {
         .await
         .unwrap();
 
-    assert_eq!(tool_outputs(&output), [json!({"ticket_id": "T-1"})]);
+    assert_eq!(outputs(&output), [json!({"ticket_id": "T-1"})]);
     let tickets = desk.tickets().unwrap();
     assert_eq!(tickets.len(), 1);
     assert_eq!(tickets[0].customer, "customer-42");
@@ -111,13 +105,10 @@ async fn a_bad_ticket_is_reported_to_the_model_not_filed() {
         .unwrap();
 
     // A failing tool does not fail the run: the model gets the error and can recover.
-    let is_error = output
-        .steps
-        .iter()
-        .filter_map(|step| step.tool_results.as_ref())
-        .flat_map(|message| &message.content)
-        .any(|part| matches!(part, ContentPart::ToolResult { is_error: true, .. }));
-    assert!(is_error);
+    let results = tool_results(&output);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1, "the empty summary is a tool error");
+    assert!(results[0].0.to_string().contains("summary is empty"));
     assert_eq!(desk.tickets().unwrap(), []);
 }
 
