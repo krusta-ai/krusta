@@ -1607,7 +1607,7 @@ fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::
 async fn traces_are_visible_to_the_owner_of_their_runs() {
     use krusta_core::connector::TraceExporter;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
     let auth = SimpleAuth::new()
         .token(TOKEN, "tester")
         .unwrap()
