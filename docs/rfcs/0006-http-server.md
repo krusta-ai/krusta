@@ -67,10 +67,10 @@ pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
 are equal). `RequestContext` is not a wire type, so the HTTP API, `spec/schemas/` and the
 wire format do not change. It replaced its `user_id` and `tenant_id` strings with `caller`
 (RFC 0011). A context stored by an earlier release (a queued run) with only a `user_id`
-reads as that user in the `default` tenant. One that names a tenant, or whose `user_id`
-is not a valid `UserId`, fails with `backend` until the backend migration of RFC 0011
-(order of work, step 4) converts it; the operator sees the error, and nothing runs
-under the wrong caller.
+reads as that user in the `default` tenant. One that names a tenant fails with `backend`
+until the backend migration of RFC 0011 (order of work, step 4) converts it; one whose
+`user_id` is not a valid `UserId` fails with `backend` and is a migration error the
+operator sees. Nothing runs under the wrong caller.
 
 `RunEvent` gains an additive variant, `Message { message: Message }`, sent once per
 completed assistant or tool-results message. The non-streaming response (`RunResult`) is
@@ -396,8 +396,9 @@ then such an owner fails to read with `backend`, never silently in `default`.
   the thread it names, if any. `GET /v1/threads?resource_id=` lists only the
   caller's threads of that resource. Until stores filter by owner (`ThreadFilter.owner`,
   below), the listing filters each page, so a page can hold fewer than `limit` items, as
-  for traces, and clients keep paging while `next_cursor` is set. Data kept per resource outside a thread (tool data, future working memory or
-  semantic recall) is keyed by the owner and the resource together; `ToolContext`
+  for traces, and clients keep paging while `next_cursor` is set. Data kept per resource
+  outside a thread (tool data, future working memory or semantic recall) is keyed by the
+  owner and the resource together; `ToolContext`
   carries both (`resource_id` and the run's `RequestContext`). The storage keys follow
   the same rule: a stored `Resource` is keyed by `(tenant, owner, resource)`, the owner
   being `PrincipalKey` (`user:<id>` or `service_account:<id>`, never an agent), and the
@@ -410,8 +411,9 @@ then such an owner fails to read with `backend`, never silently in `default`.
   `krusta.run.id` attribute in its spans; a run that cannot be read back counts as not
   owned. To find those runs, the listing reads each trace on the page (`get_trace`). A
   trace that names no run is visible only to callers without a principal. Spans carry
-  `krusta.tenant.id` (and `krusta.project.id` when set), and trace reads filter by the
-  caller's tenant before any other rule.
+  `krusta.tenant.id` (and `krusta.project.id` when set). The server filters every trace
+  it reads on that attribute before any other rule: a trace of another tenant answers as
+  unknown (`404`, or left out of a listing). `TraceQuery` itself takes no tenant.
   `TraceSummary.run_id` stays the root span's run. The listing filters each page, so a
   page can hold fewer than `limit` items, even none while `next_cursor` is set: clients
   keep paging.
@@ -425,9 +427,8 @@ then such an owner fails to read with `backend`, never silently in `default`.
   application code use `ServerState::scoped(&caller)` (or, for operators,
   `ServerState::store()`), check `Caller::owns` and set `Thread.owner` themselves; until
   stores filter by owner, code that lists a resource's threads keeps paging past other
-  callers' threads. A thread
-  recreated without an owner (for example by memory after the thread was deleted
-  mid-run) is hidden from callers with a principal.
+  callers' threads. A thread recreated without an owner (for example by memory after the
+  thread was deleted mid-run) is hidden from callers with a principal.
 
 ### Authentication and middleware (issue #34)
 
