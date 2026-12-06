@@ -811,6 +811,11 @@ impl AgentBuilder {
     /// future) closes its open spans with the error `cancelled` and exports them from a
     /// task spawned on the current Tokio runtime; without a runtime they are dropped.
     ///
+    /// **Sampling.** To export only some runs, wrap the exporter in a
+    /// [`SampledExporter`](krusta_core::connector::SampledExporter) with a
+    /// [`Sampler`](krusta_core::trace::Sampler) (always, never, a ratio of trace ids, or a
+    /// custom closure).
+    ///
     /// ```
     /// # use std::sync::Arc;
     /// # use krusta_agent::Agent;

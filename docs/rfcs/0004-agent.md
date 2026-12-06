@@ -558,6 +558,21 @@ by another executor) those spans are dropped, without a panic. A stream dropped 
 is ever polled still exports its root span, `cancelled`, with no children. This is the
 only task the agent spawns, and it only runs the exporter.
 
+**Sampling.** `krusta_core::connector::SampledExporter` wraps any exporter and forwards only
+the traces a `krusta_core::trace::Sampler` keeps: `AlwaysOn` (the default), `AlwaysOff`,
+`Ratio(SampleRatio)` (the `TraceIdRatioBased` rule of the OpenTelemetry Rust and Go SDKs:
+the last 8 bytes of the trace id, shifted right by one, below `ratio * 2^63`) or
+`Custom(Arc<dyn ShouldSample>)`, a closure that receives a `SamplingContext` (the trace id
+and the root span, whose attributes carry the agent name, run id and conversation id).
+`Sampler::from_env` reads `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`;
+`parentbased_*` behave like their root sampler, since a run always starts its own trace;
+names are case-insensitive. Unlike the OpenTelemetry specification, which warns and falls
+back, another name is `unsupported` and a malformed ratio `invalid_input`. The decision is a
+pure function of the trace id (and the root span for `Custom`), so the spans of one trace
+are kept or dropped together, in any batch. Sampling happens at export: an unsampled run is
+still recorded, which keeps the agent's tracing path unchanged and costs a few allocations
+per span.
+
 ### Built-in tools
 
 `krusta-tools` holds first-party tools (#23), behind the facade feature `tools`
@@ -664,6 +679,10 @@ Rules of `http_fetch`:
   (`gen_ai.input.messages` and friends). Opt-in content capture needs a redaction story.
 - **Trace context propagation**: a run always starts a new trace. Joining a caller's trace
   (W3C `traceparent` in `RequestContext`) and spans for memory recall/save are additive.
+- **Sampling inputs**: the custom sampler sees the root span, not the caller's
+  `RequestContext` (user, tenant, values). Passing the context needs the tracer to receive
+  it when the run starts; additive. A suspended run that resumes (#19) must keep its trace
+  id for a ratio decision to carry over.
 - **Export of cancelled runs without Tokio**: spans of a run dropped outside a Tokio
   runtime are lost; a blocking fallback would stall the dropping thread.
 - **Tool approval, follow-ups**: approvals that survive a restart (a store for suspended
