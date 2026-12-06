@@ -17,7 +17,7 @@
 //! {"lines","functions","regions"},"lcov"?},"complexity":{"status","output"?,"functions":
 //! [{"file","name","line","cognitive","cyclomatic"}]},"hotspots":{"status","output"?,
 //! "files":[{"file","changes","cognitive","score"}]}}`. Percentages go from 0 to 100; a
-//! function's complexity leaves out the functions and closures nested in it.
+//! function's complexity leaves out the functions, closures, impls and traits nested in it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -251,7 +251,14 @@ fn coverage(root: &Path, out_dir: &Path) -> Coverage {
     let lcov = out_dir.join("lcov.info");
     let summary = out_dir.join("coverage.json");
     let (Some(lcov_arg), Some(summary_arg)) = (lcov.to_str(), summary.to_str()) else {
-        return skipped(format!("{} is not valid UTF-8", out_dir.display()));
+        return Coverage {
+            outcome: Outcome::new(
+                Status::Fail,
+                format!("{} is not valid UTF-8", out_dir.display()),
+            ),
+            totals: None,
+            lcov: None,
+        };
     };
     let steps: [&[&str]; 2] = [
         &[
@@ -338,7 +345,7 @@ fn analyse(root: &Path, out_dir: &Path) -> Result<Analysis, Outcome> {
     })?;
     let Some(rca_arg) = rca_dir.to_str() else {
         return Err(Outcome::new(
-            Status::Skipped,
+            Status::Fail,
             format!("{} is not valid UTF-8", rca_dir.display()),
         ));
     };
@@ -446,15 +453,15 @@ fn add_file(analysis: &mut Analysis, unit: &Value) {
     }
 }
 
-/// A function's own `<name>` complexity: rust-code-analysis adds the functions and closures
-/// nested in it to its sum, so theirs is taken out, or the list would count them twice.
+/// A function's own `<name>` complexity: rust-code-analysis adds every space nested in it
+/// (functions, closures, and the methods of local `impl`s and `trait`s) to its sum, so
+/// theirs is taken out, or the list would count them twice.
 fn own_metric(function: &Value, name: &str) -> Option<f64> {
     let nested: f64 = function
         .get("spaces")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|child| child.get("kind").and_then(Value::as_str) == Some("function"))
         .filter_map(|child| metric(child, name))
         .sum();
     metric(function, name).map(|sum| sum - nested)
@@ -657,6 +664,36 @@ mod tests {
             .map(|f| (f.name.as_str(), f.cognitive, f.cyclomatic))
             .collect();
         assert_eq!(own, vec![("outer", 2.0, 1.0), ("inner", 10.0, 5.0)]);
+    }
+
+    #[test]
+    fn methods_of_a_local_impl_count_once() {
+        let unit = serde_json::json!({
+            "name": "a.rs",
+            "kind": "unit",
+            "metrics": {"cognitive": {"sum": 8.0}, "cyclomatic": {"sum": 6.0}},
+            "spaces": [{
+                "name": "outer", "kind": "function", "start_line": 1,
+                "metrics": {"cognitive": {"sum": 8.0}, "cyclomatic": {"sum": 6.0}},
+                "spaces": [{
+                    "name": "Local", "kind": "impl", "start_line": 2,
+                    "metrics": {"cognitive": {"sum": 7.0}, "cyclomatic": {"sum": 5.0}},
+                    "spaces": [{
+                        "name": "method", "kind": "function", "start_line": 3,
+                        "metrics": {"cognitive": {"sum": 7.0}, "cyclomatic": {"sum": 4.0}},
+                        "spaces": []
+                    }]
+                }]
+            }]
+        });
+        let mut analysis = Analysis::default();
+        add_file(&mut analysis, &unit);
+        let outer = analysis
+            .functions
+            .iter()
+            .find(|f| f.name == "outer")
+            .unwrap();
+        assert_eq!((outer.cognitive, outer.cyclomatic), (1.0, 1.0));
     }
 
     #[test]
