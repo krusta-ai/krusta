@@ -62,10 +62,13 @@ function Chat({ agentId }: { agentId: string }) {
         { messages: [{ role: "user", content: [{ type: "text", text }] }], thread_id: threadId, resource_id: "studio" },
         {
           onRunId: (runId) => {
+            // Chunks already queued may still arrive after Stop: ignore them.
+            if (controller.signal.aborted) return;
             activeRun.current = runId;
             updateLast((turn) => ({ ...turn, run_id: runId }));
           },
           onEvent: (event) => {
+            if (controller.signal.aborted) return;
             activeRun.current = event.type === "run_finished" ? undefined : (activeRun.current ?? event.run_id);
             updateLast((turn) => applyEvent(turn, event));
           },
