@@ -107,5 +107,5 @@ mod client;
 mod config;
 mod tool;
 
-pub use client::{McpClient, SkippedTool};
+pub use client::{McpClient, SkipReason, SkippedTool};
 pub use config::{DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, McpClientBuilder};
