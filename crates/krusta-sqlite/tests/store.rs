@@ -110,8 +110,9 @@ fn wait_until_removed(path: &std::path::Path) -> bool {
 }
 
 /// A store held by a task that never finishes is dropped while the runtime shuts down,
-/// when Tokio no longer runs blocking tasks: the drop must not panic and must still close
-/// the connection (closing the last connection removes the `-wal` file).
+/// when Tokio may run or cancel the blocking close: either way the drop must not panic
+/// and must still close the connection (closing the last connection removes the `-wal`
+/// file).
 #[test]
 fn dropping_a_store_during_runtime_shutdown_closes_it() {
     let db = TempDb::new();
