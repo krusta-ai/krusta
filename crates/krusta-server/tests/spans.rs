@@ -9,21 +9,19 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::Result;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, RunId};
-use krusta_core::id::{ResourceId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::run::Run;
-use krusta_core::run::{RunStatus, Usage};
+use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_server::{RunManager, Server};
@@ -468,8 +466,8 @@ async fn a_dropped_guard_cleans_up_inside_the_job_span() {
     assert_eq!(t.spans.span_of("put_run").await, id_of(&job_span));
 }
 
-/// A `store_pending` call dropped before the run is stored deletes the record inside the
-/// call's span.
+/// A `store_pending` call polled inside a span and dropped (outside any span) before the
+/// run is stored deletes the record inside the call's span.
 #[tokio::test]
 async fn a_dropped_store_pending_cleans_up_inside_its_span() {
     let t = setup(Script::Finishes);
@@ -477,14 +475,12 @@ async fn a_dropped_store_pending_cleans_up_inside_its_span() {
     t.store.logging.store(true, Ordering::SeqCst);
     let pending_span = tracing::info_span!("store_pending");
 
-    let stored = tokio::time::timeout(
-        Duration::from_millis(50),
-        t.runs
-            .store_pending(&t.agent, request(), caller())
-            .instrument(pending_span.clone()),
-    )
-    .await;
-    assert!(stored.is_err(), "the store hangs");
+    let mut stored = Box::pin(t.runs.store_pending(&t.agent, request(), caller()));
+    {
+        let _entered = pending_span.enter();
+        assert!(stored.as_mut().now_or_never().is_none(), "the store hangs");
+    }
+    drop(stored);
 
     assert_eq!(
         t.spans.span_of("delete_queued_run").await,
