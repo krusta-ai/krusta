@@ -12,6 +12,7 @@
 |---|---|
 | [`crates/krusta`](crates/krusta) | The crate applications depend on |
 | [`crates/krusta-core`](crates/krusta-core) | Contracts: wire types, errors, connector traits, in-memory backends |
+| [`crates/krusta-memory`](crates/krusta-memory) | Message history memory for agents (`krusta::history`) |
 | [`crates/krusta-testkit`](crates/krusta-testkit) | Conformance suites every backend must pass |
 | [`spec/`](spec) | Language-neutral contract: JSON Schemas and the OpenAPI draft |
 | [`docs/rfcs/`](docs/rfcs) | Design decisions |

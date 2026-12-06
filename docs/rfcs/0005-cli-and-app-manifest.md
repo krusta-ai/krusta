@@ -151,7 +151,7 @@ The subcommand name `factory` is reserved for future use.
 1. `cargo build` (dev profile, JSON messages) to find the binary path.
 2. Start the binary with the environment above; wait for `/v1/health`; print the Studio
    URL (`--open` opens it in the browser).
-3. Poll `src/`, `Cargo.toml`, `build.rs`, `krusta.json` and every instructions file it lists.
+3. Poll every `.rs` file and `Cargo.toml` (outside `target/`), `krusta.json` and every instructions file it lists.
    - Rust sources or `Cargo.toml` changed: rebuild; if the build succeeds, stop the old
      process and start the new one; if it fails, keep the old one running and print the
      errors.

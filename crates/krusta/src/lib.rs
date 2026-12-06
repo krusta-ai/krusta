@@ -7,7 +7,9 @@
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
-//! `redis`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
+//! `redis`, `sqlite`, `cloudflare` and `daytona`, message history memory for agents
+//! ([`history`]), and agent tools for code execution and workspace files on any sandbox
+//! behind `sandbox`. Agents, the HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -23,6 +25,14 @@ pub use krusta_core::{
 
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
+
+/// Message history memory: the last messages of a thread, recalled into an agent's
+/// context and saved after each run ([`history::Memory`]). Always available.
+///
+/// Not to be confused with `krusta::memory` (feature `memory`), which holds the
+/// in-process *backends* such as `memory::MemoryStore`. `history::Memory` works over any
+/// `ThreadStore`, including `memory::MemoryStore`, Postgres or Redis.
+pub use krusta_memory as history;
 
 /// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,
 /// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
@@ -41,6 +51,10 @@ pub use krusta_postgres as postgres;
 #[cfg(feature = "redis")]
 pub use krusta_redis as redis;
 
+/// `SQLite` `Store`, in a local file or in memory. Feature `sqlite`.
+#[cfg(feature = "sqlite")]
+pub use krusta_sqlite as sqlite;
+
 /// Cloudflare backends over the public APIs: D1 `Store`, R2 `BlobStore`, Vectorize
 /// `VectorStore`. Feature `cloudflare`.
 #[cfg(feature = "cloudflare")]
@@ -49,6 +63,11 @@ pub use krusta_cloudflare as cloudflare;
 /// Daytona `SandboxProvider`. Feature `daytona`.
 #[cfg(feature = "daytona")]
 pub use krusta_daytona as daytona;
+
+/// Code execution and workspace file tools (`execute_code`, `read_file`, `write_file`,
+/// `list_dir`, `search`) over any `SandboxProvider`. Feature `sandbox`.
+#[cfg(feature = "sandbox")]
+pub use krusta_sandbox as sandbox;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {
