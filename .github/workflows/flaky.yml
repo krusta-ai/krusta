@@ -125,6 +125,8 @@ jobs:
           set -euo pipefail
           title="Flaky or failing tests found by the weekly run"
           status="$(cat result/status)"
+          # The artifact comes from a job that ran untrusted code: accept a plain word only.
+          [[ "$status" =~ ^[a-z0-9-]+$ ]] || status=invalid
           case "$status" in
             ok)
               .github/scripts/report-issue.sh close "$title" scheduled-check
@@ -168,9 +170,7 @@ jobs:
               echo "$crashed of $RUNS runs failed without naming a failing test (a crash, a killed"
               echo "test binary or a harness error). Last lines of one such run:"
               echo
-              echo "~~~~~~~~~~text"
-              sed '/^[[:space:]]*~~~/d' result/log | tail -n 150
-              echo "~~~~~~~~~~"
+              .github/scripts/fence-log.sh result/log 150
             fi
 
           } > body.md

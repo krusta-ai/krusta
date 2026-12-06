@@ -91,6 +91,8 @@ jobs:
           set -euo pipefail
           title="Broken links in the documentation"
           status="$(cat result/status)"
+          # The artifact comes from a job that ran untrusted code: accept a plain word only.
+          [[ "$status" =~ ^[a-z0-9-]+$ ]] || status=invalid
           case "$status" in
             ok)
               .github/scripts/report-issue.sh close "$title" scheduled-check
@@ -107,8 +109,6 @@ jobs:
             echo
             echo "Run: $RUN_URL"
             echo
-            echo "~~~~~~~~~~text"
-            sed '/^[[:space:]]*~~~/d' result/log
-            echo "~~~~~~~~~~"
+            .github/scripts/fence-log.sh result/log
           } > body.md
           .github/scripts/report-issue.sh open "$title" scheduled-check body.md
