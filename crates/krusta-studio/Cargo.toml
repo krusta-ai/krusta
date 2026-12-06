@@ -1,0 +1,27 @@
+[package]
+name = "krusta-studio"
+description = "Krusta Studio: the web UI for agents, runs and traces, embedded in the binary and served as an axum Router."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "agents", "observability", "ui", "axum"]
+categories = ["web-programming", "development-tools"]
+# `assets/` is built by Vite (`cargo xtask studio`) and gitignored, so it is listed here
+# explicitly: the published crate must ship the built UI.
+include = ["src/**", "assets/**", "build.rs", "Cargo.toml", "README.md"]
+
+[dependencies]
+axum.workspace = true
+rust-embed.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

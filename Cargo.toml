@@ -25,6 +25,7 @@ krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
 krusta-mcp = { path = "crates/krusta-mcp", version = "0.0.0" }
 krusta-sandbox = { path = "crates/krusta-sandbox", version = "0.0.0" }
 krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
+krusta-studio = { path = "crates/krusta-studio", version = "0.0.0" }
 
 async-trait = "0.1"
 futures-core = "0.3"
@@ -62,8 +63,13 @@ rmcp = { version = "3.12", default-features = false }
 # URL parsing for krusta-mcp (already in the graph through reqwest).
 url = "2"
 
+# Krusta Studio (krusta-studio): the web UI, embedded in the binary. Crates add the axum
+# features they need (for example `http1` and `tokio` to serve, `json` for test servers).
+axum = { version = "0.8", default-features = false }
+rust-embed = { version = "8", features = ["mime-guess"] }
+
 # Test-only.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 trybuild = "1"
 wiremock = "0.6"
 
