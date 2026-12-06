@@ -403,6 +403,78 @@ by another executor) those spans are dropped, without a panic. A stream dropped 
 is ever polled still exports its root span, `cancelled`, with no children. This is the
 only task the agent spawns, and it only runs the exporter.
 
+### Built-in tools
+
+`krusta-tools` holds first-party tools (#23), behind the facade feature `tools`
+(`pub use krusta_tools as tools;`). It depends on `krusta-core`, `reqwest` and `url`, not
+on `krusta-agent`: a tool is an ordinary `TypedTool`.
+
+```rust
+pub const DEFAULT_MAX_CHARS: usize = 100_000;
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);         // whole call
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);  // per connection
+pub const MAX_REDIRECTS: usize = 5;
+pub const MAX_CHARS_LIMIT: usize = 10_000_000;                         // largest max_chars
+
+/// Which addresses `http_fetch` may connect to.
+#[non_exhaustive]
+pub enum NetworkAccess {
+    Public,        // default: globally routable unicast only, and never `localhost`
+    Unrestricted,  // private networks and this machine too (pair it with an allow-list)
+}
+
+/// `http_fetch`: GET a URL, return its text.
+pub struct HttpFetch { /* reqwest client, URL policy, limits */ }    // Clone, Send + Sync
+impl HttpFetch {
+    pub fn new() -> Result<Self>;              // every default
+    pub fn builder() -> HttpFetchBuilder;
+}
+impl TypedTool for HttpFetch { /* Input = HttpFetchInput, Output = HttpFetchOutput */ }
+
+pub struct HttpFetchBuilder { /* ... */ }
+impl HttpFetchBuilder {
+    pub fn allow_host(self, host: impl Into<String>) -> Self;  // narrows, never widens
+    pub fn allow_hosts<I: IntoIterator<Item = S>, S: Into<String>>(self, hosts: I) -> Self;
+    pub fn max_chars(self, max_chars: usize) -> Self;
+    pub fn timeout(self, timeout: Duration) -> Self;
+    pub fn connect_timeout(self, timeout: Duration) -> Self;
+    pub fn network_access(self, network: NetworkAccess) -> Self;
+    /// invalid_input: a zero limit, max_chars above MAX_CHARS_LIMIT, or an allow-list entry
+    /// that is not one exact host (no wildcard, port, path or userinfo) or that the
+    /// network access refuses (a private address or `localhost` under `Public`).
+    pub fn build(self) -> Result<HttpFetch>;
+}
+
+pub struct HttpFetchInput { pub url: String }
+pub struct HttpFetchOutput {
+    pub url: String,                   // final URL, after redirects
+    pub status: u16,                   // any status is a result, 404 included
+    pub content_type: Option<String>,
+    pub content: String,               // lossy UTF-8, at most max_chars characters
+    pub truncated: bool,
+}
+```
+
+Rules of `http_fetch`:
+
+- Only `http` and `https` URLs without credentials. With `Public`, IP literals in the URL
+  and every address of a DNS answer must be public (the IANA special-purpose ranges, cloud
+  metadata at `169.254.169.254` included, are refused, as are IPv6 forms that embed such an
+  IPv4 address). The check runs inside the client's DNS resolver, so the connection only
+  uses checked addresses and DNS rebinding cannot slip past it. System proxies are
+  ignored, since a proxy would resolve names itself.
+- At most `MAX_REDIRECTS` redirects, each checked like the first URL (scheme, network,
+  allow-list). A redirect to another scheme is not followed: the 3xx is the result.
+- The body is read up to `4 * max_chars` bytes and cut to `max_chars` characters, with
+  `truncated: true`.
+- Errors: a refused URL is `invalid_input`; running out of time is `timeout`; a refused
+  redirect or DNS answer, or a connection failure, is `tool` with the cause chain in the
+  message. None of these codes is masked by the tool loop, so the model sees why. A
+  refused DNS answer does not name the address, so a model cannot map a private network
+  through refused names.
+
+`ask_user` joins this crate once tool approval (#19) lands.
+
 ### Facade
 
 `krusta` gets feature `agent` (in `default`) → `pub use krusta_agent as agent;` and

@@ -253,6 +253,14 @@
       ]
     },
     {
+      "name": "crate:tools",
+      "color": "c5f015",
+      "description": "Crate krusta-tools",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
       "name": "crate:xtask",
       "color": "c5f015",
       "description": "Repository automation (xtask)",
