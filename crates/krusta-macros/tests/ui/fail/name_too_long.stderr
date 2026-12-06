@@ -1,0 +1,5 @@
+error: invalid tool name `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`: use 1 to 64 characters among A-Z a-z 0-9 _ -
+ --> tests/ui/fail/name_too_long.rs:6:38
+  |
+6 | #[tool(crate = ::krusta_core, name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+  |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
