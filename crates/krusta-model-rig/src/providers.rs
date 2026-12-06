@@ -9,6 +9,9 @@
 //! | Gemini (Google AI Studio) | [`gemini`]`(api_key, model)` | [`gemini_from_env`]`(model)` | `gcp.gemini` |
 //! | Ollama | [`ollama`]`(base_url, model)` | [`ollama_from_env`]`(model)` | `ollama` |
 //!
+//! [`from_env`] picks the constructor from a [`ModelInfo`], for example the `model` of an
+//! agent in `krusta.json`, so the model can change without recompiling.
+//!
 //! Requests go through a shared HTTP client (reqwest with rustls), built once per process.
 //! API keys are kept in Rig's redacted secret type: they never appear in `Debug` output or
 //! errors.
@@ -52,6 +55,40 @@ pub const GEMINI: &str = "gcp.gemini";
 /// `gen_ai.provider.name` used for Ollama. OpenTelemetry lists no well-known value for
 /// Ollama; this is the custom value its convention suggests (the product name, lowercase).
 pub const OLLAMA: &str = "ollama";
+
+/// The provider named by `info.provider`, configured from the environment like the
+/// `*_from_env` constructors, for the model `info.model`.
+///
+/// Only the four providers in the table above are covered, matched exactly (lowercase, as
+/// in `gen_ai.provider.name`). Anything else, including the Cloudflare and Foundry
+/// providers of this crate, fails with `unsupported`: build those in code. Fails with
+/// `invalid_input` when the provider's environment is incomplete.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::connector::{ModelInfo, ModelProvider};
+/// use krusta_model_rig::providers;
+///
+/// let info = ModelInfo { provider: "ollama".into(), model: "qwen3".into() };
+/// assert_eq!(providers::from_env(&info)?.info(), info);
+///
+/// let unknown = ModelInfo { provider: "acme".into(), model: "x".into() };
+/// assert_eq!(providers::from_env(&unknown).unwrap_err().code(), ErrorCode::Unsupported);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn from_env(info: &ModelInfo) -> Result<RigModel> {
+    let model = info.model.clone();
+    match info.provider.as_str() {
+        ANTHROPIC => anthropic_from_env(model),
+        OPENAI => openai_from_env(model),
+        GEMINI => gemini_from_env(model),
+        OLLAMA => ollama_from_env(model),
+        other => Err(Error::unsupported(format!(
+            "model provider {other:?}; use one of {ANTHROPIC}, {OPENAI}, {GEMINI}, {OLLAMA}, \
+             or build the provider in code"
+        ))),
+    }
+}
 
 /// Anthropic's Messages API with `api_key`.
 ///
@@ -207,6 +244,38 @@ mod tests {
         ] {
             assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
         }
+    }
+
+    #[test]
+    fn from_env_dispatches_on_the_provider_name() {
+        let cases = [
+            (ANTHROPIC, "ANTHROPIC_API_KEY"),
+            (OPENAI, "OPENAI_API_KEY"),
+            (GEMINI, "GEMINI_API_KEY"),
+        ];
+        for (provider, key_var) in cases {
+            let info = ModelInfo {
+                provider: provider.into(),
+                model: "m".into(),
+            };
+            // Works with or without the key in the environment: either the right provider
+            // is built, or the error names that provider's variable.
+            match from_env(&info) {
+                Ok(model) => assert_eq!(model.info(), info),
+                Err(err) => {
+                    assert_eq!(err.code(), ErrorCode::InvalidInput);
+                    assert!(err.message().contains(key_var), "{provider}: {err}");
+                }
+            }
+        }
+        let capitalised = ModelInfo {
+            provider: "Anthropic".into(),
+            model: "m".into(),
+        };
+        assert_eq!(
+            from_env(&capitalised).unwrap_err().code(),
+            ErrorCode::Unsupported
+        );
     }
 
     #[test]
