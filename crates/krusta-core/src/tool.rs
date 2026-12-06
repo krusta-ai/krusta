@@ -61,8 +61,11 @@ pub struct ToolContext {
     /// The caller's context (user, tenant, values, typed extensions), shared by every call
     /// of the run. Use it for authorization and per-tenant behaviour.
     pub request: Arc<RequestContext>,
-    /// Cancelled when the run ends, is cancelled or is dropped. A tool that starts work
-    /// outside its own future (a spawned task, a remote job) stops it when this fires.
+    /// Cancelled when the run's state is dropped: when it completes (also on success),
+    /// fails, is cancelled or its stream is dropped, or when a run suspended for approval is
+    /// discarded or found expired. A tool that starts work outside its own future (a
+    /// spawned task, a remote job) stops it when this fires; work meant to outlive the run
+    /// must not wait on it.
     pub cancellation: CancellationToken,
 }
 
@@ -85,7 +88,8 @@ impl ToolContext {
     /// that need application values (`{"plan": "pro"}`) with a known shape.
     ///
     /// Fails with `invalid_input` when they do not match `T`; returned from the tool, the
-    /// model receives that error.
+    /// model receives that error. Its message never quotes the values (they may hold
+    /// secrets the model must not see); the parse error is only its source.
     ///
     /// ```
     /// use krusta_core::id::{RunId, ToolCallId};
@@ -106,18 +110,8 @@ impl ToolContext {
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
     pub fn values_as<T: DeserializeOwned>(&self) -> Result<T> {
-        parse_values(&self.request)
+        self.request.values_as()
     }
-}
-
-/// The free-form values of `request` parsed as `T`; `invalid_input` when they do not match.
-///
-/// Shared by [`ToolContext::values_as`] and agents that validate the context of a run.
-pub fn parse_values<T: DeserializeOwned>(request: &RequestContext) -> Result<T> {
-    serde_json::from_value(Value::Object(request.values.clone())).map_err(|err| {
-        Error::invalid_input(format!("the request context values are invalid: {err}"))
-            .with_source(err)
-    })
 }
 
 /// A tool with a schema known at runtime. Object-safe: agents hold `Arc<dyn Tool>`.

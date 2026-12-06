@@ -823,7 +823,7 @@ impl AgentBuilder {
     /// ```
     pub fn context_values<T: DeserializeOwned + 'static>(mut self) -> Self {
         self.context_check = Some(Arc::new(|context: &RequestContext| {
-            krusta_core::tool::parse_values::<T>(context).map(|_| ())
+            context.values_as::<T>().map(|_| ())
         }));
         self
     }

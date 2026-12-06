@@ -4,18 +4,23 @@
 //! by itself. The token is for work a tool started elsewhere (a spawned task, a remote job,
 //! a child process) that must stop too.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 #[derive(Default)]
 struct Inner {
     cancelled: AtomicBool,
-    /// Tasks waiting in [`CancellationToken::cancelled`]; woken (and cleared) by `cancel`.
-    wakers: Mutex<Vec<Waker>>,
+    /// Key of the next [`Cancelled`] future.
+    next_key: AtomicU64,
+    /// One waker per pending [`Cancelled`] future, by key: replaced when the future is
+    /// polled with another waker, removed when it is dropped, woken (and cleared) by
+    /// `cancel`. Holds at most one entry per live future.
+    wakers: Mutex<HashMap<u64, Waker>>,
 }
 
 /// A flag shared by clones: once [`cancel`](Self::cancel) is called, every clone reports
@@ -64,7 +69,7 @@ impl CancellationToken {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        for waker in wakers {
+        for waker in wakers.into_values() {
             waker.wake();
         }
     }
@@ -79,6 +84,7 @@ impl CancellationToken {
     /// `select!` next to the work to stop.
     pub fn cancelled(&self) -> Cancelled {
         Cancelled {
+            key: self.inner.next_key.fetch_add(1, Ordering::Relaxed),
             token: self.clone(),
         }
     }
@@ -88,7 +94,19 @@ impl CancellationToken {
 #[derive(Debug)]
 #[must_use = "futures do nothing unless polled"]
 pub struct Cancelled {
+    key: u64,
     token: CancellationToken,
+}
+
+impl Drop for Cancelled {
+    fn drop(&mut self) {
+        self.token
+            .inner
+            .wakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
 }
 
 impl Future for Cancelled {
@@ -109,8 +127,12 @@ impl Future for Cancelled {
         if self.token.is_cancelled() {
             return Poll::Ready(());
         }
-        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            wakers.push(cx.waker().clone());
+        match wakers.get_mut(&self.key) {
+            Some(waker) if waker.will_wake(cx.waker()) => {}
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => {
+                wakers.insert(self.key, cx.waker().clone());
+            }
         }
         Poll::Pending
     }
@@ -158,6 +180,19 @@ mod tests {
             .await
             .expect("woken")
             .expect("no panic");
+    }
+
+    #[test]
+    fn dropped_futures_leave_no_waker_behind() {
+        let token = CancellationToken::new();
+        for _ in 0..100 {
+            let mut future = Box::pin(token.cancelled());
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(token.inner.wakers.lock().unwrap().is_empty());
     }
 
     #[test]

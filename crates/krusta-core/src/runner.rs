@@ -63,7 +63,9 @@ pub struct RequestContext {
     pub values: Map<String, Value>,
     /// Typed values set by Rust middleware or the application, one per type (a database
     /// handle, a parsed claims struct). Not serialized: a queued run read back from a
-    /// store has none.
+    /// store has none. An agent keeps the context (and so these values) while a run waits
+    /// for approval, up to its `suspended_run_ttl`; the resumed run's tools see this
+    /// context, not the approver's.
     #[serde(skip)]
     pub extensions: Extensions,
 }
@@ -82,6 +84,32 @@ impl RequestContext {
             user_id: Some(user_id.into()),
             ..Self::default()
         }
+    }
+
+    /// The free-form [`values`](Self::values) parsed as `T`.
+    ///
+    /// Fails with `invalid_input` when they do not match `T`. The message never quotes the
+    /// values (they may hold secrets); the parse error is only its source.
+    ///
+    /// ```
+    /// use krusta_core::runner::RequestContext;
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Values {
+    ///     plan: String,
+    /// }
+    ///
+    /// let mut ctx = RequestContext::default();
+    /// assert!(ctx.values_as::<Values>().is_err());
+    /// ctx.values.insert("plan".into(), "pro".into());
+    /// assert_eq!(ctx.values_as::<Values>()?.plan, "pro");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn values_as<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_value(Value::Object(self.values.clone())).map_err(|err| {
+            Error::invalid_input("the request context values do not have the expected shape")
+                .with_source(err)
+        })
     }
 }
 

@@ -10,10 +10,12 @@ use krusta_agent::{Agent, GenerateOptions};
 use krusta_core::ErrorCode;
 use krusta_core::event::RunEvent;
 use krusta_core::id::RunId;
+use krusta_core::id::ToolName;
 use krusta_core::message::Message;
 use krusta_core::run::RunStatus;
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
-use serde_json::json;
+use krusta_core::tool::{Tool, ToolContext, ToolSpec};
+use serde_json::{Value, json};
 use support::{Echo, ScriptedModel, calls, text};
 
 #[derive(Debug, PartialEq)]
@@ -93,13 +95,44 @@ async fn invalid_context_values_fail_before_any_model_call() {
     assert_eq!(model.requests(), Vec::new());
 }
 
+/// Starts a watcher task that waits for the run's cancellation, then blocks.
+struct Watching {
+    stopped: Arc<tokio::sync::Notify>,
+}
+
+#[krusta_core::async_trait]
+impl Tool for Watching {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: ToolName::from_static("watch"),
+            description: "Blocks.".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            requires_approval: false,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, _input: Value) -> krusta_core::Result<Value> {
+        let token = ctx.cancellation.clone();
+        let stopped = Arc::clone(&self.stopped);
+        tokio::spawn(async move {
+            token.cancelled().await;
+            stopped.notify_one();
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(json!(null))
+    }
+}
+
 #[tokio::test]
-async fn dropping_the_run_cancels_the_tools_token() {
-    let model = ScriptedModel::new([calls(&[("c1", "slow", json!({}))]), text("Ok.")]);
-    let slow = Echo::slow("slow", Duration::from_secs(60));
+async fn dropping_the_run_stops_work_a_tool_spawned() {
+    let model = ScriptedModel::new([calls(&[("c1", "watch", json!({}))]), text("Ok.")]);
+    let stopped = Arc::new(tokio::sync::Notify::new());
     let agent = Agent::builder("support")
         .model_arc(model)
-        .tool_arc(Arc::clone(&slow) as _)
+        .tool(Watching {
+            stopped: Arc::clone(&stopped),
+        })
         .build()
         .unwrap();
 
@@ -110,12 +143,9 @@ async fn dropping_the_run_cancels_the_tools_token() {
     })
     .await;
     assert!(blocked.is_err(), "the tool is still running");
-    let token = slow.contexts.lock().unwrap()[0].cancellation.clone();
-    assert!(!token.is_cancelled());
 
     drop(stream);
-    assert!(token.is_cancelled());
-    tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+    tokio::time::timeout(Duration::from_secs(5), stopped.notified())
         .await
-        .unwrap();
+        .expect("the spawned watcher saw the cancellation");
 }

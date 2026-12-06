@@ -214,8 +214,12 @@ std-only) that fires when the run's state is dropped: finished, failed, cancelle
 dropped stream. A tool that only awaits is already cancelled by the drop; the token is for
 work it started elsewhere. `AgentBuilder::context_values::<T>()` makes a run whose context
 `values` do not parse as `T` fail with `invalid_input` before any model call;
-`ToolContext::values_as::<T>()` gives tools the same check (its error reaches the model).
-A JSON Schema validator was not added (rule 5): serde parsing is the check that matters.
+`ToolContext::values_as::<T>()` (and `RequestContext::values_as`) gives tools the same check;
+its error reaches the model and never quotes the values.
+A JSON Schema validator was not added (rule 5): serde parsing is the check that matters. A run suspended for approval keeps its
+context (extensions included) until it is resumed or expires, and the resumed tools see the
+starting caller's context, not the approver's; passing the resumer's identity to tools is an
+open question.
 
 #### The call check (future approval and policies)
 
