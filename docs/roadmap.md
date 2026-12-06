@@ -5,6 +5,10 @@ gate is met. Roadmap issues carry a `phase:N` label and the matching phase miles
 is tracked outside this repository). Design decisions behind a phase live in [`docs/rfcs/`](rfcs); this page
 only says what each phase delivers.
 
+Phases 1 to 7 each end with a pre-release `0.1.0-alpha.N`, where `N` is the phase number.
+Phase 8 ends with `krusta` 0.1.0. The [library policy](contributing/library-policy.md#versioning-and-semver)
+explains the version rules.
+
 Plans can change. When a phase changes in a way that affects a public type or trait, the
 change goes through an RFC first.
 
@@ -43,7 +47,7 @@ A useful agent runs locally, with a playground, traces and a sandbox.
 - Rust and TypeScript clients generated from the OpenAPI spec.
 - One documentation page per feature.
 
-Exit gate: `krusta` 0.1 on crates.io and three examples (a support bot, an agent that uses an
+Exit gate: `krusta` 0.1.0-alpha.1 on crates.io and three examples (a support bot, an agent that uses an
 MCP server, an agent that runs code in a Daytona sandbox).
 
 ## Phase 2: Laravel Rust integration
@@ -129,12 +133,13 @@ Exit gate: a multi-agent example running in Slack or Discord with guardrails on.
 A hosted platform that runs Krusta apps. It is developed outside this repository and uses the
 same contracts (`spec/`, the app manifest and the trace conventions).
 
-## Phase 8: Voice and 1.0
+## Phase 8: Voice and 0.1
 
-Voice agents and a stable API.
+Voice agents and the first minor release.
 
 - Voice: text-to-speech, speech-to-text and realtime (OpenAI, ElevenLabs, Deepgram).
 - Business integrations: Microsoft Teams, email and calendar, documents, project management
   and CRM.
 - Long-tail integrations on demand.
-- A stable API and `krusta` 1.0.
+- `krusta` 0.1.0: from here on, a breaking change bumps the minor version (`0.2.0`), and 1.0
+  is planned after it.

@@ -44,8 +44,13 @@ that says what changed and why.
 
 Krusta follows [Semantic Versioning](https://semver.org/) as Cargo applies it:
 
-- **Before 1.0** (`0.y.z`), a breaking change bumps `y` and anything else bumps `z`. Each
-  roadmap phase ends with a minor release (`0.1`, `0.2`, ...).
+- **Before 0.1.0**, roadmap phases 1 to 7 each end with a pre-release
+  `0.1.0-alpha.N`, where `N` is the phase number (`0.1.0-alpha.1` closes Phase 1). A fix
+  published between two phases adds a number (`0.1.0-alpha.1.1`). Pre-releases may break
+  anything, and Cargo installs one only when it is asked for by its exact version.
+  Phase 8 ends with `0.1.0`.
+- **From 0.1.0 until 1.0** (`0.y.z`), a breaking change bumps `y` and anything else bumps
+  `z`.
 - **From 1.0**, breaking changes wait for the next major version.
 - All workspace crates share one version, set in the workspace `Cargo.toml`.
 
