@@ -681,12 +681,8 @@ async fn every_span_carries_the_tenant_of_the_run() {
         .tool_arc(Echo::new("echo"))
         .build()
         .unwrap();
-    let caller = krusta_core::principal::Caller::new(
-        None,
-        krusta_core::scope::Scope::tenant("acme".try_into().unwrap()),
-    );
-    let options =
-        GenerateOptions::default().with_context(krusta_core::runner::RequestContext::new(caller));
+    let caller = Caller::new(None, Scope::tenant("acme".try_into().unwrap()));
+    let options = GenerateOptions::default().with_context(RequestContext::new(caller));
 
     agent.generate("Hi", options).await.unwrap();
 
