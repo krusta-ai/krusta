@@ -1,0 +1,5 @@
+# The lints link against rustc's internal crates, so they build with a pinned nightly that
+# matches the `clippy_utils` revision in Cargo.toml. Update both together.
+[toolchain]
+channel = "nightly-2026-08-20"
+components = ["llvm-tools-preview", "rustc-dev", "rustfmt", "clippy"]

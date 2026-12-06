@@ -34,7 +34,7 @@ You need the Rust toolchain from [`rust-toolchain.toml`](rust-toolchain.toml) (s
 version is 1.89. Optional tools that the quality gate runs when present:
 
 ```sh
-cargo install cargo-deny cargo-machete cargo-hack cargo-semver-checks --locked
+cargo install cargo-deny cargo-machete cargo-hack cargo-semver-checks cargo-dylint dylint-link --locked
 ```
 
 The TypeScript parts (the Studio UI in `ui/` and the client in `clients/ts/`) use pnpm
@@ -86,10 +86,11 @@ when their pull request merges.
    cargo xtask quality --json   # must print "ok": true
    ```
 
-   It runs fmt, clippy, tests and doctests, rustdoc, schema drift, error sources, cargo-deny,
-   cargo-machete, each Cargo feature on its own (cargo-hack) and, after the first release,
-   cargo-semver-checks against the latest `vX.Y.Z` tag. CI runs the same command with
-   `--strict`, plus MSRV, templates, backend conformance and the TypeScript client.
+   It runs fmt, clippy, Krusta's own lints (`lints/`), tests and doctests, rustdoc, schema
+   drift, error sources, cargo-deny, cargo-machete, each Cargo feature on its own
+   (cargo-hack) and, after the first release, cargo-semver-checks against the latest
+   `vX.Y.Z` tag. CI runs the same command with `--strict`, plus MSRV, templates, backend
+   conformance, the lints' UI tests and the TypeScript client.
 6. **Wire types**: if you changed one, run `cargo xtask schema` and commit `spec/schemas/`.
    Never edit `spec/schemas/` by hand.
 7. **Labels**: the pull request carries the same `type:*` and `crate:*` labels as its issue,

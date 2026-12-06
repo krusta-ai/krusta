@@ -1,0 +1,25 @@
+[package]
+name = "krusta_lints"
+version = "0.0.0"
+description = "Krusta's own lints (dylint): blocking I/O in async code, public types that are not Send + Sync."
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pinned together with the nightly in rust-toolchain.toml: clippy_utils follows rustc's
+# internal API, which changes between nightlies.
+clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "21baba9c10c5d179915cae82e6247bc2337872fb" }
+dylint_linting = "6.0"
+
+[dev-dependencies]
+dylint_testing = "6.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+# Not part of the root workspace: it builds with its own nightly toolchain.
+[workspace]

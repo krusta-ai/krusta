@@ -126,6 +126,19 @@ const CHECKS: &[Check] = &[
         env: &[],
         requires: None,
     },
+    // Krusta's own lints (`lints/`, AGENTS.md rules 12 and 13) on library and binary code;
+    // tests may block in their setup. cargo-dylint builds them with their pinned nightly
+    // (rustup installs it on first use).
+    Check {
+        name: "lints",
+        program: "cargo",
+        args: Args::Fixed(&["dylint", "--all", "--", "--workspace", "--all-features"]),
+        env: &[(
+            "DYLINT_RUSTFLAGS",
+            "-D blocking_io_in_async -D public_type_not_send_sync",
+        )],
+        requires: Some("cargo-dylint"),
+    },
     Check {
         name: "test",
         program: "cargo",
@@ -411,6 +424,7 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
 fn install_hint(tool: &str) -> String {
     match tool {
         "pnpm" => "install Node.js 22.12+ and run `corepack enable`".to_owned(),
+        "cargo-dylint" => "cargo install cargo-dylint dylint-link --locked".to_owned(),
         _ => format!("cargo install {tool} --locked"),
     }
 }
@@ -469,6 +483,18 @@ fn print_human(report: &Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_hint_for_cargo_dylint_names_dylint_link() {
+        assert_eq!(
+            install_hint("cargo-dylint"),
+            "cargo install cargo-dylint dylint-link --locked"
+        );
+        assert_eq!(
+            install_hint("cargo-deny"),
+            "cargo install cargo-deny --locked"
+        );
+    }
 
     #[test]
     fn detects_installed_tools_and_cargo_subcommands() {
