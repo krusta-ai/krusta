@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use krusta_core::connector::{Cache, Store};
 use krusta_core::memory::{
-    MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
+    MemoryAuditSink, MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
 };
 
 #[tokio::test]
@@ -72,6 +72,11 @@ async fn memory_blob_store_conforms() {
 }
 
 #[tokio::test]
+async fn memory_audit_sink_conforms() {
+    krusta_testkit::audit::run_all(MemoryAuditSink::new).await;
+}
+
+#[tokio::test]
 async fn memory_queue_conforms() {
     krusta_testkit::queue::run_all(MemoryQueue::new, tokio::time::sleep).await;
 }
@@ -125,10 +130,12 @@ async fn suites_pass_twice_on_one_shared_backend() {
     let vectors = Arc::new(MemoryVectorStore::new());
     let blobs = Arc::new(MemoryBlobStore::new());
     let queue = Arc::new(MemoryQueue::new());
+    let audit = Arc::new(MemoryAuditSink::new());
     for _ in 0..2 {
         krusta_testkit::store::run_all(|| Arc::clone(&store)).await;
         krusta_testkit::vector::run_all(|| Arc::clone(&vectors)).await;
         krusta_testkit::blob::run_all(|| Arc::clone(&blobs)).await;
         krusta_testkit::queue::run_all(|| Arc::clone(&queue), tokio::time::sleep).await;
+        krusta_testkit::audit::run_all(|| Arc::clone(&audit)).await;
     }
 }

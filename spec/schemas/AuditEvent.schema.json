@@ -1,0 +1,374 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "AuditAction": {
+      "description": "An audited kind of action.",
+      "oneOf": [
+        {
+          "const": "tool_approval",
+          "description": "Approving or rejecting a tool call that needed approval (RFC 0010).",
+          "type": "string"
+        },
+        {
+          "const": "knowledge_promotion",
+          "description": "Promoting knowledge to a wider scope (RFC 0011, Phase 5).",
+          "type": "string"
+        },
+        {
+          "const": "project_move",
+          "description": "Moving a thread or resource to another project.",
+          "type": "string"
+        },
+        {
+          "const": "policy_change",
+          "description": "Changing a policy, a role, a limit or a key.",
+          "type": "string"
+        },
+        {
+          "const": "access",
+          "description": "Reaching a target: audited when it is denied.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "An action this version does not know.",
+          "type": "string"
+        }
+      ]
+    },
+    "AuditDecision": {
+      "description": "The outcome of an audited action.",
+      "oneOf": [
+        {
+          "const": "allowed",
+          "description": "The action was allowed (an approval granted, a change made).",
+          "type": "string"
+        },
+        {
+          "const": "denied",
+          "description": "The action was denied (an approval rejected, an access refused).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A decision this version does not know.",
+          "type": "string"
+        }
+      ]
+    },
+    "AuditTarget": {
+      "description": "What an audited action was done to.",
+      "oneOf": [
+        {
+          "description": "The tenant itself (its policies, roles, limits or keys).",
+          "properties": {
+            "type": {
+              "const": "tenant",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A project.",
+          "properties": {
+            "project_id": {
+              "$ref": "#/$defs/ProjectId",
+              "description": "The project."
+            },
+            "type": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "project_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A thread.",
+          "properties": {
+            "thread_id": {
+              "$ref": "#/$defs/ThreadId",
+              "description": "The thread."
+            },
+            "type": {
+              "const": "thread",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A run.",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "description": "The run."
+            },
+            "type": {
+              "const": "run",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "run_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool call of a run.",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "description": "The run the call belongs to."
+            },
+            "tool_call_id": {
+              "$ref": "#/$defs/ToolCallId",
+              "description": "The call."
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "tool_call_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A resource (whose long-term memory a conversation feeds).",
+          "properties": {
+            "resource_id": {
+              "$ref": "#/$defs/ResourceId",
+              "description": "The resource."
+            },
+            "type": {
+              "const": "resource",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "resource_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A kind of target this version does not know.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Principal": {
+      "description": "Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a\nkind this version does not know) never matches an owner and is never allowed anything.\nAn agent principal is built with [`Principal::agent`], which checks the chain depth;\ndeserializing checks it too.",
+      "oneOf": [
+        {
+          "description": "A user of the application.",
+          "properties": {
+            "type": {
+              "const": "user",
+              "type": "string"
+            },
+            "user_id": {
+              "$ref": "#/$defs/UserId",
+              "description": "The user."
+            }
+          },
+          "required": [
+            "type",
+            "user_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A service account: the identity behind an API key.",
+          "properties": {
+            "service_account_id": {
+              "$ref": "#/$defs/ServiceAccountId",
+              "description": "The service account."
+            },
+            "type": {
+              "const": "service_account",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "service_account_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An agent during a run. It may do at most what `on_behalf_of` may do.",
+          "properties": {
+            "agent_id": {
+              "$ref": "#/$defs/AgentId",
+              "description": "The agent."
+            },
+            "on_behalf_of": {
+              "$ref": "#/$defs/Principal",
+              "description": "Who the agent acts for."
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "description": "The run the agent acts in."
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "agent_id",
+            "run_id",
+            "on_behalf_of"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A kind of principal this version does not know.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProjectId": {
+      "description": "Identifier of a project.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ResourceId": {
+      "description": "Identifier of a resource.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ServiceAccountId": {
+      "description": "Identifier of a service account.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ThreadId": {
+      "description": "Identifier of a thread.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "ToolCallId": {
+      "description": "Identifier of a tool call.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "UserId": {
+      "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters.",
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AuditEvent.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One audited action: who did what to which target, in which tenant, with what outcome.\n\n```\nuse krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};\nuse krusta_core::id::{RunId, TenantId, ToolCallId, UserId};\nuse krusta_core::principal::Principal;\n\n// Ana approved a tool call that needed approval.\nlet event = AuditEvent::new(\n    TenantId::try_from(\"acme\")?,\n    Principal::User { user_id: UserId::try_from(\"ana\")? },\n    AuditAction::ToolApproval,\n    AuditTarget::ToolCall { run_id: RunId::generate(), tool_call_id: ToolCallId::try_from(\"call_1\")? },\n    AuditDecision::Allowed,\n);\nlet json = serde_json::to_value(&event)?;\nassert_eq!(json[\"action\"], \"tool_approval\");\nassert_eq!(json[\"target\"][\"type\"], \"tool_call\");\nassert_eq!(json[\"decision\"], \"allowed\");\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "properties": {
+    "action": {
+      "$ref": "#/$defs/AuditAction",
+      "description": "What was done."
+    },
+    "at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "When it happened."
+    },
+    "decision": {
+      "$ref": "#/$defs/AuditDecision",
+      "description": "Whether it was allowed."
+    },
+    "principal": {
+      "$ref": "#/$defs/Principal",
+      "description": "Who acted. For an agent, the whole `on_behalf_of` chain is kept."
+    },
+    "target": {
+      "$ref": "#/$defs/AuditTarget",
+      "description": "What it was done to."
+    },
+    "tenant_id": {
+      "$ref": "#/$defs/TenantId",
+      "description": "The tenant the action happened in. Events are listed per tenant."
+    }
+  },
+  "required": [
+    "tenant_id",
+    "principal",
+    "action",
+    "target",
+    "decision",
+    "at"
+  ],
+  "title": "AuditEvent",
+  "type": "object"
+}

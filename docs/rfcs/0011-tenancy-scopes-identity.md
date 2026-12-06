@@ -529,8 +529,22 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
 - **Idempotency.** Idempotency keys for creating runs are unique per tenant.
 - **Audit.** An append-only `AuditEvent { tenant_id, principal, action, target, decision,
   at }` records approvals, promotions, project moves, policy changes and denied accesses.
-  It is written through `AuditSink { async fn record(&self, event: &AuditEvent) -> Result<()> }`,
-  whose contract is append-only (no update, no delete). Phase 4 adds both.
+  It is written through `AuditSink`, whose contract is append-only (no update, no delete):
+
+  ```rust
+  #[async_trait]
+  pub trait AuditSink: Send + Sync {
+      async fn record(&self, event: &AuditEvent) -> Result<()>;
+      /// Oldest first, only `tenant`'s events; `unsupported` for a write-only sink.
+      async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>>;
+  }
+  ```
+
+  `action` is a closed set (`tool_approval`, `knowledge_promotion`, `project_move`,
+  `policy_change`, `access`), `target` a tagged union (`tenant`, `project`, `thread`,
+  `run`, `tool_call`, `resource`) and `decision` is `allowed` or `denied`; each reads an
+  unknown value as `unknown`. A denied access is `access` with `denied`. Phase 4 adds
+  both, in `krusta_core::audit` and `krusta_core::connector`.
 
 ### Tenancy mode (`krusta-server`)
 

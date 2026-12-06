@@ -11,11 +11,13 @@ use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 
 use super::{
-    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
-    ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
-    Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
-    ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel,
+    ExecOutput, ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
+    ModelResponse, NewJob, Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider,
+    SandboxSpec, Thread, ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord,
+    VectorStore,
 };
+use crate::audit::AuditEvent;
 use crate::error::Result;
 use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId};
 use crate::message::Message;
@@ -267,6 +269,16 @@ macro_rules! forward {
             }
             async fn shutdown(&self) -> Result<()> {
                 (**self).shutdown().await
+            }
+        }
+
+        #[async_trait]
+        impl<T: AuditSink + ?Sized> AuditSink for $wrapper<T> {
+            async fn record(&self, event: &AuditEvent) -> Result<()> {
+                (**self).record(event).await
+            }
+            async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>> {
+                (**self).list(tenant, page).await
             }
         }
     )*};
