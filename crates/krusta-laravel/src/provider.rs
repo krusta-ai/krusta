@@ -1,5 +1,6 @@
 //! The service provider that registers Krusta in a Laravel Rust app.
 
+use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 
 /// Registers Krusta in a Laravel Rust app.
@@ -13,12 +14,20 @@ use laravel::foundation::ServiceProvider;
 ///     })
 /// ```
 ///
+/// With a driver feature (`postgres`, `mysql`, `sqlite`), `register` adds the package
+/// migrations, which create the tables of [`LaravelStore`](crate::LaravelStore) when the app
+/// runs `laravel migrate`. Without one it registers nothing.
+///
 /// It does not build agents at boot: console commands such as `laravel migrate` boot the
 /// app too, and building agents there would need model credentials in CI and deploy steps.
-/// With a driver feature (`postgres`, `mysql`, `sqlite`) it also adds the package
-/// migrations, once the store lands.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KrustaServiceProvider;
 
-// Every hook keeps its default for now: the store module adds `register` (migrations).
-impl ServiceProvider for KrustaServiceProvider {}
+impl ServiceProvider for KrustaServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+        app.migrations().add(crate::store::migrations());
+        #[cfg(not(any(feature = "postgres", feature = "mysql", feature = "sqlite")))]
+        let _ = app;
+    }
+}

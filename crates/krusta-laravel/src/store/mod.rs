@@ -1,0 +1,542 @@
+//! [`LaravelStore`]: a Krusta store on the app's own database connection.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::message::Message;
+use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
+use krusta_core::run::Run;
+use krusta_core::time::Timestamp;
+use krusta_core::{Error, Result};
+use laravel::db::{self, AnyConnection, AnyRow, Driver, Json, Value};
+use serde_json::Map;
+
+pub(crate) mod schema;
+#[cfg(test)]
+mod tests;
+
+laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
+
+/// Attempts of a write transaction that the database cancels for a deadlock, a
+/// serialization failure or a busy SQLite file (`transaction_with_attempts`).
+const ATTEMPTS: u32 = 3;
+
+/// Rows written by one `INSERT` in [`append_messages`](ThreadStore::append_messages). Each row
+/// binds 3 values, far below the parameter limits of every driver (SQLite: 32,766).
+const MESSAGE_CHUNK: usize = 500;
+
+/// A [`Store`](krusta_core::connector::Store) on a Laravel Rust database connection
+/// (PostgreSQL, MySQL, MariaDB or SQLite), sharing the app's pool.
+///
+/// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
+/// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs` and
+/// `krusta_checkpoints`. On PostgreSQL they match the tables of `krusta-postgres`, so an app
+/// can switch between the two stores on one database.
+///
+/// - Messages are numbered per thread. `append_messages` runs in one transaction that
+///   locks the thread row, so it writes all messages or none and concurrent appends never
+///   interleave.
+/// - `put_checkpoint` is a conditional insert guarded by the primary key on
+///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
+///   other gets `conflict`.
+/// - Pagination uses keyset cursors (stable while rows are added).
+/// - Reads go to the connection's writer, so a read always sees the store's own writes,
+///   even when the app sends its reads to replicas.
+/// - Queries made while the current task has a Laravel transaction open on the same
+///   connection join that transaction, like the app's own queries.
+///
+/// Timeouts and pool sizes are the connection's own (`acquire_timeout` and
+/// `max_connections` in `src/config/database.rs`). Cloning is cheap: clones share the
+/// connection's pools.
+///
+/// ```no_run
+/// use std::sync::Arc;
+///
+/// use krusta_core::connector::Store;
+/// use krusta_laravel::LaravelStore;
+///
+/// // Inside a booted Laravel Rust app, such as a service factory.
+/// fn store() -> krusta_core::Result<Arc<dyn Store>> {
+///     Ok(Arc::new(LaravelStore::default_connection()?))
+/// }
+/// ```
+///
+/// [`KrustaServiceProvider`]: crate::KrustaServiceProvider
+#[derive(Clone)]
+pub struct LaravelStore {
+    connection: AnyConnection,
+}
+
+impl fmt::Debug for LaravelStore {
+    /// Shows the driver and the connection name, never the configuration (it may hold
+    /// credentials).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaravelStore")
+            .field("driver", &self.connection.driver())
+            .field("connection", &self.connection.name())
+            .finish()
+    }
+}
+
+impl LaravelStore {
+    /// A store on the app's default database connection.
+    ///
+    /// Call it inside a booted Laravel Rust app, for example in a service factory. Opens
+    /// nothing: the pool connects on the first query.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` outside a Laravel Rust app, or when the default connection is not
+    /// defined or its driver's feature is not enabled.
+    pub fn default_connection() -> Result<Self> {
+        ensure_app("LaravelStore::default_connection")?;
+        db::default_connection().map(Self::new).map_err(|error| {
+            Error::invalid_input("the default database connection is unavailable")
+                .with_source(error)
+        })
+    }
+
+    /// A store on the connection named `name` in `src/config/database.rs`.
+    ///
+    /// Call it inside a booted Laravel Rust app, for example in a service factory. Opens
+    /// nothing: the pool connects on the first query.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` outside a Laravel Rust app, or when no connection is named `name` or
+    /// its driver's feature is not enabled.
+    pub fn connection(name: &str) -> Result<Self> {
+        ensure_app("LaravelStore::connection")?;
+        db::connection(name).map(Self::new).map_err(|error| {
+            Error::invalid_input(format!("database connection `{name}` is unavailable"))
+                .with_source(error)
+        })
+    }
+
+    /// Wraps a connection handle. Kept private: the RFC 0007 constructors resolve the
+    /// connection from the app, and tests build one without an app.
+    fn new(connection: AnyConnection) -> Self {
+        Self { connection }
+    }
+
+    fn dialect(&self) -> Dialect {
+        Dialect::of(self.connection.driver())
+    }
+}
+
+/// Fails outside a Laravel Rust app, where `laravel::db` would panic.
+fn ensure_app(caller: &str) -> Result<()> {
+    if laravel::context::Context::current().is_some() {
+        Ok(())
+    } else {
+        Err(Error::invalid_input(format!(
+            "{caller} must be called inside a Laravel Rust app (a request, command, job or \
+             service factory)"
+        )))
+    }
+}
+
+/// Where the SQL of the store differs between databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// PostgreSQL: `ON CONFLICT`, `UPDATE ... RETURNING`.
+    Postgres,
+    /// MySQL and MariaDB: `ON DUPLICATE KEY`, no `UPDATE ... RETURNING`.
+    MySql,
+    /// SQLite: `ON CONFLICT`, `UPDATE ... RETURNING`.
+    Sqlite,
+}
+
+impl Dialect {
+    const fn of(driver: Driver) -> Self {
+        match driver {
+            Driver::Postgres => Self::Postgres,
+            Driver::MySql | Driver::MariaDb => Self::MySql,
+            Driver::Sqlite => Self::Sqlite,
+        }
+    }
+}
+
+/// A database failure: the store's own SQL is fixed, so every error is the backend's.
+fn backend(error: laravel::Error) -> Error {
+    Error::backend(error)
+}
+
+/// A value read back from the database that does not fit its Krusta type.
+fn corrupt(what: &str, error: impl Into<krusta_core::error::BoxError>) -> Error {
+    Error::backend(format!("stored {what} is invalid")).with_source(error)
+}
+
+fn get<T: db::Decode>(row: &AnyRow, index: usize) -> Result<T> {
+    row.try_get(index).map_err(backend)
+}
+
+fn to_i64(value: usize, what: &str) -> Result<i64> {
+    i64::try_from(value).map_err(|_| Error::invalid_input(format!("{what} {value} is too large")))
+}
+
+/// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
+fn thread_from_row(row: &AnyRow) -> Result<Thread> {
+    let Json(metadata): Json<Map<String, serde_json::Value>> = get(row, 3)?;
+    Ok(Thread {
+        id: ThreadId::try_from(get::<String>(row, 0)?).map_err(|e| corrupt("thread id", e))?,
+        resource_id: ResourceId::try_from(get::<String>(row, 1)?)
+            .map_err(|e| corrupt("resource id", e))?,
+        title: get(row, 2)?,
+        metadata,
+        created_at: Timestamp(get(row, 4)?),
+    })
+}
+
+/// Splits a fetched page of `limit + 1` rows into the page and whether more follow.
+fn split_page<T>(mut items: Vec<T>, page: &PageRequest) -> (Vec<T>, bool) {
+    let has_more = items.len() > page.effective_limit();
+    items.truncate(page.effective_limit());
+    (items, has_more)
+}
+
+/// One row of `krusta_messages`, for the multi-row `INSERT` of `append_messages`.
+struct MessageRow<'a> {
+    thread_id: &'a str,
+    position: i64,
+    body: Value<'static>,
+}
+
+#[async_trait]
+impl ThreadStore for LaravelStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        let conn = &self.connection;
+        let (id, resource_id) = (thread.id.as_str(), thread.resource_id.as_str());
+        let title = thread.title.as_deref();
+        let metadata = Value::json(&thread.metadata);
+        let created_at = thread.created_at.as_millis();
+        // A plain insert on every driver: the primary key rejects a duplicate id. (An
+        // `ON DUPLICATE KEY` no-op cannot be told apart on MySQL, where sqlx's
+        // CLIENT_FOUND_ROWS counts it as one affected row.)
+        let result = db::query!(
+            conn,
+            "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
+             VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at})"
+        )
+        .insert()
+        .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if db::is_unique_violation(&error) => Err(Error::conflict(format!(
+                "thread `{}` already exists",
+                thread.id
+            ))
+            .with_source(error)),
+            Err(error) => Err(backend(error)),
+        }
+    }
+
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        let conn = &self.connection;
+        let id = id.as_str();
+        db::query!(
+            conn,
+            "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
+             WHERE id = {id}"
+        )
+        .use_write_connection()
+        .select_one()
+        .await
+        .map_err(backend)?
+        .as_ref()
+        .map(thread_from_row)
+        .transpose()
+    }
+
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        let after = page
+            .cursor
+            .as_deref()
+            .map(ThreadCursor::try_from)
+            .transpose()?;
+        let conn = &self.connection;
+        let resource = resource.as_str();
+        let limit = page.limit_plus_one();
+        // Newest first, the id breaks ties (same order as `MemoryStore`), served by the
+        // index on (resource_id, created_at DESC, id).
+        let query = match &after {
+            None => db::query!(
+                conn,
+                "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
+                 WHERE resource_id = {resource} \
+                 ORDER BY created_at DESC, id ASC LIMIT {limit}"
+            ),
+            Some(ThreadCursor { created_at, id }) => {
+                let created_at = created_at.as_millis();
+                db::query!(
+                    conn,
+                    "SELECT id, resource_id, title, metadata, created_at FROM krusta_threads \
+                     WHERE resource_id = {resource} \
+                       AND (created_at < {created_at} \
+                            OR (created_at = {created_at} AND id > {id})) \
+                     ORDER BY created_at DESC, id ASC LIMIT {limit}"
+                )
+            }
+        };
+        let rows = query
+            .use_write_connection()
+            .select()
+            .await
+            .map_err(backend)?;
+        let threads = rows
+            .iter()
+            .map(thread_from_row)
+            .collect::<Result<Vec<_>>>()?;
+        let (items, has_more) = split_page(threads, page);
+        let next_cursor = has_more
+            .then(|| {
+                items
+                    .last()
+                    .map(|thread| ThreadCursor::after(thread).to_string())
+            })
+            .flatten();
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        let id = id.as_str();
+        self.connection
+            .transaction_with_attempts(ATTEMPTS, async |tx| {
+                // The thread first: deleting its row waits for an append in progress (which
+                // holds the row lock) to commit, so its messages are deleted too. Messages are
+                // deleted explicitly because SQLite enforces `ON DELETE CASCADE` only with
+                // foreign keys on.
+                db::query!(tx, "DELETE FROM krusta_threads WHERE id = {id}")
+                    .delete()
+                    .await?;
+                db::query!(tx, "DELETE FROM krusta_messages WHERE thread_id = {id}")
+                    .delete()
+                    .await?;
+                Ok(())
+            })
+            .await
+            .map_err(backend)
+    }
+
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        let count = to_i64(messages.len(), "message count")?;
+        let thread_id = thread.as_str();
+        let appended = self
+            .connection
+            .transaction_with_attempts(ATTEMPTS, async |tx| {
+                // Reserves `count` positions and locks the thread row until commit, so appends
+                // to one thread are serialized and positions follow commit order. The update
+                // comes first so that a SQLite transaction takes the write lock right away.
+                db::query!(
+                    tx,
+                    "UPDATE krusta_threads SET next_message = next_message + {count} \
+                     WHERE id = {thread_id}"
+                )
+                .update()
+                .await?;
+                // Read back in the same transaction (MySQL has no `UPDATE ... RETURNING`).
+                let next: Option<i64> = db::query!(
+                    tx,
+                    "SELECT next_message FROM krusta_threads WHERE id = {thread_id}"
+                )
+                .scalar()
+                .await?;
+                let Some(next) = next else {
+                    return Ok(false);
+                };
+                let positions = (next - count)..;
+                let mut rows = positions
+                    .zip(messages)
+                    .map(|(position, message)| MessageRow {
+                        thread_id,
+                        position,
+                        body: Value::json(message),
+                    });
+                loop {
+                    let chunk = rows.by_ref().take(MESSAGE_CHUNK).collect::<Vec<_>>();
+                    if chunk.is_empty() {
+                        return Ok(true);
+                    }
+                    db::query!(
+                        tx,
+                        "INSERT INTO krusta_messages (thread_id, position, body) \
+                         VALUES {...chunk(thread_id, position, body)}"
+                    )
+                    .insert()
+                    .await?;
+                }
+            })
+            .await
+            .map_err(backend)?;
+        if appended {
+            Ok(())
+        } else {
+            Err(Error::not_found("thread", thread))
+        }
+    }
+
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        let after = page
+            .cursor
+            .as_deref()
+            .map(MessageCursor::try_from)
+            .transpose()?;
+        let conn = &self.connection;
+        let thread = thread.as_str();
+        let limit = page.limit_plus_one();
+        // Seeks the primary key (thread_id, position).
+        let query = match after {
+            None => db::query!(
+                conn,
+                "SELECT position, body FROM krusta_messages WHERE thread_id = {thread} \
+                 ORDER BY position LIMIT {limit}"
+            ),
+            Some(MessageCursor(position)) => db::query!(
+                conn,
+                "SELECT position, body FROM krusta_messages \
+                 WHERE thread_id = {thread} AND position > {position} \
+                 ORDER BY position LIMIT {limit}"
+            ),
+        };
+        let rows = query
+            .use_write_connection()
+            .select()
+            .await
+            .map_err(backend)?
+            .iter()
+            .map(|row| {
+                let Json(message): Json<Message> = get(row, 1)?;
+                Ok((get::<i64>(row, 0)?, message))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (rows, has_more) = split_page(rows, page);
+        let next_cursor = has_more
+            .then(|| {
+                rows.last()
+                    .map(|(position, _)| MessageCursor(*position).to_string())
+            })
+            .flatten();
+        let items = rows.into_iter().map(|(_, message)| message).collect();
+        Ok(Page { items, next_cursor })
+    }
+}
+
+#[async_trait]
+impl RunStore for LaravelStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        let conn = &self.connection;
+        let id = run.id.as_str();
+        let body = Value::json(run);
+        match self.dialect() {
+            Dialect::Postgres | Dialect::Sqlite => db::query!(
+                conn,
+                "INSERT INTO krusta_runs (id, body) VALUES ({id}, {body}) \
+                 ON CONFLICT (id) DO UPDATE SET body = excluded.body"
+            ),
+            // `VALUES(body)` works on MySQL and MariaDB alike (MariaDB has no row alias).
+            Dialect::MySql => db::query!(
+                conn,
+                "INSERT INTO krusta_runs (id, body) VALUES ({id}, {body}) \
+                 ON DUPLICATE KEY UPDATE body = VALUES(body)"
+            ),
+        }
+        .statement()
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        let conn = &self.connection;
+        let id = id.as_str();
+        let row = db::query!(conn, "SELECT body FROM krusta_runs WHERE id = {id}")
+            .use_write_connection()
+            .select_one()
+            .await
+            .map_err(backend)?;
+        row.map(|row| get::<Json<Run>>(&row, 0).map(|Json(run)| run))
+            .transpose()
+    }
+
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let run_id = checkpoint.run_id.as_str();
+        let seq = i64::try_from(checkpoint.seq).map_err(|_| {
+            Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
+        })?;
+        let state = Value::json(&checkpoint.state);
+        let created_at = checkpoint.created_at.as_millis();
+        // Inserts only when `seq` is the next one. Two writers racing on the same `seq` both
+        // pass the check, but the primary key lets only one insert: the other fails with a
+        // unique violation, which is the same `conflict`.
+        let dialect = self.dialect();
+        // In a transaction only to retry it: on MySQL two writers racing on the same `seq`
+        // can deadlock on the primary key, and the retry then sees the winner's row.
+        let result = self
+            .connection
+            .transaction_with_attempts(ATTEMPTS, async |tx| {
+                match dialect {
+                    Dialect::Postgres | Dialect::Sqlite => db::query!(
+                        tx,
+                        "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
+                         SELECT {run_id}, {seq}, {state}, {created_at} \
+                         WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
+                                        FROM krusta_checkpoints WHERE run_id = {run_id})"
+                    ),
+                    Dialect::MySql => db::query!(
+                        tx,
+                        "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
+                         SELECT {run_id}, {seq}, {state}, {created_at} FROM DUAL \
+                         WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
+                                        FROM krusta_checkpoints WHERE run_id = {run_id})"
+                    ),
+                }
+                .insert()
+                .await
+            })
+            .await;
+        let inserted = match result {
+            Ok(result) => result.rows_affected(),
+            Err(error) if db::is_unique_violation(&error) => 0,
+            Err(error) => return Err(backend(error)),
+        };
+        if inserted == 1 {
+            Ok(())
+        } else {
+            Err(Error::conflict(format!(
+                "checkpoint seq {} for run `{}` is not the next one",
+                checkpoint.seq, checkpoint.run_id
+            )))
+        }
+    }
+
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        let conn = &self.connection;
+        let run_id = run.as_str();
+        let row = db::query!(
+            conn,
+            "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = {run_id} \
+             ORDER BY seq DESC LIMIT 1"
+        )
+        .use_write_connection()
+        .select_one()
+        .await
+        .map_err(backend)?;
+        row.map(|row| {
+            let seq: i64 = get(&row, 0)?;
+            let Json(state): Json<serde_json::Value> = get(&row, 1)?;
+            Ok(Checkpoint {
+                run_id: run.clone(),
+                seq: u64::try_from(seq).map_err(|e| corrupt("checkpoint seq", e))?,
+                state,
+                created_at: Timestamp(get(&row, 2)?),
+            })
+        })
+        .transpose()
+    }
+}

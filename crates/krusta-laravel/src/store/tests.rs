@@ -1,0 +1,388 @@
+//! `LaravelStore` on real databases, without a Laravel app: connections come from a
+//! `DatabaseManager` made for the test.
+//!
+//! SQLite always runs (a temporary file per test). PostgreSQL runs when
+//! `KRUSTA_TEST_POSTGRES_URL` is set (a schema per test), MySQL when `KRUSTA_TEST_MYSQL_URL`
+//! is set and MariaDB when `KRUSTA_TEST_MARIADB_URL` is set (a database per test, so the
+//! user needs `CREATE`; a `mariadb://` URL selects the MariaDB dialect).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use krusta_core::ErrorCode;
+use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::id::{ResourceId, RunId};
+use krusta_core::message::Message;
+use krusta_core::page::PageRequest;
+use krusta_core::time::Timestamp;
+use laravel::config::database::{ConnectionConfig, Database};
+use laravel::db::{AnyConnection, DatabaseManager};
+
+use super::{LaravelStore, MESSAGE_CHUNK, schema};
+
+const POSTGRES_ENV: &str = "KRUSTA_TEST_POSTGRES_URL";
+const MYSQL_ENV: &str = "KRUSTA_TEST_MYSQL_URL";
+const MARIADB_ENV: &str = "KRUSTA_TEST_MARIADB_URL";
+
+/// Makes database names unique within the process.
+static N: AtomicU64 = AtomicU64::new(0);
+
+fn unique_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "krusta_laravel_test_{}_{nanos}_{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// One database that lives for one test, with the package tables created.
+struct TestDb {
+    store: LaravelStore,
+    /// Drops what the test created.
+    cleanup: Cleanup,
+}
+
+enum Cleanup {
+    File(PathBuf),
+    Sql {
+        admin: AnyConnection,
+        statement: String,
+    },
+}
+
+impl TestDb {
+    async fn drop(self) {
+        self.store.connection.close().await;
+        match self.cleanup {
+            Cleanup::File(path) => {
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut file = path.clone().into_os_string();
+                    file.push(suffix);
+                    let _ = std::fs::remove_file(file);
+                }
+            }
+            Cleanup::Sql { admin, statement } => {
+                admin
+                    .query(laravel::db::sqlx::AssertSqlSafe(statement))
+                    .statement()
+                    .await
+                    .unwrap();
+                admin.close().await;
+            }
+        }
+    }
+}
+
+fn manager() -> DatabaseManager {
+    DatabaseManager::new(&Database::default(), std::env::temp_dir())
+}
+
+async fn store_on(connection: AnyConnection) -> LaravelStore {
+    schema::create_tables(&connection).await.unwrap();
+    LaravelStore::new(connection)
+}
+
+async fn sqlite() -> TestDb {
+    let path = std::env::temp_dir().join(format!("{}.sqlite", unique_name()));
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let connection = manager().connect(ConnectionConfig::new(url)).unwrap();
+    TestDb {
+        store: store_on(connection).await,
+        cleanup: Cleanup::File(path),
+    }
+}
+
+#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+async fn postgres() -> Option<TestDb> {
+    let Ok(url) = std::env::var(POSTGRES_ENV) else {
+        eprintln!("skipped PostgreSQL: set {POSTGRES_ENV} to run it");
+        return None;
+    };
+    let manager = manager();
+    let admin = manager.connect(ConnectionConfig::new(url.clone())).unwrap();
+    let schema = unique_name();
+    admin
+        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {schema}"
+        )))
+        .statement()
+        .await
+        .unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}options=-c%20search_path%3D{schema}");
+    let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+    Some(TestDb {
+        store: store_on(connection).await,
+        cleanup: Cleanup::Sql {
+            admin,
+            statement: format!("DROP SCHEMA {schema} CASCADE"),
+        },
+    })
+}
+
+#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+async fn mysql(env: &str) -> Option<TestDb> {
+    let Ok(url) = std::env::var(env) else {
+        eprintln!("skipped: set {env} to run it");
+        return None;
+    };
+    let manager = manager();
+    let admin = manager.connect(ConnectionConfig::new(url.clone())).unwrap();
+    let database = unique_name();
+    admin
+        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {database}"
+        )))
+        .statement()
+        .await
+        .unwrap();
+    // The URL names the admin database last: replace it with the test database.
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url.as_str(), ""), |(b, q)| (b, q));
+    let base = base.rsplit_once('/').map_or(base, |(base, _)| base);
+    let url = if query.is_empty() {
+        format!("{base}/{database}")
+    } else {
+        format!("{base}/{database}?{query}")
+    };
+    let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+    Some(TestDb {
+        store: store_on(connection).await,
+        cleanup: Cleanup::Sql {
+            admin,
+            statement: format!("DROP DATABASE {database}"),
+        },
+    })
+}
+
+/// Every database this run can reach: SQLite, then the configured servers.
+async fn databases() -> Vec<TestDb> {
+    let mut databases = vec![sqlite().await];
+    databases.extend(postgres().await);
+    databases.extend(mysql(MYSQL_ENV).await);
+    databases.extend(mysql(MARIADB_ENV).await);
+    databases
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_conforms() {
+    for db in databases().await {
+        let store = db.store.clone();
+        krusta_testkit::store::run_all(|| store.clone()).await;
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creating_the_tables_again_changes_nothing() {
+    for db in databases().await {
+        let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+        db.store.create_thread(&thread).await.unwrap();
+        schema::create_tables(&db.store.connection).await.unwrap();
+        assert_eq!(db.store.get_thread(&thread.id).await.unwrap(), Some(thread));
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
+    for db in databases().await {
+        let store = &db.store;
+        for _ in 0..10 {
+            let run_id = RunId::generate();
+            for seq in 0..3 {
+                let checkpoint = Checkpoint {
+                    run_id: run_id.clone(),
+                    seq,
+                    state: serde_json::json!({ "seq": seq }),
+                    created_at: Timestamp::now(),
+                };
+                let (a, b) = tokio::join!(
+                    store.put_checkpoint(&checkpoint),
+                    store.put_checkpoint(&checkpoint)
+                );
+                let results = [a, b];
+                let ok = results.iter().filter(|r| r.is_ok()).count();
+                let conflicts = results
+                    .iter()
+                    .filter(|r| r.as_ref().is_err_and(|e| e.code() == ErrorCode::Conflict))
+                    .count();
+                assert_eq!((ok, conflicts), (1, 1), "seq {seq}: {results:?}");
+            }
+            let latest = store.latest_checkpoint(&run_id).await.unwrap().unwrap();
+            assert_eq!(latest.seq, 2);
+        }
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_appends_keep_each_batch_together() {
+    for db in databases().await {
+        let store = &db.store;
+        let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+        store.create_thread(&thread).await.unwrap();
+        let batch = |tag: &str| -> Vec<Message> {
+            (0..10)
+                .map(|i| Message::user(format!("{tag}{i}")))
+                .collect()
+        };
+        let (a, b) = (batch("a"), batch("b"));
+        let (ra, rb) = tokio::join!(
+            store.append_messages(&thread.id, &a),
+            store.append_messages(&thread.id, &b)
+        );
+        ra.unwrap();
+        rb.unwrap();
+        let page = store
+            .list_messages(&thread.id, &PageRequest::first(100))
+            .await
+            .unwrap();
+        let expected_ab: Vec<Message> = a.iter().chain(&b).cloned().collect();
+        let expected_ba: Vec<Message> = b.iter().chain(&a).cloned().collect();
+        assert!(
+            page.items == expected_ab || page.items == expected_ba,
+            "batches interleaved"
+        );
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_larger_than_one_insert_keep_their_order() {
+    for db in databases().await {
+        let store = &db.store;
+        let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+        store.create_thread(&thread).await.unwrap();
+        let first = vec![Message::user("first")];
+        store.append_messages(&thread.id, &first).await.unwrap();
+        let many: Vec<Message> = (0..MESSAGE_CHUNK * 2 + 7)
+            .map(|i| Message::user(format!("m{i}")))
+            .collect();
+        store.append_messages(&thread.id, &many).await.unwrap();
+
+        let mut listed = Vec::new();
+        let mut page = PageRequest::first(100);
+        loop {
+            let result = store.list_messages(&thread.id, &page).await.unwrap();
+            listed.extend(result.items);
+            match result.next_cursor {
+                Some(cursor) => page.cursor = Some(cursor),
+                None => break,
+            }
+        }
+        let expected: Vec<Message> = first.into_iter().chain(many).collect();
+        assert_eq!(listed, expected);
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_cursors_walk_ties_exactly_once() {
+    for db in databases().await {
+        let store = &db.store;
+        let resource = ResourceId::try_from("pages").unwrap();
+        let mut created = Vec::new();
+        // Several threads share a `created_at`, so the cursor must break ties by id. Ids
+        // differ only in case, which a case-insensitive collation would mix up.
+        for (millis, id) in [(1, "a"), (2, "B"), (2, "b"), (2, "c"), (3, "C")] {
+            let mut thread = Thread::new(resource.clone());
+            thread.id = id.try_into().unwrap();
+            thread.created_at = Timestamp(millis);
+            store.create_thread(&thread).await.unwrap();
+            created.push(thread);
+        }
+        let mut seen = Vec::new();
+        let mut page = PageRequest::first(2);
+        loop {
+            let result = store.list_threads(&resource, &page).await.unwrap();
+            seen.extend(result.items.into_iter().map(|t| t.id.to_string()));
+            match result.next_cursor {
+                Some(cursor) => page.cursor = Some(cursor),
+                None => break,
+            }
+        }
+        assert_eq!(seen, ["C", "B", "b", "c", "a"]);
+        db.drop().await;
+    }
+}
+
+#[tokio::test]
+async fn values_are_data_not_sql() {
+    let db = sqlite().await;
+    let resource = ResourceId::try_from("r1").unwrap();
+    let mut thread = Thread::new(resource.clone());
+    thread.title = Some("x'); DROP TABLE krusta_threads; -- {resource} $1 ?".into());
+    db.store.create_thread(&thread).await.unwrap();
+    let page = db
+        .store
+        .list_threads(&resource, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(page.items, vec![thread]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn corrupt_rows_are_backend_errors() {
+    let db = sqlite().await;
+    db.store
+        .connection
+        .query("INSERT INTO krusta_runs (id, body) VALUES ('broken', '{\"not\": \"a run\"}')")
+        .statement()
+        .await
+        .unwrap();
+    let error = db
+        .store
+        .get_run(&RunId::try_from("broken").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Backend);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn debug_shows_the_driver_and_name_only() {
+    let db = sqlite().await;
+    let debug = format!("{:?}", db.store);
+    assert!(
+        debug.contains("Sqlite") && debug.contains("on-demand"),
+        "{debug}"
+    );
+    assert!(
+        !debug.contains("krusta_laravel_test"),
+        "leaks the URL: {debug}"
+    );
+    db.drop().await;
+}
+
+#[test]
+fn constructors_fail_outside_an_app() {
+    for result in [
+        LaravelStore::default_connection(),
+        LaravelStore::connection("sqlite"),
+    ] {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+    }
+}
+
+#[test]
+fn the_package_ships_one_migration() {
+    let migrations = super::migrations();
+    migrations.validate().unwrap();
+    assert_eq!(
+        migrations.by_name().into_keys().collect::<Vec<_>>(),
+        ["2026_12_06_000000_create_krusta_tables"]
+    );
+}
+
+#[test]
+fn the_store_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LaravelStore>();
+}
