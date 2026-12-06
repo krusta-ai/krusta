@@ -871,7 +871,33 @@ Rules of `http_fetch`:
   refused DNS answer does not name the address, so a model cannot map a private network
   through refused names.
 
-`ask_user` is not in this crate yet; it will build on tool approval (#19).
+`ask_user` asks a person a question through tool approval (#19) and the client-provided
+result of #516:
+
+```rust
+pub struct AskUser;   // TypedTool, REQUIRES_APPROVAL = true
+pub struct AskUserInput {
+    pub question: String,
+    pub options: Vec<AskUserOption>,      // empty: free text
+    pub selection_mode: SelectionMode,    // default single_select
+}
+pub struct AskUserOption { pub label: String, pub description: Option<String>, pub recommended: bool }
+pub enum SelectionMode { SingleSelect, MultiSelect }   // "single_select" | "multi_select"
+#[serde(untagged)]
+pub enum AskUserAnswer { Text(String), Choices(Vec<String>) }   // a string or a list
+```
+
+- A call suspends the run (`tool_approval`); the pending call's `arguments` are the
+  `AskUserInput`, so the suspend payload carries the structured question. The arguments
+  are not checked before the run suspends (#521, a pre-approval check for every tool), so
+  clients handle a malformed question, for example by declining it with a reason.
+- The client resumes with the answer as the call's `output`: a string (free text or single
+  select) or a list of strings (multi select). Answers are not checked against the options,
+  so a custom ("other") answer is allowed. Declining tells the model nobody answered.
+- When the tool runs without an answer (approved without `output`, or outside a run) it
+  checks the input (`invalid_input` for an empty question or label, a repeated label, or
+  `multi_select` without options) and returns a readable fallback with the question and
+  options, so the model can ask in its reply instead.
 
 ### Facade
 
