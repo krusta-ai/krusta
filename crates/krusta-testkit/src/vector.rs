@@ -112,6 +112,11 @@ pub async fn unknown_index_is_not_found(store: impl VectorStore) {
         .await
         .expect_err("query on a missing index succeeded");
     assert_eq!(err.code(), ErrorCode::NotFound, "query");
+    let err = store
+        .delete(&local(), &index, &["a".into()])
+        .await
+        .expect_err("delete on a missing index succeeded");
+    assert_eq!(err.code(), ErrorCode::NotFound, "delete");
 }
 
 /// Vectors with the wrong length are `invalid_input`, and nothing is written.
@@ -329,12 +334,14 @@ pub async fn delete_ignores_missing_ids(store: impl VectorStore) {
     );
 }
 
-/// Higher score is more similar for every metric.
+/// Higher score is more similar for every metric, and the score is the metric's own
+/// value: the cosine similarity, the negated Euclidean distance or the dot product.
 pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
-    for metric in [
-        DistanceMetric::Cosine,
-        DistanceMetric::Euclidean,
-        DistanceMetric::DotProduct,
+    // Scores of `near` ([2, 2, 0]) and `far` ([-2, 0, 1]) for the query [2, 2, 0].
+    for (metric, expected) in [
+        (DistanceMetric::Cosine, [1.0, -4.0 / 40.0_f32.sqrt()]),
+        (DistanceMetric::Euclidean, [-0.0, -(21.0_f32.sqrt())]),
+        (DistanceMetric::DotProduct, [8.0, -4.0]),
     ] {
         let index = index_name("metric");
         store
@@ -352,8 +359,20 @@ pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
             )
             .await
             .expect("upsert");
-        let got = ids(&store, &index, &query([2.0, 2.0, 0.0], 2, None)).await;
+        let matches = store
+            .query(&local(), &index, &query([2.0, 2.0, 0.0], 2, None))
+            .await
+            .expect("query");
+        let got: Vec<&str> = matches.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(got, ["near", "far"], "{metric:?}");
+        for (found, want) in matches.iter().zip(expected) {
+            assert!(
+                (found.score - want).abs() < 1e-4,
+                "{metric:?} score of `{}`: {} instead of {want}",
+                found.id,
+                found.score
+            );
+        }
     }
 }
 
@@ -466,4 +485,103 @@ pub async fn single_tenant_stores_fail_closed(store: impl VectorStore) {
         1,
         "a write in acme changed the default index"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::Result;
+    use krusta_core::async_trait;
+    use krusta_core::connector::VectorMatch;
+    use krusta_core::memory::MemoryVectorStore;
+
+    /// How [`Broken`] differs from [`MemoryVectorStore`].
+    #[derive(Clone, Copy)]
+    enum Flaw {
+        /// `delete` on an unknown index succeeds.
+        DeleteIgnoresUnknownIndex,
+        /// Scores are squared (keeping the sign), which keeps their order.
+        SquaredScores,
+    }
+
+    struct Broken {
+        inner: MemoryVectorStore,
+        flaw: Flaw,
+    }
+
+    #[async_trait]
+    impl VectorStore for Broken {
+        async fn create_index(
+            &self,
+            tenant: &TenantId,
+            index: &str,
+            dimensions: usize,
+            metric: DistanceMetric,
+        ) -> Result<()> {
+            self.inner
+                .create_index(tenant, index, dimensions, metric)
+                .await
+        }
+
+        async fn upsert(
+            &self,
+            tenant: &TenantId,
+            index: &str,
+            records: &[VectorRecord],
+        ) -> Result<()> {
+            self.inner.upsert(tenant, index, records).await
+        }
+
+        async fn query(
+            &self,
+            tenant: &TenantId,
+            index: &str,
+            query: &VectorQuery,
+        ) -> Result<Vec<VectorMatch>> {
+            let mut matches = self.inner.query(tenant, index, query).await?;
+            if matches!(self.flaw, Flaw::SquaredScores) {
+                for found in &mut matches {
+                    found.score *= found.score.abs();
+                }
+            }
+            Ok(matches)
+        }
+
+        async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
+            match self.inner.delete(tenant, index, ids).await {
+                Err(err)
+                    if err.code() == ErrorCode::NotFound
+                        && matches!(self.flaw, Flaw::DeleteIgnoresUnknownIndex) =>
+                {
+                    Ok(())
+                }
+                other => other,
+            }
+        }
+    }
+
+    fn broken(flaw: Flaw) -> Broken {
+        Broken {
+            inner: MemoryVectorStore::new(),
+            flaw,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_memory_store_passes_the_new_checks() {
+        unknown_index_is_not_found(MemoryVectorStore::new()).await;
+        every_metric_ranks_the_same_vector_first(MemoryVectorStore::new()).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "delete on a missing index succeeded")]
+    async fn delete_on_an_unknown_index_must_fail() {
+        unknown_index_is_not_found(broken(Flaw::DeleteIgnoresUnknownIndex)).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "score of `far`")]
+    async fn scores_must_be_the_metric_value() {
+        every_metric_ranks_the_same_vector_first(broken(Flaw::SquaredScores)).await;
+    }
 }
