@@ -582,15 +582,13 @@ impl RunManager {
         }
         let Some(queued) = self.store.get_queued_run(&run_id).await? else {
             // Cancelled (which deletes the record) since the run was read: skip it.
-            let still_pending = self
-                .store
-                .get_run(&run_id)
-                .await?
-                .is_some_and(|run| run.status() == RunStatus::Pending);
-            if !still_pending {
-                return Ok(None);
-            }
-            return Err(Error::not_found("queued run", &run_id));
+            return match self.store.get_run(&run_id).await? {
+                None => Err(Error::not_found("run", &run_id)),
+                Some(run) if run.status() == RunStatus::Pending => {
+                    Err(Error::not_found("queued run", &run_id))
+                }
+                Some(_) => Ok(None),
+            };
         };
         let for_agent = match &run.target {
             RunTarget::Agent { agent_id } => agent_id == agent.id(),
@@ -871,7 +869,8 @@ impl RunManager {
 
     /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
     /// cancelled run. A live run started by another caller is `not_found`. A queued run that
-    /// is `running` on a queue worker (not live here) answers `conflict`. A stored run
+    /// is `running` on a queue worker (not live here), or a stored run whose status changes
+    /// during the cancel, answers `conflict`. A stored run
     /// whose target this server does not know ([`RunTarget::Unknown`]) is `unsupported`
     /// and left unchanged.
     pub async fn cancel(self: &Arc<Self>, run_id: &RunId, caller: &RequestContext) -> Result<Run> {

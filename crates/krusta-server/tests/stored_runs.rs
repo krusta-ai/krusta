@@ -964,7 +964,7 @@ impl HookStore {
         })
     }
 
-    /// True the first time the store's hook is `hook`.
+    /// Whether `hook` is this store's hook and has not fired yet; marks it fired.
     fn fires(&self, hook: Hook) -> bool {
         self.hook == hook && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
