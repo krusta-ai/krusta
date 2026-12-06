@@ -1,7 +1,7 @@
 //! The tools against local processes confined to a temporary workspace root.
 
 // Test helpers outside `#[test]` functions panic on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod common;
 
@@ -29,7 +29,7 @@ async fn call(ws: &Workspace, run: &RunId, name: &str, input: Value) -> krusta_c
 }
 
 #[tokio::test]
-#[allow(clippy::print_stderr)]
+#[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
 async fn conformance_suite_passes_locally() {
     let root = TempDir::new();
     let (ws, _) = workspace(&root);
@@ -461,7 +461,7 @@ async fn interpreter_can_be_replaced() {
     let root = TempDir::new();
     let ws = Workspace::builder(Arc::new(LocalProvider::default()))
         .root(root.str())
-        .interpreter(Language::Python, vec!["sh".into()])
+        .interpreter(Language::Python, ["sh"])
         .build()
         .unwrap();
     let run = RunId::generate();
@@ -488,7 +488,7 @@ fn builder_rejects_bad_settings() {
         Workspace::builder(provider())
             .default_timeout(Duration::from_secs(10))
             .max_timeout(Duration::from_secs(5)),
-        Workspace::builder(provider()).interpreter(Language::Shell, vec![]),
+        Workspace::builder(provider()).interpreter(Language::Shell, Vec::<String>::new()),
     ];
     for builder in bad {
         let err = builder.build().unwrap_err();

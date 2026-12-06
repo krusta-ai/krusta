@@ -49,7 +49,7 @@ struct Check {
     requires: Option<&'static str>,
 }
 
-/// The checks, in order. The Studio checks come first: `vite build` writes
+/// The checks, in order. The pnpm checks come first: `vite build` writes
 /// `crates/krusta-studio/assets/`, which clippy, test and doc then embed.
 const CHECKS: &[Check] = &[
     Check {
@@ -64,6 +64,18 @@ const CHECKS: &[Check] = &[
         program: "pnpm",
         args: &["--dir", "ui", "run", "check"],
         env: &[],
+        requires: Some("pnpm"),
+    },
+    // Lints spec/openapi/v1.yaml with Redocly (rules in redocly.yaml). Installed by
+    // `studio-deps` (root package.json).
+    Check {
+        name: "openapi",
+        program: "pnpm",
+        args: &["run", "lint:openapi"],
+        env: &[
+            ("REDOCLY_TELEMETRY", "off"),
+            ("REDOCLY_SUPPRESS_UPDATE_NOTICE", "true"),
+        ],
         requires: Some("pnpm"),
     },
     Check {
@@ -202,7 +214,7 @@ fn run_check(check: &Check, root: &std::path::Path, strict: bool) -> CheckResult
 /// How to install a required tool.
 fn install_hint(tool: &str) -> String {
     match tool {
-        "pnpm" => "install Node.js 22+ and run `corepack enable`".to_owned(),
+        "pnpm" => "install Node.js 22.12+ and run `corepack enable`".to_owned(),
         _ => format!("cargo install {tool} --locked"),
     }
 }

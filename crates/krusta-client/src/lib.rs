@@ -45,6 +45,7 @@ use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use reqwest::header::{ACCEPT, HeaderMap};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
@@ -256,7 +257,7 @@ impl Client {
 
     /// `GET /v1/runs/{run_id}`. `None` when the server does not know the run.
     pub async fn get_run(&self, run_id: &RunId) -> Result<Option<Run>> {
-        optional(send(self.request(Method::GET, &format!("/v1/runs/{run_id}"))).await).await
+        optional(self.request(Method::GET, &format!("/v1/runs/{run_id}"))).await
     }
 
     /// `GET /v1/runs`: the runs the server keeps in memory, newest first, optionally of one
@@ -329,7 +330,7 @@ impl Client {
 
     /// `GET /v1/threads/{thread_id}`. `None` when it does not exist.
     pub async fn get_thread(&self, thread_id: &ThreadId) -> Result<Option<Thread>> {
-        optional(send(self.request(Method::GET, &format!("/v1/threads/{thread_id}"))).await).await
+        optional(self.request(Method::GET, &format!("/v1/threads/{thread_id}"))).await
     }
 
     /// `DELETE /v1/threads/{thread_id}`. Succeeds when it did not exist.
@@ -362,20 +363,8 @@ impl Client {
     }
 
     /// `GET /v1/traces/{trace_id}`. `None` when it does not exist.
-    ///
-    /// Fails with `invalid_input`, without a request, when `trace_id` is not 32 lowercase
-    /// hex characters.
-    pub async fn get_trace(&self, trace_id: &str) -> Result<Option<TraceDetail>> {
-        let valid = trace_id.len() == 32
-            && trace_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !valid {
-            return Err(Error::invalid_input(
-                "trace id must be 32 lowercase hex characters",
-            ));
-        }
-        optional(send(self.request(Method::GET, &format!("/v1/traces/{trace_id}"))).await).await
+    pub async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
+        optional(self.request(Method::GET, &format!("/v1/traces/{trace_id}"))).await
     }
 }
 
@@ -404,12 +393,22 @@ async fn send(builder: RequestBuilder) -> Result<Response> {
     }
 }
 
-/// `Ok(None)` for a `not_found` error, the body otherwise.
-async fn optional<T: DeserializeOwned>(response: Result<Response>) -> Result<Option<T>> {
-    match response {
-        Ok(response) => json(response).await.map(Some),
-        Err(err) if err.code() == ErrorCode::NotFound => Ok(None),
-        Err(err) => Err(err),
+/// Sends a lookup: `Ok(None)` when the server answered `404` with its own error envelope
+/// and code `not_found`, the body on success, an error otherwise.
+///
+/// A `404` without the envelope (a proxy, or a base URL that misses the server) stays an
+/// error, so a wrong base URL never reads as absence.
+async fn optional<T: DeserializeOwned>(builder: RequestBuilder) -> Result<Option<T>> {
+    let response = builder.send().await.map_err(network_error)?;
+    let status = response.status();
+    if status.is_success() {
+        return json(response).await.map(Some);
+    }
+    match error_body(response).await? {
+        Some(body) if status == StatusCode::NOT_FOUND && body.code == ErrorCode::NotFound => {
+            Ok(None)
+        }
+        body => Err(error_from_parts(status, body)),
     }
 }
 
@@ -428,13 +427,25 @@ async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
 /// status when the body is not in that shape (for example from a proxy).
 async fn error_from_response(response: Response) -> Error {
     let status = response.status();
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => return network_error(err),
-    };
-    match serde_json::from_slice::<ErrorEnvelope>(&bytes) {
-        Ok(envelope) => Error::from(envelope.error),
-        Err(_) => Error::new(
+    match error_body(response).await {
+        Ok(body) => error_from_parts(status, body),
+        Err(err) => err,
+    }
+}
+
+/// The `ErrorBody` of a response, or `None` when its body is not `{"error": ErrorBody}`.
+async fn error_body(response: Response) -> Result<Option<ErrorBody>> {
+    let bytes = response.bytes().await.map_err(network_error)?;
+    Ok(serde_json::from_slice::<ErrorEnvelope>(&bytes)
+        .ok()
+        .map(|envelope| envelope.error))
+}
+
+/// The error of a response with `status` and, when it had one, its `ErrorBody`.
+fn error_from_parts(status: StatusCode, body: Option<ErrorBody>) -> Error {
+    match body {
+        Some(body) => Error::from(body),
+        None => Error::new(
             code_for_status(status),
             format!("the server answered HTTP {status}"),
         ),

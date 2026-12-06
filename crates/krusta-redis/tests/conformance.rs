@@ -5,7 +5,7 @@
 //! parallel and share the server with other users, and removes its keys when it passes.
 
 // Test helpers panic on failure like assertions do.
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,7 +25,7 @@ struct TestRedis {
 
 impl TestRedis {
     /// Connects, or returns `None` (skip) when `KRUSTA_TEST_REDIS_URL` is unset.
-    #[allow(clippy::print_stderr)]
+    #[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
     async fn connect(test: &str) -> Option<Self> {
         let Ok(url) = std::env::var("KRUSTA_TEST_REDIS_URL") else {
             eprintln!("skipping {test}: KRUSTA_TEST_REDIS_URL is not set");
@@ -116,6 +116,20 @@ async fn redis_queue_conforms() {
     )
     .await;
     redis.cleanup().await;
+}
+
+/// `Debug` shows the key prefix and leaves the connection out.
+#[tokio::test]
+async fn debug_shows_the_prefix_only() {
+    let Some(redis) = TestRedis::connect("debug").await else {
+        return;
+    };
+    let cache = RedisCache::new(redis.conn.clone()).with_prefix("p:");
+    assert_eq!(format!("{cache:?}"), r#"RedisCache { prefix: "p:", .. }"#);
+    let queue = RedisQueue::new(redis.conn.clone()).with_prefix("p:");
+    assert_eq!(format!("{queue:?}"), r#"RedisQueue { prefix: "p:", .. }"#);
+    let store = RedisStore::new(redis.conn.clone()).with_prefix("p:");
+    assert_eq!(format!("{store:?}"), r#"RedisStore { prefix: "p:", .. }"#);
 }
 
 /// Concurrent writers of the same checkpoint seq: exactly one wins, every time.
@@ -279,5 +293,43 @@ async fn zero_ttl_deletes() {
         .await
         .unwrap();
     assert_eq!(cache.get("k").await.unwrap(), None);
+    redis.cleanup().await;
+}
+
+/// A thread whose stored JSON is corrupt can still be deleted, with its index member.
+#[tokio::test]
+async fn corrupt_thread_can_be_deleted() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::{ResourceId, ThreadId};
+    use krusta_core::page::PageRequest;
+
+    let Some(redis) = TestRedis::connect("corrupt-thread").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let resource = ResourceId::try_from("user").unwrap();
+    let mut thread = Thread::new(resource.clone());
+    thread.id = ThreadId::try_from("broken").unwrap();
+    store.create_thread(&thread).await.unwrap();
+    let mut conn = redis.conn.clone();
+    let () = krusta_redis::redis::cmd("SET")
+        .arg(format!("{prefix}thread:broken"))
+        .arg("{not json")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(store.get_thread(&thread.id).await.is_err());
+
+    store.delete_thread(&thread.id).await.unwrap();
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    let page = store
+        .list_threads(&resource, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(page.items, Vec::new());
+    assert_eq!(page.next_cursor, None);
+    store.create_thread(&thread).await.unwrap();
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
     redis.cleanup().await;
 }

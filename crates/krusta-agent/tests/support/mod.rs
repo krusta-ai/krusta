@@ -1,7 +1,15 @@
 //! A scripted fake `ModelProvider` and small tools for the agent tests.
 
-#![allow(dead_code, unreachable_pub)]
-#![allow(clippy::unwrap_used, clippy::unnecessary_wraps)]
+#![allow(
+    dead_code,
+    unreachable_pub,
+    reason = "shared helpers; each test uses a subset"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::unnecessary_wraps,
+    reason = "tests fail loudly on errors; helpers mirror the trait signatures"
+)]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};

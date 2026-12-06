@@ -250,7 +250,10 @@ impl RigEmbedding {
             .map(|embedding| {
                 if embedding.vec.len() == self.dimensions {
                     // Narrowing to f32 is the point: Krusta vectors are f32.
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Krusta vectors are f32; narrowing is the point"
+                    )]
                     Ok(embedding.vec.into_iter().map(|x| x as f32).collect())
                 } else {
                     Err(Error::backend(format!(

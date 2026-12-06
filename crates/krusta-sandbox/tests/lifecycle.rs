@@ -1,7 +1,7 @@
 //! Which calls share a sandbox, and that every sandbox gets destroyed.
 
 // Test helpers outside `#[test]` functions panic on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod common;
 
