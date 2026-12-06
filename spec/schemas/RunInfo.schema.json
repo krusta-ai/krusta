@@ -250,7 +250,7 @@
       ]
     },
     "RunTarget": {
-      "description": "What a run executes.",
+      "description": "What a run executes. An open enum: targets may be added in `v1` (a workflow target is\nplanned), and readers map any target they do not know to `unknown`.",
       "oneOf": [
         {
           "description": "An agent.",
@@ -267,6 +267,19 @@
           "required": [
             "type",
             "agent_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target added by a newer version of the protocol, read by an older reader. Never\ncreated by this version.\n\nIts fields are lost, so a run with this target cannot be executed or resumed, and\nmust not be written back to storage. It exists only so old readers do not fail on\nruns from newer servers.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         }
