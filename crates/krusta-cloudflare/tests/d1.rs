@@ -2,7 +2,7 @@
 //! the store's real SQL (casts, conditional inserts, `json_each`, cascades) is executed.
 
 // Test helpers outside `#[test]` functions panic on failure on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -24,7 +24,7 @@ use krusta_core::time::Timestamp;
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
 
-const ACCOUNT: &str = "test-account";
+const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 const TOKEN: &str = "test-token";
 
 /// Databases by id. Each is its own in-memory `SQLite` connection with foreign keys on,

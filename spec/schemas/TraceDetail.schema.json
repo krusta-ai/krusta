@@ -1,5 +1,10 @@
 {
   "$defs": {
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
     "SpanKind": {
       "description": "What a span represents. Maps to the `krusta.span.kind` attribute.",
       "oneOf": [
@@ -56,15 +61,19 @@
           "type": "string"
         },
         "parent_span_id": {
-          "description": "Parent span, absent for the root.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpanId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Parent span, absent for the root."
         },
         "span_id": {
-          "description": "16 lowercase hex characters (8 bytes).",
-          "type": "string"
+          "$ref": "#/$defs/SpanId",
+          "description": "The span's own id."
         },
         "start_time_unix_nano": {
           "$ref": "#/$defs/UnixNanos",
@@ -75,8 +84,8 @@
           "description": "Outcome."
         },
         "trace_id": {
-          "description": "32 lowercase hex characters (16 bytes), as in OpenTelemetry.",
-          "type": "string"
+          "$ref": "#/$defs/TraceId",
+          "description": "Trace the span belongs to."
         }
       },
       "required": [
@@ -139,6 +148,11 @@
         }
       ]
     },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
     "UnixNanos": {
       "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
       "pattern": "^[0-9]{1,20}$",
@@ -157,9 +171,8 @@
       "type": "array"
     },
     "trace_id": {
-      "description": "32 lowercase hex characters.",
-      "pattern": "^[0-9a-f]{32}$",
-      "type": "string"
+      "$ref": "#/$defs/TraceId",
+      "description": "Id of the trace."
     }
   },
   "required": [

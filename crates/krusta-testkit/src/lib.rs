@@ -15,15 +15,17 @@
 //! rule, like any test assertion.
 
 // This crate only runs inside tests, where panicking on a failed check is the point.
-#![allow(
+#![expect(
     clippy::panic,
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::missing_panics_doc
+    clippy::missing_panics_doc,
+    reason = "this crate only runs inside tests, where a failed check panics"
 )]
 
 pub mod blob;
 pub mod cache;
+pub mod embedding;
+pub mod model;
 pub mod queue;
 pub mod sandbox;
 pub mod sandbox_tools;
