@@ -11,8 +11,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorBody, Result};
-use crate::id::{AgentId, ResourceId, RunId, ThreadId};
-use crate::owner::Owner;
+use crate::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
+use crate::principal::Principal;
 use crate::time::Timestamp;
 
 /// Lifecycle of a run.
@@ -158,9 +158,18 @@ pub struct Run {
     /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<ResourceId>,
-    /// Who started the run, if a caller with a user or tenant did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    /// The tenant the run lives in; records of earlier releases read as `default`.
+    #[serde(default = "TenantId::local")]
+    pub tenant_id: TenantId,
+    /// Who started the run: the subject of the caller's principal, `None` when
+    /// authentication was off. Reads the owner object of earlier releases too.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::principal::deserialize_stored_owner"
+    )]
+    #[schemars(with = "Option<Principal>")]
+    pub owner: Option<Principal>,
     /// Token usage so far.
     #[serde(default)]
     pub usage: Usage,
@@ -193,9 +202,16 @@ pub struct RunRecord {
     /// any ([`Run::resource_id`]).
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
-    /// Who started the run ([`Run::owner`]).
-    #[serde(default)]
-    pub owner: Option<Owner>,
+    /// The tenant the run lives in ([`Run::tenant_id`]).
+    #[serde(default = "TenantId::local")]
+    pub tenant_id: TenantId,
+    /// Who started the run ([`Run::owner`]); reads the owner object of earlier releases
+    /// too.
+    #[serde(
+        default,
+        deserialize_with = "crate::principal::deserialize_stored_owner"
+    )]
+    pub owner: Option<Principal>,
     /// Token usage so far ([`Run::usage`]).
     #[serde(default)]
     pub usage: Usage,
@@ -231,6 +247,7 @@ impl TryFrom<RunRecord> for Run {
             status: r.status,
             thread_id: r.thread_id,
             resource_id: r.resource_id,
+            tenant_id: r.tenant_id,
             owner: r.owner,
             usage: r.usage,
             error: r.error,
@@ -250,6 +267,7 @@ impl Run {
             status: RunStatus::Pending,
             thread_id: None,
             resource_id: None,
+            tenant_id: TenantId::local(),
             owner: None,
             usage: Usage::default(),
             error: None,

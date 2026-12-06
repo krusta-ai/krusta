@@ -14,10 +14,10 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
 use krusta_core::connector::{QueuedRun, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::owner::Owner;
 use krusta_core::page::{Page, PageRequest};
+use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::time::Timestamp;
@@ -323,8 +323,10 @@ enum Origin {
 }
 
 struct Entry {
-    /// Who started the run (a copy of `run.owner`, readable without the lock).
-    owner: Option<Owner>,
+    /// The run's tenant and who started it (copies of `run.tenant_id` and `run.owner`,
+    /// readable without the lock).
+    tenant_id: TenantId,
+    owner: Option<Principal>,
     origin: Origin,
     state: Mutex<EntryState>,
     /// Bumped after every change, to wake subscribers.
@@ -389,7 +391,9 @@ impl RunManager {
     /// [`Lookup::Hidden`], answered like an unknown run.
     fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
         match self.entry(id) {
-            Some(entry) if Owner::owns(entry.owner.as_ref(), caller) => Lookup::Live(entry),
+            Some(entry) if caller.caller.owns(&entry.tenant_id, entry.owner.as_ref()) => {
+                Lookup::Live(entry)
+            }
             Some(_) => Lookup::Hidden,
             None => Lookup::NotLive,
         }
@@ -440,7 +444,8 @@ impl RunManager {
         let mut run = Run::for_agent(agent.id().clone());
         run.thread_id = request.thread_id.clone();
         run.resource_id = resource_id.clone();
-        run.owner = Owner::of(&context);
+        run.tenant_id = context.caller.scope.tenant_id.clone();
+        run.owner = context.caller.owner();
         self.store.put_run(&run).await?;
 
         let input = RunInput::new(run.id.clone(), messages)
@@ -478,6 +483,7 @@ impl RunManager {
     fn insert(&self, run: Run, agent: Arc<dyn AgentRunner>, origin: Origin) -> Arc<Entry> {
         let run_id = run.id.clone();
         let entry = Arc::new(Entry {
+            tenant_id: run.tenant_id.clone(),
             owner: run.owner.clone(),
             origin,
             state: Mutex::new(EntryState {
@@ -519,7 +525,8 @@ impl RunManager {
         into_messages(request.messages.clone())?;
         let mut run = Run::for_agent(agent.id().clone());
         run.thread_id = request.thread_id.clone();
-        run.owner = Owner::of(&caller);
+        run.tenant_id = caller.caller.scope.tenant_id.clone();
+        run.owner = caller.caller.owner();
         // The record first: a store that cannot keep it answers `unsupported` before
         // anything (thread or run) is written.
         let queued = QueuedRun::new(request.clone(), caller.clone());
@@ -708,7 +715,7 @@ impl RunManager {
         if let Some(thread) = store.get_thread(thread_id).await? {
             // The owner check comes first: the `conflict` below is only for the caller's
             // own threads.
-            if !Owner::owns(thread.owner.as_ref(), caller) {
+            if !caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()) {
                 return Err(Error::not_found("thread", thread_id));
             }
             if resource_id
@@ -728,7 +735,8 @@ impl RunManager {
         };
         let mut thread = Thread::new(resource.clone());
         thread.id = thread_id.clone();
-        thread.owner = Owner::of(caller);
+        thread.tenant_id = caller.caller.scope.tenant_id.clone();
+        thread.owner = caller.caller.owner();
         match store.create_thread(&thread).await {
             Ok(()) => Ok(Some(resource)),
             // Created at the same moment by someone else: a taken id answers `404`, unless
@@ -1005,7 +1013,7 @@ impl RunManager {
         let entries: Vec<Arc<Entry>> = self
             .runs()
             .values()
-            .filter(|entry| Owner::owns(entry.owner.as_ref(), caller))
+            .filter(|entry| caller.caller.owns(&entry.tenant_id, entry.owner.as_ref()))
             .cloned()
             .collect();
         let mut all: Vec<RunInfo> = entries
@@ -1060,7 +1068,7 @@ impl RunManager {
             .store
             .get_run(run_id)
             .await?
-            .filter(|run| Owner::owns(run.owner.as_ref(), caller)))
+            .filter(|run| caller.caller.owns(&run.tenant_id, run.owner.as_ref())))
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages

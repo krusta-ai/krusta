@@ -881,7 +881,9 @@ impl AgentBuilder {
     /// ```
     /// # use krusta_agent::Agent;
     /// let builder = Agent::builder("support").instructions_fn(|ctx| {
-    ///     format!("You help {}.", ctx.user_id.as_deref().unwrap_or("a guest"))
+    ///     let user = ctx.caller.principal.as_ref().and_then(|p| p.user_id());
+    ///     let tenant = &ctx.caller.scope.tenant_id;
+    ///     format!("You help {} of {tenant}.", user.map_or("a guest", |u| u.as_str()))
     /// });
     /// ```
     pub fn instructions_fn(

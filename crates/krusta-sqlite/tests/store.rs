@@ -326,7 +326,7 @@ fn queued_run(user: &str) -> QueuedRun {
             thread_id: None,
             resource_id: None,
         },
-        RequestContext::for_user(user),
+        RequestContext::for_user(user.try_into().unwrap()),
     )
 }
 

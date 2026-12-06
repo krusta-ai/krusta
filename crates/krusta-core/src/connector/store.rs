@@ -7,7 +7,6 @@ use crate::api::CreateRunRequest;
 use crate::error::{Error, Result};
 use crate::id::{ResourceId, RunId, TenantId, ThreadId};
 use crate::message::Message;
-use crate::owner::Owner;
 use crate::page::{Page, PageRequest};
 use crate::principal::Principal;
 use crate::run::{Run, RunStatus};
@@ -17,8 +16,11 @@ use crate::time::Timestamp;
 /// A conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Thread {
-    /// Unique id.
+    /// Unique id within its tenant.
     pub id: ThreadId,
+    /// The tenant the thread lives in; records of earlier releases read as `default`.
+    #[serde(default = "TenantId::local")]
+    pub tenant_id: TenantId,
     /// Resource the thread belongs to (for example a user's memory scope). Threads are
     /// always listed per resource.
     pub resource_id: ResourceId,
@@ -28,10 +30,16 @@ pub struct Thread {
     /// Free-form application data.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
-    /// Who created the thread, if a caller with a user or tenant did. Stored and returned
-    /// as is; servers show a thread only to its owner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    /// Who created the thread: the subject of the caller's principal, `None` when
+    /// authentication was off. Stored and returned as is; servers show a thread only to
+    /// its owner. Reads the owner object of earlier releases too.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::principal::deserialize_stored_owner"
+    )]
+    #[schemars(with = "Option<Principal>")]
+    pub owner: Option<Principal>,
     /// Creation time.
     pub created_at: Timestamp,
 }
@@ -41,6 +49,7 @@ impl Thread {
     pub fn new(resource_id: ResourceId) -> Self {
         Self {
             id: ThreadId::generate(),
+            tenant_id: TenantId::local(),
             resource_id,
             title: None,
             metadata: Map::new(),

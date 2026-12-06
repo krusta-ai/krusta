@@ -271,7 +271,10 @@ mod tests {
             }
         }
         store.put_run(&run).await.expect("stored");
-        let queued = QueuedRun::new(request(), RequestContext::for_user("user:1"));
+        let queued = QueuedRun::new(
+            request(),
+            RequestContext::for_user(krusta_core::id::UserId::from_static("user:1")),
+        );
         store
             .put_queued_run(&run.id, &queued)
             .await

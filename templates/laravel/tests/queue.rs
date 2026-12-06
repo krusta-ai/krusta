@@ -30,7 +30,8 @@ fn request(user: &User, text: &str) -> CreateRunRequest {
 
 /// The caller `krusta_laravel::caller` gives `user` in a request (tests run outside one).
 fn caller(user: &User) -> RequestContext {
-    RequestContext::for_user(format!("{}:{}", <User as KrustaUser>::KIND, user.id))
+    let id = format!("{}:{}", <User as KrustaUser>::KIND, user.id);
+    RequestContext::for_user(id.try_into().expect("a valid user id"))
 }
 
 async fn status(krusta: &Krusta, run: &krusta::id::RunId) -> Option<RunStatus> {

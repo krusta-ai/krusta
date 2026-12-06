@@ -82,7 +82,7 @@ const MYSQL: &[&str] = &[
 ];
 
 /// Same tables as `krusta-sqlite` (JSON as `TEXT`), plus `next_message`. `owner` is the
-/// thread's `Owner` as JSON, NULL when it has none.
+/// thread's owner (a `Principal`) as JSON, NULL when it has none.
 const SQLITE: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS krusta_threads (
         id           TEXT PRIMARY KEY NOT NULL,

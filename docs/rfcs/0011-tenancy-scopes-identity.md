@@ -214,7 +214,14 @@ impl Caller {
     /// A caller in `scope`, with no roles. Authenticators build callers with this.
     pub fn new(principal: Option<Principal>, scope: Scope) -> Self;
     pub fn with_roles(self, roles: Vec<ProjectRole>) -> Self;
+    /// `principal.subject()`: what this caller creates belongs to it.
+    pub fn owner(&self) -> Option<Principal>;
+    /// The caller's tenant and the same subject (RFC 0006, "Ownership").
+    pub fn owns(&self, tenant: &TenantId, owner: Option<&Principal>) -> bool;
 }
+
+/// Reads an owner column: a `Principal`, or the earlier `{user_id}` object.
+pub struct StoredOwner(pub Option<Principal>);
 
 /// Built-in roles (Phase 6). Open enum; `Unknown` grants nothing.
 #[serde(rename_all = "snake_case")]
@@ -237,7 +244,11 @@ agent creates belongs to the user or service account the agent acted for. The fu
 `on_behalf_of` chain is kept in traces and audit events. Stored `Owner` values convert
 as: `{user_id}` becomes `User` (an id that fails `UserId` is a migration error the
 operator sees, never silently dropped); `{tenant_id}` alone becomes `owner: None` in that
-tenant; `{user_id, tenant_id}` becomes `User` in that tenant.
+tenant; `{user_id, tenant_id}` becomes `User` in that tenant. Until a backend's migration
+has moved its rows (order of work, step 4), `{user_id}` reads as `User` as it is, and an
+owner or a stored `RequestContext` that names a tenant fails with `backend`, so nothing
+lands silently in `default`. A thread read from a backend without a tenant column reads
+in `default`, where callers of other tenants do not own it.
 
 ### Threads, subthreads and runs (`krusta_core::connector::store`, `krusta_core::run`)
 
@@ -593,8 +604,11 @@ All in unpublished v1 code:
   every backend changes.
 - `Thread`, `Run` and `RunRecord` gain `tenant_id` (read as `default` when absent), and
   `Thread` becomes `#[non_exhaustive]`.
-- `RequestContext::for_user` becomes `Caller::new(Some(Principal::User { .. }), scope)`
-  with a validated `UserId`; `SimpleAuth` changes with it.
+- `RequestContext::for_user` takes a validated `UserId` and builds
+  `Caller::new(Some(Principal::User { .. }), Scope::local())`; `SimpleAuth` validates its
+  user ids. `UserId::from_static` checks a literal at compile time, like
+  `ToolName::from_static`.
+- With an authenticator set, a context without a principal is `unauthorized`.
 
 ### Impact on other RFCs and order of work
 

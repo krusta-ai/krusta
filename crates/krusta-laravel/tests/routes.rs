@@ -519,7 +519,11 @@ async fn krusta_run_is_visible_to_the_same_user_through_the_api() {
 
     let agent = AgentId::try_from("echo").unwrap();
     let result = krusta
-        .run(&agent, request, RequestContext::for_user("user:1"))
+        .run(
+            &agent,
+            request,
+            RequestContext::for_user(krusta_core::id::UserId::from_static("user:1")),
+        )
         .await
         .unwrap();
     assert_eq!(result.run.status(), RunStatus::Completed);
@@ -549,7 +553,11 @@ async fn krusta_run_with_an_unknown_agent_is_not_found() {
 
     let agent = AgentId::try_from("missing").unwrap();
     let error = krusta
-        .run(&agent, request, RequestContext::for_user("user:1"))
+        .run(
+            &agent,
+            request,
+            RequestContext::for_user(krusta_core::id::UserId::from_static("user:1")),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::NotFound);

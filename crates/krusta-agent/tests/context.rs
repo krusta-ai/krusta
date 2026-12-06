@@ -11,9 +11,12 @@ use krusta_core::ErrorCode;
 use krusta_core::event::RunEvent;
 use krusta_core::id::RunId;
 use krusta_core::id::ToolName;
+use krusta_core::id::{TenantId, UserId};
 use krusta_core::message::Message;
+use krusta_core::principal::{Caller, Principal};
 use krusta_core::run::RunStatus;
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::scope::Scope;
 use krusta_core::tool::{Tool, ToolContext, ToolSpec};
 use serde_json::{Value, json};
 use support::{Echo, ScriptedModel, calls, text};
@@ -26,9 +29,13 @@ struct Values {
     plan: String,
 }
 
+#[expect(clippy::expect_used, reason = "a fixed, valid tenant id")]
 fn caller() -> RequestContext {
-    let mut ctx = RequestContext::for_user("ana");
-    ctx.tenant_id = Some("acme".into());
+    let ana = Principal::User {
+        user_id: UserId::from_static("ana"),
+    };
+    let scope = Scope::tenant(TenantId::try_from("acme").expect("a valid id"));
+    let mut ctx = RequestContext::new(Caller::new(Some(ana), scope));
     ctx.values.insert("plan".into(), json!("pro"));
     ctx.extensions.insert(Db("primary"));
     ctx
@@ -51,8 +58,14 @@ async fn a_tool_sees_the_caller_and_the_agent() {
         .unwrap();
 
     let ctx = lookup.contexts.lock().unwrap()[0].clone();
-    assert_eq!(ctx.request.tenant_id.as_deref(), Some("acme"));
-    assert_eq!(ctx.request.user_id.as_deref(), Some("ana"));
+    assert_eq!(ctx.request.caller.scope.tenant_id.as_str(), "acme");
+    let key = ctx
+        .request
+        .caller
+        .principal
+        .as_ref()
+        .and_then(Principal::key);
+    assert_eq!(key.map(String::from).as_deref(), Some("user:ana"));
     assert_eq!(ctx.request.extensions.get::<Db>(), Some(&Db("primary")));
     assert_eq!(ctx.values_as::<Values>().unwrap().plan, "pro");
     assert_eq!(

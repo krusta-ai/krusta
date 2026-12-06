@@ -146,7 +146,7 @@ fn request() -> CreateRunRequest {
 }
 
 fn caller() -> RequestContext {
-    let mut context = RequestContext::for_user("ana");
+    let mut context = RequestContext::for_user(krusta_core::id::UserId::from_static("ana"));
     context.values.insert("plan".into(), json!("pro"));
     context
 }
@@ -180,13 +180,23 @@ async fn a_stored_run_waits_until_it_is_started() {
     let store = server.state().store();
     let run = store.get_run(&id).await.unwrap().unwrap();
     assert_eq!(run.status(), RunStatus::Pending);
-    assert_eq!(run.owner.unwrap().user_id.as_deref(), Some("ana"));
+    assert_eq!(
+        run.owner.and_then(|o| o.key()).map(String::from).as_deref(),
+        Some("user:ana")
+    );
     let thread = store
         .get_thread(&ThreadId::try_from("t_queued").unwrap())
         .await
         .unwrap()
         .expect("the thread was created");
-    assert_eq!(thread.owner.unwrap().user_id.as_deref(), Some("ana"));
+    assert_eq!(
+        thread
+            .owner
+            .and_then(|o| o.key())
+            .map(String::from)
+            .as_deref(),
+        Some("user:ana")
+    );
     let queued = store.get_queued_run(&id).await.unwrap().unwrap();
     assert_eq!(queued.request, request());
     assert_eq!(queued.context, caller());
@@ -929,7 +939,10 @@ async fn a_queued_run_of_another_caller_is_not_found() {
         .await
         .unwrap();
     let err = runs
-        .cancel(&id, &RequestContext::for_user("bia"))
+        .cancel(
+            &id,
+            &RequestContext::for_user(krusta_core::id::UserId::from_static("bia")),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
@@ -972,7 +985,7 @@ impl HookStore {
     /// Stores a pending queued run of the `hello` agent, bypassing the hook.
     async fn queued(&self) -> Run {
         let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
-        run.owner = krusta_core::owner::Owner::of(&caller());
+        run.owner = caller().caller.owner();
         self.inner.put_run(&run).await.unwrap();
         self.inner
             .put_queued_run(&run.id, &QueuedRun::new(request(), caller()))
@@ -1108,7 +1121,7 @@ async fn a_leftover_running_run_is_cancelled_without_conditional_writes() {
     let store = Arc::new(PlainStore(MemoryStore::new()));
     let (_server, runs) = manager_on(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>);
     let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
-    run.owner = krusta_core::owner::Owner::of(&caller());
+    run.owner = caller().caller.owner();
     run.transition(RunStatus::Running).unwrap();
     store.0.put_run(&run).await.unwrap();
 

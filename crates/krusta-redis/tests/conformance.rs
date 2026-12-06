@@ -186,7 +186,7 @@ async fn optional_run_store_methods_are_supported() {
             thread_id: None,
             resource_id: None,
         },
-        RequestContext::for_user("ana"),
+        RequestContext::for_user(krusta_core::id::UserId::from_static("ana")),
     );
     store.put_queued_run(&queued_id, &queued).await.unwrap();
     assert_eq!(

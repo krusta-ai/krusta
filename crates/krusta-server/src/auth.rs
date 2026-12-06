@@ -8,6 +8,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use krusta_core::id::UserId;
 use krusta_core::runner::RequestContext;
 use krusta_core::{Error, Result};
 use sha2::{Digest, Sha256};
@@ -17,22 +18,28 @@ use crate::error::ApiError;
 /// Decides who a request comes from.
 ///
 /// Return `Ok(context)` to let the request in, or an error with code `unauthorized` to
-/// answer `401`. Any other error code is answered with its own status.
+/// answer `401`. A context without a principal (`context.caller.principal` is `None`) is
+/// also answered `401`. Any other error code is answered with its own status.
 ///
 /// The server calls [`authenticate_parts`](Self::authenticate_parts), which by default
 /// calls [`authenticate`](Self::authenticate) with the headers. Override it to read
 /// something other than headers, such as a request extension set by an outer layer (an
 /// extension cannot be set by clients).
 ///
+/// The context's [`caller`](RequestContext::caller) comes from the credential (a token
+/// claim, an API key, an extension set by trusted code), never from a request body or a
+/// header the client chooses: everything the server shows or changes is decided by it.
+///
 /// ```
 /// use axum::http::{HeaderMap, request::Parts};
+/// use krusta_core::id::UserId;
 /// use krusta_core::runner::RequestContext;
 /// use krusta_core::{Error, Result};
 /// use krusta_server::Authenticator;
 ///
 /// /// Trusts the user that an outer layer stored as a request extension.
 /// #[derive(Debug, Clone)]
-/// struct ForwardedUser(String);
+/// struct ForwardedUser(UserId);
 ///
 /// struct ForwardedAuth;
 ///
@@ -77,7 +84,7 @@ pub trait Authenticator: Send + Sync {
 /// ```
 #[derive(Clone, Default)]
 pub struct SimpleAuth {
-    tokens: Vec<([u8; 32], String)>,
+    tokens: Vec<([u8; 32], UserId)>,
 }
 
 impl std::fmt::Debug for SimpleAuth {
@@ -102,7 +109,8 @@ impl SimpleAuth {
     /// Surrounding whitespace is trimmed (as it is from the `Authorization` header), so a
     /// token read from a file with a trailing newline still matches. After trimming, the
     /// token must be non-empty visible ASCII without spaces, or `invalid_input` is
-    /// returned: anything else could never be sent in an HTTP header.
+    /// returned: anything else could never be sent in an HTTP header. `user_id` must be a
+    /// valid [`UserId`], or `invalid_input` is returned.
     pub fn token(mut self, token: impl Into<String>, user_id: impl Into<String>) -> Result<Self> {
         let token = token.into();
         let token = token.trim();
@@ -114,7 +122,8 @@ impl SimpleAuth {
                 "API token must be visible ASCII, without spaces",
             ));
         }
-        self.tokens.push((digest(token.as_bytes()), user_id.into()));
+        let user_id = UserId::try_from(user_id.into())?;
+        self.tokens.push((digest(token.as_bytes()), user_id));
         Ok(self)
     }
 
@@ -161,7 +170,8 @@ impl Authenticator for SimpleAuth {
                 }
             }
         }
-        user.map(RequestContext::for_user)
+        user.cloned()
+            .map(RequestContext::for_user)
             .ok_or_else(|| Error::unauthorized("missing or invalid API token"))
     }
 }
@@ -170,9 +180,9 @@ impl Authenticator for SimpleAuth {
 ///
 /// Without an authenticator configured, it holds an empty context.
 #[derive(Debug, Clone, Default)]
-pub struct Caller(pub RequestContext);
+pub struct CallerContext(pub RequestContext);
 
-impl<S: Send + Sync> FromRequestParts<S> for Caller {
+impl<S: Send + Sync> FromRequestParts<S> for CallerContext {
     type Rejection = std::convert::Infallible;
 
     // Not `async fn`: there is nothing to await, and clippy (`unused_async_trait_impl`)
@@ -189,7 +199,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     }
 }
 
-/// Middleware: authenticates the request and stores the [`Caller`] in its extensions.
+/// Middleware: authenticates the request and stores the [`CallerContext`] in its extensions.
 pub(crate) async fn require_auth(
     State(auth): State<Option<Arc<dyn Authenticator>>>,
     request: Request,
@@ -198,12 +208,18 @@ pub(crate) async fn require_auth(
     let (mut parts, body) = request.into_parts();
     let context = match &auth {
         Some(auth) => match auth.authenticate_parts(&parts).await {
+            // A context without a principal would share the ownerless data of callers
+            // with authentication off (RFC 0006, "Ownership"): fail loudly instead.
+            Ok(context) if context.caller.principal.is_none() => {
+                return ApiError(Error::unauthorized("the authenticator named no caller"))
+                    .into_response();
+            }
             Ok(context) => context,
             Err(err) => return ApiError(err).into_response(),
         },
         None => RequestContext::default(),
     };
-    parts.extensions.insert(Caller(context));
+    parts.extensions.insert(CallerContext(context));
     next.run(Request::from_parts(parts, body)).await
 }
 
@@ -227,9 +243,9 @@ mod tests {
             .token("beta", "bia")
             .unwrap();
         let ctx = auth.authenticate(&headers("Bearer beta")).await.unwrap();
-        assert_eq!(ctx.user_id.as_deref(), Some("bia"));
+        assert_eq!(user_of(&ctx), Some("bia"));
         let ctx = auth.authenticate(&headers("bearer alpha")).await.unwrap();
-        assert_eq!(ctx.user_id.as_deref(), Some("ana"));
+        assert_eq!(user_of(&ctx), Some("ana"));
         for bad in [
             "Bearer gamma",
             "Bearer alph",
@@ -244,16 +260,30 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Unauthorized);
     }
 
+    fn user_of(ctx: &RequestContext) -> Option<&str> {
+        ctx.caller
+            .principal
+            .as_ref()
+            .and_then(|p| p.user_id())
+            .map(UserId::as_str)
+    }
+
     #[test]
     fn empty_tokens_are_rejected() {
         assert!(SimpleAuth::new().token("  ", "x").is_err());
+    }
+
+    #[test]
+    fn invalid_user_ids_are_rejected() {
+        let err = SimpleAuth::new().token("alpha", "").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
     }
 
     #[tokio::test]
     async fn configured_tokens_are_trimmed() {
         let auth = SimpleAuth::new().token(" alpha\n", "ana").unwrap();
         let ctx = auth.authenticate(&headers("Bearer alpha")).await.unwrap();
-        assert_eq!(ctx.user_id.as_deref(), Some("ana"));
+        assert_eq!(user_of(&ctx), Some("ana"));
     }
 
     #[test]

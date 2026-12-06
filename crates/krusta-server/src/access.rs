@@ -6,7 +6,6 @@ use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
-use krusta_core::owner::Owner;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
@@ -24,7 +23,7 @@ pub(crate) async fn owned_thread(
     Ok(store
         .get_thread(id)
         .await?
-        .filter(|thread| Owner::owns(thread.owner.as_ref(), caller)))
+        .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
 /// The threads of `resource` that `caller` owns. A resource id is scoped by its owner
@@ -39,7 +38,7 @@ pub(crate) async fn list_owned_threads(
     let mut threads = store.list_threads(resource, page).await?;
     threads
         .items
-        .retain(|thread| Owner::owns(thread.owner.as_ref(), caller));
+        .retain(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()));
     Ok(threads)
 }
 
@@ -56,7 +55,7 @@ fn trace_runs(trace: &TraceDetail) -> Vec<Option<RunId>> {
 
 /// Whether `caller` may see `trace`: it owns every run the trace names (a run that cannot
 /// be read back counts as not owned). A trace that names no run is visible only to callers
-/// without user and tenant.
+/// without a principal (authentication off).
 async fn may_see_trace(
     runs: &RunManager,
     trace: &TraceDetail,
@@ -64,7 +63,7 @@ async fn may_see_trace(
 ) -> Result<bool> {
     let named = trace_runs(trace);
     if named.is_empty() {
-        return Ok(Owner::of(caller).is_none());
+        return Ok(caller.caller.principal.is_none());
     }
     for run_id in named {
         let Some(run_id) = run_id else {

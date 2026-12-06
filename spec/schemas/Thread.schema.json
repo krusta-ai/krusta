@@ -1,27 +1,117 @@
 {
   "$defs": {
-    "Owner": {
-      "description": "Who created a run or a thread: the user and tenant of the request that created it.\nServers show a run or thread only to its owner.",
-      "properties": {
-        "tenant_id": {
-          "description": "The caller's tenant.",
-          "type": [
-            "string",
-            "null"
-          ]
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "Principal": {
+      "description": "Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a\nkind this version does not know) never matches an owner and is never allowed anything.\nAn agent principal is built with [`Principal::agent`], which checks the chain depth;\ndeserializing checks it too.",
+      "oneOf": [
+        {
+          "description": "A user of the application.",
+          "properties": {
+            "type": {
+              "const": "user",
+              "type": "string"
+            },
+            "user_id": {
+              "$ref": "#/$defs/UserId",
+              "description": "The user."
+            }
+          },
+          "required": [
+            "type",
+            "user_id"
+          ],
+          "type": "object"
         },
-        "user_id": {
-          "description": "The caller's user.",
-          "type": [
-            "string",
-            "null"
-          ]
+        {
+          "description": "A service account: the identity behind an API key.",
+          "properties": {
+            "service_account_id": {
+              "$ref": "#/$defs/ServiceAccountId",
+              "description": "The service account."
+            },
+            "type": {
+              "const": "service_account",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "service_account_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An agent during a run. It may do at most what `on_behalf_of` may do.",
+          "properties": {
+            "agent_id": {
+              "$ref": "#/$defs/AgentId",
+              "description": "The agent."
+            },
+            "on_behalf_of": {
+              "$ref": "#/$defs/Principal",
+              "description": "Who the agent acts for."
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "description": "The run the agent acts in."
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "agent_id",
+            "run_id",
+            "on_behalf_of"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A kind of principal this version does not know.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
         }
-      },
-      "type": "object"
+      ]
     },
     "ResourceId": {
       "description": "Identifier of a resource.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ServiceAccountId": {
+      "description": "Identifier of a service account.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
       "maxLength": 128,
       "minLength": 1,
       "pattern": "^[A-Za-z0-9_.:-]+$",
@@ -38,6 +128,13 @@
       "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
       "format": "int64",
       "type": "integer"
+    },
+    "UserId": {
+      "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters.",
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "type": "string"
     }
   },
   "$id": "https://krusta.ai/spec/v1/schemas/Thread.schema.json",
@@ -50,7 +147,7 @@
     },
     "id": {
       "$ref": "#/$defs/ThreadId",
-      "description": "Unique id."
+      "description": "Unique id within its tenant."
     },
     "metadata": {
       "additionalProperties": true,
@@ -60,17 +157,22 @@
     "owner": {
       "anyOf": [
         {
-          "$ref": "#/$defs/Owner"
+          "$ref": "#/$defs/Principal"
         },
         {
           "type": "null"
         }
       ],
-      "description": "Who created the thread, if a caller with a user or tenant did. Stored and returned\nas is; servers show a thread only to its owner."
+      "description": "Who created the thread: the subject of the caller's principal, `None` when\nauthentication was off. Stored and returned as is; servers show a thread only to\nits owner. Reads the owner object of earlier releases too."
     },
     "resource_id": {
       "$ref": "#/$defs/ResourceId",
       "description": "Resource the thread belongs to (for example a user's memory scope). Threads are\nalways listed per resource."
+    },
+    "tenant_id": {
+      "$ref": "#/$defs/TenantId",
+      "default": "default",
+      "description": "The tenant the thread lives in; records of earlier releases read as `default`."
     },
     "title": {
       "description": "Optional display title.",

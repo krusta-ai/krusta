@@ -490,24 +490,47 @@ export interface components {
         Timestamp: number;
         /** @description Identifier of a message. */
         MessageId: string;
+        /** @description A user, as the application's authenticator names it: 1 to 256 characters with no control characters. */
+        UserId: string;
+        /** @description Identifier of a service account. */
+        ServiceAccountId: string;
+        /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        Principal: {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description Identifier of a run. */
+        RunId: string;
         /** @description Error as it travels on the wire (HTTP response bodies, `error` events). */
         ErrorBody: {
             /** @description Stable error code. */
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable message. Not stable: do not parse it. */
             message: string;
-        };
-        /** @description Identifier of a run. */
-        RunId: string;
-        /**
-         * @description Who created a run or a thread: the user and tenant of the request that created it.
-         *     Servers show a run or thread only to its owner.
-         */
-        Owner: {
-            /** @description The caller's tenant. */
-            tenant_id?: string | null;
-            /** @description The caller's user. */
-            user_id?: string | null;
         };
         /**
          * @description Lifecycle of a run.
@@ -535,6 +558,8 @@ export interface components {
             /** @constant */
             type: "unknown";
         };
+        /** @description Identifier of a tenant. */
+        TenantId: string;
         /** @description Token usage, summed over every model call of a run. */
         Usage: {
             /**
@@ -580,14 +605,22 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
-            /** @description Who started the run, if a caller with a user or tenant did. */
-            owner?: components["schemas"]["Owner"] | null;
+            /**
+             * @description Who started the run: the subject of the caller's principal, `None` when
+             *     authentication was off. Reads the owner object of earlier releases too.
+             */
+            owner?: components["schemas"]["Principal"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
             target: components["schemas"]["RunTarget"];
+            /**
+             * @description The tenant the run lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
             /** @description Time of the last change. */
@@ -699,6 +732,81 @@ export interface components {
          *     ```
          */
         "RunStatus.schema": "pending" | "running" | "suspended" | "completed" | "failed" | "cancelled";
+        /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        "$defs-Principal": {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["$defs-Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /**
+         * @description One execution, as stored and as returned by the HTTP API.
+         *
+         *     `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
+         *     ways to change them, and deserialization rejects inconsistent records (an `error`
+         *     without `failed`, or `failed` without an `error`).
+         */
+        "$defs-Run": {
+            /** @description Creation time. */
+            created_at: components["schemas"]["Timestamp"];
+            /**
+             * @description Set exactly when `status` is `failed`; a run with `error` and any other status (or
+             *     `failed` without `error`) is invalid and rejected.
+             */
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** @description Unique id. */
+            id: components["schemas"]["RunId"];
+            /**
+             * @description Who started the run: the subject of the caller's principal, `None` when
+             *     authentication was off. Reads the owner object of earlier releases too.
+             */
+            owner?: components["schemas"]["$defs-Principal"] | null;
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
+            resource_id?: components["schemas"]["ResourceId"] | null;
+            /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
+            status: components["schemas"]["RunStatus"];
+            /** @description What runs. */
+            target: components["schemas"]["RunTarget"];
+            /**
+             * @description The tenant the run lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
+            /** @description Conversation the run reads and writes, if any. */
+            thread_id?: components["schemas"]["ThreadId"] | null;
+            /** @description Time of the last change. */
+            updated_at: components["schemas"]["Timestamp"];
+            /**
+             * @description Token usage so far.
+             * @default {
+             *       "input_tokens": 0,
+             *       "output_tokens": 0
+             *     }
+             */
+            usage: components["schemas"]["Usage"];
+        };
         /** @description Why a run is suspended, as sent in its `suspended` event. */
         Suspension: {
             /** @description Data the resumer needs (for example the tool call awaiting approval). */
@@ -712,9 +820,38 @@ export interface components {
          */
         "RunInfo.schema": {
             /** @description The run. */
-            run: components["schemas"]["Run"];
+            run: components["schemas"]["$defs-Run"];
             /** @description Set while the run is `suspended`. */
             suspension?: components["schemas"]["Suspension"] | null;
+        };
+        /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        "Run.schema_$defs-Principal": {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["Run.schema_$defs-Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /**
          * Run
@@ -734,14 +871,22 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
-            /** @description Who started the run, if a caller with a user or tenant did. */
-            owner?: components["schemas"]["Owner"] | null;
+            /**
+             * @description Who started the run: the subject of the caller's principal, `None` when
+             *     authentication was off. Reads the owner object of earlier releases too.
+             */
+            owner?: components["schemas"]["Run.schema_$defs-Principal"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
             target: components["schemas"]["RunTarget"];
+            /**
+             * @description The tenant the run lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
             /** @description Time of the last change. */
@@ -764,28 +909,63 @@ export interface components {
             payload?: unknown;
         };
         /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        "Thread.schema_$defs-Principal": {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["Thread.schema_$defs-Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /**
          * Thread
          * @description A conversation.
          */
         "Thread.schema": {
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
-            /** @description Unique id. */
+            /** @description Unique id within its tenant. */
             id: components["schemas"]["ThreadId"];
             /** @description Free-form application data. */
             metadata?: {
                 [key: string]: unknown;
             };
             /**
-             * @description Who created the thread, if a caller with a user or tenant did. Stored and returned
-             *     as is; servers show a thread only to its owner.
+             * @description Who created the thread: the subject of the caller's principal, `None` when
+             *     authentication was off. Stored and returned as is; servers show a thread only to
+             *     its owner. Reads the owner object of earlier releases too.
              */
-            owner?: components["schemas"]["Owner"] | null;
+            owner?: components["schemas"]["Thread.schema_$defs-Principal"] | null;
             /**
              * @description Resource the thread belongs to (for example a user's memory scope). Threads are
              *     always listed per resource.
              */
             resource_id: components["schemas"]["ResourceId"];
+            /**
+             * @description The tenant the thread lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
             /** @description Optional display title. */
             title?: string | null;
         };

@@ -23,10 +23,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::connector::{Store, TraceExporter};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, RunId, ThreadId};
+use krusta_core::id::{AgentId, RunId, ThreadId, UserId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::{Message, Role};
-use krusta_core::owner::Owner;
+use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
@@ -192,7 +192,9 @@ async fn main() -> Result<()> {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
     // A finished run of the token's user, which the preloaded trace belongs to.
     let mut run = Run::for_agent(AgentId::try_from("echo")?);
-    run.owner = Owner::of(&RequestContext::for_user(USER));
+    run.owner = Some(Principal::User {
+        user_id: UserId::try_from(USER)?,
+    });
     run.transition(RunStatus::Running)?;
     run.transition(RunStatus::Completed)?;
     store.put_run(&run).await?;

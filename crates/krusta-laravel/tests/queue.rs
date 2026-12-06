@@ -151,7 +151,7 @@ fn echo() -> AgentId {
 }
 
 fn ana() -> RequestContext {
-    RequestContext::for_user("user:1")
+    RequestContext::for_user(krusta_core::id::UserId::from_static("user:1"))
 }
 
 async fn status(krusta: &Krusta, run_id: &RunId) -> RunStatus {

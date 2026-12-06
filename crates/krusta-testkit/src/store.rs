@@ -6,12 +6,13 @@
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, Store, Thread};
-use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, UserId};
 use krusta_core::message::Message;
-use krusta_core::owner::Owner;
 use krusta_core::page::PageRequest;
+use krusta_core::principal::{Caller, Principal};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::runner::RequestContext;
+use krusta_core::scope::Scope;
 use krusta_core::time::Timestamp;
 
 /// Runs every check against stores from `make` (fresh or shared).
@@ -60,10 +61,7 @@ pub async fn create_and_get_thread(store: impl Store) {
     let resource = ResourceId::generate();
     let plain = Thread::new(resource.clone());
     let mut owned = thread_at(&resource, 1);
-    owned.owner = Some(Owner {
-        user_id: Some("ana".into()),
-        tenant_id: Some("acme".into()),
-    });
+    owned.owner = Some(user("ana"));
     for thread in [&plain, &owned] {
         store.create_thread(thread).await.expect("create_thread");
         assert_eq!(
@@ -222,10 +220,7 @@ pub async fn delete_thread_removes_messages_and_is_idempotent(store: impl Store)
 /// `put_run` inserts, then replaces; every field, the owner included, round-trips.
 pub async fn put_run_upserts(store: impl Store) {
     let mut run = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
-    run.owner = Some(Owner {
-        user_id: Some("ana".into()),
-        tenant_id: Some("acme".into()),
-    });
+    run.owner = Some(user("ana"));
     store.put_run(&run).await.expect("put_run (insert)");
     run.transition(RunStatus::Running)
         .expect("Run::transition to running");
@@ -309,7 +304,7 @@ pub async fn transition_run_is_conditional(store: impl Store) {
         .transition(RunStatus::Running)
         .expect("Run::transition to running");
     // The replacement is stored whole, owner included.
-    running.owner = Owner::of(&RequestContext::for_user("ana"));
+    running.owner = Some(user("ana"));
     store.put_run(&pending).await.expect("put_run");
 
     let wrong_from = store
@@ -423,8 +418,8 @@ pub async fn queued_runs_round_trip(store: impl Store) {
         thread_id: Some(ThreadId::try_from("t_1").expect("ThreadId::try_from")),
         resource_id: Some(ResourceId::try_from("user_1").expect("ResourceId::try_from")),
     };
-    let mut context = RequestContext::for_user("ana");
-    context.tenant_id = Some("acme".into());
+    let tenant = TenantId::try_from("acme").expect("TenantId::try_from");
+    let mut context = RequestContext::new(Caller::new(Some(user("ana")), Scope::tenant(tenant)));
     context.values.insert(
         "plan".into(),
         serde_json::json!({"tier": "pro", "seats": 3}),
@@ -439,7 +434,7 @@ pub async fn queued_runs_round_trip(store: impl Store) {
         Some(queued)
     );
 
-    let replaced = QueuedRun::new(request, RequestContext::for_user("bia"));
+    let replaced = QueuedRun::new(request, context_for("bia"));
     store
         .put_queued_run(&run_id, &replaced)
         .await
@@ -498,7 +493,7 @@ fn queued_run(user: &str) -> QueuedRun {
             thread_id: None,
             resource_id: None,
         },
-        RequestContext::for_user(user),
+        context_for(user),
     )
 }
 
@@ -517,4 +512,16 @@ pub async fn deleting_a_queued_run_keeps_the_run(store: impl Store) {
         .await
         .expect("delete_queued_run");
     assert_eq!(store.get_run(&run.id).await.expect("get_run"), Some(run));
+}
+
+/// A user principal for the suites.
+fn user(id: &str) -> Principal {
+    Principal::User {
+        user_id: UserId::try_from(id).expect("UserId::try_from"),
+    }
+}
+
+/// A request context for a user in the local scope.
+fn context_for(id: &str) -> RequestContext {
+    RequestContext::for_user(UserId::try_from(id).expect("UserId::try_from"))
 }

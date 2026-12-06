@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::owner::Owner;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
+use krusta_core::principal::StoredOwner;
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -63,13 +63,16 @@ const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owne
 
 fn thread_from_row(row: &Row) -> Result<Thread> {
     let Json(metadata): Json<Map<String, Value>> = get(row, 3)?;
-    let owner: Option<Json<Owner>> = get(row, 5)?;
+    let owner: Option<Json<StoredOwner>> = get(row, 5)?;
     Ok(Thread {
         id: stored_id::<ThreadId>(row, 0, "thread id")?,
+        // No tenant column until the backend keys by tenant (RFC 0011): a thread of
+        // another tenant reads back in `default`, where its tenant's callers do not own it.
+        tenant_id: TenantId::local(),
         resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
-        owner: owner.map(|Json(owner)| owner),
+        owner: owner.and_then(|Json(StoredOwner(owner))| owner),
         created_at: Timestamp(get(row, 4)?),
     })
 }
