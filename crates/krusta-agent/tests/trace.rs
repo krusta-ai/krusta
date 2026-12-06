@@ -635,3 +635,28 @@ async fn structuring_calls_are_chat_spans_of_the_run() {
         &json!(result.output.usage().input_tokens)
     );
 }
+
+#[tokio::test]
+async fn stream_as_exports_before_done_with_structuring_spans() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text("x is one")]);
+    let structurer = ScriptedModel::new([text(r#"{"x": 1}"#)]);
+    let agent = traced(model, &recorder).build().unwrap();
+    let options = GenerateOptions::default()
+        .with_structuring_model(StructuringModel::from_arc(structurer as _));
+
+    let mut stream = agent.stream_as::<Point>("Point?", options);
+    let mut done = false;
+    while let Some(event) = stream.next().await {
+        if let krusta_agent::StructuredEvent::Done(result) = event {
+            assert!(result.is_ok());
+            assert_eq!(recorder.batches().len(), 1, "exported before Done");
+            done = true;
+        }
+    }
+
+    assert!(done);
+    let spans = recorder.single();
+    assert_eq!(named(&spans, "chat scripted").len(), 2);
+    assert_eq!(root(&spans).status, SpanStatus::Ok);
+}
