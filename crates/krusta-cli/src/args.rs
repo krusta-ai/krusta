@@ -14,7 +14,7 @@ pub(crate) const USAGE: &str = "\
 krusta: create, run and build Krusta apps
 
 Usage:
-  krusta new <name> [--template basic|mcp|daytona] [--krusta-path <dir>]
+  krusta new <name> [--template basic|mcp|daytona] [--krusta-git | --krusta-path <dir>]
   krusta dev [--addr <host:port>] [--open] [--release]
   krusta build [--out <dir>] [--target <triple>]
   krusta help | --help | -h      (also: krusta <command> --help)
@@ -22,7 +22,9 @@ Usage:
 
 Commands:
   new      Create a project in ./<name> from a template (default: basic).
-           --krusta-path depends on a local Krusta checkout instead of the git repo.
+           The project depends on the krusta release of this CLI (=<version>).
+           --krusta-git depends on the git main branch instead, --krusta-path on a
+           local Krusta checkout.
   dev      Build and run the app; restart on change. Changes to krusta.json and
            instructions files restart the binary without recompiling.
   build    Build a release bundle: binary, krusta.json, instructions files and
@@ -87,7 +89,9 @@ impl Template {
 /// Where the generated `Cargo.toml` takes `krusta` from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KrustaSource {
-    /// The Git repository (default until the crate is published).
+    /// The published release this CLI belongs to, pinned with `=` (the default).
+    Release,
+    /// The `main` branch of the Git repository (`--krusta-git`).
     Git,
     /// A local checkout: the repository root or `crates/krusta`.
     Path(PathBuf),
@@ -181,9 +185,15 @@ fn parse_new(name: &str, mut flags: Flags) -> Result<Command> {
                 ))
             })?,
     };
-    let krusta = match flags.value("--krusta-path") {
-        Some(path) => KrustaSource::Path(PathBuf::from(path)),
-        None => KrustaSource::Git,
+    let krusta = match (flags.switch("--krusta-git"), flags.value("--krusta-path")) {
+        (false, None) => KrustaSource::Release,
+        (true, None) => KrustaSource::Git,
+        (false, Some(path)) => KrustaSource::Path(PathBuf::from(path)),
+        (true, Some(_)) => {
+            return Err(Error::invalid_input(
+                "--krusta-git and --krusta-path are exclusive; choose one",
+            ));
+        }
     };
     flags.none_left()?;
     Ok(Command::New(NewArgs {
@@ -351,6 +361,10 @@ mod tests {
         };
         assert_eq!(new.name.as_str(), "demo");
         assert_eq!(new.template, Template::Basic);
+        assert_eq!(new.krusta, KrustaSource::Release);
+        let Command::New(new) = parse_str("new demo --krusta-git").unwrap() else {
+            panic!("not new")
+        };
         assert_eq!(new.krusta, KrustaSource::Git);
         let Command::New(new) =
             parse_str("new demo --template daytona --krusta-path ../k").unwrap()
@@ -365,6 +379,9 @@ mod tests {
             "new Demo",
             "new demo --template x",
             "new demo x",
+            "new demo --krusta-git --krusta-path ../k",
+            "new demo --krusta-git=yes",
+            "new demo --krusta-git --krusta-git",
         ] {
             assert!(parse_str(bad).is_err(), "{bad}");
         }
