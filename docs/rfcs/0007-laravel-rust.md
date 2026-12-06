@@ -146,9 +146,10 @@ impl Krusta {
     /// `caller` must hold a user principal (from [`caller`]): a run without an owner is
     /// visible to no API caller under `LaravelAuth`, so an empty context is
     /// `invalid_input`. Its tenant passes the server's `TenancyMode` check like an API
-    /// caller, applied by `RunManager` (RFC 0011): `unauthorized` for a tenant the mode does not serve (any but
-    /// `default` in `Single`, `default` in `Multi`), so no run lands where the API cannot
-    /// show it. The same holds for [`Krusta::dispatch`].
+    /// caller, applied by `RunManager` (RFC 0006 and RFC 0011): `unauthorized` for a
+    /// tenant the mode does not serve (any but `default` in `Single`, `default` in
+    /// `Multi`), so no run lands where the API cannot show it. The same holds for
+    /// [`Krusta::dispatch`].
     ///
     /// A controller that calls this inside a request is bound by the route's `Timeout`
     /// (30 s by default in Laravel Rust); raise it on that route for long runs, or use
