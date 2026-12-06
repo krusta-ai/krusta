@@ -7,13 +7,11 @@ use krusta_model_rig::{RigEmbedding, RigModel};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    const fn assert_send<T: Send>() {}
     assert_send_sync::<Foundry>();
     assert_send_sync::<WorkersAi>();
     assert_send_sync::<AiGateway>();
     assert_send_sync::<RigModel>();
     assert_send_sync::<RigEmbedding>();
-    // Builders are moved, not shared: `Send` is enough.
-    assert_send::<WorkersAiBuilder>();
-    assert_send::<AiGatewayBuilder>();
+    assert_send_sync::<WorkersAiBuilder>();
+    assert_send_sync::<AiGatewayBuilder>();
 };

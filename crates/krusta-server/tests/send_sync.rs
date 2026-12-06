@@ -5,12 +5,12 @@ use krusta_server::{RunManager, Server, ServerBuilder, ServerState};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
-    const fn assert_send<T: Send>() {}
+    const fn assert_send_type<T: Send>() {}
     assert_send_sync::<Server>();
     assert_send_sync::<ServerState>();
     assert_send_sync::<RunManager>();
     // A builder is moved, not shared: `Send` is enough (custom routes are `FnOnce + Send`).
-    assert_send::<ServerBuilder>();
+    assert_send_type::<ServerBuilder>();
 };
 
 fn assert_send<T: Send>(_: &T) {}
