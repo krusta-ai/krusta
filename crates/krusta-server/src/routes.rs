@@ -139,12 +139,21 @@ async fn create_run(
     let run_id = state.runs().start(agent, request, context).await?;
     let run_header = HeaderValue::from_str(run_id.as_str())
         .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
-    let mut response = if wants_sse(&headers) {
-        let events = state.runs().subscribe(&run_id, None).await?;
-        sse(events, &state)
+    let result = if wants_sse(&headers) {
+        state
+            .runs()
+            .subscribe(&run_id, None)
+            .await
+            .map(|events| sse(events, &state))
     } else {
-        Json(state.runs().wait(&run_id).await?).into_response()
+        state
+            .runs()
+            .wait(&run_id)
+            .await
+            .map(|result| Json(result).into_response())
     };
+    // The run exists even when streaming it failed: always tell the client its id.
+    let mut response = result.unwrap_or_else(|err| ApiError(err).into_response());
     response.headers_mut().insert(RUN_ID_HEADER, run_header);
     Ok(response)
 }

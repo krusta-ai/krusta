@@ -1,7 +1,9 @@
 //! End-to-end tests of the v1 routes through the Axum router.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -38,6 +40,8 @@ struct FakeAgent {
     id: AgentId,
     script: Script,
     resume_script: Vec<RunEvent>,
+    resume_delay: Duration,
+    resume_calls: AtomicUsize,
     seen: Mutex<Vec<RunInput>>,
 }
 
@@ -47,6 +51,8 @@ impl FakeAgent {
             id: AgentId::try_from(id).unwrap(),
             script: Script::Events(events),
             resume_script: Vec::new(),
+            resume_delay: Duration::ZERO,
+            resume_calls: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
         }
     }
@@ -57,6 +63,8 @@ impl FakeAgent {
             id: AgentId::try_from(id).unwrap(),
             script: Script::Channel(Mutex::new(Some(rx))),
             resume_script: Vec::new(),
+            resume_delay: Duration::ZERO,
+            resume_calls: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
         };
         (agent, tx)
@@ -97,6 +105,8 @@ impl AgentRunner for FakeAgent {
         payload: Value,
         _context: RequestContext,
     ) -> Result<BoxStream<'static, RunEvent>> {
+        self.resume_calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.resume_delay).await;
         if payload.get("approved") != Some(&Value::Bool(true)) {
             return Err(Error::invalid_input("expected approval"));
         }
@@ -671,4 +681,217 @@ async fn traces_are_unsupported_without_a_backend() {
     assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
     let res = send(&router, request(Method::GET, "/v1/traces/xyz", None)).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A store whose writes of suspended runs are slow, to widen race windows.
+struct SlowStore(krusta_core::memory::MemoryStore);
+
+#[async_trait::async_trait]
+impl krusta_core::connector::ThreadStore for SlowStore {
+    async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
+        self.0.create_thread(t).await
+    }
+    async fn get_thread(
+        &self,
+        id: &krusta_core::id::ThreadId,
+    ) -> Result<Option<krusta_core::connector::Thread>> {
+        self.0.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        r: &krusta_core::id::ResourceId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::connector::Thread>> {
+        self.0.list_threads(r, p).await
+    }
+    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.0.delete_thread(id).await
+    }
+    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
+        self.0.append_messages(t, m).await
+    }
+    async fn list_messages(
+        &self,
+        t: &krusta_core::id::ThreadId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<Message>> {
+        self.0.list_messages(t, p).await
+    }
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::RunStore for SlowStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        if run.status() == RunStatus::Suspended {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.0.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        self.0.get_run(id).await
+    }
+    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
+        self.0.put_checkpoint(c).await
+    }
+    async fn latest_checkpoint(
+        &self,
+        r: &RunId,
+    ) -> Result<Option<krusta_core::connector::Checkpoint>> {
+        self.0.latest_checkpoint(r).await
+    }
+}
+
+fn suspending_agent(resume_delay: Duration) -> FakeAgent {
+    let mut agent = FakeAgent::new(
+        "support",
+        vec![
+            RunEvent::RunStarted,
+            RunEvent::Suspended {
+                reason: "approve".into(),
+                payload: Value::Null,
+            },
+        ],
+    );
+    agent.resume_script = vec![finished()];
+    agent.resume_delay = resume_delay;
+    agent
+}
+
+async fn all_events(server: &Server, run_id: &RunId) -> Vec<(u64, String)> {
+    let events: Vec<EventEnvelope> = server
+        .state()
+        .runs()
+        .subscribe(run_id, None)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    events
+        .into_iter()
+        .map(|e| {
+            let kind = serde_json::to_value(&e).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (e.seq, kind)
+        })
+        .collect()
+}
+
+/// Cancel right after a run suspends, while the suspended run is still being stored: the
+/// log must end with `run_finished`, and the stored run must be cancelled.
+#[tokio::test]
+async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
+    let store = Arc::new(SlowStore(krusta_core::memory::MemoryStore::default()));
+    let server = Server::builder()
+        .agent(Arc::new(suspending_agent(Duration::ZERO)))
+        .store(store.clone())
+        .build()
+        .unwrap();
+    let state = server.state().clone();
+    let agent = state.agent(&AgentId::try_from("support").unwrap()).unwrap();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    let suspended = state.runs().wait(&id).await.unwrap();
+    assert_eq!(suspended.run.status(), RunStatus::Suspended);
+    let run = state.runs().cancel(&id).await.unwrap();
+    assert_eq!(run.status(), RunStatus::Cancelled);
+    assert_eq!(
+        all_events(&server, &id).await,
+        vec![
+            (0, "run_started".to_owned()),
+            (1, "suspended".to_owned()),
+            (2, "run_finished".to_owned())
+        ]
+    );
+    let stored = krusta_core::connector::RunStore::get_run(store.as_ref(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status(), RunStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn concurrent_resumes_call_the_agent_once() {
+    let agent = Arc::new(suspending_agent(Duration::from_millis(50)));
+    let server = Server::builder().agent(agent.clone()).build().unwrap();
+    let state = server.state().clone();
+    let id = state
+        .runs()
+        .start(
+            agent.clone(),
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    state.runs().wait(&id).await.unwrap();
+    let ok = json!({"approved": true});
+    let (a, b) = tokio::join!(
+        state
+            .runs()
+            .resume(&id, ok.clone(), RequestContext::default()),
+        state.runs().resume(&id, ok, RequestContext::default()),
+    );
+    assert_eq!(agent.resume_calls.load(Ordering::SeqCst), 1);
+    assert!(a.is_ok() != b.is_ok(), "exactly one resume wins");
+    let err = a.err().or(b.err()).unwrap();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    let done = state.runs().wait(&id).await.unwrap();
+    assert_eq!(done.run.status(), RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn cancel_during_resume_wins_and_does_not_hang() {
+    let agent = Arc::new(suspending_agent(Duration::from_millis(50)));
+    let server = Server::builder().agent(agent.clone()).build().unwrap();
+    let state = server.state().clone();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    state.runs().wait(&id).await.unwrap();
+    let resume = state
+        .runs()
+        .resume(&id, json!({"approved": true}), RequestContext::default());
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        state.runs().cancel(&id).await
+    };
+    let (resumed, cancelled) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(resume, cancel)
+    })
+    .await
+    .expect("no hang");
+    assert_eq!(resumed.unwrap_err().code(), ErrorCode::Conflict);
+    assert_eq!(cancelled.unwrap().status(), RunStatus::Cancelled);
+    let events = all_events(&server, &id).await;
+    assert_eq!(events.last().unwrap().1, "run_finished");
+    assert_eq!(events.len(), 3);
+}
+
+#[tokio::test]
+async fn custom_router_fallbacks_require_auth() {
+    let server = Server::builder()
+        .auth(Arc::new(SimpleAuth::new().token(TOKEN, "tester").unwrap()))
+        .routes(Router::new().fallback(|| async { "secret" }))
+        .build()
+        .unwrap();
+    let req = Request::get("/anything").body(Body::empty()).unwrap();
+    assert_eq!(
+        send(&server.router(), req).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

@@ -227,7 +227,8 @@ impl ServerBuilder {
             .fallback(routes::not_found);
         let mut app: Router<ServerState> = Router::new().nest("/v1", api);
         for custom in self.routes {
-            app = try_merge(app, custom.route_layer(auth_layer.clone()))?;
+            // `layer`, not `route_layer`: a fallback of the custom router needs auth too.
+            app = try_merge(app, custom.layer(auth_layer.clone()))?;
         }
         let mut router: Router = app.with_state(state.clone());
         for merged in self.merged {
@@ -254,6 +255,9 @@ impl ServerBuilder {
 }
 
 /// Axum panics when merged routers overlap; turn that into a `conflict` error.
+///
+/// Axum offers no fallible merge, so this catches the panic. Its message still reaches the
+/// panic hook (stderr), and with `panic = "abort"` the process aborts instead.
 fn try_merge<S: Clone + Send + Sync + 'static>(a: Router<S>, b: Router<S>) -> Result<Router<S>> {
     std::panic::catch_unwind(AssertUnwindSafe(|| a.merge(b)))
         .map_err(|_| Error::conflict("custom routes overlap existing routes"))
