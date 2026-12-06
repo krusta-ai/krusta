@@ -231,6 +231,22 @@ pub(crate) fn non_empty(what: &str, value: String) -> Result<String> {
     }
 }
 
+/// `value` without surrounding whitespace, or `invalid_input` naming `what` unless it is
+/// non-empty printable ASCII without spaces, the shape of a key sent in an HTTP header.
+/// The value itself is never put in the error.
+pub(crate) fn header_secret(what: &str, value: String) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        Err(Error::invalid_input(format!(
+            "{what} must be non-empty printable ASCII without spaces"
+        )))
+    } else if trimmed.len() == value.len() {
+        Ok(value)
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
 /// The credential Rig read from the environment variable `var`, checked like an
 /// explicit key: trimmed, and `invalid_input` naming `var` when blank. Rig's
 /// `env::required` accepts an empty value and leaves this check to its callers.
@@ -319,6 +335,19 @@ mod tests {
             env_key("ANTHROPIC_API_KEY", &Secret::from(" k ")).unwrap(),
             Secret::from("k")
         );
+    }
+
+    #[test]
+    fn header_secret_trims_and_refuses_without_echoing() {
+        assert_eq!(header_secret("key", " k-1\n".into()).unwrap(), "k-1");
+        for bad in ["", " \t", "has space", "naïve", "bell\u{7}"] {
+            let err = header_secret("key", bad.into()).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+            assert!(
+                bad.trim().is_empty() || !err.message().contains(bad.trim()),
+                "{err}"
+            );
+        }
     }
 
     #[test]
