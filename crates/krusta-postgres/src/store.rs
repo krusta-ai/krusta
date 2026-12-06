@@ -221,7 +221,7 @@ impl ThreadStore for PostgresStore {
                 .with_source(err)
         })?;
 
-        let mut client = self.pool.get().await.map_err(Error::backend)?;
+        let mut client = self.pool.get().await.map_err(crate::pool_error)?;
         let tx = client.transaction().await.map_err(Error::backend)?;
         // Reserves `count` positions and locks the thread row until commit, so appends to
         // one thread are serialized and positions follow commit order.

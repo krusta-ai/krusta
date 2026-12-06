@@ -72,9 +72,28 @@ const ORDER_DIGITS: usize = 16;
 ///
 /// The manager reconnects automatically and can be cloned to share one connection
 /// between [`RedisCache`], [`RedisStore`] and [`RedisQueue`].
+///
+/// It uses the `redis` crate's defaults: opening a connection times out after 1 second
+/// and each command after 500 milliseconds without a response. A command that runs out of
+/// time fails with a `timeout` error. For other limits, build the manager with
+/// [`ConnectionManager::new_with_config`] and a
+/// [`ConnectionManagerConfig`](redis::aio::ConnectionManagerConfig)
+/// (`set_connection_timeout`, `set_response_timeout`), and pass it to `RedisStore::new`,
+/// `RedisCache::new` or `RedisQueue::new`.
 pub async fn connect(url: &str) -> Result<ConnectionManager> {
     let client = redis::Client::open(url).map_err(Error::backend)?;
-    ConnectionManager::new(client).await.map_err(Error::backend)
+    ConnectionManager::new(client).await.map_err(redis_error)
+}
+
+/// Maps an error from Redis: a command or connection that ran out of time
+/// ([`RedisError::is_timeout`](redis::RedisError::is_timeout)) is [`ErrorCode::Timeout`],
+/// anything else [`ErrorCode::Backend`]. The Redis error is kept as the source.
+fn redis_error(err: redis::RedisError) -> Error {
+    if err.is_timeout() {
+        Error::new(ErrorCode::Timeout, "Redis did not answer in time").with_source(err)
+    } else {
+        Error::backend(err)
+    }
 }
 
 /// Serializes a value before writing it.
@@ -110,4 +129,22 @@ fn corrupt(err: Error) -> Error {
         format!("invalid value stored in redis: {}", err.message()),
     )
     .with_source(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_are_timeout_errors() {
+        let err = redis_error(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        assert_eq!(err.code(), ErrorCode::Timeout);
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[test]
+    fn other_errors_are_backend_errors() {
+        let err = redis_error(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+        assert_eq!(err.code(), ErrorCode::Backend);
+    }
 }
