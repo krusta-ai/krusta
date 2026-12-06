@@ -254,6 +254,27 @@ pub enum ClaimOutcome {
     Finished,
 }
 
+/// The `grace` of [`RunStore::list_lapsed_claims`](crate::connector::RunStore::list_lapsed_claims)
+/// in milliseconds: `invalid_input` beyond [`ClaimTtl::MAX`]. Backends call it before
+/// reading anything.
+///
+/// ```
+/// use std::time::Duration;
+/// use krusta_core::claim::lapse_grace;
+///
+/// assert_eq!(lapse_grace(Duration::from_secs(30))?, 30_000);
+/// assert!(lapse_grace(Duration::from_secs(90_000)).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn lapse_grace(grace: Duration) -> Result<i64> {
+    if grace > ClaimTtl::MAX.0 {
+        return Err(Error::invalid_input(format!(
+            "a lapse grace must be at most 24 h, not {grace:?}"
+        )));
+    }
+    Ok(i64::try_from(grace.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// A named lease held by one worker at a time, such as the leadership of the recovery loop
 /// (RFC 0012). Not tied to a tenant or a run: it coordinates the workers that share a
 /// store.
