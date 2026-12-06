@@ -1,4 +1,4 @@
-# RFC 0004: Dark Factory architecture
+# RFC 0010: Dark Factory architecture
 
 - Status: Proposed
 - Phase: 0 (shape), 1+ (primitives), 6 and after 1.0 (`krusta-factory`)
@@ -943,7 +943,7 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
 | Agent and tools | `ToolSpec` gets an additive `risk: ToolRisk` field (Phase 1 can default it and ignore it). The tool loop should have one place where a call is checked before it runs, so `Policy` and approvals plug in there and suspend the run with `RunEvent::Suspended` instead of failing. Enforce a per-run token limit (`max_tokens`) and stop with `budget_exceeded` once the code exists. |
 | Sandbox (Daytona) | Keep `SandboxSpec` additive: Phase 6 adds optional `resources` (cpu, memory, disk), `network` (allowed hosts) and `auto_stop_ms`. `exec` must keep env, cwd and timeout working, because `SandboxWorkspace` runs `git` and the quality command through it. Make sure a sandbox can `git clone` over HTTPS with a token passed by env, not in the URL. |
 | Store and runs | `RunTarget` is `#[non_exhaustive]`; Phase 4 adds `Workflow`, and the factory runs as a workflow. Keep checkpoints opaque JSON so a whole `FactoryTask` fits in one. |
-| Server | Reserve `/v1/factory/...` and `/v1/approvals/{id}` (decide) in the OpenAPI draft; implement `POST /v1/runs/{id}/resume` with a JSON payload in the shape the approval flow will use. Keep SSE generic over the event type (`RunEvent` now, `FactoryEvent` later). |
+| Server | `POST /v1/runs/{id}/resume` takes `{"payload": <any JSON>}`; the approval flow sends its decision there. Keep the event log and SSE generic over the event type (`RunEvent` now, `FactoryEvent` later). The routes `/v1/factory/...` and `/v1/approvals/{id}` are defined by this RFC but enter `spec/openapi/v1.yaml` only with their implementation, because every route in the spec must be served and contract-tested. |
 | CLI | Reserve the `krusta factory` subcommand name. |
 | Studio | Render unknown event types without failing (they will include factory events) and plan a place for suspended runs waiting for approval. |
 
