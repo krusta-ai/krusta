@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{BoxStream, Stream};
@@ -55,13 +56,22 @@ impl std::fmt::Debug for RunStream {
     }
 }
 
-fn body(response: Response) -> Body {
-    futures_util::stream::unfold(Some(response), |response| async move {
+/// The chunks of `response`. A read that waits longer than `idle` ends the body with a
+/// `timeout` error.
+fn body(response: Response, idle: Duration) -> Body {
+    futures_util::stream::unfold(Some(response), move |response| async move {
         let mut response = response?;
-        match response.chunk().await {
-            Ok(Some(bytes)) => Some((Ok(bytes.to_vec()), Some(response))),
-            Ok(None) => None,
-            Err(err) => Some((Err(network_error(err)), None)),
+        match tokio::time::timeout(idle, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => Some((Ok(bytes.to_vec()), Some(response))),
+            Ok(Ok(None)) => None,
+            Ok(Err(err)) => Some((Err(network_error(err)), None)),
+            Err(elapsed) => Some((
+                Err(
+                    Error::timeout(format!("the event stream sent nothing for {idle:?}"))
+                        .with_source(elapsed),
+                ),
+                None,
+            )),
         }
     })
     .boxed()
@@ -74,11 +84,12 @@ impl RunStream {
         after: Option<u64>,
         response: Response,
     ) -> Self {
+        let body = body(response, client.stream_idle_timeout());
         Self {
             client,
             run_id,
             last_seq: after,
-            body: Some(Mutex::new(body(response))),
+            body: Some(Mutex::new(body)),
             connecting: None,
             parser: SseParser::new(),
             frames: VecDeque::new(),
@@ -182,7 +193,8 @@ impl Stream for RunStream {
                     Poll::Ready(Ok(response)) => {
                         this.connecting = None;
                         this.parser = SseParser::new();
-                        this.body = Some(Mutex::new(body(response)));
+                        let idle = this.client.stream_idle_timeout();
+                        this.body = Some(Mutex::new(body(response, idle)));
                     }
                     Poll::Ready(Err(err)) => {
                         this.connecting = None;
