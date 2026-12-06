@@ -14,11 +14,12 @@
 //! checkpoints on the app's own database connection, in tables that the package migrations
 //! create when the app runs `laravel migrate`.
 //!
-//! Queued runs follow in a later release, as described in RFC 0007.
+//! With the `queue` feature, [`Krusta::dispatch`] runs agents on the app's queue workers.
 //!
 //! # Features
 //!
-//! - `queue` (default): queued runs on the app's queue workers (empty until the job lands).
+//! - `queue` (default): [`Krusta::dispatch`] and the [`RunAgent`] job, for runs on the app's
+//!   queue workers.
 //! - `postgres`, `mysql`, `sqlite`: [`LaravelStore`] and the package migrations. Turn on the
 //!   one that matches the app's own `laravel-rust` database driver feature (MariaDB uses
 //!   `mysql`).
@@ -28,6 +29,8 @@ mod caller;
 mod error;
 mod krusta;
 mod provider;
+#[cfg(feature = "queue")]
+mod queue;
 mod routes;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 mod store;
@@ -37,6 +40,8 @@ pub use caller::{KrustaUser, caller};
 pub use error::to_laravel_error;
 pub use krusta::Krusta;
 pub use provider::KrustaServiceProvider;
+#[cfg(feature = "queue")]
+pub use queue::RunAgent;
 pub use routes::{forward, routes};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub use store::LaravelStore;

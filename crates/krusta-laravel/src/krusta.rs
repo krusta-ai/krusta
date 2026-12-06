@@ -101,17 +101,26 @@ impl Krusta {
         request: CreateRunRequest,
         caller: RequestContext,
     ) -> Result<RunResult> {
+        let runner = self.runner_for(agent, &caller)?;
+        let runs = self.server.state().runs();
+        let run_id = runs.start(runner, request, caller.clone()).await?;
+        runs.wait(&run_id, &caller).await
+    }
+
+    /// The agent `agent` for a run owned by `caller`: `invalid_input` when `caller` has no
+    /// user, `not_found` for an unknown agent.
+    pub(crate) fn runner_for(
+        &self,
+        agent: &AgentId,
+        caller: &RequestContext,
+    ) -> Result<Arc<dyn AgentRunner>> {
         if caller.user_id.is_none() {
             return Err(Error::invalid_input(
                 "a run needs a caller with a user: take it from `krusta_laravel::caller`",
             ));
         }
-        let runner = self
-            .agent(agent)
-            .ok_or_else(|| Error::not_found("agent", agent))?;
-        let runs = self.server.state().runs();
-        let run_id = runs.start(runner, request, caller.clone()).await?;
-        runs.wait(&run_id, &caller).await
+        self.agent(agent)
+            .ok_or_else(|| Error::not_found("agent", agent))
     }
 }
 
@@ -144,5 +153,15 @@ mod tests {
             RequestContext::default(),
         );
         assert_send(&future);
+        #[cfg(feature = "queue")]
+        assert_send(&krusta.dispatch(
+            &agent,
+            CreateRunRequest {
+                messages: Vec::new(),
+                thread_id: None,
+                resource_id: None,
+            },
+            RequestContext::default(),
+        ));
     }
 }
