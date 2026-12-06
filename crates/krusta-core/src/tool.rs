@@ -209,6 +209,39 @@ impl std::fmt::Display for EffectKey {
     }
 }
 
+/// A person's answer about a `non_idempotent` tool call whose worker stopped before it
+/// recorded an outcome ([`RunPause::UncertainEffect`](crate::run::RunPause)): did the
+/// effect happen? Needs the same permission as approving a tool call, and is written to
+/// the audit log.
+///
+/// ```
+/// use krusta_core::tool::UncertainEffectResolution;
+/// use serde_json::json;
+///
+/// let answer: UncertainEffectResolution =
+///     serde_json::from_value(json!({"type": "happened", "output": {"refund_id": "r_1"}}))?;
+/// assert!(matches!(answer, UncertainEffectResolution::Happened { .. }));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UncertainEffectResolution {
+    /// It happened: the call is recorded as completed with this output, which the model
+    /// sees.
+    Happened {
+        /// The call's result, as the tool would have returned it.
+        output: Value,
+    },
+    /// It did not happen: the call runs again with the same effect key.
+    NotHappened,
+    /// Fail the run with `tool`.
+    FailRun,
+    /// An answer added by a newer version. Rejected with `invalid_input`.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Information about the call, passed to every tool.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -574,6 +607,30 @@ mod tests {
         assert!(effect.is_non_idempotent());
         assert!(!ToolEffect::Idempotent.is_non_idempotent());
         assert!(!ToolEffect::ReadOnly.is_non_idempotent());
+    }
+
+    #[test]
+    fn uncertain_effect_resolutions_round_trip() {
+        for answer in [
+            UncertainEffectResolution::Happened {
+                output: json!({"id": 1}),
+            },
+            UncertainEffectResolution::NotHappened,
+            UncertainEffectResolution::FailRun,
+        ] {
+            let value = serde_json::to_value(&answer).unwrap();
+            assert_eq!(
+                serde_json::from_value::<UncertainEffectResolution>(value).unwrap(),
+                answer
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(UncertainEffectResolution::NotHappened).unwrap(),
+            json!({"type": "not_happened"})
+        );
+        let newer: UncertainEffectResolution =
+            serde_json::from_value(json!({"type": "partially"})).unwrap();
+        assert_eq!(newer, UncertainEffectResolution::Unknown);
     }
 
     #[tokio::test]

@@ -673,8 +673,8 @@ pub enum SecretOwner {
 /// A secret's name in its owner, validated like `ToolName`.
 pub struct SecretName(String);
 
-/// Built by `FlowLimit::builder`; `build()` fails with `invalid_input` for a zero or for a
-/// number above 2^53 - 1 (rule 32). Deserialization runs the same checks
+/// Built by `FlowLimit::builder`; `build()` fails with `invalid_input` for a zero, for a
+/// number above 2^53 - 1, or for no limit at all (rule 32). Deserialization runs the same checks
 /// (`#[serde(try_from = ...)]`). The setter of a tenant's limits fails with `invalid_input`
 /// when a limit names a `ProviderKey` whose owner is not the app, that tenant or one of its
 /// projects.
