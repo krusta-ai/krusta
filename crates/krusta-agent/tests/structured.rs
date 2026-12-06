@@ -730,3 +730,64 @@ async fn the_final_answer_on_the_last_allowed_step_finishes() {
     assert_eq!(result.value.city, "Recife");
     assert_eq!(result.output.stop, krusta_agent::StopReason::Finished);
 }
+
+#[tokio::test]
+async fn a_non_object_output_schema_is_wrapped_and_the_answer_unwrapped() {
+    let model = ScriptedModel::new([text(r#"{"value": [1, 2]}"#), text("[3]")]);
+
+    let result = agent(&model)
+        .generate_as::<Vec<i64>>("Numbers?", GenerateOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(result.value, [1, 2]);
+    assert_eq!(
+        result.output.text, r#"{"value": [1, 2]}"#,
+        "the model's text"
+    );
+    let schema = model.requests()[0].output_schema.clone().unwrap();
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], json!(["value"]));
+    assert_eq!(schema["properties"]["value"]["type"], "array");
+
+    let bare = agent(&model)
+        .generate_as::<Vec<i64>>("Numbers?", GenerateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(bare.value, [3], "a bare answer is used as it is");
+}
+
+#[tokio::test]
+async fn instructions_are_never_wrapped() {
+    let model = ScriptedModel::rejecting_output_schema([text(r#"{"value": [1]}"#), text("[1]")]);
+
+    let result = agent(&model)
+        .generate_as::<Vec<i64>>("Numbers?", GenerateOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(result.value, [1]);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3, "rejected, fallback, correction");
+    let system = requests[1].system.clone().unwrap();
+    assert!(!system.contains("\"value\""), "{system}");
+    assert!(requests[1].output_schema.is_none());
+}
+
+#[tokio::test]
+async fn a_structuring_model_gets_a_wrapped_schema_too() {
+    let main = ScriptedModel::new([text("One and two.")]);
+    let structurer = ScriptedModel::new([text(r#"{"value": [1, 2]}"#)]);
+
+    let result = agent(&main)
+        .generate_as::<Vec<i64>>(
+            "Numbers?",
+            GenerateOptions::default().with_structuring_model(structuring(&structurer)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value, [1, 2]);
+    let schema = structurer.requests()[0].output_schema.clone().unwrap();
+    assert_eq!(schema["properties"]["value"]["type"], "array");
+}

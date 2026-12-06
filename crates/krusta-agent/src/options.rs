@@ -64,6 +64,11 @@ pub enum SchemaInjection {
     #[default]
     Auto,
     /// Always `ModelRequest::output_schema`; an `unsupported` answer fails the run.
+    ///
+    /// In this mode and in `Auto`, a schema whose root is not an object (`Vec<T>`, a
+    /// number, an enum, an `Option`) is sent wrapped as `{ "value": ... }`, since strict
+    /// providers require an object root, and an answer `{ "value": x }` is parsed as `x`
+    /// (a bare `x` is accepted too).
     Native,
     /// Instructions with the schema appended to the system instructions, no
     /// `output_schema`.

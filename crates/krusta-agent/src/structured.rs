@@ -258,6 +258,7 @@ pub(crate) async fn structure<T: DeserializeOwned>(
     let mut usage = Usage::default();
     loop {
         let mut inline = schema.apply(Some(&system), &mut request);
+        sink.start_request(Some(&schema));
         let mut response = call(structurer, &request).await;
         if let Err(err) = &response
             && err.code() == ErrorCode::Unsupported
@@ -266,6 +267,7 @@ pub(crate) async fn structure<T: DeserializeOwned>(
             SchemaPrompt::restore(&mut request, inline);
             inline = schema.apply(Some(&system), &mut request);
             sink.resent().await;
+            sink.start_request(Some(&schema));
             response = call(structurer, &request).await;
         }
         SchemaPrompt::restore(&mut request, inline);
@@ -278,7 +280,7 @@ pub(crate) async fn structure<T: DeserializeOwned>(
         .await;
         let text = schema
             .final_answer(&response.message)
-            .unwrap_or_else(|| response.message.text());
+            .unwrap_or_else(|| schema.unwrap_answer(response.message.text()));
         match parse::<T>(&text) {
             Ok(value) => {
                 return Ok(Attempt {
