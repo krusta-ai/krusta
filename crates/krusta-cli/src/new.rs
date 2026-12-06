@@ -290,6 +290,39 @@ mod tests {
         }
     }
 
+    /// The templates are the first code users copy, so they follow AGENTS.md rule 13: the
+    /// project files are read in the sync `fn load` before the runtime starts, never in code
+    /// that async code calls; and a cleanup error after serving must not hide the serve
+    /// error.
+    ///
+    /// A heuristic text scan, not a proof: it complements the ignored tests that compile
+    /// the generated projects.
+    #[test]
+    fn templates_keep_blocking_calls_out_of_async_fn() {
+        let body = |code: &'static str, signature: &str| {
+            let start = code.find(signature).unwrap();
+            let end = start + code[start..].find("\n}\n").unwrap();
+            start..end
+        };
+        for template in Template::ALL {
+            let name = template.name();
+            let code = variant(template).main_rs;
+            let load = body(code, "\nfn load(");
+            assert!(code[load.clone()].contains("AppConfig::load"), "{name}");
+            let outside_load = format!("{}{}", &code[..load.start], &code[load.end..]);
+            for blocking in ["AppConfig::load", "read_instructions", "fs::"] {
+                assert!(!outside_load.contains(blocking), "{name}: {blocking}");
+            }
+            let run = &code[body(code, "async fn run(")];
+            if let Some(served) = run.find("let served") {
+                assert!(
+                    !run[served..].contains("?;"),
+                    "{name}: a cleanup error hides the serve error"
+                );
+            }
+        }
+    }
+
     #[test]
     fn toml_strings_are_escaped() {
         assert_eq!(toml_string(r#"C:\a "b""#).unwrap(), r#""C:\\a \"b\"""#);
