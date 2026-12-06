@@ -82,11 +82,12 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath
 /// A segment that does not decode (for example invalid UTF-8) is the caller's fault; a
 /// missing parameter is a routing bug and stays `internal`.
 fn path_rejection(rejection: &PathRejection) -> ApiError {
-    match rejection {
-        PathRejection::FailedToDeserializePathParams(_) => {
-            ApiError(Error::invalid_input(rejection.body_text()))
-        }
-        _ => ApiError(Error::new(ErrorCode::Internal, rejection.body_text())),
+    // Axum answers 4xx for segments the client sent wrong and 5xx for routing bugs (a
+    // missing or mistyped parameter), so its status decides the code.
+    if rejection.status().is_client_error() {
+        ApiError(Error::invalid_input(rejection.body_text()))
+    } else {
+        ApiError(Error::new(ErrorCode::Internal, rejection.body_text()))
     }
 }
 
