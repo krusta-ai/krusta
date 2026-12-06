@@ -151,6 +151,7 @@ fn temp_file(prefix: &str) -> std::path::PathBuf {
 }
 
 /// The process id a server child wrote to `pid_file`, once it is there.
+#[cfg(target_os = "linux")]
 async fn child_pid(pid_file: &std::path::Path) -> u32 {
     assert!(
         eventually(|| std::fs::read_to_string(pid_file).is_ok_and(|s| s.ends_with('\n'))).await,
@@ -162,6 +163,8 @@ async fn child_pid(pid_file: &std::path::Path) -> u32 {
 }
 
 /// Whether process `pid` still runs: it exists and is not a zombie waiting to be reaped.
+/// Reads `/proc`, so the checks that use it run on Linux only.
+#[cfg(target_os = "linux")]
 fn running(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -173,6 +176,7 @@ fn running(pid: u32) -> bool {
     !matches!(state, Some('Z' | 'X') | None)
 }
 
+#[cfg(target_os = "linux")]
 async fn connect_timeout_stops_the_child() {
     let pid_file = temp_file("pid");
     let err = server("silent")
@@ -190,6 +194,7 @@ async fn connect_timeout_stops_the_child() {
     );
 }
 
+#[cfg(target_os = "linux")]
 async fn dropping_the_client_stops_the_child() {
     let pid_file = temp_file("pid");
     let client = server("calc")
@@ -387,16 +392,27 @@ fn main() {
         .await;
         run("refresh_and_close", refresh_and_close()).await;
         run("missing_program_is_backend", missing_program_is_backend()).await;
-        run(
+        #[cfg(target_os = "linux")]
+        {
+            run(
+                "connect_timeout_stops_the_child",
+                connect_timeout_stops_the_child(),
+            )
+            .await;
+            run(
+                "dropping_the_client_stops_the_child",
+                dropping_the_client_stops_the_child(),
+            )
+            .await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        for name in [
             "connect_timeout_stops_the_child",
-            connect_timeout_stops_the_child(),
-        )
-        .await;
-        run(
             "dropping_the_client_stops_the_child",
-            dropping_the_client_stops_the_child(),
-        )
-        .await;
+        ] {
+            // They read `/proc` to see whether the child still runs.
+            println!("test {name} ... ignored (Linux only)");
+        }
         run(
             "invalid_prefix_is_invalid_input",
             invalid_prefix_is_invalid_input(),
