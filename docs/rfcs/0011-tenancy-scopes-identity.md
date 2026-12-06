@@ -284,8 +284,7 @@ pub struct Run {
     pub owner: Option<Principal>,                // was Option<Owner>
 }
 
-/// A stored resource. Replaces "the owner of a resource is the owner of its newest
-/// thread".
+/// A stored resource, keyed by `(tenant, owner, id)` (RFC 0006, "Resources").
 pub struct Resource {
     pub tenant_id: TenantId,
     pub id: ResourceId,
