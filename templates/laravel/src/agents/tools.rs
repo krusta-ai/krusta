@@ -22,8 +22,9 @@ const MAX_FEEDBACK: usize = 2_000;
 // The doc comment below is the tool's description for the model, so notes for developers go
 // here: this writes the feedback to the app's log (send it to your inbox or tracker instead),
 // tagged with the signed-in user and the conversation's resource, `users.krusta_resource`. A
-// resource id is scoped by its owner, so log both: the resource alone does not say who wrote. `assistant` asks the user
-// to approve every call, because the words leave the conversation.
+// resource id is scoped by its owner, so log both: the resource alone does not say who
+// wrote. `assistant` asks the user to approve every call, because the words leave the
+// conversation.
 
 /// Sends the user's feedback about this app to the team that runs it. Use it only when the
 /// user asks to send feedback.
