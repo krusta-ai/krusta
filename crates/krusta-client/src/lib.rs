@@ -11,7 +11,7 @@
 //! use krusta_core::id::AgentId;
 //!
 //! # async fn run() -> krusta_core::Result<()> {
-//! let client = Client::new("http://localhost:4111")?.with_token("change-me");
+//! let client = Client::new("http://localhost:4111")?.with_token("change-me")?;
 //! let agent = AgentId::try_from("assistant")?;
 //! let request = CreateRunRequest {
 //!     messages: vec![InputMessage::user("Olá")],
@@ -56,7 +56,7 @@ use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
-use reqwest::header::{ACCEPT, HeaderMap};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -174,7 +174,8 @@ impl ReconnectPolicy {
 pub struct Client {
     base: Url,
     http: reqwest::Client,
-    token: Option<String>,
+    /// The `Authorization` header value, built once by [`Client::with_token`].
+    authorization: Option<HeaderValue>,
     reconnect: ReconnectPolicy,
     request_timeout: Duration,
     run_timeout: Duration,
@@ -187,7 +188,7 @@ impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
             .field("base", &self.base.as_str())
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token", &self.authorization.as_ref().map(|_| "<redacted>"))
             .field("reconnect", &self.reconnect)
             .field("request_timeout", &self.request_timeout)
             .field("run_timeout", &self.run_timeout)
@@ -239,7 +240,7 @@ impl Client {
         Ok(Self {
             base,
             http,
-            token: None,
+            authorization: None,
             reconnect: ReconnectPolicy::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             run_timeout: DEFAULT_RUN_TIMEOUT,
@@ -250,10 +251,29 @@ impl Client {
     }
 
     /// Sends `token` as a bearer token on every request.
-    #[must_use]
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = Some(token.into());
-        self
+    ///
+    /// The same rule as the server's tokens: surrounding whitespace is trimmed (a trailing
+    /// newline left from reading a file), and the rest must be non-empty visible ASCII
+    /// without spaces, or this fails with `invalid_input`.
+    ///
+    /// ```
+    /// let client = krusta_client::Client::new("http://localhost:4111")?;
+    /// let client = client.with_token("change-me\n")?;
+    /// assert!(client.with_token("change\nme").is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_token(mut self, token: &str) -> Result<Self> {
+        let token = token.trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::invalid_input(
+                "the token must be non-empty visible ASCII",
+            ));
+        }
+        let mut value = HeaderValue::try_from(format!("Bearer {token}"))
+            .map_err(|err| Error::invalid_input("invalid token").with_source(err))?;
+        value.set_sensitive(true);
+        self.authorization = Some(value);
+        Ok(self)
     }
 
     /// Uses `http` for requests, for example one with a proxy.
@@ -375,8 +395,8 @@ impl Client {
     fn untimed_request(&self, method: Method, path: &str) -> RequestBuilder {
         let url = format!("{}{path}", self.base.as_str().trim_end_matches('/'));
         let builder = self.http.request(method, url);
-        match &self.token {
-            Some(token) => builder.bearer_auth(token),
+        match &self.authorization {
+            Some(value) => builder.header(AUTHORIZATION, value.clone()),
             None => builder,
         }
     }
@@ -776,8 +796,22 @@ mod tests {
     fn debug_hides_the_token() {
         let client = Client::new("http://localhost")
             .unwrap()
-            .with_token("s3cret");
+            .with_token("s3cret")
+            .unwrap();
         assert!(!format!("{client:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn invalid_tokens_are_invalid_input() {
+        let client = Client::new("http://localhost").unwrap();
+        for token in ["", " \n", "a\nb", "a b", "señha"] {
+            let err = client.clone().with_token(token).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{token:?}");
+        }
+        let trimmed = client.with_token(" s3cret\n").unwrap();
+        let request = trimmed.request(Method::GET, "/v1/agents").build().unwrap();
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer s3cret");
+        assert!(request.headers()[AUTHORIZATION].is_sensitive());
     }
 
     #[test]
