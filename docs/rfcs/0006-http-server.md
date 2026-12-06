@@ -300,7 +300,7 @@ on any worker without repeating a finished effect. What changes for the server:
   |---|---|---|
   | `tool_approval` | `ToolApprovalResponse` (RFC 0004) | Unchanged; entries may carry edited `arguments` (Phase 4; `unsupported` before, RFC 0004) |
   | `rate_limited` | None | `409 conflict`: the run wakes up by itself at `until` |
-  | `budget_exceeded` | A new `Budget` (RFC 0010 `RaiseBudget`) | Or cancel; may fail with `budget_exceeded` after a timeout |
+  | `budget_exceeded` | `{ budget, note }`, as RFC 0010 `RaiseBudget` | A raise that breaks RFC 0010's rules is `invalid_input`; needs the permission to approve; or cancel; may fail with `budget_exceeded` after a timeout |
   | `uncertain_effect` | `UncertainEffectResolution` | Needs the permission to approve tool calls (RFC 0011 `Action::Approve`); written to the audit log |
 
   A payload that does not parse as the type of the run's `reason` is `invalid_input` and
