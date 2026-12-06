@@ -397,14 +397,14 @@ static TERM_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 
 extern "C" {
     fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn _exit(status: i32) -> !;
 }
 
 extern "C" fn on_sigterm(_: i32) {
     let fd = TERM_FD.load(std::sync::atomic::Ordering::SeqCst);
     unsafe {
-        write(fd, b"term\n".as_ptr(), 5);
+        write(fd, b"term\n".as_ptr().cast(), 5);
         _exit(0);
     }
 }
