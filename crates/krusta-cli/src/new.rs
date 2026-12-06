@@ -1,0 +1,255 @@
+//! `krusta new`: a project from an embedded template.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use krusta_core::app::{AppConfig, ProjectPath};
+use krusta_core::{Error, Result};
+
+use crate::args::{KrustaSource, NewArgs, Template};
+
+/// Git repository used when no `--krusta-path` is given.
+const KRUSTA_GIT: &str = "https://github.com/krusta-ai/krusta";
+
+/// Files every template shares: (path in the project, contents).
+const COMMON: [(&str, &str); 4] = [
+    (
+        "Cargo.toml",
+        include_str!("../templates/common/Cargo.toml.tmpl"),
+    ),
+    (
+        "krusta.json",
+        include_str!("../templates/common/krusta.json.tmpl"),
+    ),
+    (
+        "README.md",
+        include_str!("../templates/common/README.md.tmpl"),
+    ),
+    (".gitignore", include_str!("../templates/common/gitignore")),
+];
+
+/// What makes a template different: its code, its instructions, its features.
+struct Variant {
+    main_rs: &'static str,
+    instructions: &'static str,
+    features: &'static [&'static str],
+    description: &'static str,
+}
+
+fn variant(template: Template) -> Variant {
+    match template {
+        Template::Basic => Variant {
+            main_rs: include_str!("../templates/basic/main.rs.tmpl"),
+            instructions: include_str!("../templates/basic/assistant.md"),
+            features: &["server", "studio", "rig"],
+            description: "A helpful assistant.",
+        },
+        Template::Mcp => Variant {
+            main_rs: include_str!("../templates/mcp/main.rs.tmpl"),
+            instructions: include_str!("../templates/mcp/assistant.md"),
+            features: &["server", "studio", "rig", "mcp"],
+            description: "An assistant with the tools of an MCP server.",
+        },
+        Template::Daytona => Variant {
+            main_rs: include_str!("../templates/daytona/main.rs.tmpl"),
+            instructions: include_str!("../templates/daytona/assistant.md"),
+            features: &["server", "studio", "rig", "daytona", "sandbox"],
+            description: "An assistant that runs code in a Daytona sandbox.",
+        },
+    }
+}
+
+/// Runs `krusta new` in `cwd` and returns the project directory.
+pub(crate) fn run(args: &NewArgs, cwd: &Path) -> Result<PathBuf> {
+    let files = render_files(args)?;
+    let dir = cwd.join(args.name.as_str());
+    // `create_dir` (not `_all`) fails if the directory exists: never write into someone's
+    // existing directory.
+    fs::create_dir(&dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::conflict(format!("{} already exists", dir.display()))
+        } else {
+            crate::io_error("cannot create the project directory")(err)
+        }
+    })?;
+    let written = files
+        .iter()
+        .try_for_each(|(path, contents)| write_file(&dir, path, contents));
+    if let Err(err) = written {
+        // We created the directory a moment ago and it holds only our files.
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    Ok(dir)
+}
+
+/// Every file of the project, rendered. Checks the result before anything is written: the
+/// generated `krusta.json` must load.
+fn render_files(args: &NewArgs) -> Result<Vec<(ProjectPath, String)>> {
+    let variant = variant(args.template);
+    let source = krusta_source(&args.krusta)?;
+    let features = variant
+        .features
+        .iter()
+        .map(|feature| format!("\"{feature}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let vars = [
+        ("name", args.name.as_str()),
+        ("template", args.template.name()),
+        ("description", variant.description),
+        ("krusta_source", source.as_str()),
+        ("krusta_features", features.as_str()),
+    ];
+    let mut files = COMMON
+        .iter()
+        .map(|(path, text)| Ok((ProjectPath::try_from(*path)?, render(text, &vars))))
+        .collect::<Result<Vec<_>>>()?;
+    files.push((
+        ProjectPath::try_from("src/main.rs")?,
+        render(variant.main_rs, &vars),
+    ));
+    files.push((
+        ProjectPath::try_from("agents/assistant.md")?,
+        variant.instructions.to_owned(),
+    ));
+    let config = files
+        .iter()
+        .find(|(path, _)| path.as_str() == "krusta.json")
+        .map(|(_, text)| AppConfig::from_json(text))
+        .transpose()?;
+    if config.is_none_or(|config| config.name != args.name) {
+        return Err(Error::new(
+            krusta_core::ErrorCode::Internal,
+            "the template produced an invalid krusta.json",
+        ));
+    }
+    Ok(files)
+}
+
+/// Replaces every `{{key}}` with its value.
+fn render(text: &str, vars: &[(&str, &str)]) -> String {
+    vars.iter().fold(text.to_owned(), |text, (key, value)| {
+        text.replace(&format!("{{{{{key}}}}}"), value)
+    })
+}
+
+/// The `krusta` dependency, as TOML key-value pairs inside an inline table.
+fn krusta_source(source: &KrustaSource) -> Result<String> {
+    match source {
+        KrustaSource::Git => Ok(format!("git = \"{KRUSTA_GIT}\"")),
+        KrustaSource::Path(path) => {
+            let path = path.canonicalize().map_err(|err| {
+                Error::invalid_input(format!("--krusta-path {}: {err}", path.display()))
+            })?;
+            let crate_dir = [path.join("crates").join("krusta"), path.clone()]
+                .into_iter()
+                .find(|dir| is_krusta_crate(dir))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "--krusta-path {} is not a Krusta checkout (no crates/krusta)",
+                        path.display()
+                    ))
+                })?;
+            let text = crate_dir
+                .to_str()
+                .ok_or_else(|| Error::invalid_input("--krusta-path must be valid UTF-8"))?;
+            Ok(format!("path = {}", toml_string(text)?))
+        }
+    }
+}
+
+fn is_krusta_crate(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|manifest| {
+        manifest
+            .lines()
+            .any(|line| line.trim() == "name = \"krusta\"")
+    })
+}
+
+/// A TOML basic string. Control characters are refused rather than escaped: no real path
+/// needs them.
+fn toml_string(text: &str) -> Result<String> {
+    if text.chars().any(char::is_control) {
+        return Err(Error::invalid_input("path contains control characters"));
+    }
+    Ok(format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+fn write_file(dir: &Path, path: &ProjectPath, contents: &str) -> Result<()> {
+    let dest = path.resolve(dir);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(crate::io_error("cannot create a project directory"))?;
+    }
+    fs::write(&dest, contents).map_err(crate::io_error("cannot write a project file"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::app::AppName;
+
+    fn args(template: Template) -> NewArgs {
+        NewArgs {
+            name: AppName::try_from("demo").unwrap(),
+            template,
+            krusta: KrustaSource::Git,
+        }
+    }
+
+    #[test]
+    fn every_template_renders_completely() {
+        for template in Template::ALL {
+            let files = render_files(&args(template)).unwrap();
+            for (path, text) in &files {
+                assert!(
+                    !text.contains("{{"),
+                    "{} of {}: {text}",
+                    path,
+                    template.name()
+                );
+            }
+            let cargo = &files
+                .iter()
+                .find(|(p, _)| p.as_str() == "Cargo.toml")
+                .unwrap()
+                .1;
+            assert!(cargo.contains("name = \"demo\""));
+            assert!(cargo.contains(&format!("git = \"{KRUSTA_GIT}\"")));
+            let paths: Vec<_> = files.iter().map(|(p, _)| p.as_str()).collect();
+            for expected in [
+                "src/main.rs",
+                "agents/assistant.md",
+                "krusta.json",
+                ".gitignore",
+            ] {
+                assert!(paths.contains(&expected), "{expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn toml_strings_are_escaped() {
+        assert_eq!(toml_string(r#"C:\a "b""#).unwrap(), r#""C:\\a \"b\"""#);
+        assert!(toml_string("a\nb").is_err());
+    }
+
+    #[test]
+    fn refuses_an_existing_directory_and_leaves_it_alone() {
+        let cwd =
+            std::env::temp_dir().join(format!("krusta-new-{}", krusta_core::id::RunId::generate()));
+        fs::create_dir_all(cwd.join("demo")).unwrap();
+        fs::write(cwd.join("demo").join("mine.txt"), "keep").unwrap();
+        let err = run(&args(Template::Basic), &cwd).unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::Conflict);
+        assert_eq!(fs::read_dir(cwd.join("demo")).unwrap().count(), 1);
+
+        fs::remove_dir_all(cwd.join("demo")).unwrap();
+        let dir = run(&args(Template::Basic), &cwd).unwrap();
+        AppConfig::load(&dir).unwrap();
+        fs::remove_dir_all(cwd).unwrap();
+    }
+}

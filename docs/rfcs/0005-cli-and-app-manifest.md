@@ -163,16 +163,35 @@ The subcommand name `factory` is reserved for future use.
 binary, `krusta.json`, the instructions files and `krusta-manifest.json`. Every listed
 instructions file must exist, or the build fails.
 
-Templates (`basic`, `mcp`, `daytona`) are embedded in the binary with `include_str!`.
-`--krusta-path` makes the generated `Cargo.toml` depend on a local checkout (used by tests
-and by contributors); the default is the published crate.
+`krusta new <name>` creates `./<name>` (it refuses an existing directory) from a template
+embedded in the binary with `include_str!`:
+
+| Template | Adds | Features of `krusta` |
+|---|---|---|
+| `basic` | agents from `krusta.json`, served with Studio in dev | `server`, `studio`, `rig` |
+| `mcp` | the tools of an MCP server (the filesystem server on `data/`, through `npx`) | + `mcp` |
+| `daytona` | code execution and file tools in a Daytona sandbox per thread | + `daytona`, `sandbox` |
+
+Every template builds each agent from `krusta.json` with `providers::from_env(&model)` and
+the instructions file, so model and instructions change without recompiling. Outside
+`krusta dev` the generated app refuses to start unless `KRUSTA_API_KEY` is set, so a
+deployed app never serves an open API by accident. `--krusta-path` makes the generated
+`Cargo.toml` depend on a local checkout (used by tests and by contributors); the default is
+the Git repository until the crate is published.
 
 ### Dev-loop budget
 
-Measured on the `basic` template and reported in the CLI PR: cold `cargo build`,
-incremental rebuild after a one-line change in `main.rs`, and restart after an
-instructions change. The target for the last one is under one second until `/v1/health`
-answers.
+Measured on the `basic` template (server, Studio and model providers) on a 4-core Linux
+machine; the `templates` CI job prints the same timings on every run:
+
+| Step | Time |
+|---|---|
+| Cold `krusta dev` (all dependencies compiled, then `/v1/health` answers) | ~53 s |
+| Instructions or `krusta.json` changed, until the restarted app answers | ~0.5 s |
+| One-line change in `src/main.rs`, incremental rebuild and restart | ~1.4 s |
+
+The target for the instructions restart was under one second. Most of the 0.5 s is the
+300 ms poll interval and the 100 ms debounce; the restart itself takes about 100 ms.
 
 ## Alternatives considered
 

@@ -1,0 +1,56 @@
+//! {{name}}: agents from krusta.json, served over the Krusta HTTP API v1.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use krusta::app::{AgentConfig, AppConfig, RunMode};
+use krusta::models::providers;
+use krusta::prelude::*;
+use krusta::server::{Server, ServerBuilder, SimpleAuth};
+
+#[tokio::main]
+async fn main() -> krusta::Result<()> {
+    let dir = AppConfig::project_dir_from_env()?;
+    let config = AppConfig::load(&dir)?;
+
+    let mut server = Server::builder();
+    for agent in &config.agents {
+        server = server.agent(Arc::new(build_agent(agent, &dir)?));
+    }
+    secure(server)?.build()?.serve_from_env().await
+}
+
+/// One agent: model and instructions come from krusta.json, so changing them needs no
+/// recompilation. Add tools here with `.tool(...)`.
+fn build_agent(config: &AgentConfig, dir: &Path) -> krusta::Result<Agent> {
+    let model = config.model.as_ref().ok_or_else(|| {
+        Error::invalid_input(format!("agent {} has no model in krusta.json", config.id))
+    })?;
+    let mut agent = Agent::builder(config.id.as_str());
+    if let Some(description) = &config.description {
+        agent = agent.description(description);
+    }
+    agent
+        .model(providers::from_env(model)?)
+        .instructions(config.read_instructions(dir)?.unwrap_or_default())
+        .build()
+}
+
+/// `krusta dev` serves Studio and needs no key. Anywhere else the API requires
+/// `KRUSTA_API_KEY`, and the app refuses to start without it.
+fn secure(server: ServerBuilder) -> krusta::Result<ServerBuilder> {
+    let mode = RunMode::from_env();
+    let server = match SimpleAuth::from_env()? {
+        Some(auth) => server.auth(Arc::new(auth)),
+        None if mode == RunMode::Dev => server,
+        None => {
+            return Err(Error::invalid_input(
+                "set KRUSTA_API_KEY: the API needs a key outside `krusta dev`",
+            ));
+        }
+    };
+    Ok(match mode {
+        RunMode::Dev => server.merge(krusta::studio::router()),
+        RunMode::Production => server,
+    })
+}

@@ -1,0 +1,18 @@
+# {{name}}
+
+A [Krusta](https://krusta.ai) app, created with `krusta new --template {{template}}`.
+
+```sh
+export ANTHROPIC_API_KEY=...   # or change the model in krusta.json
+krusta dev                     # http://127.0.0.1:4111/studio
+```
+
+- `krusta.json` lists the agents: id, model and instructions file. Changes to it and to
+  `agents/*.md` restart the app without recompiling.
+- `src/main.rs` builds the agents and serves them over the HTTP API v1.
+- `krusta build` writes a release bundle to `target/krusta/bundle`.
+
+In production (`krusta build`, then run the binary) the app refuses to start unless
+`KRUSTA_API_KEY` is set: every API call must send it as `Authorization: Bearer <key>`.
+
+Needs Rust 1.97.1 or later (the model providers come from `rig-core`).
