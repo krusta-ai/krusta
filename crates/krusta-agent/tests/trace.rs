@@ -308,13 +308,7 @@ async fn dropping_the_stream_exports_open_spans_as_cancelled() {
     assert_eq!(recorder.batches().len(), 0, "nothing exported mid-run");
 
     drop(stream);
-    // The export runs on a task spawned from `Drop`.
-    for _ in 0..200 {
-        if !recorder.batches().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_export(&recorder).await;
 
     let spans = recorder.single();
     assert_eq!(spans.len(), 2, "root and the chat in flight");
@@ -341,17 +335,125 @@ async fn export_errors_do_not_fail_the_run() {
     assert_eq!(output.text, "ok");
 }
 
-#[tokio::test]
-async fn without_an_exporter_nothing_is_traced() {
-    // The same recorder is reachable, but not given to the agent: no run reaches it.
-    let recorder = Arc::new(Recorder::default());
-    let model = ScriptedModel::new([text("ok")]);
-    let agent = Agent::builder("support").model_arc(model).build().unwrap();
+#[test]
+fn without_an_exporter_the_agent_reports_no_tracing() {
+    let agent = Agent::builder("support")
+        .model_arc(ScriptedModel::new([text("ok")]))
+        .build()
+        .unwrap();
     assert!(format!("{agent:?}").contains("traces: false"));
+}
 
-    agent
+/// Waits for the batch exported by a task spawned from `Drop`.
+async fn wait_for_export(recorder: &Recorder) {
+    for _ in 0..200 {
+        if !recorder.batches().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn spans_never_carry_an_invalid_structured_answer() {
+    const MARKER: &str = "MODEL-OUTPUT-MARKER-7f3a";
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text(&format!("not json {MARKER}"))]);
+    let agent = traced(model, &recorder).build().unwrap();
+    let mut options = GenerateOptions::default();
+    options.structured_retries = 0;
+
+    let err = agent
+        .generate_as::<Point>("Point?", options)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.message().contains(MARKER), "the caller still gets it");
+
+    let spans = recorder.single();
+    let root_status = &root(&spans).status;
+    assert!(
+        matches!(root_status, SpanStatus::Error { message }
+            if message.starts_with("the model's answer does not match the output schema")),
+        "{root_status:?}"
+    );
+    let all = serde_json::to_string(&spans).unwrap();
+    assert!(!all.contains(MARKER), "{all}");
+}
+
+#[tokio::test]
+async fn model_backend_errors_are_redacted_on_chat_and_root_spans() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([Err(Error::backend("postgres://admin:secret@db"))]);
+    let agent = traced(model, &recorder).build().unwrap();
+
+    let err = agent
         .generate("Hi", GenerateOptions::default())
         .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+
+    let spans = recorder.single();
+    assert_eq!(root(&spans).status, error("backend error"));
+    assert_eq!(
+        named(&spans, "chat scripted")[0].status,
+        error("backend error")
+    );
+    assert!(!serde_json::to_string(&spans).unwrap().contains("secret"));
+}
+
+#[test]
+fn dropping_an_unpolled_stream_outside_a_runtime_does_not_panic() {
+    let recorder = Arc::new(Recorder::default());
+    let agent = traced(ScriptedModel::new([text("ok")]), &recorder)
+        .build()
         .unwrap();
-    assert_eq!(recorder.batches().len(), 0);
+
+    drop(agent.stream("Hi", GenerateOptions::default()));
+
+    assert_eq!(recorder.batches().len(), 0, "no runtime: spans are dropped");
+}
+
+#[tokio::test]
+async fn dropping_an_unpolled_stream_exports_a_cancelled_root() {
+    let recorder = Arc::new(Recorder::default());
+    let agent = traced(ScriptedModel::new([text("ok")]), &recorder)
+        .build()
+        .unwrap();
+
+    drop(agent.stream("Hi", GenerateOptions::default()));
+    wait_for_export(&recorder).await;
+
+    let spans = recorder.single();
+    assert_eq!(spans.len(), 1, "only the root");
+    assert_eq!(root(&spans).status, error("cancelled"));
+}
+
+#[tokio::test]
+async fn a_dropped_generate_future_exports_cancelled_spans() {
+    let recorder = Arc::new(Recorder::default());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let agent = Agent::builder("support")
+        .model(Hanging {
+            dropped: Arc::clone(&dropped),
+        })
+        .traces(Arc::clone(&recorder) as Arc<dyn TraceExporter>)
+        .build()
+        .unwrap();
+
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        agent.generate("Hi", GenerateOptions::default()),
+    )
+    .await;
+    assert!(timed_out.is_err(), "the model hangs");
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    wait_for_export(&recorder).await;
+
+    let spans = recorder.single();
+    assert_eq!(spans.len(), 2, "root and the chat in flight");
+    for span in &spans {
+        assert_eq!(span.status, error("cancelled"), "{}", span.name);
+    }
+    assert_eq!(named(&spans, "chat hanging").len(), 1);
 }

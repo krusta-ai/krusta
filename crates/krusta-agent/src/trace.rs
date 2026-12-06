@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use krusta_core::Error;
 use krusta_core::connector::{ModelInfo, TraceExporter};
 use krusta_core::id::{AgentId, ToolCallId, ToolName};
 use krusta_core::run::{Run, Usage};
 use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, UnixNanos, attr};
+use krusta_core::{Error, ErrorCode};
 use serde_json::{Map, Value};
 
 /// Status message of spans closed because the run was dropped.
@@ -142,14 +142,14 @@ impl RunTracer {
     }
 
     /// Closes a `chat` span: `Ok` with the call's usage (also added to the run's total), or
-    /// the error.
+    /// the error (its message redacted by [`span_message`]).
     pub(crate) fn end_chat(&self, span_id: &str, result: std::result::Result<Usage, &Error>) {
         match result {
             Ok(usage) => {
                 self.lock().usage += usage;
                 self.close(span_id, SpanStatus::Ok, usage_attributes(usage));
             }
-            Err(err) => self.close(span_id, error_status(err.message()), Map::new()),
+            Err(err) => self.close(span_id, error_status(span_message(err)), Map::new()),
         }
     }
 
@@ -168,11 +168,14 @@ impl RunTracer {
         self.close(span_id, status, Map::new());
     }
 
-    /// Ends the run: closes the root span with the run's outcome (and any span still open
-    /// with `cancelled`), then exports every span in one batch. An export error is ignored:
-    /// tracing never fails a run.
+    /// Ends the run: closes the root span with the run's outcome (the error's message
+    /// redacted by [`span_message`]; any span still open gets `cancelled`), then exports
+    /// every span in one batch. An export error is ignored: tracing never fails a run.
+    ///
+    /// The error must not quote model output: callers pass a span-safe error when the
+    /// run's own error does (`generate_as`'s invalid output).
     pub(crate) async fn end(&self, error: Option<&Error>) {
-        let status = error.map_or(SpanStatus::Ok, |err| error_status(err.message()));
+        let status = error.map_or(SpanStatus::Ok, |err| error_status(span_message(err)));
         let batch = {
             let mut spans = self.lock();
             spans.ended = true;
@@ -231,6 +234,16 @@ fn close_all(
         batch.push(open.close(trace_id, root_status));
     }
     batch
+}
+
+/// The message of a model or run error as spans carry it: generic for `internal` and
+/// `backend`, whose messages often hold internals (hosts, paths, queries), like tool errors.
+fn span_message(err: &Error) -> &str {
+    match err.code() {
+        ErrorCode::Internal => "internal error",
+        ErrorCode::Backend => "backend error",
+        _ => err.message(),
+    }
 }
 
 fn error_status(message: &str) -> SpanStatus {

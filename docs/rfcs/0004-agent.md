@@ -346,8 +346,17 @@ One trace per run (new random trace id), all children parented to the root:
 - A structured-output fallback (`unsupported`, then a retry without `output_schema`) is
   two `chat` spans, the first with an error. A rejected call (unknown tool) still gets an
   `execute_tool` span with the `not_found` error.
-- **Tool error messages** in spans follow the same redaction as the results fed to the
-  model: generic for `internal` and `backend`.
+- **Error messages are redacted; spans never carry model output.** Tool error messages
+  follow the same redaction as the results fed to the model: generic for `internal` and
+  `backend`. `chat` and root span errors with code `internal` or `backend` get the generic
+  `"internal error"` / `"backend error"` (provider and storage errors often hold hosts,
+  paths or queries). `generate_as`'s invalid-output error quotes the model's raw answer to
+  the caller; its root span gets `the model's answer does not match the output schema
+  (line L, column C)` instead, without the answer or the serde message (which can quote
+  values from the answer).
+- **Streaming timing.** With `stream`, a `chat` span lasts until the model's stream ends,
+  and the stream is only pulled while the consumer polls the `AgentStream`: its duration
+  includes the consumer's backpressure, not only the provider's latency.
 - **Runs rejected before they start** (invalid input) are not traced: there is no run.
 - **Ids** are lowercase hex (trace 32 characters, span 16), never zero, from the same
   source as `krusta-core` ids (the standard library's randomly seeded `RandomState`, a
@@ -365,8 +374,9 @@ its own latency, which is why `TraceExporter` implementations must not retry for
 future) drops its tracer, whose `Drop` closes every open span (root, model call or tool
 calls in flight) with `error` `"cancelled"` and exports them with
 `tokio::runtime::Handle::try_current()` + `spawn`. Without a current runtime (a run driven
-by another executor) those spans are dropped. This is the only task the agent spawns, and
-it only runs the exporter.
+by another executor) those spans are dropped, without a panic. A stream dropped before it
+is ever polled still exports its root span, `cancelled`, with no children. This is the
+only task the agent spawns, and it only runs the exporter.
 
 ### Facade
 

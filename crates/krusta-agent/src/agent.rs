@@ -326,6 +326,8 @@ impl Agent {
             Some(structured::output_schema::<T>()),
         )?;
         let tracer = state.tracer();
+        // The trace's error when the run's own error quotes the model's answer.
+        let mut trace_error = None;
         let result = async {
             loop {
                 let stop = state.run_steps(&Sink::Discard).await?;
@@ -345,12 +347,15 @@ impl Agent {
                         retries -= 1;
                         state.push_message(structured::retry_message(&err));
                     }
-                    Err(err) => return Err(structured::invalid_output(err, &text)),
+                    Err(err) => {
+                        trace_error = Some(structured::invalid_output_for_trace(&err));
+                        return Err(structured::invalid_output(err, &text));
+                    }
                 }
             }
         }
         .await;
-        end_trace(tracer, result.as_ref().err()).await;
+        end_trace(tracer, trace_error.as_ref().or(result.as_ref().err())).await;
         result
     }
 
@@ -509,9 +514,11 @@ impl AgentBuilder {
     /// `execute_tool <tool>` span ([`SpanKind::Tool`]) per tool call with the tool name and
     /// call id. Attribute keys are those of [`krusta_core::trace::attr`] (OpenTelemetry
     /// GenAI conventions). A failed model call, tool call or run gets
-    /// [`SpanStatus::Error`]; a tool error's message is redacted like the one the model
-    /// sees (see [`Agent`], Tool errors). Runs rejected before they start (invalid input)
-    /// are not traced.
+    /// [`SpanStatus::Error`]. Spans never carry model output: a tool error's message is
+    /// redacted like the one the model sees (see [`Agent`], Tool errors), model and run
+    /// errors with code `internal` or `backend` get a generic message, and an invalid
+    /// structured answer is reported without the answer. Runs rejected before they start
+    /// (invalid input) are not traced.
     ///
     /// **Export.** Spans are buffered per run and exported in one batch when the run ends
     /// (before a stream's `RunFinished`). Export errors are ignored: tracing never fails a
