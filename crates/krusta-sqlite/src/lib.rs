@@ -30,8 +30,9 @@
 //! for each other.
 //!
 //! Dropping the last clone of a store on a file closes its connection, which
-//! checkpoints the write-ahead log into the database file: the drop may block the
-//! current thread briefly.
+//! checkpoints the write-ahead log into the database file. Inside a Tokio runtime the
+//! close runs on the blocking thread pool; outside one (or while the runtime shuts down)
+//! it runs on the dropping thread, which may block briefly.
 //!
 //! # Example
 //!
