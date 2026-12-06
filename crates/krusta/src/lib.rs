@@ -25,6 +25,53 @@ pub use krusta_core::{app, connector, event, id, message, page, run, time, tool,
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
 
+/// Turns an `async fn` into a [`TypedTool`](tool::TypedTool) (feature `macros`, on by
+/// default). The attribute lives in the macro namespace, so it does not clash with the
+/// [`tool`](mod@tool) module.
+///
+/// ```
+/// use krusta::prelude::*;
+/// use schemars::JsonSchema;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// struct AddInput {
+///     a: i64,
+///     b: i64,
+/// }
+///
+/// #[derive(Serialize, JsonSchema)]
+/// struct AddOutput {
+///     sum: i64,
+/// }
+///
+/// /// Adds two integers.
+/// #[tool]
+/// async fn add(_ctx: &ToolContext, input: AddInput) -> Result<AddOutput> {
+///     let sum = input
+///         .a
+///         .checked_add(input.b)
+///         .ok_or_else(|| Error::invalid_input("overflow"))?;
+///     Ok(AddOutput { sum })
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<()> {
+/// let spec = Add.spec();
+/// assert_eq!(spec.name.as_str(), "add");
+/// assert_eq!(spec.description, "Adds two integers.");
+///
+/// // Agents hold tools as `Arc<dyn Tool>`.
+/// let tool: std::sync::Arc<dyn Tool> = std::sync::Arc::new(Add);
+/// let ctx = ToolContext::new(RunId::generate(), krusta::id::ToolCallId::generate());
+/// let out = tool.call(&ctx, serde_json::json!({"a": 2, "b": 3})).await?;
+/// assert_eq!(out, serde_json::json!({"sum": 5}));
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "macros")]
+pub use krusta_macros::tool;
+
 /// Message history memory: the last messages of a thread, recalled into an agent's
 /// context and saved after each run ([`history::Memory`]). Always available.
 ///
@@ -75,4 +122,6 @@ pub mod prelude {
     pub use krusta_core::message::{ContentPart, Message, Role};
     pub use krusta_core::tool::{Tool, ToolContext, TypedTool};
     pub use krusta_core::{Error, ErrorCode, Result, async_trait};
+    #[cfg(feature = "macros")]
+    pub use krusta_macros::tool;
 }

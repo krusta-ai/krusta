@@ -1,0 +1,5 @@
+error: `#[tool]` only reads literal doc comments; use `#[tool(description = "...")]`
+ --> tests/ui/fail/non_literal_doc.rs:5:9
+  |
+5 | #[doc = concat!("Built ", "doc.")]
+  |         ^^^^^^

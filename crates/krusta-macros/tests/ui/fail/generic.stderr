@@ -1,0 +1,5 @@
+error: `#[tool]` functions cannot be generic
+ --> tests/ui/fail/generic.rs:7:17
+  |
+7 | async fn generic<T: Send>(_ctx: &ToolContext, input: T) -> Result<T> {
+  |                 ^
