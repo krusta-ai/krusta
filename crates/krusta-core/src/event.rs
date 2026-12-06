@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::error::ErrorBody;
 use crate::id::{RunId, ToolCallId, ToolName};
+use crate::message::Message;
 use crate::run::{RunStatus, Usage};
 
 /// Something that happened during a run.
@@ -51,7 +52,16 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
-    /// The run paused and waits to be resumed.
+    /// A message is complete: an assistant turn, or the results of its tool calls.
+    ///
+    /// Sent after the deltas and tool events that built it, so clients that only want
+    /// final messages can ignore everything else.
+    Message {
+        /// The complete message.
+        message: Message,
+    },
+    /// The run paused and waits to be resumed. Ends the current stream; after a resume the
+    /// run continues with the next `seq` (sequence numbers never restart).
     Suspended {
         /// Why, for display.
         reason: String,
@@ -59,7 +69,8 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         payload: Value,
     },
-    /// The run reached a terminal status. Always the last event.
+    /// The run reached a terminal status. Always the last event of the run; a stream may
+    /// also end earlier at `suspended` and continue after a resume.
     RunFinished {
         /// Final status: `completed`, `failed` or `cancelled`.
         status: RunStatus,
@@ -106,6 +117,19 @@ mod tests {
         );
         let back: EventEnvelope = serde_json::from_value(value).unwrap();
         assert_eq!(back, env);
+    }
+
+    #[test]
+    fn message_event_wire_format() {
+        let message = Message::assistant("Oi");
+        let event = RunEvent::Message {
+            message: message.clone(),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "message");
+        assert_eq!(value["message"]["role"], "assistant");
+        let back: RunEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(back, RunEvent::Message { message });
     }
 
     #[test]

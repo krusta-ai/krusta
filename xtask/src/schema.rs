@@ -8,6 +8,10 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use krusta_core::api::{
+    AgentInfo, CreateRunRequest, HealthResponse, InputMessage, ResumeRunRequest, RunResult,
+    TraceDetail, TraceSummary,
+};
 use krusta_core::app::{AppConfig, AppManifest};
 use krusta_core::connector::{Checkpoint, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
@@ -52,6 +56,14 @@ fn generate() -> BTreeMap<String, String> {
         Thread,
         Checkpoint,
         SpanRecord,
+        HealthResponse,
+        AgentInfo,
+        InputMessage,
+        CreateRunRequest,
+        RunResult,
+        ResumeRunRequest,
+        TraceSummary,
+        TraceDetail,
         AppConfig,
         AppManifest,
     );

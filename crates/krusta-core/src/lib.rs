@@ -13,6 +13,7 @@
 //!
 //! Most users depend on the `krusta` facade crate instead of this one.
 
+pub mod api;
 pub mod app;
 pub mod connector;
 pub mod error;
@@ -21,6 +22,7 @@ pub mod id;
 pub mod message;
 pub mod page;
 pub mod run;
+pub mod runner;
 pub mod time;
 pub mod tool;
 pub mod trace;

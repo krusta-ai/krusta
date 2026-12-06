@@ -1,0 +1,275 @@
+# RFC 0006: HTTP server v1 (`krusta-server`)
+
+- Status: Proposed
+- Phase: 1
+- Issues: #31, #32, #33, #34, #35, #36, #18
+
+## Summary
+
+`krusta-server` serves agents over the HTTP API v1 described in `spec/openapi/v1.yaml`:
+JSON routes for agents, runs, threads and traces, Server-Sent Events for run streams with
+resume by sequence number, bearer-token authentication, user middleware (Tower layers),
+custom routes next to the API, and room for the embedded Studio. Clients in Rust
+(`krusta-client`) and TypeScript (`@krusta/client`) are generated from the same spec.
+
+## Motivation
+
+Phase 1 needs one way to put agents behind HTTP that the CLI (`krusta dev`), the Studio,
+Krusta Cloud and user apps all share. The server must not depend on the agent runtime, so
+both can evolve (and be tested) independently, and every byte it sends must be a wire type
+from `krusta-core`, so non-Rust clients can rely on the schemas.
+
+## Design
+
+### Layering
+
+```text
+krusta (facade) ──► krusta-server ──► krusta-core  ◄── krusta-agent
+                         │                 ▲
+                         └── axum, tower ──┘  AgentRunner, Store, wire types
+```
+
+`krusta-server` depends only on `krusta-core`. It serves anything that implements
+`krusta_core::runner::AgentRunner` (in `krusta-core` so the agent crate can implement it
+without depending on the server):
+
+```rust
+#[async_trait]
+pub trait AgentRunner: Send + Sync {
+    fn id(&self) -> &AgentId;
+    fn description(&self) -> Option<&str> { None }
+    fn tools(&self) -> Vec<ToolSpec>;
+    /// Events without seq; ends with exactly one RunFinished (or Suspended).
+    /// Errors during the run become RunFinished { status: failed }.
+    /// Dropping the stream cancels the run.
+    async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
+    /// Default: unsupported.
+    async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
+        -> Result<BoxStream<'static, RunEvent>>;
+}
+
+#[non_exhaustive]
+pub struct RequestContext { pub user_id: Option<String>, pub tenant_id: Option<String>,
+                            pub values: Map<String, Value> }
+#[non_exhaustive]
+pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
+                      pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
+                      pub context: RequestContext }
+```
+
+`RunEvent` gains an additive variant, `Message { message: Message }`, sent once per
+completed assistant or tool-results message. The non-streaming response (`RunResult`) is
+built from these events.
+
+**Who persists messages:** the runner. When `thread_id` is set, the `AgentRunner` (through
+its memory, RFC 0004 in progress) appends the input messages and every `RunEvent::Message`
+to the thread. The server never writes messages; it stores the `Run` record and the event
+log. The server creates the thread (empty) before starting the run when it does not exist.
+
+**Buggy runners:** if a stream ends without `RunFinished` or `Suspended`, or the task
+panics, the `RunManager` appends `RunFinished { status: failed, error: internal }` itself.
+
+**Input:** `InputMessage` accepts only the `user` role and at least one part, and only
+`text` and `image` parts (tool calls, tool results and reasoning are model or runtime output); `system`,
+`assistant` and `tool` input would let callers inject instructions or fake tool results.
+`CreateRunRequest.messages` must not be empty. Both answer `invalid_input`.
+
+### Wire types (`krusta_core::api`)
+
+Request and response bodies are wire types in `krusta-core` (AGENTS.md rule 17), exported
+to `spec/schemas/` and referenced by the OpenAPI document instead of inline schemas:
+`HealthResponse`, `AgentInfo`, `InputMessage`, `CreateRunRequest`, `RunResult`,
+`ResumeRunRequest`, `TraceSummary`, `TraceDetail`. Lists use the existing `Page<T>` shape.
+
+### Public API of `krusta-server`
+
+```rust
+/// A configured server. Cheap to clone (Arc inside).
+#[derive(Clone)]
+pub struct Server { /* state, router */ }
+
+impl Server {
+    pub fn builder() -> ServerBuilder;
+    /// The full Axum router: API under /v1, custom routes, user layers.
+    pub fn router(&self) -> axum::Router;
+    /// Binds and serves until SIGINT/SIGTERM, then drains in-flight requests.
+    pub async fn serve(self, addr: impl tokio::net::ToSocketAddrs) -> Result<()>;
+    /// Same, with a caller-provided shutdown signal.
+    pub async fn serve_with_shutdown(self, addr: impl ToSocketAddrs,
+        signal: impl Future<Output = ()> + Send + 'static) -> Result<()>;
+    /// Reads KRUSTA_ADDR (default 127.0.0.1:4111), for `krusta dev` and containers.
+    pub async fn serve_from_env(self) -> Result<()>;
+    /// Shared state, also what custom route handlers receive.
+    pub fn state(&self) -> &ServerState;
+}
+
+pub struct ServerBuilder { /* … */ }
+impl ServerBuilder {
+    pub fn agent(self, agent: Arc<dyn AgentRunner>) -> Self;   // duplicate id: build() fails with conflict
+    pub fn store(self, store: Arc<dyn Store>) -> Self;          // default: MemoryStore
+    pub fn traces(self, traces: Arc<dyn TraceQuery>) -> Self;   // default: none (501 unsupported)
+    pub fn auth(self, auth: Arc<dyn Authenticator>) -> Self;    // default: none (open API)
+    pub fn streams(self, config: StreamConfig) -> Self;
+    pub fn cors(self, cors: CorsConfig) -> Self;
+    /// Custom routes with access to ServerState; behind auth, outside /v1.
+    pub fn routes(self, router: axum::Router<ServerState>) -> Self;
+    /// Routes merged as-is, public (no auth), for example the Studio's static assets.
+    pub fn merge(self, router: axum::Router) -> Self;
+    /// Any Tower layer, applied to every route (outermost first in call order).
+    pub fn layer<L>(self, layer: L) -> Self where L: Layer<Route> + Clone + Send + Sync + 'static, …;
+    pub fn build(self) -> Result<Server>;
+}
+
+/// State shared by every handler, also exposed to custom routes.
+#[derive(Clone)]
+pub struct ServerState { /* Arc inside */ }
+impl ServerState {
+    pub fn agent(&self, id: &AgentId) -> Option<Arc<dyn AgentRunner>>;
+    pub fn agents(&self) -> impl Iterator<Item = &Arc<dyn AgentRunner>>;
+    pub fn store(&self) -> &Arc<dyn Store>;
+    pub fn runs(&self) -> &RunManager;
+}
+
+/// Request context extractor for custom routes (the authenticated caller).
+pub struct Caller(pub RequestContext);
+```
+
+### Runs and streams (issue #18)
+
+`RunManager` owns live runs. Creating a run stores a `pending` `Run`, calls
+`AgentRunner::start`, moves the run to `running` and spawns a task that drains the stream:
+each event gets the next `seq` (0, 1, 2 … without gaps) and is appended to the run's
+in-memory `EventLog` and broadcast to subscribers. `Suspended` and `RunFinished` update and
+persist the run. Runs are **detached from the HTTP connection**: a client that disconnects
+reconnects with `GET /v1/runs/{id}/events` and `Last-Event-ID: <seq>` and receives exactly
+`seq + 1 ..`. `POST /cancel` stops the task, which drops the agent stream (cancelling it)
+and appends `RunFinished { status: cancelled }`.
+
+```rust
+pub struct StreamConfig {
+    /// Max events kept per run; older ones are dropped and resuming before them is a conflict.
+    pub max_events_per_run: usize,          // default 10_000
+    /// How long a finished run's events stay available for resume.
+    pub retain_finished_for: Duration,      // default 5 minutes
+    /// SSE keep-alive comment interval.
+    pub keep_alive: Duration,               // default 15 s
+}
+```
+
+SSE frames: `id: <seq>`, `event: <type>`, `data: <EventEnvelope JSON>`. The stream ends after
+`run_finished` (or `suspended`). `seq` never restarts: a resumed run continues with the next
+number in the same log. A suspended run's log is kept until the run finishes (bounded by
+`max_events_per_run`); `retain_finished_for` starts at the terminal event. A `Last-Event-ID` older than the retained window answers
+`409 conflict` instead of a stream with a gap. The log is per process: multi-instance
+resume (Redis Streams) is phase 6 (#122).
+
+### Authentication and middleware (issue #34)
+
+```rust
+#[async_trait]
+pub trait Authenticator: Send + Sync {
+    /// Ok(context) to let the request in; Err(unauthorized) to answer 401.
+    async fn authenticate(&self, headers: &http::HeaderMap) -> Result<RequestContext>;
+}
+
+/// Static bearer tokens. Compares SHA-256 digests in constant time (hand-written XOR fold,
+/// no extra crate), so neither the token content nor its length leaks through timing.
+/// With several tokens, every digest is compared without stopping early, so timing does
+/// not reveal which one matched.
+pub struct SimpleAuth { /* digests and user ids */ }
+impl SimpleAuth {
+    pub fn new() -> Self;
+    /// Accepts `token`, as user `user_id`. Empty tokens are rejected (invalid_input).
+    pub fn token(self, token: impl Into<String>, user_id: impl Into<String>) -> Result<Self>;
+    /// Reads KRUSTA_API_KEY (one token, user "default"); Ok(None) when unset.
+    pub fn from_env() -> Result<Option<Self>>;
+}
+
+pub struct CorsConfig { pub allowed_origins: Vec<HeaderValue> }  // default: none (same origin)
+```
+
+Rules: `/v1/health` and `merge`d routes are public; everything else under `/v1` and every
+`routes` route needs auth when an authenticator is set. Failures answer
+`401 {"error": {"code": "unauthorized", ...}}` with `WWW-Authenticate: Bearer`. Without an
+authenticator the API is open, and `serve*` logs a warning when it binds a non-loopback
+address. Simple auth is one trust domain: every valid token sees every thread. Per-resource
+authorization is phase 6 (#138).
+
+### Errors
+
+Every error is `{"error": ErrorBody}` with the status from `ErrorCode::http_status`.
+Axum rejections (bad JSON, bad path id) are mapped to `invalid_input`; unknown paths under
+`/v1` to `not_found`. For `internal`, `backend`, `model` and `tool` errors the message is
+logged and the response carries only the code and a generic message, so connection
+strings, provider responses and URLs never leak. `RunFinished.error` in the event stream
+follows the same rule.
+
+### Traces
+
+```rust
+#[async_trait]
+pub trait TraceQuery: Send + Sync {
+    async fn list_traces(&self, agent: Option<&AgentId>, page: &PageRequest) -> Result<Page<TraceSummary>>;
+    async fn get_trace(&self, trace_id: &str) -> Result<Option<TraceDetail>>;
+}
+```
+
+`MemoryTraces` implements both `TraceExporter` and `TraceQuery` (bounded ring buffer), for
+`krusta dev` and the Studio. Observe (phase 3) provides a durable one.
+
+### Studio and custom routes (issue #35)
+
+The Studio is a separate crate (`krusta-studio`) exposing `router() -> axum::Router` that
+serves `/studio/*`. Apps mount it with `.merge(krusta_studio::router())`; the facade does it
+automatically in dev mode. The server sets no fallback at the root, so the Studio router may.
+
+Order: `/v1` API, then `routes` (authenticated), then `merge` (public). A custom route that
+collides with an API route panics at `build()` time in Axum; `build()` checks it first and
+returns `conflict`.
+
+### Clients (issue #36)
+
+- Rust: `krusta-client`, a thin `reqwest` client written by hand over the `krusta_core::api`
+  types (the types are the generated part: they are the schema source), plus an SSE stream
+  that reconnects with `Last-Event-ID`.
+- TypeScript: `clients/ts` (`@krusta/client`), types generated with `openapi-typescript`,
+  calls through `openapi-fetch`, and a hand-written SSE helper with resume. CI checks the
+  generated file is current.
+
+Both run an end-to-end test against a local server.
+
+## Dependencies
+
+All already in the workspace or the standard Rust HTTP stack; each needs approval in the
+PR that adds it (AGENTS.md rule 5):
+
+| Crate | Where | Why not std or an existing dependency |
+|---|---|---|
+| `axum` (already a workspace test dependency) | `krusta-server` | The issue asks for Axum; it is the de facto Rust HTTP framework on Tokio and Tower. |
+| `tower`, `tower-http` (`cors`) | `krusta-server` | User middleware is a Tower `Layer`; CORS is a well-tested layer we should not rewrite. |
+| `tokio` (`net`, `signal`), `futures-util` | `krusta-server` | Already used; `net` and `signal` features for binding and graceful shutdown. |
+| `sha2` (already a workspace dependency) | `krusta-server` | Fixed-length digests for the constant-time token compare. No `subtle`: the compare is a short hand-written fold. |
+| `reqwest` (already a workspace dependency) | `krusta-client` | HTTP client with rustls and streaming bodies for SSE. |
+| `openapi-typescript`, `openapi-fetch` (npm) | `clients/ts` | Type generation from the spec and a typed fetch wrapper; zero runtime dependencies besides `openapi-fetch`. |
+
+## Alternatives considered
+
+- **Generate OpenAPI from routes (`utoipa`, `aide`).** Rejected for now: adds macros on
+  every handler and a second schema generator next to `schemars`. The YAML stays
+  hand-written; a contract test checks every route answers with the referenced schema.
+- **Server depends on `krusta-agent`.** Rejected: serializes two workstreams and prevents
+  serving other runners (workflows, remote agents).
+- **WebSockets instead of SSE.** Rejected: SSE is plain HTTP, resumes natively with
+  `Last-Event-ID`, and works through proxies and from `curl`.
+- **Runs tied to the connection.** Rejected: resumable streams need runs to outlive the
+  request.
+
+## Open questions
+
+- Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
+  instances: phase 6 with the `PubSub` trait.
+- Listing runs (`GET /v1/runs`) needs a `RunStore::list_runs`; added when the Studio needs it.
+- Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004
+  (agent runtime, in progress). RFC 0005 (CLI) is also in progress.
+- `trace_id` is a `String` with a schema pattern, like `SpanRecord.trace_id`; a `TraceId`
+  newtype for both is a follow-up.

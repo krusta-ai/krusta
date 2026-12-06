@@ -1,0 +1,72 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "ToolSpec": {
+      "description": "What the model is told about a tool.",
+      "properties": {
+        "description": {
+          "description": "When and how to use the tool. Models rely heavily on this text.",
+          "type": "string"
+        },
+        "input_schema": {
+          "description": "JSON Schema of the arguments."
+        },
+        "name": {
+          "$ref": "#/$defs/ToolName",
+          "description": "Name the model uses to call the tool."
+        },
+        "output_schema": {
+          "description": "JSON Schema of the output, when known."
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "input_schema"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AgentInfo.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An agent registered in the app, as listed by `GET /v1/agents`.",
+  "properties": {
+    "description": {
+      "description": "What the agent does, for display.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "$ref": "#/$defs/AgentId",
+      "description": "Agent id, used in `/v1/agents/{agent_id}/runs`."
+    },
+    "tools": {
+      "description": "Tools the agent can call.",
+      "items": {
+        "$ref": "#/$defs/ToolSpec"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "tools"
+  ],
+  "title": "AgentInfo",
+  "type": "object"
+}
