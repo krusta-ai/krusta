@@ -260,3 +260,14 @@ describe("streamRunEvents", () => {
     expect(requests.map((r) => r.headers.has("Last-Event-ID"))).toEqual([false, false]);
   });
 });
+
+describe("ids", () => {
+  it("rejects dot-only ids before sending anything", async () => {
+    const { krusta, requests } = client([]);
+    for (const bad of [".", ".."]) {
+      await expect(krusta.deleteThread(bad)).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(krusta.getRun(bad)).rejects.toBeInstanceOf(KrustaError);
+    }
+    expect(requests).toHaveLength(0);
+  });
+});

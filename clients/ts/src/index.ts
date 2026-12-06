@@ -122,6 +122,17 @@ interface FetchResult<T> {
 }
 
 /** Returns `data` of a successful call or throws the mapped {@link KrustaError}. */
+/**
+ * Rejects ids that are only dots: URL normalization would turn `/v1/runs/../events` into
+ * `/v1/events`. The server rejects them too; this stops the request from going elsewhere.
+ */
+function safeId(value: string): string {
+  if (/^\.+$/.test(value)) {
+    throw new KrustaError("invalid_input", "ids must not consist only of dots", 0);
+  }
+  return value;
+}
+
 function unwrap<T>({ data, error, response }: FetchResult<T>): T {
   if (!response.ok || error !== undefined) {
     throw KrustaError.fromResponse(response.status, response.statusText, error);
@@ -154,7 +165,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
     client
       .GET("/v1/runs/{run_id}/events", {
         params: {
-          path: { run_id: runId },
+          path: { run_id: safeId(runId) },
           header: lastSeq === undefined ? {} : { "Last-Event-ID": lastSeq },
         },
         headers: SSE,
@@ -177,7 +188,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
     async createRun(agentId, request, { signal } = {}) {
       return unwrap(
         await client.POST("/v1/agents/{agent_id}/runs", {
-          params: { path: { agent_id: agentId } },
+          params: { path: { agent_id: safeId(agentId) } },
           body: request,
           headers: { Accept: "application/json" },
           signal,
@@ -190,7 +201,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
         open: () =>
           client
             .POST("/v1/agents/{agent_id}/runs", {
-              params: { path: { agent_id: agentId } },
+              params: { path: { agent_id: safeId(agentId) } },
               body: request,
               headers: SSE,
               parseAs: "stream",
@@ -204,7 +215,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
     },
 
     async getRun(runId, { signal } = {}) {
-      return unwrap(await client.GET("/v1/runs/{run_id}", { params: { path: { run_id: runId } }, signal }));
+      return unwrap(await client.GET("/v1/runs/{run_id}", { params: { path: { run_id: safeId(runId) } }, signal }));
     },
 
     streamRunEvents(runId, { signal, reconnect, lastEventId } = {}) {
@@ -221,7 +232,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
     async resumeRun(runId, request, { signal } = {}) {
       return unwrap(
         await client.POST("/v1/runs/{run_id}/resume", {
-          params: { path: { run_id: runId } },
+          params: { path: { run_id: safeId(runId) } },
           body: request,
           signal,
         }),
@@ -229,7 +240,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
     },
 
     async cancelRun(runId, { signal } = {}) {
-      return unwrap(await client.POST("/v1/runs/{run_id}/cancel", { params: { path: { run_id: runId } }, signal }));
+      return unwrap(await client.POST("/v1/runs/{run_id}/cancel", { params: { path: { run_id: safeId(runId) } }, signal }));
     },
 
     async listThreads(resourceId, { signal, limit, cursor } = {}) {
@@ -243,18 +254,18 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
 
     async getThread(threadId, { signal } = {}) {
       return unwrap(
-        await client.GET("/v1/threads/{thread_id}", { params: { path: { thread_id: threadId } }, signal }),
+        await client.GET("/v1/threads/{thread_id}", { params: { path: { thread_id: safeId(threadId) } }, signal }),
       );
     },
 
     async deleteThread(threadId, { signal } = {}) {
-      unwrap(await client.DELETE("/v1/threads/{thread_id}", { params: { path: { thread_id: threadId } }, signal }));
+      unwrap(await client.DELETE("/v1/threads/{thread_id}", { params: { path: { thread_id: safeId(threadId) } }, signal }));
     },
 
     async listMessages(threadId, { signal, limit, cursor } = {}) {
       return unwrap(
         await client.GET("/v1/threads/{thread_id}/messages", {
-          params: { path: { thread_id: threadId }, query: { limit, cursor } },
+          params: { path: { thread_id: safeId(threadId) }, query: { limit, cursor } },
           signal,
         }),
       );
@@ -270,7 +281,7 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
     },
 
     async getTrace(traceId, { signal } = {}) {
-      return unwrap(await client.GET("/v1/traces/{trace_id}", { params: { path: { trace_id: traceId } }, signal }));
+      return unwrap(await client.GET("/v1/traces/{trace_id}", { params: { path: { trace_id: safeId(traceId) } }, signal }));
     },
   };
 }
