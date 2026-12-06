@@ -485,6 +485,8 @@ impl RunStore for D1Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::ApiError;
+    use reqwest::StatusCode;
 
     #[test]
     fn database_ids_are_validated() {
@@ -494,13 +496,12 @@ mod tests {
             D1Store::new(client.clone(), uuid).unwrap().database_id(),
             uuid
         );
+        assert!(D1Store::new(client.clone(), "a".repeat(64)).is_ok());
         for bad in ["", "a/b", "../x", "db?x", &"a".repeat(65)] {
             let err = D1Store::new(client.clone(), bad).unwrap_err();
             assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput, "{bad}");
         }
     }
-    use crate::client::ApiError;
-    use reqwest::StatusCode;
 
     fn failure(status: u16, message: &str) -> ApiFailure {
         ApiFailure {
