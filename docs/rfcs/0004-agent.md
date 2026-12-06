@@ -1,6 +1,6 @@
 # RFC 0004: Agent, tool loop and streaming
 
-- Status: Proposed
+- Status: Accepted
 - Phase: 1
 - Issues: #14, #15, #16, #17, #18, #19
 
