@@ -480,7 +480,7 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   request with no user message gets the instructions in the system prompt instead.
   `schema_format: Compact` writes the instructions as a TypeScript-like sketch (fields
   sorted by name, `?` for optional ones, `$ref`s resolved, a recursive `$ref` written as
-  its definition's name) instead of the full JSON Schema, for small models and fewer tokens. The modes
+  its definition's name, or the root type's title) instead of the full JSON Schema, for small models and fewer tokens. The modes
   apply to a structuring model's calls too.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
