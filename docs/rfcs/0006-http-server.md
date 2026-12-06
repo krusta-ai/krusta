@@ -239,6 +239,14 @@ impl StoredRunGuard {
   hold `max_live_runs` slots. `resume` of such a run answers `conflict`, also while it is
   still in the table. Its record is deleted when the run is stored with a terminal
   status.
+- `cancel` of a run that is not live in this process (after the owner check): a queued run
+  (one with a queued-run record) that is `pending` or `suspended` is cancelled with
+  `RunStore::transition_run` from that status and its record deleted, so a `pending` one
+  is then skipped by `start_stored`; one that is `running` answers `409 conflict`, because a
+  worker owns it, and so does one whose status changed during the cancel. A run without
+  the record (left by a previous process) is cancelled from any non-terminal status, as
+  before, with a conditional write where the store has one, so a queued run that finished
+  meanwhile is never overwritten.
 
 ### Ownership
 
