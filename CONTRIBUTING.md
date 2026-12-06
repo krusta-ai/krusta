@@ -74,7 +74,8 @@ repository, with [`.github/scripts/check-branch-name.sh`](.github/scripts/check-
 run the script yourself to check a name before you push. Pull requests from forks are not
 checked, since their branch names are outside this repository, but please follow the rule
 there too. Dependabot's pull requests are exempt. If the check fails, push the branch under a
-valid name, open a new pull request that links the old one, and close the old one. Branches are deleted when their pull request merges.
+valid name, open a new pull request that links the old one, and close the old one.
+Branches are deleted when their pull request merges.
 
 ## Commits
 
