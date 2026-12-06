@@ -1120,10 +1120,9 @@ impl krusta_core::connector::RunStore for RacingStore {
     }
 }
 
-/// A thread id taken by another caller at the same moment answers `404`, like any taken
-/// id, not `409`.
-#[tokio::test]
-async fn a_thread_id_taken_concurrently_is_not_found() {
+/// A server whose store misses thread `t9` (resource `r9`, owned by `owner`) on the first
+/// lookup, as if it was created at the same moment by `owner`.
+async fn racing_server(owner: &str) -> Router {
     let store = Arc::new(RacingStore {
         inner: krusta_core::memory::MemoryStore::default(),
         missed: std::sync::atomic::AtomicBool::new(false),
@@ -1132,24 +1131,47 @@ async fn a_thread_id_taken_concurrently_is_not_found() {
         krusta_core::connector::Thread::new(krusta_core::id::ResourceId::try_from("r9").unwrap());
     theirs.id = ThreadId::try_from("t9").unwrap();
     theirs.owner = Some(Owner {
-        user_id: Some("intruder".into()),
+        user_id: Some(owner.into()),
         tenant_id: None,
     });
     krusta_core::connector::ThreadStore::create_thread(&store.inner, &theirs)
         .await
         .unwrap();
     let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
-    let router = Server::builder()
+    Server::builder()
         .agent(Arc::new(FakeAgent::new("hello", hello_script())))
         .store(store)
         .auth(Arc::new(auth))
         .build()
         .unwrap()
-        .router();
+        .router()
+}
+
+/// A thread id taken by another caller at the same moment answers `404`, like any taken
+/// id, not `409`.
+#[tokio::test]
+async fn a_thread_id_taken_concurrently_is_not_found() {
     // A fresh resource passes the resource check; creating the thread then conflicts.
+    let router = racing_server("intruder").await;
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
         StatusCode::NOT_FOUND
+    );
+}
+
+/// When the caller itself created the thread at the same moment, the run uses it, and a
+/// different resource is still a `conflict`.
+#[tokio::test]
+async fn a_thread_created_concurrently_by_the_caller_is_used() {
+    let router = racing_server("tester").await;
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
+        StatusCode::CONFLICT
+    );
+    let router = racing_server("tester").await;
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t9"), Some("r9")).await,
+        StatusCode::OK
     );
 }
 
