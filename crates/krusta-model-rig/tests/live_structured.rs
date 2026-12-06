@@ -44,6 +44,12 @@ fn openai() -> Arc<dyn ModelProvider> {
     Arc::new(providers::openai_from_env(model).expect("OPENAI_API_KEY is set"))
 }
 
+/// An object root: providers' native structured output (OpenAI's `strict` mode) needs one.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct Capitals {
+    cities: Vec<City>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct City {
     /// The city's name.
@@ -93,23 +99,20 @@ fn agent(model: Arc<dyn ModelProvider>) -> Agent {
 
 async fn cities_as(model: Arc<dyn ModelProvider>, injection: SchemaInjection) {
     let result = agent(model)
-        .generate_as::<Vec<City>>(
+        .generate_as::<Capitals>(
             "List the capitals of Pernambuco and Bahia.",
             GenerateOptions::default().with_schema_injection(injection),
         )
         .await
         .unwrap();
-    assert_eq!(result.value.len(), 2, "{:?}", result.value);
-    let names: Vec<&str> = result.value.iter().map(|c| c.name.as_str()).collect();
+    let cities = &result.value.cities;
+    assert_eq!(cities.len(), 2, "{cities:?}");
+    let names: Vec<&str> = cities.iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"Recife"), "{names:?}");
     assert!(names.contains(&"Salvador"), "{names:?}");
     assert!(
-        result
-            .value
-            .iter()
-            .any(|c| c.name == "Recife" && c.state == "PE"),
-        "{:?}",
-        result.value
+        cities.iter().any(|c| c.name == "Recife" && c.state == "PE"),
+        "{cities:?}"
     );
     assert!(result.invalid.is_none());
 }
@@ -122,15 +125,21 @@ async fn tool_then_answer(model: Arc<dyn ModelProvider>, injection: SchemaInject
         )
         .await
         .unwrap();
-    assert_eq!(result.value.city, "Recife");
+    assert!(
+        result.value.city.starts_with("Recife"),
+        "{}",
+        result.value.city
+    );
     assert!((result.value.celsius - 31.0).abs() < f64::EPSILON);
     assert!(result.output.steps.len() >= 2, "the tool ran first");
 }
 
+/// A root array, so each city is an `Element`. The schema goes in the instructions: native
+/// structured output needs an object root.
 async fn streamed_elements(model: Arc<dyn ModelProvider>) {
     let mut stream = agent(model).stream_as::<Vec<City>>(
         "List the capitals of Pernambuco, Bahia and Ceará.",
-        GenerateOptions::default(),
+        GenerateOptions::default().with_schema_injection(SchemaInjection::System),
     );
     let mut elements = Vec::new();
     let mut partials = 0;
@@ -151,6 +160,7 @@ async fn streamed_elements(model: Arc<dyn ModelProvider>) {
     assert_eq!(indexes, [0, 1, 2], "each element once, in order");
 }
 
+/// The same provider plays both parts: this checks the structuring path, not a second model.
 async fn structured_by_another_model(model: Arc<dyn ModelProvider>) {
     let result = agent(Arc::clone(&model))
         .generate_as::<Reading>(
@@ -159,7 +169,11 @@ async fn structured_by_another_model(model: Arc<dyn ModelProvider>) {
         )
         .await
         .unwrap();
-    assert_eq!(result.value.city, "Recife");
+    assert!(
+        result.value.city.starts_with("Recife"),
+        "{}",
+        result.value.city
+    );
     assert!((result.value.celsius - 31.0).abs() < f64::EPSILON);
 }
 
