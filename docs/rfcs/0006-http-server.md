@@ -60,6 +60,11 @@ pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub context: RequestContext }
 ```
 
+`Extensions` (#349) is `Debug + Clone + Default` and holds at most one value per type, in an
+`Arc`. Two maps are equal when they hold the same types with the same shared values (clones
+are equal). `RequestContext` is not a wire type, so the HTTP API, `spec/schemas/` and the
+wire format do not change.
+
 `RunEvent` gains an additive variant, `Message { message: Message }`, sent once per
 completed assistant or tool-results message. The non-streaming response (`RunResult`) is
 built from these events.
@@ -207,7 +212,8 @@ A queue worker starts runs that a web process stored earlier:
 ```rust
 impl RunManager {
     /// Validates like `start`, stores the queued-run record (`QueuedRun`: the request and
-    /// the caller's full `RequestContext`), resolves or creates the thread (owner checks
+    /// the caller's `RequestContext` without its typed `extensions`, which are not
+    /// serialized: the worker rebuilds any it needs), resolves or creates the thread (owner checks
     /// included) and stores a `pending` run owned by the caller. Nothing runs.
     pub async fn store_pending(&self, agent: &Arc<dyn AgentRunner>, request: CreateRunRequest,
         caller: RequestContext) -> Result<RunId>;
