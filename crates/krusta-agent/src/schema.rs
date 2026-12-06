@@ -7,8 +7,9 @@ use serde_json::{Map, Value};
 
 use crate::options::{SchemaFormat, SchemaInjection};
 
-/// Deepest nesting the compact sketch follows; deeper (or recursive) types become `any`.
-const MAX_SKETCH_DEPTH: usize = 8;
+/// Deepest nesting the compact sketch follows, as a size guard; recursive types are cut at
+/// their first repeat instead.
+const MAX_SKETCH_DEPTH: usize = 64;
 
 /// The output schema of one run (or one structuring call) and how it is sent.
 #[derive(Debug, Clone)]
@@ -101,101 +102,139 @@ fn append(system: Option<&str>, instructions: &str) -> String {
 }
 
 /// A short, TypeScript-like sketch of a JSON Schema, such as
-/// `{ city: string, celsius?: number, tags: string[] }`.
+/// `{ city: string, celsius?: number, tags: string[] }`. A `$ref` back to a definition that
+/// is already being written (a recursive type) is written as its name.
 pub(crate) fn sketch(schema: &Value) -> String {
     let defs = schema
         .get("$defs")
         .or_else(|| schema.get("definitions"))
         .and_then(Value::as_object);
-    sketch_at(schema, defs, 0)
+    Sketcher {
+        defs,
+        path: Vec::new(),
+    }
+    .sketch(schema, 0)
 }
 
-fn sketch_at(schema: &Value, defs: Option<&Map<String, Value>>, depth: usize) -> String {
-    if depth > MAX_SKETCH_DEPTH {
-        return "any".to_owned();
-    }
-    let Some(object) = schema.as_object() else {
-        // `true` accepts anything; `false` nothing, which no answer can match anyway.
-        return "any".to_owned();
-    };
-    if let Some(target) = object.get("$ref").and_then(Value::as_str) {
-        let name = target.rsplit('/').next().unwrap_or(target);
-        return defs
-            .and_then(|defs| defs.get(name))
-            .map_or_else(|| "any".to_owned(), |def| sketch_at(def, defs, depth + 1));
-    }
-    if let Some(value) = object.get("const") {
-        return value.to_string();
-    }
-    if let Some(values) = object.get("enum").and_then(Value::as_array) {
-        return union(values.iter().map(Value::to_string));
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(variants) = object.get(key).and_then(Value::as_array) {
-            let parts = variants.iter().map(|v| sketch_at(v, defs, depth + 1));
-            return if key == "allOf" {
-                parts.collect::<Vec<_>>().join(" & ")
-            } else {
-                union(parts)
-            };
-        }
-    }
-    match object.get("type") {
-        Some(Value::Array(types)) => union(
-            types
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|t| sketch_type(t, object, defs, depth)),
-        ),
-        Some(Value::String(t)) => sketch_type(t, object, defs, depth),
-        _ if object.contains_key("properties") => sketch_type("object", object, defs, depth),
-        _ => "any".to_owned(),
-    }
+/// State of one [`sketch`]: the definitions and the `$ref` names on the current path.
+struct Sketcher<'a> {
+    defs: Option<&'a Map<String, Value>>,
+    path: Vec<&'a str>,
 }
 
-fn sketch_type(
-    kind: &str,
-    object: &Map<String, Value>,
-    defs: Option<&Map<String, Value>>,
-    depth: usize,
-) -> String {
-    match kind {
-        "object" => {
-            let Some(properties) = object.get("properties").and_then(Value::as_object) else {
-                return "object".to_owned();
-            };
-            let required: Vec<&str> = object
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|r| r.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let fields: Vec<String> = properties
-                .iter()
-                .map(|(name, field)| {
-                    let optional = if required.contains(&name.as_str()) {
-                        ""
-                    } else {
-                        "?"
-                    };
-                    format!("{name}{optional}: {}", sketch_at(field, defs, depth + 1))
-                })
-                .collect();
-            format!("{{ {} }}", fields.join(", "))
+impl<'a> Sketcher<'a> {
+    fn sketch(&mut self, schema: &'a Value, depth: usize) -> String {
+        if depth > MAX_SKETCH_DEPTH {
+            return "any".to_owned();
         }
-        "array" => {
-            let item = object.get("items").map_or_else(
-                || "any".to_owned(),
-                |items| sketch_at(items, defs, depth + 1),
-            );
-            if item.contains(' ') && !item.starts_with('{') {
-                format!("({item})[]")
-            } else {
-                format!("{item}[]")
+        let Some(object) = schema.as_object() else {
+            // `true` accepts anything; `false` nothing, which no answer can match anyway.
+            return "any".to_owned();
+        };
+        if let Some(target) = object.get("$ref").and_then(Value::as_str) {
+            let name = target.rsplit('/').next().unwrap_or(target);
+            if self.path.contains(&name) {
+                return name.to_owned();
+            }
+            let Some(def) = self.defs.and_then(|defs| defs.get(name)) else {
+                return "any".to_owned();
+            };
+            self.path.push(name);
+            let sketch = self.sketch(def, depth + 1);
+            self.path.pop();
+            return sketch;
+        }
+        if let Some(value) = object.get("const") {
+            return value.to_string();
+        }
+        if let Some(values) = object.get("enum").and_then(Value::as_array) {
+            return union(values.iter().map(Value::to_string));
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(variants) = object.get(key).and_then(Value::as_array) {
+                let parts: Vec<String> =
+                    variants.iter().map(|v| self.sketch(v, depth + 1)).collect();
+                return if key == "allOf" {
+                    parts.join(" & ")
+                } else {
+                    union(parts.into_iter())
+                };
             }
         }
-        "integer" | "number" | "string" | "boolean" | "null" => kind.to_owned(),
-        _ => "any".to_owned(),
+        match object.get("type") {
+            Some(Value::Array(types)) => {
+                let parts: Vec<String> = types
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|t| self.sketch_type(t, object, depth))
+                    .collect();
+                union(parts.into_iter())
+            }
+            Some(Value::String(t)) => self.sketch_type(t, object, depth),
+            _ if object.contains_key("properties") => self.sketch_type("object", object, depth),
+            _ => "any".to_owned(),
+        }
     }
+
+    fn sketch_type(&mut self, kind: &str, object: &'a Map<String, Value>, depth: usize) -> String {
+        match kind {
+            "object" => {
+                let Some(properties) = object.get("properties").and_then(Value::as_object) else {
+                    return "object".to_owned();
+                };
+                let required: Vec<&str> = object
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|r| r.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let fields: Vec<String> = properties
+                    .iter()
+                    .map(|(name, field)| {
+                        let optional = if required.contains(&name.as_str()) {
+                            ""
+                        } else {
+                            "?"
+                        };
+                        format!("{name}{optional}: {}", self.sketch(field, depth + 1))
+                    })
+                    .collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
+            "array" => {
+                let item = object
+                    .get("items")
+                    .map_or_else(|| "any".to_owned(), |items| self.sketch(items, depth + 1));
+                if is_compound(&item) {
+                    format!("({item})[]")
+                } else {
+                    format!("{item}[]")
+                }
+            }
+            "integer" | "number" | "string" | "boolean" | "null" => kind.to_owned(),
+            _ => "any".to_owned(),
+        }
+    }
+}
+
+/// Whether `sketch` is a union or intersection outside any braces, which needs parentheses
+/// before `[]`.
+fn is_compound(sketch: &str) -> bool {
+    let mut depth = 0_i32;
+    let mut chars = sketch.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_string = !in_string,
+            '\\' if in_string => {
+                chars.next();
+            }
+            '{' | '(' if !in_string => depth += 1,
+            '}' | ')' if !in_string => depth -= 1,
+            '|' | '&' if !in_string && depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn union(parts: impl Iterator<Item = String>) -> String {
@@ -256,13 +295,42 @@ mod tests {
         );
     }
 
+    #[derive(JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is used")]
+    struct Deep {
+        a: Option<A>,
+        days: Vec<Option<Day>>,
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is used")]
+    struct A {
+        b: Option<B>,
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is used")]
+    struct B {
+        c: Option<Day>,
+    }
+
+    #[test]
+    fn sketch_keeps_deep_types_and_parenthesizes_array_unions() {
+        let schema = crate::structured::output_schema::<Deep>();
+        assert_eq!(
+            sketch(&schema),
+            "{ a?: { b?: { c?: { max: integer } | null } | null } | null, \
+             days: ({ max: integer } | null)[] }"
+        );
+    }
+
     #[test]
     fn sketch_stops_at_recursive_types() {
         let schema = serde_json::json!({
             "$ref": "#/$defs/Node",
             "$defs": {"Node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}}
         });
-        assert!(sketch(&schema).contains("any"));
+        assert_eq!(sketch(&schema), "{ next?: Node }");
     }
 
     #[test]
@@ -284,6 +352,26 @@ mod tests {
         );
         SchemaPrompt::restore(&mut request, inline);
         assert_eq!(request.messages[0].text(), "Weather?");
+    }
+
+    #[test]
+    fn last_user_message_injection_without_a_user_message_uses_the_system_prompt() {
+        let prompt = SchemaPrompt::new(
+            serde_json::json!({"type": "integer"}),
+            SchemaInjection::LastUserMessage,
+            SchemaFormat::Compact,
+        );
+        let mut request = request();
+        request.messages.remove(0);
+        let inline = prompt.apply(Some("Be brief."), &mut request);
+        assert_eq!(inline, None);
+        assert_eq!(
+            request.system.as_deref(),
+            Some(
+                "Be brief.\n\nAnswer with only a JSON value of this shape (`?` marks optional \
+                 fields), without any other text:\ninteger"
+            )
+        );
     }
 
     #[test]

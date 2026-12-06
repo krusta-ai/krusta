@@ -58,8 +58,8 @@ fn fenced(text: &str) -> Option<&str> {
 /// The user message that asks the model to fix an invalid answer.
 pub(crate) fn retry_message(err: &serde_json::Error) -> Message {
     Message::user(format!(
-        "Your previous answer is not valid for the requested JSON Schema: {err}. Answer \
-         again with only a JSON value that matches the schema."
+        "Your previous answer does not match the requested JSON shape: {err}. Answer \
+         again with only a JSON value that matches the requested shape."
     ))
 }
 

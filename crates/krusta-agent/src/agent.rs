@@ -454,9 +454,11 @@ impl Agent {
 
     /// Runs the agent and parses its answer as `T`.
     ///
-    /// The model receives the JSON Schema of `T` as `output_schema`. When the provider does
-    /// not support it (`unsupported`), the schema is put into the system instructions
-    /// instead. The last assistant text is parsed as JSON (a fenced ```` ```json ```` block is
+    /// By default ([`SchemaInjection::Auto`](crate::SchemaInjection::Auto)) the model
+    /// receives the JSON Schema of `T` as `output_schema`, and when the provider does not
+    /// support it (`unsupported`), the schema is put into the system instructions instead;
+    /// [`GenerateOptions::schema_injection`] and [`GenerateOptions::schema_format`] choose
+    /// other ways. The last assistant text is parsed as JSON (a fenced ```` ```json ```` block is
     /// accepted). When it does not parse or does not match `T`, the agent tells the model
     /// what was wrong and asks again, up to [`GenerateOptions::structured_retries`] times;
     /// after that it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model), with the parse error and the raw text
@@ -471,9 +473,10 @@ impl Agent {
     /// final answer: it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model) at once, without a retry
     /// and without the fallback.
     ///
-    /// The fallback to schema-in-instructions happens at most once per run, on the first
-    /// `unsupported` error of a request with `output_schema`, whatever the error's message
-    /// says; a later `unsupported` fails the run.
+    /// In `Auto` mode the fallback to schema-in-instructions happens at most once per run,
+    /// on the first `unsupported` error of a request with `output_schema`, whatever the
+    /// error's message says; a later `unsupported` fails the run. Other modes never fall
+    /// back.
     ///
     /// With memory, the history is saved only when the run completes (a parsed value or the
     /// fallback).
@@ -481,7 +484,8 @@ impl Agent {
     /// With [`GenerateOptions::structuring`] the agent's model gets no `output_schema` and
     /// answers freely; once its run completes (and, with memory, is saved), the
     /// [`StructuringModel`](crate::StructuringModel) receives the final answer (and the
-    /// run's input and messages when `include_history` is set) with the schema. Retries,
+    /// run's conversation with [`StructuringInput::Conversation`](crate::StructuringInput::Conversation)) with the schema, sent
+    /// the same way. Retries,
     /// the schema-in-instructions fallback and [`OnInvalidOutput`] then apply to the
     /// structuring calls; their usage is added to the run's, and they are not part of
     /// `output.messages`; with a fallback, [`Structured::invalid`] describes the structuring

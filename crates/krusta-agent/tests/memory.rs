@@ -7,7 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, SchemaInjection, StructuringModel};
 use krusta_core::ErrorCode;
 use krusta_core::connector::ThreadStore;
 use krusta_core::event::RunEvent;
@@ -326,5 +326,42 @@ async fn a_failed_structuring_call_keeps_the_saved_agent_run() {
             (Role::Assistant, "29 degrees.".to_owned())
         ],
         "the agent's run completed before structuring"
+    );
+}
+
+#[tokio::test]
+async fn schema_instructions_in_the_last_user_message_are_never_saved() {
+    let store = Arc::new(MemoryStore::new());
+    let model = ScriptedModel::new([calls(&[("c1", "echo", json!({}))]), text("42")]);
+    let agent = Agent::builder("mem")
+        .model_arc(Arc::clone(&model) as _)
+        .tool_arc(Echo::new("echo"))
+        .memory(Memory::new(Arc::clone(&store) as _))
+        .build()
+        .unwrap();
+    let (thread, resource) = ids();
+
+    let result = agent
+        .generate_as::<i64>(
+            "Answer?",
+            options(&thread, &resource).with_schema_injection(SchemaInjection::LastUserMessage),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value, 42);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(
+            request.messages[0].text().contains("JSON Schema"),
+            "every step carries it"
+        );
+    }
+    let saved = stored(&store, &thread).await;
+    assert_eq!(saved[0], (Role::User, "Answer?".to_owned()));
+    assert!(
+        saved.iter().all(|(_, text)| !text.contains("JSON Schema")),
+        "{saved:?}"
     );
 }

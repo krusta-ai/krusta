@@ -141,7 +141,7 @@ pub enum SchemaInjection {
 pub enum SchemaFormat {
     #[default]
     Full,             // the JSON Schema
-    Compact,          // a type sketch: `{ city: string, celsius?: number }`
+    Compact,          // a type sketch: `{ celsius?: number | null, city: string }`
 }
 // (all #[must_use])
 
@@ -479,8 +479,8 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   it (after a correction, the correction is the last user message and carries it). A
   request with no user message gets the instructions in the system prompt instead.
   `schema_format: Compact` writes the instructions as a TypeScript-like sketch (fields
-  sorted by name, `?` for optional ones, `$ref`s resolved, recursion cut at depth 8 as
-  `any`) instead of the full JSON Schema, for small models and fewer tokens. The modes
+  sorted by name, `?` for optional ones, `$ref`s resolved, a recursive `$ref` written as
+  its definition's name) instead of the full JSON Schema, for small models and fewer tokens. The modes
   apply to a structuring model's calls too.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and

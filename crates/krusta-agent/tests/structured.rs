@@ -96,7 +96,11 @@ async fn invalid_json_is_retried_with_the_error() {
     assert_eq!(roles, [Role::Assistant, Role::User, Role::Assistant]);
     let retry = &model.requests()[1].messages;
     assert_eq!(retry.len(), 3);
-    assert!(retry[2].text().contains("not valid"), "{}", retry[2].text());
+    assert!(
+        retry[2].text().contains("does not match"),
+        "{}",
+        retry[2].text()
+    );
     assert_eq!(result.output.usage().total(), 24);
 }
 
@@ -419,7 +423,7 @@ async fn a_structuring_model_is_retried_and_falls_back_to_instructions() {
         3,
         "answer, invalid reply, correction"
     );
-    assert!(requests[2].messages[2].text().contains("not valid"));
+    assert!(requests[2].messages[2].text().contains("does not match"));
 }
 
 #[tokio::test]
