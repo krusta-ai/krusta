@@ -1,7 +1,7 @@
 //! Helpers for structured output (`Agent::generate_as`).
 
+use krusta_core::Error;
 use krusta_core::message::Message;
-use krusta_core::{Error, ErrorCode};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -63,13 +63,10 @@ pub(crate) fn invalid_output(err: serde_json::Error, raw: &str) -> Error {
         end -= 1;
     }
     let ellipsis = if end < raw.len() { "…" } else { "" };
-    Error::new(
-        ErrorCode::Model,
-        format!(
-            "the model's answer does not match the output schema: {err}; raw answer: {}{ellipsis}",
-            &raw[..end]
-        ),
-    )
+    Error::model(format!(
+        "the model's answer does not match the output schema: {err}; raw answer: {}{ellipsis}",
+        &raw[..end]
+    ))
     .with_source(err)
 }
 
@@ -106,7 +103,7 @@ mod tests {
         let raw = "é".repeat(MAX_RAW_IN_ERROR);
         let err = parse::<Point>(&raw).unwrap_err();
         let err = invalid_output(err, &raw);
-        assert_eq!(err.code(), ErrorCode::Model);
+        assert_eq!(err.code(), krusta_core::ErrorCode::Model);
         assert!(err.message().len() < MAX_RAW_IN_ERROR + 200);
         assert!(err.message().ends_with('…'));
     }

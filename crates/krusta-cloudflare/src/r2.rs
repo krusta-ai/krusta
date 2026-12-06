@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use krusta_core::connector::{Blob, BlobMeta, BlobStore};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, LAST_MODIFIED};
 use reqwest::{Method, Response, StatusCode, Url};
 use serde::Deserialize;
@@ -222,8 +222,9 @@ impl R2BlobStore {
         if bucket.is_empty() {
             return Err(Error::invalid_input("bucket name is empty"));
         }
-        let url = Url::parse(endpoint)
-            .map_err(|err| Error::invalid_input(format!("invalid endpoint `{endpoint}`: {err}")))?;
+        let url = Url::parse(endpoint).map_err(|err| {
+            Error::invalid_input(format!("invalid endpoint `{endpoint}`: {err}")).with_source(err)
+        })?;
         let host_name = url
             .host_str()
             .ok_or_else(|| Error::invalid_input(format!("endpoint `{endpoint}` has no host")))?;
@@ -360,7 +361,21 @@ fn last_modified(headers: &HeaderMap) -> Result<Timestamp> {
         .ok()
         .and_then(crate::sigv4::parse_http_date_millis)
         .map(Timestamp)
-        .ok_or_else(|| Error::backend(format!("invalid Last-Modified header {value:?}")))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("invalid Last-Modified header {value:?}"),
+            )
+        })
+}
+
+/// A `ListObjectsV2` body that is not UTF-8 or not the expected XML.
+fn invalid_listing(err: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::new(
+        ErrorCode::Backend,
+        format!("invalid ListObjectsV2 response: {err}"),
+    )
+    .with_source(err)
 }
 
 #[async_trait]
@@ -448,10 +463,8 @@ impl BlobStore for R2BlobStore {
             return Err(s3_error(status, &read_error(response).await));
         }
         let body = read_body(response).await?;
-        let text = String::from_utf8(body)
-            .map_err(|err| Error::backend(format!("invalid ListObjectsV2 response: {err}")))?;
-        let listing: ListBucketResult = quick_xml::de::from_str(&text)
-            .map_err(|err| Error::backend(format!("invalid ListObjectsV2 response: {err}")))?;
+        let text = String::from_utf8(body).map_err(invalid_listing)?;
+        let listing: ListBucketResult = quick_xml::de::from_str(&text).map_err(invalid_listing)?;
         let items = listing
             .contents
             .into_iter()
@@ -459,7 +472,10 @@ impl BlobStore for R2BlobStore {
                 let updated_at = crate::sigv4::parse_iso8601_millis(&object.last_modified)
                     .map(Timestamp)
                     .ok_or_else(|| {
-                        Error::backend(format!("invalid LastModified `{}`", object.last_modified))
+                        Error::new(
+                            ErrorCode::Backend,
+                            format!("invalid LastModified `{}`", object.last_modified),
+                        )
                     })?;
                 Ok(BlobMeta {
                     key: object.key,
@@ -481,6 +497,19 @@ impl BlobStore for R2BlobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_listings_keep_the_parse_error_as_source() {
+        let err = quick_xml::de::from_str::<ListBucketResult>("<nope")
+            .map_err(invalid_listing)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        let source = std::error::Error::source(&err).expect("the parse error is kept");
+        assert!(
+            source.downcast_ref::<quick_xml::DeError>().is_some(),
+            "{source:?}"
+        );
+    }
 
     #[test]
     fn parses_list_objects_v2() {

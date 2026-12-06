@@ -20,7 +20,7 @@ tokio = { workspace = true, features = ["process"] }
 url.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["tokio", "http1"] }
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 tokio = { workspace = true, features = ["io-std", "net", "process"] }
 

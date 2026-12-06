@@ -334,7 +334,7 @@ fn finish_reason_of(response: &CompletionResponse) -> Result<FinishReason> {
         return Ok(FinishReason::ContentFilter);
     }
     if let Some(error) = &response.error {
-        return Err(Error::new(ErrorCode::Model, error.clone()));
+        return Err(Error::model(error.clone()));
     }
     let has_tool_call = response.tool_calls().next().is_some();
     Ok(from_rig_finish_reason(reported.as_ref(), has_tool_call))
@@ -391,16 +391,16 @@ fn from_assistant_content(content: AssistantContent) -> Result<Option<ContentPar
 /// the model wrote, so the tool reports them as invalid and the model can retry.
 fn from_rig_tool_call(call: ToolCall) -> Result<(ToolCallId, ToolName, Value)> {
     let call_id = ToolCallId::try_from(call.id.wire().as_ref()).map_err(|err| {
-        Error::new(
-            ErrorCode::Model,
-            format!("the provider returned an unusable tool call id: {err}"),
-        )
+        Error::model(format!(
+            "the provider returned an unusable tool call id: {err}"
+        ))
+        .with_source(err)
     })?;
     let name = ToolName::try_from(String::from(call.function.name)).map_err(|err| {
-        Error::new(
-            ErrorCode::Model,
-            format!("the provider returned an unusable tool name: {err}"),
-        )
+        Error::model(format!(
+            "the provider returned an unusable tool name: {err}"
+        ))
+        .with_source(err)
     })?;
     let arguments = match call.function.invalid_arguments {
         Some(raw) => Value::String(raw),

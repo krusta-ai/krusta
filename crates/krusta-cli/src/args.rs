@@ -197,9 +197,9 @@ fn parse_dev(mut flags: Flags) -> Result<Command> {
     let addr = flags
         .value("--addr")
         .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
-    let addr = addr
-        .parse()
-        .map_err(|_| Error::invalid_input(format!("--addr {addr:?} is not a host:port address")))?;
+    let addr = addr.parse().map_err(|err: std::net::AddrParseError| {
+        Error::invalid_input(format!("--addr {addr:?} is not a host:port address")).with_source(err)
+    })?;
     let open = if flags.switch("--open") {
         Open::Browser
     } else {
@@ -317,6 +317,13 @@ mod tests {
             parse_str("build").unwrap(),
             Command::Build(BuildArgs::default())
         );
+    }
+
+    #[test]
+    fn invalid_addr_keeps_the_parse_error_as_source() {
+        let err = parse_str("dev --addr nowhere").unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+        assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]

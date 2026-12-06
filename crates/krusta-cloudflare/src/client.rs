@@ -149,9 +149,11 @@ impl CloudflareClient {
         let envelope: Envelope<T> = match serde_json::from_slice(&body) {
             Ok(envelope) => envelope,
             Err(err) if status.is_success() => {
-                return Err(Error::backend(format!(
-                    "unexpected Cloudflare response ({status}): {err}"
-                )));
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!("unexpected Cloudflare response ({status}): {err}"),
+                )
+                .with_source(err));
             }
             // Error pages (gateways, proxies) are not always JSON.
             Err(_) => {
@@ -167,7 +169,7 @@ impl CloudflareClient {
         }
         envelope
             .result
-            .ok_or_else(|| Error::backend("Cloudflare response without `result`"))
+            .ok_or_else(|| Error::new(ErrorCode::Backend, "Cloudflare response without `result`"))
     }
 }
 
@@ -198,7 +200,12 @@ pub(crate) async fn read_error_body(response: Response) -> Vec<u8> {
 /// Reads at most `limit` bytes of `response`. With `truncate`, a longer body is cut;
 /// without it, a longer body fails with `backend`.
 async fn read_limited(mut response: Response, limit: usize, truncate: bool) -> Result<Vec<u8>> {
-    let too_large = || Error::backend(format!("Cloudflare response is larger than {limit} bytes"));
+    let too_large = || {
+        Error::new(
+            ErrorCode::Backend,
+            format!("Cloudflare response is larger than {limit} bytes"),
+        )
+    };
     if !truncate
         && response
             .content_length()
@@ -234,7 +241,13 @@ pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client> {
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
         .timeout(timeout)
         .build()
-        .map_err(|err| Error::backend(format!("cannot build HTTP client: {err}")))
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("cannot build HTTP client: {err}"),
+            )
+            .with_source(err)
+        })
 }
 
 /// Reads a required, non-empty environment variable.
@@ -312,11 +325,7 @@ pub(crate) fn status_error(status: StatusCode, message: &str) -> Error {
 /// timeouts are `timeout`.
 pub(crate) fn network_error(err: reqwest::Error) -> Error {
     if err.is_timeout() {
-        Error::new(
-            ErrorCode::Timeout,
-            format!("Cloudflare request timed out: {err}"),
-        )
-        .with_source(err)
+        Error::timeout(format!("Cloudflare request timed out: {err}")).with_source(err)
     } else {
         Error::backend(err)
     }

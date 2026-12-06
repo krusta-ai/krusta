@@ -10,14 +10,18 @@
 //! [`LaravelAuth`] makes its user the Krusta caller, so each user sees only their own runs,
 //! threads and traces.
 //!
-//! The store on the app's database and queued runs follow in later releases, as described
-//! in RFC 0007.
+//! With a database driver feature, [`LaravelStore`] keeps threads, messages, runs and
+//! checkpoints on the app's own database connection, in tables that the package migrations
+//! create when the app runs `laravel migrate`.
+//!
+//! Queued runs follow in a later release, as described in RFC 0007.
 //!
 //! # Features
 //!
 //! - `queue` (default): queued runs on the app's queue workers (empty until the job lands).
-//! - `postgres`, `mysql`, `sqlite`: the store on the app's database. Turn on the one that
-//!   matches the app's own `laravel-rust` database driver feature.
+//! - `postgres`, `mysql`, `sqlite`: [`LaravelStore`] and the package migrations. Turn on the
+//!   one that matches the app's own `laravel-rust` database driver feature (MariaDB uses
+//!   `mysql`).
 
 mod auth;
 mod caller;
@@ -25,6 +29,8 @@ mod error;
 mod krusta;
 mod provider;
 mod routes;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+mod store;
 
 pub use auth::{LaravelAuth, LaravelCaller};
 pub use caller::{KrustaUser, caller};
@@ -32,6 +38,8 @@ pub use error::to_laravel_error;
 pub use krusta::Krusta;
 pub use provider::KrustaServiceProvider;
 pub use routes::{forward, routes};
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+pub use store::LaravelStore;
 
 /// Request and job timeout for work that waits for a run segment to end: 10 minutes.
 ///

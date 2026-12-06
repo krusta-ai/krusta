@@ -2180,6 +2180,7 @@ dependencies = [
  "futures-util",
  "krusta-core",
  "krusta-server",
+ "krusta-testkit",
  "laravel-rust",
  "serde",
  "serde_json",

@@ -344,7 +344,9 @@ fn stored_id<T: TryFrom<String, Error = Error>>(row: &Row, idx: usize, what: &st
 
 /// Converts an unsigned count or position to the `BIGINT` Postgres stores.
 fn to_i64(value: u64, what: &str) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Error::invalid_input(format!("{what} {value} is too large")))
+    i64::try_from(value).map_err(|err| {
+        Error::invalid_input(format!("{what} {value} is too large")).with_source(err)
+    })
 }
 
 #[cfg(test)]

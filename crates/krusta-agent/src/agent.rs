@@ -9,7 +9,7 @@ use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::runner::RequestContext;
 use krusta_core::tool::{Tool, ToolSpec};
-use krusta_core::{Error, ErrorCode, Result};
+use krusta_core::{Error, Result};
 use krusta_memory::Memory;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -294,11 +294,11 @@ impl Agent {
     /// instead. The last assistant text is parsed as JSON (a fenced ```` ```json ```` block is
     /// accepted). When it does not parse or does not match `T`, the agent tells the model
     /// what was wrong and asks again, up to [`GenerateOptions::structured_retries`] times;
-    /// after that it fails with [`ErrorCode::Model`], with the parse error and the raw text
+    /// after that it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model), with the parse error and the raw text
     /// (truncated) in the message.
     ///
     /// A loop that ends with [`StopReason::MaxSteps`](crate::StopReason::MaxSteps) has no
-    /// final answer: it fails with [`ErrorCode::Model`] at once, without a retry.
+    /// final answer: it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model) at once, without a retry.
     ///
     /// The fallback to schema-in-instructions happens at most once per run, on the first
     /// `unsupported` error of a request with `output_schema`, whatever the error's message
@@ -366,8 +366,7 @@ impl Agent {
             loop {
                 let stop = state.run_steps(&Sink::Discard).await?;
                 if stop == StopReason::MaxSteps {
-                    return Err(Error::new(
-                        ErrorCode::Model,
+                    return Err(Error::model(
                         "the run reached max_steps without a final answer to parse",
                     ));
                 }

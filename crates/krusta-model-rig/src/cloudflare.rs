@@ -727,7 +727,8 @@ impl AiGatewayBuilder {
         let mut headers = self.options.headers()?;
         if let Some(token) = &self.gateway_token {
             let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-                .map_err(|_| Error::invalid_input("invalid AI Gateway token"))?;
+                // `InvalidHeaderValue` never quotes the value, so the token stays out.
+                .map_err(|err| Error::invalid_input("invalid AI Gateway token").with_source(err))?;
             value.set_sensitive(true);
             headers.insert(0, ("cf-aig-authorization", value));
         }
