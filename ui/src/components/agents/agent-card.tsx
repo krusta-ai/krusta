@@ -8,6 +8,7 @@ import type { AgentInfo } from "@/api/types";
 import { Badge, Chip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { fillPage } from "@/lib/paging";
 import { formatDuration } from "@/lib/trace";
 import { agentStats, formatPercent } from "./stats";
 
@@ -79,11 +80,12 @@ function StatusBadge({ agentId }: { agentId: string }) {
 function AgentStatsRow({ agentId }: { agentId: string }) {
   const traces = useQuery({
     queryKey: ["traces", "agent-stats", agentId],
-    queryFn: ({ signal }) => listTraces({ agent_id: agentId, limit: TRACE_SAMPLE }, signal),
+    queryFn: ({ signal }) =>
+      fillPage((cursor, limit) => listTraces({ agent_id: agentId, limit, cursor }, signal), TRACE_SAMPLE),
     refetchInterval: 30_000,
   });
   // Days are counted from when the traces were fetched, not from when the page opened.
-  const stats = traces.data ? agentStats(traces.data.items, traces.dataUpdatedAt, TRACE_SAMPLE) : null;
+  const stats = traces.data ? agentStats(traces.data.items, traces.dataUpdatedAt, traces.data.next_cursor !== undefined) : null;
   const dash = <span className="text-subtle">—</span>;
   const sample = stats ? `Over the last ${stats.count} traces` : undefined;
   return (
