@@ -62,7 +62,7 @@ pub struct Sha256Hex(String);                 // ^[0-9a-f]{64}$
 /// krusta.json. Unknown fields are ignored; agent ids are unique (checked on deserialize).
 pub struct AppConfig {
     pub name: AppName,
-    pub agents: Vec<AgentConfig>,
+    agents: Vec<AgentConfig>,                 // private: read with agents(), add with add_agent()
 }
 
 pub struct AgentConfig {
@@ -77,6 +77,7 @@ impl AppConfig {
     pub fn from_json(json: &str) -> Result<Self>;
     pub fn load(project_dir: &Path) -> Result<Self>;          // blocking, startup only
     pub fn project_dir_from_env() -> Result<PathBuf>;
+    pub fn agents(&self) -> &[AgentConfig];
     pub fn agent(&self, id: &AgentId) -> Option<&AgentConfig>;
     pub fn add_agent(&mut self, agent: AgentConfig) -> Result<()>; // conflict on duplicate id
     pub fn to_json_pretty(&self) -> Result<String>;

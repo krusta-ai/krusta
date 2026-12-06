@@ -10,7 +10,10 @@
 //! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`.
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
 //!   line, `listening on http://<addr>`, to stdout once bound.
-#![allow(clippy::print_stdout)]
+#![expect(
+    clippy::print_stdout,
+    reason = "prints the bound address for the caller"
+)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,13 +28,13 @@ use krusta_core::message::{Message, Role};
 use krusta_core::run::{RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
-use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, UnixNanos, attr};
+use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_core::{Error, Result};
 use krusta_server::{MemoryTraces, Server, SimpleAuth};
 use serde_json::{Map, Value, json};
 
 /// Id of the preloaded trace.
-const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_ID: u128 = 0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736;
 /// Token used when `KRUSTA_API_KEY` is not set.
 const DEFAULT_TOKEN: &str = "dev-token";
 /// Address used when `KRUSTA_ADDR` is not set.
@@ -156,8 +159,8 @@ fn preloaded_trace() -> SpanRecord {
     attributes.insert(attr::GEN_AI_OPERATION_NAME.into(), json!("invoke_agent"));
     attributes.insert(attr::GEN_AI_AGENT_NAME.into(), json!("echo"));
     SpanRecord {
-        trace_id: TRACE_ID.into(),
-        span_id: "00f067aa0ba902b7".into(),
+        trace_id: TraceId::from_u128(TRACE_ID),
+        span_id: SpanId::from_u64(0x00f0_67aa_0ba9_02b7),
         parent_span_id: None,
         name: "invoke_agent echo".into(),
         kind: SpanKind::Agent,

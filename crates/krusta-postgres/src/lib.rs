@@ -18,7 +18,12 @@
 //!   or manage the schema with your own tool using the SQL in [`schema`].
 //!
 //! `migrate()` is idempotent and safe to run from several processes at once: it takes a
-//! transaction-level advisory lock and only uses `CREATE ... IF NOT EXISTS`. Tables are
+//! transaction-level advisory lock and applies, in one transaction, only the migrations
+//! newer than the version recorded for that backend in the `krusta_schema_versions` table
+//! (one row per backend: `store`, `vector`, `queue`). The first migration only uses
+//! `CREATE ... IF NOT EXISTS`, so databases created before versions were recorded are
+//! adopted as they are. A database whose recorded version is newer than this crate knows
+//! is an error instead of a guess. Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
 //! connection's `search_path`; set `search_path` on the pool to isolate tenants or tests
 //! (for example with `?options=-c%20search_path%3Dtenant_1` in the URL).
@@ -102,8 +107,8 @@ use krusta_core::{Error, Result};
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 
-/// The plain SQL each backend's `migrate()` runs, for teams that manage their schema with
-/// their own migration tool.
+/// The plain SQL of each backend's first migration (schema version 1), for teams that
+/// manage their schema with their own migration tool.
 pub mod schema {
     /// Tables of [`PostgresStore`](crate::PostgresStore).
     pub const STORE: &str = include_str!("sql/store.sql");
@@ -189,15 +194,59 @@ fn build_pool(
 }
 
 /// Wraps a driver error as a `backend` error.
-// Takes the error by value so it can be passed to `map_err` directly.
-#[allow(clippy::needless_pass_by_value)]
 fn backend(err: impl Into<BoxError>) -> Error {
     Error::backend(err)
 }
 
-/// Runs `sql` (several statements) in one transaction, holding the migration lock so
-/// concurrent `CREATE ... IF NOT EXISTS` statements cannot race.
-async fn migrate(pool: &PgPool, sql: &str) -> Result<()> {
+/// A group of tables that is migrated together and has its own schema version.
+#[derive(Clone, Copy, Debug)]
+enum Component {
+    /// Tables of [`PostgresStore`].
+    Store,
+    /// Tables of [`PostgresVectorStore`].
+    Vector,
+    /// Tables of [`PostgresQueue`].
+    Queue,
+}
+
+impl Component {
+    /// Key of the component in `krusta_schema_versions`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Vector => "vector",
+            Self::Queue => "queue",
+        }
+    }
+
+    /// The component's migrations, in order. Migration `i` (from 0) brings the component
+    /// from version `i` to `i + 1`. Never edit one that has shipped: add a new one instead.
+    ///
+    /// Migration 1 only uses `IF NOT EXISTS`, so it also adopts databases created before
+    /// versions were recorded.
+    fn migrations(self) -> &'static [&'static str] {
+        match self {
+            Self::Store => &[schema::STORE],
+            Self::Vector => &[schema::VECTOR],
+            Self::Queue => &[schema::QUEUE],
+        }
+    }
+}
+
+/// Table holding the schema version of each [`Component`].
+const SCHEMA_VERSIONS: &str = "
+CREATE TABLE IF NOT EXISTS krusta_schema_versions (
+    component TEXT PRIMARY KEY,
+    version   BIGINT NOT NULL CHECK (version >= 0)
+);";
+
+/// Applies the migrations of `component` newer than its recorded version, and records
+/// the new version, in one transaction. Holds the migration lock so that concurrent
+/// callers apply each migration once. A version newer than this crate knows (written by
+/// a newer release) is an error instead of a guess.
+async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
+    let migrations = component.migrations();
+    let latest = i64::try_from(migrations.len()).map_err(backend)?;
     let mut client = pool.get().await.map_err(backend)?;
     let tx = client.transaction().await.map_err(backend)?;
     tx.execute(
@@ -206,13 +255,40 @@ async fn migrate(pool: &PgPool, sql: &str) -> Result<()> {
     )
     .await
     .map_err(backend)?;
-    tx.batch_execute(sql).await.map_err(backend)?;
+    tx.batch_execute(SCHEMA_VERSIONS).await.map_err(backend)?;
+    let current: i64 = tx
+        .query_opt(
+            "SELECT version FROM krusta_schema_versions WHERE component = $1",
+            &[&component.name()],
+        )
+        .await
+        .map_err(backend)?
+        .map(|row| get(&row, 0))
+        .transpose()?
+        .unwrap_or(0);
+    if current == latest {
+        // Nothing to apply; dropping the transaction rolls it back.
+        return Ok(());
+    }
+    if current < 0 || current > latest {
+        return Err(Error::backend(format!(
+            "{} schema version {current} is not supported by this version of \
+             krusta-postgres (latest is {latest})",
+            component.name()
+        )));
+    }
+    let applied = usize::try_from(current).map_err(backend)?;
+    for sql in &migrations[applied..] {
+        tx.batch_execute(sql).await.map_err(backend)?;
+    }
+    tx.execute(
+        "INSERT INTO krusta_schema_versions (component, version) VALUES ($1, $2)
+         ON CONFLICT (component) DO UPDATE SET version = EXCLUDED.version",
+        &[&component.name(), &latest],
+    )
+    .await
+    .map_err(backend)?;
     tx.commit().await.map_err(backend)
-}
-
-/// Opens a pool for `url`.
-async fn connect(url: &str) -> Result<PgPool> {
-    connect_pool(url).await
 }
 
 /// Runs a statement (prepared once per connection) and returns the number of rows changed.

@@ -49,6 +49,15 @@ describe("applyEvent", () => {
     expect(turn.last_seq).toBe(2);
   });
 
+  it("sums per-call usage and lets run_finished set the total", () => {
+    const partial = run([
+      { type: "usage", usage: { input_tokens: 10, output_tokens: 2 } },
+      { type: "usage", usage: { input_tokens: 5, output_tokens: 3 } },
+    ]);
+    expect(partial.usage).toEqual({ input_tokens: 15, output_tokens: 5 });
+    expect(partial.parts).toEqual([]);
+  });
+
   it("keeps unknown event types instead of failing", () => {
     const turn = run([{ type: "factory_step", step: 2 }, { type: "text_delta", text: "ok" }]);
     expect(turn.parts).toEqual([

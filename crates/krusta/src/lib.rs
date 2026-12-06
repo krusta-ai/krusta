@@ -19,18 +19,91 @@
 //! let msg = Message::user("Olá, Krusta!");
 //! assert_eq!(msg.role, Role::User);
 //! ```
+//!
+//! # Serde and schemars
+//!
+//! Tool inputs and outputs derive `serde` and `schemars` traits. Krusta re-exports both
+//! crates, and `serde_json`, as [`krusta::serde`](mod@serde), [`krusta::schemars`](schemars)
+//! and [`krusta::serde_json`](serde_json), so an application can use them without adding
+//! them to its `Cargo.toml` and always gets the versions Krusta was built with. The
+//! derives look for their crate by name, so point them at the re-export with
+//! `#[serde(crate = "...")]` and `#[schemars(crate = "...")]`:
+//!
+//! ```
+//! use krusta::prelude::*;
+//! use krusta::schemars::JsonSchema;
+//! use krusta::serde::{Deserialize, Serialize};
+//!
+//! /// Input of a `search` tool.
+//! #[derive(Debug, Deserialize, JsonSchema)]
+//! #[serde(crate = "krusta::serde")]
+//! #[schemars(crate = "krusta::schemars")]
+//! struct SearchInput {
+//!     /// What to look for.
+//!     query: String,
+//!     /// Maximum number of hits.
+//!     #[serde(default)]
+//!     limit: Option<u32>,
+//! }
+//!
+//! #[derive(Serialize, JsonSchema)]
+//! #[serde(crate = "krusta::serde")]
+//! #[schemars(crate = "krusta::schemars")]
+//! struct SearchOutput {
+//!     hits: Vec<String>,
+//! }
+//!
+//! struct Search;
+//!
+//! #[async_trait]
+//! impl TypedTool for Search {
+//!     type Input = SearchInput;
+//!     type Output = SearchOutput;
+//!     const NAME: ToolName = ToolName::from_static("search");
+//!     const DESCRIPTION: &'static str = "Searches the documents.";
+//!
+//!     async fn run(&self, _ctx: &ToolContext, input: SearchInput) -> Result<SearchOutput> {
+//!         Ok(SearchOutput { hits: vec![input.query] })
+//!     }
+//! }
+//!
+//! let spec = Search.spec();
+//! assert_eq!(spec.input_schema["properties"]["query"]["type"], "string");
+//! let input: SearchInput =
+//!     krusta::serde_json::from_value(krusta::serde_json::json!({"query": "rust"}))?;
+//! assert_eq!(input.limit, None);
+//! # Ok::<(), Error>(())
+//! ```
+//!
+//! An application that depends on `serde` and `schemars` itself can keep the plain
+//! derives; it must then use the same major versions as Krusta (`serde` 1, `schemars` 1).
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
 pub use krusta_core::{
     api, app, connector, event, id, message, page, run, runner, time, tool, trace,
 };
 
+/// The `schemars` crate (1.x) Krusta derives JSON Schemas with. See
+/// [Serde and schemars](crate#serde-and-schemars) for the `#[schemars(crate = ...)]`
+/// attribute.
+pub use schemars;
+/// The `serde` crate (1.x, with the `derive` feature). See
+/// [Serde and schemars](crate#serde-and-schemars) for the `#[serde(crate = ...)]`
+/// attribute.
+pub use serde;
+/// The `serde_json` crate (1.x): tool arguments and results are `serde_json::Value`s.
+pub use serde_json;
+
 #[cfg(feature = "memory")]
+#[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
 pub use krusta_core::memory;
 
 /// The agent runtime: `Agent`, the tool loop, streaming and structured output. Feature
 /// `agent` (default).
 #[cfg(feature = "agent")]
+#[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
 pub use krusta_agent as agent;
 
 /// Turns an `async fn` into a [`TypedTool`](tool::TypedTool) (feature `macros`, on by
@@ -78,6 +151,7 @@ pub use krusta_agent as agent;
 /// # }
 /// ```
 #[cfg(feature = "macros")]
+#[cfg_attr(docsrs, doc(cfg(feature = "macros")))]
 pub use krusta_macros::tool;
 
 /// Message history memory: the last messages of a thread, recalled into an agent's
@@ -91,55 +165,67 @@ pub use krusta_memory as history;
 /// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,
 /// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
 #[cfg(feature = "rig")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rig")))]
 pub use krusta_model_rig as models;
 
 /// HTTP API v1 server (`krusta-server`). Feature `server`.
 #[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use krusta_server as server;
 
 /// Rust client of the HTTP API v1 (`krusta-client`), with SSE run streams that resume
 /// after a dropped connection. Feature `client`.
 #[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub use krusta_client as client;
 
 /// `PostgreSQL` backends: `Store`, `VectorStore` (pgvector) and `Queue`. Feature `postgres`.
 #[cfg(feature = "postgres")]
+#[cfg_attr(docsrs, doc(cfg(feature = "postgres")))]
 pub use krusta_postgres as postgres;
 
 /// Redis backends: `Cache`, `Store` and `Queue`. Feature `redis`.
 #[cfg(feature = "redis")]
+#[cfg_attr(docsrs, doc(cfg(feature = "redis")))]
 pub use krusta_redis as redis;
 
 /// `SQLite` `Store`, in a local file or in memory. Feature `sqlite`.
 #[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
 pub use krusta_sqlite as sqlite;
 
 /// Cloudflare backends over the public APIs: D1 `Store`, R2 `BlobStore`, Vectorize
 /// `VectorStore`. Feature `cloudflare`.
 #[cfg(feature = "cloudflare")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cloudflare")))]
 pub use krusta_cloudflare as cloudflare;
 
 /// Daytona `SandboxProvider`. Feature `daytona`.
 #[cfg(feature = "daytona")]
+#[cfg_attr(docsrs, doc(cfg(feature = "daytona")))]
 pub use krusta_daytona as daytona;
 
 /// MCP client: the tools of MCP servers (stdio or streamable HTTP) as `Arc<dyn Tool>`.
 /// Feature `mcp`.
 #[cfg(feature = "mcp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
 pub use krusta_mcp as mcp;
 
 /// Code execution and workspace file tools (`execute_code`, `read_file`, `write_file`,
 /// `list_dir`, `search`) over any `SandboxProvider`. Feature `sandbox`.
 #[cfg(feature = "sandbox")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sandbox")))]
 pub use krusta_sandbox as sandbox;
 
 /// Krusta Studio, the web UI, as an axum `Router` under `/studio`. Feature `studio`.
 #[cfg(feature = "studio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "studio")))]
 pub use krusta_studio as studio;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {
     #[cfg(feature = "agent")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
     pub use krusta_agent::{Agent, GenerateOptions};
     pub use krusta_core::connector::{Cache, CacheExt, ModelProvider, Store};
     pub use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId, ToolName};
@@ -147,5 +233,6 @@ pub mod prelude {
     pub use krusta_core::tool::{Tool, ToolContext, TypedTool};
     pub use krusta_core::{Error, ErrorCode, Result, async_trait};
     #[cfg(feature = "macros")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "macros")))]
     pub use krusta_macros::tool;
 }

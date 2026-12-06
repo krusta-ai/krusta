@@ -605,8 +605,13 @@ impl WorkspaceBuilder {
     /// appended, for example `["python3", "-I"]` runs `python3 -I <script>`. Defaults are
     /// in [`Language`].
     #[must_use]
-    pub fn interpreter(mut self, language: Language, argv: Vec<String>) -> Self {
-        self.interpreters.insert(language, argv);
+    pub fn interpreter(
+        mut self,
+        language: Language,
+        argv: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.interpreters
+            .insert(language, argv.into_iter().map(Into::into).collect());
         self
     }
 

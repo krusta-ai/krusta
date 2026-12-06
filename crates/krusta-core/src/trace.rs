@@ -69,6 +69,132 @@ impl JsonSchema for UnixNanos {
     }
 }
 
+/// Defines a fixed-length, lowercase-hex OpenTelemetry id.
+macro_rules! define_hex_id {
+    (
+        $(#[$meta:meta])*
+        $name:ident, $kind:literal, $len:literal, $int:ty, $from_int:ident
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            #[doc = concat!("Number of hex characters in a ", $kind, " id.")]
+            pub const LEN: usize = $len;
+
+            #[doc = concat!("Builds the id from its numeric value, as ", stringify!($len), " lowercase hex characters.")]
+            #[must_use]
+            pub fn $from_int(value: $int) -> Self {
+                Self(format!("{value:0width$x}", width = $len))
+            }
+
+            /// The id as a string slice.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = crate::Error;
+            fn try_from(value: String) -> crate::Result<Self> {
+                let valid = value.len() == $len
+                    && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                if !valid {
+                    return Err(crate::Error::invalid_input(concat!(
+                        $kind, " id must be ", stringify!($len), " lowercase hex characters"
+                    )));
+                }
+                Ok(Self(value))
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = crate::Error;
+            fn try_from(value: &str) -> crate::Result<Self> {
+                Self::try_from(value.to_owned())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = crate::Error;
+            fn from_str(value: &str) -> crate::Result<Self> {
+                Self::try_from(value)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(id: $name) -> String {
+                id.0
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "pattern": concat!("^[0-9a-f]{", stringify!($len), "}$"),
+                    "description": concat!("OpenTelemetry ", $kind, " id: ", stringify!($len), " lowercase hex characters.")
+                })
+            }
+        }
+    };
+}
+
+define_hex_id!(
+    /// Identifies a trace: 32 lowercase hex characters (16 bytes), as in OpenTelemetry.
+    ///
+    /// ```
+    /// use krusta_core::trace::TraceId;
+    ///
+    /// let id = TraceId::try_from("0af7651916cd43dd8448eb211c80319c").unwrap();
+    /// assert_eq!(id.as_str().len(), TraceId::LEN);
+    /// assert!(TraceId::try_from("0AF7651916CD43DD8448EB211C80319C").is_err());
+    /// assert_eq!(TraceId::from_u128(255).as_str(), "000000000000000000000000000000ff");
+    /// ```
+    TraceId,
+    "trace",
+    32,
+    u128,
+    from_u128
+);
+
+define_hex_id!(
+    /// Identifies a span inside a trace: 16 lowercase hex characters (8 bytes).
+    ///
+    /// ```
+    /// use krusta_core::trace::SpanId;
+    ///
+    /// let id: SpanId = "b7ad6b7169203331".parse().unwrap();
+    /// assert_eq!(id.to_string(), "b7ad6b7169203331");
+    /// assert!("b7ad".parse::<SpanId>().is_err());
+    /// assert_eq!(SpanId::from_u64(1).as_str(), "0000000000000001");
+    /// ```
+    SpanId,
+    "span",
+    16,
+    u64,
+    from_u64
+);
+
 /// What a span represents. Maps to the `krusta.span.kind` attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -133,13 +259,13 @@ pub enum SpanStatus {
 /// A finished span.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpanRecord {
-    /// 32 lowercase hex characters (16 bytes), as in OpenTelemetry.
-    pub trace_id: String,
-    /// 16 lowercase hex characters (8 bytes).
-    pub span_id: String,
+    /// Trace the span belongs to.
+    pub trace_id: TraceId,
+    /// The span's own id.
+    pub span_id: SpanId,
     /// Parent span, absent for the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_span_id: Option<String>,
+    pub parent_span_id: Option<SpanId>,
     /// Span name, for example `chat claude-sonnet-5-5`.
     pub name: String,
     /// What the span represents.
@@ -208,8 +334,8 @@ mod tests {
     #[test]
     fn span_times_are_strings_on_the_wire() {
         let span = SpanRecord {
-            trace_id: "0af7651916cd43dd8448eb211c80319c".into(),
-            span_id: "b7ad6b7169203331".into(),
+            trace_id: TraceId::try_from("0af7651916cd43dd8448eb211c80319c").unwrap(),
+            span_id: SpanId::try_from("b7ad6b7169203331").unwrap(),
             parent_span_id: None,
             name: "chat".into(),
             kind: SpanKind::Model,
@@ -239,5 +365,36 @@ mod tests {
             serde_json::from_value::<SpanKind>(json!("retrieval")).unwrap(),
             SpanKind::Custom
         );
+    }
+
+    #[test]
+    fn hex_ids_reject_wrong_length_case_and_characters() {
+        let good = "0af7651916cd43dd8448eb211c80319c";
+        assert!(TraceId::try_from(good).is_ok());
+        for bad in [
+            "",
+            &good[..31],
+            &format!("{good}0"),
+            &good.to_uppercase(),
+            &good.replace('a', "g"),
+        ] {
+            assert!(TraceId::try_from(bad).is_err(), "{bad}");
+        }
+        assert!(SpanId::try_from("b7ad6b7169203331").is_ok());
+        assert!(
+            SpanId::try_from(good).is_err(),
+            "a trace id is not a span id"
+        );
+        let err = serde_json::from_value::<SpanRecord>(json!({
+            "trace_id": "nope", "span_id": "b7ad6b7169203331", "name": "x", "kind": "model",
+            "start_time_unix_nano": "1", "end_time_unix_nano": "2", "status": {"type": "ok"}
+        }));
+        assert!(err.is_err(), "invalid ids are rejected when reading spans");
+    }
+
+    #[test]
+    fn hex_ids_from_integers_are_zero_padded() {
+        assert_eq!(TraceId::from_u128(u128::MAX).as_str(), "f".repeat(32));
+        assert_eq!(SpanId::from_u64(0xab).as_str(), "00000000000000ab");
     }
 }

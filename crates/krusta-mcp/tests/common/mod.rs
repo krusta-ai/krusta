@@ -1,6 +1,12 @@
 //! A small MCP server used by the integration tests (stdio and HTTP).
 
-#![allow(dead_code, unreachable_pub, clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    dead_code,
+    unreachable_pub,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "shared helpers; each test uses a subset; tests fail loudly on errors"
+)]
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -17,7 +17,7 @@ use krusta_core::Error;
 use krusta_core::connector::{ModelInfo, TraceExporter};
 use krusta_core::id::{AgentId, ToolCallId, ToolName};
 use krusta_core::run::{Run, Usage};
-use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, UnixNanos, attr};
+use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use serde_json::{Map, Value};
 
 /// Why a span failed, as [`span_error_status`] turns it into a status.
@@ -58,9 +58,6 @@ fn span_error_status(error: SpanError<'_>) -> SpanStatus {
     SpanStatus::Error { message }
 }
 
-/// Id of an open span: 16 lowercase hex characters.
-pub(crate) type SpanId = String;
-
 /// A span that started and has not ended yet.
 struct OpenSpan {
     span_id: SpanId,
@@ -72,9 +69,9 @@ struct OpenSpan {
 }
 
 impl OpenSpan {
-    fn close(self, trace_id: &str, status: SpanStatus) -> SpanRecord {
+    fn close(self, trace_id: &TraceId, status: SpanStatus) -> SpanRecord {
         SpanRecord {
-            trace_id: trace_id.to_owned(),
+            trace_id: trace_id.clone(),
             span_id: self.span_id,
             parent_span_id: self.parent_span_id,
             name: self.name,
@@ -101,7 +98,7 @@ struct Spans {
 /// that ends the run, since `RunState::finish` consumes the state.
 pub(crate) struct RunTracer {
     exporter: Arc<dyn TraceExporter>,
-    trace_id: String,
+    trace_id: TraceId,
     root: SpanId,
     spans: Mutex<Spans>,
 }
@@ -155,9 +152,9 @@ impl RunTracer {
 
     /// Closes an open span with `status`, adding `attributes`. Does nothing for an unknown
     /// (already closed) span.
-    fn close(&self, span_id: &str, status: SpanStatus, attributes: Map<String, Value>) {
+    fn close(&self, span_id: &SpanId, status: SpanStatus, attributes: Map<String, Value>) {
         let mut spans = self.lock();
-        if let Some(index) = spans.open.iter().position(|s| s.span_id == span_id) {
+        if let Some(index) = spans.open.iter().position(|s| s.span_id == *span_id) {
             let mut open = spans.open.swap_remove(index);
             open.attributes.extend(attributes);
             let record = open.close(&self.trace_id, status);
@@ -178,7 +175,7 @@ impl RunTracer {
 
     /// Closes a `chat` span: `Ok` with the call's usage (also added to the run's total), or
     /// the error's code (see [`span_error_status`]).
-    pub(crate) fn end_chat(&self, span_id: &str, result: std::result::Result<Usage, &Error>) {
+    pub(crate) fn end_chat(&self, span_id: &SpanId, result: std::result::Result<Usage, &Error>) {
         match result {
             Ok(usage) => {
                 self.lock().usage += usage;
@@ -202,7 +199,7 @@ impl RunTracer {
 
     /// Closes an `execute_tool` span: `Ok`, or the error's code (see
     /// [`span_error_status`]). The model's tool result keeps the full message.
-    pub(crate) fn end_tool(&self, span_id: &str, error: Option<&Error>) {
+    pub(crate) fn end_tool(&self, span_id: &SpanId, error: Option<&Error>) {
         let status = error.map_or(SpanStatus::Ok, |err| {
             span_error_status(SpanError::Tool(err))
         });
@@ -253,15 +250,15 @@ impl Drop for RunTracer {
 /// `cancelled`, and returns all finished spans.
 fn close_all(
     spans: &mut Spans,
-    trace_id: &str,
-    root: &str,
+    trace_id: &TraceId,
+    root: &SpanId,
     root_status: SpanStatus,
     root_attributes: Map<String, Value>,
 ) -> Vec<SpanRecord> {
     let mut batch = std::mem::take(&mut spans.finished);
     let mut root_span = None;
     for open in spans.open.drain(..) {
-        if open.span_id == root {
+        if open.span_id == *root {
             root_span = Some(open);
         } else {
             batch.push(open.close(trace_id, span_error_status(SpanError::Cancelled)));
@@ -315,14 +312,14 @@ fn random_u64() -> u64 {
     hasher.finish().max(1)
 }
 
-/// A trace id: 32 lowercase hex characters.
-fn trace_id() -> String {
-    format!("{:016x}{:016x}", random_u64(), random_u64())
+/// A new random trace id.
+fn trace_id() -> TraceId {
+    TraceId::from_u128(u128::from(random_u64()) << 64 | u128::from(random_u64()))
 }
 
-/// A span id: 16 lowercase hex characters.
+/// A new random span id.
 fn span_id() -> SpanId {
-    format!("{:016x}", random_u64())
+    SpanId::from_u64(random_u64())
 }
 
 #[cfg(test)]
@@ -330,18 +327,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ids_are_lowercase_hex_of_the_otel_sizes_and_distinct() {
-        let is_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        let traces: Vec<String> = (0..100).map(|_| trace_id()).collect();
-        let spans: Vec<String> = (0..100).map(|_| span_id()).collect();
-        for id in &traces {
-            assert_eq!(id.len(), 32);
-            assert!(is_hex(id), "{id}");
-        }
-        for id in &spans {
-            assert_eq!(id.len(), 16);
-            assert!(is_hex(id), "{id}");
-        }
+    fn generated_ids_are_distinct() {
+        let traces: Vec<String> = (0..100).map(|_| trace_id().into()).collect();
+        let spans: Vec<String> = (0..100).map(|_| span_id().into()).collect();
         let distinct: std::collections::HashSet<_> = traces.iter().chain(&spans).collect();
         assert_eq!(distinct.len(), 200);
     }
