@@ -374,10 +374,11 @@ impl RunStore for LaravelStore { /* ... */ }
 ```
 
 - Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`,
-  `krusta_resources` (`(tenant_id, owner, resource_id)` primary key, owner `''` when there
-  is none) and `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON `body`:
-  one queued-run record per run, with no foreign key to the run, added by a second package
-  migration). Every table carries `tenant_id` as the first column of its primary key and
+  `krusta_resources` (`(tenant_id, owner_key, id)` primary key, `owner_key` empty when
+  there is none) and `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON
+  `body`: one queued-run record per run, with no foreign key to the run, added by a second
+  package migration). A third package migration keys every table by tenant and adds
+  `krusta_resources`. Every table carries `tenant_id` as the first column of its primary key and
   indexes (RFC 0011). On PostgreSQL the columns and types match `krusta-postgres` (`JSONB`
   payloads), so an app can switch between the two stores on the same database; the
   migrations use `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and
