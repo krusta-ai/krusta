@@ -1,4 +1,4 @@
-# Krusta HTTP API v1. Status: DRAFT until RFC 0006 is accepted. Implemented by `krusta-server`.
+# Krusta HTTP API v1 (RFC 0006, Accepted). Implemented by `krusta-server`.
 # Schemas are referenced from ../schemas, which are generated from the Rust types in
 # krusta-core (`cargo xtask schema`). Never inline a wire type here.
 openapi: 3.1.0
@@ -13,6 +13,7 @@ info:
     cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
   license:
     name: MIT OR Apache-2.0
+    identifier: MIT OR Apache-2.0
 servers:
   - url: http://localhost:4111
 security:
@@ -21,6 +22,7 @@ paths:
   /v1/health:
     get:
       operationId: health
+      summary: Check that the server is up
       security: []
       responses:
         "200":
@@ -31,6 +33,7 @@ paths:
   /v1/agents:
     get:
       operationId: listAgents
+      summary: List agents
       responses:
         "200":
           description: Agents registered in the app.
@@ -50,6 +53,7 @@ paths:
       - { $ref: "#/components/parameters/AgentId" }
     post:
       operationId: createRun
+      summary: Start a run of an agent
       description: >
         Starts a run. With `Accept: text/event-stream` the response is an SSE stream of
         EventEnvelope objects (SSE `id` = `seq`, SSE `event` = the envelope `type`);
@@ -79,6 +83,7 @@ paths:
   /v1/runs:
     get:
       operationId: listRuns
+      summary: List runs
       description: >
         Runs this server keeps in memory (running, suspended, and recently finished),
         newest first, that the caller started (other callers' runs are not listed).
@@ -109,6 +114,7 @@ paths:
       - { $ref: "#/components/parameters/RunId" }
     get:
       operationId: getRun
+      summary: Get a run
       responses:
         "200":
           description: The run.
@@ -129,6 +135,7 @@ paths:
         schema: { type: integer, minimum: 0 }
     get:
       operationId: streamRunEvents
+      summary: Stream the events of a run
       responses:
         "200":
           description: >
@@ -145,6 +152,7 @@ paths:
       - { $ref: "#/components/parameters/RunId" }
     post:
       operationId: resumeRun
+      summary: Resume a suspended run
       description: Resumes a suspended run (for example after a human approval).
       requestBody:
         required: true
@@ -164,6 +172,7 @@ paths:
       - { $ref: "#/components/parameters/RunId" }
     post:
       operationId: cancelRun
+      summary: Cancel a run
       responses:
         "200":
           description: Cancelled.
@@ -175,6 +184,7 @@ paths:
   /v1/threads:
     get:
       operationId: listThreads
+      summary: List the threads of a resource
       parameters:
         - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
@@ -197,6 +207,7 @@ paths:
       - { $ref: "#/components/parameters/ThreadId" }
     get:
       operationId: getThread
+      summary: Get a thread
       responses:
         "200":
           description: The thread.
@@ -207,6 +218,7 @@ paths:
         default: { $ref: "#/components/responses/Error" }
     delete:
       operationId: deleteThread
+      summary: Delete a thread
       responses:
         "204": { description: Deleted (also when it did not exist). }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -216,6 +228,7 @@ paths:
       - { $ref: "#/components/parameters/ThreadId" }
     get:
       operationId: listMessages
+      summary: List the messages of a thread
       parameters:
         - { $ref: "#/components/parameters/Limit" }
         - { $ref: "#/components/parameters/Cursor" }
@@ -235,6 +248,7 @@ paths:
   /v1/traces:
     get:
       operationId: listTraces
+      summary: List traces
       parameters:
         - { name: agent_id, in: query, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
@@ -260,6 +274,7 @@ paths:
         schema: { type: string, pattern: "^[0-9a-f]{32}$" }
     get:
       operationId: getTrace
+      summary: Get a trace
       responses:
         "200":
           description: Every span of the trace, ordered by start time.

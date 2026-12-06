@@ -1,6 +1,6 @@
 //! Message history memory: recall before the first model call, save on completion.
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod support;
 

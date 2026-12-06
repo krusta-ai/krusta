@@ -22,7 +22,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `BlobStore` | files | keys are `/` paths; `list` by prefix in key order |
 | `Queue` | background jobs | at-least-once; leases with visibility timeout; handlers must be idempotent |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
-| `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; streaming ends with one `Finish`; default `stream` replays `generate` |
+| `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
 | `TraceExporter` | sending spans | batches, never blocks agents |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
@@ -56,6 +56,8 @@ async fn postgres_store_conforms() {
 
 Phase 0 ships suites for `Store` and `Cache`, checked against the memory backends. Suites
 for the other traits arrive with their first real backend.
+`krusta_testkit::model` and `krusta_testkit::embedding` check `ModelProvider` and
+`EmbeddingModel`; `krusta-model-rig` runs them over a faked HTTP transport.
 
 ## Open questions
 

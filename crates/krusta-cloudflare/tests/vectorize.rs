@@ -5,7 +5,7 @@
 //! Request and response mapping is unit-tested offline in `src/vectorize.rs`.
 
 // Test helpers outside `#[test]` functions panic on failure on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, 
 use krusta_testkit::vector;
 use serde_json::{Map, Value, json};
 
-#[allow(clippy::print_stderr)]
+#[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
 fn store() -> Option<VectorizeStore> {
     let has = |name| std::env::var(name).is_ok_and(|v| !v.is_empty());
     if !(has("CLOUDFLARE_ACCOUNT_ID") && has("CLOUDFLARE_API_TOKEN")) {

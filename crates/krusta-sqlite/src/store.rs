@@ -7,7 +7,7 @@ use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::error::BoxError;
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
@@ -32,11 +32,67 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
 /// file closes the connection, which checkpoints the write-ahead log into the database
-/// file and may briefly block the dropping thread. See the [crate docs](crate) for
-/// migrations and concurrency.
+/// file. Inside a Tokio runtime that close runs on the blocking thread pool, so the drop
+/// does not block an async worker. See the [crate docs](crate) for migrations and
+/// concurrency.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<OwnedConnection>>,
+}
+
+/// The store's connection, closed off the async runtime when dropped.
+///
+/// Closing a connection on a file checkpoints the write-ahead log, which is blocking disk
+/// I/O. When a Tokio runtime is available, `Drop` moves the connection to the blocking
+/// thread pool (`spawn_blocking`) and closes it there; otherwise it closes it inline.
+/// While the runtime shuts down, Tokio may refuse or cancel the blocking task; it then
+/// drops the closure, which still closes the connection (no leak, no panic).
+#[derive(Debug)]
+struct OwnedConnection {
+    /// Always `Some` until `Drop` takes it.
+    conn: Option<Connection>,
+    /// Test hook: receives the id of the thread that closed the connection.
+    #[cfg(test)]
+    closed: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
+}
+
+impl OwnedConnection {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn: Some(conn),
+            #[cfg(test)]
+            closed: None,
+        }
+    }
+
+    /// The open connection.
+    fn get_mut(&mut self) -> Result<&mut Connection> {
+        self.conn
+            .as_mut()
+            .ok_or_else(|| Error::backend("SQLite connection already closed"))
+    }
+}
+
+impl Drop for OwnedConnection {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let closed = self.closed.take();
+        let close = move || {
+            drop(conn);
+            #[cfg(test)]
+            if let Some(closed) = closed {
+                let _ = closed.send(std::thread::current().id());
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            // Detached: nothing waits for the close.
+            Ok(runtime) => drop(runtime.spawn_blocking(close)),
+            Err(_) => close(),
+        }
+    }
 }
 
 impl SqliteStore {
@@ -84,7 +140,7 @@ impl SqliteStore {
 
     fn from_connection(conn: Connection) -> Self {
         Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(OwnedConnection::new(conn))),
         }
     }
 
@@ -99,7 +155,7 @@ impl SqliteStore {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::backend("SQLite connection lock poisoned"))?;
-            f(&mut conn)
+            f(conn.get_mut()?)
         })
         .await
         .map_err(backend)?
@@ -201,8 +257,6 @@ fn schema_is_current(current: i64) -> Result<bool> {
 }
 
 /// Wraps a driver error as a `backend` error.
-// Takes the error by value so it can be passed to `map_err` directly.
-#[allow(clippy::needless_pass_by_value)]
 fn backend(err: impl Into<BoxError>) -> Error {
     Error::backend(err)
 }
@@ -223,29 +277,13 @@ fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T
         .map_err(|err| Error::backend(format!("corrupt {what} in SQLite: {err}")))
 }
 
-/// Cursor of `list_threads`: the last thread's `created_at` and id.
-fn thread_cursor(thread: &Thread) -> String {
-    format!("{}:{}", thread.created_at.as_millis(), thread.id)
-}
+/// First page of `list_messages`: `?1` thread id, `?2` limit.
+const FIRST_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
+     WHERE thread_id = ?1 ORDER BY position LIMIT ?2";
 
-fn parse_thread_cursor(cursor: &str) -> Result<(i64, String)> {
-    cursor
-        .split_once(':')
-        .and_then(|(millis, id)| Some((millis.parse().ok()?, id.to_owned())))
-        .ok_or_else(|| Error::invalid_input("invalid cursor"))
-}
-
-fn parse_message_cursor(cursor: &str) -> Result<i64> {
-    cursor
-        .parse()
-        .map_err(|_| Error::invalid_input("invalid cursor"))
-}
-
-/// Page size as a SQL `LIMIT`, plus one extra row to know whether a next page exists.
-fn limit_plus_one(page: &PageRequest) -> i64 {
-    // `effective_limit` is at most `MAX_PAGE_SIZE`, so this never saturates.
-    i64::try_from(page.effective_limit()).unwrap_or(i64::MAX) + 1
-}
+/// Following pages of `list_messages`: `?1` thread id, `?2` last position, `?3` limit.
+const NEXT_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
+     WHERE thread_id = ?1 AND position > ?2 ORDER BY position LIMIT ?3";
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
 const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
@@ -308,16 +346,15 @@ impl ThreadStore for SqliteStore {
     async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         let id = id.clone();
         self.call(move |conn| {
-            let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
-                ))
-                .map_err(backend)?;
-            let mut rows = stmt.query([id.as_str()]).map_err(backend)?;
-            rows.next()
-                .map_err(backend)?
-                .map(thread_from_row)
-                .transpose()
+            conn.prepare_cached(&format!(
+                "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row([id.as_str()], |row| Ok(thread_from_row(row)))
+                    .optional()
+            })
+            .map_err(backend)?
+            .transpose()
         })
         .await
     }
@@ -330,11 +367,11 @@ impl ThreadStore for SqliteStore {
         let after = page
             .cursor
             .as_deref()
-            .map(parse_thread_cursor)
+            .map(ThreadCursor::try_from)
             .transpose()?;
         let resource = resource.clone();
         let limit = page.effective_limit();
-        let fetch = limit_plus_one(page);
+        let fetch = page.limit_plus_one();
         let mut items = self
             .call(move |conn| {
                 // Newest first, the id breaks ties (same order as `MemoryStore`). The first
@@ -355,7 +392,12 @@ impl ThreadStore for SqliteStore {
                 .map_err(backend)?;
                 let mut rows = match after {
                     None => stmt.query(params![resource.as_str(), fetch]),
-                    Some((millis, id)) => stmt.query(params![resource.as_str(), millis, id, fetch]),
+                    Some(ThreadCursor { created_at, id }) => stmt.query(params![
+                        resource.as_str(),
+                        created_at.as_millis(),
+                        id,
+                        fetch
+                    ]),
                 }
                 .map_err(backend)?;
                 collect_rows(&mut rows, thread_from_row)
@@ -363,7 +405,9 @@ impl ThreadStore for SqliteStore {
             .await?;
         let next_cursor = if items.len() > limit {
             items.truncate(limit);
-            items.last().map(thread_cursor)
+            items
+                .last()
+                .map(|thread| ThreadCursor::after(thread).to_string())
         } else {
             None
         };
@@ -426,23 +470,28 @@ impl ThreadStore for SqliteStore {
         let after = page
             .cursor
             .as_deref()
-            .map(parse_message_cursor)
+            .map(MessageCursor::try_from)
             .transpose()?;
         let thread = thread.clone();
         let limit = page.effective_limit();
-        let fetch = limit_plus_one(page);
+        let fetch = page.limit_plus_one();
         let rows = self
             .call(move |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT position, body FROM krusta_messages \
-                         WHERE thread_id = ?1 AND (?2 IS NULL OR position > ?2) \
-                         ORDER BY position LIMIT ?3",
-                    )
-                    .map_err(backend)?;
-                let mut rows = stmt
-                    .query(params![thread.as_str(), after, fetch])
-                    .map_err(backend)?;
+                // Separate statements for the first page and the following ones, so the
+                // bound is a plain `position > ?` that seeks the primary key
+                // (thread_id, position) instead of scanning the thread from its start.
+                let mut stmt = match after {
+                    None => conn.prepare_cached(FIRST_MESSAGES),
+                    Some(_) => conn.prepare_cached(NEXT_MESSAGES),
+                }
+                .map_err(backend)?;
+                let mut rows = match after {
+                    None => stmt.query(params![thread.as_str(), fetch]),
+                    Some(MessageCursor(position)) => {
+                        stmt.query(params![thread.as_str(), position, fetch])
+                    }
+                }
+                .map_err(backend)?;
                 collect_rows(&mut rows, |row| {
                     Ok((get::<i64>(row, 0)?, get::<String>(row, 1)?))
                 })
@@ -450,7 +499,7 @@ impl ThreadStore for SqliteStore {
             .await?;
         let next_cursor = if rows.len() > limit {
             rows.get(limit - 1)
-                .map(|(position, _)| position.to_string())
+                .map(|(position, _)| MessageCursor(*position).to_string())
         } else {
             None
         };
@@ -556,5 +605,84 @@ impl RunStore for SqliteStore {
             })
         })
         .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+    use std::time::Duration;
+
+    use rusqlite::params;
+
+    use super::{FIRST_MESSAGES, NEXT_MESSAGES, SqliteStore};
+
+    /// Installs the close hook on `store` and returns the receiving end.
+    fn watch_close(store: &SqliteStore) -> mpsc::Receiver<ThreadId> {
+        let (tx, rx) = mpsc::channel();
+        store.conn.lock().unwrap().closed = Some(tx);
+        rx
+    }
+
+    // `#[tokio::test]` runs a current-thread runtime on the test thread, so closing inline
+    // would report the test thread's id.
+    #[tokio::test]
+    async fn dropping_inside_a_runtime_closes_on_another_thread() {
+        let store = SqliteStore::in_memory().unwrap();
+        let closed = watch_close(&store);
+        drop(store);
+        let closed_on = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(closed_on, thread::current().id());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_on_a_worker_closes_on_another_thread() {
+        let (worker, closed) = tokio::spawn(async {
+            let store = SqliteStore::in_memory().unwrap();
+            let closed = watch_close(&store);
+            drop(store);
+            (thread::current().id(), closed)
+        })
+        .await
+        .unwrap();
+        let closed_on = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(closed_on, worker);
+    }
+
+    #[test]
+    fn dropping_outside_a_runtime_closes_inline() {
+        let store = SqliteStore::in_memory().unwrap();
+        let closed = watch_close(&store);
+        drop(store);
+        assert_eq!(closed.try_recv().unwrap(), thread::current().id());
+    }
+
+    /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.
+    fn query_plan(store: &SqliteStore, sql: &str, params: impl rusqlite::Params) -> String {
+        let mut guard = store.conn.lock().unwrap();
+        let conn = guard.get_mut().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let details = stmt
+            .query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        details.join("\n")
+    }
+
+    #[test]
+    fn list_messages_seeks_the_primary_key_index() {
+        let store = SqliteStore::in_memory().unwrap();
+        assert_eq!(
+            query_plan(&store, FIRST_MESSAGES, params!["thr_1", 51]),
+            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (thread_id=?)"
+        );
+        // The bound on `position` is part of the index seek, not a filter on a scan of
+        // the whole thread.
+        assert_eq!(
+            query_plan(&store, NEXT_MESSAGES, params!["thr_1", 10, 51]),
+            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (thread_id=? AND position>?)"
+        );
     }
 }

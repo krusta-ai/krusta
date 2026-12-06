@@ -18,7 +18,12 @@
 //!   or manage the schema with your own tool using the SQL in [`schema`].
 //!
 //! `migrate()` is idempotent and safe to run from several processes at once: it takes a
-//! transaction-level advisory lock and only uses `CREATE ... IF NOT EXISTS`. Tables are
+//! transaction-level advisory lock and applies, in one transaction, only the migrations
+//! newer than the version recorded for that backend in the `krusta_schema_versions` table
+//! (one row per backend: `store`, `vector`, `queue`). The first migration only uses
+//! `CREATE ... IF NOT EXISTS`, so databases created before versions were recorded are
+//! adopted as they are. A database whose recorded version is newer than this crate knows
+//! is an error instead of a guess. Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
 //! connection's `search_path`; set `search_path` on the pool to isolate tenants or tests
 //! (for example with `?options=-c%20search_path%3Dtenant_1` in the URL).
@@ -37,6 +42,8 @@
 //!   TLS), but the server certificate is **not** verified, as in libpq.
 //! - `verify-ca`, `verify-full`: the certificate is verified against the operating system's
 //!   root store, including the host name (so `verify-ca` behaves like `verify-full`).
+//!
+//! As in libpq, when `sslmode` appears more than once the last one wins.
 //!
 //! For other setups (a private CA, client certificates), build the pool yourself with
 //! [`deadpool_postgres`] and pass it to `from_pool`.
@@ -92,14 +99,16 @@ pub use deadpool_postgres::Pool as PgPool;
 /// Re-exported so applications use the same `tokio-postgres` version as this crate.
 pub use tokio_postgres;
 
-use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime};
+use std::time::Duration;
+
+use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime, Timeouts};
 use krusta_core::error::BoxError;
 use krusta_core::{Error, Result};
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 
-/// The plain SQL each backend's `migrate()` runs, for teams that manage their schema with
-/// their own migration tool.
+/// The plain SQL of each backend's first migration (schema version 1), for teams that
+/// manage their schema with their own migration tool.
 pub mod schema {
     /// Tables of [`PostgresStore`](crate::PostgresStore).
     pub const STORE: &str = include_str!("sql/store.sql");
@@ -116,12 +125,25 @@ const MIGRATION_LOCK: i64 = 0x6b72_7573_7461;
 /// Most connections a pool from [`connect_pool`] opens.
 const MAX_CONNECTIONS: usize = 10;
 
+/// How long a pool from [`connect_pool`] waits for a free connection when all
+/// [`MAX_CONNECTIONS`] are in use.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a pool from [`connect_pool`] may take to open one connection (TCP, TLS and
+/// authentication).
+const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A bound query parameter.
 type Param<'a> = &'a (dyn ToSql + Sync);
 
 /// Opens a pool of at most 10 connections to `url` (a `postgres://` URL or a libpq
 /// `key=value` string) and checks that one connection succeeds. TLS follows the URL's
 /// `sslmode` (see the [crate docs](crate#tls)).
+///
+/// Getting a connection from the pool fails with a `backend` error instead of waiting
+/// forever: after 30 seconds when all 10 connections are in use, and after 10 seconds when
+/// opening a new connection hangs. For other limits, build the pool yourself with
+/// [`deadpool_postgres`].
 ///
 /// ```no_run
 /// # async fn run() -> krusta_core::Result<()> {
@@ -135,6 +157,27 @@ pub async fn connect_pool(url: &str) -> Result<PgPool> {
     let (config, tls) = tokio::task::spawn_blocking(move || tls::config(&url))
         .await
         .map_err(backend)??;
+    let pool = build_pool(config, tls, pool_timeouts())?;
+    drop(pool.get().await.map_err(backend)?);
+    Ok(pool)
+}
+
+/// The timeouts of a pool from [`connect_pool`]. Recycling needs none: with
+/// [`RecyclingMethod::Fast`] it sends nothing to the server.
+fn pool_timeouts() -> Timeouts {
+    Timeouts {
+        wait: Some(WAIT_TIMEOUT),
+        create: Some(CREATE_TIMEOUT),
+        recycle: None,
+    }
+}
+
+/// Builds the pool without connecting. Timeouts need a runtime to fire.
+fn build_pool(
+    config: tokio_postgres::Config,
+    tls: tokio_postgres_rustls::MakeRustlsConnect,
+    timeouts: Timeouts,
+) -> Result<PgPool> {
     let manager = Manager::from_config(
         config,
         tls,
@@ -142,25 +185,68 @@ pub async fn connect_pool(url: &str) -> Result<PgPool> {
             recycling_method: RecyclingMethod::Fast,
         },
     );
-    let pool = PgPool::builder(manager)
+    PgPool::builder(manager)
         .max_size(MAX_CONNECTIONS)
         .runtime(Runtime::Tokio1)
+        .timeouts(timeouts)
         .build()
-        .map_err(backend)?;
-    drop(pool.get().await.map_err(backend)?);
-    Ok(pool)
+        .map_err(backend)
 }
 
 /// Wraps a driver error as a `backend` error.
-// Takes the error by value so it can be passed to `map_err` directly.
-#[allow(clippy::needless_pass_by_value)]
 fn backend(err: impl Into<BoxError>) -> Error {
     Error::backend(err)
 }
 
-/// Runs `sql` (several statements) in one transaction, holding the migration lock so
-/// concurrent `CREATE ... IF NOT EXISTS` statements cannot race.
-async fn migrate(pool: &PgPool, sql: &str) -> Result<()> {
+/// A group of tables that is migrated together and has its own schema version.
+#[derive(Clone, Copy, Debug)]
+enum Component {
+    /// Tables of [`PostgresStore`].
+    Store,
+    /// Tables of [`PostgresVectorStore`].
+    Vector,
+    /// Tables of [`PostgresQueue`].
+    Queue,
+}
+
+impl Component {
+    /// Key of the component in `krusta_schema_versions`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Vector => "vector",
+            Self::Queue => "queue",
+        }
+    }
+
+    /// The component's migrations, in order. Migration `i` (from 0) brings the component
+    /// from version `i` to `i + 1`. Never edit one that has shipped: add a new one instead.
+    ///
+    /// Migration 1 only uses `IF NOT EXISTS`, so it also adopts databases created before
+    /// versions were recorded.
+    fn migrations(self) -> &'static [&'static str] {
+        match self {
+            Self::Store => &[schema::STORE],
+            Self::Vector => &[schema::VECTOR],
+            Self::Queue => &[schema::QUEUE],
+        }
+    }
+}
+
+/// Table holding the schema version of each [`Component`].
+const SCHEMA_VERSIONS: &str = "
+CREATE TABLE IF NOT EXISTS krusta_schema_versions (
+    component TEXT PRIMARY KEY,
+    version   BIGINT NOT NULL CHECK (version >= 0)
+);";
+
+/// Applies the migrations of `component` newer than its recorded version, and records
+/// the new version, in one transaction. Holds the migration lock so that concurrent
+/// callers apply each migration once. A version newer than this crate knows (written by
+/// a newer release) is an error instead of a guess.
+async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
+    let migrations = component.migrations();
+    let latest = i64::try_from(migrations.len()).map_err(backend)?;
     let mut client = pool.get().await.map_err(backend)?;
     let tx = client.transaction().await.map_err(backend)?;
     tx.execute(
@@ -169,13 +255,40 @@ async fn migrate(pool: &PgPool, sql: &str) -> Result<()> {
     )
     .await
     .map_err(backend)?;
-    tx.batch_execute(sql).await.map_err(backend)?;
+    tx.batch_execute(SCHEMA_VERSIONS).await.map_err(backend)?;
+    let current: i64 = tx
+        .query_opt(
+            "SELECT version FROM krusta_schema_versions WHERE component = $1",
+            &[&component.name()],
+        )
+        .await
+        .map_err(backend)?
+        .map(|row| get(&row, 0))
+        .transpose()?
+        .unwrap_or(0);
+    if current == latest {
+        // Nothing to apply; dropping the transaction rolls it back.
+        return Ok(());
+    }
+    if current < 0 || current > latest {
+        return Err(Error::backend(format!(
+            "{} schema version {current} is not supported by this version of \
+             krusta-postgres (latest is {latest})",
+            component.name()
+        )));
+    }
+    let applied = usize::try_from(current).map_err(backend)?;
+    for sql in &migrations[applied..] {
+        tx.batch_execute(sql).await.map_err(backend)?;
+    }
+    tx.execute(
+        "INSERT INTO krusta_schema_versions (component, version) VALUES ($1, $2)
+         ON CONFLICT (component) DO UPDATE SET version = EXCLUDED.version",
+        &[&component.name(), &latest],
+    )
+    .await
+    .map_err(backend)?;
     tx.commit().await.map_err(backend)
-}
-
-/// Opens a pool for `url`.
-async fn connect(url: &str) -> Result<PgPool> {
-    connect_pool(url).await
 }
 
 /// Runs a statement (prepared once per connection) and returns the number of rows changed.
@@ -207,4 +320,91 @@ fn get<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T> {
 /// Converts an unsigned count or position to the `BIGINT` Postgres stores.
 fn to_i64(value: u64, what: &str) -> Result<i64> {
     i64::try_from(value).map_err(|_| Error::invalid_input(format!("{what} {value} is too large")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use deadpool_postgres::{PoolError, TimeoutType};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// A server that accepts TCP connections (the kernel completes the handshake) but never
+    /// answers, so opening a Postgres connection to it hangs.
+    async fn silent_server() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (
+            listener,
+            format!("host=127.0.0.1 port={port} sslmode=disable"),
+        )
+    }
+
+    /// A pool for `url` with short timeouts.
+    fn short_pool(url: &str, wait: Duration, create: Duration) -> PgPool {
+        let (config, tls) = tls::config(url).unwrap();
+        let timeouts = Timeouts {
+            wait: Some(wait),
+            create: Some(create),
+            recycle: None,
+        };
+        build_pool(config, tls, timeouts).unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_pool_gives_up_on_a_silent_server() {
+        let (_server, url) = silent_server().await;
+        let start = Instant::now();
+        let result = tokio::time::timeout(CREATE_TIMEOUT * 2, connect_pool(&url)).await;
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "connect_pool did not time out"
+        );
+        assert!(start.elapsed() >= CREATE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn opening_a_connection_times_out() {
+        let (_server, url) = silent_server().await;
+        let pool = short_pool(&url, WAIT_TIMEOUT, Duration::from_millis(50));
+        let result = tokio::time::timeout(Duration::from_secs(5), pool.get()).await;
+        assert!(matches!(
+            result,
+            Ok(Err(PoolError::Timeout(TimeoutType::Create)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_free_connection_times_out() {
+        let (_server, url) = silent_server().await;
+        let pool = short_pool(&url, Duration::from_millis(50), Duration::from_secs(30));
+        // Every slot is taken by a connection that never finishes opening.
+        let busy: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.get().await.map(drop) })
+            })
+            .collect();
+        // Users of the pool: those holding a connection plus those waiting for one.
+        let users =
+            |status: deadpool_postgres::Status| status.size - status.available + status.waiting;
+        while users(pool.status()) < MAX_CONNECTIONS {
+            tokio::task::yield_now().await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), pool.get()).await;
+        assert!(matches!(
+            result,
+            Ok(Err(PoolError::Timeout(TimeoutType::Wait)))
+        ));
+        busy.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    #[test]
+    fn connect_pool_sets_wait_and_create_timeouts() {
+        let timeouts = pool_timeouts();
+        assert_eq!(timeouts.wait, Some(WAIT_TIMEOUT));
+        assert_eq!(timeouts.create, Some(CREATE_TIMEOUT));
+    }
 }

@@ -1,5 +1,5 @@
 //! End-to-end tests of the client against a real `krusta_server::Server` on a local port.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use krusta_core::page::PageRequest;
 use krusta_core::run::{RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
+use krusta_core::trace::TraceId;
 use krusta_core::{ErrorCode, Result};
 use krusta_server::axum;
 use krusta_server::axum::body::Body;
@@ -482,6 +483,61 @@ async fn threads_messages_and_traces() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);
-    let err = client.get_trace("not-hex").await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let err = client.get_trace(&TraceId::from_u128(1)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+}
+
+/// Serves `router` on a local port and returns its URL.
+async fn serve(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn only_api_not_found_responses_are_absence() {
+    use krusta_server::axum::http::StatusCode;
+    use krusta_server::axum::routing::get;
+
+    let plain = || async { (StatusCode::NOT_FOUND, "404 page not found") };
+    let envelope = || async {
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": {"code": "not_found", "message": "gone"}})),
+        )
+    };
+    let url = serve(
+        axum::Router::new()
+            .route("/v1/runs/{id}", get(plain))
+            .route("/v1/threads/{id}", get(envelope)),
+    )
+    .await;
+    let client = Client::new(&url).unwrap();
+
+    let run = RunId::try_from("run_1").unwrap();
+    let err = client.get_run(&run).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+
+    let thread = ThreadId::try_from("t_1").unwrap();
+    assert!(client.get_thread(&thread).await.unwrap().is_none());
+
+    // No route at all: Axum's empty 404.
+    let err = client
+        .get_trace(&TraceId::from_u128(0xa))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_wrong_base_url_is_an_error_not_absence() {
+    let server = start_server(no_cut()).await;
+    let client = Client::new(&format!("{}/api", server.url))
+        .unwrap()
+        .with_token(TOKEN);
+    let run = RunId::try_from("run_nope").unwrap();
+    assert!(client.get_run(&run).await.is_err());
+    let thread = ThreadId::try_from("t_nope").unwrap();
+    assert!(client.get_thread(&thread).await.is_err());
 }

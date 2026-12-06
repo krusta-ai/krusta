@@ -1500,6 +1500,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "krusta-core",
+ "krusta-testkit",
  "rig-core",
  "serde_json",
  "tokio",

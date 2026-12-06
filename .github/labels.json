@@ -270,7 +270,8 @@
       "color": "5319e7",
       "description": "Found by the weekly Claude audit",
       "repos": [
-        "krusta"
+        "krusta",
+        "krusta-site"
       ]
     },
     {

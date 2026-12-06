@@ -1,0 +1,80 @@
+{
+  "name": "@krusta/chat",
+  "version": "0.0.0",
+  "description": "Chat components for Krusta agents: streaming answers and tool approval, for React, Vue and Svelte",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./vue": {
+      "types": "./dist/vue.d.ts",
+      "import": "./dist/vue.js"
+    },
+    "./svelte": {
+      "types": "./dist/svelte/index.d.ts",
+      "svelte": "./dist/svelte/index.js",
+      "import": "./dist/svelte/index.js"
+    },
+    "./svelte/store": {
+      "types": "./dist/svelte/store.d.ts",
+      "import": "./dist/svelte/store.js"
+    },
+    "./svelte/KrustaChat.svelte": {
+      "types": "./dist/svelte/KrustaChat.svelte.d.ts",
+      "svelte": "./dist/svelte/KrustaChat.svelte"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-svelte.mjs",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "npm run typecheck && vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts"
+  },
+  "peerDependencies": {
+    "@krusta/client": "0.x",
+    "react": ">=18",
+    "svelte": "^5.0.0",
+    "vue": "^3.3.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "svelte": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@krusta/client": "file:../ts",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "happy-dom": "21.0.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "svelte": "5.60.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "vue": "3.5.47"
+  }
+}

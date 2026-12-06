@@ -4,6 +4,7 @@
 //! the official `aws-sigv4` crate would pull in the AWS Smithy runtime.
 
 use hmac::{Hmac, Mac};
+use krusta_core::{Error, Result};
 use sha2::{Digest, Sha256};
 
 /// SHA-256 of an empty body, used by every request without a payload.
@@ -55,15 +56,11 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    // HMAC accepts keys of any length, so `new_from_slice` cannot fail.
-    match Hmac::<Sha256>::new_from_slice(key) {
-        Ok(mut mac) => {
-            mac.update(data);
-            mac.finalize().into_bytes().to_vec()
-        }
-        Err(_) => Vec::new(),
-    }
+fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|err| Error::backend(format!("cannot set up HMAC-SHA256: {err}")))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 /// URI-encodes one value the way `SigV4` wants: everything but `A-Z a-z 0-9 - _ . ~`.
@@ -104,7 +101,10 @@ pub(crate) fn canonical_query(query: &[(&str, String)]) -> String {
 
 /// Signs a request. The caller must send `host`, `x-amz-date` and `x-amz-content-sha256`
 /// headers with the values used here.
-pub(crate) fn sign(key: &SigningKey, request: &SignRequest<'_>) -> SignedHeaders {
+///
+/// Fails with `backend` only if HMAC-SHA256 rejects a key, which it never does (HMAC takes
+/// keys of any length).
+pub(crate) fn sign(key: &SigningKey, request: &SignRequest<'_>) -> Result<SignedHeaders> {
     let amz_date = amz_date(request.unix_seconds);
     let date = &amz_date[..8];
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
@@ -127,18 +127,18 @@ pub(crate) fn sign(key: &SigningKey, request: &SignRequest<'_>) -> SignedHeaders
     let k_date = hmac(
         format!("AWS4{}", key.secret_access_key).as_bytes(),
         date.as_bytes(),
-    );
-    let k_region = hmac(&k_date, key.region.as_bytes());
-    let k_service = hmac(&k_region, b"s3");
-    let k_signing = hmac(&k_service, b"aws4_request");
-    let signature = hex(&hmac(&k_signing, string_to_sign.as_bytes()));
-    SignedHeaders {
+    )?;
+    let k_region = hmac(&k_date, key.region.as_bytes())?;
+    let k_service = hmac(&k_region, b"s3")?;
+    let k_signing = hmac(&k_service, b"aws4_request")?;
+    let signature = hex(&hmac(&k_signing, string_to_sign.as_bytes())?);
+    Ok(SignedHeaders {
         authorization: format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
             key.access_key_id
         ),
         amz_date,
-    }
+    })
 }
 
 /// Days since 1970-01-01 to a civil date (proleptic Gregorian), after Howard Hinnant.
@@ -262,7 +262,8 @@ mod tests {
                 payload_sha256: EMPTY_SHA256,
                 unix_seconds: 1_369_353_600, // 2013-05-24T00:00:00Z
             },
-        );
+        )
+        .unwrap();
         assert_eq!(signed.amz_date, "20130524T000000Z");
         assert!(
             signed.authorization.ends_with(

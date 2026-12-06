@@ -49,7 +49,7 @@ async fn run() -> krusta::Result<()> {
         .connect()
         .await?;
 
-    for agent in &config.agents {
+    for agent in config.agents() {
         server = server.agent(Arc::new(build_agent(agent, &dir, files.tools())?));
     }
     let served = server.build()?.serve_from_env().await;

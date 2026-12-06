@@ -4,11 +4,11 @@
 //! serves [`common::TestServer`] on stdin/stdout. It has no libtest harness (libtest would
 //! write to stdout), so `main` runs the checks one after the other.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::print_stdout,
-    clippy::panic
+    clippy::panic,
+    reason = "tests fail loudly on errors; prints libtest-style result lines"
 )]
 
 mod common;
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use common::{CANCEL_FILE_ENV, TestServer, ctx, eventually};
 use krusta_core::ErrorCode;
-use krusta_mcp::{McpClient, McpClientBuilder};
+use krusta_mcp::{McpClient, McpClientBuilder, SkipReason};
 use rmcp::ServiceExt;
 use serde_json::json;
 
@@ -27,7 +27,7 @@ const SERVER_ENV: &str = "KRUSTA_MCP_TEST_SERVER";
 fn server(name: &str) -> McpClientBuilder {
     let exe = std::env::current_exe().unwrap();
     McpClient::builder(name)
-        .stdio(exe.to_str().unwrap(), Vec::<String>::new())
+        .stdio(exe, Vec::<String>::new())
         .env(SERVER_ENV, "1")
 }
 
@@ -80,6 +80,10 @@ async fn lists_tools_with_prefix_and_schemas() {
     let skipped = client.skipped_tools();
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].name, "bad.name");
+    let SkipReason::InvalidName(err) = &skipped[0].reason else {
+        panic!("expected an invalid name, got {:?}", skipped[0].reason);
+    };
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
     client.close().await.unwrap();
 }
 
@@ -137,7 +141,7 @@ async fn call_timeout_is_timeout() {
             .as_nanos()
     ));
     let client = server("calc")
-        .env(CANCEL_FILE_ENV, cancel_file.to_str().unwrap())
+        .env(CANCEL_FILE_ENV, &cancel_file)
         .call_timeout(Duration::from_millis(300))
         .connect()
         .await
@@ -237,7 +241,14 @@ async fn invalid_prefix_is_invalid_input() {
         .collect();
     let p = "p".repeat(60);
     assert_eq!(names, [format!("{p}_add"), format!("{p}_env")]);
-    assert_eq!(client.skipped_tools().len(), 4);
+    let skipped = client.skipped_tools();
+    assert_eq!(skipped.len(), 4);
+    assert!(
+        skipped
+            .iter()
+            .all(|tool| matches!(tool.reason, SkipReason::InvalidName(_))),
+        "{skipped:?}"
+    );
     client.close().await.unwrap();
 }
 
