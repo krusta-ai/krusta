@@ -259,6 +259,9 @@ async fn exec_timeout_returns_no_exit_code_and_kills_the_session() {
     let started = std::time::Instant::now();
     let out = sandbox.exec(&request).await.unwrap();
     assert_eq!(out.exit_code, None);
+    // A killed command never printed the sentinels: its output is returned as received.
+    assert_eq!(out.stdout, "out\n\n");
+    assert_eq!(out.stderr, "err\n");
     assert!(started.elapsed() < Duration::from_secs(3));
     // `delete session` expectation is verified when the server drops.
 }
