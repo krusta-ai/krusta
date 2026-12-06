@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Phase: 1
-- Issues: #31, #32, #33, #34, #35, #36, #18
+- Issues: #31, #32, #33, #34, #35, #36, #18, #547, #552
 
 ## Summary
 
@@ -193,7 +193,8 @@ number in the same log. A suspended run's log is kept until the run finishes (bo
 Tokio task, so a client that disconnects mid-request never leaves a run half-started.
 Unknown paths under `/v1` answer `404` without authentication; this reveals only which
 routes exist, which the public spec already does. The log is per process: multi-instance
-resume (Redis Streams) is phase 6 (#122).
+resume (Redis Streams) is phase 6 (#122); with RFC 0012 the log moves into `RunStore` in
+Phase 4 (see "Run execution" below).
 
 `GET /v1/runs?status=&agent_id=&limit=&cursor=` lists the runs this process keeps in memory
 (running, suspended, and finished within `retain_finished_for`), newest first, as
@@ -256,6 +257,52 @@ impl StoredRunGuard {
   the record (left by a previous process) is cancelled from any non-terminal status, as
   before, with a conditional write where the store has one, so a queued run that finished
   meanwhile is never overwritten.
+
+#### Run execution (RFC 0012)
+
+RFC 0012 journals every effect of a run (model calls, tool calls, waits) so a run resumes
+on any worker without repeating a finished effect. What changes for the server:
+
+- **Durable events** (Phase 4). The event log is written through `RunStore`
+  (`append_events`, `list_events(tenant, run, after)`) instead of the in-memory
+  `EventLog`, so any server resumes any run's stream with `Last-Event-ID`, and several
+  clients follow the same run. Resume across instances then no longer depends on
+  pub/sub (#122), which only speeds up live delivery between servers. `seq` keeps its
+  meaning: the event's number, without gaps.
+- **New events**, additive `RunEvent` variants:
+  - `StepStarted { step_seq, kind }` before the events an effect produces, so a client
+    knows which deltas and tool events belong to which journal step. `step_seq` is the
+    journal's number; the envelope's `seq` stays the event's number. `kind` is
+    `model_call`, `tool_call` or `wait`.
+  - `StepRetracted { step_seq }` when a step is attempted again after a crash: the
+    client drops what it showed since the matching `StepStarted`.
+  - `AgentVersionChanged { from, to }` when a run resumes on another agent version.
+  Older clients read them as `unknown` events and skip them.
+- **Disconnect is not cancel.** As today, closing the stream only detaches the client.
+  Only `POST /v1/runs/{id}/cancel` cancels; cancelling aborts the provider request, so
+  generation stops being billed, and the effect in flight is journaled as `cancelled` by a
+  spawned task (rule 33).
+- **New `Run` fields**, optional on the wire: `agent_version` (the `AgentVersion` that
+  started the run), `usage_through_seq` (the last journal step whose usage `Run.usage`
+  includes) and `pause` (the `RunPause` of a paused run).
+- **Pauses.** A run paused by the engine has status `suspended`, holds no
+  `max_live_runs` slot, and its `Suspension` has the pause's `type` as `reason` and the
+  `RunPause` as `payload`. `POST /v1/runs/{id}/resume` takes, per reason:
+
+  | `reason` | Resume payload | Notes |
+  |---|---|---|
+  | `tool_approval` | `ToolApprovalResponse` (RFC 0004) | Unchanged; entries may carry edited `arguments` (Phase 4) |
+  | `rate_limited` | None | `409 conflict`: the run wakes up by itself at `until` |
+  | `budget_exceeded` | A new `Budget` (RFC 0010 `RaiseBudget`) | Or cancel; may fail with `budget_exceeded` after a timeout |
+  | `uncertain_effect` | `UncertainEffectResolution` | Needs the permission to approve tool calls (RFC 0011 `Action::Approve`); written to the audit log |
+
+  A payload that does not parse as the type of the run's `reason` is `invalid_input` and
+  leaves the run suspended. Until the engine of Phase 4, no run pauses this way, so only
+  `tool_approval` resumes exist.
+- **Blob references in client input.** A request whose messages contain a blob reference
+  (`MediaSource::Blob`) is `invalid_input`, from the PR that adds the variant: in 0.1 only
+  the server writes references, so a client can never point a run at a blob it does not
+  own. An upload route that hands out references owned by a thread can come later.
 
 ### Ownership
 
@@ -445,8 +492,8 @@ PR that adds it (AGENTS.md rule 5):
 - Sharing between users of the same tenant.
 - Filtering a trace listing reads each trace (`get_trace`) and each run it names
   (`get_run`); a `TraceQuery` that returns run ids per trace would avoid this.
-- Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
-  instances: phase 6 with the `PubSub` trait.
+- Durable, multi-instance event logs: `RunStore` in Phase 4 (RFC 0012); `PubSub` (phase
+  6) only speeds up live delivery between servers.
 - `GET /v1/runs` lists only the runs in memory. Listing older runs from storage needs a
   `RunStore::list_runs`; added when a client needs history.
 - Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004
