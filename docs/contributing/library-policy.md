@@ -130,4 +130,5 @@ missing toolchains.
 
 Releases are cut by maintainers from `main`. A release updates the workspace version,
 writes the changelog from merged pull requests (grouped by `type:*` label, breaking changes
-first), tags `vX.Y.Z` (`vX.Y.Z-alpha.N` for a pre-release) and publishes the crates in dependency order.
+first), publishes the crates in dependency order and tags `vX.Y.Z` (`vX.Y.Z-alpha.N` for a
+pre-release). The step-by-step checklist is in [Releasing](releasing.md).
