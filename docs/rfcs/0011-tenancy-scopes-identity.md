@@ -634,10 +634,11 @@ Order of PRs, each small and with a test that fails without it:
    SQLite, Postgres, Redis, D1 and Laravel stores answer writes in any tenant but
    `default` with `unsupported` and read there as empty. `list_threads` takes
    `(tenant, resource, page)` until `ThreadFilter` and stored resources arrive with the
-   server (step 5). `VectorStore`, `BlobStore`, the resource methods and the
-   `Cache`/`Queue` prefixes follow in their own PR.
-4. One PR per backend (SQLite, Postgres, Redis, Cloudflare D1, Laravel) with its
-   migration. Existing rows go to the tenant recorded in their owner, or `default`.
+   server (step 5). `VectorStore` and `BlobStore` follow the same way (Postgres vectors,
+   Cloudflare Vectorize and R2 keep `default` only until step 4), then the resource
+   methods and the `Cache`/`Queue` prefixes.
+4. One PR per backend (SQLite, Postgres and pgvector, Redis, Cloudflare D1, Vectorize
+   and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their owner, or `default`.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
    resources, per-tenant limits.
 6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.

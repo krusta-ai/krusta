@@ -3,6 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::id::TenantId;
 use crate::page::{Page, PageRequest};
 use crate::time::Timestamp;
 
@@ -33,6 +34,12 @@ pub struct Blob {
 ///
 /// # Contract (checked by `krusta_testkit::blob`)
 ///
+/// - Every method works in its `tenant` (RFC 0011): a key is unique per tenant, so the
+///   same key in two tenants names two files, and `list` never returns another tenant's
+///   files. `BlobMeta::key` is the key as given, without the tenant. A backend that cannot
+///   keep the tenant yet answers writes in any tenant but `default` with `unsupported`
+///   and reads there as empty
+///   ([`ensure_local_tenant`](crate::connector::ensure_local_tenant)).
 /// - `put` replaces any previous file and returns its metadata (`size` is the byte count).
 /// - `get` returns `Ok(None)` for missing keys; `delete` of a missing key succeeds.
 /// - `list` returns only keys starting with `prefix`, in byte-wise key order, and its
@@ -40,11 +47,22 @@ pub struct Blob {
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Writes a file, replacing any previous one.
-    async fn put(&self, key: &str, bytes: Vec<u8>, content_type: Option<&str>) -> Result<BlobMeta>;
+    async fn put(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<BlobMeta>;
     /// Reads a file. Missing keys return `Ok(None)`.
-    async fn get(&self, key: &str) -> Result<Option<Blob>>;
+    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>>;
     /// Deletes a file. Deleting a missing key succeeds.
-    async fn delete(&self, key: &str) -> Result<()>;
+    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()>;
     /// Lists files whose key starts with `prefix`, in key order.
-    async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>>;
+    async fn list(
+        &self,
+        tenant: &TenantId,
+        prefix: &str,
+        page: &PageRequest,
+    ) -> Result<Page<BlobMeta>>;
 }

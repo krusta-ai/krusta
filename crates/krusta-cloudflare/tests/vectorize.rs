@@ -13,6 +13,7 @@ use std::time::Duration;
 use krusta_cloudflare::{CloudflareClient, VectorizeStore};
 use krusta_core::ErrorCode;
 use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorStore};
+use krusta_core::id::TenantId;
 use krusta_testkit::vector;
 use serde_json::{Value, json};
 
@@ -44,7 +45,12 @@ async fn or_and_not_filters_are_unsupported() {
     let Some(store) = store() else { return };
     let index = vector::index_name("filter");
     store
-        .create_index(&index, vector::DIMENSIONS, DistanceMetric::Cosine)
+        .create_index(
+            &TenantId::local(),
+            &index,
+            vector::DIMENSIONS,
+            DistanceMetric::Cosine,
+        )
         .await
         .unwrap();
     let eq = |field: &str, value: Value| Filter::Eq {
@@ -60,7 +66,10 @@ async fn or_and_not_filters_are_unsupported() {
                 top_k: 10,
                 filter: Some(filter),
             };
-            store.query(&index, &query).await.map(|m| m.len())
+            store
+                .query(&TenantId::local(), &index, &query)
+                .await
+                .map(|m| m.len())
         }
     };
     let either = Filter::Or {
@@ -74,4 +83,32 @@ async fn or_and_not_filters_are_unsupported() {
         filter: Box::new(eq("lang", json!("pt"))),
     };
     assert_eq!(run(not).await.unwrap_err().code(), ErrorCode::Unsupported);
+}
+
+/// Runs offline: Vectorize keeps the `default` tenant only for now, so another tenant is
+/// refused (writes) or has no index (`not_found`) before any request (port 1 refuses
+/// connections).
+#[tokio::test]
+async fn another_tenant_fails_closed_without_a_request() {
+    let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token")
+        .unwrap()
+        .with_api_base("http://127.0.0.1:1");
+    let store = VectorizeStore::new(client);
+    let acme = TenantId::try_from("acme").unwrap();
+    let created = store
+        .create_index(&acme, "docs", vector::DIMENSIONS, DistanceMetric::Cosine)
+        .await
+        .unwrap_err();
+    assert_eq!(created.code(), ErrorCode::Unsupported);
+    let upserted = store.upsert(&acme, "docs", &[]).await.unwrap_err();
+    assert_eq!(upserted.code(), ErrorCode::Unsupported);
+    let deleted = store.delete(&acme, "docs", &[]).await.unwrap_err();
+    assert_eq!(deleted.code(), ErrorCode::Unsupported);
+    let query = VectorQuery {
+        vector: vector::padded(&[1.0]),
+        top_k: 1,
+        filter: None,
+    };
+    let err = store.query(&acme, "docs", &query).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
 }
