@@ -51,6 +51,8 @@ export function Waterfall({
               const isParent = parents.has(id);
               const isOpen = !collapsed.has(id);
               const isSelected = id === selected;
+              // Keep the bar inside the track: a late span starts at most at 99.5%.
+              const left = Math.min(row.offset, 99.5);
               return (
                 <li
                   key={id}
@@ -99,7 +101,7 @@ export function Waterfall({
                         "absolute top-3.5 h-3 rounded opacity-90",
                         barColor(row.span.kind, row.span.status),
                       )}
-                      style={{ left: `${Math.min(row.offset, 99.5)}%`, width: `${row.width}%` }}
+                      style={{ left: `${left}%`, width: `${Math.min(row.width, 100 - left)}%` }}
                     />
                   </div>
                   <span className="text-right font-mono text-xs text-muted-foreground">

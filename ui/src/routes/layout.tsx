@@ -2,8 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useMatchRoute } from "@tanstack/react-router";
 import { Activity, Bot, MessageSquare, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import { ApiError, health, listRuns } from "@/api/client";
-import { cn } from "@/lib/utils";
+import { health } from "@/api/client";
+import { useSuspendedRuns } from "@/api/queries";
+import { cn, serverLabel } from "@/lib/utils";
 
 function NavLink({
   to,
@@ -79,14 +80,7 @@ export function Layout() {
   const inPlayground = matchRoute({ to: "/agents/$agentId" }) !== false;
   // Count of runs waiting for a decision, for the Approvals badge. Quietly absent when the
   // server cannot list runs.
-  const waiting = useQuery({
-    queryKey: ["runs", "suspended", "count"],
-    queryFn: ({ signal }) => listRuns({ status: "suspended", limit: 100 }, signal),
-    // A server without `GET /v1/runs` answers 404: stop asking.
-    refetchInterval: (query) =>
-      query.state.error instanceof ApiError && query.state.error.status === 404 ? false : 10_000,
-    retry: false,
-  });
+  const waiting = useSuspendedRuns(10_000);
 
   return (
     <div className="flex h-full max-md:flex-col">
@@ -102,7 +96,7 @@ export function Layout() {
           </span>
           <span className="flex min-w-0 flex-col">
             <span className="text-sm font-semibold">krusta studio</span>
-            <span className="text-xs text-subtle">local · krusta dev</span>
+            <span className="truncate text-xs text-subtle">{serverLabel(window.location.host, window.location.hostname)}</span>
           </span>
         </Link>
         <SectionLabel>Build</SectionLabel>

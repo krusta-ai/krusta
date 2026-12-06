@@ -234,7 +234,7 @@ function Chat({ agentId }: { agentId: string }) {
           threadId={threadId}
           turn={latest}
           timeline={latest ? timelines.at(-1) : undefined}
-          traceId={latestTrace}
+          trace={latestTrace}
         />
       </div>
     </div>
@@ -253,6 +253,8 @@ function AssistantTurnView({
   timeline: Timeline | undefined;
   finished: boolean;
 }) {
-  const traceId = useRunTrace(agentId, turn.run_id, finished);
-  return <AssistantMessage turn={turn} timeline={timeline} traceId={traceId} />;
+  const trace = useRunTrace(agentId, turn.run_id, finished);
+  return (
+    <AssistantMessage turn={turn} timeline={timeline} traceId={trace.type === "found" ? trace.traceId : undefined} />
+  );
 }

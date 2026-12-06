@@ -1,12 +1,15 @@
-import { createRootRoute, createRoute, createRouter, redirect } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import { Layout } from "./routes/layout";
-import { AgentsPage } from "./routes/agents";
-import { ApprovalsPage } from "./routes/approvals";
-import { PlaygroundIndexPage } from "./routes/playground-index";
-import { PlaygroundPage } from "./routes/playground";
-import { SettingsPage } from "./routes/settings";
-import { TraceListPage } from "./routes/trace-list";
-import { TracePage } from "./routes/trace";
+
+// Pages load on first visit (or on hover, with intent preloading) to keep the first
+// download small.
+const AgentsPage = lazyRouteComponent(() => import("./routes/agents"), "AgentsPage");
+const ApprovalsPage = lazyRouteComponent(() => import("./routes/approvals"), "ApprovalsPage");
+const PlaygroundIndexPage = lazyRouteComponent(() => import("./routes/playground-index"), "PlaygroundIndexPage");
+const PlaygroundPage = lazyRouteComponent(() => import("./routes/playground"), "PlaygroundPage");
+const SettingsPage = lazyRouteComponent(() => import("./routes/settings"), "SettingsPage");
+const TraceListPage = lazyRouteComponent(() => import("./routes/trace-list"), "TraceListPage");
+const TracePage = lazyRouteComponent(() => import("./routes/trace"), "TracePage");
 
 const rootRoute = createRootRoute({ component: Layout });
 

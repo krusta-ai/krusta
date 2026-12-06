@@ -7,8 +7,10 @@ export function pendingToolCalls(info: RunInfo): PendingToolCall[] | null {
   const payload = suspension.payload;
   if (typeof payload !== "object" || payload === null || !("calls" in payload)) return null;
   const calls: unknown = payload.calls;
-  if (!Array.isArray(calls)) return null;
-  return calls.filter(isPendingToolCall);
+  // A malformed entry means the Studio does not understand this payload: show it as a
+  // generic suspension rather than ask for a decision on part of the calls.
+  if (!Array.isArray(calls) || calls.length === 0 || !calls.every(isPendingToolCall)) return null;
+  return calls;
 }
 
 function isPendingToolCall(value: unknown): value is PendingToolCall {
@@ -38,4 +40,25 @@ export function formatWaiting(sinceMs: number, nowMs: number): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} h`;
   return `${Math.floor(hours / 24)} d`;
+}
+
+/** What the Approvals detail pane shows. */
+export type RunSelection =
+  | { type: "run"; info: RunInfo }
+  /** The pinned run is not waiting anymore (decided elsewhere, cancelled, expired). */
+  | { type: "gone"; runId: string }
+  | { type: "none" };
+
+/**
+ * The run the detail pane shows: the pinned one, never another run silently. With nothing
+ * pinned yet (`null`), the first waiting run; the caller pins it so that runs arriving
+ * later at the top of the list do not take its place.
+ */
+export function selectRun(items: readonly RunInfo[], pinnedId: string | null): RunSelection {
+  if (pinnedId === null) {
+    const first = items[0];
+    return first ? { type: "run", info: first } : { type: "none" };
+  }
+  const info = items.find((i) => i.run.id === pinnedId);
+  return info ? { type: "run", info } : { type: "gone", runId: pinnedId };
 }

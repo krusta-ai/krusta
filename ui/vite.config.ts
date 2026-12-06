@@ -9,7 +9,8 @@ export default defineConfig(({ mode }) => ({
   base: "/studio/",
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: { "@": new URL("./src", import.meta.url).pathname },
+    // Decoded so that a checkout path with spaces or non-ASCII characters still resolves.
+    alias: { "@": decodeURIComponent(new URL("./src", import.meta.url).pathname) },
   },
   build: {
     outDir: "../crates/krusta-studio/assets",

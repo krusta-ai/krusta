@@ -42,21 +42,21 @@ export function Json({ value, className }: { value: unknown; className?: string 
   );
 }
 
+/** Run statuses of a run that is not producing events (live runs have their own badge). */
+type IdleRunStatus = Exclude<RunStatus, "running">;
+
 const RUN_TONE = {
-  streaming: "info",
   pending: "muted",
-  running: "info",
   suspended: "warn",
   completed: "ok",
   failed: "error",
   cancelled: "muted",
-} as const satisfies Record<RunStatus | "streaming", string>;
+} as const satisfies Record<IdleRunStatus, string>;
 
-/** Badge for a run status. */
-export function RunBadge({ status }: { status: RunStatus | "streaming" }) {
-  const live = status === "streaming" || status === "running";
+/** Badge for the status of a run that is not live. */
+export function RunBadge({ status }: { status: IdleRunStatus }) {
   return (
-    <Badge tone={RUN_TONE[status]} dot live={live}>
+    <Badge tone={RUN_TONE[status]} dot>
       {status}
     </Badge>
   );

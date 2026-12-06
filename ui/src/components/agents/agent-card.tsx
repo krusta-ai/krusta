@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Bot, Play, Plus } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { listRuns, listTraces } from "@/api/client";
+import type { ReactNode } from "react";
+import { listTraces } from "@/api/client";
+import { useSuspendedRuns } from "@/api/queries";
 import type { AgentInfo } from "@/api/types";
 import { Badge, Chip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,34 +37,34 @@ function Stat({ label, value, title }: { label: string; value: ReactNode; title?
   );
 }
 
-/** Seven bars, one per day, scaled to the busiest day. */
-function Sparkline({ perDay }: { perDay: number[] }) {
-  const max = Math.max(1, ...perDay);
+/** One bar per day, scaled to the busiest day; days the sample does not reach stay empty. */
+function Sparkline({ perDay, sample }: { perDay: (number | null)[]; sample: number }) {
+  const max = Math.max(1, ...perDay.map((n) => n ?? 0));
+  const label = `Traces per day in the last ${sample}, over ${perDay.length} days: ${perDay
+    .map((n) => (n === null ? "not sampled" : String(n)))
+    .join(", ")}`;
   return (
-    <div
-      className="flex h-7 w-24 items-end gap-[3px]"
-      role="img"
-      aria-label={`Traces per day, last 7 days: ${perDay.join(", ")}`}
-    >
-      {perDay.map((n, i) => (
-        <span
-          key={i}
-          className="flex-1 rounded-[2px] bg-primary"
-          style={{ height: `${Math.max(8, (n / max) * 100)}%`, opacity: n === 0 ? 0.35 : 1 }}
-        />
-      ))}
+    <div className="flex h-7 w-24 items-end gap-[3px]" role="img" aria-label={label} title={label}>
+      {perDay.map((n, i) =>
+        n === null ? (
+          <span key={i} className="h-[8%] flex-1 rounded-[2px] border-t border-dashed border-subtle/40" />
+        ) : (
+          <span
+            key={i}
+            className="flex-1 rounded-[2px] bg-primary"
+            style={{ height: `${Math.max(8, (n / max) * 100)}%`, opacity: n === 0 ? 0.35 : 1 }}
+          />
+        ),
+      )}
     </div>
   );
 }
 
+/** Waiting runs of one agent, from the shared list. Nothing until the list is known. */
 function StatusBadge({ agentId }: { agentId: string }) {
-  const waiting = useQuery({
-    queryKey: ["runs", "suspended", "agent", agentId],
-    queryFn: ({ signal }) => listRuns({ status: "suspended", agent_id: agentId, limit: 100 }, signal),
-    refetchInterval: 10_000,
-    retry: false,
-  });
-  const count = waiting.data?.items.length ?? 0;
+  const waiting = useSuspendedRuns(10_000);
+  if (!waiting.isSuccess) return null;
+  const count = waiting.data.items.filter((i) => i.run.target.agent_id === agentId).length;
   return count > 0 ? (
     <Badge tone="warn" dot>
       {count} waiting
@@ -76,13 +77,13 @@ function StatusBadge({ agentId }: { agentId: string }) {
 }
 
 function AgentStatsRow({ agentId }: { agentId: string }) {
-  const [now] = useState(() => Date.now());
   const traces = useQuery({
     queryKey: ["traces", "agent-stats", agentId],
     queryFn: ({ signal }) => listTraces({ agent_id: agentId, limit: TRACE_SAMPLE }, signal),
     refetchInterval: 30_000,
   });
-  const stats = traces.data ? agentStats(traces.data.items, now) : null;
+  // Days are counted from when the traces were fetched, not from when the page opened.
+  const stats = traces.data ? agentStats(traces.data.items, traces.dataUpdatedAt, TRACE_SAMPLE) : null;
   const dash = <span className="text-subtle">—</span>;
   const sample = stats ? `Over the last ${stats.count} traces` : undefined;
   return (
@@ -96,7 +97,7 @@ function AgentStatsRow({ agentId }: { agentId: string }) {
         <Stat label="p50" value={stats?.p50Ms != null ? formatDuration(stats.p50Ms) : dash} title={sample} />
         <Stat label="Errors" value={stats?.errorRate != null ? formatPercent(stats.errorRate) : dash} title={sample} />
       </div>
-      {stats && <Sparkline perDay={stats.perDay} />}
+      {stats && <Sparkline perDay={stats.perDay} sample={TRACE_SAMPLE} />}
     </div>
   );
 }

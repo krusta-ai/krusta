@@ -3,16 +3,17 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Bot, Filter, Search } from "lucide-react";
 import { useState } from "react";
 import { listAgents, listTraces } from "@/api/client";
+import { TRACE_LIST_KEY } from "@/api/queries";
 import type { TraceSummary } from "@/api/types";
 import { ErrorNotice, SpanBadge } from "@/components/common";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { AddFilterMenu, FilterPill } from "@/components/traces/filters";
 import { StatCard, statusBar } from "@/components/traces/parts";
-import { useNow } from "@/components/traces/use-now";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { durationMs, formatDuration, nanosToMs } from "@/lib/trace";
 import { filterTraces, relativeTime, STATUS_TYPES, traceStats, type StatusType } from "@/lib/traces";
+import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
@@ -38,7 +39,7 @@ export function TraceListPage() {
   const now = useNow(15_000);
 
   const traces = useInfiniteQuery({
-    queryKey: ["traces", agent ?? null],
+    queryKey: [...TRACE_LIST_KEY, agent ?? null],
     queryFn: ({ pageParam, signal }) => listTraces({ limit: PAGE_SIZE, cursor: pageParam, agent_id: agent }, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
@@ -49,7 +50,7 @@ export function TraceListPage() {
 
   const loaded = traces.data?.pages.flatMap((p) => p.items) ?? [];
   const rows = filterTraces(loaded, { statuses, query });
-  const stats = traceStats(loaded);
+  const stats = traceStats(rows);
   const live = (traces.data?.pages.length ?? 0) <= 1;
   const filtered = statuses.size > 0 || query.trim() !== "";
   const maxMs = Math.max(1, ...rows.map((t) => durationMs(t.start_time_unix_nano, t.end_time_unix_nano)));
@@ -102,7 +103,10 @@ export function TraceListPage() {
         />
 
         <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
-          <StatCard label={traces.hasNextPage ? "Traces loaded" : "Traces"} value={`${stats.count}${traces.hasNextPage ? "+" : ""}`} />
+          <StatCard
+            label={filtered ? "Matching traces" : traces.hasNextPage ? "Traces loaded" : "Traces"}
+            value={`${stats.count}${!filtered && traces.hasNextPage ? "+" : ""}`}
+          />
           <StatCard
             label="Error rate"
             value={stats.errorRate === undefined ? "—" : `${(stats.errorRate * 100).toFixed(1)}%`}

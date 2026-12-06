@@ -53,6 +53,19 @@ export class ApiError extends Error {
   }
 }
 
+/** True when the server answered 404, for example an older server without an endpoint. */
+export function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
+/**
+ * A TanStack Query `refetchInterval` that polls every `ms` until the server answers 404
+ * (an endpoint this server does not have), then stops asking.
+ */
+export function pollUnlessNotFound(ms: number): (query: { state: { error: unknown } }) => number | false {
+  return (query) => (isNotFound(query.state.error) ? false : ms);
+}
+
 function headers(extra: Record<string, string> = {}): Headers {
   const h = new Headers(extra);
   const token = getToken();

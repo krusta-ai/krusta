@@ -6,9 +6,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { AssistantTurn } from "@/lib/chat";
 import { runDuration, timelineSpans, type Timeline, type TimelineSpan } from "@/lib/playground-timeline";
 import { formatDuration } from "@/lib/trace";
+import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
 import { CodePanel } from "./code-block";
-import { useNow } from "./hooks";
+import type { RunTrace } from "./hooks";
 import { StatusBadge, isLive } from "./status";
 
 /** Tabs of the side panel. */
@@ -42,16 +43,16 @@ function totalTokens(usage: Usage | undefined): string {
 function RunView({
   turn,
   timeline,
-  traceId,
+  trace,
   agent,
 }: {
   turn: AssistantTurn | undefined;
   timeline: Timeline | undefined;
-  traceId: string | undefined;
+  trace: RunTrace;
   agent: AgentInfo | undefined;
 }) {
   const live = turn !== undefined && isLive(turn.status) && timeline?.finished_at === undefined;
-  const now = useNow(live);
+  const now = useNow(100, live);
   const spans = timeline ? timelineSpans(timeline, now) : [];
   const firstToken = timeline?.first_token_at;
   return (
@@ -74,12 +75,20 @@ function RunView({
               </span>
             )}
             <span className="grow" />
-            {traceId ? (
-              <Link to="/traces/$traceId" params={{ traceId }} className="text-ember-soft hover:text-[#ffb380]">
+            {trace.type === "found" ? (
+              <Link
+                to="/traces/$traceId"
+                params={{ traceId: trace.traceId }}
+                className="text-ember-soft hover:text-[#ffb380]"
+              >
                 Open trace
               </Link>
             ) : (
-              !live && <span className="text-faint">Looking for its trace…</span>
+              !live && (
+                <span className="text-faint">
+                  {trace.type === "missing" ? "No trace found" : "Looking for its trace…"}
+                </span>
+              )
             )}
           </div>
           <div className="flex flex-col gap-2.5">
@@ -198,7 +207,7 @@ export function RunPanel({
   threadId,
   turn,
   timeline,
-  traceId,
+  trace,
 }: {
   tab: PanelTab;
   onTabChange: (tab: PanelTab) => void;
@@ -207,7 +216,7 @@ export function RunPanel({
   threadId: string;
   turn: AssistantTurn | undefined;
   timeline: Timeline | undefined;
-  traceId: string | undefined;
+  trace: RunTrace;
 }) {
   return (
     <aside
@@ -229,7 +238,7 @@ export function RunPanel({
           </TabsTrigger>
         </TabsList>
         <TabsContent value="run">
-          <RunView turn={turn} timeline={timeline} traceId={traceId} agent={agent} />
+          <RunView turn={turn} timeline={timeline} trace={trace} agent={agent} />
         </TabsContent>
         <TabsContent value="config">
           <ConfigView agentId={agentId} agent={agent} threadId={threadId} />

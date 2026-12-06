@@ -7,6 +7,7 @@ import {
   attrString,
   axisTicks,
   filterTraces,
+  listNeighbours,
   parentIds,
   percentile,
   relativeTime,
@@ -179,5 +180,27 @@ describe("adjacent", () => {
     expect(adjacent(["a", "b", "c"], "b")).toEqual({ previous: "a", next: "c" });
     expect(adjacent(["a", "b"], "a")).toEqual({ next: "b" });
     expect(adjacent(["a"], "z")).toEqual({});
+  });
+});
+
+describe("listNeighbours", () => {
+  const summary = (id: string): TraceSummary => ({
+    trace_id: id,
+    name: "run",
+    start_time_unix_nano: "0",
+    end_time_unix_nano: "0",
+    status: { type: "ok" },
+    span_count: 1,
+  });
+  const page = (...ids: string[]) => ({ items: ids.map(summary) });
+
+  it("skips caches that are not infinite lists", () => {
+    // A plain page (agent card stats, playground lookup) and an unloaded query.
+    const lists = [page("a", "b"), undefined, null, { pages: "x" }, { pages: [page("a", "b"), page("c")] }];
+    expect(listNeighbours(lists, "b")).toEqual({ previous: "a", next: "c" });
+  });
+
+  it("is empty when no list holds the trace", () => {
+    expect(listNeighbours([{ pages: [page("a")] }], "z")).toEqual({});
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { jsonLines, jsonText } from "./playground-json";
+import { jsonLines, jsonText } from "./json-lines";
 
 describe("jsonLines", () => {
   it("colors keys, strings, numbers and literals", () => {

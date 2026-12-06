@@ -1,39 +1,9 @@
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
-import { jsonLines, jsonText, type JsonTokenKind } from "@/lib/playground-json";
+import { JsonLines } from "@/components/json-lines";
+import { copyText } from "@/lib/clipboard";
+import { jsonText } from "@/lib/json-lines";
 import { cn } from "@/lib/utils";
-
-const TOKEN_CLASS = {
-  key: "text-[#7cb3ff]",
-  string: "text-[#ffb380]",
-  number: "text-[#c4b5fd]",
-  literal: "text-[#c4b5fd]",
-  punct: "text-soft",
-  plain: "text-soft",
-} as const satisfies Record<JsonTokenKind, string>;
-
-/** Pretty-printed, colored JSON with line numbers. */
-function JsonLines({ value }: { value: unknown }) {
-  const lines = jsonLines(value);
-  return (
-    <pre className="max-h-80 overflow-auto py-2.5 font-mono text-xs leading-[1.7] text-soft">
-      {lines.map((line, i) => (
-        <div key={i} className="flex">
-          <span className="w-8 shrink-0 pr-3 text-right text-faint select-none" aria-hidden>
-            {i + 1}
-          </span>
-          <span className="min-w-0 pr-3 break-words whitespace-pre-wrap">
-            {line.map((token, j) => (
-              <span key={j} className={TOKEN_CLASS[token.kind]}>
-                {token.text}
-              </span>
-            ))}
-          </span>
-        </div>
-      ))}
-    </pre>
-  );
-}
 
 /** Copies text to the clipboard, with a check mark for a moment. */
 function CopyButton({ text }: { text: string }) {
@@ -45,7 +15,8 @@ function CopyButton({ text }: { text: string }) {
       title="Copy"
       className="grid size-6 place-items-center rounded-md text-subtle hover:bg-accent hover:text-foreground"
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyText(text).then((ok) => {
+          if (!ok) return;
           setCopied(true);
           window.setTimeout(() => {
             setCopied(false);

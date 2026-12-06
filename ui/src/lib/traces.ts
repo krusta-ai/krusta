@@ -1,7 +1,7 @@
 // Pure helpers for the Traces screens: span attributes (OpenTelemetry GenAI conventions),
 // list filters and statistics, and the waterfall's tree and time axis.
 
-import type { SpanRecord, SpanStatus, TraceSummary } from "../api/types";
+import type { Page, SpanRecord, SpanStatus, TraceSummary } from "../api/types";
 import { durationMs, formatDuration, type WaterfallRow } from "./trace";
 
 /** Attribute keys the Studio reads (RFC 0004, Tracing). */
@@ -174,4 +174,19 @@ export function adjacent(ids: readonly string[], id: string): { previous?: strin
   const previous = ids[i - 1];
   const next = ids[i + 1];
   return { ...(previous === undefined ? {} : { previous }), ...(next === undefined ? {} : { next }) };
+}
+
+/**
+ * Neighbours of `traceId` in the first cached trace list that holds it. Each entry of
+ * `lists` is the data of a cached infinite query (`{ pages: Page<TraceSummary>[] }`);
+ * anything else (an unloaded query, or another cache shape) is skipped.
+ */
+export function listNeighbours(lists: readonly unknown[], traceId: string): { previous?: string; next?: string } {
+  for (const data of lists) {
+    if (typeof data !== "object" || data === null || !("pages" in data) || !Array.isArray(data.pages)) continue;
+    const pages = data.pages as Page<TraceSummary>[];
+    const ids = pages.flatMap((p) => p.items.map((t) => t.trace_id));
+    if (ids.includes(traceId)) return adjacent(ids, traceId);
+  }
+  return {};
 }

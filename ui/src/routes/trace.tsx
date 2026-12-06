@@ -1,17 +1,18 @@
-import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight, Copy, Play } from "lucide-react";
 import { useState } from "react";
 import { getTrace } from "@/api/client";
-import type { Page, TraceSummary } from "@/api/types";
+import { TRACE_LIST_KEY } from "@/api/queries";
 import { ErrorNotice } from "@/components/common";
 import { CrumbSep, PageBody, PageTitle, TopBar } from "@/components/page";
 import { formatCount, StatCard, statusText } from "@/components/traces/parts";
 import { SpanPanel } from "@/components/traces/span-panel";
 import { Waterfall } from "@/components/traces/waterfall";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/clipboard";
 import { buildWaterfall, durationMs, formatDuration, nanosToMs } from "@/lib/trace";
-import { adjacent, ATTR, attrString, traceBounds, traceUsage } from "@/lib/traces";
+import { ATTR, attrString, listNeighbours, traceBounds, traceUsage } from "@/lib/traces";
 
 const timeFormat = new Intl.DateTimeFormat(undefined, {
   month: "short",
@@ -21,15 +22,14 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
   second: "2-digit",
 });
 
-/** Trace ids of the first cached trace list that holds `traceId`, in list order. */
+/** Previous and next trace ids around `traceId` in a cached trace list, if any. */
 function useListNeighbours(traceId: string) {
   const client = useQueryClient();
-  const lists = client.getQueriesData<InfiniteData<Page<TraceSummary>>>({ queryKey: ["traces"] });
-  for (const [, data] of lists) {
-    const ids = data?.pages.flatMap((p) => p.items.map((t) => t.trace_id)) ?? [];
-    if (ids.includes(traceId)) return adjacent(ids, traceId);
-  }
-  return {};
+  const lists = client.getQueriesData({ queryKey: TRACE_LIST_KEY });
+  return listNeighbours(
+    lists.map(([, data]) => data),
+    traceId,
+  );
 }
 
 /** One trace: span waterfall and the selected span's details. */
@@ -54,7 +54,8 @@ export function TracePage() {
 
   const copy = () => {
     if (!trace.data) return;
-    void navigator.clipboard.writeText(JSON.stringify(trace.data, null, 2)).then(() => {
+    void copyText(JSON.stringify(trace.data, null, 2)).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       window.setTimeout(() => {
         setCopied(false);

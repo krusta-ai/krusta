@@ -1,42 +1,23 @@
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
-import { ApiError, listRuns } from "@/api/client";
-import { RunDetail, RunListItem } from "@/components/approvals/run-views";
+import { useState } from "react";
+import { isNotFound } from "@/api/client";
+import { useSuspendedRuns } from "@/api/queries";
+import { RunDetail, RunGone, RunListItem } from "@/components/approvals/run-views";
 import { ErrorNotice } from "@/components/common";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
-
-/** The current time, refreshed every `everyMs` so "waiting for" labels move. */
-function useNow(everyMs: number): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setNow(Date.now());
-    }, everyMs);
-    return () => {
-      window.clearInterval(id);
-    };
-  }, [everyMs]);
-  return now;
-}
-
-/** True when the server does not have `GET /v1/runs` (older servers). */
-function notAvailable(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 404;
-}
+import { selectRun } from "@/lib/approvals";
+import { useNow } from "@/lib/use-now";
 
 /** Runs paused until a person approves or rejects the next step. */
 export function ApprovalsPage() {
   const now = useNow(30_000);
-  const runs = useQuery({
-    queryKey: ["runs", "suspended"],
-    queryFn: ({ signal }) => listRuns({ status: "suspended", limit: 100 }, signal),
-    refetchInterval: 5_000,
-    retry: (failures, error) =>
-      !(error instanceof ApiError && error.status >= 400 && error.status < 500) && failures < 3,
-  });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const runs = useSuspendedRuns(5_000);
+  // The run shown on the right. Pinned once shown, so that a run arriving at the top of
+  // the list on the next poll never replaces it behind the person's back.
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
   const items = runs.data?.items ?? [];
-  const selected = items.find((i) => i.run.id === selectedId) ?? items[0];
+  const selection = selectRun(items, pinnedId);
+  if (pinnedId === null && selection.type === "run") setPinnedId(selection.info.run.id);
+  const selectedId = selection.type === "run" ? selection.info.run.id : pinnedId;
 
   return (
     <>
@@ -50,7 +31,7 @@ export function ApprovalsPage() {
         </div>
         {runs.isPending && <p className="text-subtle">Loading runs…</p>}
         {runs.isError &&
-          (notAvailable(runs.error) ? (
+          (isNotFound(runs.error) ? (
             <EmptyState title="Approvals are not available on this server yet.">
               This server cannot list waiting runs (<code className="font-mono">GET /v1/runs</code>). Update Krusta to
               approve tool calls from the Studio.
@@ -58,12 +39,12 @@ export function ApprovalsPage() {
           ) : (
             <ErrorNotice error={runs.error} />
           ))}
-        {runs.isSuccess && items.length === 0 && (
+        {runs.isSuccess && selection.type === "none" && (
           <EmptyState title="No runs are waiting for approval.">
             When an agent calls a tool that needs a person&apos;s approval, its run pauses and shows up here.
           </EmptyState>
         )}
-        {selected && (
+        {selection.type !== "none" && (
           <div className="flex flex-wrap items-start gap-4">
             <ul className="flex min-w-0 flex-[1_1_320px] flex-col gap-2.5" aria-label="Waiting runs">
               {items.map((info) => (
@@ -71,15 +52,33 @@ export function ApprovalsPage() {
                   <RunListItem
                     info={info}
                     now={now}
-                    selected={info.run.id === selected.run.id}
+                    selected={info.run.id === selectedId}
                     onSelect={() => {
-                      setSelectedId(info.run.id);
+                      setPinnedId(info.run.id);
                     }}
                   />
                 </li>
               ))}
             </ul>
-            <RunDetail key={selected.run.id} info={selected} now={now} />
+            {selection.type === "run" ? (
+              <RunDetail
+                key={selection.info.run.id}
+                info={selection.info}
+                now={now}
+                onDecided={() => {
+                  // The decided run left the list: move on to the run now at the top.
+                  setPinnedId(null);
+                }}
+              />
+            ) : (
+              <RunGone
+                runId={selection.runId}
+                hasOthers={items.length > 0}
+                onNext={() => {
+                  setPinnedId(null);
+                }}
+              />
+            )}
           </div>
         )}
       </PageBody>

@@ -1,5 +1,6 @@
 import type { TraceSummary } from "@/api/types";
 import { durationMs, nanosToMs } from "@/lib/trace";
+import { percentile } from "@/lib/traces";
 
 const DAY_MS = 86_400_000;
 
@@ -11,26 +12,41 @@ export interface AgentStats {
   errorRate: number | null;
   /** Median trace duration in milliseconds. `null` without traces. */
   p50Ms: number | null;
-  /** Traces started on each of the last `days` days, oldest first (today last). */
-  perDay: number[];
+  /**
+   * Traces started on each of the last `days` days, oldest first (today last). `null` for
+   * days before the oldest trace of a full sample: the sample does not reach them, so
+   * their count is unknown.
+   */
+  perDay: (number | null)[];
 }
 
-/** Count, error rate, median duration and daily activity of `traces`. */
-export function agentStats(traces: readonly TraceSummary[], nowMs: number, days = 7): AgentStats {
-  const perDay = Array.from({ length: days }, () => 0);
+/**
+ * Count, error rate, median duration and daily activity of `traces`, the agent's latest
+ * traces. `sampleLimit` is how many the server was asked for: a sample that size may have
+ * cut off older traces.
+ */
+export function agentStats(
+  traces: readonly TraceSummary[],
+  nowMs: number,
+  sampleLimit: number,
+  days = 7,
+): AgentStats {
+  const perDay: (number | null)[] = Array.from({ length: days }, () => 0);
   const startOfToday = new Date(nowMs).setHours(0, 0, 0, 0);
+  const dayIndex = (t: TraceSummary) =>
+    days - 1 - Math.max(0, Math.ceil((startOfToday - nanosToMs(t.start_time_unix_nano)) / DAY_MS));
   for (const t of traces) {
-    const ago = Math.ceil((startOfToday - nanosToMs(t.start_time_unix_nano)) / DAY_MS);
-    const index = days - 1 - Math.max(0, ago);
+    const index = dayIndex(t);
     if (index >= 0 && index < days) perDay[index] = (perDay[index] ?? 0) + 1;
+  }
+  if (traces.length >= sampleLimit) {
+    const oldest = Math.min(...traces.map(dayIndex));
+    for (let i = 0; i < Math.min(oldest, days); i++) perDay[i] = null;
   }
   if (traces.length === 0) return { count: 0, errorRate: null, p50Ms: null, perDay };
   const errors = traces.filter((t) => t.status.type === "error").length;
-  const durations = traces.map((t) => durationMs(t.start_time_unix_nano, t.end_time_unix_nano)).sort((a, b) => a - b);
-  const mid = Math.floor(durations.length / 2);
-  const p50Ms =
-    durations.length % 2 === 1 ? (durations[mid] ?? 0) : ((durations[mid - 1] ?? 0) + (durations[mid] ?? 0)) / 2;
-  return { count: traces.length, errorRate: errors / traces.length, p50Ms, perDay };
+  const durations = traces.map((t) => durationMs(t.start_time_unix_nano, t.end_time_unix_nano));
+  return { count: traces.length, errorRate: errors / traces.length, p50Ms: percentile(durations, 50) ?? null, perDay };
 }
 
 /** `0%`, `2.6%`, `100%`. */

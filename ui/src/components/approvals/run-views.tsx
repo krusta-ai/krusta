@@ -5,12 +5,12 @@ import { useState, type ReactNode } from "react";
 import { cancelRun, resumeRun } from "@/api/client";
 import type { PendingToolCall, RunInfo } from "@/api/types";
 import { ErrorNotice, Json } from "@/components/common";
+import { JsonLines } from "@/components/json-lines";
 import { Badge, Chip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
 import { decideAll, formatWaiting, pendingToolCalls } from "@/lib/approvals";
 import { cn } from "@/lib/utils";
-import { JsonLines } from "./json-lines";
 
 const timeFormat = new Intl.DateTimeFormat(undefined, {
   month: "short",
@@ -143,25 +143,61 @@ function ToolCallBox({ call }: { call: PendingToolCall }) {
         <span className="grow" />
         <span className="text-faint">{call.call_id}</span>
       </div>
-      <JsonLines value={call.arguments} />
+      <JsonLines value={call.arguments} className="max-h-90" />
     </div>
   );
 }
 
-/** The selected run: what it waits on and the decision buttons. */
-export function RunDetail({ info, now }: { info: RunInfo; now: number }) {
+/** Shown in place of the detail pane when the run the person was looking at left the list. */
+export function RunGone({ runId, hasOthers, onNext }: { runId: string; hasOthers: boolean; onNext: () => void }) {
+  return (
+    <section
+      aria-label="Run no longer waiting"
+      className="flex min-w-0 flex-[999_1_540px] flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
+    >
+      <h2 className="text-[17px] font-semibold">This run is no longer waiting.</h2>
+      <p className="text-muted-foreground">
+        Run <span className="font-mono text-xs text-soft">{runId}</span> was decided, cancelled or finished elsewhere.
+        Nothing was sent from here.
+      </p>
+      {hasOthers && (
+        <Button variant="secondary" onClick={onNext}>
+          Show the next waiting run
+        </Button>
+      )}
+    </section>
+  );
+}
+
+/** A decision for one run, sent only to the run it was made on. */
+interface Decision {
+  runId: string;
+  calls: readonly PendingToolCall[];
+  approved: boolean;
+  note: string;
+}
+
+/**
+ * The selected run: what it waits on and the decision buttons. `onDecided` runs once the
+ * decision is accepted and the list is refreshed.
+ */
+export function RunDetail({ info, now, onDecided }: { info: RunInfo; now: number; onDecided: () => void }) {
   const queryClient = useQueryClient();
   const [note, setNote] = useState("");
   const calls = pendingToolCalls(info);
   const runId = info.run.id;
+  const done = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["runs"] });
+    onDecided();
+  };
 
   const decide = useMutation({
-    mutationFn: (approved: boolean) => resumeRun(runId, decideAll(calls ?? [], approved, note)),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["runs"] }),
+    mutationFn: (d: Decision) => resumeRun(d.runId, decideAll(d.calls, d.approved, d.note)),
+    onSuccess: done,
   });
   const cancel = useMutation({
-    mutationFn: () => cancelRun(runId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["runs"] }),
+    mutationFn: (id: string) => cancelRun(id),
+    onSuccess: done,
   });
   const busy = decide.isPending || cancel.isPending;
   const error = decide.error ?? cancel.error;
@@ -239,7 +275,7 @@ export function RunDetail({ info, now }: { info: RunInfo; now: number }) {
               variant="destructive"
               disabled={busy}
               onClick={() => {
-                decide.mutate(false);
+                decide.mutate({ runId, calls, approved: false, note });
               }}
             >
               <X aria-hidden />
@@ -250,7 +286,7 @@ export function RunDetail({ info, now }: { info: RunInfo; now: number }) {
               className="font-semibold text-background"
               disabled={busy}
               onClick={() => {
-                decide.mutate(true);
+                decide.mutate({ runId, calls, approved: true, note });
               }}
             >
               <Check aria-hidden />
@@ -265,7 +301,7 @@ export function RunDetail({ info, now }: { info: RunInfo; now: number }) {
             variant="destructive"
             disabled={busy}
             onClick={() => {
-              cancel.mutate();
+              cancel.mutate(runId);
             }}
           >
             <CircleStop aria-hidden />

@@ -3,7 +3,7 @@ import { RunBadge } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 
 /** The run is still producing events. */
-export function isLive(status: RunStatus | "streaming"): boolean {
+export function isLive(status: RunStatus | "streaming"): status is "streaming" | "running" {
   return status === "streaming" || status === "running";
 }
 

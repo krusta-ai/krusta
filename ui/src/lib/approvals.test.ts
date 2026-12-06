@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunInfo } from "../api/types";
-import { decideAll, formatWaiting, pendingToolCalls } from "./approvals";
+import { decideAll, formatWaiting, pendingToolCalls, selectRun } from "./approvals";
 
 function info(suspension: RunInfo["suspension"]): RunInfo {
   return {
@@ -24,9 +24,15 @@ describe("pendingToolCalls", () => {
     expect(pendingToolCalls(info({ reason: "tool_approval", payload: { calls: "x" } }))).toBeNull();
   });
 
-  it("drops calls without an id or a name", () => {
+  it("returns null when any call lacks an id or a name", () => {
     const payload = { calls: [{ call_id: "c1", name: "t", arguments: null }, { name: "t" }, 3] };
-    expect(pendingToolCalls(info({ reason: "tool_approval", payload }))).toHaveLength(1);
+    expect(pendingToolCalls(info({ reason: "tool_approval", payload }))).toBeNull();
+    const oneBad = { calls: [{ call_id: "c1", name: "t" }, { call_id: 2, name: "u" }] };
+    expect(pendingToolCalls(info({ reason: "tool_approval", payload: oneBad }))).toBeNull();
+  });
+
+  it("returns null for an empty list of calls", () => {
+    expect(pendingToolCalls(info({ reason: "tool_approval", payload: { calls: [] } }))).toBeNull();
   });
 });
 
@@ -58,5 +64,25 @@ describe("formatWaiting", () => {
     [-10_000, "now"],
   ])("%d ms → %s", (elapsed, label) => {
     expect(formatWaiting(1_000_000_000, 1_000_000_000 + elapsed)).toBe(label);
+  });
+});
+
+describe("selectRun", () => {
+  const run = (id: string): RunInfo => ({
+    run: { id, target: { type: "agent", agent_id: "a" }, status: "suspended", created_at: 0, updated_at: 0 },
+  });
+
+  it("starts on the first run, or nothing", () => {
+    expect(selectRun([run("a"), run("b")], null)).toEqual({ type: "run", info: run("a") });
+    expect(selectRun([], null)).toEqual({ type: "none" });
+  });
+
+  it("keeps the pinned run when a new one arrives on top", () => {
+    expect(selectRun([run("new"), run("a")], "a")).toEqual({ type: "run", info: run("a") });
+  });
+
+  it("says when the pinned run is gone instead of showing another", () => {
+    expect(selectRun([run("b")], "a")).toEqual({ type: "gone", runId: "a" });
+    expect(selectRun([], "a")).toEqual({ type: "gone", runId: "a" });
   });
 });
