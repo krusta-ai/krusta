@@ -485,7 +485,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_hints_name_every_tool_a_check_needs() {
+    fn install_hint_for_cargo_dylint_names_dylint_link() {
         assert_eq!(
             install_hint("cargo-dylint"),
             "cargo install cargo-dylint dylint-link --locked"

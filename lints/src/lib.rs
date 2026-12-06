@@ -98,6 +98,7 @@ const BLOCKING: &[&str] = &[
     "std::thread::sleep",
     "std::thread::sleep_until",
     "std::fs::OpenOptions::open",
+    "std::fs::DirBuilder::create",
     "std::fs::DirEntry::metadata",
     "std::fs::DirEntry::file_type",
     "std::net::TcpStream::connect",
