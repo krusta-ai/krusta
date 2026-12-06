@@ -110,7 +110,9 @@ pub struct Extensions {
 impl Extensions {
     /// Stores `value`, returning `true` when it replaced a value of the same type.
     pub fn insert<T: Any + Send + Sync>(&mut self, value: T) -> bool {
-        self.map.insert(TypeId::of::<T>(), Arc::new(value)).is_some()
+        self.map
+            .insert(TypeId::of::<T>(), Arc::new(value))
+            .is_some()
     }
 
     /// The value of type `T`, if any.

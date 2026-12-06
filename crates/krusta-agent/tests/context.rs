@@ -1,7 +1,5 @@
 //! The caller's `RequestContext`, the agent id and a cancellation token reach tools.
 
-#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
-
 mod support;
 
 use std::sync::Arc;
@@ -55,7 +53,7 @@ async fn a_tool_sees_the_caller_and_the_agent() {
     assert_eq!(ctx.request.user_id.as_deref(), Some("ana"));
     assert_eq!(ctx.request.extensions.get::<Db>(), Some(&Db("primary")));
     assert_eq!(ctx.values_as::<Values>().unwrap().plan, "pro");
-    assert_eq!(ctx.agent_id.as_ref().map(|id| id.as_str()), Some("support"));
+    assert_eq!(ctx.agent_id.as_ref().map(krusta_core::id::AgentId::as_str), Some("support"));
     assert!(ctx.cancellation.is_cancelled(), "the run is over");
 }
 
@@ -89,7 +87,7 @@ async fn invalid_context_values_fail_before_any_model_call() {
             ..
         })
     ));
-    assert!(model.requests().is_empty());
+    assert_eq!(model.requests(), Vec::new());
 }
 
 #[tokio::test]

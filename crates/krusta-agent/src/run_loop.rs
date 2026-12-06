@@ -8,15 +8,15 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::connector::{
     FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelSettings,
 };
-use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::event::RunEvent;
-use krusta_core::runner::RequestContext;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::runner::RequestContext;
 use krusta_core::tool::{
     PendingToolCall, Tool, ToolApprovalRequest, ToolApprovalResponse, ToolContext, ToolSpec,
 };
