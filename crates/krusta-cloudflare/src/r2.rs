@@ -12,7 +12,8 @@ use reqwest::{Method, Response, StatusCode, Url};
 use serde::Deserialize;
 
 use crate::client::{
-    CloudflareClient, ENV_ACCOUNT_ID, env_var, http_client, network_error, status_error, truncate,
+    CloudflareClient, DEFAULT_REQUEST_TIMEOUT, ENV_ACCOUNT_ID, env_var, http_client, network_error,
+    status_error, truncate,
 };
 use crate::sigv4::{
     EMPTY_SHA256, SignRequest, SigningKey, canonical_query, encode_path, sha256_hex, sign,
@@ -178,7 +179,7 @@ impl R2BlobStore {
             env_var(ENV_ACCOUNT_ID)?
         );
         Self::build(
-            http_client()?,
+            http_client(DEFAULT_REQUEST_TIMEOUT)?,
             &endpoint,
             R2Credentials::from_env()?,
             bucket,
@@ -194,7 +195,13 @@ impl R2BlobStore {
         bucket: impl Into<String>,
         region: impl Into<String>,
     ) -> Result<Self> {
-        Self::build(http_client()?, endpoint, credentials, bucket, region)
+        Self::build(
+            http_client(DEFAULT_REQUEST_TIMEOUT)?,
+            endpoint,
+            credentials,
+            bucket,
+            region,
+        )
     }
 
     fn build(
