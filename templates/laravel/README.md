@@ -9,8 +9,8 @@ It is the Laravel Rust React starter with [Krusta](https://krusta.ai) added:
 - `krusta-laravel` mounts the Krusta HTTP API v1 under `/krusta`, behind the app's own login.
   Each user is a separate Krusta caller and sees only their own conversations.
 - One agent, `assistant`, in `src/agents/mod.rs`. It answers with the model in `KRUSTA_MODEL`.
-- `LaravelStore` keeps threads, messages and runs in the app's SQLite database, in tables
-  that `laravel migrate` creates.
+- `LaravelStore` keeps threads, messages and runs in the app's database (SQLite locally,
+  Postgres in production), in tables that `laravel migrate` creates.
 - The chat page (`resources/js/pages/Chat.tsx`) uses `@krusta/chat`.
 - `AGENTS.md` and `.agents/skills/` for coding agents, with a skill for building Krusta agents.
 
@@ -73,6 +73,10 @@ next to the web process, on the same database. Call `dispatch` after a database 
 not inside one: if the transaction rolls back, the job is discarded but the run stays
 `pending`. A queued run can take up to 10 minutes,
 so give workers a stop timeout above 20 minutes.
+
+## Deploying
+
+[DEPLOY.md](DEPLOY.md) puts the app online on Laravel Cloud, with Postgres and a managed queue.
 
 ## Inside the Krusta repository
 
