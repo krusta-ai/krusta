@@ -1,0 +1,5 @@
+error: `#[tool]` generates a struct named `GetWeather`, the same name as this function; name the function in `snake_case`
+ --> tests/ui/fail/camel_case_name.rs:8:10
+  |
+8 | async fn GetWeather(_ctx: &ToolContext, input: u32) -> Result<u32> {
+  |          ^^^^^^^^^^

@@ -17,6 +17,7 @@ krusta-core = { path = "crates/krusta-core", version = "0.0.0", default-features
 krusta-memory = { path = "crates/krusta-memory", version = "0.0.0" }
 krusta-model-rig = { path = "crates/krusta-model-rig", version = "0.0.0" }
 krusta-testkit = { path = "crates/krusta-testkit", version = "0.0.0" }
+krusta-macros = { path = "crates/krusta-macros", version = "0.0.0" }
 krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
 krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
 krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
@@ -44,6 +45,11 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
+# Proc macros (krusta-macros only).
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
+
 # Connector backends.
 hmac = "0.12"
 quick-xml = { version = "0.41", features = ["serialize"] }
@@ -52,6 +58,7 @@ sha2 = "0.10"
 
 # Test-only.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+trybuild = "1"
 wiremock = "0.6"
 
 [workspace.lints.rust]

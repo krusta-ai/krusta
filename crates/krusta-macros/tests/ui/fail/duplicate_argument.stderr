@@ -1,0 +1,5 @@
+error: duplicate `#[tool]` argument
+ --> tests/ui/fail/duplicate_argument.rs:6:43
+  |
+6 | #[tool(crate = ::krusta_core, name = "a", name = "b")]
+  |                                           ^^^^

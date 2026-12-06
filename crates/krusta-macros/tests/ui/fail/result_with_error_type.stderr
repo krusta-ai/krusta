@@ -1,0 +1,5 @@
+error: `#[tool]` functions must return `krusta::Result<Output>` (the `Result` of the `crate = ...` path, with one type argument)
+ --> tests/ui/fail/result_with_error_type.rs:6:56
+  |
+6 | async fn std_result(_ctx: &ToolContext, input: u32) -> Result<u32, String> {
+  |                                                        ^^^^^^

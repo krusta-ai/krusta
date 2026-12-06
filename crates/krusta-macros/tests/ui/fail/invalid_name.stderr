@@ -1,0 +1,11 @@
+error: invalid tool name `get weather`: use 1 to 64 characters among A-Z a-z 0-9 _ -
+ --> tests/ui/fail/invalid_name.rs:6:38
+  |
+6 | #[tool(crate = ::krusta_core, name = "get weather")]
+  |                                      ^^^^^^^^^^^^^
+
+error: invalid tool name `olá`: use 1 to 64 characters among A-Z a-z 0-9 _ -
+  --> tests/ui/fail/invalid_name.rs:13:10
+   |
+13 | async fn olá(_ctx: &ToolContext, input: u32) -> Result<u32> {
+   |          ^^^
