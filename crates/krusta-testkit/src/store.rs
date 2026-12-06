@@ -5,7 +5,7 @@
 
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
-use krusta_core::connector::{Checkpoint, QueuedRun, Store, Thread};
+use krusta_core::connector::{Checkpoint, QueuedRun, Resource, Store, Thread};
 use krusta_core::id::{AgentId, ProjectId, ResourceId, RunId, TenantId, ThreadId, UserId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
@@ -44,6 +44,7 @@ pub async fn tenant_isolation_checks<S: Store, F: Fn() -> S>(make: &F) {
     run_transitions_and_queued_runs_stay_in_their_tenant(make()).await;
     single_tenant_stores_fail_closed(make()).await;
     writes_carrying_another_tenant_are_internal(make()).await;
+    resources_are_kept_per_tenant_and_owner(make()).await;
 }
 
 /// The checks of `RunStore`'s optional methods (RFC 0007): each passes without checking
@@ -1120,4 +1121,90 @@ fn queued_run_in(tenant: TenantId, user_id: &str) -> QueuedRun {
     let mut queued = queued_run(user_id);
     queued.context.caller.scope = Scope::tenant(tenant);
     queued
+}
+
+/// The same resource id stored for `ana`, `bia`, no owner, and `ana` in `acme`.
+struct ResourcesOfOneId {
+    id: ResourceId,
+    mine: Resource,
+    theirs: Resource,
+    ownerless: Resource,
+    /// `None` when the store keeps the `default` tenant only.
+    elsewhere: Option<Resource>,
+}
+
+impl ResourcesOfOneId {
+    /// Writes them, or `None` when the store answers `unsupported`.
+    async fn write(store: &impl Store) -> Option<Self> {
+        let id = ResourceId::generate();
+        let mine = Resource::new(local(), id.clone(), Some(&user("ana")));
+        let put = store.put_resource(&mine).await;
+        if unsupported(&put) {
+            return None;
+        }
+        put.expect("put_resource (ana)");
+        let theirs = Resource::new(local(), id.clone(), Some(&user("bia")));
+        let ownerless = Resource::new(local(), id.clone(), None);
+        for resource in [&theirs, &ownerless] {
+            store.put_resource(resource).await.expect("put_resource");
+        }
+        let elsewhere = Resource::new(acme(), id.clone(), Some(&user("ana")));
+        let put = store.put_resource(&elsewhere).await;
+        let elsewhere = (!unsupported(&put)).then(|| {
+            put.expect("put_resource (acme)");
+            elsewhere
+        });
+        Some(Self {
+            id,
+            mine,
+            theirs,
+            ownerless,
+            elsewhere,
+        })
+    }
+}
+
+/// Resources (RFC 0011) are keyed by `(tenant, owner, id)`: the same id under two owners,
+/// with no owner, or in another tenant names another resource, and each reads back
+/// unchanged. An owner without a key is `invalid_input`. Skipped (passes) for a store
+/// that answers `unsupported`.
+pub async fn resources_are_kept_per_tenant_and_owner(store: impl Store) {
+    let Some(written) = ResourcesOfOneId::write(&store).await else {
+        return;
+    };
+    let cases = [
+        (local(), Some(user("ana")), Some(&written.mine)),
+        (local(), Some(user("bia")), Some(&written.theirs)),
+        (local(), None, Some(&written.ownerless)),
+        (local(), Some(user("caio")), None),
+        (acme(), Some(user("ana")), written.elsewhere.as_ref()),
+    ];
+    for (tenant, owner, expected) in cases {
+        let key = owner.as_ref().and_then(Principal::key);
+        let read = store
+            .get_resource(&tenant, key.as_ref(), &written.id)
+            .await
+            .expect("get_resource");
+        assert_eq!(read.as_ref(), expected, "in `{tenant}` for {key:?}");
+    }
+
+    let mut replaced = written.mine.clone();
+    replaced.created_at = Timestamp(replaced.created_at.as_millis() + 1);
+    store
+        .put_resource(&replaced)
+        .await
+        .expect("put_resource again");
+    let read = store
+        .get_resource(&local(), user("ana").key().as_ref(), &written.id)
+        .await
+        .expect("get_resource");
+    assert_eq!(read, Some(replaced), "put_resource replaces the same key");
+
+    let mut unknown = Resource::new(local(), ResourceId::generate(), None);
+    unknown.owner = Some(Principal::Unknown);
+    let err = store
+        .put_resource(&unknown)
+        .await
+        .expect_err("put_resource took an owner without a key");
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }

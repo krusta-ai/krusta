@@ -8,7 +8,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::id::{ResourceId, RunId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
-use crate::principal::Principal;
+use crate::principal::{Principal, PrincipalKey};
 use crate::run::{Run, RunStatus};
 use crate::runner::RequestContext;
 use crate::time::Timestamp;
@@ -204,6 +204,45 @@ impl Resource {
             created_at: Timestamp::now(),
         }
     }
+
+    /// The owner part of the resource's storage key: its owner's [`PrincipalKey`], or an
+    /// empty string for a resource with no owner (so SQL backends never hold `NULL` in a
+    /// key column). Fails with `invalid_input` for an owner whose subject has no key
+    /// ([`Principal::Unknown`], or an agent acting for it).
+    ///
+    /// ```
+    /// use krusta_core::connector::Resource;
+    /// use krusta_core::id::{ResourceId, TenantId, UserId};
+    /// use krusta_core::principal::Principal;
+    ///
+    /// let ana = Principal::User { user_id: UserId::try_from("ana")? };
+    /// let id = ResourceId::try_from("notes")?;
+    /// let owned = Resource::new(TenantId::local(), id.clone(), Some(&ana));
+    /// assert_eq!(owned.owner_key()?, "user:ana");
+    /// let ownerless = Resource::new(TenantId::local(), id, None);
+    /// assert_eq!(ownerless.owner_key()?, "");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn owner_key(&self) -> Result<String> {
+        match &self.owner {
+            None => Ok(String::new()),
+            Some(owner) => owner.key().map(String::from).ok_or_else(|| {
+                Error::invalid_input(format!("resource `{}` has an owner without a key", self.id))
+            }),
+        }
+    }
+}
+
+/// The owner part of a resource key for a read: `owner`'s key, or an empty string for the
+/// resource with no owner (the same key as [`Resource::owner_key`]).
+///
+/// ```
+/// use krusta_core::connector::resource_owner_key;
+///
+/// assert_eq!(resource_owner_key(None), "");
+/// ```
+pub fn resource_owner_key(owner: Option<&PrincipalKey>) -> &str {
+    owner.map_or("", PrincipalKey::as_str)
 }
 
 /// Serialized state of a run at a point in time, used to resume it.
@@ -289,6 +328,33 @@ pub trait ThreadStore: Send + Sync {
         thread: &ThreadId,
         page: &PageRequest,
     ) -> Result<Page<Message>>;
+
+    /// Inserts or replaces a [`Resource`], keyed by `(tenant_id, owner key, id)`
+    /// ([`Resource::owner_key`]): two owners may use the same id. A resource with no owner
+    /// is stored under an empty owner key. Fails with `invalid_input` for an owner whose
+    /// subject has no key ([`Principal::Unknown`], or an agent acting for it), and writes
+    /// nothing.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn put_resource(&self, resource: &Resource) -> Result<()> {
+        let _ = resource;
+        Err(Error::unsupported("this store cannot keep resources"))
+    }
+
+    /// The resource `id` of `owner` in `tenant`; `owner: None` reads the resource that has
+    /// no owner. `Ok(None)` when there is none: another owner's resource of the same id is
+    /// never returned.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn get_resource(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&PrincipalKey>,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>> {
+        let _ = (tenant, owner, id);
+        Err(Error::unsupported("this store cannot keep resources"))
+    }
 }
 
 /// Runs and their checkpoints.

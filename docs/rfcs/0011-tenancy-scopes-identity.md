@@ -326,6 +326,7 @@ pub trait ThreadStore: Send + Sync {
         -> Result<()>;
     async fn list_messages(&self, tenant: &TenantId, thread: &ThreadId, page: &PageRequest)
         -> Result<Page<Message>>;
+    // provided: answer `unsupported` until the backend stores resources (step 4)
     async fn put_resource(&self, resource: &Resource) -> Result<()>;
     async fn get_resource(&self, tenant: &TenantId, owner: Option<&PrincipalKey>, id: &ResourceId)
         -> Result<Option<Resource>>;
@@ -635,8 +636,10 @@ Order of PRs, each small and with a test that fails without it:
    `default` with `unsupported` and read there as empty. `list_threads` takes
    `(tenant, resource, page)` until `ThreadFilter` and stored resources arrive with the
    server (step 5). `VectorStore` and `BlobStore` follow the same way (Postgres vectors,
-   Cloudflare Vectorize and R2 keep `default` only until step 4), then the resource
-   methods and the `Cache`/`Queue` prefixes.
+   Cloudflare Vectorize and R2 keep `default` only until step 4). The resource methods
+   are provided methods that answer `unsupported` until each backend stores them (step
+   4); `TenantCache` and `TenantQueue` add the `Cache`/`Queue` prefixes (`tenant/name`;
+   `/` is not allowed in a tenant id).
 4. One PR per backend (SQLite, Postgres and pgvector, Redis, Cloudflare D1, Vectorize
    and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their owner, or `default`.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
