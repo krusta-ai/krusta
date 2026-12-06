@@ -175,3 +175,72 @@ async fn failed_root_setup_destroys_the_sandbox() {
     assert_eq!(err.code(), ErrorCode::Backend, "{err}");
     assert_eq!((counters.created(), counters.destroyed()), (1, 1));
 }
+
+#[tokio::test]
+async fn cancelled_call_during_creation_does_not_leak() {
+    let root = TempDir::new();
+    // Every exec is slow, so the call is cancelled while the root is being set up: the
+    // provider has already created (and billed) the sandbox.
+    let provider = LocalProvider {
+        exec_delay: Duration::from_millis(300),
+        ..LocalProvider::default()
+    };
+    let counters = Arc::clone(&provider.counters);
+    let ws = Workspace::builder(Arc::new(provider))
+        .root(root.str())
+        .build()
+        .unwrap();
+    let call = {
+        let ws = ws.clone();
+        let ctx = ctx(&RunId::generate(), None);
+        tokio::spawn(async move { touch(&ws, &ctx).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(counters.created(), 1, "cancelled after creation");
+    ws.shutdown().await.unwrap();
+    assert_eq!(counters.destroyed(), 1, "the sandbox leaked");
+}
+
+#[tokio::test]
+async fn failed_destroy_is_retried() {
+    let root = TempDir::new();
+    let (ws, counters) = setup(&root, Lifecycle::PerRun, Duration::ZERO);
+    let run = RunId::generate();
+    touch(&ws, &ctx(&run, None)).await.unwrap();
+    counters.fail_next_destroys(1);
+    assert!(ws.destroy_run(&run).await.is_err());
+    assert_eq!(counters.destroyed(), 0);
+    ws.destroy_run(&run).await.unwrap();
+    assert_eq!(counters.destroyed(), 1, "destroy_run retries");
+
+    let other = RunId::generate();
+    touch(&ws, &ctx(&other, None)).await.unwrap();
+    counters.fail_next_destroys(1);
+    assert!(ws.shutdown().await.is_err());
+    assert_eq!(counters.destroyed(), 1);
+    ws.shutdown().await.unwrap();
+    assert_eq!(
+        (counters.created(), counters.destroyed()),
+        (2, 2),
+        "shutdown retries"
+    );
+}
+
+#[tokio::test]
+async fn failed_creation_is_retried_by_the_next_call() {
+    let root = TempDir::new();
+    let file = root.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    let provider = LocalProvider::default();
+    let counters = Arc::clone(&provider.counters);
+    let ws = Workspace::builder(Arc::new(provider))
+        .root(file.join("ws").to_str().unwrap())
+        .build()
+        .unwrap();
+    let run = RunId::generate();
+    touch(&ws, &ctx(&run, None)).await.unwrap_err();
+    touch(&ws, &ctx(&run, None)).await.unwrap_err();
+    assert_eq!((counters.created(), counters.destroyed()), (2, 2));
+}

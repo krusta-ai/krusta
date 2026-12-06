@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use krusta_core::connector::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
@@ -21,9 +22,6 @@ use crate::tools::{ExecuteCode, Language, ListDir, ReadFile, Search, WriteFile};
 /// root and cannot create `/workspace`. Set an absolute root such as `/workspace` on images
 /// where the user can create it.
 pub const DEFAULT_ROOT: &str = "workspace";
-
-/// Directory, under the workspace root, where `execute_code` writes its scripts.
-pub(crate) const SCRIPT_DIR: &str = ".krusta/exec";
 
 /// Time limit for the commands the file tools run (`realpath`, `find`, `grep`, ...).
 const FS_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -54,10 +52,14 @@ pub(crate) struct Live {
     pub(crate) sandbox: Box<dyn Sandbox>,
     /// The root after `realpath`: absolute, normalized, without symlinks.
     pub(crate) root: String,
+    /// Private directory for `execute_code` scripts and their output, made with
+    /// `mktemp -d` when the sandbox starts. Outside the root, so the file tools never show
+    /// it and nothing the model does to the workspace can break `execute_code`.
+    pub(crate) exec_dir: String,
 }
 
 enum Slot {
-    /// Not created yet, or the last creation failed.
+    /// Not created yet. A slot whose creation failed is removed from the registry.
     Empty,
     Live(Arc<Live>),
     /// Destroyed while a call was waiting for it.
@@ -67,6 +69,9 @@ enum Slot {
 struct Registry {
     shut_down: bool,
     slots: HashMap<Key, Arc<Mutex<Slot>>>,
+    /// Sandboxes whose `destroy` failed, retried by the next `destroy_*` of their key and
+    /// by [`Workspace::shutdown`].
+    failed: Vec<(Key, Arc<Live>)>,
 }
 
 /// Limits applied by the tools. Validated by [`WorkspaceBuilder::build`].
@@ -88,6 +93,8 @@ struct Inner {
     limits: Limits,
     interpreters: HashMap<Language, Vec<String>>,
     registry: Mutex<Registry>,
+    /// Numbers `execute_code` runs, to name their files.
+    next_exec: AtomicU64,
 }
 
 /// Sandboxes for the tools of one agent, created lazily and keyed by thread or run.
@@ -178,16 +185,23 @@ impl Workspace {
     }
 
     /// Destroys every sandbox and refuses new ones: later tool calls fail with
-    /// `conflict`. Tries every sandbox and returns the first error.
+    /// `conflict`. Tries every sandbox and returns the first error. Sandboxes whose
+    /// `destroy` failed stay known, so calling `shutdown` again retries them.
     pub async fn shutdown(&self) -> Result<()> {
-        let slots: Vec<_> = {
+        let (slots, failed) = {
             let mut registry = self.inner.registry.lock().await;
             registry.shut_down = true;
-            registry.slots.drain().map(|(_, slot)| slot).collect()
+            let slots: Vec<_> = registry.slots.drain().collect();
+            (slots, std::mem::take(&mut registry.failed))
         };
         let mut first_error = None;
-        for slot in slots {
-            if let Err(err) = close(&slot).await {
+        for (key, slot) in slots {
+            if let Err(err) = self.close(key, Some(slot), Vec::new()).await {
+                first_error.get_or_insert(err);
+            }
+        }
+        for (key, live) in failed {
+            if let Err(err) = self.close(key, None, vec![live]).await {
                 first_error.get_or_insert(err);
             }
         }
@@ -195,11 +209,48 @@ impl Workspace {
     }
 
     async fn destroy(&self, key: &Key) -> Result<()> {
-        let slot = self.inner.registry.lock().await.slots.remove(key);
-        match slot {
-            Some(slot) => close(&slot).await,
-            None => Ok(()),
-        }
+        let (slot, failed) = {
+            let mut registry = self.inner.registry.lock().await;
+            let slot = registry.slots.remove(key);
+            let (failed, others) = std::mem::take(&mut registry.failed)
+                .into_iter()
+                .partition(|(k, _)| k == key);
+            registry.failed = others;
+            let failed: Vec<_> = failed.into_iter().map(|(_, live)| live).collect();
+            (slot, failed)
+        };
+        self.close(key.clone(), slot, failed).await
+    }
+
+    /// Marks `slot` closed and destroys its sandbox, and the already closed `pending` ones.
+    /// Waits for a creation in progress. Sandboxes that fail to destroy go to
+    /// [`Registry::failed`] for a later retry.
+    ///
+    /// Runs in its own task, so that a caller cancelled halfway does not lose a sandbox.
+    async fn close(
+        &self,
+        key: Key,
+        slot: Option<Arc<Mutex<Slot>>>,
+        mut pending: Vec<Arc<Live>>,
+    ) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let task = tokio::spawn(async move {
+            if let Some(slot) = slot {
+                let previous = std::mem::replace(&mut *slot.lock().await, Slot::Closed);
+                if let Slot::Live(live) = previous {
+                    pending.push(live);
+                }
+            }
+            let mut first_error = None;
+            for live in pending {
+                if let Err(err) = live.sandbox.destroy().await {
+                    inner.registry.lock().await.failed.push((key.clone(), live));
+                    first_error.get_or_insert(err);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        });
+        task.await.map_err(Error::backend)?
     }
 
     fn key(&self, ctx: &ToolContext) -> Key {
@@ -222,29 +273,74 @@ impl Workspace {
             .unwrap_or_else(|| language.default_interpreter())
     }
 
+    /// A fresh number for the files of one `execute_code` run.
+    pub(crate) fn next_exec(&self) -> u64 {
+        self.inner.next_exec.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// The sandbox for `ctx`, created on first use.
     pub(crate) async fn sandbox(&self, ctx: &ToolContext) -> Result<Arc<Live>> {
-        let slot = {
-            let mut registry = self.inner.registry.lock().await;
-            if registry.shut_down {
-                return Err(Error::conflict("the workspace is shut down"));
+        let key = self.key(ctx);
+        loop {
+            let slot = {
+                let mut registry = self.inner.registry.lock().await;
+                if registry.shut_down {
+                    return Err(Error::conflict("the workspace is shut down"));
+                }
+                Arc::clone(
+                    registry
+                        .slots
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(Slot::Empty))),
+                )
+            };
+            match &*slot.lock().await {
+                Slot::Live(live) => return Ok(Arc::clone(live)),
+                Slot::Closed => return Err(Error::conflict("the sandbox was destroyed")),
+                Slot::Empty => {}
             }
-            Arc::clone(
-                registry
-                    .slots
-                    .entry(self.key(ctx))
-                    .or_insert_with(|| Arc::new(Mutex::new(Slot::Empty))),
-            )
+            // Creation runs in its own task: when this call is cancelled (the agent gave
+            // up, a timeout fired), the task still finishes and leaves the sandbox in the
+            // slot, where `destroy_*` and `shutdown` find it, instead of dropping it alive.
+            let task = tokio::spawn(self.clone().fill(key.clone(), slot));
+            if let Some(result) = task.await.map_err(Error::backend)? {
+                return result;
+            }
+            // The slot was removed after a failed creation: start over with a new one.
+        }
+    }
+
+    /// Creates the sandbox of an empty `slot`. Holds the slot's lock throughout, so that
+    /// concurrent first calls create a single sandbox. Returns `None` when `slot` is no
+    /// longer the registered slot of `key`.
+    async fn fill(self, key: Key, slot: Arc<Mutex<Slot>>) -> Option<Result<Arc<Live>>> {
+        let mut guard = slot.lock().await;
+        match &*guard {
+            Slot::Live(live) => return Some(Ok(Arc::clone(live))),
+            Slot::Closed => return Some(Err(Error::conflict("the sandbox was destroyed"))),
+            Slot::Empty => {}
+        }
+        let registered = |registry: &Registry| {
+            registry
+                .slots
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
         };
-        // Held across creation so that concurrent first calls create a single sandbox.
-        let mut slot = slot.lock().await;
-        match &*slot {
-            Slot::Live(live) => Ok(Arc::clone(live)),
-            Slot::Closed => Err(Error::conflict("the sandbox was destroyed")),
-            Slot::Empty => {
-                let live = Arc::new(self.create().await?);
-                *slot = Slot::Live(Arc::clone(&live));
-                Ok(live)
+        if !registered(&*self.inner.registry.lock().await) {
+            return None;
+        }
+        match self.create().await {
+            Ok(live) => {
+                let live = Arc::new(live);
+                *guard = Slot::Live(Arc::clone(&live));
+                Some(Ok(live))
+            }
+            Err(err) => {
+                let mut registry = self.inner.registry.lock().await;
+                if registered(&registry) {
+                    registry.slots.remove(&key);
+                }
+                Some(Err(err))
             }
         }
     }
@@ -252,14 +348,33 @@ impl Workspace {
     /// Creates a sandbox and its root. Destroys it again when the root cannot be set up.
     async fn create(&self) -> Result<Live> {
         let sandbox = self.inner.provider.create(&self.inner.spec).await?;
-        match self.prepare_root(sandbox.as_ref()).await {
-            Ok(root) => Ok(Live { sandbox, root }),
+        match self.prepare(sandbox.as_ref()).await {
+            Ok((root, exec_dir)) => Ok(Live {
+                sandbox,
+                root,
+                exec_dir,
+            }),
             Err(err) => {
                 // The setup error matters more than a failed cleanup.
                 let _ = sandbox.destroy().await;
                 Err(err)
             }
         }
+    }
+
+    /// Creates the root and the script directory. Returns both, resolved.
+    async fn prepare(&self, sandbox: &dyn Sandbox) -> Result<(String, String)> {
+        let root = self.prepare_root(sandbox).await?;
+        let out = run(sandbox, &["mktemp", "-d"], None).await?;
+        check_success(&out, "create the script directory")?;
+        let exec_dir = out.stdout.trim_end_matches('\n');
+        if !exec_dir.starts_with('/') || path::normalize(exec_dir) != exec_dir {
+            return Err(Error::new(
+                ErrorCode::Backend,
+                format!("`mktemp` returned an unexpected directory {exec_dir:?}"),
+            ));
+        }
+        Ok((root, exec_dir.to_owned()))
     }
 
     async fn prepare_root(&self, sandbox: &dyn Sandbox) -> Result<String> {
@@ -310,14 +425,18 @@ impl Workspace {
         }
         Ok(out)
     }
-}
 
-/// Marks `slot` closed and destroys its sandbox. Waits for a creation in progress.
-async fn close(slot: &Mutex<Slot>) -> Result<()> {
-    let previous = std::mem::replace(&mut *slot.lock().await, Slot::Closed);
-    match previous {
-        Slot::Live(live) => live.sandbox.destroy().await,
-        Slot::Empty | Slot::Closed => Ok(()),
+    /// Runs the fixed POSIX shell `script` with `args` as its positional parameters (`$1`,
+    /// ...). Values from the model only ever go in `args`, never into `script`.
+    pub(crate) async fn run_script(
+        &self,
+        live: &Live,
+        script: &str,
+        args: &[&str],
+    ) -> Result<ExecOutput> {
+        let mut command = vec!["sh", "-c", script, "sh"];
+        command.extend_from_slice(args);
+        self.run_fs(live, &command).await
     }
 }
 
@@ -348,7 +467,7 @@ fn check_success(out: &ExecOutput, what: &str) -> Result<()> {
 /// Builds a [`Workspace`]. See [`Workspace::builder`].
 ///
 /// Defaults: root [`DEFAULT_ROOT`], [`Lifecycle::PerThread`], default spec, code timeout
-/// 30 s (at most 300 s), 64 KiB of output per stream, 1 MiB files, 1000 directory entries,
+/// 30 s (at most 300 s unless [`max_timeout`](Self::max_timeout) raises it), 64 KiB of output per stream, 1 MiB files, 1000 directory entries,
 /// 200 search matches.
 pub struct WorkspaceBuilder {
     provider: Arc<dyn SandboxProvider>,
@@ -507,8 +626,43 @@ impl WorkspaceBuilder {
                 registry: Mutex::new(Registry {
                     shut_down: false,
                     slots: HashMap::new(),
+                    failed: Vec::new(),
                 }),
+                next_exec: AtomicU64::new(0),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::async_trait;
+    use krusta_core::id::ToolCallId;
+
+    /// A provider whose sandboxes never start.
+    struct Failing;
+
+    #[async_trait]
+    impl SandboxProvider for Failing {
+        async fn create(&self, _: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
+            Err(Error::new(ErrorCode::Backend, "no capacity"))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_creation_leaves_no_slot() {
+        let ws = Workspace::builder(Arc::new(Failing)).build().unwrap();
+        let ctx = ToolContext::new(RunId::generate(), ToolCallId::generate());
+        for _ in 0..3 {
+            let err = ws.sandbox(&ctx).await.err().unwrap();
+            assert_eq!(err.code(), ErrorCode::Backend);
+        }
+        assert!(ws.inner.registry.lock().await.slots.is_empty());
+    }
+
+    #[test]
+    fn python_runs_isolated_by_default() {
+        assert_eq!(Language::Python.default_interpreter(), ["python3", "-I"]);
     }
 }

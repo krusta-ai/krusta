@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 pub async fn run_all(tools: &[Arc<dyn Tool>], run: &RunId) {
     tools_are_complete(tools);
     write_then_read_round_trips(tools, run).await;
+    write_over_directory_is_invalid(tools, run).await;
     read_missing_is_not_found(tools, run).await;
     execute_shell_reports_output_and_exit_code(tools, run).await;
     execute_code_times_out(tools, run).await;
@@ -84,6 +85,7 @@ pub fn tools_are_complete(tools: &[Arc<dyn Tool>]) {
 }
 
 /// A file written (with new parents) reads back; paths come back relative to the root.
+/// Reading a directory is `invalid_input`.
 pub async fn write_then_read_round_trips(tools: &[Arc<dyn Tool>], run: &RunId) {
     let content = "olá\nmundo\n";
     let out = call(
@@ -123,6 +125,31 @@ pub async fn write_then_read_round_trips(tools: &[Arc<dyn Tool>], run: &RunId) {
     // Reading a directory is invalid.
     let code = call_err(tools, run, "read_file", json!({ "path": "rt/new" })).await;
     assert_eq!(code, ErrorCode::InvalidInput);
+}
+
+/// Writing over a directory is `invalid_input` and leaves it alone.
+pub async fn write_over_directory_is_invalid(tools: &[Arc<dyn Tool>], run: &RunId) {
+    call(
+        tools,
+        run,
+        "write_file",
+        json!({ "path": "wd/dir/a.txt", "content": "x" }),
+    )
+    .await;
+    let code = call_err(
+        tools,
+        run,
+        "write_file",
+        json!({ "path": "wd/dir", "content": "x" }),
+    )
+    .await;
+    assert_eq!(code, ErrorCode::InvalidInput, "writing over a directory");
+    let out = call(tools, run, "list_dir", json!({ "path": "wd" })).await;
+    assert_eq!(
+        out["entries"],
+        json!([{ "path": "wd/dir", "kind": "dir" }]),
+        "the directory survives"
+    );
 }
 
 /// Reading a missing file is `not_found`.

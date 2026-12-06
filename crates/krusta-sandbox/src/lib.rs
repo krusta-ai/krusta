@@ -11,7 +11,7 @@
 //! | [`read_file`](ReadFile) | reads a UTF-8 file |
 //! | [`write_file`](WriteFile) | creates or replaces a file, with parent directories |
 //! | [`list_dir`](ListDir) | lists a directory, optionally recursively |
-//! | [`search`](Search) | `grep -rnE` over files, optionally filtered by a glob |
+//! | [`search`](Search) | `grep -rnIE --devices=skip` over files, optionally filtered by a glob |
 //!
 //! # Security
 //!
@@ -19,18 +19,26 @@
 //! so only use providers that isolate (never run untrusted code on your own machine). The
 //! file tools keep paths inside the workspace root: they refuse empty paths, NUL bytes and
 //! `..` escapes, resolve symlinks with `realpath` inside the sandbox and refuse results
-//! outside the root, and pass every value from the model as one argv element, never through
-//! a shell. When `execute_code` is offered too, that confinement is a guardrail rather than
-//! a boundary, since code can read anything the sandbox user can.
+//! outside the root, and pass every value from the model as one argv element (or as a
+//! positional parameter of a fixed shell script), never inside a shell line. When
+//! `execute_code` is offered too, that confinement is a guardrail rather than a boundary,
+//! since code can read anything the sandbox user can.
 //!
-//! The sandbox image needs `sh`, `mkdir`, `rm` and GNU `realpath`, `find` and `grep`
-//! (Debian- and Ubuntu-based images, Daytona's default included; Alpine needs `coreutils`,
-//! `findutils` and `grep`), plus the interpreters of the languages used.
+//! Every output is capped inside the sandbox before the provider reads it, so a program or
+//! a search that prints gigabytes never fills host memory. `execute_code` keeps its scripts
+//! in a private `mktemp -d` directory outside the workspace root.
+//!
+//! The sandbox image needs `sh`, `mkdir`, `rm`, `mktemp`, `cut` and GNU `realpath`, `head`,
+//! `timeout`, `find` and `grep` (Debian- and Ubuntu-based images, Daytona's default
+//! included; Alpine needs `coreutils`, `findutils` and `grep`), plus the interpreters of the
+//! languages used.
 //!
 //! # Cleanup
 //!
 //! Call [`Workspace::destroy_run`], [`Workspace::destroy_thread`] or
-//! [`Workspace::shutdown`]. Dropping a workspace leaks its sandboxes until the provider's
+//! [`Workspace::shutdown`]; a sandbox whose destruction failed is retried by the next of
+//! these calls. Creation and destruction run in their own tasks, so a cancelled tool call
+//! does not lose a sandbox. Dropping a workspace leaks its sandboxes until the provider's
 //! own expiry deletes them.
 //!
 //! # Example

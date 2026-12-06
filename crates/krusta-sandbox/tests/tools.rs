@@ -257,22 +257,167 @@ async fn list_and_search_results_are_capped() {
 }
 
 #[tokio::test]
-async fn scripts_are_removed_after_running() {
+async fn scripts_live_outside_the_root_and_are_removed() {
     let root = TempDir::new();
     let (ws, _) = workspace(&root);
     let run = RunId::generate();
-    call(
+    let shell = |code: &str| {
+        call(
+            &ws,
+            &run,
+            "execute_code",
+            json!({ "language": "shell", "code": code }),
+        )
+    };
+    shell("echo hi").await.unwrap();
+    // Only this run's script and output files are in the script directory.
+    let out = shell("ls -A \"$(dirname \"$0\")\"").await.unwrap();
+    let names: Vec<&str> = out["stdout"].as_str().unwrap().lines().collect();
+    assert_eq!(names.len(), 3, "leftover files: {names:?}");
+    let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+    assert!(left.is_empty(), "files in the workspace root: {left:?}");
+    // Code that deletes the script directory does not break later runs.
+    shell("rm -rf \"$(dirname \"$0\")\"").await.unwrap();
+    let out = shell("echo again").await.unwrap();
+    assert_eq!(out["stdout"], "again\n", "{out}");
+    ws.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn output_is_capped_inside_the_sandbox() {
+    let root = TempDir::new();
+    let provider = LocalProvider::default();
+    let counters = Arc::clone(&provider.counters);
+    let ws = Workspace::builder(Arc::new(provider))
+        .root(root.str())
+        .max_output_bytes(1000)
+        .max_list_entries(3)
+        .max_search_matches(2)
+        .build()
+        .unwrap();
+    let run = RunId::generate();
+    // 20 MB on each stream.
+    let out = call(
         &ws,
         &run,
         "execute_code",
-        json!({ "language": "shell", "code": "echo hi" }),
+        json!({ "language": "shell",
+                "code": "head -c 20000000 /dev/zero | tr '\\0' a; \
+                         head -c 20000000 /dev/zero | tr '\\0' b >&2; exit 7" }),
     )
     .await
     .unwrap();
-    let left: Vec<_> = std::fs::read_dir(root.path().join(".krusta/exec"))
-        .unwrap()
-        .collect();
-    assert!(left.is_empty(), "script left behind: {left:?}");
+    assert_eq!(out["stdout"].as_str().unwrap().len(), 1000);
+    assert_eq!(out["stderr"].as_str().unwrap().len(), 1000);
+    assert_eq!(
+        (out["truncated"].clone(), out["exit_code"].clone()),
+        (json!(true), json!(7))
+    );
+    let largest = counters.take_largest_output();
+    assert!(largest <= 2002, "the provider read {largest} bytes");
+
+    // list_dir reads a few records, not the whole tree.
+    for i in 0..200 {
+        std::fs::write(root.path().join(format!("file-{i:03}.txt")), "x").unwrap();
+    }
+    let out = call(&ws, &run, "list_dir", json!({ "path": "." }))
+        .await
+        .unwrap();
+    assert_eq!(out["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(out["truncated"], true);
+    let largest = counters.take_largest_output();
+    assert!(largest < 200, "the provider read {largest} bytes");
+
+    // search reads a few cut lines, however long the matching lines are.
+    std::fs::create_dir(root.path().join("big")).unwrap();
+    let line = format!("hit {}\n", "z".repeat(5_000_000));
+    std::fs::write(root.path().join("big/long.txt"), line.repeat(3)).unwrap();
+    let out = call(
+        &ws,
+        &run,
+        "search",
+        json!({ "pattern": "hit", "path": "big" }),
+    )
+    .await
+    .unwrap();
+    let matches = out["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{out:.200}");
+    assert_eq!(matches[0]["text"].as_str().unwrap().len(), 500);
+    assert_eq!(out["truncated"], true);
+    let largest = counters.take_largest_output();
+    assert!(largest < 20_000, "the provider read {largest} bytes");
+    ws.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timed_out_code_keeps_its_partial_output() {
+    let root = TempDir::new();
+    let (ws, _) = workspace(&root);
+    let run = RunId::generate();
+    let started = Instant::now();
+    let out = call(
+        &ws,
+        &run,
+        "execute_code",
+        json!({ "language": "shell", "code": "echo started; sleep 30", "timeout_secs": 1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["timed_out"], true, "{out}");
+    assert_eq!(out["exit_code"], Value::Null);
+    assert_eq!(out["stdout"], "started\n");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    ws.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_paths_do_not_depend_on_the_stderr_language() {
+    let root = TempDir::new();
+    let provider = LocalProvider {
+        localized_stderr: true,
+        ..LocalProvider::default()
+    };
+    let ws = Workspace::builder(Arc::new(provider))
+        .root(root.str())
+        .build()
+        .unwrap();
+    let run = RunId::generate();
+    let cases = [
+        ("read_file", json!({ "path": "missing.txt" })),
+        ("list_dir", json!({ "path": "missing" })),
+        ("search", json!({ "pattern": "x", "path": "missing" })),
+    ];
+    for (name, input) in cases {
+        let err = call(&ws, &run, name, input.clone()).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound, "`{name}` {input}: {err}");
+    }
+    ws.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn search_skips_fifos_and_rejects_bad_patterns() {
+    let root = TempDir::new();
+    let (ws, _) = workspace(&root);
+    let run = RunId::generate();
+    std::fs::write(root.path().join("a.txt"), "needle\n").unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.path().join("pipe"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let search = call(&ws, &run, "search", json!({ "pattern": "needle" }));
+    let out = tokio::time::timeout(Duration::from_secs(20), search)
+        .await
+        .expect("search hung on a FIFO")
+        .unwrap();
+    assert_eq!(
+        out["matches"],
+        json!([{ "path": "a.txt", "line": 1, "text": "needle" }])
+    );
+    let err = call(&ws, &run, "search", json!({ "pattern": "(" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");
     ws.shutdown().await.unwrap();
 }
 

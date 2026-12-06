@@ -1,9 +1,13 @@
 //! The tools: `execute_code`, `read_file`, `write_file`, `list_dir` and `search`.
 //!
 //! Every path argument is relative to the workspace root, or absolute inside it, and every
-//! path in a result is relative to the root. Commands run as argv (never a shell line built
-//! from model input) with GNU `realpath`, `find` and `grep`, present in Debian/Ubuntu-based
-//! images such as Daytona's default.
+//! path in a result is relative to the root. Commands run as argv, or as fixed shell
+//! scripts that receive model values only as positional parameters (never a shell line
+//! built from model input), with GNU `realpath`, `find`, `grep`, `head` and `timeout`,
+//! present in Debian/Ubuntu-based images such as Daytona's default.
+//!
+//! Output is capped inside the sandbox (`head -c`, `head -n`, `cut -b`) before the provider
+//! reads it, so a huge output never reaches host memory.
 
 use std::time::{Duration, Instant};
 
@@ -14,16 +18,70 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::path;
-use crate::workspace::{Live, SCRIPT_DIR, Workspace};
+use crate::workspace::{Live, Workspace};
 
 /// Longest line of text returned per `search` match, in bytes.
 const MAX_MATCH_LINE_BYTES: usize = 500;
+
+/// Longest path we expect in a `find` or `grep` record (Linux `PATH_MAX`), used to size
+/// the byte caps on their output.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// Extra time the provider gives an `execute_code` run past its time limit, for the
+/// in-sandbox `timeout` (which sends `TERM`, then `KILL` 5 s later) to fire first and the
+/// captured output to be read back.
+const EXEC_GRACE: Duration = Duration::from_secs(15);
+
+/// Exit codes the fixed scripts below use for their probes, independent of the locale.
+const EXIT_MISSING: i32 = 3;
+const EXIT_INVALID: i32 = 4;
+
+/// Runs an `execute_code` program. `$1`: bytes to return per stream, `$2`: time limit in
+/// seconds, `$3`/`$4`: files for stdout/stderr, `$5`: the script; the rest is the
+/// interpreter. Output goes to files, and only its first `$1` bytes are read back, so the
+/// provider never holds more. Exits with the program's exit code (`timeout` makes that 124
+/// or 137 when the limit is hit).
+const EXEC_SCRIPT: &str = r#"max=$1 secs=$2 out=$3 err=$4 script=$5
+shift 5
+timeout -k 5 "$secs" "$@" "$script" </dev/null >"$out" 2>"$err"
+code=$?
+head -c "$max" "$out"
+head -c "$max" "$err" >&2
+rm -f -- "$out" "$err" "$script"
+exit "$code""#;
+
+/// Type and size of `$1`: `<type letter> <bytes>`, or exit [`EXIT_MISSING`].
+const STAT_SCRIPT: &str = r#"[ -e "$1" ] || exit 3
+find "$1" -maxdepth 0 -printf '%y %s'"#;
+
+/// Lists `$3` with `find "$3" <rest>`, keeping the first `$1` NUL-terminated records and
+/// at most `$2` bytes. Exits [`EXIT_MISSING`] or [`EXIT_INVALID`] (not a directory).
+const LIST_SCRIPT: &str = r#"records=$1 bytes=$2 dir=$3
+shift 3
+[ -e "$dir" ] || exit 3
+[ -d "$dir" ] || exit 4
+find "$dir" "$@" 2>/dev/null | head -z -n "$records" | head -c "$bytes""#;
+
+/// Searches `$5` for the extended regex `$4` with `grep <rest>`, cutting each output line
+/// to `$3` bytes and keeping the first `$1` lines and at most `$2` bytes. Exits
+/// [`EXIT_MISSING`], or [`EXIT_INVALID`] with grep's message for an invalid pattern.
+const SEARCH_SCRIPT: &str = r#"lines=$1 bytes=$2 width=$3 pattern=$4 target=$5
+shift 5
+[ -e "$target" ] || exit 3
+msg=$(grep -E -e "$pattern" 2>&1 </dev/null >/dev/null)
+if [ $? -eq 2 ]; then printf '%s\n' "$msg" | head -c 1000 >&2; exit 4; fi
+grep -r -n -H -I -Z -E --devices=skip "$@" -e "$pattern" -- "$target" 2>/dev/null |
+  cut -b "-$width" | head -n "$lines" | head -c "$bytes""#;
 
 /// Programming language of an `execute_code` script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
-    /// Python 3, run as `python3 <script>.py`.
+    /// Python 3, run as `python3 -I <script>.py`: isolated mode, so `PYTHON*` variables,
+    /// the user's site-packages and the working directory cannot change which modules
+    /// load. Configure `["python3"]` with
+    /// [`WorkspaceBuilder::interpreter`](crate::WorkspaceBuilder::interpreter) to allow them
+    /// (for example packages installed with `pip install --user`).
     Python,
     /// TypeScript, run as `ts-node --transpile-only <script>.ts`. Needs `ts-node` on the
     /// `PATH` (installed globally in Daytona's default image); otherwise configure another
@@ -42,7 +100,7 @@ impl Language {
     /// The default argv; the script path is appended.
     pub(crate) fn default_interpreter(self) -> Vec<String> {
         let argv: &[&str] = match self {
-            Self::Python => &["python3"],
+            Self::Python => &["python3", "-I"],
             Self::TypeScript => &["ts-node", "--transpile-only"],
             Self::JavaScript => &["node"],
             Self::Shell => &["sh"],
@@ -75,7 +133,8 @@ pub struct ExecuteCodeInput {
 /// Result of `execute_code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ExecuteCodeOutput {
-    /// Exit code; `null` when the program was killed (time limit or signal).
+    /// Exit code; `null` when the program was killed for its time limit. A program killed
+    /// by a signal reports `128 + signal`, as in a shell.
     pub exit_code: Option<i32>,
     /// Standard output.
     pub stdout: String,
@@ -89,9 +148,15 @@ pub struct ExecuteCodeOutput {
 
 /// `execute_code`: runs a Python, TypeScript, JavaScript or shell program in the sandbox.
 ///
-/// The code is written to `.krusta/exec/<call id>.<ext>` under the workspace root, run with
-/// the root as working directory, and deleted afterwards. It runs with the sandbox user's
-/// rights: the sandbox, not this tool, is the isolation boundary.
+/// The code is written to a private directory made with `mktemp -d` when the sandbox
+/// started (outside the workspace root, so the file tools never see it), run with the root
+/// as working directory and stdin closed, and deleted afterwards. The time limit is
+/// enforced inside the sandbox with `timeout`, so a program that runs too long still
+/// returns the output it printed; the provider's own timeout is a backstop. Output is
+/// written to files in the sandbox and only the first bytes up to the limit are read back.
+///
+/// It runs with the sandbox user's rights: the sandbox, not this tool, is the isolation
+/// boundary.
 #[derive(Debug, Clone)]
 pub struct ExecuteCode {
     workspace: Workspace,
@@ -135,42 +200,57 @@ impl TypedTool for ExecuteCode {
             )));
         }
         let live = self.workspace.sandbox(ctx).await?;
-        let script_path = format!(
-            "{SCRIPT_DIR}/{}.{}",
-            ctx.call_id,
-            input.language.extension()
-        );
-        let script = self.workspace.resolve(&live, &script_path).await?;
+        let base = format!("{}/{}", live.exec_dir, self.workspace.next_exec());
+        let script = format!("{base}.{}", input.language.extension());
+        let (out_file, err_file) = (format!("{base}.out"), format!("{base}.err"));
         live.sandbox
             .write_file(&script, input.code.as_bytes())
             .await?;
-        let mut command = self.workspace.interpreter(input.language);
-        command.push(script.clone());
+        // One byte past the limit tells whether there was more.
+        let max = limits.max_output_bytes.saturating_add(1).to_string();
+        let secs = seconds(timeout);
+        let mut command: Vec<String> = ["sh", "-c", EXEC_SCRIPT, "sh", &max, &secs]
+            .into_iter()
+            .chain([out_file.as_str(), err_file.as_str(), script.as_str()])
+            .map(str::to_owned)
+            .collect();
+        command.extend(self.workspace.interpreter(input.language));
         let started = Instant::now();
         let result = live
             .sandbox
             .exec(&krusta_core::connector::ExecRequest {
                 command,
                 cwd: Some(live.root.clone()),
-                timeout: Some(timeout),
+                timeout: Some(timeout.saturating_add(EXEC_GRACE)),
             })
             .await;
-        // Best effort: a leftover script is harmless and the sandbox is removed eventually.
-        let _ = self
-            .workspace
-            .run_fs(&live, &["rm", "-f", "--", &script])
-            .await;
+        if !matches!(&result, Ok(out) if out.exit_code.is_some()) {
+            // The wrapper did not get to clean up. Best effort: leftovers are harmless and
+            // go away with the sandbox.
+            let _ = self
+                .workspace
+                .run_fs(&live, &["rm", "-f", "--", &script, &out_file, &err_file])
+                .await;
+        }
         let out = result?;
+        let timed_out =
+            matches!(out.exit_code, None | Some(124 | 137)) && started.elapsed() >= timeout;
         let (stdout, stdout_cut) = truncate(out.stdout, limits.max_output_bytes);
         let (stderr, stderr_cut) = truncate(out.stderr, limits.max_output_bytes);
         Ok(ExecuteCodeOutput {
-            exit_code: out.exit_code,
+            exit_code: if timed_out { None } else { out.exit_code },
             stdout,
             stderr,
-            timed_out: out.exit_code.is_none() && started.elapsed() >= timeout,
+            timed_out,
             truncated: stdout_cut || stderr_cut,
         })
     }
+}
+
+/// `duration` in seconds with millisecond precision, at least 1 ms, for `timeout`.
+fn seconds(duration: Duration) -> String {
+    let duration = duration.max(Duration::from_millis(1));
+    format!("{}.{:03}", duration.as_secs(), duration.subsec_millis())
 }
 
 /// Arguments of `read_file`.
@@ -268,6 +348,9 @@ pub struct WriteFileOutput {
 }
 
 /// `write_file`: creates or replaces a file in the workspace, creating parent directories.
+///
+/// Fails with `invalid_input` when the path exists and is not a regular file (a directory,
+/// for example).
 #[derive(Debug, Clone)]
 pub struct WriteFile {
     workspace: Workspace,
@@ -301,6 +384,14 @@ impl TypedTool for WriteFile {
         let file = self.workspace.resolve(&live, &input.path).await?;
         if file == live.root {
             return Err(Error::invalid_input("cannot write to the workspace root"));
+        }
+        if let Some((kind, _)) = stat(&self.workspace, &live, &file).await?
+            && kind != EntryKind::File
+        {
+            return Err(Error::invalid_input(format!(
+                "`{}` exists and is not a regular file",
+                input.path
+            )));
         }
         live.sandbox
             .write_file(&file, input.content.as_bytes())
@@ -357,7 +448,8 @@ pub struct DirEntry {
 /// Result of `list_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ListDirOutput {
-    /// Entries, sorted by path.
+    /// Entries, sorted by path. When `truncated`, they are the first ones `find` met,
+    /// not the first ones by path.
     pub entries: Vec<DirEntry>,
     /// Whether entries were left out because of the entry limit.
     pub truncated: bool,
@@ -365,7 +457,8 @@ pub struct ListDirOutput {
 
 /// `list_dir`: lists a workspace directory, optionally recursively, with `find`.
 ///
-/// Symlinks are listed as `other` and never followed.
+/// Symlinks are listed as `other` and never followed. Fails with `not_found` for a missing
+/// directory and `invalid_input` for a path that is not a directory.
 #[derive(Debug, Clone)]
 pub struct ListDir {
     workspace: Workspace,
@@ -391,25 +484,36 @@ impl TypedTool for ListDir {
         let max = self.workspace.limits().max_list_entries;
         let live = self.workspace.sandbox(ctx).await?;
         let dir = self.workspace.resolve(&live, &input.path).await?;
-        let mut argv = vec!["find", dir.as_str()];
+        // The starting point, then one record past the limit to detect truncation.
+        let records = max.saturating_add(2);
+        let bytes = records.saturating_mul(MAX_PATH_BYTES + 2);
+        let (records_arg, bytes_arg) = (records.to_string(), bytes.to_string());
+        let mut args = vec![records_arg.as_str(), bytes_arg.as_str(), dir.as_str()];
         if !input.recursive.unwrap_or(false) {
-            argv.extend(["-maxdepth", "1"]);
+            args.extend(["-maxdepth", "1"]);
         }
         // `%y` is one type letter, `%P` the path below `dir`; NUL ends each record so any
         // file name parses. `dir` is absolute, so it cannot be read as an option.
-        argv.extend(["-printf", "%y%P\\0"]);
-        let out = self.workspace.run_fs(&live, &argv).await?;
-        let mut records = out.stdout.split('\0').filter(|r| !r.is_empty());
-        // `find` prints the starting point first, with an empty `%P`.
-        match records.next().map(|r| r.chars().next()) {
-            Some(Some('d')) => {}
-            Some(_) => {
+        args.extend(["-printf", "%y%P\\0"]);
+        let out = self.workspace.run_script(&live, LIST_SCRIPT, &args).await?;
+        match out.exit_code {
+            Some(0) => {}
+            Some(EXIT_MISSING) => return Err(Error::not_found("directory", &input.path)),
+            Some(EXIT_INVALID) => {
                 return Err(Error::invalid_input(format!(
                     "`{}` is not a directory",
                     input.path
                 )));
             }
-            None => return Err(missing_or_failed(&out, "directory", &input.path)),
+            _ => return Err(failed(&out)),
+        }
+        let cut = out.stdout.len() >= bytes;
+        // Only whole records: the byte cap may have cut the last one.
+        let complete = &out.stdout[..out.stdout.rfind('\0').map_or(0, |end| end + 1)];
+        let mut records = complete.split('\0').filter(|r| !r.is_empty());
+        // `find` prints the starting point first, with an empty `%P`.
+        if records.next().and_then(|r| r.chars().next()) != Some('d') {
+            return Err(failed(&out));
         }
         let mut entries: Vec<DirEntry> = records
             .filter_map(|record| {
@@ -423,7 +527,7 @@ impl TypedTool for ListDir {
             })
             .collect();
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let truncated = entries.len() > max;
+        let truncated = cut || entries.len() > max;
         entries.truncate(max);
         Ok(ListDirOutput { entries, truncated })
     }
@@ -463,7 +567,9 @@ pub struct SearchOutput {
 }
 
 /// `search`: finds lines matching a regular expression in workspace files, with
-/// `grep -rnI`. Binary files and symlinks met while recursing are skipped.
+/// `grep -rnIE --devices=skip`. Binary files, devices, FIFOs, sockets and symlinks met
+/// while recursing are skipped, as are files that cannot be read. Fails with `not_found`
+/// for a missing path and `invalid_input` for an invalid pattern.
 #[derive(Debug, Clone)]
 pub struct Search {
     workspace: Workspace,
@@ -506,36 +612,53 @@ impl TypedTool for Search {
             .workspace
             .resolve(&live, input.path.as_deref().unwrap_or("."))
             .await?;
-        let per_file = (max + 1).to_string();
-        // `-e` keeps a pattern starting with `-` from being read as an option, `--` does
-        // the same for the path. `-Z` ends file names with NUL so any name parses.
-        let mut argv = vec!["grep", "-r", "-n", "-H", "-I", "-Z", "-E", "-m", &per_file];
-        argv.extend(["-e", &input.pattern]);
+        let lines = max.saturating_add(1);
+        // A record is `<file>\0<line>:<text>\n`; `cut` keeps enough of each for the
+        // file, the line number and `MAX_MATCH_LINE_BYTES` of text.
+        let width = MAX_PATH_BYTES + 32 + MAX_MATCH_LINE_BYTES;
+        let bytes = lines.saturating_mul(width + 1);
+        let (lines_arg, bytes_arg, width_arg) =
+            (lines.to_string(), bytes.to_string(), width.to_string());
+        let mut args = vec![
+            lines_arg.as_str(),
+            bytes_arg.as_str(),
+            width_arg.as_str(),
+            input.pattern.as_str(),
+            target.as_str(),
+            "-m",
+            lines_arg.as_str(),
+        ];
         if let Some(include) = &include {
-            argv.push(include);
+            args.push(include);
         }
-        argv.extend(["--", &target]);
-        let out = self.workspace.run_fs(&live, &argv).await?;
-        let mut matches = parse_grep(&out.stdout, &live.root);
+        let out = self
+            .workspace
+            .run_script(&live, SEARCH_SCRIPT, &args)
+            .await?;
+        let what = input.path.as_deref().unwrap_or(".");
         match out.exit_code {
-            // 0: matches, 1: none. 2: an error, possibly after some matches.
-            Some(0 | 1) => {}
-            _ if !matches.is_empty() => {}
-            _ => {
-                let what = input.path.as_deref().unwrap_or(".");
-                return Err(missing_or_failed(&out, "path", what));
+            Some(0) => {}
+            Some(EXIT_MISSING) => return Err(Error::not_found("path", what)),
+            Some(EXIT_INVALID) => {
+                return Err(Error::invalid_input(format!(
+                    "invalid pattern: {}",
+                    out.stderr.trim()
+                )));
             }
+            _ => return Err(failed(&out)),
         }
-        let truncated = matches.len() > max;
+        let mut matches = parse_grep(&out.stdout, &live.root);
+        let truncated = matches.len() > max || out.stdout.len() >= bytes;
         matches.truncate(max);
         Ok(SearchOutput { matches, truncated })
     }
 }
 
-/// Parses `grep -nHZ` output: `<file>\0<line>:<text>\n` per match.
+/// Parses `grep -nHZ` output: `<file>\0<line>:<text>\n` per match. Ignores a last record
+/// without its newline, cut by the output cap.
 fn parse_grep(stdout: &str, root: &str) -> Vec<SearchMatch> {
     let mut matches = Vec::new();
-    let mut rest = stdout;
+    let mut rest = &stdout[..stdout.rfind('\n').map_or(0, |end| end + 1)];
     while let Some((file, after)) = rest.split_once('\0') {
         let (record, next) = after.split_once('\n').unwrap_or((after, ""));
         rest = next;
@@ -554,16 +677,13 @@ fn parse_grep(stdout: &str, root: &str) -> Vec<SearchMatch> {
 
 /// Type and size of `file` (already resolved), or `None` when it does not exist.
 async fn stat(workspace: &Workspace, live: &Live, file: &str) -> Result<Option<(EntryKind, u64)>> {
-    let out = workspace
-        .run_fs(live, &["find", file, "-maxdepth", "0", "-printf", "%y %s"])
-        .await?;
-    let Some((kind, size)) = out.stdout.split_once(' ') else {
-        return if is_missing(&out) {
-            Ok(None)
-        } else {
-            Err(failed(&out))
-        };
-    };
+    let out = workspace.run_script(live, STAT_SCRIPT, &[file]).await?;
+    match out.exit_code {
+        Some(0) => {}
+        Some(EXIT_MISSING) => return Ok(None),
+        _ => return Err(failed(&out)),
+    }
+    let (kind, size) = out.stdout.split_once(' ').ok_or_else(|| failed(&out))?;
     let size = size
         .parse()
         .map_err(|_| Error::new(ErrorCode::Backend, format!("unexpected size {size:?}")))?;
@@ -572,10 +692,6 @@ async fn stat(workspace: &Workspace, live: &Live, file: &str) -> Result<Option<(
         .next()
         .map_or(EntryKind::Other, EntryKind::from_find);
     Ok(Some((kind, size)))
-}
-
-fn is_missing(out: &krusta_core::connector::ExecOutput) -> bool {
-    out.stderr.contains("No such file or directory")
 }
 
 fn failed(out: &krusta_core::connector::ExecOutput) -> Error {
@@ -587,15 +703,6 @@ fn failed(out: &krusta_core::connector::ExecOutput) -> Error {
             out.stderr.trim()
         ),
     )
-}
-
-/// `not_found` when the command said so, else a backend error.
-fn missing_or_failed(out: &krusta_core::connector::ExecOutput, kind: &str, path: &str) -> Error {
-    if is_missing(out) {
-        Error::not_found(kind, path)
-    } else {
-        failed(out)
-    }
 }
 
 /// Cuts `text` to at most `max` bytes on a character boundary. Returns whether it cut.

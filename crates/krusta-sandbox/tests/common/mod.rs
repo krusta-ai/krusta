@@ -57,6 +57,10 @@ impl Drop for TempDir {
 pub struct Counters {
     pub created: AtomicUsize,
     pub destroyed: AtomicUsize,
+    /// How many of the next `destroy` calls fail.
+    pub failing_destroys: AtomicUsize,
+    /// Largest stdout plus stderr an `exec` returned, in bytes.
+    pub largest_output: AtomicUsize,
 }
 
 impl Counters {
@@ -66,6 +70,13 @@ impl Counters {
     pub fn destroyed(&self) -> usize {
         self.destroyed.load(Ordering::SeqCst)
     }
+    pub fn fail_next_destroys(&self, n: usize) {
+        self.failing_destroys.store(n, Ordering::SeqCst);
+    }
+    /// Returns the largest output seen since the last call, and resets it.
+    pub fn take_largest_output(&self) -> usize {
+        self.largest_output.swap(0, Ordering::SeqCst)
+    }
 }
 
 /// Creates [`LocalSandbox`]es.
@@ -74,6 +85,11 @@ pub struct LocalProvider {
     pub counters: Arc<Counters>,
     /// Slows `create` down, to widen race windows.
     pub create_delay: Duration,
+    /// Slows every `exec` down, to widen race windows.
+    pub exec_delay: Duration,
+    /// Replaces non-empty stderr with a message in another language, as a sandbox with a
+    /// non-English locale would print.
+    pub localized_stderr: bool,
 }
 
 #[async_trait]
@@ -86,6 +102,8 @@ impl SandboxProvider for LocalProvider {
             spec: spec.clone(),
             counters: Arc::clone(&self.counters),
             destroyed: AtomicBool::new(false),
+            exec_delay: self.exec_delay,
+            localized_stderr: self.localized_stderr,
         }))
     }
 }
@@ -96,6 +114,8 @@ pub struct LocalSandbox {
     spec: SandboxSpec,
     counters: Arc<Counters>,
     destroyed: AtomicBool,
+    exec_delay: Duration,
+    localized_stderr: bool,
 }
 
 impl LocalSandbox {
@@ -106,23 +126,8 @@ impl LocalSandbox {
             Ok(())
         }
     }
-}
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
-) -> std::io::Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-#[async_trait]
-impl Sandbox for LocalSandbox {
-    fn id(&self) -> &SandboxId {
-        &self.id
-    }
-
-    async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput> {
+    async fn exec_now(&self, request: &ExecRequest) -> Result<ExecOutput> {
         self.check_alive()?;
         let (program, args) = request
             .command
@@ -169,6 +174,33 @@ impl Sandbox for LocalSandbox {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+#[async_trait]
+impl Sandbox for LocalSandbox {
+    fn id(&self) -> &SandboxId {
+        &self.id
+    }
+
+    async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput> {
+        tokio::time::sleep(self.exec_delay).await;
+        let mut out = self.exec_now(request).await?;
+        self.counters
+            .largest_output
+            .fetch_max(out.stdout.len() + out.stderr.len(), Ordering::SeqCst);
+        if self.localized_stderr && !out.stderr.is_empty() {
+            "Datei oder Verzeichnis nicht gefunden".clone_into(&mut out.stderr);
+        }
+        Ok(out)
+    }
 
     async fn write_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
         self.check_alive()?;
@@ -196,6 +228,13 @@ impl Sandbox for LocalSandbox {
     }
 
     async fn destroy(&self) -> Result<()> {
+        let failing = &self.counters.failing_destroys;
+        if failing
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Error::new(ErrorCode::Backend, "destroy failed"));
+        }
         if !self.destroyed.swap(true, Ordering::SeqCst) {
             self.counters.destroyed.fetch_add(1, Ordering::SeqCst);
         }
