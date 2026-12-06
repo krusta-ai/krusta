@@ -281,3 +281,41 @@ async fn zero_ttl_deletes() {
     assert_eq!(cache.get("k").await.unwrap(), None);
     redis.cleanup().await;
 }
+
+/// A thread whose stored JSON is corrupt can still be deleted, with its index member.
+#[tokio::test]
+async fn corrupt_thread_can_be_deleted() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::{ResourceId, ThreadId};
+    use krusta_core::page::PageRequest;
+
+    let Some(redis) = TestRedis::connect("corrupt-thread").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let resource = ResourceId::try_from("user").unwrap();
+    let mut thread = Thread::new(resource.clone());
+    thread.id = ThreadId::try_from("broken").unwrap();
+    store.create_thread(&thread).await.unwrap();
+    let mut conn = redis.conn.clone();
+    let () = krusta_redis::redis::cmd("SET")
+        .arg(format!("{prefix}thread:broken"))
+        .arg("{not json")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(store.get_thread(&thread.id).await.is_err());
+
+    store.delete_thread(&thread.id).await.unwrap();
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    let page = store
+        .list_threads(&resource, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+    assert_eq!(page.next_cursor, None);
+    store.create_thread(&thread).await.unwrap();
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    redis.cleanup().await;
+}
