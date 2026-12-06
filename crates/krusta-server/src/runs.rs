@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::api::{CreateRunRequest, RunInfo, RunResult, Suspension};
-use krusta_core::connector::{Store, Thread};
+use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
+use krusta_core::connector::{QueuedRun, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
@@ -24,6 +24,7 @@ use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::access;
 use crate::error::public_error_body;
@@ -41,7 +42,8 @@ pub struct StreamConfig {
     pub keep_alive: Duration,
     /// Most runs whose logs are kept at once. Starting a run beyond it answers
     /// `rate_limited`. Approximate under concurrent starts. Suspended runs keep their slot
-    /// until they are resumed to completion or cancelled.
+    /// until they are resumed to completion or cancelled, except runs started with
+    /// [`RunManager::start_stored`], which leave when their segment ends.
     pub max_live_runs: usize,
 }
 
@@ -134,6 +136,18 @@ struct EntryState {
     suspension: Option<Suspension>,
     /// Where the run's usage comes from.
     usage_source: UsageSource,
+    /// Whether a queued run's final state was stored and the run left the table.
+    release: Release,
+}
+
+/// Where a run started from a queue is in leaving the table. Runs started by requests
+/// stay `InTable`.
+#[derive(Debug)]
+enum Release {
+    /// Its final state is not stored yet.
+    InTable,
+    /// Its final state was written (or the write failed with `write_error`) and it left.
+    Left { write_error: Option<Error> },
 }
 
 /// Where a live run's current stream segment is. A requested cancel wins over a later
@@ -270,6 +284,10 @@ impl EntryState {
     }
 }
 
+fn log_store_error(run_id: &RunId, err: &Error, what: &str) {
+    tracing::error!(run_id = %run_id, error = %err, "{what}");
+}
+
 fn log_transition(run_id: &RunId, result: Result<()>) {
     if let Err(err) = result {
         tracing::error!(run_id = %run_id, error = %err, "illegal run transition");
@@ -286,9 +304,21 @@ enum Lookup {
     NotLive,
 }
 
+/// How a live run was started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Origin {
+    /// By [`RunManager::start`]: the run stays in the table until its retention ends.
+    Request,
+    /// By [`RunManager::start_stored`] from a queued-run record: the record is deleted when
+    /// the run reaches a terminal status, and the run leaves the table when its segment
+    /// ends.
+    Queued,
+}
+
 struct Entry {
     /// Who started the run (a copy of `run.owner`, readable without the lock).
     owner: Option<Owner>,
+    origin: Origin,
     state: Mutex<EntryState>,
     /// Bumped after every change, to wake subscribers.
     version: watch::Sender<u64>,
@@ -393,19 +423,8 @@ impl RunManager {
         context: RequestContext,
     ) -> Result<RunId> {
         // Validate first: invalid input is answered as such, never as `rate_limited`.
-        if request.messages.is_empty() {
-            return Err(Error::invalid_input("`messages` must not be empty"));
-        }
-        let messages = request
-            .messages
-            .into_iter()
-            .map(krusta_core::api::InputMessage::into_message)
-            .collect::<Result<Vec<_>>>()?;
-
-        self.prune();
-        if self.runs().len() >= self.config.max_live_runs {
-            return Err(Error::rate_limited("too many live runs; retry later"));
-        }
+        let messages = into_messages(request.messages)?;
+        self.check_capacity()?;
 
         let resource_id = self
             .resolve_thread(request.thread_id.as_ref(), request.resource_id, &context)
@@ -415,18 +434,13 @@ impl RunManager {
         run.thread_id = request.thread_id.clone();
         run.resource_id = resource_id.clone();
         run.owner = Owner::of(&context);
-        let owner = run.owner.clone();
         self.store.put_run(&run).await?;
 
         let input = RunInput::new(run.id.clone(), messages)
             .with_thread(request.thread_id)
             .with_resource(resource_id)
             .with_context(context);
-        let started = AssertUnwindSafe(async { agent.start(input).await })
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_panic| Err(Error::internal("the agent panicked")));
-        let stream = match started {
+        let stream = match start_agent(agent.as_ref(), input).await {
             Ok(stream) => stream,
             Err(err) => {
                 run.fail(&Error::from(crate::error::public_body(&err)))?;
@@ -437,8 +451,28 @@ impl RunManager {
         run.transition(RunStatus::Running)?;
 
         let run_id = run.id.clone();
+        let entry = self.insert(run, agent, Origin::Request);
+        // The drive task runs on its own; nothing waits for it.
+        drop(self.spawn_drive(Arc::clone(&entry), stream));
+        self.persist(&entry).await;
+        Ok(run_id)
+    }
+
+    /// Fails with `rate_limited` when the table already holds `max_live_runs` runs.
+    fn check_capacity(&self) -> Result<()> {
+        self.prune();
+        if self.runs().len() >= self.config.max_live_runs {
+            return Err(Error::rate_limited("too many live runs; retry later"));
+        }
+        Ok(())
+    }
+
+    /// Puts a run that was just started into the table.
+    fn insert(&self, run: Run, agent: Arc<dyn AgentRunner>, origin: Origin) -> Arc<Entry> {
+        let run_id = run.id.clone();
         let entry = Arc::new(Entry {
-            owner,
+            owner: run.owner.clone(),
+            origin,
             state: Mutex::new(EntryState {
                 run,
                 agent,
@@ -450,15 +484,188 @@ impl RunManager {
                 messages: VecDeque::new(),
                 suspension: None,
                 usage_source: UsageSource::RunFinished,
+                release: Release::InTable,
             }),
             version: watch::Sender::new(0),
             cancel: watch::Sender::new(false),
             persist: tokio::sync::Mutex::new(()),
         });
-        self.runs().insert(run_id.clone(), Arc::clone(&entry));
-        self.spawn_drive(Arc::clone(&entry), stream);
-        self.persist(&entry).await;
-        Ok(run_id)
+        self.runs().insert(run_id, Arc::clone(&entry));
+        entry
+    }
+
+    /// Stores a run to be started later, for example by a queue worker, without running
+    /// it: validates `request` like [`RunManager::start`], stores the queued-run record
+    /// ([`QueuedRun`]: the request and the caller's full context), resolves or creates the
+    /// thread with `caller` as its owner (owner checks included), stores a `pending` run
+    /// owned by `caller`, and returns the run id.
+    ///
+    /// The record is written first, so a store that cannot keep queued runs answers
+    /// `unsupported` before anything else is written; when a later step fails, the record
+    /// is deleted again. [`RunManager::start_stored`] starts the run.
+    pub async fn store_pending(
+        &self,
+        agent: &Arc<dyn AgentRunner>,
+        request: CreateRunRequest,
+        caller: RequestContext,
+    ) -> Result<RunId> {
+        into_messages(request.messages.clone())?;
+        let mut run = Run::for_agent(agent.id().clone());
+        run.thread_id = request.thread_id.clone();
+        run.owner = Owner::of(&caller);
+        // The record first: a store that cannot keep it answers `unsupported` before
+        // anything (thread or run) is written.
+        let queued = QueuedRun::new(request.clone(), caller.clone());
+        self.store.put_queued_run(&run.id, &queued).await?;
+        // Deletes the record if this future is dropped before the run is stored.
+        let mut record = RecordGuard {
+            store: Arc::clone(&self.store),
+            run_id: Some(run.id.clone()),
+        };
+        let stored = async {
+            run.resource_id = self
+                .resolve_thread(request.thread_id.as_ref(), request.resource_id, &caller)
+                .await?;
+            self.store.put_run(&run).await
+        }
+        .await;
+        // Nothing will start a run that was never stored: on an error the guard deletes
+        // its record.
+        stored?;
+        record.run_id = None;
+        Ok(run.id)
+    }
+
+    /// Starts a run stored by [`RunManager::store_pending`]: moves it from `pending` to
+    /// `running` with a conditional write ([`RunStore::transition_run`]) and starts
+    /// `agent` with the request and the [`RequestContext`] of its queued-run record.
+    ///
+    /// Returns `Ok(None)` when the run is no longer `pending` (already started or
+    /// cancelled): at-least-once queues may deliver a job twice. Fails with `not_found`
+    /// when the run or its record is missing, `invalid_input` when the run is for another
+    /// agent, and `rate_limited` (the run stays `pending`) when the table is full. When the
+    /// agent fails to start, the run is stored as `failed`, its record deleted and the
+    /// error returned.
+    ///
+    /// The work runs in its own task, like [`RunManager::start`]: a caller that goes away
+    /// never leaves the run `running` with nothing driving it.
+    ///
+    /// [`RunStore::transition_run`]: krusta_core::connector::RunStore::transition_run
+    pub async fn start_stored(
+        self: &Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        run_id: &RunId,
+    ) -> Result<Option<StoredRunGuard>> {
+        let manager = Arc::clone(self);
+        let run_id = run_id.clone();
+        tokio::spawn(async move { manager.start_stored_detached(agent, run_id).await })
+            .await
+            .map_err(|_| Error::internal("starting the stored run panicked"))?
+    }
+
+    async fn start_stored_detached(
+        self: Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        run_id: RunId,
+    ) -> Result<Option<StoredRunGuard>> {
+        let Some(run) = self.store.get_run(&run_id).await? else {
+            return Err(Error::not_found("run", &run_id));
+        };
+        if run.status() != RunStatus::Pending {
+            return Ok(None);
+        }
+        let Some(queued) = self.store.get_queued_run(&run_id).await? else {
+            return Err(Error::not_found("queued run", &run_id));
+        };
+        let for_agent = match &run.target {
+            RunTarget::Agent { agent_id } => agent_id == agent.id(),
+            _ => false,
+        };
+        if !for_agent {
+            return Err(Error::invalid_input(format!(
+                "run `{run_id}` is not a run of agent `{}`",
+                agent.id()
+            )));
+        }
+        // The record was validated by `store_pending`: if it no longer is, the stored data
+        // is at fault, not the caller.
+        let messages = into_messages(queued.request.messages).map_err(|err| {
+            Error::new(ErrorCode::Backend, "the stored queued run is invalid").with_source(err)
+        })?;
+        self.check_capacity()?;
+
+        let mut running = run;
+        running.transition(RunStatus::Running)?;
+        if !self
+            .store
+            .transition_run(&run_id, RunStatus::Pending, &running)
+            .await?
+        {
+            return Ok(None);
+        }
+
+        let input = RunInput::new(run_id.clone(), messages)
+            .with_thread(running.thread_id.clone())
+            .with_resource(running.resource_id.clone())
+            .with_context(queued.context);
+        let stream = match start_agent(agent.as_ref(), input).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let mut failed = running;
+                failed.fail(&Error::from(crate::error::public_body(&err)))?;
+                // Conditional: a run cancelled meanwhile stays cancelled. A cleanup error is
+                // logged and never hides the agent's error.
+                match self
+                    .store
+                    .transition_run(&run_id, RunStatus::Running, &failed)
+                    .await
+                {
+                    Ok(_) => self.delete_queued_run(&run_id).await,
+                    // The run stays `running`: keep its record, like any unfinished run.
+                    Err(store_err) => {
+                        log_store_error(&run_id, &store_err, "could not store the failed run");
+                    }
+                }
+                return Err(err);
+            }
+        };
+        // The run is already stored as `running`: nothing to persist yet.
+        let entry = self.insert(running, agent, Origin::Queued);
+        let drive = self.spawn_drive(Arc::clone(&entry), stream);
+        Ok(Some(StoredRunGuard {
+            manager: self,
+            entry,
+            drive: Some(drive),
+        }))
+    }
+
+    /// Cleans up after a guard dropped before `wait` returned, or a drive task that died:
+    /// the drive task is already aborted, maybe in the middle of storing the run. A
+    /// segment still open is closed as `failed` with `err` at once; then the run is
+    /// released ([`RunManager::release`]) on a spawned task, since `Drop` cannot await.
+    ///
+    /// Until the abort lands, a drive task being polled on another thread may still append
+    /// an event after the `run_finished` one; its own close is skipped, since the segment
+    /// is already closed.
+    fn abandon(self: &Arc<Self>, entry: &Arc<Entry>, err: &Error) {
+        let max = self.config.max_events_per_run;
+        entry.update(|state| {
+            if !state.phase.segment_closed() {
+                state.close(Outcome::Failed(err.to_body(), None), max);
+            }
+        });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            let run_id = entry.lock().run.id.clone();
+            tracing::error!(run_id = %run_id, "no runtime to store the abandoned run on");
+            return;
+        };
+        let manager = Arc::clone(self);
+        let entry = Arc::clone(entry);
+        drop(handle.spawn(async move {
+            // Once the drive task released the run, the store may hold a newer state (a
+            // cancel from another process): `release` then writes nothing.
+            manager.release(&entry).await;
+        }));
     }
 
     /// Checks the thread against the resource, creating it (owned by `caller`) when
@@ -541,6 +748,12 @@ impl RunManager {
                 });
             }
         };
+        if entry.origin == Origin::Queued {
+            // It leaves the table when its segment ends; resuming queued runs is phase 4.
+            return Err(Error::conflict(format!(
+                "run `{run_id}` was started from a queue and cannot be resumed here"
+            )));
+        }
         let agent = {
             let mut state = entry.lock();
             if state.run.status() != RunStatus::Suspended || state.phase != Phase::Closed {
@@ -636,7 +849,7 @@ impl RunManager {
                 return Err(err);
             }
         };
-        self.spawn_drive(Arc::clone(&entry), stream);
+        drop(self.spawn_drive(Arc::clone(&entry), stream));
         self.persist(&entry).await;
         Ok(run)
     }
@@ -888,21 +1101,70 @@ impl RunManager {
 
     /// Stores the latest state of the run. Writes are serialized per run and each takes
     /// its snapshot after acquiring the turn, so a slow write never overwrites a newer one.
+    ///
+    /// A queued run's record is deleted once the run is stored with a terminal status.
     async fn persist(&self, entry: &Entry) {
         let _turn = entry.persist.lock().await;
-        let run = entry.lock().run.clone();
-        if let Err(err) = self.store.put_run(&run).await {
-            tracing::error!(run_id = %run.id, error = %err, "could not store run");
+        // Logged by `write`; a live run keeps its state in memory.
+        drop(self.write(entry).await);
+    }
+
+    /// Stores a queued run's final state once and takes it out of the table, in one write
+    /// turn, so no later write (a dropped guard's) can undo a state stored after it. Does
+    /// nothing when the run was already released.
+    async fn release(&self, entry: &Arc<Entry>) {
+        let _turn = entry.persist.lock().await;
+        if matches!(entry.lock().release, Release::Left { .. }) {
+            return;
+        }
+        let write_error = self.write(entry).await.err();
+        let run_id = {
+            let mut state = entry.lock();
+            state.release = Release::Left { write_error };
+            state.run.id.clone()
+        };
+        let mut runs = self.runs();
+        if runs
+            .get(&run_id)
+            .is_some_and(|live| Arc::ptr_eq(live, entry))
+        {
+            runs.remove(&run_id);
         }
     }
 
-    fn spawn_drive(self: &Arc<Self>, entry: Arc<Entry>, stream: BoxStream<'static, RunEvent>) {
+    /// Writes the entry's latest snapshot; the caller holds the write turn. A failed write
+    /// is logged and returned.
+    async fn write(&self, entry: &Entry) -> Result<()> {
+        let run = entry.lock().run.clone();
+        if let Err(err) = self.store.put_run(&run).await {
+            log_store_error(&run.id, &err, "could not store run");
+            return Err(err);
+        }
+        if entry.origin == Origin::Queued && run.status().is_terminal() {
+            self.delete_queued_run(&run.id).await;
+        }
+        Ok(())
+    }
+
+    /// Deletes a finished run's queued-run record; a failure is logged, since the run itself
+    /// is already stored.
+    async fn delete_queued_run(&self, run_id: &RunId) {
+        if let Err(err) = self.store.delete_queued_run(run_id).await {
+            tracing::error!(run_id = %run_id, error = %err, "could not delete the queued run");
+        }
+    }
+
+    fn spawn_drive(
+        self: &Arc<Self>,
+        entry: Arc<Entry>,
+        stream: BoxStream<'static, RunEvent>,
+    ) -> JoinHandle<()> {
         let manager = Arc::clone(self);
-        tokio::spawn(async move { manager.drive(&entry, stream).await });
+        tokio::spawn(async move { manager.drive(&entry, stream).await })
     }
 
     /// Drains the agent stream into the log until it ends, suspends, fails or is cancelled.
-    async fn drive(&self, entry: &Entry, mut stream: BoxStream<'static, RunEvent>) {
+    async fn drive(&self, entry: &Arc<Entry>, mut stream: BoxStream<'static, RunEvent>) {
         let max = self.config.max_events_per_run;
         let mut cancel = entry.cancel.subscribe();
         let outcome = loop {
@@ -959,9 +1221,136 @@ impl RunManager {
             }
         };
         drop(stream);
-        entry.update(|state| state.close(outcome, max));
-        self.persist(entry).await;
+        entry.update(|state| {
+            // An abandoned queued run was already closed as failed.
+            if !state.phase.segment_closed() {
+                state.close(outcome, max);
+            }
+        });
+        match entry.origin {
+            Origin::Request => self.persist(entry).await,
+            Origin::Queued => self.release(entry).await,
+        }
     }
+}
+
+/// A run started with [`RunManager::start_stored`].
+///
+/// Dropping it before [`StoredRunGuard::wait`] returns aborts the run's task, so no detached
+/// task outlives, for example, the queue job that holds it: a run still going is stored as
+/// `failed` with a `timeout` error, one whose segment had already ended is stored as it
+/// ended (the write runs on a spawned task, since `Drop` cannot await). The run leaves the
+/// manager's table when its segment ends, and cannot be resumed from it.
+#[must_use = "dropping the guard stops the run"]
+pub struct StoredRunGuard {
+    manager: Arc<RunManager>,
+    entry: Arc<Entry>,
+    /// The drive task; `None` once `wait` saw it end (the guard is disarmed).
+    drive: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for StoredRunGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredRunGuard")
+            .field("run_id", &self.run_id())
+            .field("armed", &self.drive.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoredRunGuard {
+    /// The id of the run.
+    pub fn run_id(&self) -> RunId {
+        self.entry.lock().run.id.clone()
+    }
+
+    /// Waits until the run's segment ends (finished or suspended) and the run is stored,
+    /// and returns the run with its new messages; fails with the store's error when the
+    /// run could not be stored. The guard is disarmed only when this
+    /// returns: dropping the future earlier fails the run, like dropping the guard.
+    pub async fn wait(mut self) -> Result<RunResult> {
+        if let Some(drive) = self.drive.as_mut() {
+            let ended = drive.await;
+            self.drive = None;
+            if ended.is_err() {
+                // The task died (a panic, or the runtime shutting down) before storing the
+                // run: fail it and store it here.
+                let err = Error::internal("the run's task stopped unexpectedly");
+                self.manager.abandon(&self.entry, &err);
+                return Err(err);
+            }
+        }
+        let mut state = self.entry.lock();
+        // The final state could not be stored: report it, so the job fails.
+        if let Release::Left { write_error } = &mut state.release
+            && let Some(err) = write_error.take()
+        {
+            return Err(err);
+        }
+        Ok(RunResult {
+            run: state.run.clone(),
+            messages: state.messages.iter().cloned().collect(),
+        })
+    }
+}
+
+impl Drop for StoredRunGuard {
+    fn drop(&mut self) {
+        if let Some(drive) = self.drive.take() {
+            drive.abort();
+            let err = Error::timeout(
+                "the run was stopped before it finished: its worker stopped waiting for it",
+            );
+            self.manager.abandon(&self.entry, &err);
+        }
+    }
+}
+
+/// Deletes a queued-run record when dropped while armed (`run_id` is `Some`), on a spawned
+/// task, since `Drop` cannot await.
+struct RecordGuard {
+    store: Arc<dyn Store>,
+    run_id: Option<RunId>,
+}
+
+impl Drop for RecordGuard {
+    fn drop(&mut self) {
+        let Some(run_id) = self.run_id.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(run_id = %run_id, "no runtime to delete the queued run on");
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        drop(handle.spawn(async move {
+            if let Err(err) = store.delete_queued_run(&run_id).await {
+                log_store_error(&run_id, &err, "could not delete the queued run");
+            }
+        }));
+    }
+}
+
+/// Converts the request's messages, which must not be empty.
+fn into_messages(messages: Vec<InputMessage>) -> Result<Vec<Message>> {
+    if messages.is_empty() {
+        return Err(Error::invalid_input("`messages` must not be empty"));
+    }
+    messages
+        .into_iter()
+        .map(InputMessage::into_message)
+        .collect()
+}
+
+/// Calls `agent.start`, turning a panic into an `internal` error.
+async fn start_agent(
+    agent: &dyn AgentRunner,
+    input: RunInput,
+) -> Result<BoxStream<'static, RunEvent>> {
+    AssertUnwindSafe(agent.start(input))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_panic| Err(Error::internal("the agent panicked")))
 }
 
 enum Outcome {

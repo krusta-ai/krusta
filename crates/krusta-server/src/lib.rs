@@ -58,7 +58,7 @@ use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 pub use auth::{API_KEY_ENV, Authenticator, Caller, SimpleAuth};
 pub use error::ApiError;
 pub use routes::RUN_ID_HEADER;
-pub use runs::{RunManager, StreamConfig};
+pub use runs::{RunManager, StoredRunGuard, StreamConfig};
 pub use state::ServerState;
 pub use traces::{MemoryTraces, TraceQuery};
 
