@@ -1,6 +1,6 @@
 [package]
 name = "krusta-tools"
-description = "Built-in tools for Krusta agents: HTTP fetch with SSRF protection."
+description = "Built-in tools for Krusta agents: HTTP fetch with SSRF protection and ask-user questions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,6 +22,7 @@ url.workspace = true
 tokio = { version = "1", default-features = false, features = ["net"] }
 
 [dev-dependencies]
+krusta-agent.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 wiremock.workspace = true
