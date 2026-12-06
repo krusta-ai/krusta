@@ -50,6 +50,13 @@ fn validate_id(kind: &str, value: &str) -> Result<(), Error> {
             "{kind} contains invalid character {bad:?}"
         )));
     }
+    // `.` and `..` are path segments with a meaning in URLs and file paths: an id that is
+    // only dots would be normalized away (`/v1/runs/../events` is `/v1/events`).
+    if value.bytes().all(|b| b == b'.') {
+        return Err(Error::invalid_input(format!(
+            "{kind} must not consist only of dots"
+        )));
+    }
     Ok(())
 }
 
@@ -314,6 +321,15 @@ impl fmt::Display for ToolName {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dot_only_ids_are_rejected() {
+        for bad in [".", "..", "..."] {
+            assert!(super::validate_id("id", bad).is_err(), "{bad}");
+        }
+        assert!(super::validate_id("id", "a.b").is_ok());
+        assert!(super::validate_id("id", ".hidden").is_ok());
+    }
     use super::*;
 
     #[test]
