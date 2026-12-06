@@ -63,6 +63,131 @@ pub enum MediaSource {
     },
 }
 
+/// Maximum length of a [`BlobKey`], in bytes.
+pub const MAX_BLOB_KEY_LEN: usize = 1024;
+
+/// The key of a blob, relative to its tenant: the `BlobStore` adds the tenant's prefix
+/// itself (RFC 0011), so a key never names or reaches another tenant's blobs.
+///
+/// 1 to 1,024 bytes, no control characters, no leading `/`, and no `.` or `..` segment
+/// between the `/` separators. Checked on construction and on deserialization; a store
+/// that reads back a bad key reports it as `backend`.
+///
+/// ```
+/// use krusta_core::message::BlobKey;
+///
+/// assert!(BlobKey::try_from("runs/run_1/steps/3").is_ok());
+/// assert!(BlobKey::try_from("/etc/passwd").is_err());
+/// assert!(BlobKey::try_from("runs/../other").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BlobKey(String);
+
+impl BlobKey {
+    /// The key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BlobKey {
+    type Error = crate::error::Error;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use crate::error::Error;
+        if value.is_empty() || value.len() > MAX_BLOB_KEY_LEN {
+            return Err(Error::invalid_input(format!(
+                "a blob key must have 1 to {MAX_BLOB_KEY_LEN} bytes, got {}",
+                value.len()
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Error::invalid_input(
+                "a blob key must not contain control characters",
+            ));
+        }
+        if value.starts_with('/') {
+            return Err(Error::invalid_input("a blob key must not start with `/`"));
+        }
+        if value
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(Error::invalid_input(
+                "a blob key must not contain a `.` or `..` segment",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl TryFrom<&str> for BlobKey {
+    type Error = crate::error::Error;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl From<BlobKey> for String {
+    fn from(key: BlobKey) -> String {
+        key.0
+    }
+}
+
+impl fmt::Display for BlobKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl JsonSchema for BlobKey {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "BlobKey".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_BLOB_KEY_LEN,
+            "description": "Key of a blob, relative to its tenant: no leading `/`, no `.` or `..` segment."
+        })
+    }
+}
+
+/// A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
+/// payloads and, later, media in messages (RFC 0012, "Content by reference").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct BlobRef {
+    /// Key, relative to the tenant.
+    pub key: BlobKey,
+    /// Size in bytes.
+    pub size: u64,
+    /// MIME type, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+impl BlobRef {
+    /// A reference to `size` bytes at `key`, without a content type.
+    #[must_use]
+    pub const fn new(key: BlobKey, size: u64) -> Self {
+        Self {
+            key,
+            size,
+            content_type: None,
+        }
+    }
+
+    /// Sets the MIME type.
+    #[must_use]
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+}
+
 /// One piece of a message. Messages are lists of parts, so text, images and tool calls can
 /// be mixed in one turn.
 ///

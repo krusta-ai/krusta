@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::cancel::CancellationToken;
 use crate::error::{Error, Result};
-use crate::id::{AgentId, ResourceId, RunId, ThreadId, ToolCallId, ToolName};
+use crate::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, ToolCallId, ToolName};
 use crate::runner::RequestContext;
 
 /// What the model is told about a tool.
@@ -154,6 +154,53 @@ impl ToolEffect {
     #[must_use]
     pub const fn is_non_idempotent(&self) -> bool {
         matches!(self, Self::NonIdempotent | Self::Unknown)
+    }
+}
+
+/// A stable, opaque key for one effect of a run: the same on every attempt of one tool
+/// call, different for every other call. Give it to an API that accepts an idempotency
+/// key, so a call that runs again after a crash changes nothing more (RFC 0012).
+///
+/// It is `ek_` and the hex SHA-256 of the length-prefixed tenant id, run id and journal
+/// position, so it reveals none of them. It has no parser: only
+/// [`EffectKey::new`] builds one.
+///
+/// ```
+/// use krusta_core::id::{RunId, TenantId};
+/// use krusta_core::tool::EffectKey;
+///
+/// let run = RunId::generate();
+/// let key = EffectKey::new(&TenantId::local(), &run, 4);
+/// assert_eq!(key, EffectKey::new(&TenantId::local(), &run, 4));
+/// assert_ne!(key, EffectKey::new(&TenantId::local(), &run, 5));
+/// assert!(key.as_str().starts_with("ek_"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EffectKey(String);
+
+impl EffectKey {
+    /// The key of the effect at position `seq` of `run` in `tenant`'s journal.
+    #[must_use]
+    pub fn new(tenant: &TenantId, run: &RunId, seq: u64) -> Self {
+        let mut bytes = Vec::with_capacity(16 + tenant.as_str().len() + run.as_str().len() + 8);
+        for part in [tenant.as_str(), run.as_str()] {
+            // Ids are at most 128 bytes, so the length always fits.
+            bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(part.as_bytes());
+        }
+        bytes.extend_from_slice(&seq.to_be_bytes());
+        Self(format!("ek_{}", crate::journal::sha256_hex(&bytes)))
+    }
+
+    /// The key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for EffectKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

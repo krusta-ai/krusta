@@ -1,0 +1,597 @@
+//! The run journal: one record per effect of a run (RFC 0012).
+//!
+//! A run alternates between code (the agent loop, a workflow step) and effects (a model
+//! call, a tool call, a wait). Only effects are journaled. Before an effect starts, the
+//! engine writes a [`StepRecord`] in state [`StepState::Started`]; when it ends, the record
+//! gets its outcome. A run that resumes reads the journal and returns the stored outcome
+//! of every finished effect instead of running it again, so a finished model call is not
+//! paid twice and a finished tool call does not change the world twice.
+//!
+//! These are the types only. Stores gain the journal methods, and the engine uses them,
+//! in Phase 4.
+
+use std::fmt;
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, ErrorBody, Result};
+use crate::id::{RunId, SignalName, TenantId, ToolCallId, ToolName};
+use crate::message::BlobRef;
+use crate::run::Usage;
+use crate::time::Timestamp;
+use crate::tool::ToolEffect;
+
+/// One effect of a run. Keyed by `(tenant_id, run_id, seq)`.
+///
+/// ```
+/// use krusta_core::id::{RunId, TenantId};
+/// use krusta_core::journal::{StepKind, StepRecord, StepState};
+/// use krusta_core::time::Timestamp;
+///
+/// let record = StepRecord::started(
+///     TenantId::local(),
+///     RunId::generate(),
+///     0,
+///     StepKind::ModelCall { model: "claude-sonnet-5-5".into() },
+///     Timestamp::now(),
+/// );
+/// assert_eq!(record.attempt, 1);
+/// assert_eq!(record.state, StepState::Started);
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct StepRecord {
+    /// Tenant the run belongs to.
+    pub tenant_id: TenantId,
+    /// Run the effect belongs to.
+    pub run_id: RunId,
+    /// Position in the run, from 0, without gaps.
+    pub seq: u64,
+    /// What the effect is.
+    pub kind: StepKind,
+    /// Where the effect is: started, or its outcome.
+    pub state: StepState,
+    /// 1 for the first attempt; each retry of a record left `started` adds one.
+    pub attempt: u32,
+    /// When the current attempt started.
+    pub started_at: Timestamp,
+    /// When the effect finished, once it has an outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// Tokens the effect used (model calls), written with the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+impl StepRecord {
+    /// A record for the first attempt of an effect, in state [`StepState::Started`].
+    #[must_use]
+    pub const fn started(
+        tenant_id: TenantId,
+        run_id: RunId,
+        seq: u64,
+        kind: StepKind,
+        started_at: Timestamp,
+    ) -> Self {
+        Self {
+            tenant_id,
+            run_id,
+            seq,
+            kind,
+            state: StepState::Started,
+            attempt: 1,
+            started_at,
+            finished_at: None,
+            usage: None,
+        }
+    }
+}
+
+/// What an effect is.
+///
+/// A record read back with `kind` `unknown` was written by a newer version: the engine
+/// fails the run with `backend` instead of guessing how to replay it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StepKind {
+    /// One call to a model provider, retries included. Its answer is the step's output.
+    ModelCall {
+        /// Id of the model called. Not compared on replay: a deploy may change it.
+        model: String,
+    },
+    /// One tool call, with the arguments it runs with (after rewrites and edits).
+    ToolCall {
+        /// Id of the call.
+        call_id: ToolCallId,
+        /// Tool called.
+        name: ToolName,
+        /// The final arguments.
+        arguments: Payload,
+        /// Hash of the final arguments, compared on replay.
+        arguments_hash: ArgumentsHash,
+        /// The tool's effect when the call started; decides what a resume does with a
+        /// record left `started`.
+        effect: ToolEffect,
+    },
+    /// A durable wait.
+    Wait {
+        /// What the run waits for.
+        wait: WaitKind,
+        /// When the wait times out, if it does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<Timestamp>,
+        /// What happens at the deadline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_timeout: Option<OnWaitTimeout>,
+    },
+    /// A kind written by a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where an effect is: started, or its outcome.
+///
+/// A record read back with `state` `unknown` was written by a newer version: the engine
+/// fails the run with `backend` instead of guessing how to replay it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StepState {
+    /// Running, or the worker stopped before the outcome was written.
+    Started,
+    /// Finished. A replay returns `output` instead of running the effect.
+    Completed {
+        /// The model's answer, the tool's result, or the wait's answer.
+        output: Payload,
+    },
+    /// The effect's final error. Replayed as the same error.
+    Failed {
+        /// The error.
+        error: ErrorBody,
+    },
+    /// The run was cancelled while the effect ran.
+    Cancelled,
+    /// A state written by a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A value stored inline or, above a size threshold, in the tenant's `BlobStore`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Payload {
+    /// The value itself.
+    Inline {
+        /// The value.
+        value: Value,
+    },
+    /// A reference to the value, stored as JSON in a blob.
+    Blob {
+        /// The blob.
+        blob: BlobRef,
+    },
+    /// A form written by a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a durable wait waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WaitKind {
+    /// A person's decision on tool calls that need approval.
+    ToolApproval {
+        /// The calls that wait, in call order.
+        call_ids: Vec<ToolCallId>,
+    },
+    /// A point in time.
+    Sleep {
+        /// When the run wakes up.
+        until: Timestamp,
+    },
+    /// A named external event.
+    Signal {
+        /// The event's name.
+        name: SignalName,
+    },
+    /// A kind written by a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What happens when a wait reaches its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OnWaitTimeout {
+    /// Approvals: decline every pending call; the model sees the reason.
+    Decline,
+    /// Fail the run with `timeout`.
+    Fail,
+    /// A value written by a newer version. Read as `fail`.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How long a kind of wait may last. A setting of the agent or workflow, not a wire type:
+/// the engine turns it into the record's `deadline` and `on_timeout`.
+///
+/// ```
+/// use std::time::Duration;
+/// use krusta_core::journal::{OnWaitTimeout, WaitPolicy};
+///
+/// let policy = WaitPolicy::new(Some(Duration::from_secs(3600)), OnWaitTimeout::Decline)?;
+/// assert_eq!(policy.timeout, Some(Duration::from_secs(3600)));
+/// assert!(WaitPolicy::new(Some(Duration::ZERO), OnWaitTimeout::Fail).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WaitPolicy {
+    /// How long the wait may last; `None` waits until answered.
+    pub timeout: Option<Duration>,
+    /// What happens when it times out.
+    pub on_timeout: OnWaitTimeout,
+}
+
+impl WaitPolicy {
+    /// A policy. Fails with `invalid_input` for a zero timeout, which would time out
+    /// before anyone could answer.
+    pub fn new(timeout: Option<Duration>, on_timeout: OnWaitTimeout) -> Result<Self> {
+        if timeout.is_some_and(|timeout| timeout.is_zero()) {
+            return Err(Error::invalid_input(
+                "a wait timeout must be greater than zero; use `None` to wait until answered",
+            ));
+        }
+        Ok(Self {
+            timeout,
+            on_timeout,
+        })
+    }
+
+    /// Waits until answered.
+    #[must_use]
+    pub const fn until_answered() -> Self {
+        Self {
+            timeout: None,
+            on_timeout: OnWaitTimeout::Fail,
+        }
+    }
+}
+
+/// `sha256:<64 hex>` of a tool call's arguments in canonical JSON (RFC 8785), so the same
+/// arguments hash the same whatever the order of their keys. Compared on replay to check
+/// that a recorded call is the one the code makes again.
+///
+/// Built from a value with [`ArgumentsHash::of`]. Parsing checks the format only; a store
+/// that reads back a bad value reports it as `backend`.
+///
+/// ```
+/// use krusta_core::journal::ArgumentsHash;
+/// use serde_json::json;
+///
+/// let a = ArgumentsHash::of(&json!({"city": "Recife", "days": 3}));
+/// let b = ArgumentsHash::of(&json!({"days": 3, "city": "Recife"}));
+/// assert_eq!(a, b);
+/// assert!(a.as_str().starts_with("sha256:"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ArgumentsHash(String);
+
+/// Prefix of an [`ArgumentsHash`].
+const SHA256_PREFIX: &str = "sha256:";
+
+impl ArgumentsHash {
+    /// The hash of `arguments`.
+    #[must_use]
+    pub fn of(arguments: &Value) -> Self {
+        let mut canonical = String::new();
+        write_canonical(arguments, &mut canonical);
+        Self(format!(
+            "{SHA256_PREFIX}{}",
+            sha256_hex(canonical.as_bytes())
+        ))
+    }
+
+    /// The hash as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ArgumentsHash {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self> {
+        let valid = value.strip_prefix(SHA256_PREFIX).is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(Error::invalid_input(
+                "an arguments hash must be `sha256:` followed by 64 lowercase hex digits",
+            ))
+        }
+    }
+}
+
+impl From<ArgumentsHash> for String {
+    fn from(hash: ArgumentsHash) -> String {
+        hash.0
+    }
+}
+
+impl fmt::Display for ArgumentsHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl JsonSchema for ArgumentsHash {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ArgumentsHash".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "SHA-256 of the canonical JSON (RFC 8785) of a tool call's arguments."
+        })
+    }
+}
+
+/// Lowercase hex of the SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        // Writing to a `String` never fails.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Writes `value` as canonical JSON (RFC 8785): object keys sorted by their UTF-16 code
+/// units, no whitespace, strings escaped as JSON requires and nothing more, and numbers
+/// written as ECMAScript does. Integers that fit `i64` or `u64` are written exactly, also
+/// beyond 2^53 where RFC 8785 would round them, so two different integers never share a
+/// hash.
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(number) => write_number(number, out),
+        Value::String(s) => write_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, (key, item)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(key, out);
+                out.push(':');
+                write_canonical(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_string(s: &str, out: &mut String) {
+    // serde_json escapes exactly what RFC 8785 asks: `"`, `\` and control characters,
+    // with the short forms where they exist and lowercase `\u00xx` otherwise.
+    match serde_json::to_string(s) {
+        Ok(json) => out.push_str(&json),
+        // Serializing a `&str` cannot fail.
+        Err(_) => out.push_str("\"\""),
+    }
+}
+
+fn write_number(number: &serde_json::Number, out: &mut String) {
+    use fmt::Write as _;
+    if let Some(i) = number.as_i64() {
+        let _ = write!(out, "{i}");
+    } else if let Some(u) = number.as_u64() {
+        let _ = write!(out, "{u}");
+    } else if let Some(f) = number.as_f64() {
+        write_es_number(f, out);
+    }
+}
+
+/// Writes a finite `f64` as ECMAScript's `Number.prototype.toString` does.
+fn write_es_number(f: f64, out: &mut String) {
+    use fmt::Write as _;
+    if f == 0.0 {
+        out.push('0');
+        return;
+    }
+    if f < 0.0 {
+        out.push('-');
+    }
+    // Rust's `{:e}` writes the shortest digits that round-trip, as ECMAScript does:
+    // `d.ddde<exp>`.
+    let formatted = format!("{:e}", f.abs());
+    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let k = i32::try_from(digits.len()).unwrap_or(i32::MAX);
+    // The value is 0.<digits> * 10^n.
+    let n = exponent + 1;
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n(
+            '0',
+            usize::try_from(n - k).unwrap_or(0),
+        ));
+    } else if 0 < n && n <= 21 {
+        let split = usize::try_from(n).unwrap_or(0);
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', usize::try_from(-n).unwrap_or(0)));
+        out.push_str(&digits);
+    } else {
+        let (first, rest) = digits.split_at(1);
+        out.push_str(first);
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        out.push('e');
+        out.push(if n - 1 < 0 { '-' } else { '+' });
+        let _ = write!(out, "{}", (n - 1).abs());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn canonical(value: &Value) -> String {
+        let mut out = String::new();
+        write_canonical(value, &mut out);
+        out
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_drops_whitespace() {
+        let value = json!({"b": [1, {"z": null, "a": true}], "a": "x"});
+        assert_eq!(
+            canonical(&value),
+            r#"{"a":"x","b":[1,{"a":true,"z":null}]}"#
+        );
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_by_utf16_code_units() {
+        // U+1F600 is a surrogate pair (0xD83D ...) and sorts before U+FB01 (0xFB01) in
+        // UTF-16, although its UTF-8 bytes sort after.
+        let value = json!({"\u{fb01}": 1, "\u{1f600}": 2});
+        assert_eq!(canonical(&value), "{\"\u{1f600}\":2,\"\u{fb01}\":1}");
+    }
+
+    #[test]
+    fn canonical_numbers_follow_ecmascript() {
+        // Cases from RFC 8785, appendix B.
+        let cases = [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (-1.5, "-1.5"),
+            (1e21, "1e+21"),
+            (1e20, "100000000000000000000"),
+            (123_456.789, "123456.789"),
+            (1e-7, "1e-7"),
+            (0.000_001, "0.000001"),
+            (4.5e-7, "4.5e-7"),
+            (333_333_333.333_333_3, "333333333.3333333"),
+            (5e-324, "5e-324"),
+            (1.797_693_134_862_315_7e308, "1.7976931348623157e+308"),
+        ];
+        for (number, expected) in cases {
+            let mut out = String::new();
+            write_es_number(number, &mut out);
+            assert_eq!(out, expected, "{number:e}");
+        }
+        assert_eq!(
+            canonical(&json!(9_007_199_254_740_993_u64)),
+            "9007199254740993"
+        );
+        assert_eq!(canonical(&json!(-42)), "-42");
+    }
+
+    #[test]
+    fn canonical_strings_escape_only_what_json_requires() {
+        assert_eq!(
+            canonical(&json!("a\"b\\c\n\u{1}é/€")),
+            "\"a\\\"b\\\\c\\n\\u0001é/€\""
+        );
+    }
+
+    #[test]
+    fn arguments_hash_is_stable_and_checked_on_parse() {
+        let hash = ArgumentsHash::of(&json!({}));
+        // SHA-256 of `{}`.
+        assert_eq!(
+            hash.as_str(),
+            "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+        let back: ArgumentsHash = serde_json::from_value(json!(hash.as_str())).unwrap();
+        assert_eq!(back, hash);
+        assert!(ArgumentsHash::try_from("sha256:ABC".to_owned()).is_err());
+        assert!(ArgumentsHash::try_from(format!("md5:{}", "0".repeat(64))).is_err());
+        assert_ne!(hash, ArgumentsHash::of(&json!({"a": 1})));
+    }
+
+    #[test]
+    fn records_round_trip_and_unknown_shapes_are_kept_as_unknown() {
+        let record = StepRecord::started(
+            TenantId::local(),
+            RunId::generate(),
+            3,
+            StepKind::ToolCall {
+                call_id: ToolCallId::generate(),
+                name: ToolName::from_static("refund"),
+                arguments: Payload::Inline {
+                    value: json!({"amount": 10}),
+                },
+                arguments_hash: ArgumentsHash::of(&json!({"amount": 10})),
+                effect: ToolEffect::Idempotent,
+            },
+            Timestamp(1_700_000_000_000),
+        );
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["kind"]["type"], "tool_call");
+        assert_eq!(json["state"]["type"], "started");
+        let back: StepRecord = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back, record);
+
+        let mut newer = json;
+        newer["kind"] = json!({"type": "sub_run", "run_id": "run_x"});
+        newer["state"] = json!({"type": "compensated"});
+        let back: StepRecord = serde_json::from_value(newer).unwrap();
+        assert_eq!(back.kind, StepKind::Unknown);
+        assert_eq!(back.state, StepState::Unknown);
+    }
+
+    #[test]
+    fn wait_records_round_trip() {
+        let kind = StepKind::Wait {
+            wait: WaitKind::Signal {
+                name: SignalName::try_from("payment_received").unwrap(),
+            },
+            deadline: Some(Timestamp(1)),
+            on_timeout: Some(OnWaitTimeout::Fail),
+        };
+        let json = serde_json::to_value(&kind).unwrap();
+        assert_eq!(json["wait"]["type"], "signal");
+        assert_eq!(serde_json::from_value::<StepKind>(json).unwrap(), kind);
+        let newer: OnWaitTimeout = serde_json::from_value(json!("escalate")).unwrap();
+        assert_eq!(newer, OnWaitTimeout::Unknown);
+    }
+}
