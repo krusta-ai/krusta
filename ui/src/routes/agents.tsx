@@ -10,7 +10,7 @@ export function AgentsPage() {
     <section className="page">
       <header className="page-header">
         <h1>Agents</h1>
-        <p className="muted">Pick an agent to chat with it. Every run is traced.</p>
+        <p className="muted">Pick an agent to chat with it. Its runs show up in Traces when the server exports them.</p>
       </header>
       {agents.isPending && <p className="muted">Loading agents…</p>}
       {agents.isError && <ErrorNotice error={agents.error} />}

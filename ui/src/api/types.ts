@@ -37,6 +37,15 @@ type ContentPart =
   | { type: "tool_call"; call_id: string; name: string; arguments: unknown }
   | { type: "tool_result"; call_id: string; output: unknown; is_error?: boolean };
 
+/** A stored message (`Message.schema.json`). */
+interface Message {
+  id: string;
+  role: Role;
+  content: ContentPart[];
+  created_at: number;
+  metadata?: Record<string, unknown>;
+}
+
 interface InputMessage {
   role: Role;
   content: ContentPart[];
@@ -67,6 +76,7 @@ export type RunEvent =
   | { type: "reasoning_delta"; text: string }
   | { type: "tool_call"; call_id: string; name: string; arguments: unknown }
   | { type: "tool_result"; call_id: string; output: unknown; is_error?: boolean }
+  | { type: "message"; message: Message }
   | { type: "suspended"; reason: string; payload?: unknown }
   | { type: "run_finished"; status: RunStatus; usage: Usage; error?: ErrorBody | null };
 

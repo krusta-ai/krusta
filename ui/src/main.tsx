@@ -11,9 +11,8 @@ captureTokenFromUrl();
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      // Auth and missing-resource errors will not fix themselves on retry.
-      retry: (count, error) =>
-        count < 2 && !(error instanceof ApiError && [401, 404].includes(error.status)),
+      // Only network failures and server errors may fix themselves on retry; a 4xx will not.
+      retry: (count, error) => count < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
       refetchOnWindowFocus: false,
     },
   },
