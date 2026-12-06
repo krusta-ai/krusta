@@ -23,6 +23,10 @@ use rmcp::ServiceExt;
 use serde_json::json;
 
 const SERVER_ENV: &str = "KRUSTA_MCP_TEST_SERVER";
+/// When set, the server child writes its process id to this file before serving.
+const PID_FILE_ENV: &str = "KRUSTA_MCP_TEST_PID_FILE";
+/// When set, the server child never answers: it reads nothing and waits to be killed.
+const SILENT_ENV: &str = "KRUSTA_MCP_TEST_SILENT";
 
 fn server(name: &str) -> McpClientBuilder {
     let exe = std::env::current_exe().unwrap();
@@ -134,15 +138,79 @@ async fn tool_errors_and_bad_arguments() {
     client.close().await.unwrap();
 }
 
-async fn call_timeout_is_timeout() {
-    let cancel_file = std::env::temp_dir().join(format!(
-        "krusta-mcp-cancel-{}-{}",
+/// A fresh path in the temporary directory, starting with `prefix`.
+fn temp_file(prefix: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "krusta-mcp-{prefix}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
+    ))
+}
+
+/// The process id a server child wrote to `pid_file`, once it is there.
+async fn child_pid(pid_file: &std::path::Path) -> u32 {
+    assert!(
+        eventually(|| std::fs::read_to_string(pid_file).is_ok_and(|s| s.ends_with('\n'))).await,
+        "the server child never wrote its pid"
+    );
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    std::fs::remove_file(pid_file).unwrap();
+    pid.trim().parse().unwrap()
+}
+
+/// Whether process `pid` still runs: it exists and is not a zombie waiting to be reaped.
+fn running(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // `pid (comm) state ...`; `comm` may hold spaces and parentheses.
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next());
+    !matches!(state, Some('Z' | 'X') | None)
+}
+
+async fn connect_timeout_stops_the_child() {
+    let pid_file = temp_file("pid");
+    let err = server("silent")
+        .env(SILENT_ENV, "1")
+        .env(PID_FILE_ENV, &pid_file)
+        .connect_timeout(Duration::from_millis(500))
+        .connect()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+    let pid = child_pid(&pid_file).await;
+    assert!(
+        eventually(|| !running(pid)).await,
+        "the silent child {pid} still runs after the connect timed out"
+    );
+}
+
+async fn dropping_the_client_stops_the_child() {
+    let pid_file = temp_file("pid");
+    let client = server("calc")
+        .env(PID_FILE_ENV, &pid_file)
+        .connect()
+        .await
+        .unwrap();
+    let pid = child_pid(&pid_file).await;
+    assert!(
+        running(pid),
+        "the child {pid} is not running while connected"
+    );
+    drop(client);
+    assert!(
+        eventually(|| !running(pid)).await,
+        "the child {pid} still runs after the client was dropped"
+    );
+}
+
+async fn call_timeout_is_timeout() {
+    let cancel_file = temp_file("cancel");
     let client = server("calc")
         .env(CANCEL_FILE_ENV, &cancel_file)
         .call_timeout(Duration::from_millis(300))
@@ -275,6 +343,15 @@ fn main() {
         .build()
         .unwrap();
     if std::env::var_os(SERVER_ENV).is_some() {
+        if let Some(pid_file) = std::env::var_os(PID_FILE_ENV) {
+            std::fs::write(pid_file, format!("{}\n", std::process::id())).unwrap();
+        }
+        if std::env::var_os(SILENT_ENV).is_some() {
+            // Never answers `initialize`; ends only when killed.
+            loop {
+                std::thread::park();
+            }
+        }
         runtime.block_on(async {
             let server = TestServer {
                 cancel_file: std::env::var_os(CANCEL_FILE_ENV).map(Into::into),
@@ -310,6 +387,16 @@ fn main() {
         .await;
         run("refresh_and_close", refresh_and_close()).await;
         run("missing_program_is_backend", missing_program_is_backend()).await;
+        run(
+            "connect_timeout_stops_the_child",
+            connect_timeout_stops_the_child(),
+        )
+        .await;
+        run(
+            "dropping_the_client_stops_the_child",
+            dropping_the_client_stops_the_child(),
+        )
+        .await;
         run(
             "invalid_prefix_is_invalid_input",
             invalid_prefix_is_invalid_input(),
