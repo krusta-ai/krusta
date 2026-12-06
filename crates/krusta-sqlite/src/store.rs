@@ -362,16 +362,15 @@ impl ThreadStore for SqliteStore {
     async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         let id = id.clone();
         self.call(move |conn| {
-            let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
-                ))
-                .map_err(backend)?;
-            let mut rows = stmt.query([id.as_str()]).map_err(backend)?;
-            rows.next()
-                .map_err(backend)?
-                .map(thread_from_row)
-                .transpose()
+            conn.prepare_cached(&format!(
+                "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row([id.as_str()], |row| Ok(thread_from_row(row)))
+                    .optional()
+            })
+            .map_err(backend)?
+            .transpose()
         })
         .await
     }

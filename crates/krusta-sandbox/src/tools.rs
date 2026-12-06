@@ -16,6 +16,7 @@
 
 use std::time::{Duration, Instant};
 
+use krusta_core::connector::{ExecOutput, ExecRequest};
 use krusta_core::id::ToolName;
 use krusta_core::tool::{ToolContext, TypedTool};
 use krusta_core::{Error, ErrorCode, Result, async_trait};
@@ -83,6 +84,7 @@ grep -r -n -H -I -Z -E --devices=skip "$@" -e "$pattern" -- "$target" 2>/dev/nul
 /// Programming language of an `execute_code` script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Language {
     /// Python 3, run as `python3 -I <script>.py`: isolated mode, so `PYTHON*` variables,
     /// the user's site-packages and the working directory cannot change which modules
@@ -142,12 +144,12 @@ pub struct ExecuteCodeInput {
     /// Source code of the whole program.
     pub code: String,
     /// Seconds before the program is killed. Capped by the workspace maximum.
-    #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
 
 /// Result of `execute_code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ExecuteCodeOutput {
     /// Exit code; `null` when the program was killed for its time limit. A program killed
     /// by a signal reports `128 + signal`, as in a shell.
@@ -239,7 +241,7 @@ impl TypedTool for ExecuteCode {
         let started = Instant::now();
         let result = live
             .sandbox
-            .exec(&krusta_core::connector::ExecRequest {
+            .exec(&ExecRequest {
                 command,
                 // The script changes to the root itself, recreating it if needed.
                 cwd: None,
@@ -284,6 +286,7 @@ pub struct ReadFileInput {
 
 /// Result of `read_file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ReadFileOutput {
     /// The file, relative to the workspace root.
     pub path: String,
@@ -362,6 +365,7 @@ pub struct WriteFileInput {
 
 /// Result of `write_file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct WriteFileOutput {
     /// The file, relative to the workspace root.
     pub path: String,
@@ -432,7 +436,7 @@ pub struct ListDirInput {
     pub path: String,
     /// List subdirectories too. Defaults to `false`.
     #[serde(default)]
-    pub recursive: Option<bool>,
+    pub recursive: bool,
 }
 
 /// What a directory entry is.
@@ -460,6 +464,7 @@ impl EntryKind {
 
 /// One entry of a `list_dir` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct DirEntry {
     /// Path relative to the workspace root.
     pub path: String,
@@ -469,6 +474,7 @@ pub struct DirEntry {
 
 /// Result of `list_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ListDirOutput {
     /// Entries, sorted by path. When `truncated`, they are the first ones `find` met,
     /// not the first ones by path. Names that are not valid UTF-8 are decoded lossily
@@ -513,7 +519,7 @@ impl TypedTool for ListDir {
         let bytes = records.saturating_mul(MAX_PATH_BYTES + 2);
         let (records_arg, bytes_arg) = (records.to_string(), bytes.to_string());
         let mut args = vec![records_arg.as_str(), bytes_arg.as_str(), dir.as_str()];
-        if !input.recursive.unwrap_or(false) {
+        if !input.recursive {
             args.extend(["-maxdepth", "1"]);
         }
         // `%y` is one type letter, `%P` the path below `dir`; NUL ends each record so any
@@ -563,15 +569,14 @@ pub struct SearchInput {
     /// Extended regular expression (`grep -E`), matched against each line.
     pub pattern: String,
     /// File or directory to search, relative to the workspace root. Defaults to the root.
-    #[serde(default)]
     pub path: Option<String>,
     /// Only search files whose name matches this glob, for example `*.rs`.
-    #[serde(default)]
     pub glob: Option<String>,
 }
 
 /// One line matched by `search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct SearchMatch {
     /// File, relative to the workspace root.
     pub path: String,
@@ -583,6 +588,7 @@ pub struct SearchMatch {
 
 /// Result of `search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct SearchOutput {
     /// Matching lines.
     pub matches: Vec<SearchMatch>,
@@ -720,7 +726,7 @@ async fn stat(workspace: &Workspace, live: &Live, file: &str) -> Result<Option<(
     Ok(Some((kind, size)))
 }
 
-fn failed(out: &krusta_core::connector::ExecOutput) -> Error {
+fn failed(out: &ExecOutput) -> Error {
     Error::new(
         ErrorCode::Backend,
         format!(
@@ -765,6 +771,46 @@ mod tests {
         assert_eq!((matches[0].line, matches[0].text.as_str()), (3, "x: y"));
         assert_eq!(matches[1].path, "c\nd");
         assert_eq!((matches[1].line, matches[1].text.as_str()), (10, "-v"));
+    }
+
+    /// The scripts are fixed strings, so they cannot interpolate the constants: this keeps
+    /// the codes they exit with and the ones the tools match on in step.
+    #[test]
+    fn scripts_use_the_shared_exit_codes() {
+        let missing = format!("exit {EXIT_MISSING}");
+        let invalid = format!("exit {EXIT_INVALID}");
+        for script in [STAT_SCRIPT, LIST_SCRIPT, SEARCH_SCRIPT] {
+            assert!(script.contains(&missing), "{script}");
+        }
+        for script in [LIST_SCRIPT, SEARCH_SCRIPT] {
+            assert!(script.contains(&invalid), "{script}");
+        }
+        let codes = |script: &str| -> Vec<String> {
+            script
+                .split("exit ")
+                .skip(1)
+                .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .filter(|code| !code.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let allowed = [EXIT_MISSING.to_string(), EXIT_INVALID.to_string()];
+        for script in [STAT_SCRIPT, LIST_SCRIPT, SEARCH_SCRIPT] {
+            for code in codes(script) {
+                assert!(
+                    allowed.contains(&code),
+                    "unexpected `exit {code}` in {script}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_dir_recursive_defaults_to_false() {
+        let input: ListDirInput = serde_json::from_str(r#"{"path":"."}"#).unwrap();
+        assert!(!input.recursive);
+        let input: ListDirInput = serde_json::from_str(r#"{"path":".","recursive":true}"#).unwrap();
+        assert!(input.recursive);
     }
 
     #[test]

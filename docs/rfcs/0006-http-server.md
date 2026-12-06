@@ -181,9 +181,11 @@ it is absent while a resume or cancel is in progress. The cursor names the last 
 previous page (`<created_at ms>:<run id>`), so runs that start or change between two
 pages do not shift the next one.
 
-A live run belongs to the caller that started it (`RequestContext.user_id` and
-`tenant_id`). Only that caller lists it, reads it, streams its events, resumes or cancels
-it; for others it answers `404`. With authentication off every caller shares one owner.
+A run belongs to the caller that started it: the server records `RunOwner::of(context)`
+(`RequestContext.user_id` and `tenant_id`) in the additive `Run.owner` field. Only that
+caller lists it, reads it, streams its events, resumes or cancels it, whether the run is
+live or read back from the store; for others it answers `404`, like an unknown run. With
+authentication off, callers have no user or tenant and see only runs without an owner.
 
 ### Authentication and middleware (issue #34)
 
@@ -291,9 +293,6 @@ PR that adds it (AGENTS.md rule 5):
 
 - Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
   instances: phase 6 with the `PubSub` trait.
-- Ownership is kept only in memory: `Run` has no owner field, so a run read from the store
-  (`GET /v1/runs/{id}` after retention, or cancelling a run left by a previous process) is
-  not scoped. Persisting the owner needs an additive `Run` field.
 - `GET /v1/runs` lists only the runs in memory. Listing older runs from storage needs a
   `RunStore::list_runs`; added when a client needs history.
 - Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004
