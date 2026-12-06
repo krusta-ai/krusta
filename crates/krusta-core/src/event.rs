@@ -104,6 +104,35 @@ pub struct EventEnvelope {
     pub event: RunEvent,
 }
 
+impl RunEvent {
+    /// The event's wire name: the value of its `type` field, such as `"text_delta"`.
+    ///
+    /// Lets transports label an event (for example the SSE `event:` line) without
+    /// serializing it first.
+    ///
+    /// ```
+    /// use krusta_core::event::RunEvent;
+    ///
+    /// let event = RunEvent::TextDelta { text: "Ol".into() };
+    /// assert_eq!(event.type_name(), "text_delta");
+    /// ```
+    #[must_use]
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::RunStarted => "run_started",
+            Self::TextDelta { .. } => "text_delta",
+            Self::ReasoningDelta { .. } => "reasoning_delta",
+            Self::ToolCall { .. } => "tool_call",
+            Self::ToolResult { .. } => "tool_result",
+            Self::Usage { .. } => "usage",
+            Self::Message { .. } => "message",
+            Self::Suspended { .. } => "suspended",
+            Self::RunFinished { .. } => "run_finished",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +190,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env.event, RunEvent::Unknown);
+    }
+
+    #[test]
+    fn type_name_matches_the_wire_type() {
+        let call_id = ToolCallId::try_from("call_1").unwrap();
+        let events = [
+            RunEvent::RunStarted,
+            RunEvent::TextDelta { text: "a".into() },
+            RunEvent::ReasoningDelta { text: "b".into() },
+            RunEvent::ToolCall {
+                call_id: call_id.clone(),
+                name: ToolName::try_from("search").unwrap(),
+                arguments: json!({}),
+            },
+            RunEvent::ToolResult {
+                call_id,
+                output: json!(1),
+                is_error: false,
+            },
+            RunEvent::Usage {
+                usage: Usage::default(),
+            },
+            RunEvent::Message {
+                message: Message::assistant("Oi"),
+            },
+            RunEvent::Suspended {
+                reason: "approval".into(),
+                payload: Value::Null,
+            },
+            RunEvent::RunFinished {
+                status: RunStatus::Completed,
+                usage: Usage::default(),
+                error: None,
+            },
+            RunEvent::Unknown,
+        ];
+        for event in events {
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(value["type"], event.type_name(), "{event:?}");
+        }
     }
 }

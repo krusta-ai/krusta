@@ -162,15 +162,19 @@ async fn create_run(
 
 fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Response {
     let frames = events.map(|envelope| {
-        let kind = serde_json::to_value(&envelope)
-            .ok()
-            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
-            .unwrap_or_else(|| "unknown".to_owned());
         let event = Event::default()
             .id(envelope.seq.to_string())
-            .event(kind)
+            .event(envelope.event.type_name())
             .json_data(&envelope)
-            .unwrap_or_else(|_| Event::default().comment("unserializable event"));
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    run_id = %envelope.run_id,
+                    seq = envelope.seq,
+                    %error,
+                    "could not serialize a run event for SSE"
+                );
+                Event::default().comment("unserializable event")
+            });
         Ok::<_, Infallible>(event)
     });
     Sse::new(frames)
