@@ -419,10 +419,10 @@ impl Workspace {
     pub(crate) async fn run_fs(&self, live: &Live, argv: &[&str]) -> Result<ExecOutput> {
         let out = run(live.sandbox.as_ref(), argv).await?;
         if out.exit_code.is_none() {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                format!("`{}` did not finish in time", argv.first().unwrap_or(&"")),
-            ));
+            return Err(Error::timeout(format!(
+                "`{}` did not finish in time",
+                argv.first().unwrap_or(&"")
+            )));
         }
         Ok(out)
     }
@@ -484,10 +484,7 @@ fn check_success(out: &ExecOutput, what: &str) -> Result<()> {
             ErrorCode::Backend,
             format!("could not {what} (exit {code}): {}", out.stderr.trim()),
         )),
-        None => Err(Error::new(
-            ErrorCode::Timeout,
-            format!("could not {what}: timed out"),
-        )),
+        None => Err(Error::timeout(format!("could not {what}: timed out"))),
     }
 }
 

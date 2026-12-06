@@ -4,6 +4,7 @@
 //! truth for which transitions are legal, and [`Run::transition`] refuses the rest, so no
 //! backend or caller can put a run in an impossible state.
 
+use std::fmt;
 use std::ops::{Add, AddAssign};
 
 use schemars::JsonSchema;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorBody, Result};
 use crate::id::{AgentId, ResourceId, RunId, ThreadId};
+use crate::owner::Owner;
 use crate::time::Timestamp;
 
 /// Lifecycle of a run.
@@ -77,6 +79,13 @@ impl RunStatus {
     }
 }
 
+impl fmt::Display for RunStatus {
+    /// Writes the wire name, as [`RunStatus::as_str`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a run executes. An open enum: targets may be added in `v1` (a workflow target is
 /// planned), and readers map any target they do not know to `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -96,38 +105,6 @@ pub enum RunTarget {
     /// runs from newer servers.
     #[serde(other)]
     Unknown,
-}
-
-/// Who started a run: the user and tenant of the request that created it. Servers show a
-/// run only to its owner.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub struct RunOwner {
-    /// The caller's user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    /// The caller's tenant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
-}
-
-impl RunOwner {
-    /// The owner of runs started by `context`; `None` when it has no user and no tenant.
-    ///
-    /// ```
-    /// use krusta_core::run::RunOwner;
-    /// use krusta_core::runner::RequestContext;
-    ///
-    /// let owner = RunOwner::of(&RequestContext::for_user("ana"));
-    /// assert_eq!(owner.and_then(|o| o.user_id).as_deref(), Some("ana"));
-    /// // A caller without user and tenant (authentication off) owns nothing.
-    /// assert_eq!(RunOwner::of(&RequestContext::default()), None);
-    /// ```
-    pub fn of(context: &crate::runner::RequestContext) -> Option<Self> {
-        (context.user_id.is_some() || context.tenant_id.is_some()).then(|| Self {
-            user_id: context.user_id.clone(),
-            tenant_id: context.tenant_id.clone(),
-        })
-    }
 }
 
 /// Token usage, summed over every model call of a run.
@@ -183,7 +160,7 @@ pub struct Run {
     pub resource_id: Option<ResourceId>,
     /// Who started the run, if a caller with a user or tenant did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<RunOwner>,
+    pub owner: Option<Owner>,
     /// Token usage so far.
     #[serde(default)]
     pub usage: Usage,
@@ -202,22 +179,32 @@ pub struct Run {
 /// Convert with `Run::try_from(record)`, which checks the same invariants as
 /// deserialization.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[expect(missing_docs, reason = "the fields mirror `Run`, documented there")]
 pub struct RunRecord {
+    /// Unique id ([`Run::id`]).
     pub id: RunId,
+    /// What runs ([`Run::target`]).
     pub target: RunTarget,
+    /// Current status ([`Run::status`]).
     pub status: RunStatus,
+    /// Conversation the run reads and writes, if any ([`Run::thread_id`]).
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
+    /// Owner of the thread and memory, if any ([`Run::resource_id`]).
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
+    /// Who started the run ([`Run::owner`]).
     #[serde(default)]
-    pub owner: Option<RunOwner>,
+    pub owner: Option<Owner>,
+    /// Token usage so far ([`Run::usage`]).
     #[serde(default)]
     pub usage: Usage,
+    /// Why the run failed ([`Run::error`]). Must be set exactly when `status` is `failed`,
+    /// or the conversion to [`Run`] fails.
     #[serde(default)]
     pub error: Option<ErrorBody>,
+    /// Creation time ([`Run::created_at`]).
     pub created_at: Timestamp,
+    /// Time of the last change ([`Run::updated_at`]).
     pub updated_at: Timestamp,
 }
 
@@ -308,7 +295,7 @@ impl Run {
     fn check_transition(&self, next: RunStatus) -> Result<()> {
         if !self.status.can_transition_to(next) {
             return Err(Error::conflict(format!(
-                "run `{}` cannot go from {:?} to {next:?}",
+                "run `{}` cannot go from {} to {next}",
                 self.id, self.status
             )));
         }
@@ -345,6 +332,24 @@ mod tests {
         RunStatus::Failed,
         RunStatus::Cancelled,
     ];
+
+    #[test]
+    fn display_is_the_wire_name() {
+        for status in ALL {
+            assert_eq!(status.to_string(), status.as_str());
+        }
+    }
+
+    #[test]
+    fn conflict_message_uses_wire_names() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let err = run.transition(RunStatus::Completed).unwrap_err();
+        assert!(
+            err.message().contains("from pending to completed"),
+            "{}",
+            err.message()
+        );
+    }
 
     #[test]
     fn terminal_states_never_move() {

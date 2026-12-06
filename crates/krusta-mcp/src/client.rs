@@ -144,10 +144,9 @@ impl McpClient {
         let (service, listed) = tokio::time::timeout(connect_timeout, start)
             .await
             .map_err(|_| {
-                Error::new(
-                    ErrorCode::Timeout,
-                    format!("MCP server `{name}` did not connect within {connect_timeout:?}"),
-                )
+                Error::timeout(format!(
+                    "MCP server `{name}` did not connect within {connect_timeout:?}"
+                ))
             })??;
         let shared = Arc::new(Shared {
             server: name,
@@ -190,13 +189,10 @@ impl McpClient {
         let listed = tokio::time::timeout(self.shared.call_timeout, peer.list_all_tools())
             .await
             .map_err(|_| {
-                Error::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "MCP server `{}` did not list its tools within {:?}",
-                        self.shared.server, self.shared.call_timeout
-                    ),
-                )
+                Error::timeout(format!(
+                    "MCP server `{}` did not list its tools within {:?}",
+                    self.shared.server, self.shared.call_timeout
+                ))
             })?
             .map_err(|err| {
                 service_error(

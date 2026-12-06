@@ -108,13 +108,10 @@ impl DaytonaProvider {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "Daytona sandbox {} did not start within {:?}",
-                        sandbox.id, self.config.start_timeout
-                    ),
-                ));
+                return Err(Error::timeout(format!(
+                    "Daytona sandbox {} did not start within {:?}",
+                    sandbox.id, self.config.start_timeout
+                )));
             }
             tokio::time::sleep(delay.min(deadline - now)).await;
             delay = (delay * 2).min(START_POLL_MAX);
@@ -123,7 +120,14 @@ impl DaytonaProvider {
     }
 
     async fn finish_create(&self, created: SandboxDto) -> Result<DaytonaSandbox> {
-        let id = SandboxId::try_from(created.id.as_str())?;
+        // A malformed id is Daytona's fault, not the caller's.
+        let id = SandboxId::try_from(created.id.as_str()).map_err(|err| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("Daytona returned an invalid sandbox id {:?}", created.id),
+            )
+            .with_source(err)
+        })?;
         let started = self.wait_started(created).await?;
         let proxy = match started.toolbox_proxy_url.filter(|u| !u.is_empty()) {
             Some(url) => url,

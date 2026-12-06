@@ -30,6 +30,9 @@ fn exec(command: &[&str]) -> ExecRequest {
 }
 
 /// Creates a sandbox, runs `check`, then destroys it whatever happened.
+///
+/// A failed `destroy` fails the check too, but never hides an earlier panic of `check`: then
+/// the `destroy` error is printed and the original panic goes on.
 async fn with_sandbox<F>(provider: &dyn SandboxProvider, spec: SandboxSpec, check: F)
 where
     F: for<'a> FnOnce(
@@ -37,14 +40,29 @@ where
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
 {
     use futures_util::FutureExt;
-    let sandbox = provider.create(&spec).await.unwrap();
+    let sandbox = provider.create(&spec).await.expect("create");
     let outcome = std::panic::AssertUnwindSafe(check(sandbox.as_ref()))
         .catch_unwind()
         .await;
-    sandbox.destroy().await.unwrap();
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
+    let destroyed = sandbox.destroy().await;
+    match (outcome, destroyed) {
+        (Ok(()), Ok(())) => {}
+        (Ok(()), Err(err)) => panic!("destroy after the check failed: {err}"),
+        (Err(panic), Ok(())) => std::panic::resume_unwind(panic),
+        (Err(panic), Err(err)) => {
+            report_destroy_error(&err);
+            std::panic::resume_unwind(panic);
+        }
     }
+}
+
+/// Prints a `destroy` error that would otherwise be lost behind the check's own panic.
+#[expect(
+    clippy::print_stderr,
+    reason = "the panic of the failed check hides this error otherwise"
+)]
+fn report_destroy_error(err: &krusta_core::Error) {
+    eprintln!("destroy after the failed check also failed: {err}");
 }
 
 /// stdout, stderr and the exit code come back, the output byte for byte; non-zero is not
@@ -52,20 +70,20 @@ where
 pub async fn exec_returns_output_and_exit_code(provider: &dyn SandboxProvider) {
     with_sandbox(provider, SandboxSpec::default(), |sb| {
         Box::pin(async move {
-            let out = sb.exec(&exec(&["echo", "olá"])).await.unwrap();
+            let out = sb.exec(&exec(&["echo", "olá"])).await.expect("exec");
             assert_eq!(out.exit_code, Some(0));
             assert_eq!(out.stdout.trim_end(), "olá");
             let out = sb
                 .exec(&exec(&["sh", "-c", "echo oops >&2; exit 3"]))
                 .await
-                .unwrap();
+                .expect("exec");
             assert_eq!(out.exit_code, Some(3));
             assert_eq!(out.stderr.trim_end(), "oops");
             // Byte for byte: no newline added to output that does not end with one.
             let out = sb
                 .exec(&exec(&["sh", "-c", "printf out; printf err >&2"]))
                 .await
-                .unwrap();
+                .expect("exec");
             assert_eq!(out.exit_code, Some(0));
             assert_eq!(out.stdout, "out");
             assert_eq!(out.stderr, "err");
@@ -81,7 +99,7 @@ pub async fn exec_is_argv_not_shell(provider: &dyn SandboxProvider) {
             let out = sb
                 .exec(&exec(&["echo", "$HOME", "a  b", "it's"]))
                 .await
-                .unwrap();
+                .expect("exec");
             assert_eq!(out.stdout.trim_end(), "$HOME a  b it's");
         })
     })
@@ -96,14 +114,17 @@ pub async fn env_and_cwd_apply(provider: &dyn SandboxProvider) {
     };
     with_sandbox(provider, spec, |sb| {
         Box::pin(async move {
-            let out = sb.exec(&exec(&["printenv", "KRUSTA_TEST"])).await.unwrap();
+            let out = sb
+                .exec(&exec(&["printenv", "KRUSTA_TEST"]))
+                .await
+                .expect("exec");
             assert_eq!(out.stdout.trim_end(), "sim");
             sb.exec(&exec(&["mkdir", "-p", "/tmp/krusta-cwd"]))
                 .await
-                .unwrap();
+                .expect("exec");
             let mut request = exec(&["pwd"]);
             request.cwd = Some("/tmp/krusta-cwd".to_owned());
-            let out = sb.exec(&request).await.unwrap();
+            let out = sb.exec(&request).await.expect("exec");
             assert_eq!(out.stdout.trim_end(), "/tmp/krusta-cwd");
         })
     })
@@ -117,15 +138,17 @@ pub async fn files_round_trip(provider: &dyn SandboxProvider) {
             let bytes = [0_u8, 1, 2, 255, b'\n'];
             sb.write_file("/tmp/krusta/new/dir/data.bin", &bytes)
                 .await
-                .unwrap();
+                .expect("write_file");
             assert_eq!(
-                sb.read_file("/tmp/krusta/new/dir/data.bin").await.unwrap(),
+                sb.read_file("/tmp/krusta/new/dir/data.bin")
+                    .await
+                    .expect("read_file"),
                 bytes
             );
             let out = sb
                 .exec(&exec(&["cat", "/tmp/krusta/new/dir/data.bin"]))
                 .await
-                .unwrap();
+                .expect("exec");
             assert_eq!(out.exit_code, Some(0), "file not visible to commands");
         })
     })
@@ -136,7 +159,10 @@ pub async fn files_round_trip(provider: &dyn SandboxProvider) {
 pub async fn missing_file_is_not_found(provider: &dyn SandboxProvider) {
     with_sandbox(provider, SandboxSpec::default(), |sb| {
         Box::pin(async move {
-            let err = sb.read_file("/tmp/does/not/exist").await.unwrap_err();
+            let err = sb
+                .read_file("/tmp/does/not/exist")
+                .await
+                .expect_err("read_file of a missing file succeeded");
             assert_eq!(err.code(), ErrorCode::NotFound);
         })
     })
@@ -153,7 +179,7 @@ pub async fn timeout_kills_the_command(provider: &dyn SandboxProvider) {
                 timeout: Some(Duration::from_secs(2)),
             };
             let started = std::time::Instant::now();
-            let out = sb.exec(&request).await.unwrap();
+            let out = sb.exec(&request).await.expect("exec");
             assert_eq!(out.exit_code, None, "timed out command has no exit code");
             assert!(
                 started.elapsed() < Duration::from_secs(20),
@@ -166,7 +192,10 @@ pub async fn timeout_kills_the_command(provider: &dyn SandboxProvider) {
 
 /// `destroy` twice succeeds.
 pub async fn destroy_is_idempotent(provider: &dyn SandboxProvider) {
-    let sandbox = provider.create(&SandboxSpec::default()).await.unwrap();
-    sandbox.destroy().await.unwrap();
-    sandbox.destroy().await.unwrap();
+    let sandbox = provider
+        .create(&SandboxSpec::default())
+        .await
+        .expect("create");
+    sandbox.destroy().await.expect("destroy");
+    sandbox.destroy().await.expect("second destroy");
 }

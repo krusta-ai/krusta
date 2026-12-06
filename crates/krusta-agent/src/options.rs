@@ -1,6 +1,7 @@
 //! Per-run options: [`GenerateOptions`].
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use krusta_core::connector::{ModelProvider, ModelSettings};
@@ -13,6 +14,8 @@ use krusta_core::runner::RequestContext;
 /// Built with the `with_*` methods; the fields are public for reading.
 ///
 /// ```
+/// use std::num::NonZeroU32;
+///
 /// use krusta_agent::GenerateOptions;
 /// use krusta_core::id::ThreadId;
 /// use krusta_core::runner::RequestContext;
@@ -20,8 +23,8 @@ use krusta_core::runner::RequestContext;
 /// let opts = GenerateOptions::default()
 ///     .with_thread(ThreadId::try_from("t_1")?)
 ///     .with_context(RequestContext::for_user("ana"))
-///     .with_max_steps(3);
-/// assert_eq!(opts.max_steps, Some(3));
+///     .with_max_steps(NonZeroU32::new(3).unwrap());
+/// assert_eq!(opts.max_steps.map(NonZeroU32::get), Some(3));
 /// assert_eq!(opts.structured_retries, 1);
 /// # Ok::<(), krusta_core::Error>(())
 /// ```
@@ -36,8 +39,8 @@ pub struct GenerateOptions {
     pub resource_id: Option<ResourceId>,
     /// Who is calling. Dynamic instructions are resolved from it.
     pub context: RequestContext,
-    /// Overrides the agent's `max_steps`. `Some(0)` is invalid input.
-    pub max_steps: Option<u32>,
+    /// Overrides the agent's `max_steps`.
+    pub max_steps: Option<NonZeroU32>,
     /// Replaces the agent's model settings for this run.
     pub settings: Option<ModelSettings>,
     /// Replaces the agent's model for this run.
@@ -108,7 +111,7 @@ impl GenerateOptions {
 
     /// Overrides the agent's `max_steps` for this run.
     #[must_use]
-    pub fn with_max_steps(mut self, max_steps: u32) -> Self {
+    pub fn with_max_steps(mut self, max_steps: NonZeroU32) -> Self {
         self.max_steps = Some(max_steps);
         self
     }

@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "Owner": {
+      "description": "Who created a run or a thread: the user and tenant of the request that created it.\nServers show a run or thread only to its owner.",
+      "properties": {
+        "tenant_id": {
+          "description": "The caller's tenant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_id": {
+          "description": "The caller's user.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ResourceId": {
       "description": "Identifier of a resource.",
       "maxLength": 128,
@@ -37,9 +57,20 @@
       "description": "Free-form application data.",
       "type": "object"
     },
+    "owner": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Owner"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Who created the thread, if a caller with a user or tenant did. Stored and returned\nas is; servers show a thread only to its owner."
+    },
     "resource_id": {
       "$ref": "#/$defs/ResourceId",
-      "description": "Owner (a user, a tenant). Threads are always listed per resource."
+      "description": "Resource the thread belongs to (for example a user's memory scope). Threads are\nalways listed per resource."
     },
     "title": {
       "description": "Optional display title.",

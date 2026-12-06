@@ -149,7 +149,9 @@ fn render(text: &str, vars: &[(&str, &str)]) -> Result<String> {
         let value = vars
             .iter()
             .find_map(|(name, value)| (*name == key).then_some(*value))
-            .ok_or_else(|| template_bug(&format!("unknown placeholder {key:?} in a template")))?;
+            .ok_or_else(|| {
+                template_bug(format_args!("unknown placeholder {key:?} in a template"))
+            })?;
         out.push_str(value);
         rest = &after[end + 2..];
     }
@@ -157,8 +159,8 @@ fn render(text: &str, vars: &[(&str, &str)]) -> Result<String> {
     Ok(out)
 }
 
-fn template_bug(message: &str) -> Error {
-    Error::new(krusta_core::ErrorCode::Internal, message)
+fn template_bug(message: impl std::fmt::Display) -> Error {
+    Error::new(krusta_core::ErrorCode::Internal, message.to_string())
 }
 
 /// The `krusta` dependency, as TOML key-value pairs inside an inline table.
@@ -287,6 +289,60 @@ mod tests {
         assert!(basic.contains("KRUSTA_API_KEY"));
         for template in [Template::Mcp, Template::Daytona] {
             assert_eq!(section(template), basic, "{}", template.name());
+        }
+    }
+
+    /// The templates are the first code users copy, so they follow AGENTS.md rule 13: the
+    /// project files are read in the sync `fn load` before the runtime starts, never in code
+    /// that async code calls; and a cleanup error after serving must not hide the serve
+    /// error.
+    ///
+    /// `load` is called once, from the sync `start`, before `block_on`.
+    ///
+    /// A heuristic text scan, not a proof: it complements the ignored tests that compile
+    /// the generated projects.
+    #[test]
+    fn templates_keep_blocking_calls_out_of_async_fn() {
+        let body = |code: &'static str, signature: &str| {
+            let start = code
+                .find(signature)
+                .unwrap_or_else(|| panic!("no `{signature}`"));
+            let end = start
+                + code[start..]
+                    .find("\n}\n")
+                    .unwrap_or_else(|| panic!("`{signature}` has no end"));
+            start..end
+        };
+        for template in Template::ALL {
+            let name = template.name();
+            let code = variant(template).main_rs;
+            assert!(
+                !code.contains("tokio::main"),
+                "{name}: the runtime starts after load"
+            );
+            let start = &code[body(code, "\nfn start(")];
+            let (Some(loaded), Some(runs)) = (start.find("load()?"), start.find("block_on")) else {
+                panic!("{name}: start must call load()? and then block_on");
+            };
+            assert!(loaded < runs, "{name}: load runs before the runtime");
+            assert_eq!(
+                code.matches("load()?").count(),
+                1,
+                "{name}: load is called only from start"
+            );
+            let load = body(code, "\nfn load(");
+            assert!(code[load.clone()].contains("AppConfig::load"), "{name}");
+            let outside_load = format!("{}{}", &code[..load.start], &code[load.end..]);
+            for blocking in ["AppConfig::load", "read_instructions", "fs::"] {
+                assert!(!outside_load.contains(blocking), "{name}: {blocking}");
+            }
+            let run = &code[body(code, "async fn run(")];
+            if let Some(served) = run.find("let served") {
+                assert!(
+                    !run[served..].contains("?;"),
+                    "{name}: a cleanup error hides the serve error"
+                );
+            }
         }
     }
 

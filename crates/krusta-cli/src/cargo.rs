@@ -8,7 +8,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use serde::Deserialize;
 
 use crate::args::Profile;
-use crate::project::{Project, cargo};
+use crate::project::{Project, Target, cargo};
 
 /// Builds the app's binary and returns its path.
 ///
@@ -71,25 +71,15 @@ pub(crate) fn build(project: &Project, profile: Profile, target: Option<&str>) -
 #[derive(Deserialize)]
 struct Message {
     reason: String,
-    #[serde(default)]
-    target: Option<MessageTarget>,
-    #[serde(default)]
+    target: Option<Target>,
     executable: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-struct MessageTarget {
-    name: String,
-    kind: Vec<String>,
 }
 
 /// The executable path in one line of `--message-format=json` output, if the line reports
 /// the binary `name`.
 fn executable_in(line: &str, name: &str) -> Option<PathBuf> {
     let message: Message = serde_json::from_str(line).ok()?;
-    let target = message.target?;
-    let is_our_bin = target.name == name && target.kind.iter().any(|kind| kind == "bin");
-    if message.reason == "compiler-artifact" && is_our_bin {
+    if message.reason == "compiler-artifact" && message.target?.is_bin(name) {
         message.executable
     } else {
         None

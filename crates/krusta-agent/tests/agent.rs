@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use krusta_agent::{Agent, GenerateOptions, StopReason};
 use krusta_core::ErrorCode;
 use krusta_core::connector::{FinishReason, ModelSettings};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::{Message, Role};
 use krusta_core::run::RunStatus;
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
@@ -202,12 +203,15 @@ async fn max_steps_stops_the_loop_without_an_error() {
     ]);
     let agent = agent(Arc::clone(&model))
         .tool_arc(Echo::new("echo"))
-        .max_steps(5)
+        .max_steps(NonZeroU32::new(5).unwrap())
         .build()
         .unwrap();
 
     let output = agent
-        .generate("Loop", GenerateOptions::default().with_max_steps(2))
+        .generate(
+            "Loop",
+            GenerateOptions::default().with_max_steps(NonZeroU32::new(2).unwrap()),
+        )
         .await
         .unwrap();
 
@@ -263,11 +267,6 @@ async fn invalid_input_is_rejected_before_calling_the_model() {
 
     let err = agent
         .generate(Vec::<Message>::new(), GenerateOptions::default())
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::InvalidInput);
-    let err = agent
-        .generate("Hi", GenerateOptions::default().with_max_steps(0))
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
@@ -581,10 +580,6 @@ fn build_rejects_invalid_configuration() {
         ErrorCode::InvalidInput
     );
     assert_eq!(
-        code(Agent::builder("test").model_arc(model()).max_steps(0)),
-        ErrorCode::InvalidInput
-    );
-    assert_eq!(
         code(
             Agent::builder("test")
                 .model_arc(model())
@@ -595,8 +590,49 @@ fn build_rejects_invalid_configuration() {
 
     let agent = Agent::builder("test").model_arc(model()).build().unwrap();
     assert_eq!(agent.max_steps(), krusta_agent::DEFAULT_MAX_STEPS);
+    assert_eq!(agent.max_steps().get(), 10);
+    assert_eq!(agent.max_parallel_tools().get(), 8);
     let clone = agent.clone();
     assert_eq!(clone.id(), agent.id());
+}
+
+#[test]
+fn builder_takes_an_agent_id_a_str_or_a_string() {
+    let id = AgentId::try_from("support").unwrap();
+    let from_id = Agent::builder(id.clone())
+        .model_arc(ScriptedModel::new([]))
+        .build()
+        .unwrap();
+    let from_str = Agent::builder("support")
+        .model_arc(ScriptedModel::new([]))
+        .build()
+        .unwrap();
+    let from_string = Agent::builder(String::from("support"))
+        .model_arc(ScriptedModel::new([]))
+        .build()
+        .unwrap();
+
+    assert_eq!(from_id.id(), &id);
+    assert_eq!(from_str.id(), &id);
+    assert_eq!(from_string.id(), &id);
+}
+
+#[test]
+fn an_invalid_id_fails_at_build_with_its_validation_error() {
+    let builder = Agent::builder("bad id").model_arc(ScriptedModel::new([]));
+    // The error waits for `build`, also in a clone taken before it.
+    let clone = builder.clone();
+
+    let expected = AgentId::try_from("bad id").unwrap_err();
+    for err in [builder.build().unwrap_err(), clone.build().unwrap_err()] {
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert_eq!(err.message(), expected.message());
+    }
+    let err = Agent::builder(String::new())
+        .model_arc(ScriptedModel::new([]))
+        .build()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
 
 #[tokio::test]
@@ -666,6 +702,7 @@ async fn max_parallel_tools_caps_concurrent_calls_and_keeps_order() {
     let counting = Counting::new();
 
     for (cap, expected_peak) in [(2, 2), (8, 6)] {
+        let cap = NonZeroUsize::new(cap).unwrap();
         counting.peak.store(0, Ordering::SeqCst);
         let model = ScriptedModel::new([calls(&refs), text("done")]);
         let agent = agent(Arc::clone(&model))
@@ -691,13 +728,6 @@ async fn max_parallel_tools_caps_concurrent_calls_and_keeps_order() {
             .collect();
         assert_eq!(outputs, (0..6).map(|i| json!(i)).collect::<Vec<_>>());
     }
-
-    let err = Agent::builder("test")
-        .model_arc(ScriptedModel::new([]))
-        .max_parallel_tools(0)
-        .build()
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
 
 #[tokio::test]
@@ -725,11 +755,11 @@ async fn builder_clones_share_configuration() {
     let model = ScriptedModel::new([text("a"), text("b")]);
     let base = agent(Arc::clone(&model)).instructions("Be brief.");
     let first = base.clone().build().unwrap();
-    let second = base.max_steps(3).build().unwrap();
+    let second = base.max_steps(NonZeroU32::new(3).unwrap()).build().unwrap();
 
     assert_eq!(first.id(), second.id());
     assert_eq!(first.max_steps(), krusta_agent::DEFAULT_MAX_STEPS);
-    assert_eq!(second.max_steps(), 3);
+    assert_eq!(second.max_steps().get(), 3);
     first
         .generate("Oi", GenerateOptions::default())
         .await

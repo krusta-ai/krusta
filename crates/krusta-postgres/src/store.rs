@@ -2,15 +2,16 @@ use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::owner::Owner;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, backend, execute, get, query, query_opt, to_i64};
+use crate::{PgPool, execute, get, query, query_opt, stored_id, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -52,15 +53,17 @@ impl PostgresStore {
 }
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
-const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
+const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owner";
 
 fn thread_from_row(row: &Row) -> Result<Thread> {
     let Json(metadata): Json<Map<String, Value>> = get(row, 3)?;
+    let owner: Option<Json<Owner>> = get(row, 5)?;
     Ok(Thread {
-        id: ThreadId::try_from(get::<String>(row, 0)?)?,
-        resource_id: ResourceId::try_from(get::<String>(row, 1)?)?,
+        id: stored_id::<ThreadId>(row, 0, "thread id")?,
+        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
+        owner: owner.map(|Json(owner)| owner),
         created_at: Timestamp(get(row, 4)?),
     })
 }
@@ -70,8 +73,8 @@ impl ThreadStore for PostgresStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         let inserted = execute(
             &self.pool,
-            "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT) \
+            "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
+             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT, $6::JSONB) \
              ON CONFLICT (id) DO NOTHING",
             &[
                 &thread.id.as_str(),
@@ -79,6 +82,7 @@ impl ThreadStore for PostgresStore {
                 &thread.title.as_deref(),
                 &Json(&thread.metadata),
                 &thread.created_at.as_millis(),
+                &thread.owner.as_ref().map(Json),
             ],
         )
         .await?;
@@ -180,13 +184,17 @@ impl ThreadStore for PostgresStore {
         let bodies = messages
             .iter()
             .map(serde_json::to_value)
-            .collect::<Result<Vec<Value>, _>>()?;
+            .collect::<Result<Vec<Value>, _>>()
+            .map_err(|err| {
+                // A message that cannot be serialized is a bug, not bad input.
+                Error::internal(format!("cannot serialize message: {err}")).with_source(err)
+            })?;
         let count = i64::try_from(bodies.len()).map_err(|_| {
             Error::invalid_input(format!("message count {} is too large", bodies.len()))
         })?;
 
-        let mut client = self.pool.get().await.map_err(backend)?;
-        let tx = client.transaction().await.map_err(backend)?;
+        let mut client = self.pool.get().await.map_err(Error::backend)?;
+        let tx = client.transaction().await.map_err(Error::backend)?;
         // Reserves `count` positions and locks the thread row until commit, so appends to
         // one thread are serialized and positions follow commit order.
         let reserve = tx
@@ -195,11 +203,11 @@ impl ThreadStore for PostgresStore {
                  WHERE id = $1::TEXT RETURNING next_message - $2::BIGINT",
             )
             .await
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let first = tx
             .query_opt(&reserve, &[&thread.as_str(), &count])
             .await
-            .map_err(backend)?;
+            .map_err(Error::backend)?;
         let Some(first) = first else {
             return Err(Error::not_found("thread", thread));
         };
@@ -212,12 +220,12 @@ impl ThreadStore for PostgresStore {
                      FROM UNNEST($3::JSONB[]) WITH ORDINALITY AS t(body, ord)",
                 )
                 .await
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
             tx.execute(&insert, &[&thread.as_str(), &first, &bodies])
                 .await
-                .map_err(backend)?;
+                .map_err(Error::backend)?;
         }
-        tx.commit().await.map_err(backend)
+        tx.commit().await.map_err(Error::backend)
     }
 
     async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
@@ -338,8 +346,10 @@ impl RunStore for PostgresStore {
             let created_at: i64 = get(&row, 2)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: u64::try_from(seq)
-                    .map_err(|_| Error::backend(format!("negative checkpoint seq {seq}")))?,
+                seq: u64::try_from(seq).map_err(|err| {
+                    Error::new(ErrorCode::Backend, format!("negative checkpoint seq {seq}"))
+                        .with_source(err)
+                })?,
                 state,
                 created_at: Timestamp(created_at),
             })

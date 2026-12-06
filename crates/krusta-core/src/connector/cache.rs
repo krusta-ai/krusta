@@ -46,17 +46,16 @@ pub trait CacheExt: Cache {
     ///
     /// A value that cannot be serialized to JSON (for example a map with non-string keys)
     /// fails with [`ErrorCode::Internal`]: it is a bug in the calling code, not bad input.
-    async fn set_json<T: Serialize + Sync>(
+    async fn set_json<T: Serialize + Sync + ?Sized>(
         &self,
         key: &str,
         value: &T,
         ttl: Option<Duration>,
     ) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|err| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("cannot serialize value for cache key `{key}`: {err}"),
-            )
+            Error::internal(format!(
+                "cannot serialize value for cache key `{key}`: {err}"
+            ))
             .with_source(err)
         })?;
         self.set(key, bytes, ttl).await

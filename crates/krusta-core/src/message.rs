@@ -1,5 +1,7 @@
 //! Messages exchanged with models and stored in threads.
 
+use std::fmt;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -19,6 +21,30 @@ pub enum Role {
     Assistant,
     /// Results of tool calls, sent back to the model.
     Tool,
+}
+
+impl Role {
+    /// The wire name of the role, as in JSON.
+    ///
+    /// ```
+    /// use krusta_core::message::Role;
+    /// assert_eq!(Role::Assistant.as_str(), "assistant");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    /// Writes the wire name, as [`Role::as_str`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Where the bytes of a media part come from.
@@ -168,6 +194,14 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn role_as_str_matches_serde() {
+        for role in [Role::System, Role::User, Role::Assistant, Role::Tool] {
+            assert_eq!(serde_json::to_value(role).unwrap(), json!(role.as_str()));
+            assert_eq!(role.to_string(), role.as_str());
+        }
+    }
 
     #[test]
     fn content_part_wire_format() {

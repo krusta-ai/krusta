@@ -16,14 +16,16 @@ use krusta_core::connector::{Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::owner::Owner;
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::run::{Run, RunOwner, RunStatus, RunTarget, Usage};
+use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::access;
 use crate::error::public_error_body;
 
 /// Limits of the in-memory event logs.
@@ -236,12 +238,6 @@ fn log_transition(run_id: &RunId, result: Result<()>) {
     }
 }
 
-/// Whether `caller` owns a run with `owner`: the same user and tenant. Callers without a
-/// user and tenant (authentication off) own the runs that have no owner.
-fn owns(owner: Option<&RunOwner>, caller: &RequestContext) -> bool {
-    owner == RunOwner::of(caller).as_ref()
-}
-
 /// Result of looking up a live run for a caller.
 enum Lookup {
     /// Live and started by the caller.
@@ -254,7 +250,7 @@ enum Lookup {
 
 struct Entry {
     /// Who started the run (a copy of `run.owner`, readable without the lock).
-    owner: Option<RunOwner>,
+    owner: Option<Owner>,
     state: Mutex<EntryState>,
     /// Bumped after every change, to wake subscribers.
     version: watch::Sender<u64>,
@@ -318,7 +314,7 @@ impl RunManager {
     /// [`Lookup::Hidden`], answered like an unknown run.
     fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
         match self.entry(id) {
-            Some(entry) if owns(entry.owner.as_ref(), caller) => Lookup::Live(entry),
+            Some(entry) if Owner::owns(entry.owner.as_ref(), caller) => Lookup::Live(entry),
             Some(_) => Lookup::Hidden,
             None => Lookup::NotLive,
         }
@@ -377,13 +373,13 @@ impl RunManager {
         }
 
         let resource_id = self
-            .resolve_thread(request.thread_id.as_ref(), request.resource_id)
+            .resolve_thread(request.thread_id.as_ref(), request.resource_id, &context)
             .await?;
 
         let mut run = Run::for_agent(agent.id().clone());
         run.thread_id = request.thread_id.clone();
         run.resource_id = resource_id.clone();
-        run.owner = RunOwner::of(&context);
+        run.owner = Owner::of(&context);
         let owner = run.owner.clone();
         self.store.put_run(&run).await?;
 
@@ -432,34 +428,63 @@ impl RunManager {
         Ok(run_id)
     }
 
-    /// Checks the thread against the resource, creating it when missing. Returns the
-    /// resource of the run.
+    /// Checks the thread against the resource, creating it (owned by `caller`) when
+    /// missing. Returns the resource of the run. Another caller's thread or resource is
+    /// `not_found` (RFC 0006, "Ownership").
     async fn resolve_thread(
         &self,
         thread_id: Option<&ThreadId>,
         resource_id: Option<ResourceId>,
+        caller: &RequestContext,
     ) -> Result<Option<ResourceId>> {
+        let store = self.store.as_ref();
         let Some(thread_id) = thread_id else {
+            if let Some(resource) = &resource_id {
+                access::check_resource(store, resource, caller).await?;
+            }
             return Ok(resource_id);
         };
-        if let Some(thread) = self.store.get_thread(thread_id).await? {
-            return match resource_id {
-                Some(given) if given != thread.resource_id => Err(Error::conflict(format!(
+        if let Some(thread) = store.get_thread(thread_id).await? {
+            // The owner check comes first: the `conflict` below is only for the caller's
+            // own threads.
+            if !Owner::owns(thread.owner.as_ref(), caller) {
+                return Err(Error::not_found("thread", thread_id));
+            }
+            if resource_id
+                .as_ref()
+                .is_some_and(|given| *given != thread.resource_id)
+            {
+                return Err(Error::conflict(format!(
                     "thread `{thread_id}` belongs to another resource"
-                ))),
-                Some(given) => Ok(Some(given)),
-                None => Ok(Some(thread.resource_id)),
-            };
+                )));
+            }
+            access::check_resource(store, &thread.resource_id, caller).await?;
+            return Ok(Some(thread.resource_id));
         }
-        let Some(owner) = resource_id else {
+        let Some(resource) = resource_id else {
             return Err(Error::invalid_input(
                 "`resource_id` is required to create a new thread",
             ));
         };
-        let mut thread = Thread::new(owner.clone());
+        access::check_resource(store, &resource, caller).await?;
+        let mut thread = Thread::new(resource.clone());
         thread.id = thread_id.clone();
-        self.store.create_thread(&thread).await?;
-        Ok(Some(owner))
+        thread.owner = Owner::of(caller);
+        match store.create_thread(&thread).await {
+            Ok(()) => Ok(Some(resource)),
+            // Created at the same moment by someone else: a taken id answers `404`, unless
+            // the caller itself created it (then it is the thread just checked for).
+            Err(err) if err.code() == ErrorCode::Conflict => {
+                match access::owned_thread(store, thread_id, caller).await? {
+                    Some(mine) if mine.resource_id != resource => Err(Error::conflict(format!(
+                        "thread `{thread_id}` belongs to another resource"
+                    ))),
+                    Some(_) => Ok(Some(resource)),
+                    None => Err(Error::not_found("thread", thread_id)),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Resumes a suspended run with `payload`.
@@ -664,7 +689,7 @@ impl RunManager {
         let entries: Vec<Arc<Entry>> = self
             .runs()
             .values()
-            .filter(|entry| owns(entry.owner.as_ref(), caller))
+            .filter(|entry| Owner::owns(entry.owner.as_ref(), caller))
             .cloned()
             .collect();
         let mut all: Vec<RunInfo> = entries
@@ -719,7 +744,7 @@ impl RunManager {
             .store
             .get_run(run_id)
             .await?
-            .filter(|run| owns(run.owner.as_ref(), caller)))
+            .filter(|run| Owner::owns(run.owner.as_ref(), caller)))
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages

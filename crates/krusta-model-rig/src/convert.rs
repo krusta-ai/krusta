@@ -37,7 +37,7 @@ use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType,
     MimeType, Reasoning, ToolCall, ToolFunction, ToolResult, ToolResultContent, UserContent,
 };
-use rig_core::serde_json::{self, Value};
+use rig_core::serde_json::Value;
 use rig_core::streaming::{Item, StreamEvent};
 
 /// MIME type reported for a returned image whose media type the provider did not state.
@@ -53,6 +53,11 @@ const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
 /// message, a part in the wrong role, a tool result without its call, a non-JSON-Schema
 /// output schema), and with `unsupported` for a part this adapter does not know.
 pub(crate) fn to_rig_request(request: &ModelRequest) -> Result<CompletionRequest> {
+    if request.messages.is_empty() {
+        return Err(Error::invalid_input(
+            "a model request needs at least one message",
+        ));
+    }
     let mut history = Vec::with_capacity(request.messages.len() + 1);
     if let Some(system) = &request.system {
         history.push(Arc::new(rig::Message::system(system.clone())));
@@ -60,11 +65,6 @@ pub(crate) fn to_rig_request(request: &ModelRequest) -> Result<CompletionRequest
     let mut calls = HashMap::new();
     for message in &request.messages {
         history.push(Arc::new(to_rig_message(message, &mut calls)?));
-    }
-    if request.messages.is_empty() {
-        return Err(Error::invalid_input(
-            "a model request needs at least one message",
-        ));
     }
 
     // `CompletionRequest` is `#[non_exhaustive]`: start from a one-message request and
@@ -280,11 +280,17 @@ fn unknown_part(part: &ContentPart) -> Error {
     ))
 }
 
-fn part_name(part: &ContentPart) -> String {
-    serde_json::to_value(part)
-        .ok()
-        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| "unknown".to_owned())
+/// The part's wire tag (its `type` field), read without serializing the part.
+const fn part_name(part: &ContentPart) -> &'static str {
+    match part {
+        ContentPart::Text { .. } => "text",
+        ContentPart::Reasoning { .. } => "reasoning",
+        ContentPart::Image { .. } => "image",
+        ContentPart::ToolCall { .. } => "tool_call",
+        ContentPart::ToolResult { .. } => "tool_result",
+        // `ContentPart` is non-exhaustive: a new variant needs its tag here.
+        _ => "unknown",
+    }
 }
 
 const fn role_name(role: Role) -> &'static str {
@@ -300,23 +306,24 @@ const fn role_name(role: Role) -> &'static str {
 // Response: Rig -> Krusta
 // ---------------------------------------------------------------------------------------
 
-/// Builds the Krusta response for a complete Rig response.
+/// Builds the Krusta response for a complete Rig response, moving its content.
 ///
 /// A response Rig marks as failed (`CompletionResponse::error`, for example a reply that
 /// ended inside a tool call or without a finish reason) is an [`ErrorCode::Model`] error,
 /// except when the provider filtered the content: that is reported as
 /// [`FinishReason::ContentFilter`].
-pub(crate) fn from_rig_response(response: &CompletionResponse) -> Result<ModelResponse> {
-    let finish_reason = finish_reason_of(response)?;
+pub(crate) fn from_rig_response(response: CompletionResponse) -> Result<ModelResponse> {
+    let finish_reason = finish_reason_of(&response)?;
+    let usage = from_rig_usage(&response.usage);
     let content = response
         .choice
-        .iter()
+        .into_iter()
         .filter_map(|part| from_assistant_content(part).transpose())
         .collect::<Result<_>>()?;
     Ok(ModelResponse {
         message: Message::new(Role::Assistant, content),
         finish_reason,
-        usage: from_rig_usage(&response.usage),
+        usage,
     })
 }
 
@@ -358,50 +365,54 @@ pub(crate) fn from_rig_usage(usage: &rig::Usage) -> Usage {
 }
 
 /// One assistant block as a Krusta part; `None` for blocks Krusta has no part for.
-fn from_assistant_content(content: &AssistantContent) -> Result<Option<ContentPart>> {
+fn from_assistant_content(content: AssistantContent) -> Result<Option<ContentPart>> {
     Ok(match content {
-        AssistantContent::Text(text) => Some(ContentPart::text(text.text.clone())),
+        AssistantContent::Text(text) => Some(ContentPart::text(text.text)),
         AssistantContent::Reasoning(reasoning) if reasoning.redacted => None,
         AssistantContent::Reasoning(reasoning) => Some(ContentPart::Reasoning {
-            text: reasoning.text.clone(),
+            text: reasoning.text,
         }),
-        AssistantContent::ToolCall(call) => Some(from_rig_tool_call(call)?),
+        AssistantContent::ToolCall(call) => {
+            let (call_id, name, arguments) = from_rig_tool_call(call)?;
+            Some(ContentPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+            })
+        }
         AssistantContent::Image(image) => Some(from_rig_image(image)?),
         _ => None,
     })
 }
 
-/// A Rig tool call as a Krusta part. Arguments the model sent that are not a JSON object
-/// are passed on as the JSON string the model wrote, so the tool reports them as invalid
-/// and the model can retry.
-fn from_rig_tool_call(call: &ToolCall) -> Result<ContentPart> {
+/// A Rig tool call as the call id, tool name and arguments of a Krusta tool call.
+///
+/// Arguments the model sent that are not a JSON object are passed on as the JSON string
+/// the model wrote, so the tool reports them as invalid and the model can retry.
+fn from_rig_tool_call(call: ToolCall) -> Result<(ToolCallId, ToolName, Value)> {
     let call_id = ToolCallId::try_from(call.id.wire().as_ref()).map_err(|err| {
         Error::new(
             ErrorCode::Model,
             format!("the provider returned an unusable tool call id: {err}"),
         )
     })?;
-    let name = ToolName::try_from(call.function.name.as_str()).map_err(|err| {
+    let name = ToolName::try_from(String::from(call.function.name)).map_err(|err| {
         Error::new(
             ErrorCode::Model,
             format!("the provider returned an unusable tool name: {err}"),
         )
     })?;
-    let arguments = match &call.function.invalid_arguments {
-        Some(raw) => Value::String(raw.clone()),
-        None => Value::Object(call.function.arguments.clone()),
+    let arguments = match call.function.invalid_arguments {
+        Some(raw) => Value::String(raw),
+        None => Value::Object(call.function.arguments),
     };
-    Ok(ContentPart::ToolCall {
-        call_id,
-        name,
-        arguments,
-    })
+    Ok((call_id, name, arguments))
 }
 
-fn from_rig_image(image: &Image) -> Result<ContentPart> {
-    let source = match &image.data {
-        DocumentSourceKind::Url(url) => MediaSource::Url { url: url.clone() },
-        DocumentSourceKind::Base64(data) => MediaSource::Base64 { data: data.clone() },
+fn from_rig_image(image: Image) -> Result<ContentPart> {
+    let source = match image.data {
+        DocumentSourceKind::Url(url) => MediaSource::Url { url },
+        DocumentSourceKind::Base64(data) => MediaSource::Base64 { data },
         _ => {
             return Err(Error::unsupported(
                 "the provider returned an image as raw bytes or a file id, which Krusta cannot represent",
@@ -486,32 +497,26 @@ fn carried_krusta_error(error: &ProviderError) -> Option<&Error> {
 /// fragments into the call that ends its part, so only that `End` becomes a
 /// [`ModelEvent::ToolCall`]: consumers see whole calls. Part starts, other part ends
 /// (their text was already streamed) and payloads Rig does not model yield nothing.
-pub(crate) fn from_stream_item(item: &Item<StreamEvent>) -> Result<Option<ModelEvent>> {
+pub(crate) fn from_stream_item(item: Item<StreamEvent>) -> Result<Option<ModelEvent>> {
     let Item::Event(event) = item else {
         return Ok(None);
     };
     Ok(match event {
-        StreamEvent::Text { text, .. } if !text.is_empty() => {
-            Some(ModelEvent::TextDelta { text: text.clone() })
-        }
+        StreamEvent::Text { text, .. } if !text.is_empty() => Some(ModelEvent::TextDelta { text }),
         StreamEvent::Reasoning { text, .. } if !text.is_empty() => {
-            Some(ModelEvent::ReasoningDelta { text: text.clone() })
+            Some(ModelEvent::ReasoningDelta { text })
         }
         StreamEvent::End {
             content: AssistantContent::ToolCall(call),
             ..
-        } => match from_rig_tool_call(call)? {
-            ContentPart::ToolCall {
+        } => {
+            let (call_id, name, arguments) = from_rig_tool_call(call)?;
+            Some(ModelEvent::ToolCall {
                 call_id,
                 name,
                 arguments,
-            } => Some(ModelEvent::ToolCall {
-                call_id,
-                name,
-                arguments,
-            }),
-            _ => None,
-        },
+            })
+        }
         _ => None,
     })
 }

@@ -7,7 +7,7 @@ mod common;
 
 use common::TestDb;
 use krusta_core::ErrorCode;
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, NewJob, Queue, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
@@ -210,9 +210,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(1));
+    assert_eq!(schema_version(&db, "store").await, Some(2));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(1));
+    assert_eq!(schema_version(&db, "store").await, Some(2));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -243,7 +243,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(1));
+    assert_eq!(schema_version(&db, "store").await, Some(2));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(store.get_thread(&id).await.unwrap().is_some());
     db.drop().await;
@@ -268,5 +268,49 @@ async fn migrate_rejects_a_newer_schema_version() {
         .unwrap();
     let err = store.migrate().await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
+    db.drop().await;
+}
+
+/// Ids written to the database that the id newtypes reject are corrupt stored data:
+/// `backend`, not `invalid_input`.
+#[tokio::test]
+async fn corrupt_stored_ids_are_backend_errors() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    store.create_thread(&thread).await.unwrap();
+    let client = db.pool.get().await.unwrap();
+    client
+        .execute("UPDATE krusta_threads SET resource_id = 'not an id'", &[])
+        .await
+        .unwrap();
+    let err = store.get_thread(&thread.id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
+
+    let queue = PostgresQueue::from_pool(db.pool.clone());
+    queue.migrate().await.unwrap();
+    queue
+        .enqueue(
+            "q",
+            NewJob {
+                payload: serde_json::json!(1),
+                run_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .execute("UPDATE krusta_jobs SET id = 'not a job id'", &[])
+        .await
+        .unwrap();
+    let err = queue
+        .reserve("q", std::time::Duration::from_secs(30))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    drop(client);
     db.drop().await;
 }

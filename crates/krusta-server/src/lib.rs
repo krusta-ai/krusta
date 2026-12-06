@@ -26,6 +26,7 @@
 //! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
 //!   and the authenticated [`Caller`]; and any Tower middleware ([`ServerBuilder::layer`]).
 
+mod access;
 mod auth;
 mod error;
 mod routes;
@@ -328,6 +329,11 @@ impl Server {
     ///
     /// Binding fails with `conflict` when the address is in use, `invalid_input` when it is
     /// malformed, and `backend` otherwise (for example permission denied).
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "only fires when another crate enables tracing's `log` feature, which makes \
+                  each tracing macro count more; the function is short and reads top to bottom"
+    )]
     pub async fn serve_with_shutdown(
         self,
         addr: impl tokio::net::ToSocketAddrs,

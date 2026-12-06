@@ -23,9 +23,9 @@ use krusta_core::{ErrorBody, ErrorCode, WIRE_VERSION};
 use schemars::{JsonSchema, generate::SchemaSettings};
 
 /// File name to pretty JSON, for every wire type.
-fn generate() -> BTreeMap<String, String> {
+fn generate() -> Result<BTreeMap<String, String>, String> {
     let mut files = BTreeMap::new();
-    let mut add = |name: &str, schema: schemars::Schema| {
+    let mut add = |name: &str, schema: schemars::Schema| -> Result<(), String> {
         let mut value = schema.to_value();
         if let Some(object) = value.as_object_mut() {
             object.insert(
@@ -33,12 +33,15 @@ fn generate() -> BTreeMap<String, String> {
                 format!("https://krusta.ai/spec/{WIRE_VERSION}/schemas/{name}.schema.json").into(),
             );
         }
-        let json = serde_json::to_string_pretty(&value).unwrap_or_default() + "\n";
+        let json = serde_json::to_string_pretty(&value)
+            .map_err(|err| format!("cannot serialize the schema of {name}: {err}"))?
+            + "\n";
         files.insert(format!("{name}.schema.json"), json);
+        Ok(())
     };
     macro_rules! export {
         ($($ty:ty),* $(,)?) => {
-            $( add(&<$ty as JsonSchema>::schema_name(), schema::<$ty>()); )*
+            $( add(&<$ty as JsonSchema>::schema_name(), schema::<$ty>())?; )*
         };
     }
     export!(
@@ -69,7 +72,7 @@ fn generate() -> BTreeMap<String, String> {
         AppConfig,
         AppManifest,
     );
-    files
+    Ok(files)
 }
 
 fn schema<T: JsonSchema>() -> schemars::Schema {
@@ -80,12 +83,13 @@ fn schema<T: JsonSchema>() -> schemars::Schema {
 
 pub(crate) fn run(check: bool) -> ExitCode {
     let dir = crate::workspace_root().join("spec").join("schemas");
-    let expected = generate();
-    let result = if check {
-        verify(&dir, &expected)
-    } else {
-        write(&dir, &expected)
-    };
+    let result = generate().and_then(|expected| {
+        if check {
+            verify(&dir, &expected)
+        } else {
+            write(&dir, &expected)
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
