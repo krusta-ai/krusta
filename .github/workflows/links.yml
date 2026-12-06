@@ -43,10 +43,15 @@ jobs:
         if: always()
         env:
           EXIT_CODE: ${{ steps.lychee.outputs.exit_code }}
+          OUTCOME: ${{ steps.lychee.outcome }}
         run: |
           # lychee: 0 = all links fine, 2 = broken links found, anything else (or no exit code,
           # when the action itself failed) = lychee failed.
           mkdir -p result
+          if [[ "$OUTCOME" != "success" ]]; then
+            echo "error-action-$OUTCOME" > result/status
+            exit 0
+          fi
           case "$EXIT_CODE" in
             0) echo ok > result/status ;;
             2) echo found > result/status ;;

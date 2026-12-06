@@ -160,7 +160,10 @@ jobs:
               done
             fi
             crashed="$(cat result/crashed)"
-            if [[ "$crashed" -gt 0 ]]; then
+            # The artifact comes from the job that ran untrusted code: accept digits only before any
+            # numeric use (bash arithmetic would execute $(...) hidden in a subscript).
+            [[ "$crashed" =~ ^[0-9]+$ ]] || { echo "invalid crashed count in the artifact" >&2; exit 1; }
+            if (( 10#$crashed > 0 )); then
               echo
               echo "$crashed of $RUNS runs failed without naming a failing test (a crash, a killed"
               echo "test binary or a harness error). Last lines of one such run:"
