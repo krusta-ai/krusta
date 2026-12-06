@@ -92,21 +92,28 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # type:* and priority:* labels come from .github/labels.json.
           gh label create claude-audit --color 5319e7 --description "Found by the weekly Claude audit" || true
-          gh label create security --color d73a4a --description "Security problem" || true
-          gh label create best-practice --color 0e8a16 --description "Breaks a written project rule" || true
           existing="$(gh issue list --label claude-audit --state all --limit 500 --json title --jq '.[].title')"
           jq -c '.issues[:5][]' <<<"$FINDINGS" | while IFS= read -r item; do
             title="$(jq -r '.title | gsub("[\\r\\n]+"; " ")' <<<"$item")"
             category="$(jq -r '.category' <<<"$item")"
             case "$category" in
-              security|best-practice) ;;
+              security) type_label="type:security" ;;
+              best-practice) type_label="type:style" ;;
               *) echo "Skipping finding with unknown category: $category"; continue ;;
+            esac
+            case "$(jq -r '.severity' <<<"$item")" in
+              critical) priority_label="priority:p0" ;;
+              high) priority_label="priority:p1" ;;
+              medium) priority_label="priority:p2" ;;
+              *) priority_label="priority:p3" ;;
             esac
             if grep -Fxq -- "$title" <<<"$existing"; then
               echo "Already filed: $title"
               continue
             fi
             jq -r '"\(.body)\n\n**Severity:** \(.severity)\n\n_Filed by the weekly Claude audit._"' <<<"$item" > body.md
-            gh issue create --title "$title" --label claude-audit --label "$category" --body-file body.md
+            gh issue create --title "$title" --label claude-audit --label "$type_label" \
+              --label "$priority_label" --label status:needs-triage --body-file body.md
           done

@@ -1,0 +1,277 @@
+{
+  "labels": [
+    {
+      "name": "type:bug",
+      "color": "d73a4a",
+      "description": "Wrong behaviour: something does not work as documented",
+      "renamed_from": "bug"
+    },
+    {
+      "name": "type:feature",
+      "color": "a2eeef",
+      "description": "New capability",
+      "renamed_from": "enhancement"
+    },
+    {
+      "name": "type:refactor",
+      "color": "5ebeff",
+      "description": "Changes structure or idiom without changing behaviour"
+    },
+    {
+      "name": "type:style",
+      "color": "bfdadc",
+      "description": "Lints, formatting, naming, doc comments or a broken written style rule"
+    },
+    {
+      "name": "type:perf",
+      "color": "f9d0c4",
+      "description": "Faster or leaner, with a benchmark"
+    },
+    {
+      "name": "type:test",
+      "color": "c2e0c6",
+      "description": "Tests only: missing coverage, flaky or slow tests"
+    },
+    {
+      "name": "type:docs",
+      "color": "0075ca",
+      "description": "Documentation or examples",
+      "renamed_from": "documentation"
+    },
+    {
+      "name": "type:security",
+      "color": "b60205",
+      "description": "Security hardening (report vulnerabilities privately, see SECURITY.md)"
+    },
+    {
+      "name": "type:chore",
+      "color": "c5def5",
+      "description": "Maintenance, CI, release or process"
+    },
+    {
+      "name": "type:rfc",
+      "color": "fbca04",
+      "description": "Design first: types and decisions in docs/rfcs"
+    },
+    {
+      "name": "type:epic",
+      "color": "5319e7",
+      "description": "Tracks a group of sub-issues"
+    },
+    {
+      "name": "priority:p0",
+      "color": "b60205",
+      "description": "Critical: exploitable security issue, data loss or broken main. Drop everything"
+    },
+    {
+      "name": "priority:p1",
+      "color": "d93f0b",
+      "description": "High: user-visible bug or broken contract. Next in line"
+    },
+    {
+      "name": "priority:p2",
+      "color": "fbca04",
+      "description": "Medium: the default"
+    },
+    {
+      "name": "priority:p3",
+      "color": "0e8a16",
+      "description": "Low: nice to have, cosmetic"
+    },
+    {
+      "name": "status:needs-triage",
+      "color": "ededed",
+      "description": "New: a maintainer has not set type, priority and area yet"
+    },
+    {
+      "name": "status:needs-info",
+      "color": "d876e3",
+      "description": "Waiting on the author for details or a reproduction"
+    },
+    {
+      "name": "status:blocked",
+      "color": "000000",
+      "description": "Waiting on another issue, an RFC or an external project"
+    },
+    {
+      "name": "semver:breaking",
+      "color": "e11d21",
+      "description": "Changes public API or wire format in a breaking way"
+    },
+    {
+      "name": "good first issue",
+      "color": "7057ff",
+      "description": "Small, self-contained and well described: good for newcomers"
+    },
+    {
+      "name": "help wanted",
+      "color": "008672",
+      "description": "Maintainers welcome an outside contribution"
+    },
+    {
+      "name": "crate:core",
+      "color": "c5f015",
+      "description": "Crate krusta-core",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:agent",
+      "color": "c5f015",
+      "description": "Crate krusta-agent",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:cli",
+      "color": "c5f015",
+      "description": "Crate krusta-cli",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:client",
+      "color": "c5f015",
+      "description": "Crate krusta-client",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:cloudflare",
+      "color": "c5f015",
+      "description": "Crate krusta-cloudflare",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:daytona",
+      "color": "c5f015",
+      "description": "Crate krusta-daytona",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:krusta",
+      "color": "c5f015",
+      "description": "Crate krusta (the facade)",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:macros",
+      "color": "c5f015",
+      "description": "Crate krusta-macros",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:mcp",
+      "color": "c5f015",
+      "description": "Crate krusta-mcp",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:memory",
+      "color": "c5f015",
+      "description": "Crate krusta-memory",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:model-rig",
+      "color": "c5f015",
+      "description": "Crate krusta-model-rig",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:postgres",
+      "color": "c5f015",
+      "description": "Crate krusta-postgres",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:redis",
+      "color": "c5f015",
+      "description": "Crate krusta-redis",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:sandbox",
+      "color": "c5f015",
+      "description": "Crate krusta-sandbox",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:server",
+      "color": "c5f015",
+      "description": "Crate krusta-server",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:sqlite",
+      "color": "c5f015",
+      "description": "Crate krusta-sqlite",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:studio",
+      "color": "c5f015",
+      "description": "Crate krusta-studio",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:testkit",
+      "color": "c5f015",
+      "description": "Crate krusta-testkit",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "crate:xtask",
+      "color": "c5f015",
+      "description": "Repository automation (xtask)",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
+      "name": "area:spec",
+      "color": "1d76db",
+      "description": "Area: spec (JSON Schema, OpenAPI)"
+    },
+    {
+      "name": "claude-audit",
+      "color": "5319e7",
+      "description": "Found by the weekly Claude audit",
+      "repos": [
+        "krusta"
+      ]
+    }
+  ]
+}
