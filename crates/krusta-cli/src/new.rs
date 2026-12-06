@@ -59,8 +59,18 @@ fn variant(template: Template) -> Variant {
     }
 }
 
+/// Package names a project cannot take: the crates every template depends on (a package
+/// cannot depend on a crate with its own name).
+const RESERVED_NAMES: [&str; 2] = ["krusta", "tokio"];
+
 /// Runs `krusta new` in `cwd` and returns the project directory.
 pub(crate) fn run(args: &NewArgs, cwd: &Path) -> Result<PathBuf> {
+    if RESERVED_NAMES.contains(&args.name.as_str()) {
+        return Err(Error::invalid_input(format!(
+            "{:?} is the name of a dependency of the project; choose another name",
+            args.name.as_str()
+        )));
+    }
     let files = render_files(args)?;
     let dir = cwd.join(args.name.as_str());
     // `create_dir` (not `_all`) fails if the directory exists: never write into someone's
@@ -103,11 +113,11 @@ fn render_files(args: &NewArgs) -> Result<Vec<(ProjectPath, String)>> {
     ];
     let mut files = COMMON
         .iter()
-        .map(|(path, text)| Ok((ProjectPath::try_from(*path)?, render(text, &vars))))
+        .map(|(path, text)| Ok((ProjectPath::try_from(*path)?, render(text, &vars)?)))
         .collect::<Result<Vec<_>>>()?;
     files.push((
         ProjectPath::try_from("src/main.rs")?,
-        render(variant.main_rs, &vars),
+        render(variant.main_rs, &vars)?,
     ));
     files.push((
         ProjectPath::try_from("agents/assistant.md")?,
@@ -119,19 +129,36 @@ fn render_files(args: &NewArgs) -> Result<Vec<(ProjectPath, String)>> {
         .map(|(_, text)| AppConfig::from_json(text))
         .transpose()?;
     if config.is_none_or(|config| config.name != args.name) {
-        return Err(Error::new(
-            krusta_core::ErrorCode::Internal,
-            "the template produced an invalid krusta.json",
-        ));
+        return Err(template_bug("the template produced an invalid krusta.json"));
     }
     Ok(files)
 }
 
-/// Replaces every `{{key}}` with its value.
-fn render(text: &str, vars: &[(&str, &str)]) -> String {
-    vars.iter().fold(text.to_owned(), |text, (key, value)| {
-        text.replace(&format!("{{{{{key}}}}}"), value)
-    })
+/// Replaces every `{{key}}` with its value, in one pass: a value is never scanned again,
+/// so it cannot expand into another placeholder. An unknown key is a bug in a template.
+fn render(text: &str, vars: &[(&str, &str)]) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find("}}")
+            .ok_or_else(|| template_bug("unclosed `{{` in a template"))?;
+        let key = &after[..end];
+        let value = vars
+            .iter()
+            .find_map(|(name, value)| (*name == key).then_some(*value))
+            .ok_or_else(|| template_bug(&format!("unknown placeholder {key:?} in a template")))?;
+        out.push_str(value);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn template_bug(message: &str) -> Error {
+    Error::new(krusta_core::ErrorCode::Internal, message)
 }
 
 /// The `krusta` dependency, as TOML key-value pairs inside an inline table.
@@ -228,6 +255,38 @@ mod tests {
             ] {
                 assert!(paths.contains(&expected), "{expected}");
             }
+        }
+    }
+
+    #[test]
+    fn render_is_one_pass_and_strict() {
+        let vars = [("a", "{{b}}"), ("b", "x")];
+        assert_eq!(render("<{{a}}|{{b}}>", &vars).unwrap(), "<{{b}}|x>");
+        assert!(render("{{nope}}", &vars).is_err());
+        assert!(render("{{a", &vars).is_err());
+    }
+
+    #[test]
+    fn reserved_names_are_refused() {
+        let mut args = args(Template::Basic);
+        args.name = AppName::try_from("krusta").unwrap();
+        let err = run(&args, &std::env::temp_dir()).unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+    }
+
+    /// The templates copy `secure` on purpose (each is a complete program to read), so the
+    /// auth policy must not drift between them.
+    #[test]
+    fn templates_share_the_same_auth_policy() {
+        let section = |template: Template| {
+            let code = variant(template).main_rs;
+            let start = code.find("/// `krusta dev` serves Studio").unwrap();
+            code[start..].to_owned()
+        };
+        let basic = section(Template::Basic);
+        assert!(basic.contains("KRUSTA_API_KEY"));
+        for template in [Template::Mcp, Template::Daytona] {
+            assert_eq!(section(template), basic, "{}", template.name());
         }
     }
 

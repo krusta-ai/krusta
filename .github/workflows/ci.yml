@@ -64,6 +64,7 @@ jobs:
   templates:
     name: krusta new templates
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -72,7 +73,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Every template compiles without warnings against this checkout, and the basic one
       # serves an agent and Studio under `krusta dev` (prints the dev-loop timings).
-      - run: cargo test -p krusta-cli --test templates -- --ignored --nocapture
+      # One test at a time: they share a target directory, and parallel builds would skew
+      # the printed timings.
+      - run: cargo test -p krusta-cli --test templates -- --ignored --nocapture --test-threads=1
 
   backends:
     name: Backend conformance (Postgres, Redis)

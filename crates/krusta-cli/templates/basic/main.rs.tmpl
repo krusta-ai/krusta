@@ -1,6 +1,7 @@
 //! {{name}}: agents from krusta.json, served over the Krusta HTTP API v1.
 
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use krusta::app::{AgentConfig, AppConfig, RunMode};
@@ -9,15 +10,26 @@ use krusta::prelude::*;
 use krusta::server::{Server, ServerBuilder, SimpleAuth};
 
 #[tokio::main]
-async fn main() -> krusta::Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> krusta::Result<()> {
     let dir = AppConfig::project_dir_from_env()?;
     let config = AppConfig::load(&dir)?;
+    // First, so a misconfigured production app stops before it starts anything.
+    let mut server = secure(Server::builder())?;
 
-    let mut server = Server::builder();
     for agent in &config.agents {
         server = server.agent(Arc::new(build_agent(agent, &dir)?));
     }
-    secure(server)?.build()?.serve_from_env().await
+    server.build()?.serve_from_env().await
 }
 
 /// One agent: model and instructions come from krusta.json, so changing them needs no
