@@ -80,7 +80,11 @@ async fn other_resource_cannot_read_or_write() {
     let (thread, owner) = ids("thr_1", "user_1");
     let (_, intruder) = ids("thr_1", "user_2");
     memory
-        .save(&thread, &owner, &[Message::user("secret")])
+        .save(
+            &thread,
+            &owner,
+            &[Message::user("secret"), Message::assistant("noted")],
+        )
         .await
         .unwrap();
 
@@ -95,7 +99,7 @@ async fn other_resource_cannot_read_or_write() {
     let thread_record = store.get_thread(&thread).await.unwrap().unwrap();
     assert_eq!(thread_record.resource_id, owner);
     let history = memory.recall(&thread, &owner).await.unwrap();
-    assert_eq!(texts(&history), ["secret"]);
+    assert_eq!(texts(&history), ["secret", "noted"]);
 }
 
 #[tokio::test]
@@ -143,14 +147,22 @@ async fn zero_window_returns_nothing_but_checks_owner() {
 #[tokio::test]
 async fn window_size_is_respected_across_pages() {
     let store = Arc::new(MemoryStore::new());
-    let memory = Memory::new(store).last_messages(3);
+    let memory = Memory::new(store).last_messages(4);
     let (thread, user) = ids("thr_1", "user_1");
     // More than one page of `list_messages` (pages hold at most 1000 items).
-    let messages: Vec<Message> = (0..2_500).map(|i| Message::user(i.to_string())).collect();
+    let messages: Vec<Message> = (0..2_500)
+        .map(|i| {
+            if i % 2 == 0 {
+                Message::user(i.to_string())
+            } else {
+                Message::assistant(i.to_string())
+            }
+        })
+        .collect();
     memory.save(&thread, &user, &messages).await.unwrap();
 
     let history = memory.recall(&thread, &user).await.unwrap();
-    assert_eq!(texts(&history), ["2497", "2498", "2499"]);
+    assert_eq!(texts(&history), ["2496", "2497", "2498", "2499"]);
     assert_eq!(
         Memory::new(Arc::new(MemoryStore::new())).last_messages_limit(),
         20
@@ -160,7 +172,7 @@ async fn window_size_is_respected_across_pages() {
 #[tokio::test]
 async fn orphan_tool_results_are_trimmed() {
     let store = Arc::new(MemoryStore::new());
-    let memory = Memory::new(store).last_messages(4);
+    let memory = Memory::new(store).last_messages(5);
     let (thread, user) = ids("thr_1", "user_1");
     let messages = [
         Message::user("weather?"),
@@ -169,22 +181,23 @@ async fn orphan_tool_results_are_trimmed() {
         tool_result("c1b"),
         Message::assistant("sunny"),
         Message::user("thanks"),
+        Message::assistant("welcome"),
     ];
     memory.save(&thread, &user, &messages).await.unwrap();
 
-    // The last 4 are [result c1, result c1b, "sunny", "thanks"]: the call is cut off, so
-    // its results go, and the window then starts at the first user message.
+    // The last 5 are [result c1, result c1b, "sunny", "thanks", "welcome"]: the call is
+    // cut off, so its results go, and the window then starts at the first user message.
     let history = memory.recall(&thread, &user).await.unwrap();
-    assert_eq!(texts(&history), ["thanks"]);
+    assert_eq!(texts(&history), ["thanks", "welcome"]);
 
     // A window that keeps the call (and the user message before it) keeps its results.
     let history = memory
         .clone()
-        .last_messages(6)
+        .last_messages(7)
         .recall(&thread, &user)
         .await
         .unwrap();
-    assert_eq!(history.len(), 6);
+    assert_eq!(history.len(), 7);
     assert_eq!(history[0].role, Role::User);
     assert_eq!(history[1].role, Role::Assistant);
     assert_eq!(history[2].role, Role::Tool);
@@ -196,11 +209,17 @@ async fn trailing_unanswered_tool_call_is_not_recalled() {
     let memory = Memory::new(store);
     let (thread, user) = ids("thr_1", "user_1");
     // A run that stopped after the model asked for a tool.
-    let messages = [Message::user("weather?"), tool_call("c1")];
+    let messages = [
+        Message::user("hi"),
+        Message::assistant("hello"),
+        Message::user("weather?"),
+        tool_call("c1"),
+    ];
     memory.save(&thread, &user, &messages).await.unwrap();
 
+    // The call goes, and so does the question it was meant to answer.
     let history = memory.recall(&thread, &user).await.unwrap();
-    assert_eq!(texts(&history), ["weather?"]);
+    assert_eq!(texts(&history), ["hi", "hello"]);
 }
 
 #[tokio::test]
@@ -260,7 +279,11 @@ async fn concurrent_first_calls_on_a_new_thread_succeed() {
                     memory.recall(&thread, &user).await.map(|_| ())
                 } else {
                     memory
-                        .save(&thread, &user, &[Message::user(i.to_string())])
+                        .save(
+                            &thread,
+                            &user,
+                            &[Message::user(i.to_string()), Message::assistant("ok")],
+                        )
                         .await
                 }
             })
@@ -269,7 +292,7 @@ async fn concurrent_first_calls_on_a_new_thread_succeed() {
     for task in tasks {
         task.await.unwrap().unwrap();
     }
-    assert_eq!(memory.recall(&thread, &user).await.unwrap().len(), 8);
+    assert_eq!(memory.recall(&thread, &user).await.unwrap().len(), 16);
 }
 
 /// A store whose first `get_thread` misses, as if another caller created the thread

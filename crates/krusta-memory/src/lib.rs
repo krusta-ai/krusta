@@ -65,8 +65,14 @@
 //!   scoped to a resource, so if the thread is deleted and recreated by another resource
 //!   between the check and the append, the messages land in the new owner's thread. Closing
 //!   this needs an owner-scoped append in [`ThreadStore`] (an RFC change).
+//! - Tool results are matched to calls by call id anywhere later in the window. If a
+//!   provider reuses a call id, a later result can "answer" an earlier, unanswered call,
+//!   which is then kept. Matching only up to the next assistant message would be stricter.
+//! - Pagination is checked for a page that repeats the cursor it was given, or is empty but
+//!   has a next cursor. A store that cycles through several cursors is not detected and
+//!   makes [`recall`](Memory::recall) loop.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -139,12 +145,18 @@ impl Memory {
     /// so the model gets a valid conversation, so the result can be shorter than the limit:
     ///
     /// 1. Leading tool results whose tool call fell outside the window are dropped
-    ///    (`Role::Tool` messages and messages holding a [`ContentPart::ToolResult`]).
-    /// 2. Leading messages before the first [`Role::User`] message are dropped. If the
-    ///    window holds no user message, it is kept as step 1 left it.
-    /// 3. A trailing assistant message whose tool calls are not all answered by a later
-    ///    [`ContentPart::ToolResult`] is dropped, with anything after it (a run that
-    ///    stopped mid tool call).
+    ///    (`Role::Tool` messages and messages holding a [`ContentPart::ToolResult`]). Such
+    ///    a message is dropped whole, even a user message that also holds text.
+    /// 2. Leading messages before the first [`Role::User`] message without tool results
+    ///    are dropped. If the window holds no such message, the history is empty: providers
+    ///    such as Anthropic require the conversation to start with a user message.
+    /// 3. Every [`ContentPart::ToolCall`] that no later [`ContentPart::ToolResult`] answers
+    ///    (a run that stopped mid tool call, earlier in the window or at its end) is
+    ///    removed from its message; a message left empty is dropped. Answered calls of the
+    ///    same message, their results and the messages after them are kept.
+    /// 4. Trailing user messages without an assistant reply (a run that failed before the
+    ///    model answered) are dropped, so the next run's user message does not follow
+    ///    another user message.
     ///
     /// After reading the messages, the thread is read again; if it was deleted, recreated
     /// or changed owner meanwhile, the call fails with `not_found` rather than return
@@ -298,47 +310,69 @@ fn check_owner(thread: &Thread, resource: &ResourceId) -> Result<()> {
 /// Makes the window a valid conversation to send to a model (see [`Memory::recall`]).
 fn trim_window(window: &mut VecDeque<Message>) {
     drop_orphan_tool_results(window);
-    if let Some(first_user) = window.iter().position(|m| m.role == Role::User) {
-        window.drain(..first_user);
+    match window
+        .iter()
+        .position(|m| m.role == Role::User && !has_tool_result(m))
+    {
+        Some(first_user) => drop(window.drain(..first_user)),
+        None => window.clear(),
     }
     drop_unanswered_tool_calls(window);
+    drop_trailing_user_messages(window);
+}
+
+/// Whether `message` holds a [`ContentPart::ToolResult`].
+fn has_tool_result(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .any(|p| matches!(p, ContentPart::ToolResult { .. }))
 }
 
 /// Drops leading messages that answer tool calls cut off by the window: `Role::Tool`
 /// messages and any message holding a [`ContentPart::ToolResult`]. A first message cannot
 /// see an earlier call, so every result in it is an orphan.
 fn drop_orphan_tool_results(window: &mut VecDeque<Message>) {
-    while window.front().is_some_and(|m| {
-        m.role == Role::Tool
-            || m.content
-                .iter()
-                .any(|p| matches!(p, ContentPart::ToolResult { .. }))
-    }) {
+    while window
+        .front()
+        .is_some_and(|m| m.role == Role::Tool || has_tool_result(m))
+    {
         window.pop_front();
     }
 }
 
-/// Drops the last assistant message holding tool calls, and everything after it, while
-/// one of its calls has no [`ContentPart::ToolResult`] after it.
+/// Removes every [`ContentPart::ToolCall`] that no later message answers with a
+/// [`ContentPart::ToolResult`] of the same call id, wherever it is in the window. A
+/// message left with no content by this is dropped; other messages are kept, so complete
+/// turns after an unanswered call stay.
 fn drop_unanswered_tool_calls(window: &mut VecDeque<Message>) {
-    while let Some(index) = window.iter().rposition(|m| {
-        m.role == Role::Assistant
-            && m.content
-                .iter()
-                .any(|p| matches!(p, ContentPart::ToolCall { .. }))
-    }) {
-        let answered = window[index].content.iter().all(|part| match part {
-            ContentPart::ToolCall { call_id, .. } => window.iter().skip(index + 1).any(|later| {
-                later.content.iter().any(|p| {
-                    matches!(p, ContentPart::ToolResult { call_id: answer, .. } if answer == call_id)
-                })
-            }),
+    let mut answered = HashSet::new();
+    let mut emptied = vec![false; window.len()];
+    // Walk newest first, so `answered` holds the results of the later messages only.
+    for (message, emptied) in window.iter_mut().zip(emptied.iter_mut()).rev() {
+        let before = message.content.len();
+        message.content.retain(|part| match part {
+            ContentPart::ToolCall { call_id, .. } => answered.contains(call_id),
             _ => true,
         });
-        if answered {
-            return;
-        }
-        window.truncate(index);
+        *emptied = before > 0 && message.content.is_empty();
+        answered.extend(message.content.iter().filter_map(|part| match part {
+            ContentPart::ToolResult { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        }));
+    }
+    let mut emptied = emptied.into_iter();
+    window.retain(|_| !emptied.next().unwrap_or(false));
+}
+
+/// Drops trailing user messages (without tool results) that no assistant message answers,
+/// so the new user message of the next run does not follow another user message.
+fn drop_trailing_user_messages(window: &mut VecDeque<Message>) {
+    while window
+        .back()
+        .is_some_and(|m| m.role == Role::User && !has_tool_result(m))
+    {
+        window.pop_back();
     }
 }
 
@@ -407,8 +441,31 @@ mod tests {
         assert_eq!(texts, ["next", "ok"]);
     }
 
+    fn texts(window: &VecDeque<Message>) -> Vec<String> {
+        window.iter().map(Message::text).collect()
+    }
+
+    fn calls(ids: &[&str]) -> Message {
+        let mut message = Message::new(Role::Assistant, Vec::new());
+        for id in ids {
+            message.content.extend(call(id).content);
+        }
+        message
+    }
+
+    fn call_ids(message: &Message) -> Vec<String> {
+        message
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ToolCall { call_id, .. } => Some(call_id.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn window_without_user_message_is_kept_after_tool_trimming() {
+    fn window_without_user_message_is_empty() {
         let mut window: VecDeque<Message> = vec![
             result("c1"),
             Message::assistant("a"),
@@ -416,23 +473,90 @@ mod tests {
         ]
         .into();
         trim_window(&mut window);
-        let texts: Vec<_> = window.iter().map(Message::text).collect();
-        assert_eq!(texts, ["a", "b"]);
+        assert!(window.is_empty());
+    }
+
+    #[test]
+    fn leading_user_message_with_tool_result_is_dropped_whole() {
+        let mut mixed = result("c0");
+        mixed.role = Role::User;
+        mixed.content.extend(Message::user("and also").content);
+        let mut window: VecDeque<Message> =
+            vec![mixed, Message::user("q"), Message::assistant("a")].into();
+        trim_window(&mut window);
+        assert_eq!(texts(&window), ["q", "a"]);
     }
 
     #[test]
     fn trailing_unanswered_tool_call_is_dropped() {
-        let mut window: VecDeque<Message> = vec![Message::user("q"), call("c1")].into();
+        let mut window: VecDeque<Message> = vec![
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            call("c1"),
+        ]
+        .into();
         trim_window(&mut window);
-        assert_eq!(window.len(), 1);
-        assert_eq!(window[0].role, Role::User);
+        // The call goes, then "q2" is a trailing user message without a reply.
+        assert_eq!(texts(&window), ["q1", "a1"]);
+    }
 
-        // A call answered only in part is dropped with its partial results.
-        let mut both = call("c1");
-        both.content.extend(call("c2").content);
-        let mut window: VecDeque<Message> = vec![Message::user("q"), both, result("c1")].into();
+    #[test]
+    fn earlier_unanswered_tool_call_keeps_later_turns() {
+        let mut window: VecDeque<Message> = vec![
+            Message::user("q1"),
+            call("c1"),
+            Message::user("q2"),
+            Message::assistant("a2"),
+            Message::user("q3"),
+            Message::assistant("a3"),
+        ]
+        .into();
         trim_window(&mut window);
-        assert_eq!(window.len(), 1);
+        assert_eq!(texts(&window), ["q1", "q2", "a2", "q3", "a3"]);
+        assert!(window.iter().all(|m| call_ids(m).is_empty()));
+    }
+
+    #[test]
+    fn partially_answered_calls_keep_only_answered_parts() {
+        // Earlier in the window, with text next to the calls.
+        let mut first = calls(&["c1", "c2", "c3"]);
+        first.content.push(ContentPart::text("checking"));
+        let mut window: VecDeque<Message> = vec![
+            Message::user("q1"),
+            first,
+            result("c1"),
+            result("c3"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            calls(&["c4", "c5"]),
+            result("c5"),
+        ]
+        .into();
+        trim_window(&mut window);
+        assert_eq!(window.len(), 8);
+        assert_eq!(call_ids(&window[1]), ["c1", "c3"]);
+        assert_eq!(window[1].text(), "checking");
+        // At the end of the window.
+        assert_eq!(call_ids(&window[6]), ["c5"]);
+        assert_eq!(window[7].role, Role::Tool);
+    }
+
+    #[test]
+    fn trailing_user_messages_without_reply_are_dropped() {
+        let mut window: VecDeque<Message> = vec![
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            Message::user("q3"),
+        ]
+        .into();
+        trim_window(&mut window);
+        assert_eq!(texts(&window), ["q1", "a1"]);
+
+        let mut window: VecDeque<Message> = vec![Message::user("q")].into();
+        trim_window(&mut window);
+        assert!(window.is_empty());
     }
 
     #[test]
