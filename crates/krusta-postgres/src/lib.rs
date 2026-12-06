@@ -190,7 +190,6 @@ fn build_pool(
 
 /// Wraps a driver error as a `backend` error.
 // Takes the error by value so it can be passed to `map_err` directly.
-#[allow(clippy::needless_pass_by_value)]
 fn backend(err: impl Into<BoxError>) -> Error {
     Error::backend(err)
 }

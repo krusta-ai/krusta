@@ -103,6 +103,8 @@ unimplemented = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+# Lint exceptions say why (`#[expect(lint, reason = "...")]`, AGENTS.md rule 35).
+allow_attributes_without_reason = "warn"
 # Complexity guardrails (thresholds in clippy.toml).
 cognitive_complexity = "warn"
 too_many_lines = "warn"

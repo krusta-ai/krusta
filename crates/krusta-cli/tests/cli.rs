@@ -6,11 +6,11 @@
 
 // Test code: helpers outside `#[test]` functions may panic, and the timings are printed
 // so the dev-loop budget is visible in CI logs.
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
-    clippy::print_stderr
+    clippy::print_stderr,
+    reason = "tests fail loudly on errors; tells why a test is skipped"
 )]
 
 use std::fs;

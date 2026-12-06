@@ -233,35 +233,38 @@ fn expand(options: Options, function: &ItemFn) -> syn::Result<TokenStream2> {
     let span = sig.ident.span();
 
     Ok(quote_spanned! {span=>
-        // `async` is required by `#[tool]`, even when the body has nothing to await.
-        #[allow(clippy::unused_async)]
-        #function
+            // `async` is required by `#[tool]`, even when the body has nothing to await.
+            #[allow(
+        clippy::unused_async,
+        reason = "`#[tool]` requires `async` even when the body has nothing to await",
+    )]
+            #function
 
-        #[doc = #description]
-        #[derive(
-            ::core::fmt::Debug,
-            ::core::clone::Clone,
-            ::core::marker::Copy,
-            ::core::default::Default,
-        )]
-        #vis struct #struct_ident;
+            #[doc = #description]
+            #[derive(
+                ::core::fmt::Debug,
+                ::core::clone::Clone,
+                ::core::marker::Copy,
+                ::core::default::Default,
+            )]
+            #vis struct #struct_ident;
 
-        #[#krate::async_trait]
-        impl #krate::tool::TypedTool for #struct_ident {
-            type Input = #input_ty;
-            type Output = #output_ty;
-            const NAME: #krate::id::ToolName = #krate::id::ToolName::from_static(#name);
-            const DESCRIPTION: &'static str = #description;
+            #[#krate::async_trait]
+            impl #krate::tool::TypedTool for #struct_ident {
+                type Input = #input_ty;
+                type Output = #output_ty;
+                const NAME: #krate::id::ToolName = #krate::id::ToolName::from_static(#name);
+                const DESCRIPTION: &'static str = #description;
 
-            async fn run(
-                &self,
-                ctx: &#krate::tool::ToolContext,
-                input: Self::Input,
-            ) -> #krate::Result<Self::Output> {
-                #fn_ident(ctx, input).await
+                async fn run(
+                    &self,
+                    ctx: &#krate::tool::ToolContext,
+                    input: Self::Input,
+                ) -> #krate::Result<Self::Output> {
+                    #fn_ident(ctx, input).await
+                }
             }
-        }
-    })
+        })
 }
 
 /// Type of the second parameter, after checking the parameter list shape.

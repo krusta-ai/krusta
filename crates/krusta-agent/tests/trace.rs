@@ -1,6 +1,6 @@
 //! Trace spans of agent runs (`AgentBuilder::traces`).
 
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod support;
 
@@ -166,7 +166,7 @@ async fn a_run_with_one_tool_call_produces_the_genai_span_tree() {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "shared helpers; each test uses a subset")]
 struct Point {
     x: i32,
 }

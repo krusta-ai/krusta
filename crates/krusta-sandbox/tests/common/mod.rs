@@ -4,7 +4,12 @@
 //! directory per test ([`TempDir`]). Counts creations and destructions so lifecycle tests
 //! can check them.
 
-#![allow(dead_code, unreachable_pub, clippy::unwrap_used)]
+#![expect(
+    dead_code,
+    unreachable_pub,
+    clippy::unwrap_used,
+    reason = "shared helpers; each test uses a subset; tests fail loudly on errors"
+)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
