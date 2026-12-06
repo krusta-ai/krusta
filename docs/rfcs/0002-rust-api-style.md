@@ -18,11 +18,11 @@ against it, and `AGENTS.md` summarizes it for coding agents.
    `FinishReason`, `ErrorCode`. `match` on them is exhaustive, so adding a variant shows every
    place to update.
 2. **`#[non_exhaustive]` only on public enums that will grow** (`ContentPart`, `RunEvent`,
-   `ErrorCode`, `FinishReason`, `SpanKind`). Not on `RunStatus` or `Role`, where a new
+   `MediaSource`, `ErrorCode`, `FinishReason`, `SpanKind`). Not on `RunStatus` or `Role`, where a new
    variant must break code on purpose. Growing enums that travel on the wire also get a
    `#[serde(other)]` fallback variant (`Unknown`, or the existing `Other`/`Custom`), so a
    reader built against an older version accepts values added later. Closed enums
-   (`RunStatus`, `Role`, `MediaSource`) have no fallback: a new value there is a `v2` change.
+   (`RunStatus`, `Role`) have no fallback: a new value there is a `v2` change.
 3. **Parse, don't validate.** Identifiers and names are newtypes (`ThreadId`, `ToolName`)
    built only through `TryFrom`/`FromStr`/Serde, which validate. Code that receives one never
    re-checks it. Literals known at compile time use `const fn` constructors

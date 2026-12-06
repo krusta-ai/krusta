@@ -175,7 +175,7 @@ impl JsonSchema for BlobKey {
 }
 
 /// A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
-/// payloads and, later, media in messages (RFC 0012, "Content by reference").
+/// payloads and media in messages (RFC 0012, "Content by reference").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct BlobRef {

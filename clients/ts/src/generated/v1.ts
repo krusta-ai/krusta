@@ -385,7 +385,7 @@ export interface components {
         BlobKey: string;
         /**
          * @description A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
-         *     payloads and, later, media in messages (RFC 0012, "Content by reference").
+         *     payloads and media in messages (RFC 0012, "Content by reference").
          */
         BlobRef: {
             /** @description MIME type, if known. */

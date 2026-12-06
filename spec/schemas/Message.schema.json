@@ -7,7 +7,7 @@
       "type": "string"
     },
     "BlobRef": {
-      "description": "A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal\npayloads and, later, media in messages (RFC 0012, \"Content by reference\").",
+      "description": "A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal\npayloads and media in messages (RFC 0012, \"Content by reference\").",
       "properties": {
         "content_type": {
           "description": "MIME type, if known.",
