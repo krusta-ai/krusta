@@ -15,7 +15,7 @@ use krusta_core::app::{
 };
 use krusta_core::id::RunId;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result, WIRE_VERSION};
+use krusta_core::{Error, ErrorCode, Result, WIRE_VERSION};
 use sha2::{Digest, Sha256};
 
 use crate::args::{BuildArgs, Profile};
@@ -88,7 +88,7 @@ fn write_bundle(
     let exe_name = executable
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| Error::invalid_input("the binary has no UTF-8 file name"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Backend, "the binary has no UTF-8 file name"))?;
     let entrypoint = ProjectPath::try_from(exe_name)?;
 
     // Read krusta.json again now that the (possibly long) build is done, and bundle exactly
