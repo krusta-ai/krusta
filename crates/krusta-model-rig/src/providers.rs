@@ -59,8 +59,10 @@ pub const OLLAMA: &str = "ollama";
 /// The provider named by `info.provider`, configured from the environment like the
 /// `*_from_env` constructors, for the model `info.model`.
 ///
-/// Fails with `unsupported` for a provider not in the table above, and with
-/// `invalid_input` when its environment is incomplete.
+/// Only the four providers in the table above are covered, matched exactly (lowercase, as
+/// in `gen_ai.provider.name`). Anything else, including the Cloudflare and Foundry
+/// providers of this crate, fails with `unsupported`: build those in code. Fails with
+/// `invalid_input` when the provider's environment is incomplete.
 ///
 /// ```
 /// use krusta_core::ErrorCode;
@@ -242,6 +244,38 @@ mod tests {
         ] {
             assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
         }
+    }
+
+    #[test]
+    fn from_env_dispatches_on_the_provider_name() {
+        let cases = [
+            (ANTHROPIC, "ANTHROPIC_API_KEY"),
+            (OPENAI, "OPENAI_API_KEY"),
+            (GEMINI, "GEMINI_API_KEY"),
+        ];
+        for (provider, key_var) in cases {
+            let info = ModelInfo {
+                provider: provider.into(),
+                model: "m".into(),
+            };
+            // Works with or without the key in the environment: either the right provider
+            // is built, or the error names that provider's variable.
+            match from_env(&info) {
+                Ok(model) => assert_eq!(model.info(), info),
+                Err(err) => {
+                    assert_eq!(err.code(), ErrorCode::InvalidInput);
+                    assert!(err.message().contains(key_var), "{provider}: {err}");
+                }
+            }
+        }
+        let capitalised = ModelInfo {
+            provider: "Anthropic".into(),
+            model: "m".into(),
+        };
+        assert_eq!(
+            from_env(&capitalised).unwrap_err().code(),
+            ErrorCode::Unsupported
+        );
     }
 
     #[test]
