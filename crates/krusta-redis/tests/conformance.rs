@@ -11,8 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use krusta_core::ErrorCode;
-use krusta_core::connector::{Checkpoint, NewJob, Queue, RunStore};
-use krusta_core::id::RunId;
+use krusta_core::api::{CreateRunRequest, InputMessage};
+use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore};
+use krusta_core::id::{AgentId, RunId};
+use krusta_core::run::{Run, RunStatus};
+use krusta_core::runner::RequestContext;
 use krusta_core::time::Timestamp;
 use krusta_redis::{ConnectionManager, RedisCache, RedisQueue, RedisStore};
 
@@ -160,6 +163,77 @@ async fn concurrent_put_checkpoint_has_one_winner() {
     }
     let latest = store.latest_checkpoint(&run_id).await.unwrap().unwrap();
     assert_eq!(latest.seq, 19);
+    redis.cleanup().await;
+}
+
+/// The optional `RunStore` methods are implemented, so the conformance checks for them
+/// really run instead of skipping on `unsupported`.
+#[tokio::test]
+async fn optional_run_store_methods_are_supported() {
+    let Some(redis) = TestRedis::connect("optional-run-store").await else {
+        return;
+    };
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    assert_eq!(
+        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        None
+    );
+    store.delete_queued_run(&RunId::generate()).await.unwrap();
+    let queued_id = RunId::generate();
+    let queued = QueuedRun::new(
+        CreateRunRequest {
+            messages: vec![InputMessage::user("Oi")],
+            thread_id: None,
+            resource_id: None,
+        },
+        RequestContext::for_user("ana"),
+    );
+    store.put_queued_run(&queued_id, &queued).await.unwrap();
+    assert_eq!(
+        store.get_queued_run(&queued_id).await.unwrap(),
+        Some(queued)
+    );
+
+    let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&pending).await.unwrap();
+    let mut running = pending.clone();
+    running.transition(RunStatus::Running).unwrap();
+    assert!(
+        store
+            .transition_run(&pending.id, RunStatus::Pending, &running)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+    redis.cleanup().await;
+}
+
+/// Concurrent `transition_run` calls from the same status: exactly one wins, every time.
+#[tokio::test]
+async fn concurrent_transition_run_has_one_winner() {
+    let Some(redis) = TestRedis::connect("transition-race").await else {
+        return;
+    };
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    for round in 0..20 {
+        let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+        store.put_run(&pending).await.unwrap();
+        let workers = (0..8).map(|_| {
+            let store = store.clone();
+            let mut running = pending.clone();
+            tokio::spawn(async move {
+                running.transition(RunStatus::Running)?;
+                store
+                    .transition_run(&running.id.clone(), RunStatus::Pending, &running)
+                    .await
+            })
+        });
+        let results = futures_join(workers).await;
+        let wins = results.iter().filter(|r| matches!(r, Ok(true))).count();
+        assert_eq!(wins, 1, "round {round}: {results:?}");
+        let stored = store.get_run(&pending.id).await.unwrap().unwrap();
+        assert_eq!(stored.status(), RunStatus::Running);
+    }
     redis.cleanup().await;
 }
 
@@ -377,6 +451,27 @@ async fn corrupt_stored_data_is_a_backend_error() {
         .unwrap();
     let err = store.get_run(&run).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
+
+    // `transition_run` cannot read the status of a corrupt run.
+    let () = set(format!("{prefix}run:{run}"), "{not json")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let mut replacement = Run::for_agent(AgentId::try_from("support").unwrap());
+    replacement.id = run.clone();
+    let err = store
+        .transition_run(&run, RunStatus::Pending, &replacement)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+
+    let () = set(format!("{prefix}queued_run:{run}"), r#"{"request": 1}"#)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let err = store.get_queued_run(&run).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
 
     // A ready member whose id is not a valid job id.
     let () = krusta_redis::redis::cmd("ZADD")

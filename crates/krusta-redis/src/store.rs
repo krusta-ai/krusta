@@ -3,12 +3,12 @@
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::run::Run;
-use krusta_core::{Error, Result};
+use krusta_core::run::{Run, RunStatus};
+use krusta_core::{Error, ErrorCode, Result};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, RedisResult, Script};
 
@@ -87,8 +87,34 @@ return -1
     )
 });
 
-/// A [`Store`](krusta_core::connector::Store) on Redis: threads, messages, runs and
-/// checkpoints.
+/// Replaces a run only if its stored status is the expected one.
+///
+/// KEYS: run. ARGV: expected status (wire name), new run JSON. Returns 1 when replaced,
+/// 0 when the run is missing or has another status, -1 when the stored run has no
+/// readable status (corrupt JSON). The status is read with `cjson` inside the script, so
+/// the compare and the write are one atomic step.
+static TRANSITION_RUN: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local stored = redis.call('GET', KEYS[1])
+if not stored then
+  return 0
+end
+local ok, run = pcall(cjson.decode, stored)
+if not ok or type(run) ~= 'table' or type(run.status) ~= 'string' then
+  return -1
+end
+if run.status ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2])
+return 1
+",
+    )
+});
+
+/// A [`Store`](krusta_core::connector::Store) on Redis: threads, messages, runs,
+/// checkpoints and queued-run records.
 ///
 /// Key layout, under the store prefix `P` (default `krusta:`):
 ///
@@ -100,6 +126,11 @@ return -1
 /// | `P thread_index:<thread_id>` | hash | the thread's index key (`index`) and member (`member`) |
 /// | `P run:<run_id>` | string | the run, as JSON |
 /// | `P checkpoints:<run_id>` | list | the run's checkpoints, as JSON; index = `seq` |
+/// | `P queued_run:<run_id>` | string | the run's [`QueuedRun`] record, as JSON |
+///
+/// A queued-run record is independent of the run key: writing, replacing or deleting one
+/// never touches the other. `transition_run` is a Lua script that compares the stored
+/// run's `status` with the expected one and replaces the run in the same step.
 ///
 /// The thread index holds every member with score 0 and sorts by member
 /// (lexicographically): a member is `<order>:<thread_id>`, where `<order>` is
@@ -390,6 +421,54 @@ impl RunStore for RedisStore {
             .await
             .map_err(Error::backend)?;
         json.map(|json| decode(&json)).transpose()
+    }
+
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        if to.id != *id {
+            return Err(Error::invalid_input(format!(
+                "transition_run: run `{}` given for id `{id}`",
+                to.id
+            )));
+        }
+        let json = encode(to)?;
+        let mut conn = self.conn.clone();
+        let replaced: i64 = TRANSITION_RUN
+            .key(self.key("run", id.as_str()))
+            .arg(from.as_str())
+            .arg(json)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(Error::backend)?;
+        match replaced {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(Error::new(
+                ErrorCode::Backend,
+                format!("run `{id}` stored in redis has no readable status"),
+            )),
+        }
+    }
+
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        let json = encode(queued)?;
+        let mut conn = self.conn.clone();
+        let result: RedisResult<()> = conn.set(self.key("queued_run", id.as_str()), json).await;
+        result.map_err(Error::backend)
+    }
+
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        let mut conn = self.conn.clone();
+        let json: Option<String> = conn
+            .get(self.key("queued_run", id.as_str()))
+            .await
+            .map_err(Error::backend)?;
+        json.map(|json| decode(&json)).transpose()
+    }
+
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let result: RedisResult<i64> = conn.del(self.key("queued_run", id.as_str())).await;
+        result.map(|_| ()).map_err(Error::backend)
     }
 }
 
