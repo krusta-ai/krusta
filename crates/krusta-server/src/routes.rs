@@ -16,6 +16,7 @@ use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::RunStatus;
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -368,15 +369,7 @@ async fn get_trace(
     State(state): State<ServerState>,
     Path(trace_id): Path<String>,
 ) -> ApiResult<Response> {
-    let valid = trace_id.len() == 32
-        && trace_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !valid {
-        return Err(ApiError(Error::invalid_input(
-            "trace id must be 32 lowercase hex characters",
-        )));
-    }
+    let trace_id: TraceId = id(trace_id)?;
     let trace = traces(&state)?
         .get_trace(&trace_id)
         .await?

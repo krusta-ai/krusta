@@ -63,6 +63,11 @@
         }
       ]
     },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
     "UnixNanos": {
       "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
       "pattern": "^[0-9]{1,20}$",
@@ -118,9 +123,8 @@
       "description": "Status of the root span."
     },
     "trace_id": {
-      "description": "32 lowercase hex characters.",
-      "pattern": "^[0-9a-f]{32}$",
-      "type": "string"
+      "$ref": "#/$defs/TraceId",
+      "description": "The trace."
     }
   },
   "required": [
