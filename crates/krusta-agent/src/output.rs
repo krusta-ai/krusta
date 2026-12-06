@@ -1,4 +1,5 @@
-//! What a run returns: [`AgentOutput`], [`Step`], [`StopReason`], [`Structured`].
+//! What a run returns: [`AgentOutput`], [`Step`], [`StopReason`], [`Structured`],
+//! [`InvalidAnswer`].
 
 use krusta_core::connector::FinishReason;
 use krusta_core::message::Message;
@@ -64,8 +65,35 @@ impl AgentOutput {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Structured<T> {
-    /// The answer, parsed.
+    /// The answer, parsed; or the configured fallback when [`invalid`](Self::invalid) is
+    /// `Some`.
     pub value: T,
-    /// The run.
+    /// The run. `output.text` is the model's last answer, also when it was not used.
     pub output: AgentOutput,
+    /// `Some` when the model's last answer did not match the output type and
+    /// [`value`](Self::value) is the [`OnInvalidOutput::Fallback`](crate::OnInvalidOutput::Fallback)
+    /// value; `None` when it is the model's answer.
+    pub invalid: Option<InvalidAnswer>,
+}
+
+/// Why the model's last answer was not used as the value of a [`Structured`] result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidAnswer {
+    /// The parse error (invalid JSON, or a mismatch with the output type).
+    pub message: String,
+    /// Line where parsing stopped (1-based; 0 when the error has no position).
+    pub line: usize,
+    /// Column where parsing stopped (1-based; 0 when the error has no position).
+    pub column: usize,
+}
+
+impl From<&serde_json::Error> for InvalidAnswer {
+    fn from(err: &serde_json::Error) -> Self {
+        Self {
+            message: err.to_string(),
+            line: err.line(),
+            column: err.column(),
+        }
+    }
 }

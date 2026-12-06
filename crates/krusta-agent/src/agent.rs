@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
 use crate::input::AgentInput;
-use crate::options::GenerateOptions;
+use crate::options::{GenerateOptions, OnInvalidOutput};
 use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
@@ -297,14 +297,21 @@ impl Agent {
     /// after that it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model), with the parse error and the raw text
     /// (truncated) in the message.
     ///
+    /// With [`OnInvalidOutput::Fallback`] the run completes instead: the value is the
+    /// configured one and [`Structured::invalid`] holds the parse error. The fallback is
+    /// deserialized into `T` before the first model call; one that does not fit `T` fails
+    /// with [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) at once.
+    ///
     /// A loop that ends with [`StopReason::MaxSteps`](crate::StopReason::MaxSteps) has no
-    /// final answer: it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model) at once, without a retry.
+    /// final answer: it fails with [`ErrorCode::Model`](krusta_core::ErrorCode::Model) at once, without a retry
+    /// and without the fallback.
     ///
     /// The fallback to schema-in-instructions happens at most once per run, on the first
     /// `unsupported` error of a request with `output_schema`, whatever the error's message
     /// says; a later `unsupported` fails the run.
     ///
-    /// With memory, the history is saved only when a valid value was parsed.
+    /// With memory, the history is saved only when the run completes (a parsed value or the
+    /// fallback).
     ///
     /// ```
     /// # use krusta_agent::{Agent, GenerateOptions};
@@ -350,6 +357,18 @@ impl Agent {
     where
         T: JsonSchema + DeserializeOwned,
     {
+        let mut fallback = match &options.on_invalid_output {
+            OnInvalidOutput::Strict => None,
+            OnInvalidOutput::Fallback(value) => {
+                Some(serde_json::from_value::<T>(value.clone()).map_err(|err| {
+                    Error::invalid_input(format!(
+                        "agent `{}`: the fallback value does not match the output type: {err}",
+                        self.config.id
+                    ))
+                    .with_source(err)
+                })?)
+            }
+        };
         let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
         let mut retries = options.structured_retries;
         let mut state = RunState::new(
@@ -371,23 +390,35 @@ impl Agent {
                     ));
                 }
                 let text = state.last_text();
-                match structured::parse::<T>(&text) {
+                let err = match structured::parse::<T>(&text) {
                     Ok(value) => {
                         let output = state.finish(stop).await?;
-                        return Ok(Structured { value, output });
-                    }
-                    Err(err) if retries > 0 => {
-                        retries -= 1;
-                        state.push_message(structured::retry_message(&err));
-                    }
-                    Err(err) => {
-                        trace_error = Some(SpanError::InvalidOutput {
-                            line: err.line(),
-                            column: err.column(),
+                        return Ok(Structured {
+                            value,
+                            output,
+                            invalid: None,
                         });
-                        return Err(structured::invalid_output(err, &text));
                     }
+                    Err(err) => err,
+                };
+                if retries > 0 {
+                    retries -= 1;
+                    state.push_message(structured::retry_message(&err));
+                    continue;
                 }
+                if let Some(value) = fallback.take() {
+                    let output = state.finish(stop).await?;
+                    return Ok(Structured {
+                        value,
+                        output,
+                        invalid: Some((&err).into()),
+                    });
+                }
+                trace_error = Some(SpanError::InvalidOutput {
+                    line: err.line(),
+                    column: err.column(),
+                });
+                return Err(structured::invalid_output(err, &text));
             }
         }
         .await;

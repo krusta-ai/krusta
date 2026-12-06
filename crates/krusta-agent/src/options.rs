@@ -1,4 +1,4 @@
-//! Per-run options: [`GenerateOptions`].
+//! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`].
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -7,6 +7,41 @@ use std::sync::Arc;
 use krusta_core::connector::{ModelProvider, ModelSettings};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::runner::RequestContext;
+use serde_json::Value;
+
+/// What [`Agent::generate_as`](crate::Agent::generate_as) does when no attempt produced a
+/// value of the output type (after [`GenerateOptions::structured_retries`]).
+///
+/// ```
+/// use krusta_agent::{GenerateOptions, OnInvalidOutput};
+/// use serde_json::json;
+///
+/// // Fail (the default).
+/// assert_eq!(GenerateOptions::default().on_invalid_output, OnInvalidOutput::Strict);
+///
+/// // Complete the run with a configured value instead.
+/// let opts = GenerateOptions::default()
+///     .with_on_invalid_output(OnInvalidOutput::Fallback(json!({"city": "?", "celsius": 0})));
+///
+/// // "Warn and keep the raw text": ask for an `Option<T>` and fall back to `null`. The value
+/// // is `None`, the raw answer is `output.text` and the problem is `Structured::invalid`.
+/// let warn = GenerateOptions::default()
+///     .with_on_invalid_output(OnInvalidOutput::Fallback(serde_json::Value::Null));
+/// # let _ = (opts, warn);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub enum OnInvalidOutput {
+    /// Fail with [`ErrorCode::Model`](krusta_core::ErrorCode::Model), the parse error and
+    /// the raw answer (truncated). The default.
+    #[default]
+    Strict,
+    /// Complete the run with this value, deserialized into the output type before the
+    /// first model call (a value that does not deserialize fails the run with
+    /// `invalid_input` at once). The result's
+    /// [`invalid`](crate::Structured::invalid) says why the model's answer was not used.
+    Fallback(Value),
+}
 
 /// Options of one run. Everything is optional: `GenerateOptions::default()` runs with the
 /// agent's own settings.
@@ -48,6 +83,9 @@ pub struct GenerateOptions {
     /// How many times [`Agent::generate_as`](crate::Agent::generate_as) asks the model
     /// again after an answer that does not parse. Default 1.
     pub structured_retries: u32,
+    /// What `generate_as` does once the retries are spent. Default
+    /// [`OnInvalidOutput::Strict`].
+    pub on_invalid_output: OnInvalidOutput,
 }
 
 impl Default for GenerateOptions {
@@ -61,6 +99,7 @@ impl Default for GenerateOptions {
             settings: None,
             model: None,
             structured_retries: 1,
+            on_invalid_output: OnInvalidOutput::Strict,
         }
     }
 }
@@ -76,6 +115,7 @@ impl fmt::Debug for GenerateOptions {
             .field("settings", &self.settings)
             .field("model", &self.model.as_ref().map(ModelProvider::info))
             .field("structured_retries", &self.structured_retries)
+            .field("on_invalid_output", &self.on_invalid_output)
             .finish()
     }
 }
@@ -140,6 +180,13 @@ impl GenerateOptions {
     #[must_use]
     pub fn with_structured_retries(mut self, retries: u32) -> Self {
         self.structured_retries = retries;
+        self
+    }
+
+    /// Sets what `generate_as` does once the retries are spent.
+    #[must_use]
+    pub fn with_on_invalid_output(mut self, strategy: OnInvalidOutput) -> Self {
+        self.on_invalid_output = strategy;
         self
     }
 }
