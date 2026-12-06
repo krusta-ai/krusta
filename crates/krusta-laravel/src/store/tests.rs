@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{AgentId, ResourceId, RunId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -186,7 +186,13 @@ async fn creating_the_tables_again_changes_nothing() {
         let thread = Thread::new(ResourceId::try_from("r1").unwrap());
         db.store.create_thread(&thread).await.unwrap();
         schema::create_tables(&db.store.connection).await.unwrap();
-        assert_eq!(db.store.get_thread(&thread.id).await.unwrap(), Some(thread));
+        assert_eq!(
+            db.store
+                .get_thread(&TenantId::local(), &thread.id)
+                .await
+                .unwrap(),
+            Some(thread)
+        );
         db.drop().await;
     }
 }
@@ -212,12 +218,17 @@ async fn postgres_tables_without_owner_are_adopted() {
     .unwrap();
     schema::create_tables(conn).await.unwrap();
     let mut thread = Thread::new(ResourceId::try_from("r1").unwrap());
-    thread.owner = Some(krusta_core::owner::Owner {
-        user_id: Some("user:5".into()),
-        tenant_id: None,
+    thread.owner = Some(krusta_core::principal::Principal::User {
+        user_id: "user:5".try_into().expect("a valid id"),
     });
     db.store.create_thread(&thread).await.unwrap();
-    assert_eq!(db.store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    assert_eq!(
+        db.store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        Some(thread)
+    );
     db.drop().await;
 }
 
@@ -234,9 +245,10 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                     state: serde_json::json!({ "seq": seq }),
                     created_at: Timestamp::now(),
                 };
+                let local = TenantId::local();
                 let (a, b) = tokio::join!(
-                    store.put_checkpoint(&checkpoint),
-                    store.put_checkpoint(&checkpoint)
+                    store.put_checkpoint(&local, &checkpoint),
+                    store.put_checkpoint(&local, &checkpoint)
                 );
                 let results = [a, b];
                 let ok = results.iter().filter(|r| r.is_ok()).count();
@@ -246,7 +258,11 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                     .count();
                 assert_eq!((ok, conflicts), (1, 1), "seq {seq}: {results:?}");
             }
-            let latest = store.latest_checkpoint(&run_id).await.unwrap().unwrap();
+            let latest = store
+                .latest_checkpoint(&TenantId::local(), &run_id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(latest.seq, 2);
         }
         db.drop().await;
@@ -265,14 +281,15 @@ async fn concurrent_appends_keep_each_batch_together() {
                 .collect()
         };
         let (a, b) = (batch("a"), batch("b"));
+        let local = TenantId::local();
         let (ra, rb) = tokio::join!(
-            store.append_messages(&thread.id, &a),
-            store.append_messages(&thread.id, &b)
+            store.append_messages(&local, &thread.id, &a),
+            store.append_messages(&local, &thread.id, &b)
         );
         ra.unwrap();
         rb.unwrap();
         let page = store
-            .list_messages(&thread.id, &PageRequest::first(100))
+            .list_messages(&TenantId::local(), &thread.id, &PageRequest::first(100))
             .await
             .unwrap();
         let expected_ab: Vec<Message> = a.iter().chain(&b).cloned().collect();
@@ -292,16 +309,25 @@ async fn appends_larger_than_one_insert_keep_their_order() {
         let thread = Thread::new(ResourceId::try_from("r1").unwrap());
         store.create_thread(&thread).await.unwrap();
         let first = vec![Message::user("first")];
-        store.append_messages(&thread.id, &first).await.unwrap();
+        store
+            .append_messages(&TenantId::local(), &thread.id, &first)
+            .await
+            .unwrap();
         let many: Vec<Message> = (0..MESSAGE_CHUNK * 2 + 7)
             .map(|i| Message::user(format!("m{i}")))
             .collect();
-        store.append_messages(&thread.id, &many).await.unwrap();
+        store
+            .append_messages(&TenantId::local(), &thread.id, &many)
+            .await
+            .unwrap();
 
         let mut listed = Vec::new();
         let mut page = PageRequest::first(100);
         loop {
-            let result = store.list_messages(&thread.id, &page).await.unwrap();
+            let result = store
+                .list_messages(&TenantId::local(), &thread.id, &page)
+                .await
+                .unwrap();
             listed.extend(result.items);
             match result.next_cursor {
                 Some(cursor) => page.cursor = Some(cursor),
@@ -340,7 +366,10 @@ async fn thread_cursors_walk_ties_exactly_once() {
         let mut seen = Vec::new();
         let mut page = PageRequest::first(2);
         loop {
-            let result = store.list_threads(&resource, &page).await.unwrap();
+            let result = store
+                .list_threads(&TenantId::local(), &resource, &page)
+                .await
+                .unwrap();
             seen.extend(result.items.into_iter().map(|t| t.id.to_string()));
             match result.next_cursor {
                 Some(cursor) => page.cursor = Some(cursor),
@@ -377,8 +406,20 @@ async fn a_duplicate_thread_leaves_the_enclosing_transaction_usable() {
             })
             .await
             .unwrap();
-        assert_eq!(store.get_thread(&first.id).await.unwrap(), Some(first));
-        assert_eq!(store.get_thread(&second.id).await.unwrap(), Some(second));
+        assert_eq!(
+            store
+                .get_thread(&TenantId::local(), &first.id)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            store
+                .get_thread(&TenantId::local(), &second.id)
+                .await
+                .unwrap(),
+            Some(second)
+        );
         db.drop().await;
     }
 }
@@ -392,7 +433,7 @@ async fn values_are_data_not_sql() {
     db.store.create_thread(&thread).await.unwrap();
     let page = db
         .store
-        .list_threads(&resource, &PageRequest::first(10))
+        .list_threads(&TenantId::local(), &resource, &PageRequest::first(10))
         .await
         .unwrap();
     assert_eq!(page.items, vec![thread]);
@@ -410,7 +451,7 @@ async fn corrupt_rows_are_backend_errors() {
         .unwrap();
     let error = db
         .store
-        .get_run(&RunId::try_from("broken").unwrap())
+        .get_run(&TenantId::local(), &RunId::try_from("broken").unwrap())
         .await
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::Backend);
@@ -424,21 +465,38 @@ async fn queued_runs_and_transitions_are_supported() {
     for db in databases().await {
         let store = &db.store;
         assert_eq!(
-            store.get_queued_run(&RunId::generate()).await.unwrap(),
+            store
+                .get_queued_run(&TenantId::local(), &RunId::generate())
+                .await
+                .unwrap(),
             None
         );
-        store.delete_queued_run(&RunId::generate()).await.unwrap();
+        store
+            .delete_queued_run(&TenantId::local(), &RunId::generate())
+            .await
+            .unwrap();
         let pending = Run::for_agent(AgentId::try_from("support").unwrap());
         store.put_run(&pending).await.unwrap();
         let mut running = pending.clone();
         running.transition(RunStatus::Running).unwrap();
         assert!(
             store
-                .transition_run(&pending.id, RunStatus::Pending, &running)
+                .transition_run(
+                    &TenantId::local(),
+                    &pending.id,
+                    RunStatus::Pending,
+                    &running
+                )
                 .await
                 .unwrap()
         );
-        assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+        assert_eq!(
+            store
+                .get_run(&TenantId::local(), &pending.id)
+                .await
+                .unwrap(),
+            Some(running)
+        );
         db.drop().await;
     }
 }
@@ -453,13 +511,16 @@ async fn a_transition_that_changes_nothing_still_succeeds() {
         store.put_run(&run).await.unwrap();
         assert!(
             store
-                .transition_run(&run.id, RunStatus::Pending, &run)
+                .transition_run(&TenantId::local(), &run.id, RunStatus::Pending, &run)
                 .await
                 .unwrap(),
             "{:?}",
             store.connection.driver()
         );
-        assert_eq!(store.get_run(&run.id).await.unwrap(), Some(run));
+        assert_eq!(
+            store.get_run(&TenantId::local(), &run.id).await.unwrap(),
+            Some(run)
+        );
         db.drop().await;
     }
 }
@@ -476,14 +537,19 @@ async fn concurrent_transitions_let_exactly_one_win() {
             running.transition(RunStatus::Running).unwrap();
             let mut cancelled = pending.clone();
             cancelled.transition(RunStatus::Cancelled).unwrap();
+            let local = TenantId::local();
             let (a, b, c) = tokio::join!(
-                store.transition_run(&pending.id, RunStatus::Pending, &running),
-                store.transition_run(&pending.id, RunStatus::Pending, &cancelled),
-                store.transition_run(&pending.id, RunStatus::Pending, &running),
+                store.transition_run(&local, &pending.id, RunStatus::Pending, &running),
+                store.transition_run(&local, &pending.id, RunStatus::Pending, &cancelled),
+                store.transition_run(&local, &pending.id, RunStatus::Pending, &running),
             );
             let won = [a.unwrap(), b.unwrap(), c.unwrap()];
             assert_eq!(won.iter().filter(|won| **won).count(), 1, "{won:?}");
-            let stored = store.get_run(&pending.id).await.unwrap().unwrap();
+            let stored = store
+                .get_run(&TenantId::local(), &pending.id)
+                .await
+                .unwrap()
+                .unwrap();
             let expected = if won[1] { &cancelled } else { &running };
             assert_eq!(&stored, expected);
         }
@@ -504,7 +570,7 @@ async fn corrupt_queued_runs_are_backend_errors() {
             .unwrap();
         let error = db
             .store
-            .get_queued_run(&RunId::try_from("broken").unwrap())
+            .get_queued_run(&TenantId::local(), &RunId::try_from("broken").unwrap())
             .await
             .unwrap_err();
         assert_eq!(error.code(), ErrorCode::Backend);

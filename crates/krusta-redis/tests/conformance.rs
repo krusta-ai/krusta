@@ -13,7 +13,7 @@ use std::time::Duration;
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore};
-use krusta_core::id::{AgentId, RunId};
+use krusta_core::id::{AgentId, RunId, TenantId};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::runner::RequestContext;
 use krusta_core::time::Timestamp;
@@ -152,7 +152,7 @@ async fn concurrent_put_checkpoint_has_one_winner() {
                 state: serde_json::json!({ "writer": writer }),
                 created_at: Timestamp::now(),
             };
-            tokio::spawn(async move { store.put_checkpoint(&checkpoint).await })
+            tokio::spawn(async move { store.put_checkpoint(&TenantId::local(), &checkpoint).await })
         });
         let results = futures_join(writers).await;
         let wins = results.iter().filter(|r| r.is_ok()).count();
@@ -161,7 +161,11 @@ async fn concurrent_put_checkpoint_has_one_winner() {
             assert_eq!(err.code(), ErrorCode::Conflict);
         }
     }
-    let latest = store.latest_checkpoint(&run_id).await.unwrap().unwrap();
+    let latest = store
+        .latest_checkpoint(&TenantId::local(), &run_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(latest.seq, 19);
     redis.cleanup().await;
 }
@@ -175,10 +179,16 @@ async fn optional_run_store_methods_are_supported() {
     };
     let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
     assert_eq!(
-        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        store
+            .get_queued_run(&TenantId::local(), &RunId::generate())
+            .await
+            .unwrap(),
         None
     );
-    store.delete_queued_run(&RunId::generate()).await.unwrap();
+    store
+        .delete_queued_run(&TenantId::local(), &RunId::generate())
+        .await
+        .unwrap();
     let queued_id = RunId::generate();
     let queued = QueuedRun::new(
         CreateRunRequest {
@@ -186,11 +196,17 @@ async fn optional_run_store_methods_are_supported() {
             thread_id: None,
             resource_id: None,
         },
-        RequestContext::for_user("ana"),
+        RequestContext::for_user(krusta_core::id::UserId::from_static("ana")),
     );
-    store.put_queued_run(&queued_id, &queued).await.unwrap();
+    store
+        .put_queued_run(&TenantId::local(), &queued_id, &queued)
+        .await
+        .unwrap();
     assert_eq!(
-        store.get_queued_run(&queued_id).await.unwrap(),
+        store
+            .get_queued_run(&TenantId::local(), &queued_id)
+            .await
+            .unwrap(),
         Some(queued)
     );
 
@@ -200,11 +216,22 @@ async fn optional_run_store_methods_are_supported() {
     running.transition(RunStatus::Running).unwrap();
     assert!(
         store
-            .transition_run(&pending.id, RunStatus::Pending, &running)
+            .transition_run(
+                &TenantId::local(),
+                &pending.id,
+                RunStatus::Pending,
+                &running
+            )
             .await
             .unwrap()
     );
-    assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+    assert_eq!(
+        store
+            .get_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap(),
+        Some(running)
+    );
     redis.cleanup().await;
 }
 
@@ -224,14 +251,23 @@ async fn concurrent_transition_run_has_one_winner() {
             tokio::spawn(async move {
                 running.transition(RunStatus::Running)?;
                 store
-                    .transition_run(&running.id.clone(), RunStatus::Pending, &running)
+                    .transition_run(
+                        &TenantId::local(),
+                        &running.id.clone(),
+                        RunStatus::Pending,
+                        &running,
+                    )
                     .await
             })
         });
         let results = futures_join(workers).await;
         let wins = results.iter().filter(|r| matches!(r, Ok(true))).count();
         assert_eq!(wins, 1, "round {round}: {results:?}");
-        let stored = store.get_run(&pending.id).await.unwrap().unwrap();
+        let stored = store
+            .get_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.status(), RunStatus::Running);
     }
     redis.cleanup().await;
@@ -322,7 +358,10 @@ async fn thread_pages_are_newest_first_with_id_ties() {
     let mut seen = Vec::new();
     let mut page = PageRequest::first(4);
     loop {
-        let result = store.list_threads(&resource, &page).await.unwrap();
+        let result = store
+            .list_threads(&TenantId::local(), &resource, &page)
+            .await
+            .unwrap();
         assert!(result.items.len() <= 4);
         seen.extend(result.items);
         match result.next_cursor {
@@ -332,14 +371,18 @@ async fn thread_pages_are_newest_first_with_id_ties() {
     }
     assert_eq!(seen, expected);
 
-    store.delete_thread(&expected[0].id).await.unwrap();
+    store
+        .delete_thread(&TenantId::local(), &expected[0].id)
+        .await
+        .unwrap();
     let first = store
-        .list_threads(&resource, &PageRequest::first(10))
+        .list_threads(&TenantId::local(), &resource, &PageRequest::first(10))
         .await
         .unwrap();
     assert_eq!(first.items, expected[1..]);
     let err = store
         .list_threads(
+            &TenantId::local(),
             &resource,
             &PageRequest {
                 limit: 10,
@@ -393,18 +436,38 @@ async fn corrupt_thread_can_be_deleted() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert!(store.get_thread(&thread.id).await.is_err());
+    assert!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .is_err()
+    );
 
-    store.delete_thread(&thread.id).await.unwrap();
-    assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    store
+        .delete_thread(&TenantId::local(), &thread.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        None
+    );
     let page = store
-        .list_threads(&resource, &PageRequest::first(10))
+        .list_threads(&TenantId::local(), &resource, &PageRequest::first(10))
         .await
         .unwrap();
     assert_eq!(page.items, Vec::new());
     assert_eq!(page.next_cursor, None);
     store.create_thread(&thread).await.unwrap();
-    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        Some(thread)
+    );
     redis.cleanup().await;
 }
 
@@ -423,6 +486,7 @@ async fn corrupt_stored_data_is_a_backend_error() {
     let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
     let queue = RedisQueue::new(redis.conn.clone()).with_prefix(prefix.clone());
     let mut conn = redis.conn.clone();
+    let local = TenantId::local();
     let set = |key: String, value: &str| {
         let mut cmd = krusta_redis::redis::cmd("SET");
         cmd.arg(key).arg(value);
@@ -435,11 +499,11 @@ async fn corrupt_stored_data_is_a_backend_error() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    let err = store.get_thread(&thread.id).await.unwrap_err();
+    let err = store.get_thread(&local, &thread.id).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some());
     let err = store
-        .list_threads(&thread.resource_id, &PageRequest::first(10))
+        .list_threads(&local, &thread.resource_id, &PageRequest::first(10))
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
@@ -449,7 +513,7 @@ async fn corrupt_stored_data_is_a_backend_error() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    let err = store.get_run(&run).await.unwrap_err();
+    let err = store.get_run(&local, &run).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 
     // `transition_run` cannot read the status of a corrupt run.
@@ -460,7 +524,7 @@ async fn corrupt_stored_data_is_a_backend_error() {
     let mut replacement = Run::for_agent(AgentId::try_from("support").unwrap());
     replacement.id = run.clone();
     let err = store
-        .transition_run(&run, RunStatus::Pending, &replacement)
+        .transition_run(&local, &run, RunStatus::Pending, &replacement)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
@@ -469,7 +533,7 @@ async fn corrupt_stored_data_is_a_backend_error() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    let err = store.get_queued_run(&run).await.unwrap_err();
+    let err = store.get_queued_run(&local, &run).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some());
 

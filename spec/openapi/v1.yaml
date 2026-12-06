@@ -11,8 +11,8 @@ info:
     for any other caller they answer like an unknown id (404, or an empty listing).
     Error responses are always `{"error": ErrorBody}` (components.responses.Error); the
     HTTP status follows the error code
-    (invalid_input 400, unauthorized 401, not_found and route_not_found 404, conflict 409,
-    rate_limited 429, cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
+    (invalid_input 400, unauthorized 401, budget_exceeded 402, policy_denied 403,
+    not_found and route_not_found 404, conflict 409, rate_limited 429, cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
@@ -161,7 +161,8 @@ paths:
         `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run,
         declined ones send the model an error result with the reason, and an approved call
         with an `output` sends the model that value without running the tool. A payload that
-        does not match the pending calls is `invalid_input` and leaves the run suspended.
+        does not match the pending calls is `invalid_input`, and an approval with edited
+        `arguments` is `unsupported` (501) for now; both leave the run suspended.
       requestBody:
         required: true
         content:
@@ -194,9 +195,9 @@ paths:
       operationId: listThreads
       summary: List the threads of a resource
       description: >
-        Threads of the resource that the caller owns, newest first. Another caller's
-        resource lists nothing. A page can hold fewer than `limit` items; keep paging
-        while `next_cursor` is set.
+        Threads of the resource that the caller owns, newest first. A resource id is
+        scoped by its owner, so only the caller's threads of it are listed. A page can
+        hold fewer than `limit` items; keep paging while `next_cursor` is set.
       parameters:
         - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }

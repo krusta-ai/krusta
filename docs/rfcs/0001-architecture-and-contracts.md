@@ -101,6 +101,10 @@ Rules that keep these contracts neutral:
    additive only (new optional fields, new variants of open enums). Clients ignore unknown
    fields and map unknown variants of open enums to their fallback (`unknown`, `other`,
    `custom`). `spec/README.md` lists which enums are open.
+   One exception was made before v1 was first published: RFC 0011 replaced the untagged
+   `Owner` object (`{user_id, tenant_id}`) of `Run.owner` and `Thread.owner` with
+   `Principal`, a tagged union, and added `tenant_id` to both records (read as `default`
+   when absent). Stores still read owners of the earlier shape.
 
 ### How Go fits later (no rework needed)
 

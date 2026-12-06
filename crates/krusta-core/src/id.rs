@@ -188,6 +188,205 @@ define_id!(
     "sbx"
 );
 
+define_id!(
+    /// Identifies a tenant: the isolation boundary inside one app (RFC 0011). Every stored
+    /// record carries one, and ids of other kinds are unique only within their tenant.
+    ///
+    /// ```
+    /// use krusta_core::id::TenantId;
+    ///
+    /// assert_eq!(TenantId::local().as_str(), "default");
+    /// assert!(TenantId::try_from("acme").is_ok());
+    /// ```
+    TenantId,
+    "tenant",
+    "ten"
+);
+define_id!(
+    /// Identifies a project inside a tenant: an optional grouping of threads, knowledge,
+    /// sources, budget and keys (RFC 0011).
+    ProjectId,
+    "project",
+    "prj"
+);
+define_id!(
+    /// Identifies a knowledge source in a tenant: a repository, a document collection, a
+    /// site (RFC 0011).
+    SourceId,
+    "source",
+    "src"
+);
+define_id!(
+    /// Identifies a service account in a tenant: the identity behind an API key (RFC 0011).
+    ServiceAccountId,
+    "service account",
+    "svc"
+);
+
+/// The tenant of local use and single-tenant servers.
+const LOCAL_TENANT: &str = "default";
+
+impl TenantId {
+    /// The implicit tenant of local use and single-tenant servers: `default`.
+    pub fn local() -> Self {
+        Self(LOCAL_TENANT.to_owned())
+    }
+
+    /// Whether this is the [`local`](Self::local) tenant, `default`.
+    ///
+    /// ```
+    /// use krusta_core::id::TenantId;
+    ///
+    /// assert!(TenantId::local().is_local());
+    /// assert!(!TenantId::try_from("acme")?.is_local());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn is_local(&self) -> bool {
+        self.0 == LOCAL_TENANT
+    }
+}
+
+/// Maximum length of a [`UserId`], in characters.
+pub const MAX_USER_ID_LEN: usize = 256;
+
+/// A user, as the application's authenticator names it (RFC 0011).
+///
+/// Not a `define_id!` id: user ids come from identity providers (emails, `auth0|123`), so
+/// the rule is 1 to 256 characters with no control characters. Validated by [`TryFrom`], also
+/// on the wire.
+///
+/// ```
+/// use krusta_core::id::UserId;
+///
+/// assert!(UserId::try_from("auth0|123").is_ok());
+/// assert!(UserId::try_from("ana@example.com").is_ok());
+/// assert!(UserId::try_from("").is_err());
+/// assert!(UserId::try_from("line\nbreak").is_err());
+/// ```
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct UserId(Cow<'static, str>);
+
+/// Whether `id` follows the [`UserId`] rule. A `const fn`, so [`UserId::from_static`] can
+/// check literals at compile time.
+const fn is_valid_user_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let mut chars = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // C0 controls and DEL, then C1 controls (U+0080..=U+009F, encoded C2 80..=C2 9F).
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if b == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9f {
+            return false;
+        }
+        // Count characters by their first byte (continuation bytes are 10xxxxxx).
+        if b & 0xc0 != 0x80 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    chars >= 1 && chars <= MAX_USER_ID_LEN
+}
+
+impl UserId {
+    /// Builds a user id from a string literal, checked at compile time in `const` context.
+    ///
+    /// ```
+    /// use krusta_core::id::UserId;
+    ///
+    /// const ANA: UserId = UserId::from_static("ana");
+    /// assert_eq!(ANA.as_str(), "ana");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is invalid. In a `const` item this panic becomes a compile error,
+    /// which is the intended use.
+    pub const fn from_static(id: &'static str) -> Self {
+        assert!(
+            is_valid_user_id(id),
+            "invalid user id: use 1 to 256 characters without control characters"
+        );
+        Self(Cow::Borrowed(id))
+    }
+
+    /// The id as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for UserId {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self, Error> {
+        let len = value.chars().count();
+        if len == 0 || len > MAX_USER_ID_LEN {
+            return Err(Error::invalid_input(format!(
+                "user id must have 1 to {MAX_USER_ID_LEN} characters, got {len}"
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Error::invalid_input(
+                "user id must not contain control characters",
+            ));
+        }
+        Ok(Self(Cow::Owned(value)))
+    }
+}
+
+impl TryFrom<&str> for UserId {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self, Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl std::str::FromStr for UserId {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        Self::try_from(value)
+    }
+}
+
+impl From<UserId> for String {
+    fn from(id: UserId) -> String {
+        id.0.into_owned()
+    }
+}
+
+impl AsRef<str> for UserId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl schemars::JsonSchema for UserId {
+    fn schema_name() -> Cow<'static, str> {
+        "UserId".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_USER_ID_LEN,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters."
+        })
+    }
+}
+
 /// Name of a tool as the model sees it.
 ///
 /// Stricter than ids because model providers are: 1 to 64 characters among
@@ -318,6 +517,135 @@ impl fmt::Display for ToolName {
     }
 }
 
+/// Defines a name with the rules of [`ToolName`]: 1 to 64 characters among
+/// `A-Z a-z 0-9 _ -`, built through `TryFrom` and checked on deserialization.
+macro_rules! define_name {
+    ($(#[$meta:meta])* $name:ident, $kind:literal, $schema_description:literal) => {
+        $(#[$meta])*
+        #[derive(
+            Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize,
+            serde::Deserialize,
+        )]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// The name as a string slice.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_TOOL_NAME_LEN,
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "description": $schema_description
+                })
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = Error;
+            fn try_from(value: String) -> Result<Self, Error> {
+                if is_valid_tool_name(&value) {
+                    Ok(Self(value))
+                } else {
+                    Err(Error::invalid_input(format!(
+                        concat!($kind, " {:?} must have 1 to {} characters among A-Z a-z 0-9 _ -"),
+                        value, MAX_TOOL_NAME_LEN
+                    )))
+                }
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = Error;
+            fn try_from(value: &str) -> Result<Self, Error> {
+                Self::try_from(value.to_owned())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = Error;
+            fn from_str(value: &str) -> Result<Self, Error> {
+                Self::try_from(value)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(name: $name) -> String {
+                name.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+define_name!(
+    /// Name of an external event a run can wait for (a durable wait, RFC 0012), such as
+    /// `payment_received`. Same rules as [`ToolName`]: 1 to 64 characters among
+    /// `A-Z a-z 0-9 _ -`.
+    ///
+    /// ```
+    /// use krusta_core::id::SignalName;
+    ///
+    /// assert!(SignalName::try_from("payment_received").is_ok());
+    /// assert!(SignalName::try_from("payment received").is_err());
+    /// ```
+    SignalName,
+    "signal name",
+    "Name of an external event a run waits for."
+);
+
+define_name!(
+    /// Name of a model provider, such as `anthropic` or `openai`. Same rules as
+    /// [`ToolName`].
+    ///
+    /// ```
+    /// use krusta_core::id::ProviderName;
+    ///
+    /// assert_eq!(ProviderName::try_from("anthropic")?.as_str(), "anthropic");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    ProviderName,
+    "provider name",
+    "Name of a model provider."
+);
+
+define_name!(
+    /// Name of a secret within its owner (the app, a tenant or a project), such as
+    /// `anthropic_api_key`. Same rules as [`ToolName`]. A name, never the secret's value.
+    ///
+    /// ```
+    /// use krusta_core::id::SecretName;
+    ///
+    /// assert!(SecretName::try_from("anthropic_api_key").is_ok());
+    /// assert!(SecretName::try_from("").is_err());
+    /// ```
+    SecretName,
+    "secret name",
+    "Name of a secret within its owner."
+);
+
 #[cfg(test)]
 mod tests {
 
@@ -373,5 +701,54 @@ mod tests {
         assert!(ToolName::try_from("get_weather").is_ok());
         assert!(ToolName::try_from("get.weather").is_err());
         assert!(ToolName::try_from("x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn user_ids_allow_provider_formats() {
+        for ok in [
+            "auth0|123",
+            "ana@example.com",
+            "José",
+            &"x".repeat(MAX_USER_ID_LEN),
+            // Counted in characters: 256 three-byte characters are 768 bytes.
+            &"用".repeat(MAX_USER_ID_LEN),
+        ] {
+            assert!(UserId::try_from(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "tab\there",
+            "nul\0",
+            &"x".repeat(MAX_USER_ID_LEN + 1),
+            &"用".repeat(MAX_USER_ID_LEN + 1),
+        ] {
+            let err = UserId::try_from(bad).unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{bad:?}");
+        }
+        assert!(serde_json::from_str::<UserId>("\"\"").is_err());
+    }
+
+    #[test]
+    fn static_user_ids_follow_the_same_rule() {
+        const ANA: UserId = UserId::from_static("ana");
+        assert_eq!(ANA, UserId::try_from("ana").unwrap());
+        for id in [
+            "auth0|123",
+            "José",
+            "用",
+            "tab\there",
+            "c1\u{85}",
+            "",
+            "\u{7f}",
+        ] {
+            assert_eq!(is_valid_user_id(id), UserId::try_from(id).is_ok(), "{id:?}");
+        }
+        assert!(is_valid_user_id(&"用".repeat(MAX_USER_ID_LEN)));
+        assert!(!is_valid_user_id(&"用".repeat(MAX_USER_ID_LEN + 1)));
+    }
+
+    #[test]
+    fn the_local_tenant_is_a_valid_id() {
+        assert_eq!(TenantId::try_from("default").unwrap(), TenantId::local());
     }
 }

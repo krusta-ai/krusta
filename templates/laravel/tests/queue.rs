@@ -4,7 +4,7 @@
 use app::agents::ASSISTANT;
 use app::models::User;
 use krusta::api::{CreateRunRequest, InputMessage};
-use krusta::id::{AgentId, ResourceId};
+use krusta::id::{AgentId, ResourceId, TenantId};
 use krusta::run::RunStatus;
 use krusta::runner::RequestContext;
 use krusta_laravel::{Krusta, KrustaUser};
@@ -30,7 +30,8 @@ fn request(user: &User, text: &str) -> CreateRunRequest {
 
 /// The caller `krusta_laravel::caller` gives `user` in a request (tests run outside one).
 fn caller(user: &User) -> RequestContext {
-    RequestContext::for_user(format!("{}:{}", <User as KrustaUser>::KIND, user.id))
+    let id = format!("{}:{}", <User as KrustaUser>::KIND, user.id);
+    RequestContext::for_user(id.try_into().expect("a valid user id"))
 }
 
 async fn status(krusta: &Krusta, run: &krusta::id::RunId) -> Option<RunStatus> {
@@ -38,7 +39,7 @@ async fn status(krusta: &Krusta, run: &krusta::id::RunId) -> Option<RunStatus> {
         .server()
         .state()
         .store()
-        .get_run(run)
+        .get_run(&TenantId::local(), run)
         .await
         .expect("the store reads");
     run.map(|run| run.status())

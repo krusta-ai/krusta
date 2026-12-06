@@ -42,6 +42,8 @@ cloudflare = ["dep:krusta-cloudflare"]
 daytona = ["dep:krusta-daytona"]
 # Use the tools of MCP servers (stdio and streamable HTTP) as agent tools.
 mcp = ["dep:krusta-mcp"]
+# Export agent traces to any OpenTelemetry backend over OTLP/HTTP.
+otlp = ["dep:krusta-otlp"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
 # Built-in tools: `http_fetch` (GET a public URL, with SSRF protection) and `ask_user`.
@@ -62,6 +64,7 @@ krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
 krusta-laravel = { workspace = true, optional = true }
 krusta-mcp = { workspace = true, optional = true }
+krusta-otlp = { workspace = true, optional = true }
 krusta-macros = { workspace = true, optional = true }
 krusta-memory.workspace = true
 krusta-model-rig = { workspace = true, optional = true }

@@ -121,8 +121,9 @@ impl Queue for PostgresQueue {
     async fn ack(&self, lease: &Lease) -> Result<()> {
         let deleted = execute(
             &self.pool,
-            "DELETE FROM krusta_jobs WHERE id = $1::TEXT AND lease_token = $2::TEXT",
-            &[&lease.job.id.as_str(), &lease.token],
+            "DELETE FROM krusta_jobs \
+             WHERE id = $1::TEXT AND lease_token = $2::TEXT AND queue = $3::TEXT",
+            &[&lease.job.id.as_str(), &lease.token, &lease.job.queue],
         )
         .await?;
         if deleted == 0 {
@@ -136,8 +137,13 @@ impl Queue for PostgresQueue {
             &self.pool,
             "UPDATE krusta_jobs \
              SET lease_token = NULL, visible_at = now() + $3::BIGINT * INTERVAL '1 microsecond' \
-             WHERE id = $1::TEXT AND lease_token = $2::TEXT",
-            &[&lease.job.id.as_str(), &lease.token, &micros(delay)?],
+             WHERE id = $1::TEXT AND lease_token = $2::TEXT AND queue = $4::TEXT",
+            &[
+                &lease.job.id.as_str(),
+                &lease.token,
+                &micros(delay)?,
+                &lease.job.queue,
+            ],
         )
         .await?;
         if updated == 0 {

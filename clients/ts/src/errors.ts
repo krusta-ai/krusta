@@ -10,6 +10,8 @@ const CODES: Readonly<Record<ErrorCode, true>> = {
   timeout: true,
   cancelled: true,
   rate_limited: true,
+  policy_denied: true,
+  budget_exceeded: true,
   model: true,
   tool: true,
   backend: true,
@@ -23,6 +25,7 @@ const KNOWN_CODES: ReadonlySet<string> = new Set(Object.keys(CODES));
 const CODE_BY_STATUS: Readonly<Record<number, ErrorCode>> = {
   400: "invalid_input",
   401: "unauthorized",
+  402: "budget_exceeded",
   403: "unauthorized",
   404: "not_found",
   409: "conflict",

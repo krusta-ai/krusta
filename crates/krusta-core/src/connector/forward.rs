@@ -13,13 +13,14 @@ use futures_core::stream::BoxStream;
 use super::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
     ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
-    Queue, QueuedRun, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore,
-    TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
+    ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
 use crate::error::Result;
-use crate::id::{JobId, ResourceId, RunId, SandboxId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
+use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
 use crate::trace::SpanRecord;
 
@@ -30,28 +31,46 @@ macro_rules! forward {
             async fn create_thread(&self, thread: &Thread) -> Result<()> {
                 (**self).create_thread(thread).await
             }
-            async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-                (**self).get_thread(id).await
+            async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+                (**self).get_thread(tenant, id).await
             }
             async fn list_threads(
                 &self,
+                tenant: &TenantId,
                 resource: &ResourceId,
                 page: &PageRequest,
             ) -> Result<Page<Thread>> {
-                (**self).list_threads(resource, page).await
+                (**self).list_threads(tenant, resource, page).await
             }
-            async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-                (**self).delete_thread(id).await
+            async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+                (**self).delete_thread(tenant, id).await
             }
-            async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-                (**self).append_messages(thread, messages).await
+            async fn append_messages(
+                &self,
+                tenant: &TenantId,
+                thread: &ThreadId,
+                messages: &[Message],
+            ) -> Result<()> {
+                (**self).append_messages(tenant, thread, messages).await
             }
             async fn list_messages(
                 &self,
+                tenant: &TenantId,
                 thread: &ThreadId,
                 page: &PageRequest,
             ) -> Result<Page<Message>> {
-                (**self).list_messages(thread, page).await
+                (**self).list_messages(tenant, thread, page).await
+            }
+            async fn put_resource(&self, resource: &Resource) -> Result<()> {
+                (**self).put_resource(resource).await
+            }
+            async fn get_resource(
+                &self,
+                tenant: &TenantId,
+                owner: Option<&PrincipalKey>,
+                id: &ResourceId,
+            ) -> Result<Option<Resource>> {
+                (**self).get_resource(tenant, owner, id).await
             }
         }
 
@@ -60,26 +79,41 @@ macro_rules! forward {
             async fn put_run(&self, run: &Run) -> Result<()> {
                 (**self).put_run(run).await
             }
-            async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-                (**self).get_run(id).await
+            async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+                (**self).get_run(tenant, id).await
             }
-            async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-                (**self).put_checkpoint(checkpoint).await
+            async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+                (**self).put_checkpoint(tenant, checkpoint).await
             }
-            async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-                (**self).latest_checkpoint(run).await
+            async fn latest_checkpoint(
+                &self,
+                tenant: &TenantId,
+                run: &RunId,
+            ) -> Result<Option<Checkpoint>> {
+                (**self).latest_checkpoint(tenant, run).await
             }
-            async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
-                (**self).transition_run(id, from, to).await
+            async fn transition_run(
+                &self,
+                tenant: &TenantId,
+                id: &RunId,
+                from: RunStatus,
+                to: &Run,
+            ) -> Result<bool> {
+                (**self).transition_run(tenant, id, from, to).await
             }
-            async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-                (**self).put_queued_run(id, queued).await
+            async fn put_queued_run(
+                &self,
+                tenant: &TenantId,
+                id: &RunId,
+                queued: &QueuedRun,
+            ) -> Result<()> {
+                (**self).put_queued_run(tenant, id, queued).await
             }
-            async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-                (**self).get_queued_run(id).await
+            async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+                (**self).get_queued_run(tenant, id).await
             }
-            async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-                (**self).delete_queued_run(id).await
+            async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+                (**self).delete_queued_run(tenant, id).await
             }
         }
 
@@ -100,20 +134,31 @@ macro_rules! forward {
         impl<T: VectorStore + ?Sized> VectorStore for $wrapper<T> {
             async fn create_index(
                 &self,
+                tenant: &TenantId,
                 index: &str,
                 dimensions: usize,
                 metric: DistanceMetric,
             ) -> Result<()> {
-                (**self).create_index(index, dimensions, metric).await
+                (**self).create_index(tenant, index, dimensions, metric).await
             }
-            async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
-                (**self).upsert(index, records).await
+            async fn upsert(
+                &self,
+                tenant: &TenantId,
+                index: &str,
+                records: &[VectorRecord],
+            ) -> Result<()> {
+                (**self).upsert(tenant, index, records).await
             }
-            async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
-                (**self).query(index, query).await
+            async fn query(
+                &self,
+                tenant: &TenantId,
+                index: &str,
+                query: &VectorQuery,
+            ) -> Result<Vec<VectorMatch>> {
+                (**self).query(tenant, index, query).await
             }
-            async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
-                (**self).delete(index, ids).await
+            async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
+                (**self).delete(tenant, index, ids).await
             }
         }
 
@@ -121,20 +166,26 @@ macro_rules! forward {
         impl<T: BlobStore + ?Sized> BlobStore for $wrapper<T> {
             async fn put(
                 &self,
+                tenant: &TenantId,
                 key: &str,
                 bytes: Vec<u8>,
                 content_type: Option<&str>,
             ) -> Result<BlobMeta> {
-                (**self).put(key, bytes, content_type).await
+                (**self).put(tenant, key, bytes, content_type).await
             }
-            async fn get(&self, key: &str) -> Result<Option<Blob>> {
-                (**self).get(key).await
+            async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+                (**self).get(tenant, key).await
             }
-            async fn delete(&self, key: &str) -> Result<()> {
-                (**self).delete(key).await
+            async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+                (**self).delete(tenant, key).await
             }
-            async fn list(&self, prefix: &str, page: &PageRequest) -> Result<Page<BlobMeta>> {
-                (**self).list(prefix, page).await
+            async fn list(
+                &self,
+                tenant: &TenantId,
+                prefix: &str,
+                page: &PageRequest,
+            ) -> Result<Page<BlobMeta>> {
+                (**self).list(tenant, prefix, page).await
             }
         }
 

@@ -68,17 +68,17 @@ async fn users_never_see_or_block_each_others_chats(app: Application) -> laravel
     let bia = User::factory().create().await?;
     let ana_resource = ana.krusta_resource.to_string();
 
-    // Bia claims a resource named after Ana's id: it is not the one Ana's chat uses.
+    // A resource id is scoped by its owner: Bia may use one named after Ana's id, or Ana's
+    // own resource id, and it only ever holds Bia's threads.
     run(&app, &bia, message("hi", "thread-bia", &format!("user:{}", ana.id)))
         .await
         .assert_ok();
-    // Even knowing Ana's resource, Bia cannot write into it once Ana has chatted.
     run(&app, &ana, message("mine", "thread-ana", &ana_resource))
         .await
         .assert_ok();
     run(&app, &bia, message("hi", "thread-bia-2", &ana_resource))
         .await
-        .assert_not_found();
+        .assert_ok();
 
     app.get("/chat")
         .acting_as(&ana)

@@ -7,6 +7,31 @@
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "type": "string"
     },
+    "ToolEffect": {
+      "description": "Whether a tool call may run again with the same arguments. Declared in\n[`ToolSpec::effect`].\n\nWhen a run resumes after its worker stopped in the middle of a call, the engine runs a\n`read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`\ncall happened instead of repeating it (RFC 0012). Effects are declared now and acted\non once runs resume from their journal (Phase 4). Declare the weakest effect that is\ntrue: a wrong `read_only` can repeat a payment.\n\nIt answers a different question than approval: approval decides whether a call may\nrun at all; the effect decides whether it may run twice. Posting a comment needs no\napproval and is `non_idempotent`; a search is `read_only`.\n\n```\nuse krusta_core::tool::ToolEffect;\n\nlet effect: ToolEffect = serde_json::from_str(\"\\\"read_only\\\"\")?;\nassert_eq!(effect, ToolEffect::ReadOnly);\n// A value written by a newer version is treated as `non_idempotent`.\nlet newer: ToolEffect = serde_json::from_str(\"\\\"reversible\\\"\")?;\nassert!(newer.is_non_idempotent());\n# Ok::<(), serde_json::Error>(())\n```",
+      "oneOf": [
+        {
+          "const": "read_only",
+          "description": "Reads only. Safe to run any number of times.",
+          "type": "string"
+        },
+        {
+          "const": "idempotent",
+          "description": "Changes something, and running it again with the same effect key (a key per call\nthat the engine gives the tool, RFC 0012) changes nothing more: the tool passes the\nkey to an API that deduplicates, or checks it itself.",
+          "type": "string"
+        },
+        {
+          "const": "non_idempotent",
+          "description": "Changes something, and running it again may change it again. The default.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "An effect this version does not know, written by a newer one. Treated as\n`non_idempotent`.",
+          "type": "string"
+        }
+      ]
+    },
     "ToolName": {
       "description": "Name of a tool as the model sees it.",
       "maxLength": 64,
@@ -15,11 +40,15 @@
       "type": "string"
     },
     "ToolSpec": {
-      "description": "What the model is told about a tool.",
+      "description": "What the model is told about a tool.\n\nBuilt with [`ToolSpec::new`] and the `with_*` methods; new fields are added over time,\nso it cannot be built with a struct literal outside this crate.\n\n```\nuse krusta_core::id::ToolName;\nuse krusta_core::tool::{ToolEffect, ToolSpec};\nuse serde_json::json;\n\nlet spec = ToolSpec::new(\n    ToolName::try_from(\"search\")?,\n    \"Searches the catalog.\",\n    json!({\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}}),\n)\n.with_effect(ToolEffect::ReadOnly);\nassert_eq!(spec.effect, ToolEffect::ReadOnly);\nassert!(!spec.requires_approval);\n# Ok::<(), krusta_core::Error>(())\n```",
       "properties": {
         "description": {
           "description": "When and how to use the tool. Models rely heavily on this text.",
           "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/ToolEffect",
+          "description": "Whether a call may run again with the same arguments, for example when a run\nresumes after a crash. Default [`ToolEffect::NonIdempotent`], left out of the JSON.\nModel providers ignore it."
         },
         "input_schema": {
           "description": "JSON Schema of the arguments."

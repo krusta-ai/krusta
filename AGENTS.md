@@ -18,7 +18,8 @@ Run it before saying a change is done. `ok: false` means not done. CI runs it wi
 
 Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing a wire type),
 `cargo test -p <crate>` (fast loop), `cargo xtask metrics --json` (coverage, complexity,
-hotspots; guidance only, never fails; report shape in `xtask/src/metrics.rs`).
+hotspots; guidance only, never fails; report shape in `xtask/src/metrics.rs`),
+`cargo xtask msrv --install` (build each crate with the `rust-version` it declares).
 
 ## Rules
 
@@ -82,8 +83,9 @@ hotspots; guidance only, never fails; report shape in `xtask/src/metrics.rs`).
 
 ### Workflow (details: CONTRIBUTING.md, docs/contributing/)
 26. Branches are `<type>/<issue>-<short-description>` with `type` in `feat`, `fix`,
-    `refactor`, `style`, `perf`, `test`, `docs`, `chore` (`<type>/<short-description>` when
-    there is no issue). No personal or tool prefixes.
+    `refactor`, `style`, `perf`, `test`, `docs`, `chore`. The issue number is required: open
+    the issue first. No personal or tool prefixes. CI checks the name
+    (`.github/scripts/check-branch-name.sh`).
 27. Commit subjects and PR titles are `<crate or area>: <imperative summary>`. PR bodies
     use the template and say `Fixes #N`. PRs are squash-merged after review and green CI.
 28. Every issue and PR has exactly one `type:*` label and the `crate:*` or `area:*` labels it

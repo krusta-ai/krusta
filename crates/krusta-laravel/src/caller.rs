@@ -1,5 +1,6 @@
 //! The caller of a Laravel request, as Krusta sees it.
 
+use krusta_core::id::UserId;
 use krusta_core::runner::RequestContext;
 use krusta_core::{Error, Result};
 use laravel::auth::{Auth, Authenticatable};
@@ -31,13 +32,17 @@ pub trait KrustaUser: Authenticatable {
 ///
 /// # Errors
 ///
-/// - `invalid_input` when `U::KIND` is not `[a-z][a-z0-9_]*`, or the id is neither a
-///   string nor a number.
+/// - `invalid_input` when `U::KIND` is not `[a-z][a-z0-9_]*`, the id is neither a
+///   string nor a number, or `<KIND>:<id>` is not a valid `UserId` (for example longer
+///   than 256 characters).
 /// - `backend` when Laravel fails to resolve the user (for example, the database is down).
 pub async fn caller<U: KrustaUser>(auth: &Auth<U>) -> Result<Option<RequestContext>> {
     let id = auth.id().await.map_err(Error::backend)?;
-    id.map(|id| caller_id(U::KIND, &id).map(RequestContext::for_user))
-        .transpose()
+    id.map(|id| {
+        let user_id = UserId::try_from(caller_id(U::KIND, &id)?)?;
+        Ok(RequestContext::for_user(user_id))
+    })
+    .transpose()
 }
 
 /// Builds `<kind>:<id>` from a user type's kind and its id.

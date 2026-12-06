@@ -1,0 +1,32 @@
+# Checks the head branch name of every pull request against CONTRIBUTING.md ("Branches").
+# Skipped for pull requests from forks, whose branch names are outside this repository's
+# control, and for Dependabot, which names its own branches. A skipped job still counts as
+# passed for required checks.
+name: Branch name
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: branch name
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - run: .github/scripts/check-branch-name.sh --self-test
+      # Passed through the environment, never interpolated into the script, so a crafted
+      # branch name cannot inject shell code.
+      - run: .github/scripts/check-branch-name.sh "$HEAD_REF"
+        env:
+          HEAD_REF: ${{ github.head_ref }}

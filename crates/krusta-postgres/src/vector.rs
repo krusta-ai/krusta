@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use async_trait::async_trait;
 use krusta_core::connector::{
     DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    ensure_local_tenant,
 };
+use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::types::{Json, ToSql};
@@ -210,10 +212,12 @@ impl SqlBuilder {
 impl VectorStore for PostgresVectorStore {
     async fn create_index(
         &self,
+        tenant: &TenantId,
         index: &str,
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresVectorStore")?;
         if dimensions == 0 || dimensions > MAX_DIMENSIONS {
             return Err(Error::invalid_input(format!(
                 "dimensions must be between 1 and {MAX_DIMENSIONS}, got {dimensions}"
@@ -249,7 +253,8 @@ impl VectorStore for PostgresVectorStore {
         }
     }
 
-    async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+    async fn upsert(&self, tenant: &TenantId, index: &str, records: &[VectorRecord]) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresVectorStore")?;
         let (dimensions, _) = self.settings(index).await?;
         // Validate everything before writing anything. A later record with the same id
         // wins, as with repeated single upserts.
@@ -290,7 +295,15 @@ impl VectorStore for PostgresVectorStore {
         Ok(())
     }
 
-    async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
+    async fn query(
+        &self,
+        tenant: &TenantId,
+        index: &str,
+        query: &VectorQuery,
+    ) -> Result<Vec<VectorMatch>> {
+        if !tenant.is_local() {
+            return Err(Error::not_found("index", index));
+        }
         let (dimensions, metric) = self.settings(index).await?;
         let mut sql = SqlBuilder::default();
         sql.bind(encode_vector(index, dimensions, &query.vector)?);
@@ -329,7 +342,8 @@ impl VectorStore for PostgresVectorStore {
             .collect()
     }
 
-    async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
+    async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
+        ensure_local_tenant(tenant, "PostgresVectorStore")?;
         self.settings(index).await?;
         execute(
             &self.pool,

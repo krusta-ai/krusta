@@ -1108,17 +1108,15 @@ mod tests {
         ModelRequest {
             system: Some("Be terse.".into()),
             messages: vec![Message::user("Weather in Recife?")],
-            tools: vec![ToolSpec {
-                name: ToolName::from_static("get_weather"),
-                description: "Current weather in a city.".into(),
-                input_schema: json!({
+            tools: vec![ToolSpec::new(
+                ToolName::from_static("get_weather"),
+                "Current weather in a city.",
+                json!({
                     "type": "object",
                     "properties": {"city": {"type": "string"}},
                     "required": ["city"]
                 }),
-                output_schema: None,
-                requires_approval: false,
-            }],
+            )],
             output_schema: None,
             settings: ModelSettings {
                 temperature: Some(0.5),

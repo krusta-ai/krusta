@@ -26,6 +26,11 @@
 //!   records `RunFinished { status: failed }` with an `internal` error itself.
 //! - [`AgentRunner::resume`] continues a suspended run and follows the same rules.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -33,8 +38,10 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::event::RunEvent;
-use crate::id::{AgentId, ResourceId, RunId, ThreadId};
+use crate::id::{AgentId, ResourceId, RunId, ThreadId, UserId};
 use crate::message::Message;
+use crate::principal::{Caller, Principal};
+use crate::scope::Scope;
 use crate::tool::ToolSpec;
 
 /// Who is calling, and anything the application attached to the request.
@@ -47,31 +54,194 @@ use crate::tool::ToolSpec;
 ///
 /// [`QueuedRun`]: crate::connector::QueuedRun
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(try_from = "RequestContextRepr")]
 #[non_exhaustive]
 pub struct RequestContext {
-    /// Authenticated user, when known.
-    pub user_id: Option<String>,
-    /// Tenant (organization, workspace), when known.
-    pub tenant_id: Option<String>,
+    /// Who calls, where and with which roles (RFC 0011). Authenticators fill it from the
+    /// credential, never from a request body or a header the client chooses.
+    pub caller: Caller,
     /// Free-form values set by middleware or the application.
     pub values: Map<String, Value>,
+    /// Typed values set by Rust middleware or the application, one per type (a database
+    /// handle, a parsed claims struct). Not serialized: a queued run read back from a
+    /// store has none. An agent keeps the context (and so these values) while a run waits
+    /// for approval, up to its `suspended_run_ttl`; the resumed run's tools see this
+    /// context, not the approver's.
+    #[serde(skip)]
+    pub extensions: Extensions,
 }
 
 impl RequestContext {
-    /// A context for an authenticated user.
+    /// A context for `caller`.
+    pub fn new(caller: Caller) -> Self {
+        Self {
+            caller,
+            ..Self::default()
+        }
+    }
+
+    /// A context for an authenticated user in the local scope.
+    ///
+    /// ```
+    /// use krusta_core::id::UserId;
+    /// use krusta_core::principal::Principal;
+    /// use krusta_core::runner::RequestContext;
+    ///
+    /// let ana = UserId::try_from("ana")?;
+    /// let ctx = RequestContext::for_user(ana.clone());
+    /// assert_eq!(ctx.caller.principal, Some(Principal::User { user_id: ana }));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn for_user(user_id: UserId) -> Self {
+        Self::new(Caller::new(
+            Some(Principal::User { user_id }),
+            Scope::local(),
+        ))
+    }
+
+    /// The free-form [`values`](Self::values) parsed as `T`.
+    ///
+    /// Fails with `invalid_input` when they do not match `T`. The message never quotes the
+    /// values (they may hold secrets); the parse error is only its source.
     ///
     /// ```
     /// use krusta_core::runner::RequestContext;
     ///
-    /// let ctx = RequestContext::for_user("ana");
-    /// assert_eq!(ctx.user_id.as_deref(), Some("ana"));
+    /// #[derive(serde::Deserialize)]
+    /// struct Values {
+    ///     plan: String,
+    /// }
+    ///
+    /// let mut ctx = RequestContext::default();
+    /// assert!(ctx.values_as::<Values>().is_err());
+    /// ctx.values.insert("plan".into(), "pro".into());
+    /// assert_eq!(ctx.values_as::<Values>()?.plan, "pro");
+    /// # Ok::<(), krusta_core::Error>(())
     /// ```
-    pub fn for_user(user_id: impl Into<String>) -> Self {
-        Self {
-            user_id: Some(user_id.into()),
-            ..Self::default()
+    pub fn values_as<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_value(Value::Object(self.values.clone())).map_err(|err| {
+            Error::invalid_input("the request context values do not have the expected shape")
+                .with_source(err)
+        })
+    }
+}
+
+/// The stored shape of a [`RequestContext`]. Earlier releases stored `user_id` and
+/// `tenant_id` strings instead of `caller`; a `user_id` alone reads as a user in the local
+/// scope, and a `tenant_id` fails (RFC 0011, "Breaking changes").
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RequestContextRepr {
+    caller: Option<Caller>,
+    values: Map<String, Value>,
+    user_id: Option<String>,
+    tenant_id: Option<String>,
+}
+
+impl TryFrom<RequestContextRepr> for RequestContext {
+    type Error = Error;
+    fn try_from(repr: RequestContextRepr) -> Result<Self> {
+        if repr.tenant_id.is_some() {
+            return Err(Error::invalid_input(
+                "a request context with a tenant from an earlier release needs a migration to a tenant (RFC 0011)",
+            ));
         }
+        let caller = match (repr.caller, repr.user_id) {
+            (Some(caller), None) => caller,
+            (None, Some(user_id)) => Caller::new(
+                Some(Principal::User {
+                    user_id: user_id.try_into()?,
+                }),
+                Scope::local(),
+            ),
+            (None, None) => Caller::default(),
+            (Some(_), Some(_)) => {
+                return Err(Error::invalid_input(
+                    "a request context has either `caller` or the earlier `user_id`, not both",
+                ));
+            }
+        };
+        Ok(Self {
+            caller,
+            values: repr.values,
+            extensions: Extensions::default(),
+        })
+    }
+}
+
+/// A map from a type to one value of that type, for [`RequestContext::extensions`].
+///
+/// Values are kept in an `Arc`, so cloning a context is cheap and clones share them. Two
+/// maps are equal when they hold the same types with the same shared values (clones of
+/// one map are equal; separately inserted equal values are not).
+///
+/// ```
+/// use krusta_core::runner::RequestContext;
+///
+/// #[derive(Debug, PartialEq)]
+/// struct Plan(&'static str);
+///
+/// let mut ctx = RequestContext::default();
+/// ctx.extensions.insert(Plan("pro"));
+/// assert_eq!(ctx.extensions.get::<Plan>(), Some(&Plan("pro")));
+/// assert_eq!(ctx.extensions.get::<String>(), None);
+/// ```
+#[derive(Clone, Default)]
+pub struct Extensions {
+    map: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+}
+
+impl Extensions {
+    /// Stores `value`, returning `true` when it replaced a value of the same type.
+    pub fn insert<T: Any + Send + Sync>(&mut self, value: T) -> bool {
+        self.map
+            .insert(TypeId::of::<T>(), Arc::new(value))
+            .is_some()
+    }
+
+    /// The value of type `T`, if any.
+    #[must_use]
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|value| value.downcast_ref::<T>())
+    }
+
+    /// Removes the value of type `T`; `true` when there was one.
+    pub fn remove<T: Any + Send + Sync>(&mut self) -> bool {
+        self.map.remove(&TypeId::of::<T>()).is_some()
+    }
+
+    /// Number of stored values.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether no value is stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+impl fmt::Debug for Extensions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Extensions")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Extensions {
+    fn eq(&self, other: &Self) -> bool {
+        self.map.len() == other.map.len()
+            && self.map.iter().all(|(id, value)| {
+                other
+                    .map
+                    .get(id)
+                    .is_some_and(|theirs| Arc::ptr_eq(value, theirs))
+            })
     }
 }
 
@@ -83,7 +253,7 @@ pub struct RunInput {
     pub run_id: RunId,
     /// Conversation the run continues, if any.
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread and memory, if any.
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any.
     pub resource_id: Option<ResourceId>,
     /// New messages for this run, usually one user message.
     pub messages: Vec<Message>,
@@ -157,5 +327,51 @@ pub trait AgentRunner: Send + Sync {
             "agent `{}` cannot resume run `{run_id}`",
             self.id()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ana() -> RequestContext {
+        RequestContext::for_user(UserId::try_from("ana").unwrap())
+    }
+
+    #[test]
+    fn contexts_round_trip_with_their_caller() {
+        let mut ctx = ana();
+        ctx.values.insert("plan".into(), "pro".into());
+        let json = serde_json::to_value(&ctx).unwrap();
+        assert_eq!(json["caller"]["principal"]["type"], "user");
+        assert_eq!(serde_json::from_value::<RequestContext>(json).unwrap(), ctx);
+    }
+
+    #[test]
+    fn contexts_of_earlier_releases_keep_their_user() {
+        let earlier = json!({ "user_id": "ana", "values": { "plan": "pro" } });
+        let ctx: RequestContext = serde_json::from_value(earlier).unwrap();
+        assert_eq!(ctx.caller, ana().caller);
+        assert_eq!(ctx.values["plan"], "pro");
+        assert_eq!(
+            serde_json::from_value::<RequestContext>(json!({})).unwrap(),
+            RequestContext::default()
+        );
+    }
+
+    #[test]
+    fn earlier_contexts_with_a_tenant_or_both_shapes_fail() {
+        for bad in [
+            json!({ "user_id": "ana", "tenant_id": "acme" }),
+            json!({ "tenant_id": "acme" }),
+            json!({ "user_id": "ana", "caller": {} }),
+            json!({ "user_id": "" }),
+        ] {
+            assert!(
+                serde_json::from_value::<RequestContext>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

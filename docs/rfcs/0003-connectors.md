@@ -14,16 +14,16 @@ features and code (not config files), and must pass the trait's conformance suit
 
 | Trait | Holds or does | Key rules |
 |---|---|---|
-| `ThreadStore` | threads and messages | `get` returns `Option`; every field, `owner` included, reads back unchanged; `list_threads` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
-| `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict`; provided (default `unsupported`): `transition_run(id, from, to)` replaces atomically only from status `from` and returns whether it did, and `put`/`get`/`delete_queued_run` keep a store-only `QueuedRun` record (request and full `RequestContext`) per run, `delete` idempotent (RFC 0007) |
+| `ThreadStore` | threads and messages | works in one tenant (RFC 0011): `create_thread` in the thread's `tenant_id`, every other method in its `tenant` argument, and nothing crosses tenants, even with the same id; `get` returns `Option`; every field, `owner` and `tenant_id` included, reads back unchanged; `list_threads(tenant, resource, page)` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades; provided (default `unsupported`): `put_resource` and `get_resource(tenant, owner, id)` keep resources keyed by `(tenant, owner key, id)`, an empty owner key for no owner |
+| `RunStore` | runs and checkpoints | works in one tenant like `ThreadStore`: `put_run` in the run's `tenant_id`, every other method in its `tenant` argument, checkpoints numbered per tenant and run; `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict`; provided (default `unsupported`): `transition_run(tenant, id, from, to)` replaces atomically only from status `from` and returns whether it did, and `put`/`get`/`delete_queued_run(tenant, id, ..)` keep a store-only `QueuedRun` record (request and full `RequestContext`) per run, `delete` idempotent (RFC 0007); a `to` run or record whose tenant is not the `tenant` argument is `internal`, and nothing changes |
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
-| `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers |
-| `VectorStore` | embeddings | `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |
-| `BlobStore` | files | keys are `/` paths; `list` by prefix in key order |
-| `Queue` | background jobs | at-least-once; leases with visibility timeout; handlers must be idempotent |
+| `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers; `TenantCache` prefixes every key with the tenant (`tenant/key`, RFC 0011) |
+| `VectorStore` | embeddings | every method takes the tenant first, and an index name is unique per tenant (RFC 0011); `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |
+| `BlobStore` | files | every method takes the tenant first, and a key is unique per tenant (`BlobMeta::key` is returned without it); keys are `/` paths; `list` by prefix in key order |
+| `Queue` | background jobs | at-least-once; leases with visibility timeout, matched on job id, token and queue; handlers must be idempotent; `TenantQueue` prefixes every queue name with the tenant and returns jobs with the name as given |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
-| `TraceExporter` | sending spans | batches, never blocks agents |
+| `TraceExporter` | sending spans | one batch per run, bounded time, no endless retries |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
 trait is normative.
@@ -56,8 +56,53 @@ async fn postgres_store_conforms() {
 
 Phase 0 ships suites for `Store` and `Cache`, checked against the memory backends. Suites
 for the other traits arrive with their first real backend.
+The `Store` suite includes `tenant_isolation_checks`: the same thread and run ids written
+into two tenants never cross, and a write whose record carries another tenant than its
+`tenant` argument is `internal`. A backend that cannot keep the tenant yet answers writes
+in any tenant but `default` with `unsupported` (`krusta_core::connector::ensure_local_tenant`)
+and reads there as empty; the checks then pass without checking more (RFC 0011, order of
+work, step 4).
 `krusta_testkit::model` and `krusta_testkit::embedding` check `ModelProvider` and
 `EmbeddingModel`; `krusta-model-rig` runs them over a faked HTTP transport.
+`krusta_testkit::trace` checks `TraceExporter` (an exporter is write-only, so the suite
+checks what every exporter must accept: empty batches, every span kind and status, one
+trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
+collector and checks the requests it received itself, and `krusta-server` runs it against
+its in-memory `MemoryTraces`.
+
+### OTLP exporter (`krusta-otlp`)
+
+`krusta-otlp` (feature `otlp` of `krusta`) implements `TraceExporter` over OTLP/HTTP with
+JSON bodies, so any OpenTelemetry Collector or OTLP backend receives Krusta's spans:
+
+- **Encoding.** One `ExportTraceServiceRequest` per `export` call, every span under one
+  resource (`service.name`, user resource attributes, `telemetry.sdk.*`) and one scope
+  (`krusta`). Ids are hex strings and timestamps decimal strings, as the OTLP/JSON mapping
+  asks. `SpanKind::Model` becomes `CLIENT` (a call to a remote provider, as in the GenAI
+  semantic conventions); every other kind is `INTERNAL`. Attributes keep their JSON type
+  (`stringValue`, `boolValue`, `intValue`, `doubleValue`, `arrayValue`, `kvlistValue`);
+  `null` has no OTLP value and is left out.
+- **Configuration.** A builder (endpoint, headers, timeout, connect timeout, service name,
+  resource attributes; `build()` returns `invalid_input` for invalid settings) or the
+  standard variables `OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT`, `_HEADERS`, `_TIMEOUT`,
+  `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. A `_PROTOCOL` other than `http/json`
+  or a `_COMPRESSION` other than `none` is `unsupported`, never silently ignored.
+- **Limits.** Request timeout 10 s and connect timeout 2 s by default; at most 64 KiB of
+  the response body is read, then discarded; redirects are not followed. Header values are
+  marked sensitive and never appear in `Debug` output or errors.
+- **Deliberate differences from the OpenTelemetry specification.** No retries: the agent
+  awaits the export at the end of each run (RFC 0004), so retrying with backoff would delay
+  runs while the collector is down; a background batching exporter that retries can wrap
+  this one. An invalid variable is an error instead of being warned about and ignored, and
+  a timeout of `0` is rejected instead of meaning "no limit" (rules 30 and 32).
+- **No new dependency.** It uses `reqwest` (already in the workspace) and serde; the
+  `opentelemetry` crates would add a second span model and an SDK pipeline for what is one
+  JSON request.
+
+Open: a 2xx response with `partialSuccess.rejectedSpans` counts as success today;
+protobuf and gRPC transports, gzip, TLS client certificates
+(`OTEL_EXPORTER_OTLP_CERTIFICATE` and friends) and vendor presets can be added to the
+builder without changing the trait.
 
 ## Open questions
 

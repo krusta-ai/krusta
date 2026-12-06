@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use krusta_cloudflare::{CloudflareClient, D1Store};
 use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{AgentId, ResourceId, RunId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -226,9 +226,16 @@ async fn racing_checkpoint_writers_get_one_conflict() {
         state: json!({ "seq": seq }),
         created_at: Timestamp::now(),
     };
-    store.put_checkpoint(&checkpoint(0)).await.unwrap();
+    store
+        .put_checkpoint(&TenantId::local(), &checkpoint(0))
+        .await
+        .unwrap();
     let (first, second) = (checkpoint(1), checkpoint(1));
-    let (a, b) = tokio::join!(store.put_checkpoint(&first), store.put_checkpoint(&second));
+    let local = TenantId::local();
+    let (a, b) = tokio::join!(
+        store.put_checkpoint(&local, &first),
+        store.put_checkpoint(&local, &second)
+    );
     let codes: Vec<_> = [a, b]
         .iter()
         .map(|r| r.as_ref().err().map(krusta_core::Error::code))
@@ -238,7 +245,10 @@ async fn racing_checkpoint_writers_get_one_conflict() {
         codes.contains(&Some(ErrorCode::Conflict)),
         "one loses: {codes:?}"
     );
-    let err = store.put_checkpoint(&checkpoint(5)).await.unwrap_err();
+    let err = store
+        .put_checkpoint(&TenantId::local(), &checkpoint(5))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict, "gaps are conflicts");
 }
 
@@ -249,10 +259,16 @@ async fn queued_runs_and_conditional_writes_are_supported() {
     let (fake, addr) = start_fake().await;
     let store = fresh_store(&fake, addr, "queued").await;
     assert_eq!(
-        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        store
+            .get_queued_run(&TenantId::local(), &RunId::generate())
+            .await
+            .unwrap(),
         None
     );
-    store.delete_queued_run(&RunId::generate()).await.unwrap();
+    store
+        .delete_queued_run(&TenantId::local(), &RunId::generate())
+        .await
+        .unwrap();
 
     let pending = Run::for_agent(AgentId::try_from("support").unwrap());
     store.put_run(&pending).await.unwrap();
@@ -261,14 +277,21 @@ async fn queued_runs_and_conditional_writes_are_supported() {
     let mut cancelled = pending.clone();
     cancelled.transition(RunStatus::Cancelled).unwrap();
     // Two writers race from `pending`: exactly one wins.
+    let local = TenantId::local();
     let (a, b) = tokio::join!(
-        store.transition_run(&pending.id, RunStatus::Pending, &running),
-        store.transition_run(&pending.id, RunStatus::Pending, &cancelled),
+        store.transition_run(&local, &pending.id, RunStatus::Pending, &running),
+        store.transition_run(&local, &pending.id, RunStatus::Pending, &cancelled),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     assert!(a != b, "exactly one transition wins: {a} {b}");
     let winner = if a { running } else { cancelled };
-    assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(winner));
+    assert_eq!(
+        store
+            .get_run(&TenantId::local(), &pending.id)
+            .await
+            .unwrap(),
+        Some(winner)
+    );
 }
 
 #[tokio::test]
@@ -282,7 +305,10 @@ async fn corrupt_queued_runs_are_backend_errors() {
             [id.to_string()],
         )
         .unwrap();
-    let err = store.get_queued_run(&id).await.unwrap_err();
+    let err = store
+        .get_queued_run(&TenantId::local(), &id)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some(), "{err:?}");
 }
@@ -295,15 +321,24 @@ async fn appends_keep_order_and_survive_many_messages() {
     store.create_thread(&thread).await.unwrap();
     // More messages than D1's 100 bound parameters per statement: one JSON param.
     let sent: Vec<Message> = (0..250).map(|i| Message::user(format!("m{i}"))).collect();
-    store.append_messages(&thread.id, &sent).await.unwrap();
-    store.append_messages(&thread.id, &[]).await.unwrap();
+    store
+        .append_messages(&TenantId::local(), &thread.id, &sent)
+        .await
+        .unwrap();
+    store
+        .append_messages(&TenantId::local(), &thread.id, &[])
+        .await
+        .unwrap();
     let page = store
-        .list_messages(&thread.id, &PageRequest::first(1000))
+        .list_messages(&TenantId::local(), &thread.id, &PageRequest::first(1000))
         .await
         .unwrap();
     assert_eq!(page.items, sent);
     let missing = krusta_core::id::ThreadId::try_from("missing").unwrap();
-    let err = store.append_messages(&missing, &[]).await.unwrap_err();
+    let err = store
+        .append_messages(&TenantId::local(), &missing, &[])
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
 }
 
@@ -327,7 +362,10 @@ async fn thread_pages_with_equal_timestamps_walk_every_thread_once() {
     let mut seen = Vec::new();
     let mut page = PageRequest::first(2);
     loop {
-        let result = store.list_threads(&resource, &page).await.unwrap();
+        let result = store
+            .list_threads(&TenantId::local(), &resource, &page)
+            .await
+            .unwrap();
         seen.extend(result.items);
         match result.next_cursor {
             Some(cursor) => page.cursor = Some(cursor),
@@ -351,7 +389,10 @@ async fn http_errors_map_to_error_codes() {
 
     // Not migrated: SQL errors are backend errors, not invalid input.
     let unmigrated = D1Store::new(client(addr, TOKEN), "db").unwrap();
-    let err = unmigrated.get_run(&RunId::generate()).await.unwrap_err();
+    let err = unmigrated
+        .get_run(&TenantId::local(), &RunId::generate())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 
     // Nothing listens on port 9 of localhost: network errors are backend errors.

@@ -33,7 +33,7 @@
 //!     let store = RedisStore::new(manager).with_prefix("my_app:");
 //!     let thread = Thread::new(ResourceId::try_from("user_1")?);
 //!     store.create_thread(&thread).await?;
-//!     assert_eq!(store.get_thread(&thread.id).await?, Some(thread));
+//!     assert_eq!(store.get_thread(&thread.tenant_id, &thread.id).await?, Some(thread));
 //!     Ok(())
 //! }
 //! ```

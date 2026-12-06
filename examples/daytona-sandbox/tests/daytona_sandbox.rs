@@ -6,8 +6,8 @@
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use krusta::connector::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
@@ -15,8 +15,9 @@ use krusta::id::SandboxId;
 use krusta::prelude::*;
 use krusta::sandbox::{Lifecycle, Workspace};
 use krusta::serde_json::{Value, json};
+use krusta::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_example_common::{Scripted, tool_results};
-use krusta_example_daytona_sandbox::{coder, run_task, workspace};
+use krusta_example_daytona_sandbox::{Approver, coder, run_task, workspace};
 
 /// Creates [`Local`] sandboxes and counts how many were created and are alive.
 #[derive(Default)]
@@ -93,6 +94,37 @@ impl Sandbox for Local {
     }
 }
 
+/// Gives the same decision every time and records what it was asked.
+struct Fixed {
+    response: ToolApprovalResponse,
+    asked: Mutex<Vec<ToolApprovalRequest>>,
+}
+
+impl Fixed {
+    fn new(response: ToolApprovalResponse) -> Arc<Self> {
+        Arc::new(Self {
+            response,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<ToolApprovalRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Approver for Fixed {
+    async fn decide(&self, request: &ToolApprovalRequest) -> Result<ToolApprovalResponse> {
+        self.asked.lock().unwrap().push(request.clone());
+        Ok(self.response.clone())
+    }
+}
+
+fn approve() -> Arc<Fixed> {
+    Fixed::new(ToolApprovalResponse::approve_all())
+}
+
 /// A fresh directory under the system temp dir, removed on drop.
 struct TempDir(PathBuf);
 
@@ -156,7 +188,7 @@ async fn the_agent_writes_and_runs_code_then_the_sandbox_is_destroyed() {
     ]);
     let agent = coder(model.clone(), &workspace).unwrap();
 
-    let output = run_task(&agent, &workspace, "Sum the primes below 10")
+    let output = run_task(&agent, &workspace, approve(), "Sum the primes below 10")
         .await
         .unwrap();
 
@@ -200,7 +232,9 @@ async fn the_sandbox_is_destroyed_when_the_run_fails() {
     .unwrap()]);
     let agent = coder(model, &workspace).unwrap();
 
-    let error = run_task(&agent, &workspace, "Say hi").await.unwrap_err();
+    let error = run_task(&agent, &workspace, approve(), "Say hi")
+        .await
+        .unwrap_err();
 
     assert_eq!(error.code(), ErrorCode::Internal);
     assert_eq!(provider.alive.load(Ordering::SeqCst), 0);
@@ -222,7 +256,7 @@ async fn the_sandbox_is_destroyed_when_the_caller_stops_waiting() {
     let agent = coder(model, &workspace).unwrap();
 
     // Give up while the code is still running: the `run_task` future is dropped.
-    let task = run_task(&agent, &workspace, "Wait a bit");
+    let task = run_task(&agent, &workspace, approve(), "Wait a bit");
     let timed_out = tokio::time::timeout(Duration::from_millis(100), task).await;
     assert!(timed_out.is_err());
 
@@ -249,7 +283,7 @@ async fn the_file_tools_stay_inside_the_workspace() {
     ]);
     let agent = coder(model, &workspace).unwrap();
 
-    let output = run_task(&agent, &workspace, "Read /etc/passwd")
+    let output = run_task(&agent, &workspace, approve(), "Read /etc/passwd")
         .await
         .unwrap();
 
@@ -263,6 +297,108 @@ async fn the_file_tools_stay_inside_the_workspace() {
         !result.contains("root:"),
         "no content of /etc/passwd came back"
     );
+}
+
+#[tokio::test]
+async fn code_runs_only_after_approval() {
+    let root = TempDir::new("approved");
+    let provider = Arc::new(LocalProvider::default());
+    let workspace = local_workspace(Arc::clone(&provider), &root);
+    let code = "echo ran > ran.txt";
+    let model = Scripted::new([
+        Scripted::call("execute_code", json!({"language": "shell", "code": code})).unwrap(),
+        Scripted::answer("Done."),
+    ]);
+    let agent = coder(model, &workspace).unwrap();
+    let approver = approve();
+
+    let output = run_task(&agent, &workspace, approver.clone(), "Write a file")
+        .await
+        .unwrap();
+
+    assert_eq!(output.text, "Done.");
+    // The approver saw exactly the code that ran.
+    let asked = approver.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].calls[0].name.as_str(), "execute_code");
+    assert_eq!(asked[0].calls[0].arguments["code"], code);
+    assert!(root.0.join("ran.txt").exists());
+    assert_eq!(provider.alive.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn declined_code_does_not_run_and_the_model_is_told() {
+    let root = TempDir::new("declined");
+    let provider = Arc::new(LocalProvider::default());
+    let workspace = local_workspace(Arc::clone(&provider), &root);
+    let model = Scripted::new([
+        Scripted::call(
+            "execute_code",
+            json!({"language": "shell", "code": "echo ran > ran.txt"}),
+        )
+        .unwrap(),
+        Scripted::answer("I did not run it."),
+    ]);
+    let agent = coder(model.clone(), &workspace).unwrap();
+    let approver = Fixed::new(ToolApprovalResponse::decline_all(Some(
+        "not today".to_owned(),
+    )));
+
+    let output = run_task(&agent, &workspace, approver, "Write a file")
+        .await
+        .unwrap();
+
+    assert_eq!(output.text, "I did not run it.");
+    assert!(!root.0.join("ran.txt").exists(), "declined code never ran");
+    let results = tool_results(&output);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1);
+    assert!(
+        results[0].0.to_string().contains("not today"),
+        "{:?}",
+        results[0]
+    );
+    // Nothing ran, so no sandbox was created.
+    assert_eq!(provider.created.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_file_tools_need_no_approval() {
+    let root = TempDir::new("files");
+    let provider = Arc::new(LocalProvider::default());
+    let workspace = local_workspace(provider, &root);
+    let model = Scripted::new([
+        Scripted::call("write_file", json!({"path": "a.txt", "content": "a"})).unwrap(),
+        Scripted::answer("Written."),
+    ]);
+    let agent = coder(model, &workspace).unwrap();
+    let approver = approve();
+
+    run_task(&agent, &workspace, approver.clone(), "Write a.txt")
+        .await
+        .unwrap();
+
+    assert_eq!(approver.asked(), []);
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_asking_stops_at_max_steps() {
+    let root = TempDir::new("rounds");
+    let provider = Arc::new(LocalProvider::default());
+    let workspace = local_workspace(provider, &root);
+    let ask =
+        || Scripted::call("execute_code", json!({"language": "shell", "code": "true"})).unwrap();
+    let model = Scripted::new((0..20).map(|_| ask()));
+    let agent = coder(model, &workspace).unwrap();
+    let approver = Fixed::new(ToolApprovalResponse::decline_all(None));
+
+    let output = run_task(&agent, &workspace, approver.clone(), "Loop")
+        .await
+        .unwrap();
+
+    // Model calls before and after each resume count toward `max_steps` (10).
+    assert_eq!(output.stop, krusta::agent::StopReason::MaxSteps);
+    assert_eq!(approver.asked().len(), 10);
 }
 
 #[test]

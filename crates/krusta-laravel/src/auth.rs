@@ -82,10 +82,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_extension_is_the_caller() {
-        let caller = LaravelCaller::new(RequestContext::for_user("user:5"));
+        let caller = LaravelCaller::new(RequestContext::for_user(
+            "user:5".try_into().expect("a valid id"),
+        ));
         let context = LaravelAuth.authenticate_parts(&parts(Some(caller))).await;
         assert_eq!(
-            context.ok().and_then(|c| c.user_id).as_deref(),
+            context
+                .ok()
+                .and_then(|c| c.caller.principal)
+                .and_then(|p| p.user_id().map(ToString::to_string))
+                .as_deref(),
             Some("user:5")
         );
     }

@@ -2,8 +2,10 @@
 //!
 //! Skipped unless `KRUSTA_TEST_S3_ENDPOINT` is set. Also reads
 //! `KRUSTA_TEST_S3_ACCESS_KEY_ID`, `KRUSTA_TEST_S3_SECRET_ACCESS_KEY`, and optionally
-//! `KRUSTA_TEST_S3_BUCKET` (default `krusta-test`, created if missing) and
-//! `KRUSTA_TEST_S3_REGION` (default `auto`, as for R2). For example, with `MinIO`:
+//! `KRUSTA_TEST_S3_BUCKET` and `KRUSTA_TEST_S3_REGION` (default `auto`, as for R2). A
+//! bucket named in `KRUSTA_TEST_S3_BUCKET` must exist already, so the credentials only need
+//! object rights on it (an R2 token scoped to one bucket cannot create buckets); without
+//! it the tests use `krusta-test` and create it if missing. For example, with `MinIO`:
 //!
 //! ```sh
 //! docker run -d --name kminio -p 9100:9000 \
@@ -18,6 +20,7 @@
 use krusta_cloudflare::{MAX_RESPONSE_BYTES, R2BlobStore, R2Credentials};
 use krusta_core::ErrorCode;
 use krusta_core::connector::BlobStore;
+use krusta_core::id::TenantId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn var(name: &str) -> Option<String> {
@@ -36,11 +39,15 @@ async fn store() -> Option<R2BlobStore> {
         var("KRUSTA_TEST_S3_SECRET_ACCESS_KEY").unwrap_or_default(),
     )
     .unwrap();
-    let bucket = var("KRUSTA_TEST_S3_BUCKET").unwrap_or_else(|| "krusta-test".into());
+    let named = var("KRUSTA_TEST_S3_BUCKET");
+    let create = named.is_none();
+    let bucket = named.unwrap_or_else(|| "krusta-test".into());
     let region = var("KRUSTA_TEST_S3_REGION").unwrap_or_else(|| "auto".into());
     let store = R2BlobStore::with_endpoint(&endpoint, credentials, bucket, region).unwrap();
-    store.ensure_bucket().await.unwrap();
-    store.ensure_bucket().await.unwrap(); // idempotent
+    if create {
+        store.ensure_bucket().await.unwrap();
+        store.ensure_bucket().await.unwrap(); // idempotent
+    }
     Some(store)
 }
 
@@ -56,35 +63,51 @@ async fn keys_with_special_characters_round_trip() {
     let root = krusta_testkit::blob::folder("special");
     let key = format!("{root}a b/ü+%&=?#~.txt");
     store
-        .put(&key, b"x".to_vec(), Some("text/plain"))
+        .put(&TenantId::local(), &key, b"x".to_vec(), Some("text/plain"))
         .await
         .unwrap();
-    let blob = store.get(&key).await.unwrap().unwrap();
+    let blob = store.get(&TenantId::local(), &key).await.unwrap().unwrap();
     assert_eq!(blob.meta.key, key);
     let page = store
-        .list(&root, &krusta_core::page::PageRequest::first(10))
+        .list(
+            &TenantId::local(),
+            &root,
+            &krusta_core::page::PageRequest::first(10),
+        )
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].key, key);
     assert_eq!(page.items[0].size, 1);
-    store.delete(&key).await.unwrap();
+    store.delete(&TenantId::local(), &key).await.unwrap();
 }
 
+/// A wrong secret (signature mismatch) and an unknown key id are both `unauthorized`.
 #[tokio::test]
 async fn wrong_credentials_are_unauthorized() {
     let Some(endpoint) = var("KRUSTA_TEST_S3_ENDPOINT") else {
         return;
     };
-    let store = R2BlobStore::with_endpoint(
-        &endpoint,
-        R2Credentials::new("wrong", "wrong-secret").unwrap(),
-        "krusta-test",
-        "auto",
-    )
-    .unwrap();
-    let err = store.get("anything").await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Unauthorized);
+    let bucket = var("KRUSTA_TEST_S3_BUCKET").unwrap_or_else(|| "krusta-test".into());
+    let region = var("KRUSTA_TEST_S3_REGION").unwrap_or_else(|| "auto".into());
+    // Shaped like real R2 keys (32 and 64 hex digits): R2 answers a malformed key id with
+    // `400 InvalidArgument` before it checks the signature.
+    let unknown_id = "0".repeat(32);
+    let wrong_secret = "0".repeat(64);
+    // Without a configured key id the first case repeats the second; the other live tests
+    // fail in that setup anyway.
+    let real_id = var("KRUSTA_TEST_S3_ACCESS_KEY_ID").unwrap_or_else(|| unknown_id.clone());
+    for (case, id) in [("wrong secret", real_id), ("unknown key id", unknown_id)] {
+        let store = R2BlobStore::with_endpoint(
+            &endpoint,
+            R2Credentials::new(id, wrong_secret.clone()).unwrap(),
+            bucket.clone(),
+            region.clone(),
+        )
+        .unwrap();
+        let err = store.get(&TenantId::local(), "anything").await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unauthorized, "{case}: {err}");
+    }
 }
 
 /// Runs without an S3 service: a listener that accepts connections and never answers.
@@ -103,10 +126,13 @@ async fn stalled_requests_fail_with_timeout() {
         .unwrap()
         .with_request_timeout(std::time::Duration::from_millis(200))
         .unwrap();
-    let err = tokio::time::timeout(std::time::Duration::from_secs(5), store.get("k"))
-        .await
-        .expect("the store's own timeout fires first")
-        .unwrap_err();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.get(&TenantId::local(), "k"),
+    )
+    .await
+    .expect("the store's own timeout fires first")
+    .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Timeout);
 
     let zero = store.with_request_timeout(std::time::Duration::ZERO);
@@ -160,7 +186,7 @@ async fn oversized_listings_fail_with_backend() {
         MAX_RESPONSE_BYTES + 1
     );
     let store = offline_store(&answering_server(announced, 0).await);
-    let err = store.list("", &page).await.unwrap_err();
+    let err = store.list(&TenantId::local(), "", &page).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend, "{err}");
     assert!(err.to_string().contains("larger than"), "{err}");
 
@@ -169,7 +195,7 @@ async fn oversized_listings_fail_with_backend() {
     );
     let chunks = MAX_RESPONSE_BYTES / (1024 * 1024) + 1;
     let store = offline_store(&answering_server(chunked, chunks).await);
-    let err = store.list("", &page).await.unwrap_err();
+    let err = store.list(&TenantId::local(), "", &page).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend, "{err}");
     assert!(err.to_string().contains("larger than"), "{err}");
 }
@@ -180,6 +206,28 @@ async fn oversized_listings_fail_with_backend() {
 async fn huge_error_bodies_keep_the_status_error() {
     let head = String::from("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n");
     let store = offline_store(&answering_server(head, 40).await);
-    let err = store.get("k").await.unwrap_err();
+    let err = store.get(&TenantId::local(), "k").await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unauthorized, "{err}");
+}
+
+/// Runs without an S3 service: R2 keeps the `default` tenant only for now, so another
+/// tenant is refused or reads as empty before any request (port 1 refuses connections).
+#[tokio::test]
+async fn another_tenant_fails_closed_without_a_request() {
+    let credentials = R2Credentials::new("key-id", "secret").unwrap();
+    let store = R2BlobStore::with_endpoint("http://127.0.0.1:1", credentials, "b", "auto").unwrap();
+    let acme = TenantId::try_from("acme").unwrap();
+    let put = store
+        .put(&acme, "k", b"x".to_vec(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(put.code(), ErrorCode::Unsupported);
+    let deleted = store.delete(&acme, "k").await.unwrap_err();
+    assert_eq!(deleted.code(), ErrorCode::Unsupported);
+    assert_eq!(store.get(&acme, "k").await.unwrap(), None);
+    let page = store
+        .list(&acme, "", &krusta_core::page::PageRequest::first(10))
+        .await
+        .unwrap();
+    assert!(page.items.is_empty(), "list in acme: {page:?}");
 }

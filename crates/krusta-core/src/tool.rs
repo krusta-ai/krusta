@@ -18,11 +18,35 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::sync::Arc;
+
+use crate::cancel::CancellationToken;
 use crate::error::{Error, Result};
-use crate::id::{ResourceId, RunId, ThreadId, ToolCallId, ToolName};
+use crate::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, ToolCallId, ToolName};
+use crate::runner::RequestContext;
 
 /// What the model is told about a tool.
+///
+/// Built with [`ToolSpec::new`] and the `with_*` methods; new fields are added over time,
+/// so it cannot be built with a struct literal outside this crate.
+///
+/// ```
+/// use krusta_core::id::ToolName;
+/// use krusta_core::tool::{ToolEffect, ToolSpec};
+/// use serde_json::json;
+///
+/// let spec = ToolSpec::new(
+///     ToolName::try_from("search")?,
+///     "Searches the catalog.",
+///     json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+/// )
+/// .with_effect(ToolEffect::ReadOnly);
+/// assert_eq!(spec.effect, ToolEffect::ReadOnly);
+/// assert!(!spec.requires_approval);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ToolSpec {
     /// Name the model uses to call the tool.
     pub name: ToolName,
@@ -38,6 +62,184 @@ pub struct ToolSpec {
     /// [`ToolApprovalResponse`]. Model providers ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_approval: bool,
+    /// Whether a call may run again with the same arguments, for example when a run
+    /// resumes after a crash. Default [`ToolEffect::NonIdempotent`], left out of the JSON.
+    /// Model providers ignore it.
+    #[serde(default, skip_serializing_if = "ToolEffect::is_non_idempotent")]
+    pub effect: ToolEffect,
+}
+
+impl ToolSpec {
+    /// A spec with no output schema, no approval and the default effect
+    /// ([`ToolEffect::NonIdempotent`]).
+    #[must_use]
+    pub fn new(name: ToolName, description: impl Into<String>, input_schema: Value) -> Self {
+        Self {
+            name,
+            description: description.into(),
+            input_schema,
+            output_schema: None,
+            requires_approval: false,
+            effect: ToolEffect::default(),
+        }
+    }
+
+    /// Sets the JSON Schema of the output.
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: Value) -> Self {
+        self.output_schema = Some(output_schema);
+        self
+    }
+
+    /// Sets whether a person must approve each call.
+    #[must_use]
+    pub fn with_requires_approval(mut self, requires_approval: bool) -> Self {
+        self.requires_approval = requires_approval;
+        self
+    }
+
+    /// Sets whether a call may run again with the same arguments.
+    #[must_use]
+    pub fn with_effect(mut self, effect: ToolEffect) -> Self {
+        self.effect = effect;
+        self
+    }
+}
+
+/// Whether a tool call may run again with the same arguments. Declared in
+/// [`ToolSpec::effect`].
+///
+/// When a run resumes after its worker stopped in the middle of a call, the engine runs a
+/// `read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`
+/// call happened instead of repeating it (RFC 0012). Effects are declared now and acted
+/// on once runs resume from their journal (Phase 4). Declare the weakest effect that is
+/// true: a wrong `read_only` can repeat a payment.
+///
+/// It answers a different question than approval: approval decides whether a call may
+/// run at all; the effect decides whether it may run twice. Posting a comment needs no
+/// approval and is `non_idempotent`; a search is `read_only`.
+///
+/// ```
+/// use krusta_core::tool::ToolEffect;
+///
+/// let effect: ToolEffect = serde_json::from_str("\"read_only\"")?;
+/// assert_eq!(effect, ToolEffect::ReadOnly);
+/// // A value written by a newer version is treated as `non_idempotent`.
+/// let newer: ToolEffect = serde_json::from_str("\"reversible\"")?;
+/// assert!(newer.is_non_idempotent());
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolEffect {
+    /// Reads only. Safe to run any number of times.
+    ReadOnly,
+    /// Changes something, and running it again with the same effect key (a key per call
+    /// that the engine gives the tool, RFC 0012) changes nothing more: the tool passes the
+    /// key to an API that deduplicates, or checks it itself.
+    Idempotent,
+    /// Changes something, and running it again may change it again. The default.
+    #[default]
+    NonIdempotent,
+    /// An effect this version does not know, written by a newer one. Treated as
+    /// `non_idempotent`.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ToolEffect {
+    /// Whether the effect counts as [`NonIdempotent`](Self::NonIdempotent): it is that
+    /// variant or one this version does not know.
+    #[must_use]
+    pub const fn is_non_idempotent(&self) -> bool {
+        matches!(self, Self::NonIdempotent | Self::Unknown)
+    }
+}
+
+/// A stable, opaque key for one effect of a run: the same on every attempt of one tool
+/// call, different for every other call. Give it to an API that accepts an idempotency
+/// key, so a call that runs again after a crash changes nothing more (RFC 0012).
+///
+/// It is `ek_` and the hex SHA-256 of a fixed tag (`krusta/effect_key/v1` and a NUL byte),
+/// then the tenant id and the run id, each after its length as a big-endian `u64`, then
+/// the journal position as a big-endian `u64`, so it reveals none of them. It has no parser: only
+/// [`EffectKey::new`] builds one.
+///
+/// ```
+/// use krusta_core::id::{RunId, TenantId};
+/// use krusta_core::tool::EffectKey;
+///
+/// let run = RunId::generate();
+/// let key = EffectKey::new(&TenantId::local(), &run, 4);
+/// assert_eq!(key, EffectKey::new(&TenantId::local(), &run, 4));
+/// assert_ne!(key, EffectKey::new(&TenantId::local(), &run, 5));
+/// assert!(key.as_str().starts_with("ek_"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EffectKey(String);
+
+impl EffectKey {
+    /// The key of the effect at position `seq` of `run` in `tenant`'s journal.
+    #[must_use]
+    pub fn new(tenant: &TenantId, run: &RunId, seq: u64) -> Self {
+        const TAG: &[u8] = b"krusta/effect_key/v1\0";
+        let mut bytes =
+            Vec::with_capacity(TAG.len() + 16 + tenant.as_str().len() + run.as_str().len() + 8);
+        bytes.extend_from_slice(TAG);
+        for part in [tenant.as_str(), run.as_str()] {
+            // Ids are at most 128 bytes, so the length always fits.
+            let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(part.as_bytes());
+        }
+        bytes.extend_from_slice(&seq.to_be_bytes());
+        Self(format!("ek_{}", crate::journal::sha256_hex(&bytes)))
+    }
+
+    /// The key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for EffectKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A person's answer about a `non_idempotent` tool call whose worker stopped before it
+/// recorded an outcome ([`RunPause::UncertainEffect`](crate::run::RunPause)): did the
+/// effect happen? Needs the same permission as approving a tool call, and is written to
+/// the audit log.
+///
+/// ```
+/// use krusta_core::tool::UncertainEffectResolution;
+/// use serde_json::json;
+///
+/// let answer: UncertainEffectResolution =
+///     serde_json::from_value(json!({"type": "happened", "output": {"refund_id": "r_1"}}))?;
+/// assert!(matches!(answer, UncertainEffectResolution::Happened { .. }));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UncertainEffectResolution {
+    /// It happened: the call is recorded as completed with this output, which the model
+    /// sees.
+    Happened {
+        /// The call's result, as the tool would have returned it.
+        output: Value,
+    },
+    /// It did not happen: the call runs again with the same effect key.
+    NotHappened,
+    /// Fail the run with `tool`.
+    FailRun,
+    /// An answer added by a newer version. Rejected with `invalid_input`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Information about the call, passed to every tool.
@@ -50,19 +252,65 @@ pub struct ToolContext {
     pub call_id: ToolCallId,
     /// Thread of the run, if any.
     pub thread_id: Option<ThreadId>,
-    /// Owner of the thread, if any. Use it for authorization inside the tool.
+    /// Resource of the thread (whose memory the conversation feeds), if any. A resource id
+    /// is scoped by its owner, so data a tool keeps per resource is keyed by the owner in
+    /// [`request`](Self::request) and the resource together. Authorize with `request`.
     pub resource_id: Option<ResourceId>,
+    /// Agent that runs the tool, when an agent runs it.
+    pub agent_id: Option<AgentId>,
+    /// The caller's context (user, tenant, values, typed extensions), shared by every call
+    /// of the run. Use it for authorization and per-tenant behaviour.
+    pub request: Arc<RequestContext>,
+    /// Cancelled when the run's state is dropped: when it completes (also on success),
+    /// fails, is cancelled or its stream is dropped, or when a run suspended for approval is
+    /// discarded or found expired. A tool that starts work outside its own future (a
+    /// spawned task, a remote job) stops it when this fires; work meant to outlive the run
+    /// must not wait on it.
+    pub cancellation: CancellationToken,
 }
 
 impl ToolContext {
-    /// A context for `call_id` inside `run_id`, without thread or resource.
+    /// A context for `call_id` inside `run_id`, without thread, resource, agent or caller,
+    /// and with a token that is never cancelled.
     pub fn new(run_id: RunId, call_id: ToolCallId) -> Self {
         Self {
             run_id,
             call_id,
             thread_id: None,
             resource_id: None,
+            agent_id: None,
+            request: Arc::default(),
+            cancellation: CancellationToken::new(),
         }
+    }
+
+    /// The caller's free-form [`values`](RequestContext::values) parsed as `T`, for tools
+    /// that need application values (`{"plan": "pro"}`) with a known shape.
+    ///
+    /// Fails with `invalid_input` when they do not match `T`; returned from the tool, the
+    /// model receives that error. Its message never quotes the values (they may hold
+    /// secrets the model must not see); the parse error is only its source.
+    ///
+    /// ```
+    /// use krusta_core::id::{RunId, ToolCallId};
+    /// use krusta_core::runner::RequestContext;
+    /// use krusta_core::tool::ToolContext;
+    /// use serde_json::json;
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Values {
+    ///     plan: String,
+    /// }
+    ///
+    /// let mut request = RequestContext::default();
+    /// request.values.insert("plan".into(), json!("pro"));
+    /// let mut ctx = ToolContext::new(RunId::generate(), ToolCallId::generate());
+    /// ctx.request = request.into();
+    /// assert_eq!(ctx.values_as::<Values>()?.plan, "pro");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn values_as<T: DeserializeOwned>(&self) -> Result<T> {
+        self.request.values_as()
     }
 }
 
@@ -133,6 +381,10 @@ pub trait TypedTool: Send + Sync {
     /// Default `false`.
     const REQUIRES_APPROVAL: bool = false;
 
+    /// Whether a call may run again with the same arguments (see [`ToolEffect`]).
+    /// Default [`ToolEffect::NonIdempotent`].
+    const EFFECT: ToolEffect = ToolEffect::NonIdempotent;
+
     /// Runs the tool.
     async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
 }
@@ -140,13 +392,14 @@ pub trait TypedTool: Send + Sync {
 #[async_trait]
 impl<T: TypedTool> Tool for T {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: T::NAME,
-            description: T::DESCRIPTION.to_owned(),
-            input_schema: schemars::schema_for!(T::Input).to_value(),
-            output_schema: Some(schemars::schema_for!(T::Output).to_value()),
-            requires_approval: T::REQUIRES_APPROVAL,
-        }
+        ToolSpec::new(
+            T::NAME,
+            T::DESCRIPTION,
+            schemars::schema_for!(T::Input).to_value(),
+        )
+        .with_output_schema(schemars::schema_for!(T::Output).to_value())
+        .with_requires_approval(T::REQUIRES_APPROVAL)
+        .with_effect(T::EFFECT)
     }
 
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value> {
@@ -186,6 +439,10 @@ pub struct PendingToolCall {
     pub name: ToolName,
     /// Arguments the model sent.
     pub arguments: Value,
+    /// Why approval is needed, from the [`ToolDecision::Ask`](crate::policy::ToolDecision)
+    /// of a policy, shown to the approver. `None` when the tool simply requires approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The resume payload that approves or declines the calls of a [`ToolApprovalRequest`].
@@ -261,6 +518,15 @@ pub struct ToolCallApproval {
     /// JSON `null` counts as absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
+    /// Run the call with these arguments instead of the model's: a person edited them
+    /// before approving. Not allowed with `output` or with `approved: false`; JSON `null`
+    /// counts as absent. They are
+    /// validated and checked by the policies again, like the model's (RFC 0012).
+    ///
+    /// Not supported yet: an entry with `arguments` is refused with `unsupported` and the
+    /// run stays suspended, until runs resume from their journal (Phase 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
 }
 
 #[cfg(test)]
@@ -301,6 +567,70 @@ mod tests {
         let tool: std::sync::Arc<dyn Tool> = std::sync::Arc::new(Add);
         let out = tool.call(&ctx(), json!({"a": 2, "b": 3})).await.unwrap();
         assert_eq!(out, json!(5));
+    }
+
+    #[test]
+    fn effect_defaults_to_non_idempotent_and_is_left_out_of_the_json() {
+        let spec = Add.spec();
+        assert_eq!(spec.effect, ToolEffect::NonIdempotent);
+        let json = serde_json::to_value(&spec).unwrap();
+        assert!(json.get("effect").is_none());
+        let back: ToolSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back.effect, ToolEffect::NonIdempotent);
+    }
+
+    #[test]
+    fn declared_effect_round_trips() {
+        struct Lookup;
+        #[async_trait]
+        impl TypedTool for Lookup {
+            type Input = AddInput;
+            type Output = i64;
+            const NAME: ToolName = ToolName::from_static("lookup");
+            const DESCRIPTION: &'static str = "Looks up a number.";
+            const EFFECT: ToolEffect = ToolEffect::ReadOnly;
+
+            async fn run(&self, _ctx: &ToolContext, input: AddInput) -> Result<i64> {
+                Ok(input.a)
+            }
+        }
+        let json = serde_json::to_value(Lookup.spec()).unwrap();
+        assert_eq!(json["effect"], "read_only");
+        let back: ToolSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back.effect, ToolEffect::ReadOnly);
+    }
+
+    #[test]
+    fn unknown_effect_counts_as_non_idempotent() {
+        let effect: ToolEffect = serde_json::from_value(json!("compensable")).unwrap();
+        assert_eq!(effect, ToolEffect::Unknown);
+        assert!(effect.is_non_idempotent());
+        assert!(!ToolEffect::Idempotent.is_non_idempotent());
+        assert!(!ToolEffect::ReadOnly.is_non_idempotent());
+    }
+
+    #[test]
+    fn uncertain_effect_resolutions_round_trip() {
+        for answer in [
+            UncertainEffectResolution::Happened {
+                output: json!({"id": 1}),
+            },
+            UncertainEffectResolution::NotHappened,
+            UncertainEffectResolution::FailRun,
+        ] {
+            let value = serde_json::to_value(&answer).unwrap();
+            assert_eq!(
+                serde_json::from_value::<UncertainEffectResolution>(value).unwrap(),
+                answer
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(UncertainEffectResolution::NotHappened).unwrap(),
+            json!({"type": "not_happened"})
+        );
+        let newer: UncertainEffectResolution =
+            serde_json::from_value(json!({"type": "partially"})).unwrap();
+        assert_eq!(newer, UncertainEffectResolution::Unknown);
     }
 
     #[tokio::test]

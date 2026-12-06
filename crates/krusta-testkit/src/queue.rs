@@ -27,6 +27,7 @@ where
     nack_releases_after_delay(make(), &wait).await;
     run_at_delays_delivery(make(), &wait).await;
     stale_lease_is_conflict(make(), &wait).await;
+    lease_of_another_queue_is_conflict(make()).await;
 }
 
 /// A unique queue name, so checks never collide on a shared backend.
@@ -227,4 +228,42 @@ where
     queue.ack(&new).await.expect("ack");
     let err = queue.ack(&new).await.expect_err("second ack succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "ack twice");
+}
+
+/// A lease whose `job.queue` names another queue than the one its job was reserved from
+/// is `conflict` for `ack` and `nack`, and leaves the job reserved.
+pub async fn lease_of_another_queue_is_conflict(queue: impl Queue) {
+    let name = queue_name("lease-queue");
+    let other = queue_name("lease-other");
+    queue.enqueue(&name, job(1)).await.expect("enqueue");
+    let lease = queue
+        .reserve(&name, VISIBILITY)
+        .await
+        .expect("reserve")
+        .expect("no job to reserve");
+    let mut moved = lease.clone();
+    moved.job.queue.clone_from(&other);
+    let err = queue
+        .ack(&moved)
+        .await
+        .expect_err("ack through another queue succeeded");
+    assert_eq!(err.code(), ErrorCode::Conflict, "ack through another queue");
+    let err = queue
+        .nack(&moved, Duration::ZERO)
+        .await
+        .expect_err("nack through another queue succeeded");
+    assert_eq!(
+        err.code(),
+        ErrorCode::Conflict,
+        "nack through another queue"
+    );
+    assert!(
+        queue
+            .reserve(&name, VISIBILITY)
+            .await
+            .expect("reserve")
+            .is_none(),
+        "the job is still reserved"
+    );
+    queue.ack(&lease).await.expect("ack");
 }

@@ -25,6 +25,7 @@ krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
 krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
 krusta-laravel = { path = "crates/krusta-laravel", version = "0.0.0" }
 krusta-mcp = { path = "crates/krusta-mcp", version = "0.0.0" }
+krusta-otlp = { path = "crates/krusta-otlp", version = "0.0.0" }
 krusta-sandbox = { path = "crates/krusta-sandbox", version = "0.0.0" }
 krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
 krusta-server = { path = "crates/krusta-server", version = "0.0.0" }
@@ -38,7 +39,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 redis = { version = "1.2", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "script"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: parse floats correctly rounded, so a value written and read back
+# is the same double (the journal hashes tool arguments read back from storage).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # Postgres driver and pool for krusta-postgres (no compile-time macros, no SQLite in the
 # graph). TLS is rustls with the ring provider and the OS root store, never OpenSSL or
 # webpki-roots.

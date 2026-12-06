@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use krusta_core::connector::{
     DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    ensure_local_tenant,
 };
+use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode, Result};
 use reqwest::Method;
 use reqwest::header::CONTENT_TYPE;
@@ -20,6 +22,8 @@ use crate::client::{ApiFailure, CloudflareClient};
 pub const MAX_TOP_K: u32 = 50;
 /// Most metadata indexes per Vectorize index (Vectorize limit).
 pub const MAX_METADATA_INDEXES: usize = 10;
+/// Dimension counts an index may have (Vectorize limit).
+const DIMENSION_RANGE: std::ops::RangeInclusive<usize> = 32..=1536;
 /// Longest vector id, in bytes (Vectorize limit).
 const MAX_ID_BYTES: usize = 64;
 /// Vectorize filters only see the first 64 bytes of an indexed string.
@@ -72,7 +76,8 @@ struct IndexInfo {
 /// # Behaviour worth knowing
 ///
 /// - **Mutations are asynchronous.** Vectorize acknowledges an upsert or delete with a
-///   mutation id and applies it a few seconds later. By default this store returns as soon
+///   mutation id and applies it later, which can take a couple of minutes (more than two
+///   minutes was seen on a new index). By default this store returns as soon
 ///   as Vectorize accepted the mutation, so a query right after may not see it. With
 ///   [`with_mutation_wait`](Self::with_mutation_wait) it polls the index `info` endpoint
 ///   until `processedUpToMutation` reaches the mutation (or the timeout passes, which is a
@@ -94,22 +99,26 @@ struct IndexInfo {
 ///   `euclidean` and the negated dot product for `dot-product`. The latter two are negated
 ///   so that higher is more similar, as the trait requires.
 /// - **Limits**: `top_k` above [`MAX_TOP_K`] fails with `unsupported` (Vectorize caps
-///   queries that return metadata at 50); ids are 1 to 64 bytes; at most 1536 dimensions;
-///   an upsert of more than 5000 records is sent in several requests and is not atomic.
+///   queries that return metadata at 50); ids are 1 to 64 bytes; an index has 32 to 1536
+///   dimensions (`create_index` fails with `unsupported` outside that range); an upsert of
+///   more than 5000 records is sent in several requests and is not atomic.
 ///
 /// ```no_run
 /// use std::time::Duration;
 /// use krusta_cloudflare::{CloudflareClient, VectorizeStore};
 /// use krusta_core::connector::{DistanceMetric, VectorQuery, VectorRecord, VectorStore};
+/// use krusta_core::id::TenantId;
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// let store = VectorizeStore::new(CloudflareClient::from_env()?)
-///     .with_mutation_wait(Duration::from_secs(60));
-/// store.create_index("docs", 3, DistanceMetric::Cosine).await?;
-/// let record = VectorRecord { id: "a".into(), vector: vec![1.0, 0.0, 0.0], metadata: Default::default() };
-/// store.upsert("docs", &[record]).await?;
-/// let query = VectorQuery { vector: vec![1.0, 0.0, 0.0], top_k: 5, filter: None };
-/// let matches = store.query("docs", &query).await?;
+///     .with_mutation_wait(Duration::from_secs(300));
+/// // Indexes are kept per tenant; this store keeps `default` only for now.
+/// let tenant = TenantId::local();
+/// store.create_index(&tenant, "docs", 32, DistanceMetric::Cosine).await?;
+/// let record = VectorRecord { id: "a".into(), vector: vec![0.5; 32], metadata: Default::default() };
+/// store.upsert(&tenant, "docs", &[record]).await?;
+/// let query = VectorQuery { vector: vec![0.5; 32], top_k: 5, filter: None };
+/// let matches = store.query(&tenant, "docs", &query).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -567,10 +576,19 @@ fn to_matches(metric: DistanceMetric, raw: Vec<RawMatch>) -> Vec<VectorMatch> {
 impl VectorStore for VectorizeStore {
     async fn create_index(
         &self,
+        tenant: &TenantId,
         index: &str,
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
+        ensure_local_tenant(tenant, "VectorizeStore")?;
+        if !DIMENSION_RANGE.contains(&dimensions) {
+            return Err(Error::unsupported(format!(
+                "Vectorize indexes have {} to {} dimensions, asked for {dimensions}",
+                DIMENSION_RANGE.start(),
+                DIMENSION_RANGE.end()
+            )));
+        }
         let compare = |info: IndexInfo| {
             if info.dimensions == dimensions && info.metric == metric {
                 Ok(info)
@@ -610,7 +628,8 @@ impl VectorStore for VectorizeStore {
         Ok(())
     }
 
-    async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()> {
+    async fn upsert(&self, tenant: &TenantId, index: &str, records: &[VectorRecord]) -> Result<()> {
+        ensure_local_tenant(tenant, "VectorizeStore")?;
         let info = self.index_info(index).await?;
         for record in records {
             check_dimensions(index, info.dimensions, &record.vector)?;
@@ -640,7 +659,15 @@ impl VectorStore for VectorizeStore {
         Ok(())
     }
 
-    async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>> {
+    async fn query(
+        &self,
+        tenant: &TenantId,
+        index: &str,
+        query: &VectorQuery,
+    ) -> Result<Vec<VectorMatch>> {
+        if !tenant.is_local() {
+            return Err(Error::not_found("index", index));
+        }
         let info = self.index_info(index).await?;
         check_dimensions(index, info.dimensions, &query.vector)?;
         if query.top_k > MAX_TOP_K {
@@ -670,7 +697,8 @@ impl VectorStore for VectorizeStore {
         Ok(matches)
     }
 
-    async fn delete(&self, index: &str, ids: &[String]) -> Result<()> {
+    async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
+        ensure_local_tenant(tenant, "VectorizeStore")?;
         self.index_info(index).await?;
         if ids.is_empty() {
             return Ok(());
@@ -690,6 +718,38 @@ impl VectorStore for VectorizeStore {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    /// A store whose client points at a closed port: any request would fail with a
+    /// transport error, so an `unsupported` answer proves no request was sent.
+    fn offline_store() -> VectorizeStore {
+        let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token")
+            .unwrap()
+            .with_api_base("http://127.0.0.1:9");
+        VectorizeStore::new(client)
+    }
+
+    #[tokio::test]
+    async fn dimensions_outside_the_vectorize_range_are_unsupported() {
+        let store = offline_store();
+        for dimensions in [0, 3, 31, 1537] {
+            let err = store
+                .create_index(
+                    &TenantId::local(),
+                    "docs",
+                    dimensions,
+                    DistanceMetric::Cosine,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Unsupported, "{dimensions}");
+        }
+        // In range: the request is sent and fails on the closed port instead.
+        let err = store
+            .create_index(&TenantId::local(), "docs", 32, DistanceMetric::Cosine)
+            .await
+            .unwrap_err();
+        assert_ne!(err.code(), ErrorCode::Unsupported);
+    }
 
     fn eq(field: &str, value: Value) -> Filter {
         Filter::Eq {

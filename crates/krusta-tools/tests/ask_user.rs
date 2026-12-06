@@ -121,6 +121,7 @@ fn answer(output: Value) -> ToolCallApproval {
         approved: true,
         reason: None,
         output: Some(output),
+        arguments: None,
     }
 }
 
@@ -161,6 +162,7 @@ async fn a_declined_question_tells_the_model_nobody_answered() {
         approved: false,
         reason: Some("rather not say".into()),
         output: None,
+        arguments: None,
     };
     let model = ask(json!({"question": "Your age?"}), declined).await;
     let (output, is_error) = model.answer_seen();

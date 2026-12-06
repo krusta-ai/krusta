@@ -13,6 +13,8 @@ type ErrorCode =
   | "timeout"
   | "cancelled"
   | "rate_limited"
+  | "policy_denied"
+  | "budget_exceeded"
   | "model"
   | "tool"
   | "backend"
@@ -80,7 +82,10 @@ export type RunEvent =
   | { type: "usage"; usage: Usage }
   | { type: "message"; message: Message }
   | { type: "suspended"; reason: string; payload?: unknown }
-  | { type: "run_finished"; status: RunStatus; usage: Usage; error?: ErrorBody | null };
+  | { type: "run_finished"; status: RunStatus; usage: Usage; error?: ErrorBody | null }
+  | { type: "step_started"; step_seq: number; kind: "model_call" | "tool_call" | "wait" | "unknown" }
+  | { type: "step_retracted"; step_seq: number }
+  | { type: "agent_version_changed"; from: string; to: string };
 
 /** An event with its position in the run's stream (fields flattened on the wire). */
 export type EventEnvelope = RunEvent & { run_id: string; seq: number };

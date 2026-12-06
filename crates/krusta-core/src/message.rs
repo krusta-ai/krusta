@@ -48,8 +48,12 @@ impl fmt::Display for Role {
 }
 
 /// Where the bytes of a media part come from.
+///
+/// Only the server writes [`Blob`](Self::Blob) references: client input that contains one,
+/// or a source this version does not know, is rejected (RFC 0012, "Content by reference").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum MediaSource {
     /// A URL the model provider can fetch.
     Url {
@@ -61,6 +65,146 @@ pub enum MediaSource {
         /// The base64 data, without a `data:` prefix.
         data: String,
     },
+    /// Bytes stored in the tenant's `BlobStore`. The model provider adapter resolves the
+    /// reference when it builds a request, so providers never see it.
+    Blob {
+        /// The stored blob.
+        blob: BlobRef,
+    },
+    /// A source added by a newer version. Its content was lost when this version parsed
+    /// it, so it is never sent to a model or accepted as input.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Maximum length of a [`BlobKey`], in bytes.
+pub const MAX_BLOB_KEY_LEN: usize = 1024;
+
+/// The key of a blob, relative to its tenant: the `BlobStore` adds the tenant's prefix
+/// itself (RFC 0011), so a key never names or reaches another tenant's blobs.
+///
+/// 1 to 1,024 bytes (UTF-8), no control characters, no `\`, no leading `/`, and no `.`
+/// or `..` segment between the `/` separators. Checked on construction and on deserialization; a store
+/// that reads back a bad key reports it as `backend`.
+///
+/// ```
+/// use krusta_core::message::BlobKey;
+///
+/// assert!(BlobKey::try_from("runs/run_1/steps/3").is_ok());
+/// assert!(BlobKey::try_from("/etc/passwd").is_err());
+/// assert!(BlobKey::try_from("runs/../other").is_err());
+/// assert!(BlobKey::try_from("runs\\..\\other").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BlobKey(String);
+
+impl BlobKey {
+    /// The key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BlobKey {
+    type Error = crate::error::Error;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use crate::error::Error;
+        if value.is_empty() || value.len() > MAX_BLOB_KEY_LEN {
+            return Err(Error::invalid_input(format!(
+                "a blob key must have 1 to {MAX_BLOB_KEY_LEN} bytes, got {}",
+                value.len()
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(Error::invalid_input(
+                "a blob key must not contain control characters",
+            ));
+        }
+        if value.contains('\\') {
+            // A local-disk store on Windows would read it as a separator.
+            return Err(Error::invalid_input("a blob key must not contain `\\`"));
+        }
+        if value.starts_with('/') {
+            return Err(Error::invalid_input("a blob key must not start with `/`"));
+        }
+        if value
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(Error::invalid_input(
+                "a blob key must not contain a `.` or `..` segment",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl TryFrom<&str> for BlobKey {
+    type Error = crate::error::Error;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl From<BlobKey> for String {
+    fn from(key: BlobKey) -> String {
+        key.0
+    }
+}
+
+impl fmt::Display for BlobKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl JsonSchema for BlobKey {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "BlobKey".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_BLOB_KEY_LEN,
+            "description": "Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment."
+        })
+    }
+}
+
+/// A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
+/// payloads and media in messages (RFC 0012, "Content by reference").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct BlobRef {
+    /// Key, relative to the tenant.
+    pub key: BlobKey,
+    /// Size in bytes.
+    pub size: u64,
+    /// MIME type, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+impl BlobRef {
+    /// A reference to `size` bytes at `key`, without a content type.
+    #[must_use]
+    pub const fn new(key: BlobKey, size: u64) -> Self {
+        Self {
+            key,
+            size,
+            content_type: None,
+        }
+    }
+
+    /// Sets the MIME type.
+    #[must_use]
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
 }
 
 /// One piece of a message. Messages are lists of parts, so text, images and tool calls can
@@ -194,6 +338,24 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn media_sources_round_trip_and_keep_unknown_kinds() {
+        let blob = MediaSource::Blob {
+            blob: BlobRef::new(BlobKey::try_from("runs/run_1/media/0").unwrap(), 3),
+        };
+        let wire = serde_json::to_value(&blob).unwrap();
+        assert_eq!(
+            wire,
+            json!({"type": "blob", "blob": {"key": "runs/run_1/media/0", "size": 3}})
+        );
+        assert_eq!(serde_json::from_value::<MediaSource>(wire).unwrap(), blob);
+        let unknown: MediaSource =
+            serde_json::from_value(json!({"type": "from_the_future", "id": "x"})).unwrap();
+        assert_eq!(unknown, MediaSource::Unknown);
+        let bad_key = json!({"type": "blob", "blob": {"key": "/etc/passwd", "size": 3}});
+        assert!(serde_json::from_value::<MediaSource>(bad_key).is_err());
+    }
 
     #[test]
     fn role_as_str_matches_serde() {

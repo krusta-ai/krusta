@@ -32,6 +32,7 @@ mod model;
 mod queue;
 mod sandbox;
 mod store;
+mod tenant;
 mod trace;
 mod vector;
 
@@ -43,6 +44,10 @@ pub use model::{
 };
 pub use queue::{Job, Lease, NewJob, Queue};
 pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
-pub use store::{Checkpoint, QueuedRun, RunStore, Store, Thread, ThreadStore};
-pub use trace::TraceExporter;
+pub use store::{
+    Checkpoint, QueuedRun, Resource, RunStore, Store, SubthreadKind, Thread, ThreadParent,
+    ThreadStore, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
+};
+pub use tenant::{TenantCache, TenantQueue, tenant_key};
+pub use trace::{SampledExporter, TraceExporter};
 pub use vector::{DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore};

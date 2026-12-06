@@ -134,7 +134,7 @@ export interface paths {
         put?: never;
         /**
          * Resume a suspended run
-         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason, and an approved call with an `output` sends the model that value without running the tool. A payload that does not match the pending calls is `invalid_input` and leaves the run suspended.
+         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason, and an approved call with an `output` sends the model that value without running the tool. A payload that does not match the pending calls is `invalid_input`, and an approval with edited `arguments` is `unsupported` (501) for now; both leave the run suspended.
          */
         post: operations["resumeRun"];
         delete?: never;
@@ -171,7 +171,7 @@ export interface paths {
         };
         /**
          * List the threads of a resource
-         * @description Threads of the resource that the caller owns, newest first. Another caller's resource lists nothing. A page can hold fewer than `limit` items; keep paging while `next_cursor` is set.
+         * @description Threads of the resource that the caller owns, newest first. A resource id is scoped by its owner, so only the caller's threads of it are listed. A page can hold fewer than `limit` items; keep paging while `next_cursor` is set.
          */
         get: operations["listThreads"];
         put?: never;
@@ -284,7 +284,7 @@ export interface components {
          *     Serialized in `snake_case` (for example `"not_found"`) and part of the wire contract:
          *     adding a variant is a minor change, renaming or removing one is breaking.
          */
-        ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
+        ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "policy_denied" | "budget_exceeded" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
         /**
          * ErrorBody
          * @description Error as it travels on the wire (HTTP response bodies, `error` events).
@@ -295,14 +295,67 @@ export interface components {
             /** @description Human-readable message. Not stable: do not parse it. */
             message: string;
         };
+        /**
+         * @description Whether a tool call may run again with the same arguments. Declared in
+         *     [`ToolSpec::effect`].
+         *
+         *     When a run resumes after its worker stopped in the middle of a call, the engine runs a
+         *     `read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`
+         *     call happened instead of repeating it (RFC 0012). Effects are declared now and acted
+         *     on once runs resume from their journal (Phase 4). Declare the weakest effect that is
+         *     true: a wrong `read_only` can repeat a payment.
+         *
+         *     It answers a different question than approval: approval decides whether a call may
+         *     run at all; the effect decides whether it may run twice. Posting a comment needs no
+         *     approval and is `non_idempotent`; a search is `read_only`.
+         *
+         *     ```
+         *     use krusta_core::tool::ToolEffect;
+         *
+         *     let effect: ToolEffect = serde_json::from_str("\"read_only\"")?;
+         *     assert_eq!(effect, ToolEffect::ReadOnly);
+         *     // A value written by a newer version is treated as `non_idempotent`.
+         *     let newer: ToolEffect = serde_json::from_str("\"reversible\"")?;
+         *     assert!(newer.is_non_idempotent());
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        ToolEffect: "read_only" | "idempotent" | "non_idempotent" | "unknown";
         /** @description Name of a tool as the model sees it. */
         ToolName: string;
         /** @description Identifier of a agent. */
         AgentId: string;
-        /** @description What the model is told about a tool. */
+        /**
+         * @description What the model is told about a tool.
+         *
+         *     Built with [`ToolSpec::new`] and the `with_*` methods; new fields are added over time,
+         *     so it cannot be built with a struct literal outside this crate.
+         *
+         *     ```
+         *     use krusta_core::id::ToolName;
+         *     use krusta_core::tool::{ToolEffect, ToolSpec};
+         *     use serde_json::json;
+         *
+         *     let spec = ToolSpec::new(
+         *         ToolName::try_from("search")?,
+         *         "Searches the catalog.",
+         *         json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+         *     )
+         *     .with_effect(ToolEffect::ReadOnly);
+         *     assert_eq!(spec.effect, ToolEffect::ReadOnly);
+         *     assert!(!spec.requires_approval);
+         *     # Ok::<(), krusta_core::Error>(())
+         *     ```
+         */
         ToolSpec: {
             /** @description When and how to use the tool. Models rely heavily on this text. */
             description: string;
+            /**
+             * @description Whether a call may run again with the same arguments, for example when a run
+             *     resumes after a crash. Default [`ToolEffect::NonIdempotent`], left out of the JSON.
+             *     Model providers ignore it.
+             */
+            effect?: components["schemas"]["ToolEffect"];
             /** @description JSON Schema of the arguments. */
             input_schema: unknown;
             /** @description Name the model uses to call the tool. */
@@ -328,7 +381,29 @@ export interface components {
             /** @description Tools the agent can call. */
             tools: components["schemas"]["ToolSpec"][];
         };
-        /** @description Where the bytes of a media part come from. */
+        /** @description Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment. */
+        BlobKey: string;
+        /**
+         * @description A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
+         *     payloads and media in messages (RFC 0012, "Content by reference").
+         */
+        BlobRef: {
+            /** @description MIME type, if known. */
+            content_type?: string | null;
+            /** @description Key, relative to the tenant. */
+            key: components["schemas"]["BlobKey"];
+            /**
+             * Format: uint64
+             * @description Size in bytes.
+             */
+            size: number;
+        };
+        /**
+         * @description Where the bytes of a media part come from.
+         *
+         *     Only the server writes [`Blob`](Self::Blob) references: client input that contains one,
+         *     or a source this version does not know, is rejected (RFC 0012, "Content by reference").
+         */
         MediaSource: {
             /** @constant */
             type: "url";
@@ -339,6 +414,14 @@ export interface components {
             data: string;
             /** @constant */
             type: "base64";
+        } | {
+            /** @description The stored blob. */
+            blob: components["schemas"]["BlobRef"];
+            /** @constant */
+            type: "blob";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /** @description Identifier of a tool call. */
         ToolCallId: string;
@@ -418,7 +501,7 @@ export interface components {
         "CreateRunRequest.schema": {
             /** @description New input for the agent, usually one user message. Must not be empty. */
             messages: components["schemas"]["InputMessage"][];
-            /** @description Owner of the thread and of the agent's memory. */
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /**
              * @description Conversation to continue. Created when it does not exist yet, which then needs
@@ -437,6 +520,43 @@ export interface components {
         Timestamp: number;
         /** @description Identifier of a message. */
         MessageId: string;
+        /** @description A user, as the application's authenticator names it: 1 to 256 characters with no control characters. */
+        UserId: string;
+        /** @description Identifier of a service account. */
+        ServiceAccountId: string;
+        /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        Principal: {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description Identifier of a run. */
+        RunId: string;
+        /** @description Hash of what defines an agent's behaviour (instructions, model, tools, policies). */
+        AgentVersion: string;
         /** @description Error as it travels on the wire (HTTP response bodies, `error` events). */
         ErrorBody: {
             /** @description Stable error code. */
@@ -444,17 +564,57 @@ export interface components {
             /** @description Human-readable message. Not stable: do not parse it. */
             message: string;
         };
-        /** @description Identifier of a run. */
-        RunId: string;
         /**
-         * @description Who created a run or a thread: the user and tenant of the request that created it.
-         *     Servers show a run or thread only to its owner.
+         * @description Which limit of a budget was reached.
+         *
+         *     ```
+         *     use krusta_core::factory::BudgetLimit;
+         *
+         *     let limit: BudgetLimit = serde_json::from_str("\"tokens\"")?;
+         *     assert_eq!(limit, BudgetLimit::Tokens);
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
          */
-        Owner: {
-            /** @description The caller's tenant. */
-            tenant_id?: string | null;
-            /** @description The caller's user. */
-            user_id?: string | null;
+        BudgetLimit: "tokens" | "cost" | "active_time" | "implement_attempts" | "unknown";
+        /**
+         * @description Why the engine paused a run between two effects (RFC 0012). A paused run is
+         *     `suspended`, holds no slot, and its `Suspension` has the pause's `type` as reason and
+         *     the pause as payload.
+         *
+         *     A pause is not a journal record: whether a limit was reached or a worker crashed
+         *     depends on load and luck, not on the run's code, so a replay would not see it again.
+         *
+         *     ```
+         *     use krusta_core::run::RunPause;
+         *     use krusta_core::time::Timestamp;
+         *
+         *     let pause = RunPause::RateLimited { until: Timestamp(1_700_000_000_000) };
+         *     let json = serde_json::to_value(&pause)?;
+         *     assert_eq!(json["type"], "rate_limited");
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        RunPause: {
+            /** @constant */
+            type: "rate_limited";
+            /** @description When the run continues. */
+            until: components["schemas"]["Timestamp"];
+        } | {
+            /** @description Which limit. */
+            limit: components["schemas"]["BudgetLimit"];
+            /** @constant */
+            type: "budget_exceeded";
+        } | {
+            /**
+             * Format: uint64
+             * @description The journal position of the call.
+             */
+            seq: number;
+            /** @constant */
+            type: "uncertain_effect";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /**
          * @description Lifecycle of a run.
@@ -482,6 +642,8 @@ export interface components {
             /** @constant */
             type: "unknown";
         };
+        /** @description Identifier of a tenant. */
+        TenantId: string;
         /** @description Token usage, summed over every model call of a run. */
         Usage: {
             /**
@@ -513,11 +675,17 @@ export interface components {
         /**
          * @description One execution, as stored and as returned by the HTTP API.
          *
-         *     `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
-         *     ways to change them, and deserialization rejects inconsistent records (an `error`
-         *     without `failed`, or `failed` without an `error`).
+         *     `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+         *     [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+         *     inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+         *     `pause` on a run that is not `suspended`).
          */
         Run: {
+            /**
+             * @description The version of the agent that started the run; absent for runs of earlier releases
+             *     and for runs that no agent started yet (RFC 0012, "Agent versions").
+             */
+            agent_version?: components["schemas"]["AgentVersion"] | null;
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
             /**
@@ -527,26 +695,47 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
-            /** @description Who started the run, if a caller with a user or tenant did. */
-            owner?: components["schemas"]["Owner"] | null;
-            /** @description Owner of the thread and memory, if any. */
+            /**
+             * @description Who started the run: the subject of the caller's principal; absent when
+             *     authentication was off.
+             */
+            owner?: components["schemas"]["Principal"] | null;
+            /**
+             * @description Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+             *     uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+             *     `suspended` run has one.
+             */
+            pause?: components["schemas"]["RunPause"] | null;
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
             target: components["schemas"]["RunTarget"];
+            /**
+             * @description The tenant the run lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
-             * @description Token usage so far.
+             * @description Token usage so far: with a journal, exactly the usage of the steps up to
+             *     [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
              * @default {
              *       "input_tokens": 0,
              *       "output_tokens": 0
              *     }
              */
             usage: components["schemas"]["Usage"];
+            /**
+             * Format: uint64
+             * @description The highest journal `seq` such that every step at or below it is finished and
+             *     counted in [`usage`](Self::usage); absent before the first step finishes.
+             */
+            usage_through_seq?: number | null;
         };
         /**
          * RunResult
@@ -559,6 +748,8 @@ export interface components {
             /** @description The run, in a terminal or `suspended` status. */
             run: components["schemas"]["Run"];
         };
+        /** @description What a journal step is, in a [`RunEvent::StepStarted`] event. */
+        StepEventKind: "model_call" | "tool_call" | "wait" | "unknown";
         /**
          * EventEnvelope
          * @description A [`RunEvent`] with its position in the run's stream.
@@ -629,6 +820,32 @@ export interface components {
             /** @description Total usage. */
             usage: components["schemas"]["Usage"];
         } | {
+            /** @description What the step is. */
+            kind: components["schemas"]["StepEventKind"];
+            /**
+             * Format: uint64
+             * @description The step's position in the run's journal. Not the envelope's `seq`, which
+             *     numbers events.
+             */
+            step_seq: number;
+            /** @constant */
+            type: "step_started";
+        } | {
+            /**
+             * Format: uint64
+             * @description The step's position in the run's journal.
+             */
+            step_seq: number;
+            /** @constant */
+            type: "step_retracted";
+        } | {
+            /** @description The version that ran before. */
+            from: components["schemas"]["AgentVersion"];
+            /** @description The version that runs now. */
+            to: components["schemas"]["AgentVersion"];
+            /** @constant */
+            type: "agent_version_changed";
+        } | {
             /** @constant */
             type: "unknown";
         });
@@ -646,6 +863,100 @@ export interface components {
          *     ```
          */
         "RunStatus.schema": "pending" | "running" | "suspended" | "completed" | "failed" | "cancelled";
+        /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        "$defs-Principal": {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["$defs-Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /**
+         * @description One execution, as stored and as returned by the HTTP API.
+         *
+         *     `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+         *     [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+         *     inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+         *     `pause` on a run that is not `suspended`).
+         */
+        "$defs-Run": {
+            /**
+             * @description The version of the agent that started the run; absent for runs of earlier releases
+             *     and for runs that no agent started yet (RFC 0012, "Agent versions").
+             */
+            agent_version?: components["schemas"]["AgentVersion"] | null;
+            /** @description Creation time. */
+            created_at: components["schemas"]["Timestamp"];
+            /**
+             * @description Set exactly when `status` is `failed`; a run with `error` and any other status (or
+             *     `failed` without `error`) is invalid and rejected.
+             */
+            error?: components["schemas"]["ErrorBody"] | null;
+            /** @description Unique id. */
+            id: components["schemas"]["RunId"];
+            /**
+             * @description Who started the run: the subject of the caller's principal; absent when
+             *     authentication was off.
+             */
+            owner?: components["schemas"]["$defs-Principal"] | null;
+            /**
+             * @description Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+             *     uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+             *     `suspended` run has one.
+             */
+            pause?: components["schemas"]["RunPause"] | null;
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
+            resource_id?: components["schemas"]["ResourceId"] | null;
+            /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
+            status: components["schemas"]["RunStatus"];
+            /** @description What runs. */
+            target: components["schemas"]["RunTarget"];
+            /**
+             * @description The tenant the run lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
+            /** @description Conversation the run reads and writes, if any. */
+            thread_id?: components["schemas"]["ThreadId"] | null;
+            /** @description Time of the last change. */
+            updated_at: components["schemas"]["Timestamp"];
+            /**
+             * @description Token usage so far: with a journal, exactly the usage of the steps up to
+             *     [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
+             * @default {
+             *       "input_tokens": 0,
+             *       "output_tokens": 0
+             *     }
+             */
+            usage: components["schemas"]["Usage"];
+            /**
+             * Format: uint64
+             * @description The highest journal `seq` such that every step at or below it is finished and
+             *     counted in [`usage`](Self::usage); absent before the first step finishes.
+             */
+            usage_through_seq?: number | null;
+        };
         /** @description Why a run is suspended, as sent in its `suspended` event. */
         Suspension: {
             /** @description Data the resumer needs (for example the tool call awaiting approval). */
@@ -659,19 +970,54 @@ export interface components {
          */
         "RunInfo.schema": {
             /** @description The run. */
-            run: components["schemas"]["Run"];
+            run: components["schemas"]["$defs-Run"];
             /** @description Set while the run is `suspended`. */
             suspension?: components["schemas"]["Suspension"] | null;
+        };
+        /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        "Run.schema_$defs-Principal": {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["Run.schema_$defs-Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /**
          * Run
          * @description One execution, as stored and as returned by the HTTP API.
          *
-         *     `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
-         *     ways to change them, and deserialization rejects inconsistent records (an `error`
-         *     without `failed`, or `failed` without an `error`).
+         *     `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+         *     [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+         *     inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+         *     `pause` on a run that is not `suspended`).
          */
         "Run.schema": {
+            /**
+             * @description The version of the agent that started the run; absent for runs of earlier releases
+             *     and for runs that no agent started yet (RFC 0012, "Agent versions").
+             */
+            agent_version?: components["schemas"]["AgentVersion"] | null;
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
             /**
@@ -681,26 +1027,47 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
-            /** @description Who started the run, if a caller with a user or tenant did. */
-            owner?: components["schemas"]["Owner"] | null;
-            /** @description Owner of the thread and memory, if any. */
+            /**
+             * @description Who started the run: the subject of the caller's principal; absent when
+             *     authentication was off.
+             */
+            owner?: components["schemas"]["Run.schema_$defs-Principal"] | null;
+            /**
+             * @description Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+             *     uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+             *     `suspended` run has one.
+             */
+            pause?: components["schemas"]["RunPause"] | null;
+            /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
             target: components["schemas"]["RunTarget"];
+            /**
+             * @description The tenant the run lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
-             * @description Token usage so far.
+             * @description Token usage so far: with a journal, exactly the usage of the steps up to
+             *     [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
              * @default {
              *       "input_tokens": 0,
              *       "output_tokens": 0
              *     }
              */
             usage: components["schemas"]["Usage"];
+            /**
+             * Format: uint64
+             * @description The highest journal `seq` such that every step at or below it is finished and
+             *     counted in [`usage`](Self::usage); absent before the first step finishes.
+             */
+            usage_through_seq?: number | null;
         };
         /**
          * ResumeRunRequest
@@ -711,28 +1078,63 @@ export interface components {
             payload?: unknown;
         };
         /**
+         * @description Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+         *     kind this version does not know) never matches an owner and is never allowed anything.
+         *     An agent principal is built with [`Principal::agent`], which checks the chain depth;
+         *     deserializing checks it too.
+         */
+        "Thread.schema_$defs-Principal": {
+            /** @constant */
+            type: "user";
+            /** @description The user. */
+            user_id: components["schemas"]["UserId"];
+        } | {
+            /** @description The service account. */
+            service_account_id: components["schemas"]["ServiceAccountId"];
+            /** @constant */
+            type: "service_account";
+        } | {
+            /** @description The agent. */
+            agent_id: components["schemas"]["AgentId"];
+            /** @description Who the agent acts for. */
+            on_behalf_of: components["schemas"]["Thread.schema_$defs-Principal"];
+            /** @description The run the agent acts in. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /**
          * Thread
          * @description A conversation.
          */
         "Thread.schema": {
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
-            /** @description Unique id. */
+            /** @description Unique id within its tenant. */
             id: components["schemas"]["ThreadId"];
             /** @description Free-form application data. */
             metadata?: {
                 [key: string]: unknown;
             };
             /**
-             * @description Who created the thread, if a caller with a user or tenant did. Stored and returned
-             *     as is; servers show a thread only to its owner.
+             * @description Who created the thread: the subject of the caller's principal; absent when
+             *     authentication was off. Stored and returned as is; servers show a thread only to
+             *     its owner.
              */
-            owner?: components["schemas"]["Owner"] | null;
+            owner?: components["schemas"]["Thread.schema_$defs-Principal"] | null;
             /**
              * @description Resource the thread belongs to (for example a user's memory scope). Threads are
              *     always listed per resource.
              */
             resource_id: components["schemas"]["ResourceId"];
+            /**
+             * @description The tenant the thread lives in; records of earlier releases read as `default`.
+             * @default default
+             */
+            tenant_id: components["schemas"]["TenantId"];
             /** @description Optional display title. */
             title?: string | null;
         };

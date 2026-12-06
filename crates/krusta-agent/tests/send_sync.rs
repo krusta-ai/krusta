@@ -1,13 +1,24 @@
 //! Compile-time checks: the agent handles are `Send + Sync` and the futures of their main
 //! `async fn`s are `Send` (AGENTS.md rules 12 and 35). This file only has to compile.
 
-use krusta_agent::{Agent, AgentBuilder, AgentStream, GenerateOptions};
+use krusta_agent::{
+    Agent, AgentBuilder, AgentStream, GenerateOptions, StructuredStream, StructuringModel,
+};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Agent>();
     assert_send_sync::<AgentBuilder>();
     assert_send_sync::<AgentStream>();
+    assert_send_sync::<GenerateOptions>();
+    assert_send_sync::<StructuringModel>();
+    // `T` only needs `Send`: the run's result waits behind a never-locked `Mutex`.
+    assert_send_sync::<StructuredStream<std::cell::Cell<u8>>>();
+};
+
+const _: () = {
+    const fn assert_unpin_static<T: Unpin + 'static>() {}
+    assert_unpin_static::<StructuredStream<std::marker::PhantomPinned>>();
 };
 
 fn assert_send<T: Send>(_: &T) {}

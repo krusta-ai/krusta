@@ -98,6 +98,12 @@ export function applyEvent(turn: AssistantTurn, event: StreamEvent): AssistantTu
     case "message":
       // The complete message, sent after the deltas that built it: already shown.
       return next;
+    case "step_started":
+    case "step_retracted":
+    case "agent_version_changed":
+      // Journal steps and agent versions (RFC 0012). Not sent until runs resume from a
+      // journal; then a retracted step drops what its attempt showed.
+      return next;
     case "suspended":
       return {
         ...next,

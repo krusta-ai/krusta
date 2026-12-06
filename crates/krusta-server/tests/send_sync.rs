@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use krusta_core::api::CreateRunRequest;
-use krusta_core::id::RunId;
+use krusta_core::id::{RunId, TenantId};
 use krusta_core::runner::{AgentRunner, RequestContext};
 use krusta_server::{RunManager, Server, ServerBuilder, ServerState, StoredRunGuard};
 
@@ -36,6 +36,6 @@ fn stored_run_futures_are_send(
     guard: StoredRunGuard,
 ) {
     assert_send(&runs.store_pending(&agent, request, caller));
-    assert_send(&runs.start_stored(agent, run_id));
+    assert_send(&runs.start_stored(agent, &TenantId::local(), run_id));
     assert_send(&guard.wait());
 }

@@ -5,9 +5,10 @@
 #   Cargo.lock and resolve with their own (usually current) toolchain, so this is what they
 #   build.
 # - beta: the full test suite on the next Rust release.
-# - msrv: the MSRV check from CI after `cargo update`. Cargo's resolver 3 prefers versions
-#   whose `rust-version` fits ours, so this catches a dependency for which no version
-#   compatible with 1.89 (and 1.97.1 for krusta-model-rig, which rig-core needs, and 1.99 for krusta-laravel) remains.
+# - msrv: the MSRV check from CI (`cargo xtask msrv`) after `cargo update`. Cargo's
+#   resolver 3 prefers versions whose `rust-version` fits ours, so this catches a dependency
+#   for which no version compatible with a crate's declared `rust-version` remains (1.89 for
+#   most crates, 1.97.1 for krusta-model-rig, 1.99 for krusta-laravel).
 #
 # Two jobs: `check` runs the tool with a read-only token and uploads its result; `report`
 # holds the only `issues: write` token and never runs checked code. It keeps one open issue,
@@ -51,7 +52,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: matrix.name == 'latest-deps'
+      # `cargo xtask` (msrv) builds with the stable toolchain from rust-toolchain.toml.
+      - if: matrix.name == 'latest-deps' || matrix.name == 'msrv'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -59,18 +61,6 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: beta
-      - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89
-        with:
-          toolchain: "1.89"
-      - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.97.1"
-      - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.99"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: canary-${{ matrix.name }}
@@ -78,6 +68,14 @@ jobs:
           # latest-deps and msrv build crate versions that are not in the reviewed Cargo.lock:
           # never let them write a cache that other workflows restore.
           save-if: ${{ matrix.name == 'beta' }}
+      # The toolchains of every `rust-version` the crates declare. Installed before the check
+      # runs, so a download failure fails the run instead of filing a canary issue.
+      - if: matrix.name == 'msrv'
+        run: |
+          toolchains=$(cargo xtask msrv --toolchains)
+          for toolchain in $toolchains; do
+            rustup toolchain install --profile minimal "$toolchain"
+          done
       - name: Run
         env:
           JOB: ${{ matrix.name }}
@@ -105,9 +103,7 @@ jobs:
               cargo +beta test --workspace --all-features
               ;;
             msrv)
-              cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona \
-                && cargo +1.97.1 check -p krusta-model-rig --all-targets \
-                && cargo +1.99 check -p krusta-laravel --all-targets --all-features
+              cargo xtask msrv
               ;;
           esac >> result/log 2>&1
           rc=$?

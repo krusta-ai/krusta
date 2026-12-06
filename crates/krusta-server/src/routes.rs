@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::access;
-use crate::auth::Caller;
+use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::state::ServerState;
 
@@ -164,7 +164,7 @@ fn wants_sse(headers: &HeaderMap) -> bool {
 async fn create_run(
     State(state): State<ServerState>,
     ApiPath(agent_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     headers: HeaderMap,
     ApiJson(request): ApiJson<CreateRunRequest>,
 ) -> ApiResult<Response> {
@@ -219,7 +219,7 @@ fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Respon
 async fn get_run(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
 ) -> ApiResult<Json<Run>> {
     let run_id: RunId = id(run_id)?;
     let run = state
@@ -233,7 +233,7 @@ async fn get_run(
 async fn stream_events(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
@@ -256,7 +256,7 @@ async fn stream_events(
 async fn resume_run(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     ApiJson(request): ApiJson<ResumeRunRequest>,
 ) -> ApiResult<(StatusCode, Json<Run>)> {
     let run_id: RunId = id(run_id)?;
@@ -270,7 +270,7 @@ async fn resume_run(
 async fn cancel_run(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
 ) -> ApiResult<Json<Run>> {
     let run_id: RunId = id(run_id)?;
     let run = state.runs().cancel(&run_id, &context).await?;
@@ -296,7 +296,7 @@ struct RunsQuery {
 
 async fn list_runs(
     State(state): State<ServerState>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<RunsQuery>,
 ) -> ApiResult<Json<Page<RunInfo>>> {
     let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
@@ -338,7 +338,7 @@ fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
 
 async fn list_threads(
     State(state): State<ServerState>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<ListThreadsQuery>,
 ) -> ApiResult<Json<Page<Thread>>> {
     let resource: ResourceId = id(query.resource_id)?;
@@ -351,7 +351,7 @@ async fn list_threads(
 async fn get_thread(
     State(state): State<ServerState>,
     ApiPath(thread_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
 ) -> ApiResult<Json<Thread>> {
     let thread_id: ThreadId = id(thread_id)?;
     let thread = access::owned_thread(state.store().as_ref(), &thread_id, &context)
@@ -363,7 +363,7 @@ async fn get_thread(
 async fn delete_thread(
     State(state): State<ServerState>,
     ApiPath(thread_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
 ) -> ApiResult<StatusCode> {
     let thread_id: ThreadId = id(thread_id)?;
     // Another caller's thread answers like a missing one: `204`, and nothing is deleted.
@@ -371,7 +371,10 @@ async fn delete_thread(
         .await?
         .is_some()
     {
-        state.store().delete_thread(&thread_id).await?;
+        state
+            .store()
+            .delete_thread(&context.caller.scope.tenant_id, &thread_id)
+            .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -379,7 +382,7 @@ async fn delete_thread(
 async fn list_messages(
     State(state): State<ServerState>,
     ApiPath(thread_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<Message>>> {
     let thread_id: ThreadId = id(thread_id)?;
@@ -390,7 +393,10 @@ async fn list_messages(
     {
         return Err(ApiError(Error::not_found("thread", &thread_id)));
     }
-    let messages = state.store().list_messages(&thread_id, &page).await?;
+    let messages = state
+        .store()
+        .list_messages(&context.caller.scope.tenant_id, &thread_id, &page)
+        .await?;
     Ok(Json(messages))
 }
 
@@ -402,7 +408,7 @@ fn traces(state: &ServerState) -> ApiResult<&std::sync::Arc<dyn crate::TraceQuer
 
 async fn list_traces(
     State(state): State<ServerState>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<TracesQuery>,
 ) -> ApiResult<Json<Page<TraceSummary>>> {
     let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
@@ -416,7 +422,7 @@ async fn list_traces(
 async fn get_trace(
     State(state): State<ServerState>,
     ApiPath(trace_id): ApiPath<String>,
-    Caller(context): Caller,
+    CallerContext(context): CallerContext,
 ) -> ApiResult<Json<TraceDetail>> {
     let trace_id: TraceId = id(trace_id)?;
     let trace = match traces(&state)?.get_trace(&trace_id).await? {

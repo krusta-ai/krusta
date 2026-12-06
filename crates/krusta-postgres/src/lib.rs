@@ -20,11 +20,21 @@
 //! `migrate()` is idempotent and safe to run from several processes at once: it takes a
 //! transaction-level advisory lock and applies, in one transaction, only the migrations
 //! newer than the version recorded for that backend in the `krusta_schema_versions` table
-//! (one row per backend: `store`, `vector`, `queue`). Every migration only uses
-//! `CREATE ... IF NOT EXISTS` or `ADD COLUMN IF NOT EXISTS`, so databases
-//! created before versions were recorded are
-//! adopted as they are. A database whose recorded version is newer than this crate knows
-//! is an error instead of a guess. Tables are
+//! (one row per backend: `store`, `vector`, `queue`). The first three store migrations
+//! only use `CREATE ... IF NOT EXISTS` or `ADD COLUMN IF NOT EXISTS`, so databases
+//! created before versions were recorded are adopted as they are. A database whose
+//! recorded version is newer than this crate knows is an error instead of a guess.
+//!
+//! Every store key starts with the tenant (RFC 0011). Store version 4 moved the rows of
+//! earlier releases to the tenant recorded in their owner (or a queued run's context), or
+//! `default`, and rewrote those owners and contexts in the current shape; an earlier
+//! tenant that is not a valid [`TenantId`](krusta_core::id::TenantId) fails the migration,
+//! which rolls back. It replaces the primary keys of the store tables, so a foreign key
+//! from an application table into them makes it fail too: drop the key first. Stop
+//! processes running an earlier release before migrating: their reads are not bound to a
+//! tenant.
+//!
+//! Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
 //! connection's `search_path`; set `search_path` on the pool to isolate tenants or tests
 //! (for example with `?options=-c%20search_path%3Dtenant_1` in the URL).
@@ -61,7 +71,7 @@
 //!     let store = PostgresStore::connect("postgres://postgres:secret@localhost/app").await?;
 //!     let thread = Thread::new(ResourceId::try_from("user_1")?);
 //!     store.create_thread(&thread).await?;
-//!     assert_eq!(store.get_thread(&thread.id).await?, Some(thread));
+//!     assert_eq!(store.get_thread(&thread.tenant_id, &thread.id).await?, Some(thread));
 //!     Ok(())
 //! }
 //! ```
@@ -109,7 +119,9 @@ use tokio_postgres::types::{FromSql, ToSql};
 
 /// The plain SQL of each backend's migrations, for teams that manage their schema with
 /// their own migration tool. Apply them in order: `STORE` is store version 1,
-/// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3.
+/// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3, `STORE_TENANT` version 4.
+/// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
+/// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
     /// Tables of [`PostgresStore`](crate::PostgresStore) (store version 1).
     pub const STORE: &str = include_str!("sql/store.sql");
@@ -117,6 +129,9 @@ pub mod schema {
     pub const STORE_THREAD_OWNER: &str = include_str!("sql/store_0002_thread_owner.sql");
     /// Adds the `krusta_queued_runs` table (store version 3).
     pub const STORE_QUEUED_RUNS: &str = include_str!("sql/store_0003_queued_runs.sql");
+    /// Keys every store table by tenant and adds `krusta_resources` (store version 4,
+    /// RFC 0011). Existing rows move to the tenant recorded in their owner, or `default`.
+    pub const STORE_TENANT: &str = include_str!("sql/store_0004_tenant.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
@@ -230,11 +245,61 @@ impl Component {
                 schema::STORE,
                 schema::STORE_THREAD_OWNER,
                 schema::STORE_QUEUED_RUNS,
+                schema::STORE_TENANT,
             ],
             Self::Vector => &[schema::VECTOR],
             Self::Queue => &[schema::QUEUE],
         }
     }
+
+    /// For each migration that moved rows to tenants, the version it brings the component
+    /// to and the tables whose `tenant_id` it computed.
+    fn tenant_tables(self) -> &'static [(i64, &'static [&'static str])] {
+        match self {
+            Self::Store => &[(
+                4,
+                &[
+                    "krusta_threads",
+                    "krusta_runs",
+                    "krusta_checkpoints",
+                    "krusta_queued_runs",
+                ],
+            )],
+            Self::Vector | Self::Queue => &[],
+        }
+    }
+}
+
+/// Checks every tenant id a tenant migration wrote to `tables`. Earlier releases stored
+/// tenants as free-form strings; a row moved to a tenant that
+/// [`TenantId`](krusta_core::id::TenantId) rejects could never be read, so the migration
+/// fails (and rolls back) instead, naming the table and value, for the operator to fix the
+/// stored owner and migrate again.
+async fn check_migrated_tenants(
+    tx: &deadpool_postgres::Transaction<'_>,
+    tables: &[&str],
+) -> Result<()> {
+    for table in tables {
+        let rows = tx
+            .query(&format!("SELECT DISTINCT tenant_id FROM {table}"), &[])
+            .await
+            .map_err(Error::backend)?;
+        for row in &rows {
+            let tenant: String = get(row, 0)?;
+            if let Err(err) = krusta_core::id::TenantId::try_from(tenant.as_str()) {
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!(
+                        "cannot migrate {table} to tenants: `{tenant}`, recorded in an \
+                         earlier owner, context or run body, is not a valid tenant id; fix it and \
+                         migrate again"
+                    ),
+                )
+                .with_source(err));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Table holding the schema version of each [`Component`].
@@ -289,6 +354,11 @@ async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
     let applied = usize::try_from(current).map_err(Error::backend)?;
     for sql in &migrations[applied..] {
         tx.batch_execute(sql).await.map_err(Error::backend)?;
+    }
+    for (version, tables) in component.tenant_tables() {
+        if current < *version {
+            check_migrated_tenants(&tx, tables).await?;
+        }
     }
     tx.execute(
         "INSERT INTO krusta_schema_versions (component, version) VALUES ($1, $2)

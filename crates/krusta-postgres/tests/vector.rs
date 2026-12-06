@@ -8,6 +8,7 @@ mod common;
 
 use common::TestDb;
 use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
+use krusta_core::id::TenantId;
 use krusta_postgres::PostgresVectorStore;
 use serde_json::{Map, json};
 
@@ -43,15 +44,16 @@ async fn index_names_are_data_not_sql() {
     let store = store(&db).await;
     let index = "x\"; DROP TABLE krusta_vectors; -- 'é";
     store
-        .create_index(index, 2, DistanceMetric::Cosine)
+        .create_index(&TenantId::local(), index, 2, DistanceMetric::Cosine)
         .await
         .unwrap();
     store
-        .upsert(index, &[record("a", vec![1.0, 0.0])])
+        .upsert(&TenantId::local(), index, &[record("a", vec![1.0, 0.0])])
         .await
         .unwrap();
     let matches = store
         .query(
+            &TenantId::local(),
             index,
             &VectorQuery {
                 vector: vec![1.0, 0.0],
@@ -78,9 +80,12 @@ async fn scores_follow_the_contract() {
     ];
     for (metric, expected) in cases {
         let index = format!("scores-{metric:?}");
-        store.create_index(&index, 2, metric).await.unwrap();
         store
-            .upsert(&index, &[record("a", vec![3.0, 4.0])])
+            .create_index(&TenantId::local(), &index, 2, metric)
+            .await
+            .unwrap();
+        store
+            .upsert(&TenantId::local(), &index, &[record("a", vec![3.0, 4.0])])
             .await
             .unwrap();
         // Against [3, 4]: [1, 0] has cosine 3/5 and dot product 3; [4, 3] is at
@@ -91,6 +96,7 @@ async fn scores_follow_the_contract() {
         };
         let matches = store
             .query(
+                &TenantId::local(),
                 &index,
                 &VectorQuery {
                     vector: query,
@@ -116,13 +122,17 @@ async fn filters_treat_missing_fields_like_memory() {
     };
     let store = store(&db).await;
     store
-        .create_index("missing", 2, DistanceMetric::Cosine)
+        .create_index(&TenantId::local(), "missing", 2, DistanceMetric::Cosine)
         .await
         .unwrap();
     let mut tagged = record("tagged", vec![1.0, 0.0]);
     tagged.metadata.insert("lang".into(), json!("pt"));
     store
-        .upsert("missing", &[tagged, record("untagged", vec![1.0, 0.1])])
+        .upsert(
+            &TenantId::local(),
+            "missing",
+            &[tagged, record("untagged", vec![1.0, 0.1])],
+        )
         .await
         .unwrap();
     let filter = Filter::Not {
@@ -133,6 +143,7 @@ async fn filters_treat_missing_fields_like_memory() {
     };
     let matches = store
         .query(
+            &TenantId::local(),
             "missing",
             &VectorQuery {
                 vector: vec![1.0, 0.0],

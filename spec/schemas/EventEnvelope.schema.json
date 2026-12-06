@@ -1,5 +1,43 @@
 {
   "$defs": {
+    "AgentVersion": {
+      "description": "Hash of what defines an agent's behaviour (instructions, model, tools, policies).",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "BlobKey": {
+      "description": "Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment.",
+      "maxLength": 1024,
+      "minLength": 1,
+      "type": "string"
+    },
+    "BlobRef": {
+      "description": "A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal\npayloads and media in messages (RFC 0012, \"Content by reference\").",
+      "properties": {
+        "content_type": {
+          "description": "MIME type, if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/BlobKey",
+          "description": "Key, relative to the tenant."
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "size"
+      ],
+      "type": "object"
+    },
     "ContentPart": {
       "description": "One piece of a message. Messages are lists of parts, so text, images and tool calls can\nbe mixed in one turn.\n\nOn the wire the variant is the `type` field: `{\"type\": \"text\", \"text\": \"Hi\"}`.",
       "oneOf": [
@@ -192,6 +230,16 @@
           "type": "string"
         },
         {
+          "const": "policy_denied",
+          "description": "A policy does not allow this action, and a person cannot approve it either\n(RFC 0010). Unlike `unauthorized`, the caller is known and allowed in general.",
+          "type": "string"
+        },
+        {
+          "const": "budget_exceeded",
+          "description": "A run or task reached a budget limit (RFC 0010). Retrying does not help; raise the\nbudget.",
+          "type": "string"
+        },
+        {
           "const": "model",
           "description": "The model provider failed or returned something unusable.",
           "type": "string"
@@ -224,7 +272,7 @@
       ]
     },
     "MediaSource": {
-      "description": "Where the bytes of a media part come from.",
+      "description": "Where the bytes of a media part come from.\n\nOnly the server writes [`Blob`](Self::Blob) references: client input that contains one,\nor a source this version does not know, is rejected (RFC 0012, \"Content by reference\").",
       "oneOf": [
         {
           "description": "A URL the model provider can fetch.",
@@ -259,6 +307,37 @@
           "required": [
             "type",
             "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bytes stored in the tenant's `BlobStore`. The model provider adapter resolves the\nreference when it builds a request, so providers never see it.",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef",
+              "description": "The stored blob."
+            },
+            "type": {
+              "const": "blob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "blob"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A source added by a newer version. Its content was lost when this version parsed\nit, so it is never sent to a model or accepted as input.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         }
@@ -370,6 +449,31 @@
         {
           "const": "cancelled",
           "description": "Stopped by a caller.",
+          "type": "string"
+        }
+      ]
+    },
+    "StepEventKind": {
+      "description": "What a journal step is, in a [`RunEvent::StepStarted`] event.",
+      "oneOf": [
+        {
+          "const": "model_call",
+          "description": "A model call.",
+          "type": "string"
+        },
+        {
+          "const": "tool_call",
+          "description": "A tool call.",
+          "type": "string"
+        },
+        {
+          "const": "wait",
+          "description": "A durable wait.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
           "type": "string"
         }
       ]
@@ -610,6 +714,74 @@
         "type",
         "status",
         "usage"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A journal step starts (RFC 0012). The events it produces (deltas, tool events)\nfollow, so a client knows which output belongs to which step.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/StepEventKind",
+          "description": "What the step is."
+        },
+        "step_seq": {
+          "description": "The step's position in the run's journal. Not the envelope's `seq`, which\nnumbers events.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "step_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "step_seq",
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A step is attempted again after its worker stopped. The events of the failed\nattempt were already sent: drop what was shown since the matching\n[`StepStarted`](Self::StepStarted).",
+      "properties": {
+        "step_seq": {
+          "description": "The step's position in the run's journal.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "step_retracted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "step_seq"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The run resumed on another version of its agent.",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/AgentVersion",
+          "description": "The version that ran before."
+        },
+        "to": {
+          "$ref": "#/$defs/AgentVersion",
+          "description": "The version that runs now."
+        },
+        "type": {
+          "const": "agent_version_changed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "from",
+        "to"
       ],
       "type": "object"
     },

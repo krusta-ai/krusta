@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::connector::{
     FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelSettings,
 };
@@ -15,9 +16,11 @@ use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::runner::RequestContext;
 use krusta_core::tool::{
     PendingToolCall, Tool, ToolApprovalRequest, ToolApprovalResponse, ToolContext, ToolSpec,
 };
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -26,7 +29,8 @@ use crate::agent::AgentConfig;
 use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::output::{AgentOutput, Step, StopReason};
-use crate::structured;
+use crate::schema::{self, Applied, SchemaPrompt};
+use crate::structured_stream::StructuredSink;
 use crate::trace::RunTracer;
 
 /// Where the loop sends its events.
@@ -35,34 +39,75 @@ pub(crate) enum Sink {
     Discard,
     /// A bounded channel read by an [`AgentStream`](crate::AgentStream).
     Channel(mpsc::Sender<RunEvent>),
+    /// A [`StructuredStream`](crate::StructuredStream), which also gets the partial answers.
+    Structured(StructuredSink),
 }
 
 impl Sink {
     /// Sends `event`, waiting while the channel is full (backpressure).
     pub(crate) async fn emit(&self, event: RunEvent) {
-        if let Self::Channel(tx) = self {
-            // Fails only when the receiver is gone, and then this future is being dropped
-            // with it: nothing left to tell.
-            let _ = tx.send(event).await;
+        match self {
+            Self::Discard => {}
+            Self::Channel(tx) => {
+                // Fails only when the receiver is gone, and then this future is being
+                // dropped with it: nothing left to tell.
+                let _ = tx.send(event).await;
+            }
+            Self::Structured(sink) => sink.run(event).await,
         }
     }
 
     /// Like [`emit`](Self::emit), but builds the event only when it is sent: with
     /// [`Sink::Discard`] nothing is built (and nothing cloned).
     pub(crate) async fn emit_with(&self, event: impl FnOnce() -> RunEvent) {
-        if let Self::Channel(tx) = self {
-            // See `emit`.
-            let _ = tx.send(event()).await;
+        if !matches!(self, Self::Discard) {
+            self.emit(event()).await;
         }
     }
-}
 
-/// Structured output requested by `generate_as`.
-struct OutputSchema {
-    schema: Value,
-    /// `true` while the schema is sent as `ModelRequest::output_schema`; `false` after the
-    /// provider answered `unsupported`, when it goes into the instructions instead.
-    native: bool,
+    /// Whether model requests are streamed (`false` for `generate`).
+    pub(crate) fn streams(&self) -> bool {
+        !matches!(self, Self::Discard)
+    }
+
+    /// A model request ended with `message` (before its `Message` or `Usage` event): see
+    /// [`StructuredSink::end_request`].
+    pub(crate) async fn end_request(&self, message: &Message, schema: Option<&SchemaPrompt>) {
+        if let Self::Structured(sink) = self {
+            sink.end_request(message, schema).await;
+        }
+    }
+
+    /// A model request is about to be sent with `schema` applied: see
+    /// [`StructuredSink::start_request`].
+    pub(crate) fn start_request(&self, schema: Option<&SchemaPrompt>) {
+        if let Self::Structured(sink) = self {
+            sink.start_request(schema);
+        }
+    }
+
+    /// The model request is sent again (`Auto` falls back to the instructions).
+    pub(crate) async fn resent(&self) {
+        if let Self::Structured(sink) = self {
+            sink.resent().await;
+        }
+    }
+
+    /// A structured-output correction starts a new attempt.
+    pub(crate) async fn correction(&self) {
+        if let Self::Structured(sink) = self {
+            sink.correction().await;
+        }
+    }
+
+    /// The sink of a run's structuring calls: only the structured stream gets their
+    /// partials and `Usage`.
+    pub(crate) fn for_structuring(&self) -> Self {
+        match self {
+            Self::Structured(sink) => Self::Structured(sink.for_structuring()),
+            Self::Discard | Self::Channel(_) => Self::Discard,
+        }
+    }
 }
 
 /// What the loop decided about one tool call before running it.
@@ -124,11 +169,16 @@ pub(crate) struct RunState {
     /// Whether [`load_history`](Self::load_history) already ran.
     history_loaded: bool,
     steps: Vec<Step>,
-    output: Option<OutputSchema>,
+    /// Structured output requested by `generate_as`.
+    output: Option<SchemaPrompt>,
     /// Records trace spans; `None` when the agent has no trace exporter.
     tracer: Option<Arc<RunTracer>>,
     /// Set while the run is suspended for tool approval.
     pending: Option<PendingStep>,
+    /// The caller's context, shared with every tool call.
+    request: Arc<RequestContext>,
+    /// Cancels the tools' token when the run is dropped (finished, failed or cancelled).
+    cancel: CancelOnDrop,
 }
 
 impl RunState {
@@ -138,7 +188,7 @@ impl RunState {
         run_id: RunId,
         input: AgentInput,
         options: GenerateOptions,
-        output_schema: Option<Value>,
+        output: Option<SchemaPrompt>,
     ) -> Result<Self> {
         let conversation = input.into_messages();
         if conversation.is_empty() {
@@ -146,6 +196,9 @@ impl RunState {
                 "agent `{}`: the input needs at least one message",
                 config.id
             )));
+        }
+        if let Some(validate) = &config.context_check {
+            validate(&options.context)?;
         }
         let max_steps = options.max_steps.unwrap_or(config.max_steps);
         let memory = match (&config.memory, &options.thread_id, &options.resource_id) {
@@ -162,6 +215,8 @@ impl RunState {
         run.id = run_id;
         run.thread_id = options.thread_id;
         run.resource_id = options.resource_id;
+        // Memory and the run live in the caller's tenant (RFC 0011).
+        run.tenant_id = options.context.caller.scope.tenant_id.clone();
         run.transition(RunStatus::Running)?;
         let tracer = config
             .traces
@@ -171,6 +226,8 @@ impl RunState {
             tracer,
             model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
             system: config.instructions.resolve(&options.context),
+            request: Arc::new(options.context),
+            cancel: CancelOnDrop::new(CancellationToken::new()),
             settings: options.settings.unwrap_or_else(|| config.settings.clone()),
             tools: config.tool_specs.clone(),
             input_start: 0,
@@ -181,10 +238,7 @@ impl RunState {
             max_steps,
             run,
             steps: Vec::new(),
-            output: output_schema.map(|schema| OutputSchema {
-                schema,
-                native: true,
-            }),
+            output,
             config,
             pending: None,
         })
@@ -193,6 +247,11 @@ impl RunState {
     /// The run record as it is now.
     pub(crate) fn run(&self) -> &Run {
         &self.run
+    }
+
+    /// The id of the run's current trace, `None` without tracing.
+    fn trace_id(&self) -> Option<TraceId> {
+        self.tracer.as_ref().map(|tracer| tracer.trace_id().clone())
     }
 
     /// The run's tracer, to [`end`](RunTracer::end) it once the run's outcome is known
@@ -217,6 +276,23 @@ impl RunState {
             .unwrap_or_default()
     }
 
+    /// The answer to parse for `generate_as`: the `final_answer` tool's arguments when the
+    /// last assistant message called it, otherwise [`last_text`](Self::last_text).
+    pub(crate) fn answer(&self) -> String {
+        self.conversation[self.new_start..]
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .and_then(|m| self.output.as_ref()?.final_answer(m))
+            .unwrap_or_else(|| {
+                let text = self.last_text();
+                match &self.output {
+                    Some(output) => output.unwrap_answer(text),
+                    None => text,
+                }
+            })
+    }
+
     /// Appends a message created outside the loop (a structured-output correction).
     pub(crate) fn push_message(&mut self, message: Message) {
         self.conversation.push(message);
@@ -231,7 +307,7 @@ impl RunState {
         if let (Some(memory), Some(thread), Some(resource)) =
             (&self.memory, &self.run.thread_id, &self.run.resource_id)
         {
-            let history = memory.recall(thread, resource).await?;
+            let history = memory.recall(&self.run.tenant_id, thread, resource).await?;
             let len = history.len();
             self.conversation.splice(0..0, history);
             self.input_start += len;
@@ -247,7 +323,12 @@ impl RunState {
             (&self.memory, &self.run.thread_id, &self.run.resource_id)
         {
             memory
-                .save(thread, resource, &self.conversation[self.input_start..])
+                .save(
+                    &self.run.tenant_id,
+                    thread,
+                    resource,
+                    &self.conversation[self.input_start..],
+                )
                 .await?;
         }
         Ok(())
@@ -275,11 +356,36 @@ impl RunState {
             .await;
             let message = response.message;
             let calls = tool_calls(&message);
+            sink.end_request(&message, self.output.as_ref()).await;
             sink.emit_with(|| RunEvent::Message {
                 message: message.clone(),
             })
             .await;
             self.conversation.push(message.clone());
+            if self
+                .output
+                .as_ref()
+                .is_some_and(SchemaPrompt::answers_with_tool)
+                && calls
+                    .iter()
+                    .any(|call| call.name == schema::FINAL_ANSWER_TOOL)
+            {
+                // The answer is the `final_answer` call: close the step without running
+                // tools, with results that keep the transcript valid.
+                let results = schema::final_answer_results(&message);
+                sink.emit_with(|| RunEvent::Message {
+                    message: results.clone(),
+                })
+                .await;
+                self.conversation.push(results.clone());
+                self.steps.push(Step {
+                    message,
+                    tool_results: Some(results),
+                    usage: response.usage,
+                    finish_reason: response.finish_reason,
+                });
+                return Ok(StopReason::Finished);
+            }
             if calls.is_empty() {
                 self.steps.push(Step {
                     message,
@@ -355,6 +461,7 @@ impl RunState {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
                 arguments: call.arguments.clone(),
+                reason: None,
             })
             .collect();
         Some(ToolApprovalRequest { calls })
@@ -362,14 +469,16 @@ impl RunState {
 
     /// Checks that `response` decides the pending calls of this suspended run, without
     /// changing anything: `invalid_input` when an entry of `calls` names a call that does
-    /// not wait for approval, names a call twice or declines a call and gives its output,
-    /// `conflict` when the run is not
+    /// not wait for approval, names a call twice, declines a call and gives its output, or
+    /// gives edited arguments with an output or a decline; `unsupported` for edited
+    /// arguments (RFC 0012, Phase 4); `conflict` when the run is not
     /// suspended.
     pub(crate) fn check_approval(&self, response: &ToolApprovalResponse) -> Result<()> {
         let request = self.approval_request().ok_or_else(|| {
             Error::conflict(format!("run `{}` is not waiting for approval", self.run.id))
         })?;
         let mut seen = std::collections::HashSet::new();
+        let mut edited = None;
         for entry in &response.calls {
             if !request
                 .calls
@@ -393,6 +502,24 @@ impl RunState {
                     entry.call_id
                 )));
             }
+            if entry.arguments.is_some() {
+                if !entry.approved || entry.output.is_some() {
+                    return Err(Error::invalid_input(format!(
+                        "call `{}` has edited arguments, so it must be approved and have no \
+                         output",
+                        entry.call_id
+                    )));
+                }
+                edited.get_or_insert(&entry.call_id);
+            }
+        }
+        // Refused, never ignored: running the model's arguments after a person approved
+        // others would run what nobody approved (RFC 0004). Checked after every entry, so
+        // an invalid response is reported as such first.
+        if let Some(call_id) = edited {
+            return Err(Error::unsupported(format!(
+                "call `{call_id}`: approving with edited arguments is not supported yet"
+            )));
         }
         Ok(())
     }
@@ -461,6 +588,7 @@ impl RunState {
                 .map_or(FinishReason::ToolCalls, |p| p.finish_reason),
             stop: StopReason::Suspended,
             approval: self.approval_request(),
+            trace_id: self.trace_id(),
         }
     }
 
@@ -475,6 +603,7 @@ impl RunState {
             .last()
             .map_or(FinishReason::Other, |step| step.finish_reason);
         let messages = self.conversation.split_off(self.new_start);
+        let trace_id = self.trace_id();
         Ok(AgentOutput {
             run: self.run,
             messages,
@@ -483,54 +612,53 @@ impl RunState {
             finish_reason,
             stop,
             approval: None,
+            trace_id,
         })
     }
 
-    /// One model call. Falls back to schema-in-instructions once per run when a request with
-    /// `output_schema` fails with `unsupported` (any `unsupported` error, whatever its
-    /// message).
+    /// One model call. With structured output, the schema goes in as the run's
+    /// [`SchemaPrompt`] says; in `Auto` mode a request with `output_schema` that fails with
+    /// `unsupported` (any `unsupported` error, whatever its message) is sent again once with
+    /// the schema in the instructions, which the rest of the run keeps.
     ///
     /// The conversation, the tool specs and the settings are moved into the request and
     /// taken back once the call returns, so a step costs no copy of the history. If the
     /// call's future is dropped they are lost, but so is the run: nothing reads them after.
+    /// Schema instructions put into the last user message are taken out again before the
+    /// conversation is taken back.
     async fn call_model(&mut self, sink: &Sink) -> Result<ModelResponse> {
-        let (system, output_schema) = self.prompt();
         let mut request = ModelRequest {
-            system,
+            system: self.system.clone(),
             messages: std::mem::take(&mut self.conversation),
             tools: std::mem::take(&mut self.tools),
-            output_schema,
+            output_schema: None,
             settings: std::mem::take(&mut self.settings),
         };
+        let system = self.system.as_deref();
+        let mut inline = self
+            .output
+            .as_ref()
+            .map_or_else(Applied::default, |output| {
+                output.apply(system, &mut request)
+            });
+        sink.start_request(self.output.as_ref());
         let mut result = self.send(&request, sink).await;
         if let Err(err) = &result
             && err.code() == ErrorCode::Unsupported
-            && let Some(output) = self.output.as_mut().filter(|o| o.native)
+            && let Some(output) = self.output.as_mut()
+            && output.fall_back()
         {
-            output.native = false;
-            (request.system, request.output_schema) = self.prompt();
+            SchemaPrompt::restore(&mut request, inline);
+            inline = output.apply(self.system.as_deref(), &mut request);
+            sink.resent().await;
+            sink.start_request(Some(output));
             result = self.send(&request, sink).await;
         }
+        SchemaPrompt::restore(&mut request, inline);
         self.conversation = request.messages;
         self.tools = request.tools;
         self.settings = request.settings;
         result
-    }
-
-    /// The system instructions and output schema of the next request.
-    fn prompt(&self) -> (Option<String>, Option<Value>) {
-        match &self.output {
-            None => (self.system.clone(), None),
-            Some(output) if output.native => (self.system.clone(), Some(output.schema.clone())),
-            Some(output) => {
-                let schema = structured::fallback_instructions(&output.schema);
-                let system = match &self.system {
-                    Some(system) => format!("{system}\n\n{schema}"),
-                    None => schema,
-                };
-                (Some(system), None)
-            }
-        }
     }
 
     /// One model request, in a `chat` span when tracing.
@@ -539,72 +667,15 @@ impl RunState {
             .tracer
             .as_ref()
             .map(|tracer| (tracer, tracer.start_chat(&self.model.info())));
-        let result = match sink {
-            Sink::Discard => self.model.generate(request).await,
-            Sink::Channel(_) => self.stream_model(request, sink).await,
+        let result = if sink.streams() {
+            stream_model(self.model.as_ref(), request, sink).await
+        } else {
+            self.model.generate(request).await
         };
         if let Some((tracer, span)) = span {
             tracer.end_chat(&span, result.as_ref().map(|r| r.usage));
         }
         result
-    }
-
-    /// Streams one model answer, forwarding deltas and tool calls, and rebuilds the
-    /// complete assistant message.
-    async fn stream_model(&self, request: &ModelRequest, sink: &Sink) -> Result<ModelResponse> {
-        let mut events = self.model.stream(request).await?;
-        let mut parts: Vec<ContentPart> = Vec::new();
-        while let Some(event) = events.next().await {
-            match event? {
-                ModelEvent::TextDelta { text } => {
-                    sink.emit(RunEvent::TextDelta { text: text.clone() }).await;
-                    match parts.last_mut() {
-                        Some(ContentPart::Text { text: last }) => last.push_str(&text),
-                        _ => parts.push(ContentPart::Text { text }),
-                    }
-                }
-                ModelEvent::ReasoningDelta { text } => {
-                    sink.emit(RunEvent::ReasoningDelta { text: text.clone() })
-                        .await;
-                    match parts.last_mut() {
-                        Some(ContentPart::Reasoning { text: last }) => last.push_str(&text),
-                        _ => parts.push(ContentPart::Reasoning { text }),
-                    }
-                }
-                ModelEvent::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                } => {
-                    sink.emit(RunEvent::ToolCall {
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    })
-                    .await;
-                    parts.push(ContentPart::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                    });
-                }
-                ModelEvent::Finish {
-                    finish_reason,
-                    usage,
-                } => {
-                    return Ok(ModelResponse {
-                        message: Message::new(Role::Assistant, parts),
-                        finish_reason,
-                        usage,
-                    });
-                }
-                // Event kinds added later carry nothing this version can use.
-                _ => {}
-            }
-        }
-        Err(Error::model(
-            "the model stream ended without a finish event",
-        ))
     }
 
     /// Runs the calls concurrently, at most `max_parallel_tools` at a time (no spawn: the
@@ -647,6 +718,9 @@ impl RunState {
                 let mut ctx = ToolContext::new(self.run.id.clone(), call.id.clone());
                 ctx.thread_id.clone_from(&self.run.thread_id);
                 ctx.resource_id.clone_from(&self.run.resource_id);
+                ctx.agent_id = Some(self.config.id.clone());
+                ctx.request = Arc::clone(&self.request);
+                ctx.cancellation = self.cancel.token().clone();
                 tool.call(&ctx, call.arguments).await
             }
             CallDecision::Reject(err) => Err(err),
@@ -690,6 +764,68 @@ impl RunState {
             CallDecision::Allow(Arc::clone(&tool.tool))
         }
     }
+}
+
+/// Streams one model answer, forwarding deltas and tool calls, and rebuilds the
+/// complete assistant message.
+pub(crate) async fn stream_model(
+    model: &dyn ModelProvider,
+    request: &ModelRequest,
+    sink: &Sink,
+) -> Result<ModelResponse> {
+    let mut events = model.stream(request).await?;
+    let mut parts: Vec<ContentPart> = Vec::new();
+    while let Some(event) = events.next().await {
+        match event? {
+            ModelEvent::TextDelta { text } => {
+                sink.emit(RunEvent::TextDelta { text: text.clone() }).await;
+                match parts.last_mut() {
+                    Some(ContentPart::Text { text: last }) => last.push_str(&text),
+                    _ => parts.push(ContentPart::Text { text }),
+                }
+            }
+            ModelEvent::ReasoningDelta { text } => {
+                sink.emit(RunEvent::ReasoningDelta { text: text.clone() })
+                    .await;
+                match parts.last_mut() {
+                    Some(ContentPart::Reasoning { text: last }) => last.push_str(&text),
+                    _ => parts.push(ContentPart::Reasoning { text }),
+                }
+            }
+            ModelEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                sink.emit(RunEvent::ToolCall {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                })
+                .await;
+                parts.push(ContentPart::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                });
+            }
+            ModelEvent::Finish {
+                finish_reason,
+                usage,
+            } => {
+                return Ok(ModelResponse {
+                    message: Message::new(Role::Assistant, parts),
+                    finish_reason,
+                    usage,
+                });
+            }
+            // Event kinds added later carry nothing this version can use.
+            _ => {}
+        }
+    }
+    Err(Error::model(
+        "the model stream ended without a finish event",
+    ))
 }
 
 /// The decision for a call that needed approval, from a person's `response`.

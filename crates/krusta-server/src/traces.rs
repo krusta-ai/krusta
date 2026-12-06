@@ -239,6 +239,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn passes_the_trace_exporter_suite() {
+        krusta_testkit::trace::run_all(MemoryTraces::default).await;
+    }
+
+    #[tokio::test]
     async fn lists_newest_first_and_evicts_oldest() {
         let traces = MemoryTraces::new(2);
         let a = TraceId::from_u128(0xa);

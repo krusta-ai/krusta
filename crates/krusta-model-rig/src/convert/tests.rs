@@ -1,6 +1,7 @@
 use super::*;
 use krusta_core::connector::ModelSettings;
 use krusta_core::id::ToolCallId;
+use krusta_core::message::{BlobKey, BlobRef};
 use rig_core::serde_json::{self, json};
 
 fn call_id(id: &str) -> ToolCallId {
@@ -116,6 +117,24 @@ fn unknown_image_media_type_is_unsupported() {
     );
     let err = to_rig_request(&request(vec![msg])).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);
+}
+
+#[test]
+fn blob_and_unknown_image_sources_are_unsupported() {
+    let blob = MediaSource::Blob {
+        blob: BlobRef::new(BlobKey::try_from("runs/run_1/media/0").unwrap(), 3),
+    };
+    for source in [blob, MediaSource::Unknown] {
+        let msg = Message::new(
+            Role::User,
+            vec![ContentPart::Image {
+                media_type: "image/png".into(),
+                source,
+            }],
+        );
+        let err = to_rig_request(&request(vec![msg])).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unsupported);
+    }
 }
 
 #[test]
@@ -287,13 +306,14 @@ fn part_names_are_the_wire_tags() {
 #[test]
 fn tools_schema_and_settings() {
     let mut req = request(vec![Message::user("q")]);
-    req.tools = vec![ToolSpec {
-        name: ToolName::from_static("get_weather"),
-        description: "Weather.".into(),
-        input_schema: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
-        output_schema: Some(json!({"type": "number"})),
-        requires_approval: false,
-    }];
+    req.tools = vec![
+        ToolSpec::new(
+            ToolName::from_static("get_weather"),
+            "Weather.",
+            json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        )
+        .with_output_schema(json!({"type": "number"})),
+    ];
     req.output_schema = Some(json!({"type": "object"}));
     req.settings = ModelSettings {
         temperature: Some(0.7),
@@ -331,13 +351,11 @@ fn schemas_are_sent_without_a_root_dollar_schema() {
         "$defs": {"City": {"type": "string"}}
     });
     let mut req = request(vec![Message::user("q")]);
-    req.tools = vec![ToolSpec {
-        name: ToolName::from_static("plan_trip"),
-        description: "Plan.".into(),
-        input_schema: schema.clone(),
-        output_schema: None,
-        requires_approval: false,
-    }];
+    req.tools = vec![ToolSpec::new(
+        ToolName::from_static("plan_trip"),
+        "Plan.",
+        schema.clone(),
+    )];
     req.output_schema = Some(schema);
     let out = to_rig_request(&req).unwrap();
     assert_eq!(out.tools[0].parameters, expected);

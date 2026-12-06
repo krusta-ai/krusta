@@ -6,7 +6,7 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::{ToTokens, quote_spanned};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
@@ -123,6 +123,9 @@ const MAX_TOOL_NAME_LEN: usize = 64;
 ///   be 1 to 64 characters among `A-Z a-z 0-9 _ -`.
 /// - `description = "..."`: replaces the doc comment as the description. A tool needs one
 ///   of the two.
+/// - `effect = "read_only"`: whether a call may run again with the same arguments, one of
+///   `"read_only"`, `"idempotent"` and `"non_idempotent"` (`TypedTool::EFFECT`, see
+///   `ToolEffect`). Defaults to `"non_idempotent"`.
 /// - `crate = path`: where the Krusta items live. Defaults to `::krusta`. Set it to
 ///   `::krusta_core` when you depend on `krusta-core` instead of `krusta`.
 ///
@@ -132,7 +135,7 @@ const MAX_TOOL_NAME_LEN: usize = 64;
 /// `self`, does not take exactly two parameters, takes the context by value instead of
 /// `&ToolContext`, is generic, does not return `krusta::Result<Output>`, has a doc comment
 /// that is not a literal (`#[doc = concat!(...)]`) and no `description`, has no
-/// description, repeats an argument, has an invalid tool name, or is named so that the
+/// description, repeats an argument, has an invalid tool name or effect, or is named so that the
 /// generated struct would have the function's own name.
 #[proc_macro_attribute]
 pub fn tool(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -155,6 +158,7 @@ pub fn tool(args: TokenStream, item: TokenStream) -> TokenStream {
 struct Options {
     name: Option<LitStr>,
     description: Option<LitStr>,
+    effect: Option<LitStr>,
     krate: Option<Path>,
 }
 
@@ -164,6 +168,8 @@ impl Options {
             ("name", &mut self.name)
         } else if meta.path.is_ident("description") {
             ("description", &mut self.description)
+        } else if meta.path.is_ident("effect") {
+            ("effect", &mut self.effect)
         } else if meta.path.is_ident("crate") {
             if self.krate.is_some() {
                 return Err(meta.error("duplicate `crate` argument"));
@@ -171,9 +177,10 @@ impl Options {
             self.krate = Some(meta.value()?.parse()?);
             return Ok(());
         } else {
-            return Err(
-                meta.error("unknown `#[tool]` argument; expected `name`, `description` or `crate`")
-            );
+            return Err(meta.error(
+                "unknown `#[tool]` argument; expected `name`, `description`, `effect` or \
+                     `crate`",
+            ));
         };
         if slot.is_some() {
             return Err(meta.error(format!("duplicate `{key}` argument")));
@@ -181,6 +188,25 @@ impl Options {
         *slot = Some(meta.value()?.parse()?);
         Ok(())
     }
+}
+
+/// The `EFFECT` constant for `effect = "..."`, or an error naming the accepted values.
+fn effect_const(lit: &LitStr, krate: &Path) -> syn::Result<TokenStream2> {
+    let variant = match lit.value().as_str() {
+        "read_only" => quote!(ReadOnly),
+        "idempotent" => quote!(Idempotent),
+        "non_idempotent" => quote!(NonIdempotent),
+        _ => {
+            return Err(syn::Error::new(
+                lit.span(),
+                "invalid tool effect; expected \"read_only\", \"idempotent\" or \
+                 \"non_idempotent\"",
+            ));
+        }
+    };
+    Ok(quote! {
+        const EFFECT: #krate::tool::ToolEffect = #krate::tool::ToolEffect::#variant;
+    })
 }
 
 fn expand(options: Options, function: &ItemFn) -> syn::Result<TokenStream2> {
@@ -217,6 +243,10 @@ fn expand(options: Options, function: &ItemFn) -> syn::Result<TokenStream2> {
     }
 
     let krate = options.krate.unwrap_or_else(|| syn::parse_quote!(::krusta));
+    let effect = options
+        .effect
+        .map(|lit| effect_const(&lit, &krate))
+        .transpose()?;
     let vis = &function.vis;
     let fn_ident = &sig.ident;
     let struct_name = upper_camel_case(&sig.ident.unraw().to_string());
@@ -251,6 +281,7 @@ fn expand(options: Options, function: &ItemFn) -> syn::Result<TokenStream2> {
             type Output = #output_ty;
             const NAME: #krate::id::ToolName = #krate::id::ToolName::from_static(#name);
             const DESCRIPTION: &'static str = #description;
+            #effect
 
             async fn run(
                 &self,

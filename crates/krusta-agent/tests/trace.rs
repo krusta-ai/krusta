@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
 use krusta_core::connector::TraceExporter;
 use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ThreadId, ToolName};
 use krusta_core::runner::{AgentRunner, RunInput};
-use krusta_core::tool::{ToolContext, TypedTool};
+use krusta_core::tool::{ToolApprovalResponse, ToolContext, TypedTool};
 use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, attr};
 use krusta_core::{Error, ErrorCode, Result, async_trait};
 use serde_json::{Value, json};
@@ -103,11 +103,12 @@ async fn a_run_with_one_tool_call_produces_the_genai_span_tree() {
         .with_run_id(RunId::try_from("run_1").unwrap())
         .with_thread(ThreadId::try_from("t_1").unwrap());
 
-    agent.generate("Hi", options).await.unwrap();
+    let output = agent.generate("Hi", options).await.unwrap();
 
     let spans = recorder.single();
     assert_eq!(spans.len(), 4, "root, chat, tool, chat");
     let root = root(&spans);
+    assert_eq!(output.trace_id.as_ref(), Some(&root.trace_id));
     for span in &spans {
         assert_eq!(span.trace_id, root.trace_id);
         assert!(span.start_time_unix_nano <= span.end_time_unix_nano);
@@ -530,6 +531,48 @@ async fn a_dropped_generate_future_exports_cancelled_spans() {
 }
 
 #[tokio::test]
+async fn without_an_exporter_the_output_has_no_trace_id() {
+    let agent = Agent::builder("support")
+        .model_arc(ScriptedModel::new([text("Hello")]))
+        .build()
+        .unwrap();
+    let output = agent
+        .generate("Hi", GenerateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(output.trace_id, None);
+}
+
+#[tokio::test]
+async fn a_resumed_run_returns_the_trace_id_of_its_new_segment() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([calls(&[("c1", "refund", json!({}))]), text("Refunded.")]);
+    let agent = traced(model, &recorder)
+        .tool_arc(Echo::new("refund"))
+        .require_approval("refund")
+        .build()
+        .unwrap();
+
+    let suspended = agent
+        .generate("Refund A1", GenerateOptions::default())
+        .await
+        .unwrap();
+    let resumed = agent
+        .resume(&suspended.run.id, ToolApprovalResponse::approve_all())
+        .await
+        .unwrap();
+
+    let batches = recorder.batches();
+    assert_eq!(batches.len(), 2, "one batch per segment");
+    assert_eq!(
+        suspended.trace_id.as_ref(),
+        Some(&root(&batches[0]).trace_id)
+    );
+    assert_eq!(resumed.trace_id.as_ref(), Some(&root(&batches[1]).trace_id));
+    assert_ne!(suspended.trace_id, resumed.trace_id);
+}
+
+#[tokio::test]
 async fn a_structured_fallback_marks_the_root_span_without_the_answer() {
     const MARKER: &str = "MODEL-OUTPUT-MARKER-91c2";
     let recorder = Arc::new(Recorder::default());
@@ -567,4 +610,53 @@ async fn a_parsed_structured_answer_has_no_fallback_mark() {
             .attributes
             .contains_key(attr::KRUSTA_OUTPUT_FALLBACK)
     );
+}
+
+#[tokio::test]
+async fn structuring_calls_are_chat_spans_of_the_run() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text("x is one")]);
+    let structurer = ScriptedModel::new([text(r#"{"x": 1}"#)]);
+    let agent = traced(model, &recorder).build().unwrap();
+    let options = GenerateOptions::default()
+        .with_structuring_model(StructuringModel::from_arc(structurer as _));
+
+    let result = agent.generate_as::<Point>("Point?", options).await.unwrap();
+
+    let spans = recorder.single();
+    assert_eq!(
+        named(&spans, "chat scripted").len(),
+        2,
+        "agent and structuring calls"
+    );
+    let root = root(&spans);
+    assert_eq!(
+        attr_of(root, attr::GEN_AI_USAGE_INPUT_TOKENS),
+        &json!(result.output.usage().input_tokens)
+    );
+}
+
+#[tokio::test]
+async fn stream_as_exports_before_done_with_structuring_spans() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text("x is one")]);
+    let structurer = ScriptedModel::new([text(r#"{"x": 1}"#)]);
+    let agent = traced(model, &recorder).build().unwrap();
+    let options = GenerateOptions::default()
+        .with_structuring_model(StructuringModel::from_arc(structurer as _));
+
+    let mut stream = agent.stream_as::<Point>("Point?", options);
+    let mut done = false;
+    while let Some(event) = stream.next().await {
+        if let krusta_agent::StructuredEvent::Done(result) = event {
+            assert!(result.is_ok());
+            assert_eq!(recorder.batches().len(), 1, "exported before Done");
+            done = true;
+        }
+    }
+
+    assert!(done);
+    let spans = recorder.single();
+    assert_eq!(named(&spans, "chat scripted").len(), 2);
+    assert_eq!(root(&spans).status, SpanStatus::Ok);
 }

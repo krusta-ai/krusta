@@ -18,15 +18,15 @@ use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
 use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, RunId, ThreadId};
+use krusta_core::id::{AgentId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::owner::Owner;
 use krusta_core::page::Page;
+use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{Error, ErrorCode, Result};
-use krusta_server::{Caller, Server, ServerState, SimpleAuth, StreamConfig};
+use krusta_server::{CallerContext, Server, ServerState, SimpleAuth, StreamConfig};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
@@ -279,7 +279,17 @@ async fn create_run_waits_and_returns_messages() {
     {
         let seen = agent.seen.lock().unwrap();
         assert_eq!(seen[0].messages[0].text(), "Oi");
-        assert_eq!(seen[0].context.user_id.as_deref(), Some("tester"));
+        assert_eq!(
+            seen[0]
+                .context
+                .caller
+                .principal
+                .as_ref()
+                .and_then(Principal::key)
+                .map(String::from)
+                .as_deref(),
+            Some("user:tester")
+        );
     }
 
     let res = send(
@@ -699,8 +709,11 @@ async fn stored_runs_are_hidden_from_other_users() {
     let run: Run = serde_json::from_value(json_body(res).await).unwrap();
     assert_eq!(run.status(), RunStatus::Completed);
     assert_eq!(
-        run.owner.and_then(|owner| owner.user_id).as_deref(),
-        Some("tester")
+        run.owner
+            .and_then(|owner| owner.key())
+            .map(String::from)
+            .as_deref(),
+        Some("user:tester")
     );
     let res = send(
         &router,
@@ -713,9 +726,8 @@ async fn stored_runs_are_hidden_from_other_users() {
 /// A run left `running` in the store by a previous process, owned by `owner`.
 async fn stored_running_run(server: &Server, owner: Option<&str>) -> RunId {
     let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
-    run.owner = owner.map(|user| Owner {
-        user_id: Some(user.into()),
-        tenant_id: None,
+    run.owner = owner.map(|user| Principal::User {
+        user_id: user.try_into().expect("a valid id"),
     });
     run.transition(RunStatus::Running).unwrap();
     server.state().store().put_run(&run).await.unwrap();
@@ -735,7 +747,13 @@ async fn stored_unfinished_runs_are_hidden_from_other_users() {
     let id = stored_running_run(&server, Some("tester")).await;
 
     assert_run_hidden_from_others(&router, &id).await;
-    let stored = server.state().store().get_run(&id).await.unwrap().unwrap();
+    let stored = server
+        .state()
+        .store()
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.status(), RunStatus::Running);
 
     // The owner can still cancel it.
@@ -984,13 +1002,16 @@ async fn authenticate_parts_can_read_request_extensions() {
             parts: &axum::http::request::Parts,
         ) -> Result<RequestContext> {
             match parts.extensions.get::<Forwarded>() {
-                Some(Forwarded(user)) => Ok(RequestContext::for_user(user.clone())),
+                Some(Forwarded(user)) => Ok(RequestContext::for_user(user.as_str().try_into()?)),
                 None => self.authenticate(&parts.headers).await,
             }
         }
     }
-    async fn whoami(Caller(caller): Caller) -> String {
-        caller.user_id.unwrap_or_default()
+    async fn whoami(CallerContext(caller): CallerContext) -> String {
+        match caller.caller.principal {
+            Some(Principal::User { user_id }) => user_id.into(),
+            _ => String::new(),
+        }
     }
     let server = Server::builder()
         .auth(Arc::new(ForwardedAuth))
@@ -1017,10 +1038,49 @@ async fn authenticate_parts_can_read_request_extensions() {
     );
 }
 
+/// An authenticator that lets a request in without naming a caller would put it with the
+/// callers of an open API, sharing what has no owner: the server answers `401` instead.
+#[tokio::test]
+async fn an_authenticated_context_without_a_principal_is_rejected() {
+    struct Anonymous;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for Anonymous {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            Ok(RequestContext::default())
+        }
+    }
+    let server = Server::builder().auth(Arc::new(Anonymous)).build().unwrap();
+    let res = send(&server.router(), request(Method::GET, "/v1/agents", None)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The server is single-tenant (RFC 0006, `TenancyMode::Single`): a caller that an
+/// authenticator puts in another tenant is rejected, never served from `default`.
+#[tokio::test]
+async fn a_caller_of_another_tenant_is_rejected() {
+    struct Acme;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for Acme {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            let ana = Principal::User {
+                user_id: krusta_core::id::UserId::from_static("ana"),
+            };
+            let scope = krusta_core::scope::Scope::tenant("acme".try_into()?);
+            Ok(RequestContext::new(krusta_core::principal::Caller::new(
+                Some(ana),
+                scope,
+            )))
+        }
+    }
+    let server = Server::builder().auth(Arc::new(Acme)).build().unwrap();
+    let res = send(&server.router(), request(Method::GET, "/v1/agents", None)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// Issue #35: a custom route reaches an agent through the shared state, behind auth.
 #[tokio::test]
 async fn custom_routes_reach_agents_and_require_auth() {
-    async fn ask(State(state): State<ServerState>, Caller(caller): Caller) -> String {
+    async fn ask(State(state): State<ServerState>, CallerContext(caller): CallerContext) -> String {
         let agent = state.agent(&AgentId::try_from("support").unwrap()).unwrap();
         let id = state
             .runs()
@@ -1089,8 +1149,8 @@ async fn run_in_thread(
     send(router, req).await.status()
 }
 
-/// Issue #290: threads, their messages and resources belong to the caller that created
-/// them; other callers get the answers of an unknown id.
+/// Issue #290: threads and their messages belong to the caller that created them; other
+/// callers get the answers of an unknown id.
 #[tokio::test]
 async fn threads_of_other_users_are_hidden() {
     let router = server(vec![Arc::new(FakeAgent::new("hello", hello_script()))]);
@@ -1114,20 +1174,32 @@ async fn threads_of_other_users_are_hidden() {
     let res = send(&router, as_other(Method::DELETE, "/v1/threads/t1", None)).await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
 
-    // Another caller cannot run in the thread or the resource, even with a mismatched
-    // resource (which would be a `conflict` for the owner).
-    for (thread, resource) in [
-        (Some("t1"), None),
-        (Some("t1"), Some("r2")),
-        (Some("t2"), Some("r1")),
-        (None, Some("r1")),
-    ] {
+    // Another caller cannot run in the thread, even with a mismatched resource (which
+    // would be a `conflict` for the owner).
+    for resource in [None, Some("r2"), Some("r1")] {
         assert_eq!(
-            run_in_thread(&router, OTHER_TOKEN, thread, resource).await,
+            run_in_thread(&router, OTHER_TOKEN, Some("t1"), resource).await,
             StatusCode::NOT_FOUND,
-            "{thread:?} {resource:?}"
+            "{resource:?}"
         );
     }
+    // A resource id is scoped by its owner: the other caller uses `r1` too, in its own
+    // threads, and still lists none of the owner's.
+    for thread in [Some("t2"), None] {
+        assert_eq!(
+            run_in_thread(&router, OTHER_TOKEN, thread, Some("r1")).await,
+            StatusCode::OK,
+            "{thread:?}"
+        );
+    }
+    let res = send(
+        &router,
+        as_other(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    assert!(page.items.iter().all(|thread| thread["id"] != "t1"));
+    assert!(page.items.iter().any(|thread| thread["id"] == "t2"));
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t1"), Some("r2")).await,
         StatusCode::CONFLICT
@@ -1137,7 +1209,10 @@ async fn threads_of_other_users_are_hidden() {
     let res = send(&router, request(Method::GET, "/v1/threads/t1", None)).await;
     assert_eq!(res.status(), StatusCode::OK);
     let thread: Value = json_body(res).await;
-    assert_eq!(thread["owner"]["user_id"], "tester");
+    assert_eq!(
+        thread["owner"],
+        json!({ "type": "user", "user_id": "tester" })
+    );
     let res = send(
         &router,
         request(Method::GET, "/v1/threads?resource_id=r1", None),
@@ -1161,34 +1236,40 @@ impl krusta_core::connector::ThreadStore for RacingStore {
     async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
         self.inner.create_thread(t).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<krusta_core::connector::Thread>> {
+    async fn get_thread(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+    ) -> Result<Option<krusta_core::connector::Thread>> {
         if !self.missed.swap(true, Ordering::SeqCst) {
             return Ok(None);
         }
-        self.inner.get_thread(id).await
+        self.inner.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
         if self.fail_list {
             return Err(Error::backend("database unavailable"));
         }
-        self.inner.list_threads(r, p).await
+        self.inner.list_threads(tenant, r, p).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.inner.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, t: &ThreadId, m: &[Message]) -> Result<()> {
-        self.inner.append_messages(t, m).await
+    async fn append_messages(&self, tenant: &TenantId, t: &ThreadId, m: &[Message]) -> Result<()> {
+        self.inner.append_messages(tenant, t, m).await
     }
     async fn list_messages(
         &self,
+        tenant: &TenantId,
         t: &ThreadId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<Message>> {
-        self.inner.list_messages(t, p).await
+        self.inner.list_messages(tenant, t, p).await
     }
 }
 
@@ -1197,17 +1278,22 @@ impl krusta_core::connector::RunStore for RacingStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
         self.inner.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.inner.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
-        self.inner.put_checkpoint(c).await
+    async fn put_checkpoint(
+        &self,
+        tenant: &TenantId,
+        c: &krusta_core::connector::Checkpoint,
+    ) -> Result<()> {
+        self.inner.put_checkpoint(tenant, c).await
     }
     async fn latest_checkpoint(
         &self,
+        tenant: &TenantId,
         id: &RunId,
     ) -> Result<Option<krusta_core::connector::Checkpoint>> {
-        self.inner.latest_checkpoint(id).await
+        self.inner.latest_checkpoint(tenant, id).await
     }
 }
 
@@ -1222,9 +1308,8 @@ async fn racing_server(owner: &str) -> Router {
     let mut theirs =
         krusta_core::connector::Thread::new(krusta_core::id::ResourceId::try_from("r9").unwrap());
     theirs.id = ThreadId::try_from("t9").unwrap();
-    theirs.owner = Some(Owner {
-        user_id: Some(owner.into()),
-        tenant_id: None,
+    theirs.owner = Some(Principal::User {
+        user_id: owner.try_into().expect("a valid id"),
     });
     krusta_core::connector::ThreadStore::create_thread(&store.inner, &theirs)
         .await
@@ -1239,7 +1324,7 @@ async fn racing_server(owner: &str) -> Router {
         .router()
 }
 
-/// A store failure while checking a resource is an error, not an empty listing.
+/// A store failure while listing a resource's threads is an error, not an empty listing.
 #[tokio::test]
 async fn a_failing_store_is_not_an_empty_thread_listing() {
     let store = Arc::new(RacingStore {
@@ -1266,8 +1351,8 @@ async fn a_failing_store_is_not_an_empty_thread_listing() {
 /// id, not `409`.
 #[tokio::test]
 async fn a_thread_id_taken_concurrently_is_not_found() {
-    // A fresh resource passes the resource check; creating the thread then conflicts.
-    let router = racing_server("intruder").await;
+    // The first read misses the thread; creating it then conflicts.
+    let router = racing_server("other").await;
     assert_eq!(
         run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
         StatusCode::NOT_FOUND
@@ -1290,20 +1375,20 @@ async fn a_thread_created_concurrently_by_the_caller_is_used() {
     );
 }
 
-/// A resource whose newest thread belongs to another caller (two callers claimed it at
-/// the same moment) is not usable, even through the caller's own older thread.
+/// A resource id is scoped by its owner (RFC 0006, "Resources"): another caller's newer
+/// thread under the same resource id changes nothing for the caller, who keeps running in
+/// its own thread, starts new ones there, and lists only its own.
 #[tokio::test]
-async fn a_resource_held_by_another_caller_is_not_found() {
+async fn a_resource_id_used_by_another_caller_stays_usable() {
     use krusta_core::connector::ThreadStore;
 
     let store = Arc::new(krusta_core::memory::MemoryStore::default());
     let resource = krusta_core::id::ResourceId::try_from("r1").unwrap();
-    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "intruder", 2_000)] {
+    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "other", 2_000)] {
         let mut thread = krusta_core::connector::Thread::new(resource.clone());
         thread.id = ThreadId::try_from(id).unwrap();
-        thread.owner = Some(Owner {
-            user_id: Some(user.into()),
-            tenant_id: None,
+        thread.owner = Some(Principal::User {
+            user_id: user.try_into().expect("a valid id"),
         });
         thread.created_at = krusta_core::time::Timestamp(millis);
         store.create_thread(&thread).await.unwrap();
@@ -1319,10 +1404,32 @@ async fn a_resource_held_by_another_caller_is_not_found() {
     for resource in [Some("r1"), None] {
         assert_eq!(
             run_in_thread(&router, TOKEN, Some("t1"), resource).await,
-            StatusCode::NOT_FOUND,
+            StatusCode::OK,
             "{resource:?}"
         );
     }
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t3"), Some("r1")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        run_in_thread(&router, TOKEN, None, Some("r1")).await,
+        StatusCode::OK
+    );
+    let res = send(
+        &router,
+        request(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut ids: Vec<String> = json_body(res).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["t1", "t3"]);
 }
 
 /// A span of `trace` that names `run`.
@@ -1436,29 +1543,37 @@ impl krusta_core::connector::ThreadStore for SlowStore {
     }
     async fn get_thread(
         &self,
+        tenant: &TenantId,
         id: &krusta_core::id::ThreadId,
     ) -> Result<Option<krusta_core::connector::Thread>> {
-        self.0.get_thread(id).await
+        self.0.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
-        self.0.list_threads(r, p).await
+        self.0.list_threads(tenant, r, p).await
     }
-    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
-        self.0.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.0.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
-        self.0.append_messages(t, m).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        t: &krusta_core::id::ThreadId,
+        m: &[Message],
+    ) -> Result<()> {
+        self.0.append_messages(tenant, t, m).await
     }
     async fn list_messages(
         &self,
+        tenant: &TenantId,
         t: &krusta_core::id::ThreadId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<Message>> {
-        self.0.list_messages(t, p).await
+        self.0.list_messages(tenant, t, p).await
     }
 }
 
@@ -1470,17 +1585,22 @@ impl krusta_core::connector::RunStore for SlowStore {
         }
         self.0.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.0.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.0.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
-        self.0.put_checkpoint(c).await
+    async fn put_checkpoint(
+        &self,
+        tenant: &TenantId,
+        c: &krusta_core::connector::Checkpoint,
+    ) -> Result<()> {
+        self.0.put_checkpoint(tenant, c).await
     }
     async fn latest_checkpoint(
         &self,
+        tenant: &TenantId,
         r: &RunId,
     ) -> Result<Option<krusta_core::connector::Checkpoint>> {
-        self.0.latest_checkpoint(r).await
+        self.0.latest_checkpoint(tenant, r).await
     }
 }
 
@@ -1562,7 +1682,7 @@ async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
             (2, "run_finished".to_owned())
         ]
     );
-    let stored = krusta_core::connector::RunStore::get_run(store.as_ref(), &id)
+    let stored = krusta_core::connector::RunStore::get_run(store.as_ref(), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -1584,29 +1704,37 @@ impl krusta_core::connector::ThreadStore for JsonRunStore {
     }
     async fn get_thread(
         &self,
+        tenant: &TenantId,
         id: &krusta_core::id::ThreadId,
     ) -> Result<Option<krusta_core::connector::Thread>> {
-        self.threads.get_thread(id).await
+        self.threads.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
-        self.threads.list_threads(r, p).await
+        self.threads.list_threads(tenant, r, p).await
     }
-    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
-        self.threads.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.threads.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
-        self.threads.append_messages(t, m).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        t: &krusta_core::id::ThreadId,
+        m: &[Message],
+    ) -> Result<()> {
+        self.threads.append_messages(tenant, t, m).await
     }
     async fn list_messages(
         &self,
+        tenant: &TenantId,
         t: &krusta_core::id::ThreadId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<Message>> {
-        self.threads.list_messages(t, p).await
+        self.threads.list_messages(tenant, t, p).await
     }
 }
 
@@ -1617,18 +1745,23 @@ impl krusta_core::connector::RunStore for JsonRunStore {
         self.runs.lock().unwrap().insert(run.id.clone(), value);
         Ok(())
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, _tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
         let value = self.runs.lock().unwrap().get(id).cloned();
         Ok(value.map(|v| serde_json::from_value(v).unwrap()))
     }
-    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
-        self.threads.put_checkpoint(c).await
+    async fn put_checkpoint(
+        &self,
+        tenant: &TenantId,
+        c: &krusta_core::connector::Checkpoint,
+    ) -> Result<()> {
+        self.threads.put_checkpoint(tenant, c).await
     }
     async fn latest_checkpoint(
         &self,
+        tenant: &TenantId,
         r: &RunId,
     ) -> Result<Option<krusta_core::connector::Checkpoint>> {
-        self.threads.latest_checkpoint(r).await
+        self.threads.latest_checkpoint(tenant, r).await
     }
 }
 

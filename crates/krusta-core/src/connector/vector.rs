@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::Result;
+use crate::id::TenantId;
 
 /// How similarity is measured. Fixed when the index is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -96,8 +97,16 @@ pub struct VectorMatch {
 ///
 /// # Contract (checked by `krusta_testkit::vector`)
 ///
+/// - Every method works in its `tenant` (RFC 0011): an index name is unique per tenant, so
+///   the same name in two tenants names two indexes, and no record written in one tenant
+///   is queried, replaced or deleted through another. A backend that cannot keep the
+///   tenant yet answers writes in any tenant but `default` with `unsupported` and reads
+///   there as `not_found`, like an unknown index
+///   ([`ensure_local_tenant`](crate::connector::ensure_local_tenant)).
 /// - `create_index` with the same settings twice succeeds; with other dimensions or
 ///   metric it fails with `conflict`.
+/// - `create_index` may fail with `unsupported` for a dimension count the backend cannot
+///   store (Cloudflare Vectorize: 32 to 1536).
 /// - Every operation on an unknown index fails with `not_found`.
 /// - `upsert` and `query` fail with `invalid_input` when a vector does not have the
 ///   index's dimensions, and `upsert` writes nothing in that case.
@@ -128,14 +137,20 @@ pub trait VectorStore: Send + Sync {
     /// with different settings it fails with `conflict`.
     async fn create_index(
         &self,
+        tenant: &TenantId,
         index: &str,
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()>;
     /// Inserts or replaces records. Vectors must have the index's dimensions.
-    async fn upsert(&self, index: &str, records: &[VectorRecord]) -> Result<()>;
+    async fn upsert(&self, tenant: &TenantId, index: &str, records: &[VectorRecord]) -> Result<()>;
     /// Returns the most similar records, best first.
-    async fn query(&self, index: &str, query: &VectorQuery) -> Result<Vec<VectorMatch>>;
+    async fn query(
+        &self,
+        tenant: &TenantId,
+        index: &str,
+        query: &VectorQuery,
+    ) -> Result<Vec<VectorMatch>>;
     /// Deletes records by id. Missing ids are ignored.
-    async fn delete(&self, index: &str, ids: &[String]) -> Result<()>;
+    async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()>;
 }

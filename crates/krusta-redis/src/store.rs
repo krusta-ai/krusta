@@ -3,8 +3,10 @@
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
+};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
@@ -237,6 +239,8 @@ fn to_isize(n: usize) -> Result<isize> {
 #[async_trait]
 impl ThreadStore for RedisStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        // No tenant in the keys until the backend keys by tenant (RFC 0011).
+        ensure_local_tenant(&thread.tenant_id, "RedisStore")?;
         let json = encode(thread)?;
         let mut conn = self.conn.clone();
         let created: i64 = CREATE_THREAD
@@ -258,7 +262,10 @@ impl ThreadStore for RedisStore {
         }
     }
 
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
             .get(self.thread_key(id))
@@ -269,9 +276,16 @@ impl ThreadStore for RedisStore {
 
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let start = match &page.cursor {
             Some(cursor) => {
                 check_thread_cursor(cursor)?;
@@ -321,7 +335,8 @@ impl ThreadStore for RedisStore {
         Ok(Page { items, next_cursor })
     }
 
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        ensure_local_tenant(tenant, "RedisStore")?;
         let mut conn = self.conn.clone();
         let _: i64 = DELETE_THREAD
             .key(self.thread_key(id))
@@ -333,7 +348,13 @@ impl ThreadStore for RedisStore {
         Ok(())
     }
 
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        ensure_local_tenant(tenant, "RedisStore")?;
         let jsons = messages
             .iter()
             .map(encode)
@@ -353,7 +374,18 @@ impl ThreadStore for RedisStore {
         }
     }
 
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let start = parse_offset(page.cursor.as_deref())?;
         let limit = page.effective_limit();
         let mut conn = self.conn.clone();
@@ -379,13 +411,17 @@ impl ThreadStore for RedisStore {
 #[async_trait]
 impl RunStore for RedisStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
+        ensure_local_tenant(&run.tenant_id, "RedisStore")?;
         let json = encode(run)?;
         let mut conn = self.conn.clone();
         let result: RedisResult<()> = conn.set(self.key("run", run.id.as_str()), json).await;
         result.map_err(Error::backend)
     }
 
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
             .get(self.key("run", id.as_str()))
@@ -394,7 +430,8 @@ impl RunStore for RedisStore {
         json.map(|json| decode(&json)).transpose()
     }
 
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        ensure_local_tenant(tenant, "RedisStore")?;
         let json = encode(checkpoint)?;
         let mut conn = self.conn.clone();
         let expected: i64 = PUT_CHECKPOINT
@@ -414,7 +451,14 @@ impl RunStore for RedisStore {
         }
     }
 
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
             .lindex(self.key("checkpoints", run.as_str()), -1)
@@ -423,13 +467,21 @@ impl RunStore for RedisStore {
         json.map(|json| decode(&json)).transpose()
     }
 
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         if to.id != *id {
             return Err(Error::invalid_input(format!(
                 "transition_run: run `{}` given for id `{id}`",
                 to.id
             )));
         }
+        ensure_same_tenant(tenant, &to.tenant_id)?;
+        ensure_local_tenant(tenant, "RedisStore")?;
         let json = encode(to)?;
         let mut conn = self.conn.clone();
         let replaced: i64 = TRANSITION_RUN
@@ -449,14 +501,24 @@ impl RunStore for RedisStore {
         }
     }
 
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
+        ensure_local_tenant(tenant, "RedisStore")?;
         let json = encode(queued)?;
         let mut conn = self.conn.clone();
         let result: RedisResult<()> = conn.set(self.key("queued_run", id.as_str()), json).await;
         result.map_err(Error::backend)
     }
 
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
             .get(self.key("queued_run", id.as_str()))
@@ -465,7 +527,8 @@ impl RunStore for RedisStore {
         json.map(|json| decode(&json)).transpose()
     }
 
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        ensure_local_tenant(tenant, "RedisStore")?;
         let mut conn = self.conn.clone();
         let result: RedisResult<i64> = conn.del(self.key("queued_run", id.as_str())).await;
         result.map(|_| ()).map_err(Error::backend)

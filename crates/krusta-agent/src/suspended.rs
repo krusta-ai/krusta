@@ -123,7 +123,8 @@ impl SuspendedRuns {
 
     /// Takes a suspended run out to resume it with `response`, after checking the response.
     /// Fails with `not_found` for an unknown or expired run and with `invalid_input` for a
-    /// response that does not match its pending calls; then the run stays suspended.
+    /// response that does not match its pending calls and `unsupported` for edited
+    /// arguments; then the run stays suspended.
     pub(crate) fn take(&self, run_id: &RunId, response: &ToolApprovalResponse) -> Result<RunState> {
         let mut runs = self.lock();
         let Some(entry) = runs.get(run_id) else {

@@ -44,6 +44,16 @@
           "type": "string"
         },
         {
+          "const": "policy_denied",
+          "description": "A policy does not allow this action, and a person cannot approve it either\n(RFC 0010). Unlike `unauthorized`, the caller is known and allowed in general.",
+          "type": "string"
+        },
+        {
+          "const": "budget_exceeded",
+          "description": "A run or task reached a budget limit (RFC 0010). Retrying does not help; raise the\nbudget.",
+          "type": "string"
+        },
+        {
           "const": "model",
           "description": "The model provider failed or returned something unusable.",
           "type": "string"
