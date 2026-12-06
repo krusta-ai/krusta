@@ -127,8 +127,8 @@ catch mistakes in our own code early.
    `Policy::protected_paths` (always including the defaults: `.github/` and `xtask/` at
    the root; and, **in any directory**, `.cargo/`, `AGENTS.md`, `deny.toml`, `clippy.toml`,
    `.clippy.toml`, `rustfmt.toml`, `.rustfmt.toml`, `rust-toolchain`,
-   `rust-toolchain.toml`), any change to dependencies or `[workspace.lints]` in a
-   `Cargo.toml`, any change to the root `Cargo.toml` outside a member's own dependencies
+   `rust-toolchain.toml`), any change to dependencies or to a `[lints]` or `[workspace.lints]` table in
+   any `Cargo.toml`, any change to the root `Cargo.toml` outside a member's own dependencies
    (`[workspace]` members, `[patch]`, `[profile]`, `[workspace.lints]`), and any added lint
    or test exception (`#[allow(`, `#![allow(`, `#[expect(`, `#[ignore`, and the same inside
    `cfg_attr(...)`) suspends the task for a `change_ci_or_policy` approval. Checking the
@@ -588,7 +588,8 @@ pub enum Decision {
     /// the task has no approved plan.
     Redirect { stage: Stage, note: String },
     /// Escalation for an exceeded budget only: resume with a larger budget. Each field
-    /// must be greater than or equal to the current one.
+    /// must be greater than or equal to the current one, and the limit that was exceeded
+    /// must be strictly greater.
     RaiseBudget { budget: Budget, note: String },
     #[serde(other)]
     Unknown,
@@ -596,8 +597,8 @@ pub enum Decision {
 
 /// A request for a human decision, and its answer. Deserialized through
 /// `#[serde(try_from = ...)]`, which checks the same invariants as the constructors: gate
-/// `merge` has a `pull_request`, gate `tool_call` has an `action`, other gates have
-/// neither, a decided approval has a human `by`, and `Redirect` / `RaiseBudget` only on
+/// `merge` has a `pull_request` and no `action`, gate `tool_call` has no `pull_request`,
+/// other gates have neither, a decided approval has a human `by`, and `Redirect` / `RaiseBudget` only on
 /// `escalation`.
 ///
 /// Every field is private, with getters: what was asked cannot change after it is asked.
@@ -647,6 +648,9 @@ impl Approval {
     pub fn request_merge(task_id: TaskId, pr: PullRequestRef, question: impl Into<String>) -> Self;
     /// Gate `tool_call` for a protected action.
     pub fn request_action(task_id: TaskId, action: ProtectedAction, question: impl Into<String>) -> Self;
+    /// Gate `tool_call` for a call above `Policy::auto_approve_up_to` that is not a
+    /// protected action (`action` stays `None`).
+    pub fn request_tool_call(task_id: TaskId, risk: ToolRisk, question: impl Into<String>) -> Self;
     pub fn id(&self) -> &ApprovalId;
     pub fn task_id(&self) -> &TaskId;
     pub fn gate(&self) -> GateKind;
@@ -766,6 +770,7 @@ impl Policy {
 pub struct ChangeSummary {
     pub files: Vec<WorkspacePath>,
     pub dependencies_changed: bool,
+    /// Any change to a `[lints]` or `[workspace.lints]` table in any `Cargo.toml`.
     pub lints_changed: bool,
     pub added_ignores: u32,
     pub added_allows: u32,
@@ -1194,6 +1199,9 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
 - **Path checks on `Sandbox`.** `ExecRequest::cwd` is a plain `String` today. Should
   `Sandbox` also get a validated path type, or is `WorkspacePath` at the `Workspace` level
   enough?
+- **Scope of a `change_ci_or_policy` approval.** It is pinned to the head commit it was
+  given for; a later push with a different `ChangeSummary` asks again. Should an unchanged
+  summary on a retry reuse the approval, or always ask? The merge gate catches it either way.
 - **Raising budgets.** `Decision::RaiseBudget` lets a person continue an over-budget task.
   Should there also be an organisation-level ceiling that a single approval cannot exceed?
 - **Monorepos.** One task touching several crates is fine; one task touching several
