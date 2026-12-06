@@ -70,7 +70,8 @@ Prefer an enum with data over a struct with optional fields that must be set tog
 - Return `krusta_core::Result<T>` from fallible functions. Build errors with the
   constructors: `Error::invalid_input`, `Error::not_found`, `Error::conflict`,
   `Error::backend`, `Error::unsupported`. Keep the cause with `.with_source(err)`.
-- Pick the code by who is at fault, because callers and HTTP clients branch on it:
+- Pick the code by who is at fault, because callers and HTTP clients branch on it. The
+  table lists the cases that are often confused; see `ErrorCode` for the rest:
 
   | Situation | Code |
   |---|---|
@@ -91,7 +92,7 @@ Prefer an enum with data over a struct with optional fields that must be set tog
 - Always attach the cause. Only the message reaches HTTP clients (`ErrorBody`), so it
   may include the cause's text, but the source must be the error itself, never a string
   made from it: reporters walk the source chain, and a formatted string loses the original
-  type.
+  type. With no underlying error, use `Error::new(ErrorCode::Backend, message)`.
 
   ```rust
   // No: the source is a string; the serde_json::Error is gone.
@@ -126,6 +127,12 @@ Check inputs at the top and return with `?` before changing any state (including
 effects such as rate limiting or pruning). Prefer `let ... else` and early returns to
 nested `if`/`match`.
 
+```rust
+let Some(tool) = self.tools.get(&call.name) else {
+    return Err(Error::not_found("tool", &call.name));
+};
+```
+
 Normalize and validate a value once, in one place: its newtype's `TryFrom`, or the
 builder's `build()`. Store the normalized value, so every later comparison sees the same
 thing (trimming a token for the emptiness check but hashing the untrimmed value is a bug).
@@ -133,12 +140,6 @@ Never "fix" invalid settings silently: a zero where zero makes no sense is an
 `invalid_input` error from `build()`, not a quiet clamp to 1. When a validator already
 exists (`ToolName`, `AgentId`, a shared file reader in `krusta-core`), call it; do not
 write a second copy that drifts.
-
-```rust
-let Some(tool) = self.tools.get(&call.name) else {
-    return Err(Error::not_found("tool", &call.name));
-};
-```
 
 ## Ownership and borrowing
 
@@ -192,7 +193,7 @@ variants when the default is computed, so it is only computed when needed.
 
 ## Async
 
-- Tokio is the runtime. Public futures and types are `Send + Sync`.
+- Tokio is the runtime. Public types are `Send + Sync`; public futures are `Send`.
 - No blocking I/O or long CPU work inside `async fn`: use `tokio::task::spawn_blocking`.
   Watch for the hidden cases: `std::fs` in a handler, crates that read files lazily in
   debug builds (`rust-embed` without `debug-embed`), and a `Drop` that does I/O (closing a
@@ -205,8 +206,8 @@ variants when the default is computed, so it is only computed when needed.
   the fallible work first, then commit the state change. When cleanup must run (deleting a
   remote session, killing a child process), move the work into `tokio::spawn` and await
   the handle (dropping a `JoinHandle` does not cancel the task, so the cleanup still
-  runs), use a guard whose `Drop` spawns the cleanup (a `Drop` must not do the I/O
-  itself), or `kill_on_drop(true)` for child processes. Add a test that drops the future
+  runs), use a guard whose `Drop` spawns the cleanup on `Handle::try_current()` (a `Drop`
+  must not do the I/O itself, and `tokio::spawn` panics outside a runtime), or `kill_on_drop(true)` for child processes. Add a test that drops the future
   mid-flight.
 - A cleanup error never hides the main error: return the operation's error first.
 - Background tasks that serve their owner (a shutdown-signal listener, a keep-alive) are
@@ -269,8 +270,8 @@ Follow the [Rust naming conventions](https://rust-lang.github.io/api-guidelines/
 
 ## Tests
 
-- Public types have a compile-time `Send + Sync` assertion, and the futures returned by
-  public `async fn`s a `Send` one (futures from `#[async_trait]` are boxed `Send` but not
+- Shared handles (agents, clients, servers, stores) have a compile-time `Send + Sync`
+  assertion, and the futures returned by their main `async fn`s a `Send` one (futures from `#[async_trait]` are boxed `Send` but not
   `Sync`), so a refactor cannot lose them silently:
 
   ```rust

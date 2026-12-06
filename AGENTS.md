@@ -22,7 +22,8 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
 
 ### Process
 1. Read the relevant RFC in `docs/rfcs/` before changing a public type or trait. If the
-   change contradicts an RFC, stop and propose an RFC change instead.
+   change contradicts an Accepted RFC, stop and propose an RFC change instead (for a
+   Proposed RFC, see rule 36).
 2. Types first: for a new area, write the structs, enums, traits and errors (with docs)
    and get them reviewed before writing logic.
 3. Small PRs: one concern each. Behaviour parity first, improvements in a separate PR.
@@ -41,7 +42,7 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     `Error::not_found`, `Error::conflict`, `Error::backend`, ... Never `unwrap`, `expect`
     or `panic!` outside tests.
 11. Storage reads return `Result<Option<T>>`; absence is not an error.
-12. Public types are `Send + Sync`; async traits meant for `dyn` use `#[async_trait]`.
+12. Public types are `Send + Sync` and public futures `Send`; async traits meant for `dyn` use `#[async_trait]`.
 13. No blocking I/O inside `async fn`; use `tokio::task::spawn_blocking`. That includes
     `std::fs`, `rust-embed` in debug builds without `debug-embed`, and a `Drop` that does
     I/O (closing a database) on a runtime thread. Long CPU work also moves off the runtime,
@@ -91,17 +92,19 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     bodies are read with a cap. Streams (SSE, long runs) use an idle or read timeout and a
     per-event cap instead of a total one. Document the defaults on the builder.
 31. Pick the `ErrorCode` by who is at fault: `invalid_input` only for the caller's input;
-    data read back from storage or a remote API that fails to parse is `backend` (map it
-    explicitly: `?` on a `serde_json::Error` gives `invalid_input`); a call that runs out of
-    time is `timeout`; our own bugs are `internal`. Always attach the cause with
-    `Error::backend(err)` or `.with_source(err)`; never pass a formatted string as the
-    source in place of the error itself.
+    data read back from storage or a connector backend's API that fails to parse is
+    `backend` (`model` for model providers, `tool` for tools). Map it explicitly: `?` on a
+    `serde_json::Error` gives `invalid_input`. A call that runs out of time is `timeout`;
+    our own bugs are `internal`. Always attach the cause with `Error::backend(err)` or
+    `.with_source(err)`; never pass a formatted string as the source in place of the
+    error itself (with no underlying error, use `Error::new(code, message)`).
 32. Normalize and validate a value once, in one place (its newtype or the builder), and
     keep the normalized value. Never clamp or correct invalid settings silently: `build()`
     returns `invalid_input`. Reuse existing validators (`ToolName`, ...) instead of copying.
 33. Code is cancel-safe: if dropping the future would skip cleanup (remote sessions,
     child processes, temporary files), run the work in a spawned task that is not aborted
-    with its caller, or use a guard whose `Drop` spawns the cleanup (or `kill_on_drop` for
+    with its caller, or use a guard whose `Drop` spawns the cleanup on
+    `Handle::try_current()` (or `kill_on_drop` for
     child processes), and test dropping it mid-flight. A cleanup error never hides the
     main error.
 34. Logic that several backends need (cursors, paging, decoding stored ids) lives in
@@ -109,9 +112,10 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     (rule 5 still keeps `krusta-core` minimal).
 35. Every public type implements `Debug`. A lint exception is
     `#[expect(lint, reason = "...")]`; `#[allow(lint, reason = "...")]` only where the lint
-    fires under some features, cfgs or targets but not others, and in macro output. Public
-    types get compile-time `Send + Sync` assertions, and the futures of public `async fn`s
-    get `Send` ones (futures from `#[async_trait]` are not `Sync`).
+    fires under some features, cfgs or targets but not others, and in macro output. Shared
+    handles (agents, clients, servers, stores) get compile-time `Send + Sync` assertions,
+    and the futures of their main `async fn`s get `Send` ones (futures from
+    `#[async_trait]` are not `Sync`).
 36. When code deliberately differs from a trait's contract rustdoc or a `Proposed` RFC,
     update it in the same PR. An `Accepted` RFC changes first, in its own PR (rule 1).
 
