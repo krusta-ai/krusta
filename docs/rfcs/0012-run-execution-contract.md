@@ -93,8 +93,9 @@ A run alternates between **code** (the agent loop, a workflow step body) and **e
    written (`begin_step`), never earlier, so a call that is rejected before it runs leaves
    no gap. The calls of one step that passed the pipeline (steps 1 to 5 below) get
    consecutive numbers in call order, before any of them starts, so the numbering does not
-   depend on which call finishes first. An approval wait is recorded before the calls it
-   gates: `Wait { tool_approval }` at `n`, then the approved calls from `n + 1`.
+   depend on which call finishes first. An approval wait is recorded before the calls of
+   its step: `Wait { tool_approval }` at `n`, then every call of the step that will run,
+   those that needed no approval included, from `n + 1` in call order.
 
 Code between effects may differ between attempts: it is not replayed, only re-run. This is
 the opposite of deterministic replay, where the whole function is re-executed and must take
@@ -105,7 +106,8 @@ Replay does not run the pipeline again for a call that has a record: it uses the
 arguments stored in the record, so a policy changed by a deploy cannot turn a run in flight
 into a mismatch. The decisions of a step's pipeline (which calls run, with which arguments,
 which wait for approval) are written to a checkpoint before its first `begin_step`, so a
-resume in the middle of a step reuses them instead of asking the policies again. The engine checks that a replayed effect is the one it recorded:
+resume in the middle of a step reuses them instead of asking the policies again. The
+engine checks that a replayed effect is the one it recorded:
 
 - a tool call has the same `call_id`, tool name and `ArgumentsHash` of the final
   arguments;
@@ -318,7 +320,8 @@ pub struct ToolContext {
 ```
 
 `ToolSpec` is not `#[non_exhaustive]` today, so the types PR first gives it a constructor
-and makes it `#[non_exhaustive]`, then adds `effect`. `#[tool]` and `TypedTool` gain `EFFECT` (default `NonIdempotent`), and
+and makes it `#[non_exhaustive]`, then adds `effect`. `#[tool]` and `TypedTool` gain
+`EFFECT` (default `NonIdempotent`), and
 `AgentBuilder::tool_effect(name, effect)` sets it for tools the agent does not own. MCP
 tools are `non_idempotent`: MCP's `readOnlyHint` and `idempotentHint` come from the
 server and are untrusted, so they count only for a server the app marks as trusted.
@@ -328,12 +331,18 @@ server and are untrusted, so they count only for a server the app marks as trust
 | `completed` or `failed` | Stored outcome | Stored outcome | Stored outcome |
 | `started` (the worker died or lost its lease mid-call) | `retry_step`, run again | `retry_step`, run again with the same `EffectKey` | Not run. The run pauses with `RunPause::UncertainEffect`; a person decides |
 
+The pause is entered only after the previous worker's lease has expired, and a worker whose
+lease renewal fails aborts its calls in flight, so a person never answers `NotHappened`
+while the effect may still be running.
+
 A `cancelled` record belongs to a cancelled run, which is terminal and never resumes. A tool
 that runs out of time is `failed` with `timeout`, not `cancelled`.
 
 The pause is on the run, not a journal record, so it takes no `seq` (a crash decides
 whether it happens, and a replay would not see it again). A person answers with an
-`UncertainEffectResolution`, which is applied to the `started` record the pause names and written to the
+`UncertainEffectResolution` (it needs the same permission as approving a tool call, RFC
+0011 `Action::Approve`, because `Happened` puts text in front of the model), which is
+applied to the `started` record the pause names and written to the
 audit log (RFC 0011):
 
 ```rust
@@ -505,6 +514,9 @@ pub struct WaitPolicy {
     pub on_timeout: OnWaitTimeout,
 }
 
+/// A signal's name, validated like `ToolName`.
+pub struct SignalName(String);
+
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OnWaitTimeout {
@@ -549,7 +561,9 @@ pub struct Run {
     pub usage_through_seq: Option<u64>,
 }
 
-/// What a worker does with a run started by another agent version.
+/// What a worker does with a run started by another agent version. Builder setting, not a
+/// wire type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResumeVersion {
     /// Continue with this worker's version and emit `RunEvent::AgentVersionChanged`. The
@@ -581,7 +595,8 @@ server. This RFC adds:
   effect produces, so a client knows which deltas and tool events belong to which journal
   step. `step_seq` is the journal's number; the envelope's `seq` stays the event's number.
 - **Retracted output.** When any step is attempted again after a crash (a model call, or a
-  `read_only` or `idempotent` tool), the events of the failed attempt were already sent. The engine emits `StepRetracted { step_seq }`
+  `read_only` or `idempotent` tool), the events of the failed attempt were already sent.
+  The engine emits `StepRetracted { step_seq }`
   before the new attempt, and clients drop what they showed since the matching
   `StepStarted`.
 - **Version change.** `AgentVersionChanged { from, to }` when a run resumes on another
@@ -707,8 +722,9 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
   (#374). The run then pauses for a person (the factory's `escalation`) or fails with
   `budget_exceeded` (RFC 0010), as configured.
 - **Before a step's tool calls** the same for each tool's key, after the pipeline allowed
-  them and before the step's first `begin_step`: all permits of the step or none, so a
-  step never pauses with calls recorded as `started` that did not run.
+  them and any approval wait was answered, and before the first `ToolCall` `begin_step`:
+  all permits of the step or none, so a step never pauses with calls recorded as `started`
+  that did not run.
 - A concurrency slot is held by a run segment (from start or resume to suspension or end),
   so a suspended run holds none.
 - When a limit is reached the run waits up to `AgentBuilder::rate_limit_wait` (default
@@ -718,7 +734,10 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
   take a `seq` that a replay would not see again. The run's status becomes `suspended`
   with a `RunPause` stored on the run; it holds no slot, and its wake-up or deadline is a
   `Queue` job like a wait's. A pause is entered only between effects: never while a record
-  of the run is `started`, except the uncertain one it names.
+  of the run is `started`, except uncertain ones. A step's `read_only` and `idempotent`
+  records are retried and finished first; its uncertain `non_idempotent` records are then
+  resolved one at a time, in `seq` order, each with its own pause, while the others stay
+  `started`.
 - On the server, a paused run has a `Suspension` whose `reason` is the pause's `type` and
   whose `payload` is the `RunPause`. Resuming a `rate_limited` run is `conflict` (it wakes up
   by itself); a `budget_exceeded` run resumes with a new `Budget` (RFC 0010 `RaiseBudget`)
