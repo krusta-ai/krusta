@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
+use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, ToolName};
 use krusta_core::runner::RequestContext;
 use krusta_core::tool::{Tool, ToolApprovalRequest, ToolApprovalResponse, ToolSpec};
@@ -22,6 +23,9 @@ use crate::run_loop::{RunState, Sink};
 use crate::schema::FINAL_ANSWER_TOOL;
 use crate::stream::AgentStream;
 use crate::structured::{self, OutputJob};
+#[cfg(doc)]
+use crate::structured_stream::StructuredEvent;
+use crate::structured_stream::{StructuredSink, StructuredStream};
 use crate::suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL, SuspendedRuns};
 use crate::trace::{RunTracer, SpanError};
 
@@ -542,6 +546,106 @@ impl Agent {
     where
         T: JsonSchema + DeserializeOwned,
     {
+        let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
+        let (state, job) = self.prepare_structured::<T>(run_id, input.into(), options)?;
+        run_structured(state, job, &Sink::Discard).await
+    }
+
+    /// Like [`generate_as`](Self::generate_as), but streams the run: its events, the
+    /// answer as it is written and, for an array answer, each element once it is complete.
+    ///
+    /// The stream yields the events of [`stream`](Self::stream) as
+    /// [`StructuredEvent::Run`] (except `RunFinished`), and ends with exactly one
+    /// [`StructuredEvent::Done`] holding what `generate_as` would have returned. Options,
+    /// schema modes, retries, the fallback and the structuring model work as in
+    /// `generate_as`.
+    ///
+    /// Each model request's text is parsed leniently as it arrives (bare JSON, or the
+    /// first fenced block): [`StructuredEvent::Partial`] carries the answer so far when it
+    /// changed, and [`StructuredEvent::Element`] each completed element of a root array.
+    /// Partials are [`Value`](serde_json::Value)s, not `T`, and are not validated. A
+    /// request that ends with tool calls, is sent again, or answers with a `final_answer`
+    /// call after writing text sends [`StructuredEvent::Reset`] (only when it sent partials)
+    /// right before its assistant `Message` event; a `final_answer` call then sends its
+    /// arguments as one `Partial` and every `Element` at once. A correction always sends
+    /// `Reset` with the next attempt number (the first attempt is 1), after the failed
+    /// request's events.
+    ///
+    /// With [`GenerateOptions::structuring`] the partials come from the structuring calls,
+    /// which yield no run events except one `Run(Usage)` each; the agent's own text only
+    /// appears as `Run(TextDelta)`.
+    ///
+    /// Invalid input (including a fallback that does not fit `T`) yields only
+    /// `Done(Err(invalid_input))`. The trace is exported before `Done`. As with
+    /// `generate_as`, a tool call that needs approval ends the stream with
+    /// `Done(Err(unsupported))`. Like [`AgentStream`], the run makes progress only while
+    /// the stream is polled, and dropping the stream cancels it.
+    ///
+    /// ```
+    /// # use krusta_agent::{Agent, GenerateOptions, StructuredEvent};
+    /// # use krusta_core::connector::*;
+    /// # use krusta_core::message::Message;
+    /// # use krusta_core::run::Usage;
+    /// # struct Json;
+    /// # #[krusta_core::async_trait]
+    /// # impl ModelProvider for Json {
+    /// #     fn info(&self) -> ModelInfo {
+    /// #         ModelInfo { provider: "fake".into(), model: "json".into() }
+    /// #     }
+    /// #     async fn generate(&self, _: &ModelRequest) -> krusta_core::Result<ModelResponse> {
+    /// #         Ok(ModelResponse {
+    /// #             message: Message::assistant(r#"["Recife", "Olinda"]"#),
+    /// #             finish_reason: FinishReason::Stop,
+    /// #             usage: Usage::default(),
+    /// #         })
+    /// #     }
+    /// # }
+    /// use futures_util::StreamExt;
+    ///
+    /// # tokio::runtime::Runtime::new()?.block_on(async {
+    /// let agent = Agent::builder("cities").model(Json).build()?;
+    /// let mut stream = agent.stream_as::<Vec<String>>("Two cities?", GenerateOptions::default());
+    /// let mut cities = Vec::new();
+    /// while let Some(event) = stream.next().await {
+    ///     match event {
+    ///         StructuredEvent::Element { value, .. } => cities.push(value),
+    ///         StructuredEvent::Done(result) => assert_eq!(result?.value.len(), 2),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// assert_eq!(cities, ["Recife", "Olinda"]);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// # })?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn stream_as<T>(
+        &self,
+        input: impl Into<AgentInput>,
+        mut options: GenerateOptions,
+    ) -> StructuredStream<T>
+    where
+        T: JsonSchema + DeserializeOwned + Send + 'static,
+    {
+        let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
+        let prepared = self.prepare_structured::<T>(run_id.clone(), input.into(), options);
+        StructuredStream::new(run_id, move |tx| async move {
+            let (state, job) = prepared?;
+            let sink = Sink::Structured(StructuredSink::new(tx, !job.has_structuring_model()));
+            sink.emit(RunEvent::RunStarted).await;
+            run_structured(state, job, &sink).await
+        })
+    }
+
+    /// Checks the options of a structured run and prepares it.
+    fn prepare_structured<T>(
+        &self,
+        run_id: RunId,
+        input: AgentInput,
+        mut options: GenerateOptions,
+    ) -> Result<(RunState, OutputJob<T>)>
+    where
+        T: JsonSchema + DeserializeOwned,
+    {
         let fallback = match &options.on_invalid_output {
             OnInvalidOutput::Strict => None,
             OnInvalidOutput::Fallback(value) => {
@@ -554,8 +658,6 @@ impl Agent {
                 })?)
             }
         };
-        let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
-        let input: AgentInput = input.into();
         let mut job = OutputJob::new(&mut options, &input, fallback);
         if job.uses_final_answer_tool()
             && self
@@ -570,7 +672,7 @@ impl Agent {
                 self.config.id
             )));
         }
-        let mut state = RunState::new(
+        let state = RunState::new(
             Arc::clone(&self.config),
             run_id,
             input,
@@ -578,48 +680,7 @@ impl Agent {
             job.agent_schema(),
         )?;
         job.tracer = state.tracer();
-        let result = async {
-            loop {
-                let stop = state.run_steps(&Sink::Discard).await?;
-                if stop == StopReason::Suspended {
-                    return Err(Error::unsupported(
-                        "generate_as cannot wait for tool approval; use generate or stream",
-                    ));
-                }
-                if stop == StopReason::MaxSteps {
-                    return Err(Error::model(
-                        "the run reached max_steps without a final answer to parse",
-                    ));
-                }
-                if job.has_structuring_model() {
-                    let mut output = state.finish(stop).await?;
-                    return match job.structure(&mut output).await? {
-                        Ok(value) => Ok(Structured::parsed(value, output)),
-                        Err((err, text)) => job.give_up(err, &text, output),
-                    };
-                }
-                let text = state.answer();
-                let err = match structured::parse::<T>(&text) {
-                    Ok(value) => return Ok(Structured::parsed(value, state.finish(stop).await?)),
-                    Err(err) => err,
-                };
-                if job.retries > 0 {
-                    job.retries -= 1;
-                    state.push_message(structured::retry_message(&err));
-                    continue;
-                }
-                if !job.has_fallback() {
-                    return Err(job.invalid(err, &text));
-                }
-                let output = state.finish(stop).await?;
-                return job.give_up(err, &text, output);
-            }
-        }
-        .await;
-        let run_error = result.as_ref().err().map(SpanError::Run);
-        let trace_error = job.trace_error.take();
-        end_trace(job.tracer.take(), trace_error.or(run_error)).await;
-        result
+        Ok((state, job))
     }
 
     pub(crate) fn config(&self) -> &Arc<AgentConfig> {
@@ -647,6 +708,71 @@ impl Settled {
             Self::Finish(state, stop) => state.finish(stop).await,
             Self::Suspended(output) => Ok(*output),
         }
+    }
+}
+
+/// Runs a structured run to its end and ends its trace (shared by `generate_as` and
+/// `stream_as`).
+async fn run_structured<T>(
+    state: RunState,
+    mut job: OutputJob<T>,
+    sink: &Sink,
+) -> Result<Structured<T>>
+where
+    T: JsonSchema + DeserializeOwned,
+{
+    let result = structured_steps(state, &mut job, sink).await;
+    let run_error = result.as_ref().err().map(SpanError::Run);
+    let trace_error = job.trace_error.take();
+    end_trace(job.tracer.take(), trace_error.or(run_error)).await;
+    result
+}
+
+/// The loop of a structured run: the agent's steps, then parsing (with corrections) or
+/// the structuring model.
+async fn structured_steps<T>(
+    mut state: RunState,
+    job: &mut OutputJob<T>,
+    sink: &Sink,
+) -> Result<Structured<T>>
+where
+    T: JsonSchema + DeserializeOwned,
+{
+    loop {
+        let stop = state.run_steps(sink).await?;
+        if stop == StopReason::Suspended {
+            return Err(Error::unsupported(
+                "a structured run cannot wait for tool approval; use generate or stream",
+            ));
+        }
+        if stop == StopReason::MaxSteps {
+            return Err(Error::model(
+                "the run reached max_steps without a final answer to parse",
+            ));
+        }
+        if job.has_structuring_model() {
+            let mut output = state.finish(stop).await?;
+            return match job.structure(&mut output, sink).await? {
+                Ok(value) => Ok(Structured::parsed(value, output)),
+                Err((err, text)) => job.give_up(err, &text, output),
+            };
+        }
+        let text = state.answer();
+        let err = match structured::parse::<T>(&text) {
+            Ok(value) => return Ok(Structured::parsed(value, state.finish(stop).await?)),
+            Err(err) => err,
+        };
+        if job.retries > 0 {
+            job.retries -= 1;
+            state.push_message(structured::retry_message(&err));
+            sink.correction().await;
+            continue;
+        }
+        if !job.has_fallback() {
+            return Err(job.invalid(err, &text));
+        }
+        let output = state.finish(stop).await?;
+        return job.give_up(err, &text, output);
     }
 }
 

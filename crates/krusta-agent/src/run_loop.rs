@@ -30,6 +30,7 @@ use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::output::{AgentOutput, Step, StopReason};
 use crate::schema::{self, Applied, SchemaPrompt};
+use crate::structured_stream::StructuredSink;
 use crate::trace::RunTracer;
 
 /// Where the loop sends its events.
@@ -38,24 +39,65 @@ pub(crate) enum Sink {
     Discard,
     /// A bounded channel read by an [`AgentStream`](crate::AgentStream).
     Channel(mpsc::Sender<RunEvent>),
+    /// A [`StructuredStream`](crate::StructuredStream), which also gets the partial answers.
+    Structured(StructuredSink),
 }
 
 impl Sink {
     /// Sends `event`, waiting while the channel is full (backpressure).
     pub(crate) async fn emit(&self, event: RunEvent) {
-        if let Self::Channel(tx) = self {
-            // Fails only when the receiver is gone, and then this future is being dropped
-            // with it: nothing left to tell.
-            let _ = tx.send(event).await;
+        match self {
+            Self::Discard => {}
+            Self::Channel(tx) => {
+                // Fails only when the receiver is gone, and then this future is being
+                // dropped with it: nothing left to tell.
+                let _ = tx.send(event).await;
+            }
+            Self::Structured(sink) => sink.run(event).await,
         }
     }
 
     /// Like [`emit`](Self::emit), but builds the event only when it is sent: with
     /// [`Sink::Discard`] nothing is built (and nothing cloned).
     pub(crate) async fn emit_with(&self, event: impl FnOnce() -> RunEvent) {
-        if let Self::Channel(tx) = self {
-            // See `emit`.
-            let _ = tx.send(event()).await;
+        if !matches!(self, Self::Discard) {
+            self.emit(event()).await;
+        }
+    }
+
+    /// Whether model requests are streamed (`false` for `generate`).
+    fn streams(&self) -> bool {
+        !matches!(self, Self::Discard)
+    }
+
+    /// A model request ended with `message` (before its `Message` or `Usage` event): see
+    /// [`StructuredSink::end_request`].
+    pub(crate) async fn end_request(&self, message: &Message, schema: Option<&SchemaPrompt>) {
+        if let Self::Structured(sink) = self {
+            sink.end_request(message, schema).await;
+        }
+    }
+
+    /// The model request is sent again (`Auto` falls back to the instructions).
+    pub(crate) async fn resent(&self) {
+        if let Self::Structured(sink) = self {
+            sink.resent().await;
+        }
+    }
+
+    /// A structured-output correction starts a new attempt.
+    pub(crate) async fn correction(&self) {
+        if let Self::Structured(sink) = self {
+            sink.correction().await;
+        }
+    }
+
+    /// The sink of a run's structuring calls: only the structured stream gets their
+    /// partials and `Usage`.
+    pub(crate) fn for_structuring(&self) -> Self {
+        match self {
+            Self::Structured(sink) => Self::Structured(sink.for_structuring()),
+            Self::Discard | Self::Channel(_) => Self::Discard,
         }
     }
 }
@@ -293,6 +335,7 @@ impl RunState {
             .await;
             let message = response.message;
             let calls = tool_calls(&message);
+            sink.end_request(&message, self.output.as_ref()).await;
             sink.emit_with(|| RunEvent::Message {
                 message: message.clone(),
             })
@@ -564,6 +607,7 @@ impl RunState {
         {
             SchemaPrompt::restore(&mut request, inline);
             inline = output.apply(self.system.as_deref(), &mut request);
+            sink.resent().await;
             result = self.send(&request, sink).await;
         }
         SchemaPrompt::restore(&mut request, inline);
@@ -579,72 +623,15 @@ impl RunState {
             .tracer
             .as_ref()
             .map(|tracer| (tracer, tracer.start_chat(&self.model.info())));
-        let result = match sink {
-            Sink::Discard => self.model.generate(request).await,
-            Sink::Channel(_) => self.stream_model(request, sink).await,
+        let result = if sink.streams() {
+            stream_model(self.model.as_ref(), request, sink).await
+        } else {
+            self.model.generate(request).await
         };
         if let Some((tracer, span)) = span {
             tracer.end_chat(&span, result.as_ref().map(|r| r.usage));
         }
         result
-    }
-
-    /// Streams one model answer, forwarding deltas and tool calls, and rebuilds the
-    /// complete assistant message.
-    async fn stream_model(&self, request: &ModelRequest, sink: &Sink) -> Result<ModelResponse> {
-        let mut events = self.model.stream(request).await?;
-        let mut parts: Vec<ContentPart> = Vec::new();
-        while let Some(event) = events.next().await {
-            match event? {
-                ModelEvent::TextDelta { text } => {
-                    sink.emit(RunEvent::TextDelta { text: text.clone() }).await;
-                    match parts.last_mut() {
-                        Some(ContentPart::Text { text: last }) => last.push_str(&text),
-                        _ => parts.push(ContentPart::Text { text }),
-                    }
-                }
-                ModelEvent::ReasoningDelta { text } => {
-                    sink.emit(RunEvent::ReasoningDelta { text: text.clone() })
-                        .await;
-                    match parts.last_mut() {
-                        Some(ContentPart::Reasoning { text: last }) => last.push_str(&text),
-                        _ => parts.push(ContentPart::Reasoning { text }),
-                    }
-                }
-                ModelEvent::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                } => {
-                    sink.emit(RunEvent::ToolCall {
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    })
-                    .await;
-                    parts.push(ContentPart::ToolCall {
-                        call_id,
-                        name,
-                        arguments,
-                    });
-                }
-                ModelEvent::Finish {
-                    finish_reason,
-                    usage,
-                } => {
-                    return Ok(ModelResponse {
-                        message: Message::new(Role::Assistant, parts),
-                        finish_reason,
-                        usage,
-                    });
-                }
-                // Event kinds added later carry nothing this version can use.
-                _ => {}
-            }
-        }
-        Err(Error::model(
-            "the model stream ended without a finish event",
-        ))
     }
 
     /// Runs the calls concurrently, at most `max_parallel_tools` at a time (no spawn: the
@@ -733,6 +720,68 @@ impl RunState {
             CallDecision::Allow(Arc::clone(&tool.tool))
         }
     }
+}
+
+/// Streams one model answer, forwarding deltas and tool calls, and rebuilds the
+/// complete assistant message.
+pub(crate) async fn stream_model(
+    model: &dyn ModelProvider,
+    request: &ModelRequest,
+    sink: &Sink,
+) -> Result<ModelResponse> {
+    let mut events = model.stream(request).await?;
+    let mut parts: Vec<ContentPart> = Vec::new();
+    while let Some(event) = events.next().await {
+        match event? {
+            ModelEvent::TextDelta { text } => {
+                sink.emit(RunEvent::TextDelta { text: text.clone() }).await;
+                match parts.last_mut() {
+                    Some(ContentPart::Text { text: last }) => last.push_str(&text),
+                    _ => parts.push(ContentPart::Text { text }),
+                }
+            }
+            ModelEvent::ReasoningDelta { text } => {
+                sink.emit(RunEvent::ReasoningDelta { text: text.clone() })
+                    .await;
+                match parts.last_mut() {
+                    Some(ContentPart::Reasoning { text: last }) => last.push_str(&text),
+                    _ => parts.push(ContentPart::Reasoning { text }),
+                }
+            }
+            ModelEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                sink.emit(RunEvent::ToolCall {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                })
+                .await;
+                parts.push(ContentPart::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                });
+            }
+            ModelEvent::Finish {
+                finish_reason,
+                usage,
+            } => {
+                return Ok(ModelResponse {
+                    message: Message::new(Role::Assistant, parts),
+                    finish_reason,
+                    usage,
+                });
+            }
+            // Event kinds added later carry nothing this version can use.
+            _ => {}
+        }
+    }
+    Err(Error::model(
+        "the model stream ended without a finish event",
+    ))
 }
 
 /// The decision for a call that needed approval, from a person's `response`.

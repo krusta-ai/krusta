@@ -108,11 +108,13 @@ mod agent;
 mod input;
 mod options;
 mod output;
+mod partial;
 mod run_loop;
 mod runner;
 mod schema;
 mod stream;
 mod structured;
+mod structured_stream;
 mod suspended;
 mod trace;
 
@@ -124,6 +126,7 @@ pub use options::{
 };
 pub use output::{AgentOutput, InvalidAnswer, Step, StopReason, Structured};
 pub use stream::AgentStream;
+pub use structured_stream::{StructuredEvent, StructuredStream};
 pub use suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL};
 
 // Agents are shared between requests and streams are moved into server tasks: keep these

@@ -1,6 +1,7 @@
 //! Helpers for structured output (`Agent::generate_as`).
 
 use krusta_core::connector::{ModelRequest, ModelResponse, ModelSettings};
+use krusta_core::event::RunEvent;
 use krusta_core::message::{ContentPart, Message};
 use krusta_core::run::Usage;
 use krusta_core::{Error, ErrorCode, Result};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use crate::input::AgentInput;
 use crate::options::{GenerateOptions, StructuringInput, StructuringModel};
 use crate::output::{AgentOutput, InvalidAnswer, Structured};
+use crate::run_loop::{Sink, stream_model};
 use crate::schema::SchemaPrompt;
 use crate::trace::{RunTracer, SpanError};
 
@@ -146,6 +148,7 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
     pub(crate) async fn structure(
         &mut self,
         output: &mut AgentOutput,
+        sink: &Sink,
     ) -> Result<std::result::Result<T, (serde_json::Error, String)>> {
         let Some(structuring) = &self.structuring else {
             return Err(Error::internal(
@@ -158,13 +161,18 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
             history.extend(output.messages.iter().take(new).cloned());
             transcript(&history)
         });
+        let sink = sink.for_structuring();
+        let structurer = Structurer {
+            model: structuring,
+            tracer: self.tracer.as_deref(),
+            sink: &sink,
+        };
         let attempt = structure::<T>(
-            structuring,
+            &structurer,
             self.schema.clone(),
             transcript.as_deref(),
             &output.text,
             self.retries,
-            self.tracer.as_deref(),
         )
         .await?;
         output.run.usage += attempt.usage;
@@ -210,18 +218,26 @@ pub(crate) struct Attempt<T> {
     pub(crate) usage: Usage,
 }
 
+/// Where structuring calls go: the model, the run's tracer and the sink of their events.
+pub(crate) struct Structurer<'a> {
+    pub(crate) model: &'a StructuringModel,
+    pub(crate) tracer: Option<&'a RunTracer>,
+    pub(crate) sink: &'a Sink,
+}
+
 /// Asks the structuring model to turn `answer` into `T`, retrying up to `retries` times
 /// after an answer that does not parse. The schema goes in as `schema` says, with the same
 /// `Auto` fallback as the agent's own model. Each call is a `chat` span of the run's trace.
 pub(crate) async fn structure<T: DeserializeOwned>(
-    structuring: &StructuringModel,
+    structurer: &Structurer<'_>,
     mut schema: SchemaPrompt,
     transcript: Option<&str>,
     answer: &str,
     mut retries: u32,
-    tracer: Option<&RunTracer>,
 ) -> Result<Attempt<T>> {
-    let system = structuring
+    let sink = structurer.sink;
+    let system = structurer
+        .model
         .instructions
         .clone()
         .unwrap_or_else(|| STRUCTURING_INSTRUCTIONS.to_owned());
@@ -242,18 +258,24 @@ pub(crate) async fn structure<T: DeserializeOwned>(
     let mut usage = Usage::default();
     loop {
         let mut inline = schema.apply(Some(&system), &mut request);
-        let mut response = call(structuring, &request, tracer).await;
+        let mut response = call(structurer, &request).await;
         if let Err(err) = &response
             && err.code() == ErrorCode::Unsupported
             && schema.fall_back()
         {
             SchemaPrompt::restore(&mut request, inline);
             inline = schema.apply(Some(&system), &mut request);
-            response = call(structuring, &request, tracer).await;
+            sink.resent().await;
+            response = call(structurer, &request).await;
         }
         SchemaPrompt::restore(&mut request, inline);
         let response = response?;
         usage += response.usage;
+        sink.end_request(&response.message, Some(&schema)).await;
+        sink.emit(RunEvent::Usage {
+            usage: response.usage,
+        })
+        .await;
         let text = schema
             .final_answer(&response.message)
             .unwrap_or_else(|| response.message.text());
@@ -273,6 +295,7 @@ pub(crate) async fn structure<T: DeserializeOwned>(
                 request.messages.push(response.message);
                 request.messages.extend(closing);
                 request.messages.push(retry_message(&err));
+                sink.correction().await;
             }
             Err(err) => {
                 return Ok(Attempt {
@@ -317,13 +340,16 @@ fn transcript(messages: &[Message]) -> String {
 }
 
 /// One structuring call, in a `chat` span when tracing.
-async fn call(
-    structuring: &StructuringModel,
-    request: &ModelRequest,
-    tracer: Option<&RunTracer>,
-) -> Result<ModelResponse> {
-    let span = tracer.map(|tracer| (tracer, tracer.start_chat(&structuring.model.info())));
-    let result = structuring.model.generate(request).await;
+async fn call(structurer: &Structurer<'_>, request: &ModelRequest) -> Result<ModelResponse> {
+    let model = &structurer.model.model;
+    let span = structurer
+        .tracer
+        .map(|tracer| (tracer, tracer.start_chat(&model.info())));
+    let result = if matches!(structurer.sink, Sink::Discard) {
+        model.generate(request).await
+    } else {
+        stream_model(model.as_ref(), request, structurer.sink).await
+    };
     if let Some((tracer, span_id)) = span {
         tracer.end_chat(&span_id, result.as_ref().map(|r| r.usage));
     }
