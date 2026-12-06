@@ -100,6 +100,17 @@ struct EntryState {
     resuming: bool,
     /// A cancel was requested; it wins over a later suspend or resume.
     cancel_requested: bool,
+    /// Where the run's usage comes from.
+    usage_source: UsageSource,
+}
+
+/// How a runner reports usage (see the `runner` module contract).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageSource {
+    /// Only in `RunFinished`: add it at the end.
+    RunFinished,
+    /// In `usage` events, one per model call: sum them and ignore `RunFinished.usage`.
+    Events,
 }
 
 impl EntryState {
@@ -128,7 +139,9 @@ impl EntryState {
         let id = self.run.id.clone();
         let event = match outcome {
             Outcome::Completed(usage) => {
-                self.run.usage += usage;
+                if self.usage_source == UsageSource::RunFinished {
+                    self.run.usage += usage;
+                }
                 log_transition(&id, self.run.transition(RunStatus::Completed));
                 RunEvent::RunFinished {
                     status: RunStatus::Completed,
@@ -141,7 +154,8 @@ impl EntryState {
                 cancelled_event(self.run.usage)
             }
             Outcome::Failed(body, usage) => {
-                if let Some(usage) = usage {
+                if let Some(usage) = usage.filter(|_| self.usage_source == UsageSource::RunFinished)
+                {
                     self.run.usage += usage;
                 }
                 tracing::warn!(run_id = %id, code = %body.code, error = %body.message, "run failed");
@@ -323,6 +337,7 @@ impl RunManager {
                 messages: VecDeque::new(),
                 resuming: false,
                 cancel_requested: false,
+                usage_source: UsageSource::RunFinished,
             }),
             version: watch::Sender::new(0),
             cancel: watch::Sender::new(false),
@@ -696,6 +711,11 @@ impl RunManager {
                         ),
                     };
                 }
+                RunEvent::Usage { usage } => entry.update(|state| {
+                    state.usage_source = UsageSource::Events;
+                    state.run.usage += usage;
+                    state.append(RunEvent::Usage { usage }, max);
+                }),
                 RunEvent::Message { message } => entry.update(|state| {
                     state.messages.push_back(message.clone());
                     while state.messages.len() > max {

@@ -14,6 +14,10 @@
 //!   input).
 //! - [`RunEvent::Message`] is emitted once for each completed assistant message and each
 //!   tool-results message, in order.
+//! - [`RunEvent::Usage`] is emitted once after each model call with that call's tokens. When
+//!   a runner emits them, the caller sums them for the run's usage (so a cancelled run keeps
+//!   the usage of finished calls) and the `usage` of `RunFinished` is informational; a
+//!   runner that emits none reports its usage only in `RunFinished`.
 //! - Dropping the stream cancels the run.
 //! - **The runner persists messages**, not the caller: when `thread_id` is set, the runner
 //!   (through its memory) appends the input messages and every [`RunEvent::Message`] to the

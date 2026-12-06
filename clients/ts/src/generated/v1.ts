@@ -536,6 +536,11 @@ export interface components {
             /** @constant */
             type: "tool_result";
         } | {
+            /** @constant */
+            type: "usage";
+            /** @description Tokens of this one model call, not a running total. */
+            usage: components["schemas"]["Usage"];
+        } | {
             /** @description The complete message. */
             message: components["schemas"]["Message"];
             /** @constant */

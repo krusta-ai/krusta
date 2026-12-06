@@ -1006,3 +1006,69 @@ async fn cancel_does_not_wait_for_a_hanging_resume() {
     assert!(resumed.is_err());
     assert_eq!(cancelled.unwrap().status(), RunStatus::Cancelled);
 }
+
+/// `usage` events are summed; a cancelled run keeps the usage of finished model calls, and
+/// `RunFinished.usage` is not counted twice.
+#[tokio::test]
+async fn usage_events_are_summed_and_kept_on_cancel() {
+    let call = Usage {
+        input_tokens: 10,
+        output_tokens: 4,
+    };
+    let done = FakeAgent::new(
+        "done",
+        vec![
+            RunEvent::RunStarted,
+            RunEvent::Usage { usage: call },
+            RunEvent::Usage { usage: call },
+            RunEvent::RunFinished {
+                status: RunStatus::Completed,
+                usage: call + call,
+                error: None,
+            },
+        ],
+    );
+    let (cancelled, tx) = FakeAgent::channel("cancelled");
+    let server = Server::builder()
+        .agent(Arc::new(done))
+        .agent(Arc::new(cancelled))
+        .build()
+        .unwrap();
+    let state = server.state().clone();
+
+    let agent = state.agent(&AgentId::try_from("done").unwrap()).unwrap();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    let result = state.runs().wait(&id).await.unwrap();
+    assert_eq!(result.run.usage, call + call);
+
+    let agent = state
+        .agent(&AgentId::try_from("cancelled").unwrap())
+        .unwrap();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    tx.send(RunEvent::Usage { usage: call }).unwrap();
+    // Wait until the usage event is in the log, then cancel.
+    let mut events = state.runs().subscribe(&id, None).await.unwrap();
+    assert!(matches!(
+        events.next().await.unwrap().event,
+        RunEvent::Usage { .. }
+    ));
+    let run = state.runs().cancel(&id).await.unwrap();
+    assert_eq!(run.status(), RunStatus::Cancelled);
+    assert_eq!(run.usage, call);
+}
