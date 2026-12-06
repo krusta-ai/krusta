@@ -13,10 +13,11 @@ use krusta_core::id::RunId;
 use krusta_core::{Error, ErrorCode, Result};
 use reqwest::Response;
 
-use crate::sse::{SseEvent, SseParser};
+use crate::sse::SseParser;
 use crate::{Client, network_error};
 
-type Body = BoxStream<'static, Result<Vec<u8>>>;
+/// The `data` of the SSE events of one response, a batch per body chunk.
+type Body = BoxStream<'static, Result<Vec<String>>>;
 type Connecting = BoxFuture<'static, Result<Response>>;
 
 /// The events of one run, as a [`Stream`] of [`EventEnvelope`]s in `seq` order.
@@ -38,8 +39,7 @@ pub struct RunStream {
     // The mutexes are never locked (`get_mut` only): they make the stream `Sync`.
     body: Option<Mutex<Body>>,
     connecting: Option<Mutex<Connecting>>,
-    parser: SseParser,
-    frames: VecDeque<SseEvent>,
+    frames: VecDeque<String>,
     attempts: u32,
     done: bool,
 }
@@ -55,11 +55,17 @@ impl std::fmt::Debug for RunStream {
     }
 }
 
+/// Reads `response` and parses it as it arrives. Each response gets a fresh parser, so a
+/// reconnection never continues a half-read event of the previous one.
 fn body(response: Response) -> Body {
-    futures_util::stream::unfold(Some(response), |response| async move {
-        let mut response = response?;
+    let state = Some((response, SseParser::new()));
+    futures_util::stream::unfold(state, |state| async move {
+        let (mut response, mut parser) = state?;
         match response.chunk().await {
-            Ok(Some(bytes)) => Some((Ok(bytes.to_vec()), Some(response))),
+            Ok(Some(bytes)) => {
+                let frames = parser.feed(&bytes);
+                Some((Ok(frames), Some((response, parser))))
+            }
             Ok(None) => None,
             Err(err) => Some((Err(network_error(err)), None)),
         }
@@ -80,7 +86,6 @@ impl RunStream {
             last_seq: after,
             body: Some(Mutex::new(body(response))),
             connecting: None,
-            parser: SseParser::new(),
             frames: VecDeque::new(),
             attempts: 0,
             done: false,
@@ -99,8 +104,8 @@ impl RunStream {
     }
 
     /// Turns one SSE frame into the item to yield, or `None` to skip it.
-    fn on_frame(&mut self, frame: &SseEvent) -> Option<Result<EventEnvelope>> {
-        let envelope: EventEnvelope = match serde_json::from_str(&frame.data) {
+    fn on_frame(&mut self, data: &str) -> Option<Result<EventEnvelope>> {
+        let envelope: EventEnvelope = match serde_json::from_str(data) {
             Ok(envelope) => envelope,
             Err(err) => {
                 self.finish();
@@ -181,7 +186,6 @@ impl Stream for RunStream {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(response)) => {
                         this.connecting = None;
-                        this.parser = SseParser::new();
                         this.body = Some(Mutex::new(body(response)));
                     }
                     Poll::Ready(Err(err)) => {
@@ -201,8 +205,7 @@ impl Stream for RunStream {
             let body = body.get_mut().unwrap_or_else(PoisonError::into_inner);
             let lost = match body.poll_next_unpin(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(bytes))) => {
-                    let frames = this.parser.feed(&bytes);
+                Poll::Ready(Some(Ok(frames))) => {
                     this.frames.extend(frames);
                     continue;
                 }

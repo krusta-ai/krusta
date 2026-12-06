@@ -55,8 +55,7 @@ use serde::de::DeserializeOwned;
 pub use reqwest;
 pub use stream::RunStream;
 
-/// Header carrying the id of a newly created run (`Krusta-Run-Id`).
-pub const RUN_ID_HEADER: &str = "krusta-run-id";
+pub use krusta_core::api::RUN_ID_HEADER;
 
 /// How a [`RunStream`] reconnects after its connection drops.
 ///

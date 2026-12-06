@@ -17,6 +17,11 @@ use crate::run::Run;
 use crate::tool::ToolSpec;
 use crate::trace::{SpanRecord, SpanStatus, TraceId, UnixNanos};
 
+/// Response header carrying the id of a newly created run (`Krusta-Run-Id`). Every response
+/// of `POST /v1/agents/{agent_id}/runs` that created a run has it, streamed or not, even
+/// when waiting for or streaming the run then failed.
+pub const RUN_ID_HEADER: &str = "krusta-run-id";
+
 /// Value of the `status` field of `HealthResponse`. An open enum: values may be added in `v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

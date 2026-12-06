@@ -125,19 +125,57 @@ struct EntryState {
     first_seq: u64,
     events: VecDeque<EventEnvelope>,
     next_seq: u64,
-    /// The current stream segment ended (`suspended` or `run_finished` was appended).
-    segment_closed: bool,
+    /// Where the current stream segment is.
+    phase: Phase,
     finished_at: Option<Instant>,
     /// Completed messages of the run, capped like the event log.
     messages: VecDeque<Message>,
-    /// A resume is calling the agent; a second resume is refused.
-    resuming: bool,
     /// Why the run is suspended; `Some` exactly while it is.
     suspension: Option<Suspension>,
-    /// A cancel was requested; it wins over a later suspend or resume.
-    cancel_requested: bool,
     /// Where the run's usage comes from.
     usage_source: UsageSource,
+}
+
+/// Where a live run's current stream segment is. A requested cancel wins over a later
+/// suspend or resume.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// The agent's stream is being driven.
+    Streaming,
+    /// A cancel was requested while streaming; the drive task stops at its next poll.
+    StreamingCancelRequested,
+    /// The segment ended (`suspended` or `run_finished` was appended).
+    Closed,
+    /// The run is suspended and a resume is calling the agent; a second resume is refused.
+    Resuming,
+    /// A cancel was requested while a resume was calling the agent; the resume records it.
+    ResumingCancelRequested,
+}
+
+impl Phase {
+    /// The segment ended: no more events until a resume succeeds.
+    fn segment_closed(self) -> bool {
+        match self {
+            Self::Closed | Self::Resuming | Self::ResumingCancelRequested => true,
+            Self::Streaming | Self::StreamingCancelRequested => false,
+        }
+    }
+
+    /// A resume is calling the agent.
+    fn resuming(self) -> bool {
+        match self {
+            Self::Resuming | Self::ResumingCancelRequested => true,
+            Self::Streaming | Self::StreamingCancelRequested | Self::Closed => false,
+        }
+    }
+
+    /// A cancel was requested and not yet recorded.
+    fn cancel_requested(self) -> bool {
+        match self {
+            Self::StreamingCancelRequested | Self::ResumingCancelRequested => true,
+            Self::Streaming | Self::Closed | Self::Resuming => false,
+        }
+    }
 }
 
 /// How a runner reports usage (see the `runner` module contract).
@@ -152,7 +190,7 @@ enum UsageSource {
 impl EntryState {
     /// The run as listed: a suspension shows only while the run waits to be resumed.
     fn info(&self) -> RunInfo {
-        let waiting = !self.resuming && !self.cancel_requested;
+        let waiting = !self.phase.resuming() && !self.phase.cancel_requested();
         RunInfo {
             run: self.run.clone(),
             suspension: self.suspension.clone().filter(|_| waiting),
@@ -177,7 +215,7 @@ impl EntryState {
     /// segment. A requested cancel turns a suspend (or a failure to resume) into a cancel.
     fn close(&mut self, outcome: Outcome, max: usize) {
         let outcome = match outcome {
-            Outcome::Suspended { .. } if self.cancel_requested => Outcome::Cancelled,
+            Outcome::Suspended { .. } if self.phase.cancel_requested() => Outcome::Cancelled,
             other => other,
         };
         let id = self.run.id.clone();
@@ -225,7 +263,7 @@ impl EntryState {
             self.suspension = None;
         }
         self.append(event, max);
-        self.segment_closed = true;
+        self.phase = Phase::Closed;
         if self.run.status().is_terminal() {
             self.finished_at = Some(Instant::now());
         }
@@ -410,11 +448,9 @@ impl RunManager {
                 first_seq: 0,
                 events: VecDeque::new(),
                 next_seq: 0,
-                segment_closed: false,
+                phase: Phase::Streaming,
                 finished_at: None,
                 messages: VecDeque::new(),
-                resuming: false,
-                cancel_requested: false,
                 suspension: None,
                 usage_source: UsageSource::RunFinished,
             }),
@@ -510,15 +546,12 @@ impl RunManager {
         };
         let agent = {
             let mut state = entry.lock();
-            if state.run.status() != RunStatus::Suspended
-                || state.resuming
-                || state.cancel_requested
-            {
+            if state.run.status() != RunStatus::Suspended || state.phase != Phase::Closed {
                 return Err(Error::conflict(format!(
                     "run `{run_id}` is not waiting to be resumed"
                 )));
             }
-            state.resuming = true;
+            state.phase = Phase::Resuming;
             Arc::clone(&state.agent)
         };
         // From here the resume runs in its own task: if the caller goes away, the run still
@@ -536,7 +569,7 @@ impl RunManager {
             Err(_panic) => {
                 let max = self.config.max_events_per_run;
                 entry.update(|state| {
-                    state.resuming = false;
+                    state.phase = Phase::Closed;
                     if state.run.status() == RunStatus::Suspended {
                         let err = Error::new(ErrorCode::Internal, "resuming the run panicked");
                         state.close(Outcome::Failed(err.to_body(), None), max);
@@ -570,10 +603,11 @@ impl RunManager {
         };
         let max = self.config.max_events_per_run;
         let outcome = entry.update(|state| {
-            state.resuming = false;
+            let cancel_requested = state.phase.cancel_requested();
+            state.phase = Phase::Closed;
             match result {
                 Err(err) => {
-                    if state.cancel_requested {
+                    if cancel_requested {
                         // A cancel waits for this resume; record it now.
                         state.close(Outcome::Cancelled, max);
                         return Err(Error::conflict(format!("run `{run_id}` was cancelled")));
@@ -583,14 +617,14 @@ impl RunManager {
                     }
                     Err(err)
                 }
-                Ok(_) if state.cancel_requested => {
+                Ok(_) if cancel_requested => {
                     // Cancelled while the agent was resuming: drop its stream.
                     state.close(Outcome::Cancelled, max);
                     Err(Error::conflict(format!("run `{run_id}` was cancelled")))
                 }
                 Ok(stream) => match state.run.transition(RunStatus::Running) {
                     Ok(()) => {
-                        state.segment_closed = false;
+                        state.phase = Phase::Streaming;
                         state.suspension = None;
                         Ok((stream, state.run.clone()))
                     }
@@ -648,14 +682,17 @@ impl RunManager {
         let max = self.config.max_events_per_run;
         let mut version = entry.version.subscribe();
         entry.update(|state| {
-            if state.run.status().is_terminal() || state.cancel_requested {
+            if state.run.status().is_terminal() || state.phase.cancel_requested() {
                 return Err(Error::conflict(format!(
                     "run `{run_id}` already finished or is being cancelled"
                 )));
             }
-            state.cancel_requested = true;
-            if state.run.status() == RunStatus::Suspended && !state.resuming {
-                state.close(Outcome::Cancelled, max);
+            match state.phase {
+                Phase::Streaming => state.phase = Phase::StreamingCancelRequested,
+                Phase::Resuming => state.phase = Phase::ResumingCancelRequested,
+                // Suspended and idle: nothing will record the cancel, so record it now.
+                Phase::Closed => state.close(Outcome::Cancelled, max),
+                Phase::StreamingCancelRequested | Phase::ResumingCancelRequested => {}
             }
             Ok(())
         })?;
@@ -759,7 +796,7 @@ impl RunManager {
         loop {
             {
                 let state = entry.lock();
-                if state.segment_closed {
+                if state.phase.segment_closed() {
                     return Ok(RunResult {
                         run: state.run.clone(),
                         messages: state.messages.iter().cloned().collect(),
@@ -824,11 +861,11 @@ impl RunManager {
                         let index = usize::try_from(cursor - state.first_seq).ok()?;
                         if let Some(envelope) = state.events.get(index).cloned() {
                             cursor += 1;
-                            let last = cursor == state.next_seq && state.segment_closed;
+                            let last = cursor == state.next_seq && state.phase.segment_closed();
                             drop(state);
                             return Some((envelope, (entry, version, cursor, last)));
                         }
-                        if state.segment_closed {
+                        if state.phase.segment_closed() {
                             return None;
                         }
                     }

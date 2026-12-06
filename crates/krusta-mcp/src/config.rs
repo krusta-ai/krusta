@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use krusta_core::id::MAX_TOOL_NAME_LEN;
+use krusta_core::id::{MAX_TOOL_NAME_LEN, ToolName};
 use krusta_core::{Error, Result};
 use url::{Host, Url};
 
@@ -427,20 +427,11 @@ pub(crate) struct ValidConfig {
     pub(crate) connect_timeout: Duration,
 }
 
-/// Same rule as [`ToolName`](krusta_core::id::ToolName).
+/// Checks `value` with the [`ToolName`] rules, naming `what` in the error.
 fn check_identifier(what: &str, value: &str) -> Result<()> {
-    let valid = !value.is_empty()
-        && value.len() <= MAX_TOOL_NAME_LEN
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::invalid_input(format!(
-            "{what} {value:?} must have 1 to {MAX_TOOL_NAME_LEN} characters among A-Z a-z 0-9 _ -"
-        )))
-    }
+    ToolName::try_from(value)
+        .map(drop)
+        .map_err(|err| Error::invalid_input(format!("{what} {value:?}: {}", err.message())))
 }
 
 #[cfg(test)]

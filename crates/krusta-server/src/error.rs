@@ -19,6 +19,18 @@ impl From<Error> for ApiError {
     }
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[derive(Serialize)]
 struct Envelope {
     error: ErrorBody,
@@ -87,5 +99,13 @@ mod tests {
     fn client_errors_keep_their_message() {
         let err = Error::not_found("thread", "t_1");
         assert_eq!(public_body(&err).message, err.message());
+    }
+
+    #[test]
+    fn api_error_displays_and_chains_the_core_error() {
+        let api = ApiError(Error::not_found("thread", "t_1"));
+        assert_eq!(api.to_string(), api.0.to_string());
+        let source = std::error::Error::source(&api).map(ToString::to_string);
+        assert_eq!(source, Some(api.0.to_string()));
     }
 }

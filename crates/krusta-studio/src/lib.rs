@@ -108,8 +108,9 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let index = format!("{PREFIX}/");
+    let redirect = Redirect::permanent(&index);
     Router::new()
-        .route(PREFIX, get(|| async { Redirect::permanent("/studio/") }))
+        .route(PREFIX, get(move || async move { redirect }))
         .route(&index, get(serve_index::<E>))
         .route(&format!("{PREFIX}/{{*path}}"), get(serve_path::<E>))
 }
