@@ -68,8 +68,10 @@ Prefer an enum with data over a struct with optional fields that must be set tog
 ## Errors
 
 - Return `krusta_core::Result<T>` from fallible functions. Build errors with the
-  constructors: `Error::invalid_input`, `Error::not_found`, `Error::conflict`,
-  `Error::backend`, `Error::unsupported`. Keep the cause with `.with_source(err)`.
+  constructors, one per `ErrorCode`: `Error::invalid_input`, `Error::not_found`,
+  `Error::conflict`, `Error::unauthorized`, `Error::timeout`, `Error::cancelled`,
+  `Error::rate_limited`, `Error::model`, `Error::tool`, `Error::backend`,
+  `Error::unsupported`, `Error::internal`. Keep the cause with `.with_source(err)`.
 - Pick the code by who is at fault, because callers and HTTP clients branch on it. The
   table lists the cases that are often confused; see `ErrorCode` for the rest:
 
