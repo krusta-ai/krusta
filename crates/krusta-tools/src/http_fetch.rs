@@ -288,7 +288,7 @@ impl TypedTool for HttpFetch {
     type Input = HttpFetchInput;
     type Output = HttpFetchOutput;
     const NAME: ToolName = ToolName::from_static("http_fetch");
-    const DESCRIPTION: &'static str = "Fetches a public web page or file with an HTTP GET and \
+    const DESCRIPTION: &'static str = "Fetches a web page or file with an HTTP GET and \
         returns its final URL, HTTP status, content type and body text. Long bodies are cut \
         (`truncated` is true). Only `http` and `https` URLs on hosts the tool allows.";
 
