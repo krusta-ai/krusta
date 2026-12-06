@@ -429,9 +429,12 @@ pub(crate) struct ValidConfig {
 
 /// Checks `value` with the [`ToolName`] rules, naming `what` in the error.
 fn check_identifier(what: &str, value: &str) -> Result<()> {
-    ToolName::try_from(value)
-        .map(drop)
-        .map_err(|err| Error::invalid_input(format!("{what} {value:?}: {}", err.message())))
+    ToolName::try_from(value).map(drop).map_err(|err| {
+        Error::invalid_input(format!(
+            "{what} {value:?} must have 1 to {MAX_TOOL_NAME_LEN} characters among A-Z a-z 0-9 _ -"
+        ))
+        .with_source(err)
+    })
 }
 
 #[cfg(test)]

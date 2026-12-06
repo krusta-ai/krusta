@@ -137,7 +137,7 @@ struct EntryState {
 }
 
 /// Where a live run's current stream segment is. A requested cancel wins over a later
-/// suspend or resume.
+/// suspend or resume; once `close` records it the phase is `Closed` and the run terminal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     /// The agent's stream is being driven.
