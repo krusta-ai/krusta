@@ -144,8 +144,7 @@ krusta dev [--addr <host:port>] [--open] [--release]
 krusta build [--out <dir>] [--target <triple>]
 ```
 
-The subcommand name `factory` is reserved for the Dark Factory work and must not be used
-for anything else.
+The subcommand name `factory` is reserved for future use.
 
 `krusta dev` loop:
 
@@ -195,3 +194,6 @@ answers.
   `target/krusta/dev.db` once `krusta-sqlite` lands?
 - Workspaces with several app binaries (`--bin`), and `krusta migrate` (issue 166).
 - Docker image output for `krusta build` (issue 89).
+- `ProjectPath` does not reject the rarer Windows device names (`CONIN$`, `CONOUT$`,
+  `CLOCK$`, superscript `COM¹`), nor paths that differ only by case or Unicode
+  normalization, which can collide on Windows and macOS. Add if a bundle ever hits them.

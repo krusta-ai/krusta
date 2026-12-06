@@ -34,7 +34,7 @@
               "type": "null"
             }
           ],
-          "description": "Model that answers. `None` leaves the choice to the code."
+          "description": "Model that answers. When absent, the app's code chooses."
         }
       },
       "required": [

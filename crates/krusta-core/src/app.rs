@@ -420,7 +420,7 @@ pub struct AgentConfig {
     /// What the agent does, for people (Studio, the agent list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Model that answers. `None` leaves the choice to the code.
+    /// Model that answers. When absent, the app's code chooses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelInfo>,
     /// Markdown file with the agent's instructions, relative to the project root.
