@@ -50,7 +50,7 @@ describe("createChat", () => {
 
     expect(chat.getState()).toMatchObject({
       status: "awaiting_approval",
-      pendingApproval: { runId: "run-1", reason: "approve refund", toolCall: { callId: "c1", name: "refund", arguments: { amount: 10 } } },
+      pendingApproval: { runId: "run-1", reason: "approve refund", toolCalls: [{ callId: "c1", name: "refund", arguments: { amount: 10 } }] },
     });
 
     await chat.approve();

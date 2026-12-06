@@ -211,6 +211,16 @@ impl RunTracer {
         self.close(span_id, status, Map::new());
     }
 
+    /// Marks the root span of a `generate_as` run that completed with its fallback value
+    /// (`krusta.output.fallback=true`). The attribute carries no answer text.
+    pub(crate) fn record_output_fallback(&self) {
+        let mut spans = self.lock();
+        if let Some(root) = spans.open.iter_mut().find(|open| open.span_id == self.root) {
+            root.attributes
+                .insert(attr::KRUSTA_OUTPUT_FALLBACK.into(), Value::Bool(true));
+        }
+    }
+
     /// Ends the run: closes the root span with the run's outcome (see
     /// [`span_error_status`]; any span still open gets `cancelled`), then exports every
     /// span in one batch. An export error is ignored: tracing never fails a run.

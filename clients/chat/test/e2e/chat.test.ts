@@ -39,7 +39,7 @@ describe("chat e2e", () => {
     const turn = chat.getState().turns.at(-1);
     expect(turn).toMatchObject({ status: "completed" });
     expect(turn?.role === "assistant" && turn.parts).toEqual([
-      { type: "suspended", reason: "waiting for approval", payload: { question: "continue?" }, decision: "approved" },
+      { type: "suspended", reason: "waiting for approval", payload: { question: "continue?" }, toolCalls: [], decision: "approved" },
       { type: "text", text: "resumed" },
     ]);
   });

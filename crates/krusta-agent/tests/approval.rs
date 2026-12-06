@@ -171,6 +171,7 @@ async fn one_step_mixes_free_approved_and_declined_calls_in_call_order() {
             call_id: call_id("c2"),
             approved: true,
             reason: None,
+            output: None,
         }],
     };
     let resumed = agent.resume(&output.run.id, response).await.unwrap();
@@ -204,6 +205,7 @@ async fn an_invalid_response_changes_nothing() {
             call_id: call_id("nope"),
             approved: true,
             reason: None,
+            output: None,
         }],
     };
     let err = agent.resume(&run_id, unknown).await.unwrap_err();
@@ -217,11 +219,13 @@ async fn an_invalid_response_changes_nothing() {
                 call_id: call_id("c1"),
                 approved: true,
                 reason: None,
+                output: None,
             },
             ToolCallApproval {
                 call_id: call_id("c1"),
                 approved: false,
                 reason: None,
+                output: None,
             },
         ],
     };
@@ -525,4 +529,75 @@ async fn dropping_a_resumed_stream_cancels_the_run() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn an_approved_call_with_an_output_returns_it_without_running_the_tool() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "ask", json!({"question": "Which plan?"}))]),
+        text("Pro it is."),
+    ]);
+    let ask = Echo::new("ask");
+    let agent = agent(&model, &[&ask])
+        .require_approval("ask")
+        .build()
+        .unwrap();
+    let run_id = agent
+        .generate("Pick a plan", GenerateOptions::default())
+        .await
+        .unwrap()
+        .run
+        .id;
+
+    let response: ToolApprovalResponse = serde_json::from_value(json!({
+        "approved": true,
+        "calls": [{"call_id": "c1", "approved": true, "output": "Pro"}],
+    }))
+    .unwrap();
+    let resumed = agent.resume(&run_id, response).await.unwrap();
+
+    assert!(
+        ask.contexts.lock().unwrap().is_empty(),
+        "the tool never ran"
+    );
+    assert_eq!(resumed.text, "Pro it is.");
+    assert_eq!(
+        results(&resumed.messages[1]),
+        vec![("c1".into(), json!("Pro"), false)]
+    );
+    // The model saw the provided result.
+    assert_eq!(
+        results(&model.requests()[1].messages[2]),
+        vec![("c1".into(), json!("Pro"), false)]
+    );
+}
+
+#[tokio::test]
+async fn a_declined_call_with_an_output_is_invalid_and_changes_nothing() {
+    let model = ScriptedModel::new([calls(&[("c1", "ask", json!({}))]), text("Ok.")]);
+    let ask = Echo::new("ask");
+    let agent = agent(&model, &[&ask])
+        .require_approval("ask")
+        .build()
+        .unwrap();
+    let run_id = agent
+        .generate("Ask", GenerateOptions::default())
+        .await
+        .unwrap()
+        .run
+        .id;
+
+    let response = ToolApprovalResponse {
+        approved: true,
+        reason: None,
+        calls: vec![ToolCallApproval {
+            call_id: call_id("c1"),
+            approved: false,
+            reason: None,
+            output: Some(json!("Pro")),
+        }],
+    };
+    let err = agent.resume(&run_id, response).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert!(agent.pending_approval(&run_id).is_some());
 }

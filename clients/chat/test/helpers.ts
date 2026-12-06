@@ -10,7 +10,7 @@ export function env(seq: number, type: string, extra: Record<string, unknown> = 
 export const finished = (seq: number, status = "completed") =>
   env(seq, "run_finished", { status, usage: { input_tokens: 1, output_tokens: 2 } });
 
-export const suspended = (seq: number, payload: unknown = { call_id: "c1", name: "refund", arguments: { amount: 10 } }) =>
+export const suspended = (seq: number, payload: unknown = { calls: [{ call_id: "c1", name: "refund", arguments: { amount: 10 } }] }) =>
   env(seq, "suspended", { reason: "approve refund", payload });
 
 /** A stream step: an event, an error to throw, or a promise to wait on (to hold the stream open). */

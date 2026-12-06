@@ -255,6 +255,12 @@ pub struct ToolCallApproval {
     /// Why it was declined, shown to the model. Ignored when approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The call's result, provided by the client: with `approved: true` the tool does not
+    /// run and the model receives this value as a successful result (for example the
+    /// answer a person gave to an `ask_user` question). Not allowed with `approved: false`.
+    /// JSON `null` counts as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
 }
 
 #[cfg(test)]

@@ -82,10 +82,10 @@
     <section class="krusta-chat__approval" aria-label={labels.approvalTitle}>
       <p class="krusta-chat__approval-title">{labels.approvalTitle}</p>
       <p class="krusta-chat__approval-reason">{$chat.pendingApproval.reason}</p>
-      {#if $chat.pendingApproval.toolCall !== undefined}
-        <code class="krusta-chat__approval-tool">{$chat.pendingApproval.toolCall.name}</code>
-        <pre class="krusta-chat__arguments">{formatJson($chat.pendingApproval.toolCall.arguments)}</pre>
-      {/if}
+      {#each $chat.pendingApproval.toolCalls as call, i (i)}
+        <code class="krusta-chat__approval-tool">{call.name}</code>
+        <pre class="krusta-chat__arguments">{formatJson(call.arguments)}</pre>
+      {/each}
       <button type="button" class="krusta-chat__approve" onclick={() => void chat.approve()}>{labels.approve}</button>
       <button type="button" class="krusta-chat__reject" onclick={() => void chat.reject()}>{labels.reject}</button>
     </section>

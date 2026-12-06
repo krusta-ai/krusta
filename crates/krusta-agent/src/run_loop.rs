@@ -78,6 +78,8 @@ enum CallDecision {
     Reject(Error),
     /// Run it only once a person approved it: the run suspends first.
     NeedsApproval(Arc<dyn Tool>),
+    /// Do not run it; the client provided its result when it approved the call.
+    Provided(Value),
 }
 
 /// A step whose tool calls wait for approval: the model answered, its assistant message is
@@ -366,7 +368,8 @@ impl RunState {
 
     /// Checks that `response` decides the pending calls of this suspended run, without
     /// changing anything: `invalid_input` when an entry of `calls` names a call that does
-    /// not wait for approval or names a call twice, `conflict` when the run is not
+    /// not wait for approval, names a call twice or declines a call and gives its output,
+    /// `conflict` when the run is not
     /// suspended.
     pub(crate) fn check_approval(&self, response: &ToolApprovalResponse) -> Result<()> {
         let request = self.approval_request().ok_or_else(|| {
@@ -387,6 +390,12 @@ impl RunState {
             if !seen.insert(&entry.call_id) {
                 return Err(Error::invalid_input(format!(
                     "call `{}` is decided twice",
+                    entry.call_id
+                )));
+            }
+            if !entry.approved && entry.output.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is declined, so it cannot have an output",
                     entry.call_id
                 )));
             }
@@ -650,6 +659,7 @@ impl RunState {
                 tool.call(&ctx, call.arguments).await
             }
             CallDecision::Reject(err) => Err(err),
+            CallDecision::Provided(output) => Ok(output),
             // Unreachable: a step with such a call suspends before running any call.
             CallDecision::NeedsApproval(_) => Err(Error::internal(format!(
                 "tool `{}` ran without approval",
@@ -693,15 +703,15 @@ impl RunState {
 
 /// The decision for a call that needed approval, from a person's `response`.
 fn approve(tool: Arc<dyn Tool>, call: &Call, response: &ToolApprovalResponse) -> CallDecision {
-    let (approved, reason) = response
-        .calls
-        .iter()
-        .find(|entry| entry.call_id == call.id)
-        .map_or((response.approved, &response.reason), |entry| {
-            (entry.approved, &entry.reason)
-        });
+    let entry = response.calls.iter().find(|entry| entry.call_id == call.id);
+    let (approved, reason) = entry.map_or((response.approved, &response.reason), |entry| {
+        (entry.approved, &entry.reason)
+    });
     if approved {
-        return CallDecision::Allow(tool);
+        return match entry.and_then(|entry| entry.output.clone()) {
+            Some(output) => CallDecision::Provided(output),
+            None => CallDecision::Allow(tool),
+        };
     }
     let message = match reason.as_deref().map(str::trim) {
         Some(reason) if !reason.is_empty() => {
