@@ -320,10 +320,10 @@ pub struct ToolContext {
 }
 ```
 
-`ToolSpec` is not `#[non_exhaustive]` today, so the types PR first gives it a constructor
-and makes it `#[non_exhaustive]`, then adds `effect`. `#[tool]` and `TypedTool` gain
-`EFFECT` (default `NonIdempotent`), and `AgentBuilder::tool_effect(name, effect)` sets it
-for tools the agent does not own. MCP tools are `non_idempotent`: MCP's `readOnlyHint` and
+`ToolSpec` is `#[non_exhaustive]` and built with `ToolSpec::new` and `with_*` methods.
+`TypedTool` has `EFFECT` (default `NonIdempotent`) and `#[tool]` an `effect = "..."`
+argument; `AgentBuilder::tool_effect(name, effect)` sets it for tools the agent does not
+own, from Phase 4. MCP tools are `non_idempotent`: MCP's `readOnlyHint` and
 `idempotentHint` come from the server and are untrusted, so they count only for a server
 the app marks as trusted.
 

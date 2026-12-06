@@ -111,7 +111,8 @@ impl ToolSpec {
 ///
 /// When a run resumes after its worker stopped in the middle of a call, the engine runs a
 /// `read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`
-/// call happened instead of repeating it (RFC 0012). Declare the weakest effect that is
+/// call happened instead of repeating it (RFC 0012). Effects are declared now and acted
+/// on once runs resume from their journal (Phase 4). Declare the weakest effect that is
 /// true: a wrong `read_only` can repeat a payment.
 ///
 /// It answers a different question than approval: approval decides whether a call may
@@ -134,8 +135,9 @@ impl ToolSpec {
 pub enum ToolEffect {
     /// Reads only. Safe to run any number of times.
     ReadOnly,
-    /// Changes something, and running it again with the same effect key changes nothing
-    /// more (the tool passes the key to an API that deduplicates, or checks it itself).
+    /// Changes something, and running it again with the same effect key (a key per call
+    /// that the engine gives the tool, RFC 0012) changes nothing more: the tool passes the
+    /// key to an API that deduplicates, or checks it itself.
     Idempotent,
     /// Changes something, and running it again may change it again. The default.
     #[default]

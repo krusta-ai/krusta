@@ -1,7 +1,7 @@
 {
   "$defs": {
     "ToolEffect": {
-      "description": "Whether a tool call may run again with the same arguments. Declared in\n[`ToolSpec::effect`].\n\nWhen a run resumes after its worker stopped in the middle of a call, the engine runs a\n`read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`\ncall happened instead of repeating it (RFC 0012). Declare the weakest effect that is\ntrue: a wrong `read_only` can repeat a payment.\n\nIt answers a different question than approval: approval decides whether a call may\nrun at all; the effect decides whether it may run twice. Posting a comment needs no\napproval and is `non_idempotent`; a search is `read_only`.\n\n```\nuse krusta_core::tool::ToolEffect;\n\nlet effect: ToolEffect = serde_json::from_str(\"\\\"read_only\\\"\")?;\nassert_eq!(effect, ToolEffect::ReadOnly);\n// A value written by a newer version is treated as `non_idempotent`.\nlet newer: ToolEffect = serde_json::from_str(\"\\\"reversible\\\"\")?;\nassert!(newer.is_non_idempotent());\n# Ok::<(), serde_json::Error>(())\n```",
+      "description": "Whether a tool call may run again with the same arguments. Declared in\n[`ToolSpec::effect`].\n\nWhen a run resumes after its worker stopped in the middle of a call, the engine runs a\n`read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`\ncall happened instead of repeating it (RFC 0012). Effects are declared now and acted\non once runs resume from their journal (Phase 4). Declare the weakest effect that is\ntrue: a wrong `read_only` can repeat a payment.\n\nIt answers a different question than approval: approval decides whether a call may\nrun at all; the effect decides whether it may run twice. Posting a comment needs no\napproval and is `non_idempotent`; a search is `read_only`.\n\n```\nuse krusta_core::tool::ToolEffect;\n\nlet effect: ToolEffect = serde_json::from_str(\"\\\"read_only\\\"\")?;\nassert_eq!(effect, ToolEffect::ReadOnly);\n// A value written by a newer version is treated as `non_idempotent`.\nlet newer: ToolEffect = serde_json::from_str(\"\\\"reversible\\\"\")?;\nassert!(newer.is_non_idempotent());\n# Ok::<(), serde_json::Error>(())\n```",
       "oneOf": [
         {
           "const": "read_only",
@@ -10,7 +10,7 @@
         },
         {
           "const": "idempotent",
-          "description": "Changes something, and running it again with the same effect key changes nothing\nmore (the tool passes the key to an API that deduplicates, or checks it itself).",
+          "description": "Changes something, and running it again with the same effect key (a key per call\nthat the engine gives the tool, RFC 0012) changes nothing more: the tool passes the\nkey to an API that deduplicates, or checks it itself.",
           "type": "string"
         },
         {

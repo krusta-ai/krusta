@@ -301,7 +301,8 @@ export interface components {
          *
          *     When a run resumes after its worker stopped in the middle of a call, the engine runs a
          *     `read_only` or `idempotent` call again, and asks a person whether a `non_idempotent`
-         *     call happened instead of repeating it (RFC 0012). Declare the weakest effect that is
+         *     call happened instead of repeating it (RFC 0012). Effects are declared now and acted
+         *     on once runs resume from their journal (Phase 4). Declare the weakest effect that is
          *     true: a wrong `read_only` can repeat a payment.
          *
          *     It answers a different question than approval: approval decides whether a call may
