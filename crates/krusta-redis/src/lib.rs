@@ -61,6 +61,11 @@ pub use redis::aio::ConnectionManager;
 
 use krusta_core::{Error, Result};
 
+/// Hex digits of the order prefix of sorted-set members written as `<order>:<id>`
+/// (`%016x:` in Lua): thread index members in [`RedisStore`] and ready members in
+/// [`RedisQueue`]. The id starts right after the digits and the `:`.
+const ORDER_DIGITS: usize = 16;
+
 /// Opens a [`ConnectionManager`] to `url` (`redis://`, `rediss://` for TLS, `unix://`).
 ///
 /// The manager reconnects automatically and can be cloned to share one connection

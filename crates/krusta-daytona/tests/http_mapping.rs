@@ -1,7 +1,7 @@
 //! Request/response mapping against a fake Daytona API (`wiremock`).
 
 // Test helpers outside `#[test]` functions panic on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -264,6 +264,34 @@ async fn exec_timeout_returns_no_exit_code_and_kills_the_session() {
     assert_eq!(out.stderr, "err\n");
     assert!(started.elapsed() < Duration::from_secs(3));
     // `delete session` expectation is verified when the server drops.
+}
+
+#[tokio::test]
+async fn dropped_exec_still_deletes_the_session() {
+    let server = MockServer::start().await;
+    mock_create(&server).await;
+    // The command never finishes.
+    mock_session(&server, None).await;
+    let sandbox = create(&server).await;
+    let mut request = exec(&["sleep", "30"]);
+    request.timeout = Some(Duration::from_secs(30));
+    // The caller gives up (tool timeout, cancelled run) while the command is running.
+    let cancelled = tokio::time::timeout(Duration::from_millis(300), sandbox.exec(&request)).await;
+    assert!(cancelled.is_err(), "exec finished before it was cancelled");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let requests = server.received_requests().await.unwrap();
+        if requests.iter().any(|r| {
+            r.method == wiremock::http::Method::DELETE && r.url.path().contains("/process/session/")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session was not deleted after exec was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

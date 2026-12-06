@@ -1,8 +1,6 @@
 //! Behaviour of `Agent` against a scripted model: tool loop, streaming, structured output
 //! and the `AgentRunner` contract.
 
-#![allow(clippy::unwrap_used)]
-
 mod support;
 
 use std::sync::Arc;
