@@ -29,6 +29,9 @@ fn server(name: &str) -> McpClientBuilder {
     McpClient::builder(name)
         .stdio(exe, Vec::<String>::new())
         .env(SERVER_ENV, "1")
+        // Under `cargo llvm-cov`, the server child writes its coverage profile where the
+        // test does, instead of `default_*.profraw` in the crate directory.
+        .env_from_parent("LLVM_PROFILE_FILE")
 }
 
 async fn call(

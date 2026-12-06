@@ -1,6 +1,7 @@
 //! Repository automation, run with `cargo xtask <command>`.
 //!
 //! - `cargo xtask quality [--json] [--strict]`: every quality gate, one report.
+//! - `cargo xtask metrics [--json]`: coverage, complexity and hotspots (guidance only).
 //! - `cargo xtask schema [--check]`: regenerate (or verify) `spec/schemas/`.
 //! - `cargo xtask error-sources [--check]`: no error source is a formatted string.
 //! - `cargo xtask studio`: build the Studio UI (`ui/`) into `crates/krusta-studio/assets/`.
@@ -16,6 +17,7 @@
 )]
 
 mod error_sources;
+mod metrics;
 mod quality;
 mod schema;
 mod studio;
@@ -28,6 +30,7 @@ usage: cargo xtask <command>
 
 commands:
   quality [--json] [--strict]   run every quality gate (--strict: missing tools fail)
+  metrics [--json]              coverage, complexity and hotspots; never fails (guidance)
   schema [--check]              regenerate spec/schemas (--check: fail if out of date)
   error-sources [--check]       fail if an error source is a formatted string (--check: quiet on success)
   studio                        build the Studio UI into crates/krusta-studio/assets (needs pnpm)
@@ -37,6 +40,7 @@ commands:
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Quality { json: bool, strict: bool },
+    Metrics { json: bool },
     Schema { check: bool },
     ErrorSources { check: bool },
     Studio,
@@ -45,6 +49,7 @@ enum Command {
 fn main() -> ExitCode {
     match parse(std::env::args().skip(1)) {
         Ok(Command::Quality { json, strict }) => quality::run(json, strict),
+        Ok(Command::Metrics { json }) => metrics::run(json),
         Ok(Command::Schema { check }) => schema::run(check),
         Ok(Command::ErrorSources { check }) => error_sources::run(check),
         Ok(Command::Studio) => studio::run(),
@@ -70,6 +75,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
         "quality" => only(&["--json", "--strict"]).map(|()| Command::Quality {
             json: flag("--json"),
             strict: flag("--strict"),
+        }),
+        "metrics" => only(&["--json"]).map(|()| Command::Metrics {
+            json: flag("--json"),
         }),
         "schema" => only(&["--check"]).map(|()| Command::Schema {
             check: flag("--check"),
@@ -120,6 +128,10 @@ mod tests {
             Ok(Command::ErrorSources { check: true })
         );
         assert_eq!(parse_strs(&["studio"]), Ok(Command::Studio));
+        assert_eq!(
+            parse_strs(&["metrics", "--json"]),
+            Ok(Command::Metrics { json: true })
+        );
     }
 
     #[test]
@@ -129,6 +141,7 @@ mod tests {
             &["quality", "--json", "--fast"],
             &["quality", "--check"],
             &["studio", "--json"],
+            &["metrics", "--strict"],
             &["lint"],
             &[],
         ] {
