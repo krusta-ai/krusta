@@ -277,11 +277,7 @@ fn close_all(
 fn base_attributes(operation: &str, kind: SpanKind) -> Map<String, Value> {
     let mut attributes = Map::new();
     attributes.insert(attr::GEN_AI_OPERATION_NAME.into(), operation.into());
-    // `SpanKind` serializes to its snake_case name, the value of `krusta.span.kind`.
-    attributes.insert(
-        attr::KRUSTA_SPAN_KIND.into(),
-        serde_json::to_value(kind).unwrap_or_default(),
-    );
+    attributes.insert(attr::KRUSTA_SPAN_KIND.into(), kind.as_str().into());
     attributes
 }
 

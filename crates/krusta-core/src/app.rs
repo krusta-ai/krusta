@@ -383,6 +383,19 @@ impl TryFrom<&str> for Sha256Hex {
     }
 }
 
+impl std::str::FromStr for Sha256Hex {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::try_from(value)
+    }
+}
+
+impl AsRef<str> for Sha256Hex {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<Sha256Hex> for String {
     fn from(digest: Sha256Hex) -> String {
         digest.0
@@ -515,6 +528,9 @@ impl AppConfig {
     /// In order: [`ENV_PROJECT_DIR`] (set by `krusta dev`); the directory of the running
     /// executable when it holds [`CONFIG_FILE`] (a bundle from `krusta build`); the current
     /// directory (`cargo run` from the project root).
+    ///
+    /// Blocking file I/O (it checks whether [`CONFIG_FILE`] exists beside the executable):
+    /// call it at startup, or through `spawn_blocking` from async code.
     pub fn project_dir_from_env() -> Result<PathBuf> {
         if let Some(dir) = std::env::var_os(ENV_PROJECT_DIR) {
             return Ok(PathBuf::from(dir));
@@ -571,7 +587,11 @@ pub struct ManifestFile {
 /// The bundle is everything the app needs to run: the release binary, `krusta.json` and
 /// the instructions files it references. Every file is listed with its digest, so a
 /// deployer can check the bundle before running it.
+///
+/// Parsing rejects a manifest that breaks the rules its field docs state. Unknown fields
+/// are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "RawAppManifest")]
 pub struct AppManifest {
     /// Wire version of this manifest (`v1`).
     pub wire_version: String,
@@ -594,11 +614,57 @@ pub struct AppManifest {
     pub files: Vec<ManifestFile>,
 }
 
+/// The shape of [`AppManifest`] before [`AppManifest::validate`]. Like [`RawAppConfig`],
+/// it implements `JsonSchema` only because `#[serde(try_from)]` requires it; the published
+/// schema keeps the name and description of `AppManifest`.
+#[derive(Deserialize, JsonSchema)]
+struct RawAppManifest {
+    /// Wire version of this manifest (`v1`).
+    wire_version: String,
+    /// Name of the app.
+    name: AppName,
+    /// Version of the app's Cargo package.
+    version: String,
+    /// Version of the Krusta CLI that built the bundle.
+    krusta_version: String,
+    /// When the bundle was built.
+    built_at: Timestamp,
+    /// Target triple the binary was compiled for, for example `x86_64-unknown-linux-gnu`.
+    target: String,
+    /// Path of the binary inside the bundle.
+    entrypoint: ProjectPath,
+    /// Agents declared in `krusta.json` when the bundle was built.
+    #[serde(default)]
+    agents: Vec<AgentConfig>,
+    /// Every file of the bundle except the manifest itself, sorted by path (byte order).
+    files: Vec<ManifestFile>,
+}
+
+impl TryFrom<RawAppManifest> for AppManifest {
+    type Error = Error;
+    fn try_from(raw: RawAppManifest) -> Result<Self> {
+        let manifest = Self {
+            wire_version: raw.wire_version,
+            name: raw.name,
+            version: raw.version,
+            krusta_version: raw.krusta_version,
+            built_at: raw.built_at,
+            target: raw.target,
+            entrypoint: raw.entrypoint,
+            agents: raw.agents,
+            files: raw.files,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+}
+
 impl AppManifest {
     /// Checks the rules the field docs state: wire version `v1`, files sorted by path
     /// without duplicates, and the entrypoint listed among the files.
     ///
-    /// `krusta build` calls it before writing; a deployer calls it before trusting a bundle.
+    /// `krusta build` calls it before writing. Deserialization calls it too, so a manifest
+    /// read from JSON is already checked; call it again after changing fields by hand.
     pub fn validate(&self) -> Result<()> {
         if self.wire_version != crate::WIRE_VERSION {
             return Err(Error::invalid_input(format!(
@@ -792,7 +858,33 @@ mod tests {
     }
 
     #[test]
+    fn manifest_parsing_validates() {
+        let digest = "0".repeat(64);
+        let manifest = |files: &str| {
+            format!(
+                r#"{{"wire_version":"v1","name":"demo","version":"0.1.0","krusta_version":"0.0.0",
+                "built_at":0,"target":"x86_64-unknown-linux-gnu","entrypoint":"demo","files":{files}}}"#
+            )
+        };
+        let ok = manifest(&format!(
+            r#"[{{"path":"demo","sha256":"{digest}","size_bytes":1}}]"#
+        ));
+        let parsed: AppManifest = serde_json::from_str(&ok).unwrap();
+        assert_eq!(parsed.entrypoint.as_str(), "demo");
+        let no_entrypoint = manifest(&format!(
+            r#"[{{"path":"other","sha256":"{digest}","size_bytes":1}}]"#
+        ));
+        let err = serde_json::from_str::<AppManifest>(&no_entrypoint).unwrap_err();
+        assert!(err.to_string().contains("entrypoint"), "{err}");
+        let wrong_version = ok.replace(r#""wire_version":"v1""#, r#""wire_version":"v2""#);
+        assert!(serde_json::from_str::<AppManifest>(&wrong_version).is_err());
+    }
+
+    #[test]
     fn sha256_hex() {
+        let digest: Sha256Hex = "a".repeat(64).parse().unwrap();
+        assert_eq!(AsRef::<str>::as_ref(&digest), digest.as_str());
+        assert!("A".parse::<Sha256Hex>().is_err());
         assert!(Sha256Hex::try_from("a".repeat(64)).is_ok());
         assert!(Sha256Hex::try_from("A".repeat(64)).is_err());
         assert!(Sha256Hex::try_from("a".repeat(63)).is_err());

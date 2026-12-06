@@ -33,7 +33,7 @@ pub trait CacheExt: Cache {
     }
 
     /// Serializes and writes a JSON value.
-    async fn set_json<T: Serialize + Sync>(
+    async fn set_json<T: Serialize + Sync + ?Sized>(
         &self,
         key: &str,
         value: &T,
