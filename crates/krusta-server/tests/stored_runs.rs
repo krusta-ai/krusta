@@ -1372,3 +1372,66 @@ async fn a_leftover_running_run_is_cancelled_without_conditional_writes() {
         RunStatus::Cancelled
     );
 }
+
+/// Issue #539: run ids are unique per tenant only. Two tenants' live runs with the same id
+/// are two runs: each caller sees its own, and finishing one leaves the other live.
+#[tokio::test]
+async fn live_runs_of_two_tenants_with_the_same_id_are_kept_apart() {
+    let store = Arc::new(MemoryStore::new());
+    let (_server, runs) = manager_on(store.clone());
+    let in_tenant = |tenant: &TenantId| {
+        let mut context = caller();
+        context.caller.scope = krusta_core::scope::Scope::tenant(tenant.clone());
+        context
+    };
+    let acme = TenantId::try_from("acme").unwrap();
+    let globex = TenantId::try_from("globex").unwrap();
+    let (acme_agent, acme_tx) = FakeAgent::channel();
+    let id = runs
+        .store_pending(&as_runner(&acme_agent), request(), in_tenant(&acme))
+        .await
+        .unwrap();
+    // The same run id, stored in globex as a worker of that tenant would.
+    let mut theirs = store.get_run(&acme, &id).await.unwrap().unwrap();
+    theirs.tenant_id = globex.clone();
+    store.put_run(&theirs).await.unwrap();
+    let queued = QueuedRun::new(request(), in_tenant(&globex));
+    store.put_queued_run(&globex, &id, &queued).await.unwrap();
+
+    let (globex_agent, globex_tx) = FakeAgent::channel();
+    let acme_guard = runs
+        .start_stored(as_runner(&acme_agent), &acme, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let globex_guard = runs
+        .start_stored(as_runner(&globex_agent), &globex, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    for tenant in [&acme, &globex] {
+        let run = runs.get(&id, &in_tenant(tenant)).await.unwrap();
+        let run = run.expect("each tenant sees its own live run");
+        assert_eq!(&run.tenant_id, tenant);
+        assert_eq!(run.status(), RunStatus::Running);
+    }
+
+    acme_tx.send(finished()).unwrap();
+    drop(acme_tx);
+    assert_eq!(
+        acme_guard.wait().await.unwrap().run.status(),
+        RunStatus::Completed
+    );
+    let run = runs.get(&id, &in_tenant(&globex)).await.unwrap().unwrap();
+    assert_eq!(
+        run.status(),
+        RunStatus::Running,
+        "globex's run is still live"
+    );
+    globex_tx.send(finished()).unwrap();
+    drop(globex_tx);
+    assert_eq!(
+        globex_guard.wait().await.unwrap().run.status(),
+        RunStatus::Completed
+    );
+}

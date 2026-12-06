@@ -350,15 +350,16 @@ impl Entry {
     }
 }
 
+/// Key of the live-run table: the run's tenant and id.
+type LiveKey = (TenantId, RunId);
+
 /// Owns live runs and their event logs. One per [`Server`](crate::Server).
 pub struct RunManager {
     store: Arc<dyn Store>,
     config: StreamConfig,
-    /// Live runs by id. Run ids are unique per tenant only, but the server generates them,
-    /// and each entry keeps its tenant for the owner checks, so under `TenancyMode::Multi`
-    /// a collision across tenants would only hide a run, never show it to another tenant.
-    /// Keying the table by `(tenant, run id)` is a later step of #539.
-    runs: Mutex<HashMap<RunId, Arc<Entry>>>,
+    /// Live runs by tenant and id: run ids are unique per tenant only (RFC 0011), so two
+    /// tenants' runs of the same id are two entries, and a lookup only sees the caller's.
+    runs: Mutex<HashMap<LiveKey, Arc<Entry>>>,
 }
 
 impl std::fmt::Debug for RunManager {
@@ -383,18 +384,17 @@ impl RunManager {
         &self.config
     }
 
-    fn runs(&self) -> MutexGuard<'_, HashMap<RunId, Arc<Entry>>> {
+    fn runs(&self) -> MutexGuard<'_, HashMap<LiveKey, Arc<Entry>>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn entry(&self, id: &RunId) -> Option<Arc<Entry>> {
-        self.runs().get(id).cloned()
-    }
-
-    /// The live run `id` if `caller` started it. A run of another caller is
-    /// [`Lookup::Hidden`], answered like an unknown run.
+    /// The live run `id` of the caller's tenant if `caller` started it. A run of another
+    /// caller is [`Lookup::Hidden`], answered like an unknown run; a run of another tenant
+    /// is not in the caller's part of the table at all.
     fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
-        match self.entry(id) {
+        let key = (caller.caller.scope.tenant_id.clone(), id.clone());
+        let entry = self.runs().get(&key).cloned();
+        match entry {
             Some(entry) if caller.caller.owns(&entry.tenant_id, entry.owner.as_ref()) => {
                 Lookup::Live(entry)
             }
@@ -486,8 +486,9 @@ impl RunManager {
     /// Puts a run that was just started into the table.
     fn insert(&self, run: Run, agent: Arc<dyn AgentRunner>, origin: Origin) -> Arc<Entry> {
         let run_id = run.id.clone();
+        let tenant_id = run.tenant_id.clone();
         let entry = Arc::new(Entry {
-            tenant_id: run.tenant_id.clone(),
+            tenant_id: tenant_id.clone(),
             owner: run.owner.clone(),
             origin,
             state: Mutex::new(EntryState {
@@ -507,7 +508,7 @@ impl RunManager {
             cancel: watch::Sender::new(false),
             persist: tokio::sync::Mutex::new(()),
         });
-        self.runs().insert(run_id, Arc::clone(&entry));
+        self.runs().insert((tenant_id, run_id), Arc::clone(&entry));
         entry
     }
 
@@ -1219,17 +1220,14 @@ impl RunManager {
             return;
         }
         let write_error = self.write(entry).await.err();
-        let run_id = {
+        let key = {
             let mut state = entry.lock();
             state.release = Release::Left { write_error };
-            state.run.id.clone()
+            (entry.tenant_id.clone(), state.run.id.clone())
         };
         let mut runs = self.runs();
-        if runs
-            .get(&run_id)
-            .is_some_and(|live| Arc::ptr_eq(live, entry))
-        {
-            runs.remove(&run_id);
+        if runs.get(&key).is_some_and(|live| Arc::ptr_eq(live, entry)) {
+            runs.remove(&key);
         }
     }
 
