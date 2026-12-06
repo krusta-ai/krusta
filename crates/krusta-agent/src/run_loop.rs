@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::connector::{
     FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelSettings,
 };
@@ -15,6 +16,7 @@ use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::runner::RequestContext;
 use krusta_core::tool::{
     PendingToolCall, Tool, ToolApprovalRequest, ToolApprovalResponse, ToolContext, ToolSpec,
 };
@@ -129,6 +131,10 @@ pub(crate) struct RunState {
     tracer: Option<Arc<RunTracer>>,
     /// Set while the run is suspended for tool approval.
     pending: Option<PendingStep>,
+    /// The caller's context, shared with every tool call.
+    request: Arc<RequestContext>,
+    /// Cancels the tools' token when the run is dropped (finished, failed or cancelled).
+    cancel: CancelOnDrop,
 }
 
 impl RunState {
@@ -146,6 +152,9 @@ impl RunState {
                 "agent `{}`: the input needs at least one message",
                 config.id
             )));
+        }
+        if let Some(validate) = &config.context_check {
+            validate(&options.context)?;
         }
         let max_steps = options.max_steps.unwrap_or(config.max_steps);
         let memory = match (&config.memory, &options.thread_id, &options.resource_id) {
@@ -171,6 +180,8 @@ impl RunState {
             tracer,
             model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
             system: config.instructions.resolve(&options.context),
+            request: Arc::new(options.context),
+            cancel: CancelOnDrop::new(CancellationToken::new()),
             settings: options.settings.unwrap_or_else(|| config.settings.clone()),
             tools: config.tool_specs.clone(),
             input_start: 0,
@@ -647,6 +658,9 @@ impl RunState {
                 let mut ctx = ToolContext::new(self.run.id.clone(), call.id.clone());
                 ctx.thread_id.clone_from(&self.run.thread_id);
                 ctx.resource_id.clone_from(&self.run.resource_id);
+                ctx.agent_id = Some(self.config.id.clone());
+                ctx.request = Arc::clone(&self.request);
+                ctx.cancellation = self.cancel.token().clone();
                 tool.call(&ctx, call.arguments).await
             }
             CallDecision::Reject(err) => Err(err),

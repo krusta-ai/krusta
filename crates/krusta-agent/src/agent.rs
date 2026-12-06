@@ -83,7 +83,12 @@ pub(crate) struct AgentConfig {
     pub(crate) settings: ModelSettings,
     pub(crate) memory: Option<Memory>,
     pub(crate) traces: Option<Arc<dyn TraceExporter>>,
+    /// Checks the caller's context before a run calls the model.
+    pub(crate) context_check: Option<Arc<ContextCheck>>,
 }
+
+/// Checks a run's [`RequestContext`]; set by [`AgentBuilder::context_values`].
+pub(crate) type ContextCheck = dyn Fn(&RequestContext) -> Result<()> + Send + Sync;
 
 /// A model with instructions and tools, run in a loop until it answers.
 ///
@@ -658,6 +663,7 @@ pub struct AgentBuilder {
     settings: ModelSettings,
     memory: Option<Memory>,
     traces: Option<Arc<dyn TraceExporter>>,
+    context_check: Option<Arc<ContextCheck>>,
     /// Tools named here need approval, whatever their spec says (checked by `build`).
     require_approval: Vec<std::result::Result<ToolName, Arc<Error>>>,
     max_suspended_runs: NonZeroUsize,
@@ -674,6 +680,7 @@ impl fmt::Debug for AgentBuilder {
             .field("max_parallel_tools", &self.max_parallel_tools)
             .field("memory", &self.memory)
             .field("traces", &self.traces.is_some())
+            .field("context_check", &self.context_check.is_some())
             .field("require_approval", &self.require_approval)
             .field("max_suspended_runs", &self.max_suspended_runs)
             .field("suspended_run_ttl", &self.suspended_run_ttl)
@@ -694,6 +701,7 @@ impl AgentBuilder {
             settings: ModelSettings::default(),
             memory: None,
             traces: None,
+            context_check: None,
             require_approval: Vec::new(),
             max_suspended_runs: DEFAULT_MAX_SUSPENDED_RUNS,
             suspended_run_ttl: DEFAULT_SUSPENDED_RUN_TTL,
@@ -831,6 +839,29 @@ impl AgentBuilder {
         self
     }
 
+    /// Requires the caller's free-form context
+    /// [`values`](krusta_core::runner::RequestContext::values) to parse as `T`. A run whose
+    /// values do not match fails with `invalid_input` before any model call (`generate`
+    /// returns it, `stream` ends with `RunFinished { failed }`, `AgentRunner::start` returns
+    /// it). Tools read the values with
+    /// [`ToolContext::values_as`](krusta_core::tool::ToolContext::values_as).
+    ///
+    /// ```
+    /// # use krusta_agent::Agent;
+    /// #[derive(serde::Deserialize)]
+    /// struct Values {
+    ///     plan: String,
+    /// }
+    ///
+    /// let builder = Agent::builder("support").context_values::<Values>();
+    /// ```
+    pub fn context_values<T: DeserializeOwned + 'static>(mut self) -> Self {
+        self.context_check = Some(Arc::new(|context: &RequestContext| {
+            context.values_as::<T>().map(|_| ())
+        }));
+        self
+    }
+
     /// Makes every call of the tool `name` wait for a person's approval, also when its
     /// spec does not ask for it (for example an MCP tool). See
     /// [Tool approval](Agent#tool-approval).
@@ -932,6 +963,7 @@ impl AgentBuilder {
                 settings: self.settings,
                 memory: self.memory,
                 traces: self.traces,
+                context_check: self.context_check,
             }),
             suspended: Arc::new(SuspendedRuns::new(
                 self.max_suspended_runs,

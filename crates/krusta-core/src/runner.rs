@@ -26,6 +26,11 @@
 //!   records `RunFinished { status: failed }` with an `internal` error itself.
 //! - [`AgentRunner::resume`] continues a suspended run and follows the same rules.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -56,6 +61,13 @@ pub struct RequestContext {
     pub tenant_id: Option<String>,
     /// Free-form values set by middleware or the application.
     pub values: Map<String, Value>,
+    /// Typed values set by Rust middleware or the application, one per type (a database
+    /// handle, a parsed claims struct). Not serialized: a queued run read back from a
+    /// store has none. An agent keeps the context (and so these values) while a run waits
+    /// for approval, up to its `suspended_run_ttl`; the resumed run's tools see this
+    /// context, not the approver's.
+    #[serde(skip)]
+    pub extensions: Extensions,
 }
 
 impl RequestContext {
@@ -72,6 +84,108 @@ impl RequestContext {
             user_id: Some(user_id.into()),
             ..Self::default()
         }
+    }
+
+    /// The free-form [`values`](Self::values) parsed as `T`.
+    ///
+    /// Fails with `invalid_input` when they do not match `T`. The message never quotes the
+    /// values (they may hold secrets); the parse error is only its source.
+    ///
+    /// ```
+    /// use krusta_core::runner::RequestContext;
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Values {
+    ///     plan: String,
+    /// }
+    ///
+    /// let mut ctx = RequestContext::default();
+    /// assert!(ctx.values_as::<Values>().is_err());
+    /// ctx.values.insert("plan".into(), "pro".into());
+    /// assert_eq!(ctx.values_as::<Values>()?.plan, "pro");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn values_as<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_value(Value::Object(self.values.clone())).map_err(|err| {
+            Error::invalid_input("the request context values do not have the expected shape")
+                .with_source(err)
+        })
+    }
+}
+
+/// A map from a type to one value of that type, for [`RequestContext::extensions`].
+///
+/// Values are kept in an `Arc`, so cloning a context is cheap and clones share them. Two
+/// maps are equal when they hold the same types with the same shared values (clones of
+/// one map are equal; separately inserted equal values are not).
+///
+/// ```
+/// use krusta_core::runner::RequestContext;
+///
+/// #[derive(Debug, PartialEq)]
+/// struct Plan(&'static str);
+///
+/// let mut ctx = RequestContext::default();
+/// ctx.extensions.insert(Plan("pro"));
+/// assert_eq!(ctx.extensions.get::<Plan>(), Some(&Plan("pro")));
+/// assert_eq!(ctx.extensions.get::<String>(), None);
+/// ```
+#[derive(Clone, Default)]
+pub struct Extensions {
+    map: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+}
+
+impl Extensions {
+    /// Stores `value`, returning `true` when it replaced a value of the same type.
+    pub fn insert<T: Any + Send + Sync>(&mut self, value: T) -> bool {
+        self.map
+            .insert(TypeId::of::<T>(), Arc::new(value))
+            .is_some()
+    }
+
+    /// The value of type `T`, if any.
+    #[must_use]
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|value| value.downcast_ref::<T>())
+    }
+
+    /// Removes the value of type `T`; `true` when there was one.
+    pub fn remove<T: Any + Send + Sync>(&mut self) -> bool {
+        self.map.remove(&TypeId::of::<T>()).is_some()
+    }
+
+    /// Number of stored values.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether no value is stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+impl fmt::Debug for Extensions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Extensions")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Extensions {
+    fn eq(&self, other: &Self) -> bool {
+        self.map.len() == other.map.len()
+            && self.map.iter().all(|(id, value)| {
+                other
+                    .map
+                    .get(id)
+                    .is_some_and(|theirs| Arc::ptr_eq(value, theirs))
+            })
     }
 }
 
