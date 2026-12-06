@@ -57,7 +57,6 @@ use std::time::Duration;
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result};
 use rig_core::DynModel;
-use rig_core::catalog::Transport;
 use rig_core::http_client::{
     self, DynHttpClient, Exchange, HeaderMap, HeaderValue, HttpClientExt, HttpMiddleware,
 };
@@ -67,6 +66,7 @@ use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::serde_json;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
+use crate::providers::{header_secret, shared_http};
 use crate::{RigEmbedding, RigModel};
 
 /// [`ModelInfo::provider`](krusta_core::connector::ModelInfo::provider) for Workers AI models
@@ -227,15 +227,19 @@ impl fmt::Display for GatewayId {
 
 /// A bearer credential: a Cloudflare API token, an AI Gateway token or a provider API key.
 ///
-/// Non-empty printable ASCII without spaces. It is never shown: `Debug` prints
-/// `ApiToken(<redacted>)`, there is no `Display`, and errors never include it.
+/// Surrounding whitespace (such as the newline of a file or environment variable) is
+/// trimmed; the rest must be non-empty printable ASCII without spaces. It is never
+/// shown: `Debug` prints `ApiToken(<redacted>)`, there is no `Display`, and errors never
+/// include it.
 ///
 /// ```
 /// use krusta_model_rig::cloudflare::ApiToken;
 ///
-/// let token = ApiToken::try_from("secret-token").unwrap();
+/// let token = ApiToken::try_from("secret-token")?;
 /// assert_eq!(format!("{token:?}"), "ApiToken(<redacted>)");
+/// assert_eq!(ApiToken::try_from("secret-token\n")?, token);
 /// assert!(ApiToken::try_from("").is_err());
+/// # Ok::<(), krusta_core::Error>(())
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiToken(String);
@@ -259,13 +263,7 @@ impl TryFrom<String> for ApiToken {
     type Error = Error;
 
     fn try_from(value: String) -> Result<Self> {
-        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) {
-            Ok(Self(value))
-        } else {
-            Err(Error::invalid_input(
-                "a token is non-empty printable ASCII without spaces",
-            ))
-        }
+        header_secret("a token", value).map(Self)
     }
 }
 
@@ -447,13 +445,6 @@ impl HttpMiddleware for CloudflareHeaders {
         }
         Box::pin(async { Ok(()) })
     }
-}
-
-/// The shared reqwest client.
-fn shared_http() -> Result<DynHttpClient> {
-    Transport::default()
-        .shared()
-        .ok_or_else(|| Error::unsupported("an HTTP client (rig-core's `reqwest` feature)"))
 }
 
 /// `config` on `http`, with `headers` added to every request.
@@ -878,8 +869,10 @@ mod tests {
         assert_eq!(format!("{secret:?}"), "ApiToken(<redacted>)");
         for bad in ["", "has space", "new\nline", "naïve"] {
             let err = ApiToken::try_from(bad).unwrap_err();
+            assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
             assert!(!err.to_string().contains(bad) || bad.is_empty());
         }
+        assert_eq!(token(" s3cr3t-value\n"), secret);
     }
 
     #[test]

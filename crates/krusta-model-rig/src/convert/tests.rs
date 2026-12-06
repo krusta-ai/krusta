@@ -1,7 +1,7 @@
 use super::*;
 use krusta_core::connector::ModelSettings;
 use krusta_core::id::ToolCallId;
-use rig_core::serde_json::json;
+use rig_core::serde_json::{self, json};
 
 fn call_id(id: &str) -> ToolCallId {
     ToolCallId::try_from(id).unwrap()
@@ -231,10 +231,54 @@ fn empty_conversation_or_message_is_invalid_input() {
         to_rig_request(&request(vec![])).unwrap_err().code(),
         ErrorCode::InvalidInput
     );
+    // A system prompt alone is still an empty conversation.
+    let mut system_only = request(vec![]);
+    system_only.system = Some("be brief".into());
+    let err = to_rig_request(&system_only).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert_eq!(err.message(), "a model request needs at least one message");
     let empty = Message::new(Role::User, vec![]);
     assert_eq!(
         to_rig_request(&request(vec![empty])).unwrap_err().code(),
         ErrorCode::InvalidInput
+    );
+}
+
+#[test]
+fn part_names_are_the_wire_tags() {
+    let image = ContentPart::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Base64 {
+            data: "aGk=".into(),
+        },
+    };
+    let result = ContentPart::ToolResult {
+        call_id: call_id("call_1"),
+        output: json!(1),
+        is_error: true,
+    };
+    let parts = [
+        ContentPart::text("t"),
+        ContentPart::Reasoning { text: "r".into() },
+        image,
+        tool_call_part(),
+        result,
+        ContentPart::Unknown,
+    ];
+    for part in parts {
+        let tag = serde_json::to_value(&part).unwrap()["type"].clone();
+        assert_eq!(json!(part_name(&part)), tag, "{part:?}");
+    }
+    let err = misplaced(&ContentPart::Reasoning { text: "r".into() }, Role::User);
+    assert_eq!(
+        err.message(),
+        "a reasoning part cannot appear in a user message"
+    );
+    let err = unknown_part(&ContentPart::Unknown);
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    assert_eq!(
+        err.message(),
+        "content part unknown is not supported by the rig adapter"
     );
 }
 
@@ -345,7 +389,7 @@ fn response_maps_every_assistant_block() {
         ),
         AssistantContent::image_base64("aGk=", Some(ImageMediaType::PNG), None),
     ];
-    let out = from_rig_response(&response(choice, Some(rig::FinishReason::ToolCalls))).unwrap();
+    let out = from_rig_response(response(choice, Some(rig::FinishReason::ToolCalls))).unwrap();
     assert_eq!(out.message.role, Role::Assistant);
     assert_eq!(
         out.message.content,
@@ -376,7 +420,7 @@ fn response_maps_every_assistant_block() {
 #[test]
 fn malformed_tool_arguments_are_passed_as_the_raw_string() {
     let call = AssistantContent::tool_call("c", "t".try_into().unwrap(), json!("{\"a\":"));
-    let out = from_rig_response(&response(vec![call], Some(rig::FinishReason::ToolCalls))).unwrap();
+    let out = from_rig_response(response(vec![call], Some(rig::FinishReason::ToolCalls))).unwrap();
     let ContentPart::ToolCall { arguments, .. } = &out.message.content[0] else {
         panic!("expected a tool call");
     };
@@ -417,13 +461,13 @@ fn reported_failure_is_a_model_error_unless_filtered() {
     );
     failed.error = Some("the provider ended the reply with a tool call it never finished".into());
     assert_eq!(
-        from_rig_response(&failed).unwrap_err().code(),
+        from_rig_response(failed).unwrap_err().code(),
         ErrorCode::Model
     );
 
     let mut filtered = response(vec![], Some(rig::FinishReason::ContentFilter));
     filtered.error = Some("Provider finish_reason: content_filter".into());
-    let out = from_rig_response(&filtered).unwrap();
+    let out = from_rig_response(filtered).unwrap();
     assert_eq!(out.finish_reason, FinishReason::ContentFilter);
 }
 
@@ -552,7 +596,7 @@ fn stream_items_become_events() {
     ];
     for (event, expected) in cases {
         assert_eq!(
-            from_stream_item(&Item::Event(event.clone())).unwrap(),
+            from_stream_item(Item::Event(event.clone())).unwrap(),
             expected,
             "{event:?}"
         );

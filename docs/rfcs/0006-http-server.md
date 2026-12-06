@@ -270,6 +270,12 @@ breaking change.
 pub trait Authenticator: Send + Sync {
     /// Ok(context) to let the request in; Err(unauthorized) to answer 401.
     async fn authenticate(&self, headers: &http::HeaderMap) -> Result<RequestContext>;
+    /// What the server calls. Provided: `self.authenticate(&parts.headers)`. Override it
+    /// to read the method, URI or request extensions, which clients cannot set (the
+    /// Laravel auth bridge of RFC 0007 trusts an extension set by Laravel's middleware).
+    async fn authenticate_parts(&self, parts: &http::request::Parts) -> Result<RequestContext> {
+        self.authenticate(&parts.headers).await
+    }
 }
 
 /// Static bearer tokens. Compares SHA-256 digests in constant time (hand-written XOR fold,

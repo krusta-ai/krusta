@@ -120,9 +120,9 @@ impl CloudflareClient {
         &self.account_id
     }
 
-    /// The shared HTTP connection pool.
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.http
+    /// The shared HTTP connection pool, for a store that needs nothing else from the client.
+    pub(crate) fn into_http(self) -> reqwest::Client {
+        self.http
     }
 
     /// A request to `{api_base}/accounts/{account_id}/{path}`, with the bearer token.

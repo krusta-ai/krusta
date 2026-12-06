@@ -21,7 +21,8 @@
 //! transaction-level advisory lock and applies, in one transaction, only the migrations
 //! newer than the version recorded for that backend in the `krusta_schema_versions` table
 //! (one row per backend: `store`, `vector`, `queue`). The first migration only uses
-//! `CREATE ... IF NOT EXISTS`, so databases created before versions were recorded are
+//! `CREATE ... IF NOT EXISTS` and later ones `ADD COLUMN IF NOT EXISTS`, so databases
+//! created before versions were recorded are
 //! adopted as they are. A database whose recorded version is newer than this crate knows
 //! is an error instead of a guess. Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
@@ -102,16 +103,18 @@ pub use tokio_postgres;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime, Timeouts};
-use krusta_core::error::BoxError;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 
-/// The plain SQL of each backend's first migration (schema version 1), for teams that
-/// manage their schema with their own migration tool.
+/// The plain SQL of each backend's migrations, for teams that manage their schema with
+/// their own migration tool. Apply them in order: `STORE` is store version 1,
+/// `STORE_THREAD_OWNER` version 2.
 pub mod schema {
-    /// Tables of [`PostgresStore`](crate::PostgresStore).
+    /// Tables of [`PostgresStore`](crate::PostgresStore) (store version 1).
     pub const STORE: &str = include_str!("sql/store.sql");
+    /// Adds the `owner` column to `krusta_threads` (store version 2).
+    pub const STORE_THREAD_OWNER: &str = include_str!("sql/store_0002_thread_owner.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
@@ -156,9 +159,9 @@ pub async fn connect_pool(url: &str) -> Result<PgPool> {
     // Reading the OS root store is blocking file I/O.
     let (config, tls) = tokio::task::spawn_blocking(move || tls::config(&url))
         .await
-        .map_err(backend)??;
+        .map_err(Error::backend)??;
     let pool = build_pool(config, tls, pool_timeouts())?;
-    drop(pool.get().await.map_err(backend)?);
+    drop(pool.get().await.map_err(Error::backend)?);
     Ok(pool)
 }
 
@@ -190,12 +193,7 @@ fn build_pool(
         .runtime(Runtime::Tokio1)
         .timeouts(timeouts)
         .build()
-        .map_err(backend)
-}
-
-/// Wraps a driver error as a `backend` error.
-fn backend(err: impl Into<BoxError>) -> Error {
-    Error::backend(err)
+        .map_err(Error::backend)
 }
 
 /// A group of tables that is migrated together and has its own schema version.
@@ -226,7 +224,7 @@ impl Component {
     /// versions were recorded.
     fn migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Store => &[schema::STORE],
+            Self::Store => &[schema::STORE, schema::STORE_THREAD_OWNER],
             Self::Vector => &[schema::VECTOR],
             Self::Queue => &[schema::QUEUE],
         }
@@ -246,23 +244,25 @@ CREATE TABLE IF NOT EXISTS krusta_schema_versions (
 /// a newer release) is an error instead of a guess.
 async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
     let migrations = component.migrations();
-    let latest = i64::try_from(migrations.len()).map_err(backend)?;
-    let mut client = pool.get().await.map_err(backend)?;
-    let tx = client.transaction().await.map_err(backend)?;
+    let latest = i64::try_from(migrations.len()).map_err(Error::backend)?;
+    let mut client = pool.get().await.map_err(Error::backend)?;
+    let tx = client.transaction().await.map_err(Error::backend)?;
     tx.execute(
         "SELECT pg_advisory_xact_lock($1::BIGINT)",
         &[&MIGRATION_LOCK],
     )
     .await
-    .map_err(backend)?;
-    tx.batch_execute(SCHEMA_VERSIONS).await.map_err(backend)?;
+    .map_err(Error::backend)?;
+    tx.batch_execute(SCHEMA_VERSIONS)
+        .await
+        .map_err(Error::backend)?;
     let current: i64 = tx
         .query_opt(
             "SELECT version FROM krusta_schema_versions WHERE component = $1",
             &[&component.name()],
         )
         .await
-        .map_err(backend)?
+        .map_err(Error::backend)?
         .map(|row| get(&row, 0))
         .transpose()?
         .unwrap_or(0);
@@ -271,15 +271,18 @@ async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
         return Ok(());
     }
     if current < 0 || current > latest {
-        return Err(Error::backend(format!(
-            "{} schema version {current} is not supported by this version of \
+        return Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "{} schema version {current} is not supported by this version of \
              krusta-postgres (latest is {latest})",
-            component.name()
-        )));
+                component.name()
+            ),
+        ));
     }
-    let applied = usize::try_from(current).map_err(backend)?;
+    let applied = usize::try_from(current).map_err(Error::backend)?;
     for sql in &migrations[applied..] {
-        tx.batch_execute(sql).await.map_err(backend)?;
+        tx.batch_execute(sql).await.map_err(Error::backend)?;
     }
     tx.execute(
         "INSERT INTO krusta_schema_versions (component, version) VALUES ($1, $2)
@@ -287,34 +290,56 @@ async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
         &[&component.name(), &latest],
     )
     .await
-    .map_err(backend)?;
-    tx.commit().await.map_err(backend)
+    .map_err(Error::backend)?;
+    tx.commit().await.map_err(Error::backend)
 }
 
 /// Runs a statement (prepared once per connection) and returns the number of rows changed.
 async fn execute(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<u64> {
-    let client = pool.get().await.map_err(backend)?;
-    let statement = client.prepare_cached(sql).await.map_err(backend)?;
-    client.execute(&statement, params).await.map_err(backend)
+    let client = pool.get().await.map_err(Error::backend)?;
+    let statement = client.prepare_cached(sql).await.map_err(Error::backend)?;
+    client
+        .execute(&statement, params)
+        .await
+        .map_err(Error::backend)
 }
 
 /// Runs a query (prepared once per connection) and returns all rows.
 async fn query(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>> {
-    let client = pool.get().await.map_err(backend)?;
-    let statement = client.prepare_cached(sql).await.map_err(backend)?;
-    client.query(&statement, params).await.map_err(backend)
+    let client = pool.get().await.map_err(Error::backend)?;
+    let statement = client.prepare_cached(sql).await.map_err(Error::backend)?;
+    client
+        .query(&statement, params)
+        .await
+        .map_err(Error::backend)
 }
 
 /// Runs a query (prepared once per connection) that returns at most one row.
 async fn query_opt(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<Option<Row>> {
-    let client = pool.get().await.map_err(backend)?;
-    let statement = client.prepare_cached(sql).await.map_err(backend)?;
-    client.query_opt(&statement, params).await.map_err(backend)
+    let client = pool.get().await.map_err(Error::backend)?;
+    let statement = client.prepare_cached(sql).await.map_err(Error::backend)?;
+    client
+        .query_opt(&statement, params)
+        .await
+        .map_err(Error::backend)
 }
 
 /// Reads column `idx` of `row`.
 fn get<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T> {
-    row.try_get(idx).map_err(backend)
+    row.try_get(idx).map_err(Error::backend)
+}
+
+/// Re-validates an id read back from column `idx`. An id that the newtype rejects is
+/// corrupt stored data, so the error is [`ErrorCode::Backend`], not
+/// [`ErrorCode::InvalidInput`].
+fn stored_id<T: TryFrom<String, Error = Error>>(row: &Row, idx: usize, what: &str) -> Result<T> {
+    T::try_from(get::<String>(row, idx)?).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in Postgres: {}", err.message()),
+        )
+        .with_source(err)
+    })
 }
 
 /// Converts an unsigned count or position to the `BIGINT` Postgres stores.

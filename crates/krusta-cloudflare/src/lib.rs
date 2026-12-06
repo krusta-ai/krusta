@@ -21,11 +21,11 @@
 //! // CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
 //! let client = CloudflareClient::from_env()?;
 //!
-//! let store = D1Store::new(client.clone(), "your-d1-database-id");
+//! let store = D1Store::new(client.clone(), "your-d1-database-id")?;
 //! store.migrate().await?;
 //!
 //! // CLOUDFLARE_R2_ACCESS_KEY_ID and CLOUDFLARE_R2_SECRET_ACCESS_KEY.
-//! let blobs = R2BlobStore::new(&client, R2Credentials::from_env()?, "my-bucket")?;
+//! let blobs = R2BlobStore::new(client.clone(), R2Credentials::from_env()?, "my-bucket")?;
 //!
 //! let vectors = VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(60));
 //! # let _ = (blobs, vectors);

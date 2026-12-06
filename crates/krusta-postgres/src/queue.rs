@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use krusta_core::connector::{Job, Lease, NewJob, Queue};
 use krusta_core::id::JobId;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use serde_json::Value;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, execute, get, query_opt};
+use crate::{PgPool, execute, get, query_opt, stored_id};
 
 /// A [`Queue`] on Postgres.
 ///
@@ -104,11 +104,13 @@ impl Queue for PostgresQueue {
         let Json(payload): Json<Value> = get(&row, 2)?;
         Ok(Some(Lease {
             job: Job {
-                id: JobId::try_from(get::<String>(&row, 0)?)?,
+                id: stored_id::<JobId>(&row, 0, "job id")?,
                 queue: get(&row, 1)?,
                 payload,
-                attempts: u32::try_from(attempts)
-                    .map_err(|_| Error::backend(format!("negative attempts {attempts}")))?,
+                attempts: u32::try_from(attempts).map_err(|err| {
+                    Error::new(ErrorCode::Backend, format!("negative attempts {attempts}"))
+                        .with_source(err)
+                })?,
                 enqueued_at: Timestamp(get(&row, 4)?),
             },
             token: get(&row, 5)?,

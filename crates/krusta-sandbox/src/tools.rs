@@ -716,9 +716,9 @@ async fn stat(workspace: &Workspace, live: &Live, file: &str) -> Result<Option<(
         _ => return Err(failed(&out)),
     }
     let (kind, size) = out.stdout.split_once(' ').ok_or_else(|| failed(&out))?;
-    let size = size
-        .parse()
-        .map_err(|_| Error::new(ErrorCode::Backend, format!("unexpected size {size:?}")))?;
+    let size = size.parse().map_err(|err| {
+        Error::new(ErrorCode::Backend, format!("unexpected size {size:?}")).with_source(err)
+    })?;
     let kind = kind
         .chars()
         .next()

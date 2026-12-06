@@ -471,7 +471,7 @@ fn code_for_status(status: StatusCode) -> ErrorCode {
 /// A transport failure: `timeout` when a timeout elapsed, `backend` otherwise.
 pub(crate) fn network_error(err: reqwest::Error) -> Error {
     if err.is_timeout() {
-        Error::new(ErrorCode::Timeout, format!("request timed out: {err}")).with_source(err)
+        Error::timeout(format!("request timed out: {err}")).with_source(err)
     } else {
         Error::backend(err)
     }

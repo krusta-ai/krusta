@@ -232,7 +232,7 @@ impl Sandbox for LocalSandbox {
             .await
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => Error::not_found("file", path),
-                _ => Error::new(ErrorCode::Backend, e.to_string()),
+                _ => Error::new(ErrorCode::Backend, e.to_string()).with_source(e),
             })
     }
 

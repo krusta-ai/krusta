@@ -106,8 +106,9 @@ fn is_loopback(url: &Url) -> bool {
 /// name, password, query or fragment.
 fn check_http_url(raw: &str, has_bearer: bool) -> Result<Url> {
     // The parse error never quotes the input.
-    let url = Url::parse(raw)
-        .map_err(|err| Error::invalid_input(format!("MCP server URL is not a valid URL: {err}")))?;
+    let url = Url::parse(raw).map_err(|err| {
+        Error::invalid_input(format!("MCP server URL is not a valid URL: {err}")).with_source(err)
+    })?;
     if !url.username().is_empty() || url.password().is_some() {
         // They would be sent as HTTP Basic auth, in clear text over `http://`. Never echo
         // the URL.
@@ -665,5 +666,12 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidInput);
         assert!(err.message().contains("BAD=\u{fffd}"), "{err}");
         assert!(!err.message().contains("cret"), "{err}");
+    }
+
+    #[test]
+    fn invalid_url_keeps_the_parse_error_as_source() {
+        let err = check_http_url("not a url", false).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(std::error::Error::source(&err).is_some());
     }
 }

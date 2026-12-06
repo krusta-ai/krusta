@@ -100,13 +100,10 @@ impl Tool for McpTool {
         let result = tokio::time::timeout(timeout, self.shared.peer.call_tool(params))
             .await
             .map_err(|_| {
-                Error::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "MCP tool `{}` did not answer within {timeout:?}",
-                        self.spec.name
-                    ),
-                )
+                Error::timeout(format!(
+                    "MCP tool `{}` did not answer within {timeout:?}",
+                    self.spec.name
+                ))
             })?
             .map_err(|err| {
                 service_error(
@@ -141,10 +138,7 @@ fn result_to_value(name: &ToolName, result: CallToolResult) -> Result<Value> {
         } else {
             text
         };
-        return Err(Error::new(
-            ErrorCode::Tool,
-            format!("MCP tool `{name}` failed: {detail}"),
-        ));
+        return Err(Error::tool(format!("MCP tool `{name}` failed: {detail}")));
     }
     if let Some(structured) = result.structured_content {
         return Ok(structured);
@@ -153,11 +147,7 @@ fn result_to_value(name: &ToolName, result: CallToolResult) -> Result<Value> {
         return Ok(Value::String(text()));
     }
     serde_json::to_value(&result.content).map_err(|err| {
-        Error::new(
-            ErrorCode::Tool,
-            format!("MCP tool `{name}` returned unserializable content"),
-        )
-        .with_source(err)
+        Error::tool(format!("MCP tool `{name}` returned unserializable content")).with_source(err)
     })
 }
 

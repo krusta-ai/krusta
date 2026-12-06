@@ -18,10 +18,49 @@ use crate::error::ApiError;
 ///
 /// Return `Ok(context)` to let the request in, or an error with code `unauthorized` to
 /// answer `401`. Any other error code is answered with its own status.
+///
+/// The server calls [`authenticate_parts`](Self::authenticate_parts), which by default
+/// calls [`authenticate`](Self::authenticate) with the headers. Override it to read
+/// something other than headers, such as a request extension set by an outer layer (an
+/// extension cannot be set by clients).
+///
+/// ```
+/// use axum::http::{HeaderMap, request::Parts};
+/// use krusta_core::runner::RequestContext;
+/// use krusta_core::{Error, Result};
+/// use krusta_server::Authenticator;
+///
+/// /// Trusts the user that an outer layer stored as a request extension.
+/// #[derive(Debug, Clone)]
+/// struct ForwardedUser(String);
+///
+/// struct ForwardedAuth;
+///
+/// #[async_trait::async_trait]
+/// impl Authenticator for ForwardedAuth {
+///     async fn authenticate(&self, _headers: &HeaderMap) -> Result<RequestContext> {
+///         Err(Error::unauthorized("headers alone never identify a user"))
+///     }
+///
+///     async fn authenticate_parts(&self, parts: &Parts) -> Result<RequestContext> {
+///         match parts.extensions.get::<ForwardedUser>() {
+///             Some(ForwardedUser(user)) => Ok(RequestContext::for_user(user.clone())),
+///             None => self.authenticate(&parts.headers).await,
+///         }
+///     }
+/// }
+/// ```
 #[async_trait]
 pub trait Authenticator: Send + Sync {
     /// Authenticates a request from its headers.
     async fn authenticate(&self, headers: &HeaderMap) -> Result<RequestContext>;
+
+    /// Authenticates a request from its parts (method, URI, headers and extensions). This
+    /// is what the server calls. The default calls [`authenticate`](Self::authenticate)
+    /// with `parts.headers`.
+    async fn authenticate_parts(&self, parts: &Parts) -> Result<RequestContext> {
+        self.authenticate(&parts.headers).await
+    }
 }
 
 /// Static bearer tokens (`Authorization: Bearer <token>`).
@@ -151,18 +190,19 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 /// Middleware: authenticates the request and stores the [`Caller`] in its extensions.
 pub(crate) async fn require_auth(
     State(auth): State<Option<Arc<dyn Authenticator>>>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
+    let (mut parts, body) = request.into_parts();
     let context = match &auth {
-        Some(auth) => match auth.authenticate(request.headers()).await {
+        Some(auth) => match auth.authenticate_parts(&parts).await {
             Ok(context) => context,
             Err(err) => return ApiError(err).into_response(),
         },
         None => RequestContext::default(),
     };
-    request.extensions_mut().insert(Caller(context));
-    next.run(request).await
+    parts.extensions.insert(Caller(context));
+    next.run(Request::from_parts(parts, body)).await
 }
 
 #[cfg(test)]
