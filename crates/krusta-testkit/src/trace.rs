@@ -17,8 +17,9 @@ pub async fn run_all<E: TraceExporter, F: Fn() -> E>(make: F) {
     shutdown_succeeds(make()).await;
 }
 
-/// The spans of one agent run: a root `invoke_agent` span, a `chat` span and a failed
-/// `execute_tool` span, with attributes of every JSON type. Each call returns a new trace.
+/// The spans of one trace with every [`SpanKind`] and every [`SpanStatus`]: a `chat` span,
+/// a failed `execute_tool` span, a workflow with one step, a custom span, and last the root
+/// `invoke_agent` span, with attributes of every JSON type. Each call returns a new trace.
 pub fn run_spans() -> Vec<SpanRecord> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(1);
@@ -69,6 +70,21 @@ pub fn run_spans() -> Vec<SpanRecord> {
             }),
         ),
         span(
+            4,
+            "workflow onboarding",
+            SpanKind::Workflow,
+            SpanStatus::Ok,
+            json!({}),
+        ),
+        span(5, "step fetch", SpanKind::Step, SpanStatus::Ok, json!({})),
+        span(
+            6,
+            "retrieval",
+            SpanKind::Custom,
+            SpanStatus::Unset,
+            json!({ "krusta.test.hits": 3 }),
+        ),
+        span(
             1,
             "invoke_agent support",
             SpanKind::Agent,
@@ -97,7 +113,7 @@ pub async fn run_batch_is_accepted(exporter: impl TraceExporter) {
 /// One trace may arrive in several batches (the late spans of a cancelled run).
 pub async fn trace_in_two_batches_is_accepted(exporter: impl TraceExporter) {
     let mut spans = run_spans();
-    let root = spans.split_off(2);
+    let root = spans.split_off(spans.len() - 1);
     exporter
         .export(&spans)
         .await

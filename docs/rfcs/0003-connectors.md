@@ -61,7 +61,8 @@ for the other traits arrive with their first real backend.
 `krusta_testkit::trace` checks `TraceExporter` (an exporter is write-only, so the suite
 checks what every exporter must accept: empty batches, every span kind and status, one
 trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
-collector and checks the requests it received itself.
+collector and checks the requests it received itself, and `krusta-server` runs it against
+its in-memory `MemoryTraces`.
 
 ### OTLP exporter (`krusta-otlp`)
 
@@ -80,9 +81,14 @@ JSON bodies, so any OpenTelemetry Collector or OTLP backend receives Krusta's sp
   standard variables `OTEL_EXPORTER_OTLP_(TRACES_)ENDPOINT`, `_HEADERS`, `_TIMEOUT`,
   `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. A `_PROTOCOL` other than `http/json`
   or a `_COMPRESSION` other than `none` is `unsupported`, never silently ignored.
-- **Limits.** Request timeout 10 s and connect timeout 2 s by default; the response body is
-  never read. No retries, as the `TraceExporter` contract asks. Header values are marked
-  sensitive and never appear in `Debug` output or errors.
+- **Limits.** Request timeout 10 s and connect timeout 2 s by default; at most 64 KiB of
+  the response body is read, then discarded; redirects are not followed. Header values are
+  marked sensitive and never appear in `Debug` output or errors.
+- **Deliberate differences from the OpenTelemetry specification.** No retries: the agent
+  awaits the export at the end of each run (RFC 0004), so retrying with backoff would delay
+  runs while the collector is down; a background batching exporter that retries can wrap
+  this one. An invalid variable is an error instead of being warned about and ignored, and
+  a timeout of `0` is rejected instead of meaning "no limit" (rules 30 and 32).
 - **No new dependency.** It uses `reqwest` (already in the workspace) and serde; the
   `opentelemetry` crates would add a second span model and an SDK pipeline for what is one
   JSON request.

@@ -7,6 +7,7 @@ use std::time::Duration;
 use krusta_core::{Error, Result};
 use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
 
 use crate::OtlpExporter;
 use crate::encode::KeyValue;
@@ -90,7 +91,14 @@ impl OtlpExporterBuilder {
     /// its value, which may hold a key), and with `unsupported` when
     /// `OTEL_EXPORTER_OTLP_(TRACES_)PROTOCOL` is not `http/json` or
     /// `OTEL_EXPORTER_OTLP_(TRACES_)COMPRESSION` is not `none`: this exporter speaks OTLP/HTTP
-    /// with JSON bodies, uncompressed.
+    /// with JSON bodies, uncompressed. When the general `OTEL_EXPORTER_OTLP_PROTOCOL` is set
+    /// for other exporters (often `http/protobuf`), set
+    /// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json`, which wins.
+    ///
+    /// Two deliberate differences from the OpenTelemetry specification, which asks SDKs to
+    /// warn about and ignore invalid values and reads a timeout of `0` as "no limit": here
+    /// an invalid value is an error (never a silent default), and `0` is rejected, since
+    /// every export must have a timeout.
     pub fn from_env() -> Result<Self> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -199,9 +207,15 @@ impl OtlpExporterBuilder {
     }
 
     /// Adds a string resource attribute, for example `deployment.environment.name`.
-    /// A `service.name` given here is ignored: use [`service_name`](Self::service_name).
+    /// `service.name` sets [`service_name`](Self::service_name), as in
+    /// `OTEL_RESOURCE_ATTRIBUTES`.
     pub fn resource_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.resource.push((key.into(), value.into()));
+        let (key, value) = (key.into(), value.into());
+        if key == "service.name" {
+            self.service_name = value;
+        } else {
+            self.resource.push((key, value));
+        }
         self
     }
 
@@ -244,7 +258,6 @@ impl OtlpExporterBuilder {
         resource.extend(
             self.resource
                 .iter()
-                .filter(|(key, _)| key != "service.name")
                 .map(|(key, value)| KeyValue::string(key, value)),
         );
         resource.extend([
@@ -257,6 +270,8 @@ impl OtlpExporterBuilder {
             .default_headers(headers)
             .timeout(self.timeout)
             .connect_timeout(self.connect_timeout)
+            .redirect(Policy::none())
+            .user_agent(concat!("krusta-otlp/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| Error::internal("cannot build the HTTP client").with_source(err))?;
         Ok(OtlpExporter::new(http, endpoint, resource))
@@ -267,7 +282,11 @@ impl fmt::Debug for OtlpExporterBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("OtlpExporterBuilder")
-            .field("endpoint", &self.endpoint)
+            .field(
+                "endpoint",
+                &Url::parse(&self.endpoint)
+                    .map_or_else(|_| "<invalid>".to_owned(), |url| crate::without_query(&url)),
+            )
             .field("header_names", &header_names)
             .field("timeout", &self.timeout)
             .field("connect_timeout", &self.connect_timeout)
@@ -306,10 +325,11 @@ fn percent_decode(text: &str, variable: &str) -> Result<String> {
     let mut rest = text.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {
         if byte == b'%' {
-            let hex = tail.get(..2).ok_or_else(invalid)?;
-            let hex = std::str::from_utf8(hex).map_err(|_| invalid())?;
-            bytes.push(u8::from_str_radix(hex, 16).map_err(|_| invalid())?);
-            rest = &tail[2..];
+            let ([high, low], after) = tail.split_first_chunk::<2>().ok_or_else(invalid)?;
+            let digit = |b: u8| char::from(b).to_digit(16).ok_or_else(invalid);
+            let value = digit(*high)? * 16 + digit(*low)?;
+            bytes.push(u8::try_from(value).map_err(|_| invalid())?);
+            rest = after;
         } else {
             bytes.push(byte);
             rest = tail;
@@ -411,6 +431,8 @@ mod tests {
         for (name, value) in [
             ("OTEL_EXPORTER_OTLP_HEADERS", "secret-without-equals"),
             ("OTEL_EXPORTER_OTLP_HEADERS", "k=secret%zz"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "k=secret%+1"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "k=secret%4"),
             ("OTEL_EXPORTER_OTLP_HEADERS", "=secret"),
             ("OTEL_EXPORTER_OTLP_TIMEOUT", "0"),
             ("OTEL_EXPORTER_OTLP_TIMEOUT", "10s"),
@@ -457,6 +479,15 @@ mod tests {
             let err = builder.build().unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidInput, "{shown}");
         }
+    }
+
+    #[test]
+    fn service_name_resource_attribute_sets_the_service_name() {
+        let builder = OtlpExporterBuilder::default()
+            .resource_attribute("service.name", "svc")
+            .resource_attribute("team", "ai");
+        assert_eq!(builder.service_name, "svc");
+        assert_eq!(builder.resource, [("team".to_owned(), "ai".to_owned())]);
     }
 
     #[test]

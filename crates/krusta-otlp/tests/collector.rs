@@ -61,6 +61,15 @@ async fn sends_one_otlp_json_request_per_batch() {
         request.headers.get("authorization").unwrap(),
         "Bearer test-key"
     );
+    assert!(
+        request
+            .headers
+            .get("user-agent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("krusta-otlp/")
+    );
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     let resource = &body["resourceSpans"][0]["resource"]["attributes"];
     assert_eq!(
@@ -105,7 +114,7 @@ async fn sends_one_otlp_json_request_per_batch() {
         attribute(&tool["attributes"], "krusta.test.null"),
         &Value::Null
     );
-    let root = &sent[2];
+    let root = sent.last().unwrap();
     assert!(root.get("parentSpanId").is_none());
     assert_eq!(sent[0]["parentSpanId"], root["spanId"]);
 }

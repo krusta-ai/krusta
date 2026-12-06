@@ -28,12 +28,17 @@
 //!
 //! - One request per [`export`](TraceExporter::export) call, with every span of the batch
 //!   under one resource. An empty batch sends nothing.
-//! - No retries: a failed export returns its error at once, as the [`TraceExporter`]
-//!   contract asks, and the agent ignores it (tracing never fails a run). Each request is
+//! - No retries, on purpose: the agent awaits the export at the end of each run (RFC 0004,
+//!   Tracing), so a retry with backoff would delay every run while the collector is down.
+//!   The OTLP exporter specification asks for retries of transient errors; a background
+//!   batching exporter that retries can wrap this one later. A failed export returns its
+//!   error at once, and the agent ignores it (tracing never fails a run). Each request is
 //!   bounded by the [timeout](OtlpExporterBuilder::timeout) and the
 //!   [connect timeout](OtlpExporterBuilder::connect_timeout).
-//! - The response body is not read, so a misbehaving collector cannot make the exporter
-//!   buffer an unbounded body.
+//! - At most 64 KiB of the response body is read (and discarded), so the connection can be
+//!   reused and a misbehaving collector cannot make the exporter buffer an unbounded body.
+//! - Redirects are not followed: a redirected `POST` would turn into a `GET`.
+//! - Requests carry `user-agent: krusta-otlp/<version>`.
 //! - HTTP errors: 401 and 403 give `unauthorized`, 429 gives `rate_limited`, any other
 //!   non-2xx status and network errors give `backend`, and an expired timeout gives
 //!   `timeout`.
@@ -102,7 +107,7 @@ impl fmt::Debug for OtlpExporter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let resource: Vec<&str> = self.resource.iter().map(KeyValue::key).collect();
         f.debug_struct("OtlpExporter")
-            .field("endpoint", &self.endpoint.as_str())
+            .field("endpoint", &without_query(&self.endpoint))
             .field("resource_keys", &resource)
             .finish_non_exhaustive()
     }
@@ -125,10 +130,27 @@ impl TraceExporter for OtlpExporter {
             .await
             .map_err(transport_error)?;
         let status = response.status();
+        drain(response).await;
         if status.is_success() {
             Ok(())
         } else {
             Err(status_error(status))
+        }
+    }
+}
+
+/// Largest part of a response body read before the connection is released.
+const MAX_DRAINED_BYTES: usize = 64 * 1024;
+
+/// Reads and discards up to [`MAX_DRAINED_BYTES`] of the body, so a small response frees
+/// its connection for reuse. The body carries nothing the exporter uses, so read errors are
+/// ignored.
+async fn drain(mut response: reqwest::Response) {
+    let mut read = 0;
+    while read < MAX_DRAINED_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => read += chunk.len(),
+            Ok(None) | Err(_) => break,
         }
     }
 }
@@ -145,7 +167,9 @@ fn transport_error(error: reqwest::Error) -> Error {
     Error::new(code, format!("OTLP export failed: {error}")).with_source(error)
 }
 
-/// A response with a non-2xx status.
+/// A response with a non-2xx status. A 400 means the collector rejected the payload, which
+/// OTLP says must not be retried; it is still `backend`, since the fault is neither the
+/// caller's input nor a timeout, and nothing in Krusta retries exports.
 fn status_error(status: StatusCode) -> Error {
     let message = format!("OTLP endpoint returned {status}");
     match status.as_u16() {
@@ -153,6 +177,14 @@ fn status_error(status: StatusCode) -> Error {
         429 => Error::rate_limited(message),
         _ => Error::new(ErrorCode::Backend, message),
     }
+}
+
+/// `url` without its query string and fragment, which some vendors use for keys.
+pub(crate) fn without_query(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
 }
 
 #[cfg(test)]
@@ -178,5 +210,10 @@ mod tests {
         let shown = format!("{exporter:?}");
         assert!(shown.contains(DEFAULT_ENDPOINT), "{shown}");
         assert!(!shown.contains("secret"), "{shown}");
+        let exporter = OtlpExporter::builder()
+            .endpoint("https://h/v1/traces?api_key=secret")
+            .build()
+            .unwrap();
+        assert!(!format!("{exporter:?}").contains("secret"));
     }
 }
