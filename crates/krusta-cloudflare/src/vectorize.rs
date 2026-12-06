@@ -30,8 +30,12 @@ const UPSERT_CHUNK: usize = 5000;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Type of a Vectorize metadata index.
+///
+/// Vectorize may add index types; a listed index of a type this version does not know
+/// still counts toward [`MAX_METADATA_INDEXES`] and is never recreated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum MetadataIndexType {
     /// String values (filters see the first 64 bytes).
     String,
@@ -58,8 +62,9 @@ impl MetadataIndexType {
 struct IndexInfo {
     dimensions: usize,
     metric: DistanceMetric,
-    /// Metadata indexes, loaded on the first upsert.
-    metadata_indexes: Option<HashMap<String, MetadataIndexType>>,
+    /// Metadata indexes, loaded on the first upsert. `None` as a value is an index type
+    /// this version does not know.
+    metadata_indexes: Option<HashMap<String, Option<MetadataIndexType>>>,
 }
 
 /// A [`VectorStore`] in Cloudflare Vectorize, for apps running outside Workers.
@@ -151,7 +156,21 @@ struct MetadataIndexList {
 #[serde(rename_all = "camelCase")]
 struct MetadataIndexEntry {
     property_name: String,
-    index_type: MetadataIndexType,
+    /// `None` for an index type this version does not know, so listing does not fail
+    /// when Vectorize adds one.
+    #[serde(deserialize_with = "known_index_type")]
+    index_type: Option<MetadataIndexType>,
+}
+
+/// Parses a listed index type, mapping types this version does not know to `None`.
+fn known_index_type<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<MetadataIndexType>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(serde_json::from_value(Value::String(raw)).ok())
 }
 
 #[derive(Debug, Deserialize)]
@@ -428,7 +447,7 @@ impl VectorizeStore {
         if let Some(info) = self.cache()?.get_mut(index)
             && let Some(known) = info.metadata_indexes.as_mut()
         {
-            known.insert(property.to_owned(), index_type);
+            known.insert(property.to_owned(), Some(index_type));
         }
         Ok(())
     }
@@ -474,7 +493,7 @@ impl VectorizeStore {
             let timeout = self.mutation_wait.unwrap_or(Duration::from_secs(30));
             self.wait_for_mutation(index, &mutation.mutation_id, timeout)
                 .await?;
-            known.insert(field, kind);
+            known.insert(field, Some(kind));
         }
         if let Some(info) = self.cache()?.get_mut(index) {
             info.metadata_indexes = Some(known);
@@ -780,7 +799,27 @@ mod tests {
         .unwrap();
         assert_eq!(
             list.metadata_indexes[0].index_type,
-            MetadataIndexType::String
+            Some(MetadataIndexType::String)
+        );
+    }
+
+    #[test]
+    fn unknown_metadata_index_types_still_list() {
+        let list: MetadataIndexList = serde_json::from_value(json!({
+            "metadataIndexes": [
+                { "propertyName": "lang", "indexType": "string" },
+                { "propertyName": "when", "indexType": "datetime" }
+            ]
+        }))
+        .unwrap();
+        let types: Vec<_> = list
+            .metadata_indexes
+            .iter()
+            .map(|entry| (entry.property_name.as_str(), entry.index_type))
+            .collect();
+        assert_eq!(
+            types,
+            [("lang", Some(MetadataIndexType::String)), ("when", None)]
         );
     }
 

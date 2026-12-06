@@ -11,6 +11,7 @@ pub const DEFAULT_API_URL: &str = "https://app.daytona.io/api";
 
 /// How [`SandboxSpec::image`](krusta_core::connector::SandboxSpec::image) is interpreted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImageSource {
     /// `image` names a Daytona snapshot (fast start, see the Daytona dashboard).
     #[default]
