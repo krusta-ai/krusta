@@ -39,6 +39,14 @@ logs users in and owns the database; Krusta runs the agents and keeps their conv
 - Return `krusta::Result` in agent code and convert to Laravel errors with
   `krusta_laravel::to_laravel_error` in handlers, so a missing thread is a `404`, not a `500`.
 
+## Background runs
+
+`krusta.dispatch(&agent, request, caller)` stores a `pending` run and queues the
+`krusta.run_agent` job; a worker (`laravel queue:work`) runs it on the same database. Use it
+for work nobody waits for; the chat page streams instead (a queued run cannot be streamed).
+Dispatch after a database transaction, never inside one. `tests/queue.rs` shows how to test it
+with the `database` queue and `queue:work --stop-when-empty`.
+
 ## Adding a tool
 
 Write an `async fn` with `#[tool]`; its doc comment is what the model reads. Then add it with
