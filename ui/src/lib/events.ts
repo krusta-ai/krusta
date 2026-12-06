@@ -15,17 +15,24 @@ interface UnknownEvent {
 /** What the Studio reads from a run stream. */
 export type StreamEvent = EventEnvelope | UnknownEvent;
 
-const KNOWN_TYPES: ReadonlySet<string> = new Set<RunEvent["type"]>([
-  "run_started",
-  "text_delta",
-  "reasoning_delta",
-  "tool_call",
-  "tool_result",
-  "usage",
-  "message",
-  "suspended",
-  "run_finished",
-]);
+// A `Record` keyed by every event type: a type added to `RunEvent` fails to compile until
+// it is listed here, so it is never shown as unknown by mistake.
+const KNOWN: Readonly<Record<RunEvent["type"], true>> = {
+  run_started: true,
+  text_delta: true,
+  reasoning_delta: true,
+  tool_call: true,
+  tool_result: true,
+  usage: true,
+  message: true,
+  suspended: true,
+  run_finished: true,
+  step_started: true,
+  step_retracted: true,
+  agent_version_changed: true,
+};
+
+const KNOWN_TYPES: ReadonlySet<string> = new Set(Object.keys(KNOWN));
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

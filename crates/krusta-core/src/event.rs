@@ -238,6 +238,21 @@ mod tests {
         );
         assert_eq!(serde_json::from_value::<RunEvent>(value).unwrap(), event);
 
+        let from = AgentVersion::of(&json!({"model": "a"}));
+        let to = AgentVersion::of(&json!({"model": "b"}));
+        let event = RunEvent::AgentVersionChanged {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            json!({"type": "agent_version_changed", "from": from.as_str(), "to": to.as_str()})
+        );
+        assert_eq!(
+            serde_json::to_value(RunEvent::StepRetracted { step_seq: 2 }).unwrap(),
+            json!({"type": "step_retracted", "step_seq": 2})
+        );
+
         let newer: RunEvent = serde_json::from_value(
             json!({"type": "step_started", "step_seq": 1, "kind": "sub_run"}),
         )
