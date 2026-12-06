@@ -67,6 +67,8 @@ pub struct Checkpoint {
 ///
 /// A store-only record, not a wire type of the HTTP API: it holds the caller's context,
 /// which clients never see. Stores keep it as an opaque JSON document next to the run.
+/// Stored records outlive a release, so a field added later must be optional or have a
+/// default, or older records stop reading back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct QueuedRun {

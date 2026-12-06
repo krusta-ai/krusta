@@ -308,6 +308,8 @@ pub async fn transition_run_is_conditional(store: impl Store) {
     running
         .transition(RunStatus::Running)
         .expect("Run::transition to running");
+    // The replacement is stored whole, owner included.
+    running.owner = Owner::of(&RequestContext::for_user("ana"));
     store.put_run(&pending).await.expect("put_run");
 
     let wrong_from = store
