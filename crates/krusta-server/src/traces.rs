@@ -339,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_and_evicted_traces_do_not_shift_the_next_page() {
-        let traces = MemoryTraces::new(3);
+        let traces = MemoryTraces::new(3).unwrap();
         for n in 1..=3 {
             traces
                 .export(&[span(&TraceId::from_u128(u128::from(n)), 1, None, n)])
