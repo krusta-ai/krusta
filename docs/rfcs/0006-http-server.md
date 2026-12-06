@@ -345,7 +345,8 @@ is never read at all.
 // 0011 with their code)
 pub enum Principal { User { user_id }, ServiceAccount { service_account_id },
                      Agent { agent_id, run_id, on_behalf_of: Box<Principal> }, Unknown }
-pub struct Caller { pub principal: Option<Principal>, pub scope: Scope, pub roles: Vec<ProjectRole> }
+pub struct Caller { pub principal: Option<Principal>, pub scope: Scope,
+                   pub roles: Vec<ProjectRole> }
 impl Caller {
     /// The owner of what the caller creates: `principal.subject()`, so what an agent
     /// creates belongs to the user or service account it acts for. None without a
@@ -395,17 +396,18 @@ then such an owner fails to read with `backend`, never silently in `default`.
   "Storage traits").
 - **Resources:** a resource id is scoped by its owner: two callers may use the same
   resource id, and each one only ever sees and runs in its own threads of it. Nothing
-  claims a resource, so using a resource id never depends on what another caller did
-  with the same id. A run that names a resource needs no check beyond the owner check of
-  the thread it names, if any. `GET /v1/threads?resource_id=` lists only the
-  caller's threads of that resource. Until stores filter by owner (`ThreadFilter.owner`,
-  below), the listing filters each page, so a page can hold fewer than `limit` items, as
-  for traces, and clients keep paging while `next_cursor` is set. Data kept per resource
-  outside a thread (tool data, future working memory or semantic recall) is keyed by the
-  owner and the resource together; `ToolContext` carries both (`resource_id` and the
-  run's `RequestContext`). The storage keys follow the same rule: a stored `Resource` is keyed by `(tenant, owner, resource)`, the owner
-  being `PrincipalKey` (`user:<id>` or `service_account:<id>`, never an agent), and the
-  thread listing filters by owner in the store (`ThreadFilter.owner`).
+  claims a resource, so using a resource id never depends on what another caller did with
+  the same id. A run that names a resource needs no check beyond the owner check of the
+  thread it names, if any. `GET /v1/threads?resource_id=` lists only the caller's threads
+  of that resource. Until stores filter by owner (`ThreadFilter.owner`, below), the
+  listing filters each page, so a page can hold fewer than `limit` items, as for traces,
+  and clients keep paging while `next_cursor` is set. Data kept per resource outside a
+  thread (tool data, future working memory or semantic recall) is keyed by the owner and
+  the resource together; `ToolContext` carries both (`resource_id` and the run's
+  `RequestContext`). The storage keys follow the same rule: a stored `Resource` is keyed
+  by `(tenant, owner, resource)`, the owner being `PrincipalKey` (`user:<id>` or
+  `service_account:<id>`, never an agent), and the thread listing filters by owner in the
+  store (`ThreadFilter.owner`).
 - **Taken ids:** thread ids are unique per tenant, so creating a thread under an id that
   another caller of the same tenant already uses answers `404`; ids in other tenants
   never collide. Applications use generated thread ids

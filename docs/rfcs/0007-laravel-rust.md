@@ -102,13 +102,13 @@ cannot read itself (model API keys, agent settings). Migrations follow the packa
 ### The `Krusta` service
 
 The app builds its agents in a service factory, where it can read config and resolve other
-services. `Krusta::new` takes the server **builder** and installs [`LaravelAuth`] itself, so
-an app cannot forget it and leave the API open to every logged-in user (with no
-authenticator, every caller has no principal and shares the ownerless data under RFC
-0006, so every logged-in user would see every thread). With `LaravelAuth` each Laravel
-user is a distinct owner (see "Ownership"). It also calls `ServerBuilder::require_store()`, so `new` fails when
-the app set no store: web and worker processes must share one (`LaravelStore` or another
-durable store), which the default `MemoryStore` is not.
+services. `Krusta::new` takes the server **builder** and installs [`LaravelAuth`] itself,
+so an app cannot forget it and leave the API open to every logged-in user (with no
+authenticator, every caller has no principal and shares the ownerless data under RFC 0006,
+so every logged-in user would see every thread). With `LaravelAuth` each Laravel user is a
+distinct owner (see "Ownership"). It also calls `ServerBuilder::require_store()`, so `new`
+fails when the app set no store: web and worker processes must share one (`LaravelStore`
+or another durable store), which the default `MemoryStore` is not.
 
 ```rust
 /// Krusta inside a Laravel Rust app: the configured server, its agents and its store.
@@ -288,10 +288,9 @@ group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails 
 
 RFC 0006 ("Ownership") already scopes everything to the caller that created it: runs,
 threads (per resource), their messages and traces belong to the caller's owner
-(`Caller::owner`, a `Principal`, in the caller's tenant), and other
-callers get `404` or an empty listing. `krusta-laravel` adds nothing to that; it only
-makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
-`"<KIND>:<id>"` user ids). So:
+(`Caller::owner`, a `Principal`, in the caller's tenant), and other callers get `404` or
+an empty listing. `krusta-laravel` adds nothing to that; it only makes sure each Laravel
+user is a distinct, non-empty owner (`LaravelAuth` with `"<KIND>:<id>"` user ids). So:
 
 - Threads and messages: only the user whose run created the thread sees them.
 - Resources: a resource id is scoped by its owner (RFC 0006, "Resources"), so any id
@@ -332,16 +331,16 @@ impl RunStore for LaravelStore { /* ... */ }
 // `Store` comes from krusta-core's blanket impl.
 ```
 
-- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`, and
-  `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON `body`: one
-  queued-run record per run, with no foreign key to the run, added by a second package
+- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`,
+  `krusta_resources` (`(tenant_id, owner, resource_id)` primary key, owner `''` when there
+  is none) and `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON `body`:
+  one queued-run record per run, with no foreign key to the run, added by a second package
   migration). Every table carries `tenant_id` as the first column of its primary key and
-  indexes (RFC 0011). On
-  PostgreSQL the columns and types match `krusta-postgres` (`JSONB` payloads), so an app can
-  switch between the two stores on the same database; the migrations use
-  `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and ids are
-  `VARCHAR(255)` (MySQL cannot index a `TEXT` primary key); on SQLite payloads are `TEXT`,
-  like `krusta-sqlite`. Timestamps are integer milliseconds everywhere.
+  indexes (RFC 0011). On PostgreSQL the columns and types match `krusta-postgres` (`JSONB`
+  payloads), so an app can switch between the two stores on the same database; the
+  migrations use `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and
+  ids are `VARCHAR(255)` (MySQL cannot index a `TEXT` primary key); on SQLite payloads are
+  `TEXT`, like `krusta-sqlite`. Timestamps are integer milliseconds everywhere.
 - SQL is written per `laravel::db::Driver` where dialects differ (upserts, keyset
   pagination). Queries use bound parameters only.
 
