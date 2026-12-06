@@ -11,6 +11,7 @@ import { AddFilterMenu, FilterPill } from "@/components/traces/filters";
 import { StatCard, statusBar } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { fillPage } from "@/lib/paging";
 import { durationMs, formatDuration, nanosToMs } from "@/lib/trace";
 import { filterTraces, relativeTime, STATUS_TYPES, traceStats, type StatusType } from "@/lib/traces";
 import { useNow } from "@/lib/use-now";
@@ -40,7 +41,9 @@ export function TraceListPage() {
 
   const traces = useInfiniteQuery({
     queryKey: [...TRACE_LIST_KEY, agent ?? null],
-    queryFn: ({ pageParam, signal }) => listTraces({ limit: PAGE_SIZE, cursor: pageParam, agent_id: agent }, signal),
+    // The server can return short or empty pages while more traces exist: fill each one.
+    queryFn: ({ pageParam, signal }) =>
+      fillPage((cursor, limit) => listTraces({ limit, cursor, agent_id: agent }, signal), PAGE_SIZE, pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
     // Refetching an infinite query refetches every loaded page: only poll the first one.

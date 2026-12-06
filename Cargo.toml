@@ -81,6 +81,9 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 trybuild = "1"
 wiremock = "0.6"
+# The `Current` type a hand-written test `Subscriber` returns (tracing does not re-export
+# it). Already in the tree through `tracing`.
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
 # Benchmarks (dev-dependency only). No default features: no plotting, no rayon, no HTML
 # reports; the console summary is enough.
 criterion = { version = "0.8", default-features = false }

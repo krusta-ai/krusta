@@ -1,9 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { listTraces } from "@/api/client";
+import { fillPage } from "@/lib/paging";
 import { untilFound } from "@/lib/retry";
 
 /** How many times to look for a run's trace before giving up (the exporter may lag). */
 const TRACE_ATTEMPTS = 10;
+
+/** How many of the agent's latest traces to search for the run's trace. */
+const RECENT_TRACES = 20;
 
 /** Where the lookup of a run's trace stands. */
 export type RunTrace = { type: "searching" } | { type: "found"; traceId: string } | { type: "missing" };
@@ -22,7 +26,10 @@ export function useRunTrace(agentId: string, runId: string | undefined, finished
     queryFn: ({ signal }) =>
       untilFound(
         async () => {
-          const page = await listTraces({ agent_id: agentId, limit: 20 }, signal);
+          const page = await fillPage(
+            (cursor, limit) => listTraces({ agent_id: agentId, limit, cursor }, signal),
+            RECENT_TRACES,
+          );
           return page.items.find((t) => t.run_id === runId)?.trace_id;
         },
         TRACE_ATTEMPTS,
