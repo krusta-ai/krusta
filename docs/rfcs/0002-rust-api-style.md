@@ -50,6 +50,11 @@ against it, and `AGENTS.md` summarizes it for coding agents.
 9. **Tokio** is the runtime; public futures and types are `Send + Sync` so they work in
    multi-threaded runtimes and Axum handlers.
 10. **Streams are `futures::Stream`** (`BoxStream<'static, Result<T>>` at trait boundaries).
+    One deliberate exception: `AgentRunner::start` and `resume` return
+    `Result<BoxStream<'static, RunEvent>>`, without a `Result` per item. A failure during a
+    run is part of the run's history, so it travels as the terminal
+    `RunFinished { status: failed, error }` event and is stored and replayed like any other
+    event; only a run that cannot begin is an `Err` from `start`.
 11. **Traits meant for `dyn` use `#[async_trait]`.** Native `async fn` in traits (Rust 1.75)
     is not object-safe yet, and pluggable backends need `Arc<dyn Store>`. We move to native
     syntax when `dyn` support lands; the change is source-compatible for implementers who
