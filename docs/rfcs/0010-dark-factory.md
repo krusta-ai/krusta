@@ -124,8 +124,9 @@ catch mistakes in our own code early.
 2. **The engine checks the diff, not the tool calls.** Before every push and before
    `verify`, the engine lists the files changed between `base` and the head
    (`git diff --name-only`) and scans the added lines. Any change under
-   `Policy::protected_paths` (always including the defaults: `.github/`, `.cargo/`,
-   `xtask/`, `AGENTS.md`, `deny.toml`, `clippy.toml`, `rustfmt.toml`,
+   `Policy::protected_paths` (always including the defaults: `.github/` and `xtask/` at
+   the root; and, **in any directory**, `.cargo/`, `AGENTS.md`, `deny.toml`, `clippy.toml`,
+   `.clippy.toml`, `rustfmt.toml`, `.rustfmt.toml`, `rust-toolchain`,
    `rust-toolchain.toml`), any change to dependencies or `[workspace.lints]` in a
    `Cargo.toml`, any change to the root `Cargo.toml` outside a member's own dependencies
    (`[workspace]` members, `[patch]`, `[profile]`, `[workspace.lints]`), and any added lint
@@ -134,13 +135,20 @@ catch mistakes in our own code early.
    diff covers changes made by any route (`exec`, `build.rs`, a script), not only the file
    tools. As a second line, the verify checkout restores every protected path from the
    base revision before running the quality command, so the command and its configuration
-   are the base revision's even if the diff check missed something.
+   are the base revision's even if the diff check missed something. When a person approved
+   a `change_ci_or_policy` change, verify runs twice: once with the base tooling (the
+   change must not break the existing gates) and once with the head tooling (the approved
+   change itself works); both must pass.
 3. **The forge enforces the merge gate.** Repository rulesets that the factory requires
    before it runs on a repository: the default branch needs a pull request with an
    approving review from a person with write access, stale approvals are dismissed on
    push, and force pushes are blocked; tags are protected so only release maintainers can
    create them; the factory's own credential may push only branches matching `krusta/*`.
-   Pull requests from the factory run CI without access to deployment or release secrets.
+   CI for factory branches runs code the agent wrote, so it is treated like a fork: the
+   workflows that run on `krusta/*` branches get `permissions: contents: read` and no
+   secrets at all. Before the first task on a repository, the factory checks the
+   rulesets and the workflow permissions through the forge and refuses to run
+   (`policy_denied`) if it cannot confirm them.
 4. **Approvals are authenticated.** A decision is recorded only through the server's
    approval endpoint, after the caller is authenticated and the forge confirms the person
    has write access. It produces a `VerifiedHuman`, which `Approval::decide` requires.
@@ -441,6 +449,10 @@ pub struct FactoryTask {
     /// Set exactly when `status` is `awaiting_approval`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_approval: Option<ApprovalId>,
+    /// The approved `plan` gate. Set when the plan gate is approved, cleared when the task
+    /// goes back to `spec` or `plan`. `implement` can only be entered while it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_approval: Option<ApprovalId>,
     /// Every agent run started for this task, oldest first (for Observe).
     #[serde(default)]
     pub run_ids: Vec<RunId>,
@@ -471,7 +483,7 @@ impl FactoryTask {
     /// | Gate | Approved | Rejected | Redirect |
     /// |---|---|---|---|
     /// | `plan` | `running`, enters `implement` | `failed` | refused by `decide` |
-    /// | `merge` | `running`, stays in `merge` (the engine then calls `Forge::merge`) | `failed` | refused |
+    /// | `merge` | `running`, enters `merge` (the engine then calls `Forge::merge`) | `failed` | refused |
     /// | `escalation` | `running`, same stage | `failed` | `running`, enters the named stage (`RaiseBudget`: same stage, new budget) |
     /// | `tool_call` | `running`; the engine runs the held call | `running`; the call returns a "denied" result to the agent | refused |
     pub fn resume(&mut self, decided: &Approval) -> Result<()>;
@@ -571,7 +583,9 @@ pub enum Decision {
     /// Escalation only: resume at `stage` with `note` added to the agent's context.
     /// `stage` may be `spec`, `plan` or `implement` only: a redirect never skips a gate,
     /// `verify`, `review` or CI. Going back to `spec` or `plan` clears the plan approval,
-    /// so the `plan` gate runs again. Other stages are refused with `invalid_input`.
+    /// so the `plan` gate runs again. Other stages are refused with `invalid_input` by
+    /// `decide`; `FactoryTask::resume` refuses (`conflict`) a redirect to `implement` when
+    /// the task has no approved plan.
     Redirect { stage: Stage, note: String },
     /// Escalation for an exceeded budget only: resume with a larger budget. Each field
     /// must be greater than or equal to the current one.
@@ -581,8 +595,10 @@ pub enum Decision {
 }
 
 /// A request for a human decision, and its answer. Deserialized through
-/// `#[serde(try_from = ...)]`, which checks that `decision` is consistent (a decided
-/// approval has a human `by`; `Redirect` only on `escalation`).
+/// `#[serde(try_from = ...)]`, which checks the same invariants as the constructors: gate
+/// `merge` has a `pull_request`, gate `tool_call` has an `action`, other gates have
+/// neither, a decided approval has a human `by`, and `Redirect` / `RaiseBudget` only on
+/// `escalation`.
 ///
 /// Every field is private, with getters: what was asked cannot change after it is asked.
 pub struct Approval {
@@ -656,6 +672,7 @@ pub struct MergeAuthorization {
     approval: ApprovalId,
     pull_request: PullRequestRef,
     approved_by: String,
+    forge: ForgeKind,
 }
 
 impl MergeAuthorization {
@@ -664,6 +681,8 @@ impl MergeAuthorization {
     /// Login of the person who approved, so a `Forge` backend can confirm the matching
     /// approving review on the forge.
     pub fn approved_by(&self) -> &str;
+    /// The forge the login belongs to.
+    pub fn forge(&self) -> ForgeKind;
 }
 ```
 
@@ -751,6 +770,9 @@ pub struct ChangeSummary {
     pub added_ignores: u32,
     pub added_allows: u32,
     pub tests_changed: bool,
+    /// Test functions deleted or renamed away. Non-zero needs a `change_ci_or_policy`
+    /// approval, like an added `#[ignore]`.
+    pub tests_removed: u32,
 }
 ```
 
@@ -903,6 +925,7 @@ pub struct WorkspaceExec {
 }
 
 /// Commits exported from a workspace. Opaque bytes plus the head they lead to.
+/// An in-process type, not a wire type: no `Serialize` / `JsonSchema`.
 pub struct GitBundle {
     pub head: CommitSha,
     pub bytes: Vec<u8>,
@@ -1056,7 +1079,7 @@ pub enum FactoryEvent {
     PullRequestOpened { pull_request: PullRequestRef },
     ApprovalRequested { approval_id: ApprovalId, gate: GateKind, question: String },
     ApprovalDecided { approval_id: ApprovalId, decision: Decision, by: Actor },
-    PolicyDenied { action: ToolRisk, reason: String },
+    PolicyDenied { risk: ToolRisk, reason: String },
     BudgetExceeded { limit: BudgetLimit, spend: Spend },
     TaskFinished {
         status: TaskStatus,
@@ -1077,7 +1100,8 @@ Two new `ErrorCode` variants (additive within `v1`, RFC 0001):
 | `policy_denied` | 403 | The action is not allowed by `Policy` (and cannot be approved) | No |
 | `budget_exceeded` | 402 | A run or task reached a `Budget` limit | No |
 
-`Unauthorized` stays for "not authenticated or not allowed by auth"; `policy_denied` is
+402 (Payment Required) is used for `budget_exceeded` because the limit is a spending
+limit and retrying does not help, unlike 429. `Unauthorized` stays for "not authenticated or not allowed by auth"; `policy_denied` is
 about what an agent may do, which callers need to tell apart in the UI.
 
 ### Mapping of Mastra features
