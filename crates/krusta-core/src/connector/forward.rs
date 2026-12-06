@@ -16,7 +16,7 @@ use super::{
     Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
     ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
-use crate::claim::{Fence, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
 use crate::error::Result;
 use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
 use crate::message::Message;
@@ -121,15 +121,15 @@ macro_rules! forward {
                 tenant: &TenantId,
                 id: &RunId,
                 owner: &WorkerId,
-                ttl: Duration,
-            ) -> Result<Option<RunClaim>> {
+                ttl: ClaimTtl,
+            ) -> Result<ClaimOutcome> {
                 (**self).claim_run(tenant, id, owner, ttl).await
             }
             async fn renew_claim(
                 &self,
                 tenant: &TenantId,
                 fence: &Fence,
-                ttl: Duration,
+                ttl: ClaimTtl,
             ) -> Result<RunClaim> {
                 (**self).renew_claim(tenant, fence, ttl).await
             }
@@ -143,6 +143,16 @@ macro_rules! forward {
                 fence: &Fence,
             ) -> Result<()> {
                 (**self).put_fenced_checkpoint(tenant, checkpoint, fence).await
+            }
+            async fn transition_fenced_run(
+                &self,
+                tenant: &TenantId,
+                id: &RunId,
+                from: RunStatus,
+                to: &Run,
+                fence: &Fence,
+            ) -> Result<bool> {
+                (**self).transition_fenced_run(tenant, id, from, to, fence).await
             }
         }
 

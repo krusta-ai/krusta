@@ -1,12 +1,10 @@
-use std::time::Duration;
-
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::CreateRunRequest;
-use crate::claim::{Fence, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::{ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::message::Message;
@@ -390,26 +388,29 @@ pub trait ThreadStore: Send + Sync {
 ///   provided methods do). Queued runs need all four, so a backend implements either all
 ///   of them or none.
 /// - Run claims (RFC 0012, [`crate::claim`]) are optional too: `claim_run`, `renew_claim`,
-///   `release_claim` and `put_fenced_checkpoint` come together or not at all. A fence is
-///   *current* while the run's claim has its generation and was not released; expiry
-///   alone does not make it stale.
-///   - `claim_run` fails with `invalid_input` for a `ttl` under one millisecond and with
-///     `not_found` for a run missing in the tenant. When the run has no live claim (never
-///     claimed, released, or expired by the store's clock), it atomically writes a claim
-///     for `owner` with the next generation (1 for the first) that expires `ttl` from now,
-///     and returns it; `takeovers` is the previous claim's plus one when that claim
-///     expired without a release, and 0 otherwise. While another claim is live, it
-///     returns `Ok(None)` and changes nothing, whoever holds it.
-///   - `renew_claim` fails with `invalid_input` for a `ttl` under one millisecond and with
-///     `conflict` when `fence` is not current (`not_found` for a missing run); otherwise
-///     the claim expires `ttl` from now and is returned, generation unchanged.
+///   `release_claim`, `put_fenced_checkpoint` and `transition_fenced_run` come together or
+///   not at all. A claim is kept per run in the run's tenant. A fence is *current* while
+///   the run's claim has its generation and was not released; expiry alone does not make
+///   it stale. Expiry is measured by the store's clock (the database's where it has one).
+///   - `claim_run` fails with `not_found` for a run missing in the tenant. For a run in a
+///     terminal status it returns `Finished` and changes nothing. While a claim is live
+///     (not released, not expired), whoever holds it, the caller included, it returns
+///     `Held` with that claim and changes nothing. Otherwise (never claimed, released, or
+///     expired) it atomically writes a claim for `owner` with the next generation (1 for
+///     the first) that expires `ttl` from now, and returns `Claimed` with it. `takeovers`
+///     is the previous claim's plus one when that claim expired without a release, and 0
+///     otherwise.
+///   - `renew_claim` fails with `not_found` for a run missing in the tenant and with
+///     `conflict` when `fence` is not current; otherwise the claim expires `ttl` from now
+///     and is returned, with its generation and `takeovers` unchanged.
 ///   - `release_claim` ends the claim when `fence` is current, keeping its generation and
-///     resetting `takeovers`, and does nothing otherwise (a stale fence, a missing run).
-///   - `put_fenced_checkpoint` follows `put_checkpoint` and also fails with `conflict`,
-///     writing nothing, when `fence` is not current, in one atomic step.
-///   - `renew_claim` and `put_fenced_checkpoint` fail with `invalid_input` for a fence of
-///     another run than the one they write. Claims are kept per tenant like runs and are
-///     deleted with their run.
+///     setting `takeovers` to 0. It does nothing for a stale fence or a missing run.
+///   - `put_fenced_checkpoint` and `transition_fenced_run` behave like `put_checkpoint`
+///     and `transition_run`, and also fail with `conflict`, writing nothing, when `fence`
+///     is not current, checked in the same atomic step as the write. A `fence` of another
+///     run than the one written is a bug in the caller: `internal`, nothing written.
+///   - `put_run` and `transition_run` do not touch a run's claim. A worker that holds a
+///     claim writes the run only through the fenced methods.
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// Inserts or replaces a run in its `tenant_id`.
@@ -470,7 +471,8 @@ pub trait RunStore: Send + Sync {
     }
 
     /// Takes the claim of run `id` for `owner`, expiring `ttl` from now, when nobody holds
-    /// it. `Ok(None)` while another claim is live.
+    /// it: [`ClaimOutcome::Held`] while another claim is live, [`ClaimOutcome::Finished`]
+    /// for a terminal run.
     ///
     /// Provided: answers `unsupported`.
     async fn claim_run(
@@ -478,8 +480,8 @@ pub trait RunStore: Send + Sync {
         tenant: &TenantId,
         id: &RunId,
         owner: &WorkerId,
-        ttl: Duration,
-    ) -> Result<Option<RunClaim>> {
+        ttl: ClaimTtl,
+    ) -> Result<ClaimOutcome> {
         let _ = (tenant, id, owner, ttl);
         Err(Error::unsupported("this store cannot keep run claims"))
     }
@@ -492,7 +494,7 @@ pub trait RunStore: Send + Sync {
         &self,
         tenant: &TenantId,
         fence: &Fence,
-        ttl: Duration,
+        ttl: ClaimTtl,
     ) -> Result<RunClaim> {
         let _ = (tenant, fence, ttl);
         Err(Error::unsupported("this store cannot keep run claims"))
@@ -517,6 +519,22 @@ pub trait RunStore: Send + Sync {
         fence: &Fence,
     ) -> Result<()> {
         let _ = (tenant, checkpoint, fence);
+        Err(Error::unsupported("this store cannot keep run claims"))
+    }
+
+    /// Replaces run `id` with `to` like [`RunStore::transition_run`], only while `fence` is
+    /// current: a worker that lost the run gets `conflict` and changes nothing.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &Fence,
+    ) -> Result<bool> {
+        let _ = (tenant, id, from, to, fence);
         Err(Error::unsupported("this store cannot keep run claims"))
     }
 }
@@ -565,5 +583,71 @@ mod tenancy_tests {
 
         let kind: SubthreadKind = serde_json::from_value(json!("branch")).unwrap();
         assert_eq!(kind, SubthreadKind::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::ErrorCode;
+
+    /// A store with only the required methods.
+    struct Plain;
+
+    #[async_trait]
+    impl RunStore for Plain {
+        async fn put_run(&self, _: &Run) -> Result<()> {
+            Ok(())
+        }
+        async fn get_run(&self, _: &TenantId, _: &RunId) -> Result<Option<Run>> {
+            Ok(None)
+        }
+        async fn put_checkpoint(&self, _: &TenantId, _: &Checkpoint) -> Result<()> {
+            Ok(())
+        }
+        async fn latest_checkpoint(&self, _: &TenantId, _: &RunId) -> Result<Option<Checkpoint>> {
+            Ok(None)
+        }
+    }
+
+    /// Without an implementation, every claim method answers `unsupported`, also through
+    /// an `Arc`.
+    #[tokio::test]
+    async fn claim_methods_are_unsupported_by_default() {
+        let store: Arc<dyn RunStore> = Arc::new(Plain);
+        let tenant = TenantId::local();
+        let run = RunId::generate();
+        let fence = Fence::new(run.clone(), 1);
+        let checkpoint = Checkpoint {
+            run_id: run.clone(),
+            seq: 0,
+            state: Value::Null,
+            created_at: Timestamp(0),
+        };
+        let codes = [
+            store
+                .claim_run(&tenant, &run, &WorkerId::generate(), ClaimTtl::DEFAULT)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .renew_claim(&tenant, &fence, ClaimTtl::DEFAULT)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .release_claim(&tenant, &fence)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .put_fenced_checkpoint(&tenant, &checkpoint, &fence)
+                .await
+                .unwrap_err()
+                .code(),
+        ];
+        assert!(codes.iter().all(|code| *code == ErrorCode::Unsupported));
     }
 }
