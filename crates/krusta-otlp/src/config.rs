@@ -262,7 +262,8 @@ impl OtlpExporterBuilder {
             .find(|(key, _)| key.starts_with("telemetry.sdk."))
         {
             return Err(Error::invalid_input(format!(
-                "resource attribute {key:?} is set by the exporter"
+                "resource attribute {key:?} (from resource_attribute or \
+                 OTEL_RESOURCE_ATTRIBUTES) is set by the exporter"
             )));
         }
         let mut resource = vec![KeyValue::string("service.name", service_name)];
@@ -516,5 +517,8 @@ mod tests {
         let shown = format!("{builder:?}");
         assert!(shown.contains("authorization"));
         assert!(!shown.contains("secret"));
+        let builder = OtlpExporterBuilder::default()
+            .endpoint("https://user:secret@h/v1/traces?k=secret#secret");
+        assert!(!format!("{builder:?}").contains("secret"));
     }
 }

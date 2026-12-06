@@ -96,7 +96,7 @@ impl OtlpExporter {
         }
     }
 
-    /// The traces endpoint spans are sent to, in full: user info and query string included,
+    /// The traces endpoint spans are sent to, in full: user info, query string and fragment included,
     /// which may hold keys (`Debug` leaves them out).
     pub fn endpoint(&self) -> &str {
         self.endpoint.as_str()
