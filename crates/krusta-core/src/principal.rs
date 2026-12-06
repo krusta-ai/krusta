@@ -50,7 +50,9 @@ pub enum Principal {
         /// The service account.
         service_account_id: ServiceAccountId,
     },
-    /// An agent during a run. It may do at most what `on_behalf_of` may do.
+    /// An agent during a run. It may do at most what `on_behalf_of` may do. Built with
+    /// [`Principal::agent`], which checks the chain depth.
+    #[non_exhaustive]
     Agent {
         /// The agent.
         agent_id: AgentId,
@@ -122,12 +124,8 @@ fn check_depth(principal: &Principal) -> Result<()> {
     Ok(())
 }
 
-/// Who acts: a user, a service account, or an agent acting for one of them (at most 8
-/// agents deep). A `type` this version does not know reads as `unknown`, which is never
-/// allowed anything.
-///
-/// The wire shape of [`Principal`], read before the depth check (its schema is
-/// `Principal`'s).
+// The deserialize shape of `Principal`, read before the depth check. Its variant docs feed
+// `Principal`'s JSON Schema, so keep the variants and their docs the same as `Principal`'s.
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[schemars(rename = "Principal")]

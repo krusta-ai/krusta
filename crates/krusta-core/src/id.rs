@@ -233,13 +233,13 @@ impl TenantId {
     }
 }
 
-/// Maximum length of a [`UserId`], in bytes.
+/// Maximum length of a [`UserId`], in characters.
 pub const MAX_USER_ID_LEN: usize = 256;
 
 /// A user, as the application's authenticator names it (RFC 0011).
 ///
 /// Not a `define_id!` id: user ids come from identity providers (emails, `auth0|123`), so
-/// the rule is 1 to 256 bytes with no control characters. Validated by [`TryFrom`], also
+/// the rule is 1 to 256 characters with no control characters. Validated by [`TryFrom`], also
 /// on the wire.
 ///
 /// ```
@@ -266,10 +266,10 @@ impl UserId {
 impl TryFrom<String> for UserId {
     type Error = Error;
     fn try_from(value: String) -> Result<Self, Error> {
-        if value.is_empty() || value.len() > MAX_USER_ID_LEN {
+        let len = value.chars().count();
+        if len == 0 || len > MAX_USER_ID_LEN {
             return Err(Error::invalid_input(format!(
-                "user id must have 1 to {MAX_USER_ID_LEN} bytes, got {}",
-                value.len()
+                "user id must have 1 to {MAX_USER_ID_LEN} characters, got {len}"
             )));
         }
         if value.chars().any(char::is_control) {
@@ -324,7 +324,7 @@ impl schemars::JsonSchema for UserId {
             "minLength": 1,
             "maxLength": MAX_USER_ID_LEN,
             "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
-            "description": "A user, as the application's authenticator names it: 1 to 256 bytes with no control characters."
+            "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters."
         })
     }
 }
@@ -523,10 +523,18 @@ mod tests {
             "ana@example.com",
             "José",
             &"x".repeat(MAX_USER_ID_LEN),
+            // Counted in characters: 256 three-byte characters are 768 bytes.
+            &"用".repeat(MAX_USER_ID_LEN),
         ] {
             assert!(UserId::try_from(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "tab\there", "nul\0", &"x".repeat(MAX_USER_ID_LEN + 1)] {
+        for bad in [
+            "",
+            "tab\there",
+            "nul\0",
+            &"x".repeat(MAX_USER_ID_LEN + 1),
+            &"用".repeat(MAX_USER_ID_LEN + 1),
+        ] {
             let err = UserId::try_from(bad).unwrap_err();
             assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{bad:?}");
         }

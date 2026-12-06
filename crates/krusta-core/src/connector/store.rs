@@ -286,3 +286,44 @@ pub trait RunStore: Send + Sync {
 pub trait Store: ThreadStore + RunStore {}
 
 impl<T: ThreadStore + RunStore + ?Sized> Store for T {}
+
+#[cfg(test)]
+mod tenancy_tests {
+    use super::*;
+    use crate::id::{AgentId, UserId};
+    use serde_json::json;
+
+    #[test]
+    fn a_resource_belongs_to_the_subject_of_its_creator() {
+        let ana = Principal::User {
+            user_id: UserId::try_from("ana").unwrap(),
+        };
+        let agent = AgentId::try_from("support").unwrap();
+        let agent = Principal::agent(agent, RunId::generate(), ana.clone()).unwrap();
+        let id = ResourceId::try_from("r1").unwrap();
+        let resource = Resource::new(TenantId::local(), id.clone(), Some(&agent));
+        assert_eq!(resource.owner, Some(ana));
+        assert_eq!(Resource::new(TenantId::local(), id, None).owner, None);
+    }
+
+    #[test]
+    fn thread_parents_follow_the_wire_rules() {
+        let t1 = ThreadId::try_from("t1").unwrap();
+        let parent = ThreadParent::new(t1.clone(), t1, SubthreadKind::WorkflowStep);
+        let wire = serde_json::to_value(&parent).unwrap();
+        assert_eq!(
+            wire,
+            json!({ "thread_id": "t1", "root_id": "t1", "kind": "workflow_step" })
+        );
+        assert_eq!(
+            serde_json::from_value::<ThreadParent>(wire).unwrap(),
+            parent
+        );
+
+        let with_run = parent.with_run(RunId::try_from("r1").unwrap());
+        assert_eq!(serde_json::to_value(&with_run).unwrap()["run_id"], "r1");
+
+        let kind: SubthreadKind = serde_json::from_value(json!("branch")).unwrap();
+        assert_eq!(kind, SubthreadKind::Unknown);
+    }
+}
