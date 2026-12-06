@@ -34,6 +34,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# `schemars` is for the tools you add (see `.agents/skills/building-krusta-agents`).
+# `cargo-machete` reads imports only: `laravel-rust` is imported as `laravel`, the model
+# macros expand to `serde`, and `schemars` is for the tools you add (see
+# `.agents/skills/building-krusta-agents`).
 [package.metadata.cargo-machete]
-ignored = ["schemars"]
+ignored = ["laravel-rust", "schemars", "serde"]
