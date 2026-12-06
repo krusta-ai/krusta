@@ -1,0 +1,114 @@
+{
+  "$defs": {
+    "BudgetLimit": {
+      "description": "Which limit of a budget was reached.\n\n```\nuse krusta_core::factory::BudgetLimit;\n\nlet limit: BudgetLimit = serde_json::from_str(\"\\\"tokens\\\"\")?;\nassert_eq!(limit, BudgetLimit::Tokens);\n# Ok::<(), serde_json::Error>(())\n```",
+      "oneOf": [
+        {
+          "const": "tokens",
+          "description": "Tokens over every model call.",
+          "type": "string"
+        },
+        {
+          "const": "cost",
+          "description": "Cost in money.",
+          "type": "string"
+        },
+        {
+          "const": "active_time",
+          "description": "Wall-clock time while running.",
+          "type": "string"
+        },
+        {
+          "const": "implement_attempts",
+          "description": "Attempts of the factory's `implement` stage.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A limit added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/RunPause.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Why the engine paused a run between two effects (RFC 0012). A paused run is\n`suspended`, holds no slot, and its `Suspension` has the pause's `type` as reason and\nthe pause as payload.\n\nA pause is not a journal record: whether a limit was reached or a worker crashed\ndepends on load and luck, not on the run's code, so a replay would not see it again.\n\n```\nuse krusta_core::run::RunPause;\nuse krusta_core::time::Timestamp;\n\nlet pause = RunPause::RateLimited { until: Timestamp(1_700_000_000_000) };\nlet json = serde_json::to_value(&pause)?;\nassert_eq!(json[\"type\"], \"rate_limited\");\n# Ok::<(), serde_json::Error>(())\n```",
+  "oneOf": [
+    {
+      "description": "A flow limit is reached. The run wakes up by itself at `until`; resuming it by hand\nis `conflict`.",
+      "properties": {
+        "type": {
+          "const": "rate_limited",
+          "type": "string"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the run continues."
+        }
+      },
+      "required": [
+        "type",
+        "until"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A budget limit would be crossed by the next call, which did not start. The run\nresumes with a raised budget, or is cancelled.",
+      "properties": {
+        "limit": {
+          "$ref": "#/$defs/BudgetLimit",
+          "description": "Which limit."
+        },
+        "type": {
+          "const": "budget_exceeded",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "limit"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A `non_idempotent` tool call was started and its worker stopped before recording an\noutcome. A person answers with an\n[`UncertainEffectResolution`](crate::tool::UncertainEffectResolution).",
+      "properties": {
+        "seq": {
+          "description": "The journal position of the call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "uncertain_effect",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "seq"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A pause added by a newer version.",
+      "properties": {
+        "type": {
+          "const": "unknown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "RunPause"
+}

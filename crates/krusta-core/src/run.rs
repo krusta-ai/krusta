@@ -107,6 +107,50 @@ pub enum RunTarget {
     Unknown,
 }
 
+/// Why the engine paused a run between two effects (RFC 0012). A paused run is
+/// `suspended`, holds no slot, and its `Suspension` has the pause's `type` as reason and
+/// the pause as payload.
+///
+/// A pause is not a journal record: whether a limit was reached or a worker crashed
+/// depends on load and luck, not on the run's code, so a replay would not see it again.
+///
+/// ```
+/// use krusta_core::run::RunPause;
+/// use krusta_core::time::Timestamp;
+///
+/// let pause = RunPause::RateLimited { until: Timestamp(1_700_000_000_000) };
+/// let json = serde_json::to_value(&pause)?;
+/// assert_eq!(json["type"], "rate_limited");
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunPause {
+    /// A flow limit is reached. The run wakes up by itself at `until`; resuming it by hand
+    /// is `conflict`.
+    RateLimited {
+        /// When the run continues.
+        until: Timestamp,
+    },
+    /// A budget limit would be crossed by the next call, which did not start. The run
+    /// resumes with a raised budget, or is cancelled.
+    BudgetExceeded {
+        /// Which limit.
+        limit: crate::factory::BudgetLimit,
+    },
+    /// A `non_idempotent` tool call was started and its worker stopped before recording an
+    /// outcome. A person answers with an
+    /// [`UncertainEffectResolution`](crate::tool::UncertainEffectResolution).
+    UncertainEffect {
+        /// The journal position of the call.
+        seq: u64,
+    },
+    /// A pause added by a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Token usage, summed over every model call of a run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
@@ -343,6 +387,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn run_pauses_round_trip_and_keep_unknown_kinds() {
+        for pause in [
+            RunPause::RateLimited {
+                until: Timestamp(5),
+            },
+            RunPause::BudgetExceeded {
+                limit: crate::factory::BudgetLimit::Tokens,
+            },
+            RunPause::UncertainEffect { seq: 4 },
+        ] {
+            let value = serde_json::to_value(&pause).unwrap();
+            assert_eq!(serde_json::from_value::<RunPause>(value).unwrap(), pause);
+        }
+        assert_eq!(
+            serde_json::to_value(RunPause::UncertainEffect { seq: 4 }).unwrap(),
+            serde_json::json!({"type": "uncertain_effect", "seq": 4})
+        );
+        let newer: RunPause =
+            serde_json::from_value(serde_json::json!({"type": "maintenance"})).unwrap();
+        assert_eq!(newer, RunPause::Unknown);
+    }
 
     const ALL: [RunStatus; 6] = [
         RunStatus::Pending,
