@@ -1,0 +1,986 @@
+# RFC 0004: Dark Factory architecture
+
+- Status: Proposed
+- Phase: 0 (shape), 1+ (primitives), 6 and after 1.0 (`krusta-factory`)
+
+## Summary
+
+Krusta's north star is an open-source **dark factory**: a software factory in which agents
+take an issue, write a spec, plan the data structures, implement in a sandbox, prove the
+work with tests and quality gates, and open a pull request that another agent reviews.
+People set the intent and approve two gates: the plan (with its data structures) and the
+merge. Work that fails verification goes back to implementation without a person.
+
+This RFC fixes the shape of the factory now, before the primitives it needs are built, so
+that Phases 1 to 6 build the right ones. It defines:
+
+1. the pipeline stages and which Krusta primitive serves each;
+2. the human gates and the actions the factory may **never** take without approval;
+3. verification as backpressure: tests and `cargo xtask quality --json`, not model review;
+4. the complete types (ids, wire records, events, traits, errors) and where they live;
+5. how the Mastra Coding Agent, AgentController, Workspaces and Harness Goals map to
+   Krusta crates.
+
+Nothing here is implemented in this RFC. The types are the contract that later PRs must
+match; a PR that needs a different shape changes this RFC first (AGENTS.md rule 1).
+
+## Motivation
+
+- **It is the product goal.** If Krusta can run a factory that turns issues into reviewed,
+  tested pull requests, it can run any serious agent system. The factory is also
+  dogfooding: Krusta itself will be built by it (epic #142).
+- **Retrofitting is expensive.** A factory needs things that are cheap to plan for and
+  costly to add late: runs that suspend for days, sandboxes with a cloned repository,
+  budgets on every run, tool calls that can wait for approval, and verification results
+  in a machine-readable shape. If Phase 1 builds `Sandbox`, `Run` and the agent loop
+  without them in mind, Phase 6 rewrites them.
+- **Safety has to be structural.** "The agent must never merge to `main` without a person"
+  should not be a sentence in a prompt. It should be impossible to express in code that
+  compiles. This RFC uses the type system for that (see [Human gates](#human-gates)).
+
+## Pipeline
+
+```text
+          ┌────────┐   ┌──────┐   ┌──────┐   ╔═══════════╗   ┌───────────┐   ┌────────┐
+ issue ──►│ intake │──►│ spec │──►│ plan │──►║ gate:plan ║──►│ implement │──►│ verify │
+          └────────┘   └──────┘   └──────┘   ╚═══════════╝   └───────────┘   └────────┘
+                                                                   ▲   retry    │ pass
+                                                                   └────────────┤
+                                                                                ▼
+                                    ╔════════════╗   ┌────────┐   ┌──────────────────┐
+                           merged ◄─║ gate:merge ║◄──│ review │◄──│ open pull request│
+                                    ╚════════════╝   └────────┘   └──────────────────┘
+                                                        │ changes requested
+                                                        └──────► implement
+```
+
+| Stage | What happens | Output | Krusta primitive | Phase it depends on |
+|---|---|---|---|---|
+| `intake` | Read the issue, its comments, linked issues and `AGENTS.md`; classify (bug, feature, dependency update, docs); reject what is out of scope for the factory | `TaskSource`, `TaskKind` | `Forge` connector, agent with structured output | 1 (agent), 6 (Forge) |
+| `spec` | Write acceptance criteria, out-of-scope list and open questions | `Spec` | Agent + structured output, memory of past decisions (ADRs, RFCs, PRs) | 1, 5 (recall) |
+| `plan` | Write the data structures first (types, traits, errors) and the steps; list files to touch | `Plan` | Agent in a read-only `Workspace` (code index, LSP) | 1 (sandbox), 6 (LSP) |
+| gate `plan` | A person approves or rejects the plan | `Approval` | Workflow suspend/resume, human-in-the-loop | 4 |
+| `implement` | Edit files, run tests locally in the workspace, commit on the work branch | commits on a `WorkBranch` | Coding agent: `Workspace` tools (files, shell, git) inside a `Sandbox` | 1 (sandbox), 6 (coding agent) |
+| `verify` | Run the repository's quality command and tests; turn the report into a `Verdict` | `Verification` | `Verifier` trait, `QualityReport` (same JSON as `cargo xtask quality --json`), evals as scorers | 1 (sandbox), 3 (evals) |
+| `review` | Open or update the pull request; a reviewer agent with a different prompt (and ideally a different model) reviews the diff against the spec and plan | `PullRequestRef`, `Review` | `Forge` connector, second agent, CI checks read back through `Forge` | 6 |
+| gate `merge` | A person approves the merge | `MergeAuthorization` | Workflow suspend/resume, `Forge::merge` | 4, 6 |
+
+Rules that hold for every stage:
+
+- A stage runs as a **step of a durable workflow** (Phase 4). The task is checkpointed after
+  each stage (`RunStore::put_checkpoint`), so a crash or a deploy resumes at the last
+  finished stage. Before Phase 4, a single process runs the stages in order and the task
+  is lost on restart; that is acceptable for the first issue-to-PR demos.
+- Every stage runs under the task's `Budget`. Exceeding it suspends the task with
+  `escalation` (never fails silently, never keeps spending).
+- Every agent call in a stage is a normal `Run` with its own trace, so Observe shows the
+  whole task as one trace tree (`krusta.factory.task_id` attribute on every span).
+- `verify` failing sends the task back to `implement` with the report as feedback, up to
+  `Budget::max_verify_attempts`. Then it escalates to a person.
+- `review` requesting changes sends the task back to `implement` too, and counts against
+  the same attempt budget.
+
+Stages that come later (after 1.0, long horizon): `deploy` (preview, then production behind
+a gate) and `monitor` (incident to fix). The `Stage` enum is open (`#[serde(other)]`) so they
+are additive.
+
+## Human gates
+
+### Gates in the pipeline
+
+| Gate | When | Who can approve | What approval unlocks |
+|---|---|---|---|
+| `plan` | After `plan` | A person with write access to the repository | `implement` |
+| `merge` | After `review` passed and required CI checks are green | A person with write access | `Forge::merge` on the default branch |
+| `escalation` | Budget exhausted, verification keeps failing, policy denied an action, or the agent asked a question | A person | Resume at the stage named in the decision, or cancel |
+
+Configurable later (Phase 6+): skipping the `plan` gate for task kinds a team trusts (for
+example dependency updates). The `merge` gate is **not** configurable away (below).
+
+### Actions that always need a person
+
+`ProtectedAction` is a closed list. For these, `Policy` cannot turn approval off: the check
+is in code (`ProtectedAction::always_requires_human` is a `const fn` that returns `true`),
+not in configuration.
+
+| Action | Why |
+|---|---|
+| `merge_to_default_branch` | The merge is the human checkpoint of the factory |
+| `deploy_production` | Changes what real users see |
+| `delete_data` | Dropping tables, buckets, blobs, branches others own; not reversible |
+| `force_push` | Rewrites shared history |
+| `change_secrets` | Reading or writing credentials outside the injected ones |
+| `change_ci_or_policy` | Editing CI workflows, `AGENTS.md` gates, branch protection or the factory `Policy`: the factory must not be able to weaken its own checks |
+| `publish_release` | Publishing crates or packages, creating release tags |
+
+How it is enforced, in three layers:
+
+1. **Types.** `Forge::merge` takes a `&MergeAuthorization`. That type has private fields
+   and its only constructor is `Approval::authorize_merge`, which checks that the approval
+   is `approved`, for gate `merge`, for this exact pull request and head commit. A backend
+   crate cannot build one, and an agent tool cannot reach the constructor.
+2. **Credentials.** The token given to the sandbox can push only to branches with the
+   factory prefix (`WorkBranch`, default `krusta/`). Merge and release use a different
+   credential held by the engine, never by the sandbox. Branch protection on the default
+   branch requires a human review.
+3. **Policy on tools.** Every tool declares a `ToolRisk`; the engine checks each call
+   against `Policy` and suspends the run for approval when needed.
+
+## Verification as backpressure
+
+Correctness is proven by running things, not by asking a model (AGENTS.md rule 4). The
+factory treats a model review as an **extra** signal that can block, never as a signal
+that can pass work on its own.
+
+- The `verify` stage runs the repository's quality command in the workspace. For Rust
+  repositories that follow this repo's layout it is `cargo xtask quality --json`; the
+  command is configurable per repository (`VerifyConfig::command`, argv).
+- Its JSON output is parsed into `QualityReport`, which has **exactly the shape** the
+  command already prints: `{"version":1,"ok":bool,"checks":[{"name","status","blocking","command","duration_ms","output"?}]}`.
+  A command that does not print a valid report counts as a failed check, not as a pass.
+- `ok: true` and every blocking check `passed` is required to leave `verify`. The engine
+  computes this itself from `checks` (it does not trust `ok` alone).
+- The diff must also add or change at least one test unless the task kind is `docs` or
+  `dependency_update` (AGENTS.md rule 4: "every behaviour change comes with a test").
+- Optional evals (Phase 3) run as `Scorer`s on the diff and the spec and contribute
+  `ScoreResult`s; a score below its threshold is a blocking failure.
+- The reviewer agent's `Review` is read after verification. `request_changes` sends the
+  task back; `approve` does **not** skip the `merge` gate.
+- The CI checks on the pull request (read through `Forge::checks`) must be green before
+  the `merge` gate opens. Local verification and CI must agree; if CI fails where local
+  verification passed, that is a `verify` failure with the CI output as feedback.
+
+Feedback to `implement` is the failing checks' `output` (already trimmed to the last lines
+by the quality command), not the full log, to keep the agent's context small.
+
+## Design (complete types)
+
+### Where things live
+
+| Crate | Holds | Phase |
+|---|---|---|
+| `krusta-core` | Wire types and records (`factory` module), `ProtectedAction`, `ToolRisk`, ids, the `Workspace`, `Forge` and `Verifier` traits (`connector` module), new `ErrorCode`s | Types now (this RFC); added to the code when first used |
+| `krusta-workspace` | `SandboxWorkspace` (a `Workspace` over any `Sandbox`: clone, files, exec, git), `LocalWorkspace` (git worktree on disk, for `krusta dev`) | 1 to 6 |
+| `krusta-agent` | `coding` module: coding-agent builder with workspace tools, goals | 6 |
+| `krusta-harness` | `AgentController` equivalent (sessions, modes, approvals, steering), `Goal` | 4 to 6 |
+| `krusta-github`, `krusta-gitlab` | `Forge` backends | 6 |
+| `krusta-factory` | The pipeline as a workflow, stage runners, default prompts, `QualityVerifier` | After 1.0 (medium horizon); first assembly line in the short horizon |
+
+`krusta-core` gets only types and traits (no git, no HTTP), so it stays small (AGENTS.md
+rule 5). Every type below that crosses a process boundary derives `Serialize`,
+`Deserialize` and `JsonSchema`, and follows RFC 0001's wire rules: `snake_case`, tagged
+unions with `type`, timestamps as integer milliseconds, open enums with a fallback.
+
+### Ids (`krusta_core::id`)
+
+Built with the existing `define_id!` macro, so they share the validation rules.
+
+```rust
+define_id!(
+    /// Identifies a factory task (one issue going through the pipeline).
+    TaskId, "task id", "task"
+);
+define_id!(
+    /// Identifies a request for a human decision.
+    ApprovalId, "approval id", "apr"
+);
+define_id!(
+    /// Identifies a live workspace.
+    WorkspaceId, "workspace id", "ws"
+);
+```
+
+### Validated values (`krusta_core::factory::refs`)
+
+Newtypes with `TryFrom<String>` (AGENTS.md rule 9). Serialized as plain strings.
+
+```rust
+/// A repository on a forge, as `owner/name` (GitHub) or `group/subgroup/name` (GitLab).
+/// 1 to 255 characters, segments of `A-Z a-z 0-9 _ - .`, no empty segment, no `..`.
+pub struct RepoSlug(String);
+
+/// A git branch name that passes `git check-ref-format --branch` rules
+/// (no `..`, no `@{`, no control characters, no trailing `/` or `.lock`, ...).
+pub struct BranchName(String);
+
+/// A branch the factory may push to: a `BranchName` that starts with the configured
+/// prefix (default `krusta/`). The engine only ever pushes `WorkBranch`es, so it cannot
+/// be asked to push to `main`.
+pub struct WorkBranch(BranchName);
+
+impl WorkBranch {
+    /// Builds a work branch, refusing names without `prefix` with `invalid_input`.
+    pub fn new(prefix: &str, name: BranchName) -> Result<Self>;
+    /// `krusta/<task id>`, the default name for a task.
+    pub fn for_task(prefix: &str, task: &TaskId) -> Result<Self>;
+    pub fn as_branch(&self) -> &BranchName;
+}
+
+/// A full 40-character (SHA-1) or 64-character (SHA-256) lowercase hex commit id.
+pub struct CommitSha(String);
+
+/// A path relative to the workspace root: `/`-separated, no leading `/`, no `..`
+/// segment, no NUL. Tools take `WorkspacePath`, so an agent cannot escape the checkout.
+pub struct WorkspacePath(String);
+```
+
+```rust
+/// Which forge hosts a repository. Open enum.
+#[serde(rename_all = "snake_case")]
+pub enum ForgeKind { Github, Gitlab, #[serde(other)] Other }
+
+/// An issue on a forge.
+pub struct IssueRef {
+    pub forge: ForgeKind,
+    pub repo: RepoSlug,
+    /// Issue number (GitHub) or iid (GitLab). Positive.
+    pub number: u64,
+}
+
+/// A pull request (merge request on GitLab).
+pub struct PullRequestRef {
+    pub forge: ForgeKind,
+    pub repo: RepoSlug,
+    pub number: u64,
+    /// Head commit when this reference was taken. Approvals are tied to it.
+    pub head: CommitSha,
+}
+```
+
+### The task record (`krusta_core::factory`)
+
+```rust
+/// A stage of the pipeline. Open enum: `deploy` and `monitor` arrive later.
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Stage {
+    Intake,
+    Spec,
+    Plan,
+    Implement,
+    Verify,
+    Review,
+    Merge,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Stage {
+    /// The next stage on the happy path. `None` after `merge` and for `unknown`.
+    pub const fn next(self) -> Option<Stage>;
+    /// The gate that must be approved before entering this stage, if any
+    /// (`implement` -> `plan`, `merge` -> `merge`).
+    pub const fn gate_before(self) -> Option<GateKind>;
+}
+
+/// Lifecycle of a task. Same idea as `RunStatus`: a closed state machine with one
+/// `can_transition_to` that every caller goes through.
+///
+/// ```text
+/// queued ──► running ◄──► awaiting_approval
+///               │                │
+///               ▼                ▼
+///   completed | failed | cancelled
+/// ```
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Accepted, waiting for a worker.
+    Queued,
+    /// A worker is executing `FactoryTask::stage`.
+    Running,
+    /// Waiting for a person (a gate or an escalation). See `FactoryTask::pending_approval`.
+    AwaitingApproval,
+    /// Merged. Terminal.
+    Completed,
+    /// Gave up (rejected at a gate, intake refused it, unrecoverable error). Terminal.
+    Failed,
+    /// Stopped by a person. Terminal.
+    Cancelled,
+}
+
+/// What kind of work the task is. Decides defaults (gates, budget, whether a test is required).
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Bug,
+    Feature,
+    DependencyUpdate,
+    Refactor,
+    Docs,
+    #[serde(other)]
+    Other,
+}
+
+/// Where the task came from.
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TaskSource {
+    /// An issue on a forge.
+    Issue { issue: IssueRef },
+    /// Typed by a person (CLI, Studio, API).
+    Manual { title: String, body: String },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Limits for one task. Every field is a hard cap; reaching one escalates.
+pub struct Budget {
+    /// Tokens over every model call of the task.
+    pub max_tokens: u64,
+    /// Cost in millionths of a US dollar (integer, so it is exact on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micro_usd: Option<u64>,
+    /// Wall-clock time from `running` to `completed`, in milliseconds, excluding time spent
+    /// in `awaiting_approval`.
+    pub max_active_ms: u64,
+    /// How many times `implement` may run (the first time plus retries after `verify`
+    /// or `review`).
+    pub max_implement_attempts: u32,
+}
+
+/// What a task has used so far. `Usage` is the existing per-run type.
+pub struct Spend {
+    pub usage: Usage,
+    pub cost_micro_usd: u64,
+    pub active_ms: u64,
+    pub implement_attempts: u32,
+}
+
+impl Budget {
+    /// The first limit `spend` reaches, if any. Pure, so it is easy to test.
+    pub fn exceeded_by(&self, spend: &Spend) -> Option<BudgetLimit>;
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum BudgetLimit { Tokens, Cost, ActiveTime, ImplementAttempts }
+
+/// One issue going through the factory, as stored and as returned by the API.
+///
+/// `status`, `stage` and `pending_approval` are private and change only through
+/// `FactoryTask::advance`, `retry`, `suspend_for`, `resume`, `finish`, so no caller can put
+/// a task in an impossible state (for example `awaiting_approval` with no approval).
+pub struct FactoryTask {
+    pub id: TaskId,
+    pub source: TaskSource,
+    pub kind: TaskKind,
+    pub repo: RepoSlug,
+    /// Branch the work starts from (usually the default branch).
+    pub base: BranchName,
+    stage: Stage,
+    status: TaskStatus,
+    pub budget: Budget,
+    pub spend: Spend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<Spec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<WorkBranch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestRef>,
+    /// Last verification, if `verify` has run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
+    /// Set exactly when `status` is `awaiting_approval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_approval: Option<ApprovalId>,
+    /// Every agent run started for this task, oldest first (for Observe).
+    #[serde(default)]
+    pub run_ids: Vec<RunId>,
+    /// Set exactly when `status` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorBody>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl FactoryTask {
+    pub fn new(source: TaskSource, kind: TaskKind, repo: RepoSlug, base: BranchName, budget: Budget) -> Self;
+    pub fn stage(&self) -> Stage;
+    pub fn status(&self) -> TaskStatus;
+    pub fn pending_approval(&self) -> Option<&ApprovalId>;
+    /// Moves to `stage.next()`. `conflict` if not `running`, or if the next stage has a
+    /// gate (use `suspend_for` first), or after `merge`.
+    pub fn advance(&mut self) -> Result<()>;
+    /// Goes back to `implement` and counts an attempt. `conflict` unless the current stage
+    /// is `verify` or `review`.
+    pub fn retry(&mut self) -> Result<()>;
+    /// `running` -> `awaiting_approval` with this approval pending.
+    pub fn suspend_for(&mut self, approval: &Approval) -> Result<()>;
+    /// `awaiting_approval` -> `running`, given the decided approval. Approved gate: enters
+    /// the gated stage. Rejected: `failed` (gate) or the stage the decision names (escalation).
+    pub fn resume(&mut self, decided: &Approval) -> Result<()>;
+    /// Terminal transition. `error` is required for `failed` and refused otherwise.
+    pub fn finish(&mut self, status: TaskStatus, error: Option<ErrorBody>) -> Result<()>;
+}
+```
+
+### Spec and plan
+
+```rust
+/// Output of `spec`. Written for a person to read at the `plan` gate.
+pub struct Spec {
+    /// One paragraph: what changes and why.
+    pub summary: String,
+    /// Each one must be checkable by a test or by the quality command.
+    pub acceptance_criteria: Vec<Criterion>,
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+    /// Questions the agent could not answer from the issue and the repository. If not
+    /// empty, the `plan` gate shows them first.
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+}
+
+pub struct Criterion {
+    pub text: String,
+    /// How it will be proven.
+    pub check: CriterionCheck,
+}
+
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CriterionCheck {
+    /// A test that fails before the change and passes after it.
+    Test { name: String },
+    /// A check of the quality report (for example `schema` has no drift).
+    QualityCheck { name: String },
+    /// Needs a person to look (UI, wording). Shown at the `merge` gate.
+    Manual,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Output of `plan`. "Types first": the structures come before the steps.
+pub struct Plan {
+    /// The new or changed public types, traits and errors, as source code in the
+    /// repository's language, ready to paste. This is what the person reviews.
+    pub contracts: String,
+    /// RFCs this plan follows or changes. A change to an RFC is listed in `steps` too.
+    #[serde(default)]
+    pub rfcs: Vec<WorkspacePath>,
+    pub steps: Vec<PlanStep>,
+    /// Files the agent expects to touch. Not enforced; a large drift is flagged at review.
+    pub files: Vec<WorkspacePath>,
+    pub risk: Risk,
+}
+
+pub struct PlanStep { pub title: String, pub detail: String }
+
+#[serde(rename_all = "snake_case")]
+pub enum Risk { Low, Medium, High }
+```
+
+### Approvals and gates
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum GateKind {
+    /// Approve the spec and plan before implementation.
+    Plan,
+    /// Approve the merge of a pull request.
+    Merge,
+    /// The factory is stuck (budget, repeated failures, a question, a denied action).
+    Escalation,
+    /// A tool call needs approval (see `ToolRisk`).
+    ToolCall,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Who did something. Approvals only count from `Human`.
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Actor {
+    Human { login: String },
+    Agent { agent_id: AgentId },
+    System,
+    #[serde(other)]
+    Unknown,
+}
+
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Decision {
+    Approved,
+    Rejected { reason: String },
+    /// Escalation only: resume at `stage` with `note` added to the agent's context.
+    Redirect { stage: Stage, note: String },
+    #[serde(other)]
+    Unknown,
+}
+
+/// A request for a human decision, and its answer.
+pub struct Approval {
+    pub id: ApprovalId,
+    pub task_id: TaskId,
+    pub gate: GateKind,
+    /// What the person is asked, for display.
+    pub question: String,
+    /// The pull request this approval is about (gate `merge`), pinned to its head commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestRef>,
+    /// The protected action, when the gate is `tool_call`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ProtectedAction>,
+    pub requested_at: Timestamp,
+    /// `None` while pending.
+    decision: Option<Decided>,
+}
+
+pub struct Decided {
+    pub decision: Decision,
+    /// Always `Actor::Human`; `decide` refuses anything else with `unauthorized`.
+    pub by: Actor,
+    pub at: Timestamp,
+}
+
+impl Approval {
+    pub fn request(task_id: TaskId, gate: GateKind, question: impl Into<String>) -> Self;
+    pub fn decision(&self) -> Option<&Decided>;
+    /// Records the decision. `conflict` if already decided; `unauthorized` if `by` is not a
+    /// human; `invalid_input` for `Redirect` on a gate other than `escalation`.
+    pub fn decide(&mut self, decision: Decision, by: Actor, at: Timestamp) -> Result<()>;
+    /// The only way to get a `MergeAuthorization`. Checks: gate is `merge`, decision is
+    /// `approved` by a human, and `pr` equals `self.pull_request` including the head
+    /// commit (a push after approval invalidates it).
+    pub fn authorize_merge(&self, pr: &PullRequestRef) -> Result<MergeAuthorization>;
+}
+
+/// Proof that a person approved merging this exact pull request at this exact commit.
+/// Private fields, no `Deserialize`, no public constructor: it cannot be made up.
+pub struct MergeAuthorization {
+    approval: ApprovalId,
+    pull_request: PullRequestRef,
+}
+```
+
+### Policy and tool risk (`krusta_core::policy`)
+
+These two types are used by the agent loop from Phase 1, not only by the factory.
+
+```rust
+/// How dangerous a tool call is. Declared by every tool in its `ToolSpec` (new
+/// optional field; the default for tools that do not declare one is an open question).
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolRisk {
+    /// Reads only (read a file, search, list).
+    ReadOnly,
+    /// Changes state inside the sandbox or workspace only (edit a file, run tests).
+    Sandboxed,
+    /// Reaches outside (network, forge write, send a message).
+    External,
+    /// One of the protected actions: always needs a human approval.
+    Protected { action: ProtectedAction },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Actions the factory may never take without a person. Closed on purpose: adding one is
+/// an RFC change. No `#[serde(other)]`: an unknown protected action must fail to parse,
+/// not be treated as something weaker.
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedAction {
+    MergeToDefaultBranch,
+    DeployProduction,
+    DeleteData,
+    ForcePush,
+    ChangeSecrets,
+    ChangeCiOrPolicy,
+    PublishRelease,
+}
+
+impl ProtectedAction {
+    /// Always `true`. A `const fn` so the rule is in code, not configuration.
+    pub const fn always_requires_human(self) -> bool;
+}
+
+/// What an agent may do without asking. Applied by the engine before every tool call.
+pub struct Policy {
+    /// Highest risk allowed without approval. `Protected` is never allowed, whatever
+    /// this says.
+    pub auto_approve_up_to: AutoApprove,
+    /// Programs `exec` may start (argv[0], exact match). Empty means none.
+    pub allowed_programs: Vec<String>,
+    /// Hosts the sandbox may reach. Empty means no network except the forge and the
+    /// package registries listed here.
+    pub allowed_hosts: Vec<String>,
+    /// Paths the agent may not write even inside the workspace (default: `.github/`,
+    /// `AGENTS.md`, `deny.toml`, `xtask/`). Writing one is `change_ci_or_policy`.
+    pub protected_paths: Vec<WorkspacePath>,
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum AutoApprove { ReadOnly, Sandboxed, External }
+
+/// The engine's decision for one tool call.
+pub enum PolicyDecision { Allow, NeedsApproval(GateKind), Deny(Error) }
+
+impl Policy {
+    pub fn check(&self, risk: &ToolRisk) -> PolicyDecision;
+    pub fn check_exec(&self, argv: &[String]) -> PolicyDecision;
+    pub fn check_write(&self, path: &WorkspacePath) -> PolicyDecision;
+}
+```
+
+### Verification
+
+```rust
+/// Exactly the JSON printed by `cargo xtask quality --json` (version 1).
+pub struct QualityReport {
+    pub version: u32,
+    pub ok: bool,
+    pub checks: Vec<QualityCheck>,
+}
+
+pub struct QualityCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub blocking: bool,
+    pub command: String,
+    pub duration_ms: u64,
+    /// Last lines of output; present when the check failed or was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus { Passed, Failed, Skipped, #[serde(other)] Unknown }
+
+impl QualityReport {
+    /// `true` only if `ok` and no blocking check is anything but `passed`
+    /// (a blocking `skipped` or `unknown` is a failure).
+    pub fn passes(&self) -> bool;
+    /// The blocking checks that did not pass, for feedback to `implement`.
+    pub fn failures(&self) -> impl Iterator<Item = &QualityCheck>;
+}
+
+/// Result of the `verify` stage.
+pub struct Verification {
+    pub report: QualityReport,
+    /// Eval scores (Phase 3). Empty before evals exist.
+    #[serde(default)]
+    pub scores: Vec<ScoreResult>,
+    /// Whether the diff touches at least one test file.
+    pub changes_tests: bool,
+    pub verdict: Verdict,
+    pub at: Timestamp,
+}
+
+pub struct ScoreResult { pub scorer: String, pub score: f64, pub threshold: f64 }
+
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    /// Back to `implement` with this feedback.
+    Retry { feedback: String },
+    /// Needs a person (for example the quality command itself is broken).
+    Escalate { reason: String },
+    #[serde(other)]
+    Unknown,
+}
+
+/// The reviewer agent's opinion. Can block, never approves a merge.
+pub struct Review {
+    pub verdict: ReviewVerdict,
+    pub summary: String,
+    #[serde(default)]
+    pub comments: Vec<ReviewComment>,
+    pub reviewer: Actor,
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict { Approve, RequestChanges, #[serde(other)] Unknown }
+
+pub struct ReviewComment { pub path: WorkspacePath, pub line: Option<u32>, pub body: String }
+```
+
+### Workspace (`krusta_core::connector::workspace`)
+
+A workspace is a repository checkout the agent works in: files plus a shell plus git,
+usually inside a `Sandbox`. It is the Krusta equivalent of Mastra's Workspace.
+
+```rust
+/// What workspace to open.
+pub struct WorkspaceSpec {
+    pub repo: RepoSlug,
+    /// Clone URL. HTTPS only; the credential is injected by the provider, never put in the URL.
+    pub clone_url: String,
+    pub base: BranchName,
+    /// Branch created from `base` for the work.
+    pub branch: WorkBranch,
+    /// The sandbox to run in.
+    pub sandbox: SandboxSpec,
+}
+
+/// Opens workspaces (`SandboxWorkspace` over any `SandboxProvider`, `LocalWorkspace`
+/// over a git worktree).
+#[async_trait]
+pub trait WorkspaceProvider: Send + Sync {
+    /// Clones `repo` at `base` and checks out `branch`. Fails with `not_found` if the
+    /// repository or base branch does not exist.
+    async fn open(&self, spec: &WorkspaceSpec) -> Result<Box<dyn Workspace>>;
+}
+
+/// A checkout an agent can read, edit, run commands in and commit to.
+///
+/// # Contract (checked by `krusta_testkit::workspace`)
+///
+/// - Every path is a `WorkspacePath`, relative to the checkout root; there is no way to
+///   name a file outside it.
+/// - `exec` follows `Sandbox::exec` (argv, no shell, non-zero exit is `Ok`) with `cwd`
+///   relative to the root.
+/// - `commit` with no changes fails with `conflict`.
+/// - `push` only pushes the workspace's own `WorkBranch`, never with force. A rejected
+///   push (the remote moved) fails with `conflict`.
+/// - `close` destroys the sandbox and is idempotent.
+#[async_trait]
+pub trait Workspace: Send + Sync {
+    fn id(&self) -> &WorkspaceId;
+    fn branch(&self) -> &WorkBranch;
+    async fn read_file(&self, path: &WorkspacePath) -> Result<Option<Vec<u8>>>;
+    async fn write_file(&self, path: &WorkspacePath, bytes: &[u8]) -> Result<()>;
+    async fn delete_file(&self, path: &WorkspacePath) -> Result<()>;
+    /// Paths under `dir`, recursively, in path order, respecting `.gitignore`.
+    async fn list(&self, dir: &WorkspacePath) -> Result<Vec<WorkspacePath>>;
+    async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput>;
+    /// Unified diff of the working tree against `base`.
+    async fn diff(&self) -> Result<String>;
+    /// Stages everything and commits. Returns the new commit.
+    async fn commit(&self, message: &str, author: &Actor) -> Result<CommitSha>;
+    /// Pushes `branch()` to the remote. Returns the pushed head.
+    async fn push(&self) -> Result<CommitSha>;
+    async fn close(&self) -> Result<()>;
+}
+```
+
+`read_file` returns `Option` (absence is not an error, AGENTS.md rule 11), unlike
+`Sandbox::read_file`, which predates that rule for raw sandboxes.
+
+### Forge (`krusta_core::connector::forge`)
+
+```rust
+pub struct Issue {
+    pub issue: IssueRef,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub author: String,
+    pub comments: Vec<ForgeComment>,
+}
+
+pub struct ForgeComment { pub author: String, pub body: String, pub at: Timestamp }
+
+pub struct NewPullRequest {
+    pub repo: RepoSlug,
+    pub head: WorkBranch,
+    pub base: BranchName,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+pub struct CheckRun { pub name: String, pub status: CheckStatus, pub url: Option<String> }
+
+/// GitHub, GitLab, ... The factory's only way to talk to a forge.
+///
+/// # Contract (checked by `krusta_testkit::forge` against a fake forge)
+///
+/// - Reads return `Option` for missing issues and pull requests.
+/// - `open_pull_request` is idempotent per `head`: a second call returns the open PR.
+/// - `merge` re-checks that the PR head still equals the authorized commit and fails with
+///   `conflict` otherwise. It never force-merges past failing required checks.
+/// - Backends never expose a way to push or merge without these methods.
+#[async_trait]
+pub trait Forge: Send + Sync {
+    fn kind(&self) -> ForgeKind;
+    async fn issue(&self, issue: &IssueRef) -> Result<Option<Issue>>;
+    async fn comment_on_issue(&self, issue: &IssueRef, body: &str) -> Result<()>;
+    async fn open_pull_request(&self, pr: &NewPullRequest) -> Result<PullRequestRef>;
+    async fn pull_request(&self, repo: &RepoSlug, number: u64) -> Result<Option<PullRequestRef>>;
+    async fn checks(&self, pr: &PullRequestRef) -> Result<Vec<CheckRun>>;
+    async fn post_review(&self, pr: &PullRequestRef, review: &Review) -> Result<()>;
+    async fn merge(&self, auth: &MergeAuthorization) -> Result<CommitSha>;
+}
+```
+
+Incoming forge events (issue labelled `factory`, PR review submitted, checks finished)
+arrive through webhooks on `krusta-server` and become harness signals (Phase 6). That
+transport is out of scope here.
+
+### Verifier and stages (`krusta-factory`, not in core)
+
+```rust
+/// Runs verification in a workspace.
+#[async_trait]
+pub trait Verifier: Send + Sync {
+    async fn verify(&self, workspace: &dyn Workspace, task: &FactoryTask) -> Result<Verification>;
+}
+
+/// The default: runs `VerifyConfig::command`, parses `QualityReport`, adds eval scores.
+pub struct QualityVerifier { pub config: VerifyConfig }
+
+pub struct VerifyConfig {
+    /// Default `["cargo", "xtask", "quality", "--json"]`.
+    pub command: Vec<String>,
+    pub timeout: Duration,
+    /// Task kinds that do not need a test change.
+    pub test_exempt: Vec<TaskKind>,
+}
+
+/// What a stage decided.
+pub enum StageOutcome {
+    /// Done; move to the next stage (the engine applies the gate if there is one).
+    Advance,
+    /// Go back to `implement` with feedback (`verify` and `review` only).
+    Retry { feedback: String },
+    /// Ask a person.
+    Escalate { reason: String },
+    /// Stop: the task cannot be done (for example intake refused it).
+    Abandon { reason: String },
+}
+
+/// Everything a stage needs. Built by the engine for each stage.
+pub struct StageContext<'a> {
+    pub task: &'a mut FactoryTask,
+    pub workspace: Option<&'a dyn Workspace>,
+    pub forge: &'a dyn Forge,
+    pub policy: &'a Policy,
+    pub models: &'a ModelRouter,
+    /// Feedback from the last `Retry`, if any.
+    pub feedback: Option<&'a str>,
+}
+
+#[async_trait]
+pub trait StageRunner: Send + Sync {
+    fn stage(&self) -> Stage;
+    async fn run(&self, cx: &mut StageContext<'_>) -> Result<StageOutcome>;
+}
+
+/// Picks a model per stage (cheap for intake, strong for plan and implement, a
+/// different one for review).
+pub struct ModelRouter { /* map Stage -> Arc<dyn ModelProvider> + model id */ }
+```
+
+### Events (`krusta_core::factory::FactoryEvent`)
+
+Streamed over SSE like `RunEvent` (same `EventEnvelope` idea, per task), and recorded for
+the audit log.
+
+```rust
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FactoryEvent {
+    TaskQueued { task_id: TaskId },
+    StageStarted { stage: Stage, attempt: u32 },
+    RunStarted { run_id: RunId, stage: Stage },
+    StageFinished { stage: Stage },
+    VerificationReported { verification: Verification },
+    PullRequestOpened { pull_request: PullRequestRef },
+    ApprovalRequested { approval_id: ApprovalId, gate: GateKind, question: String },
+    ApprovalDecided { approval_id: ApprovalId, decision: Decision, by: Actor },
+    PolicyDenied { action: ToolRisk, reason: String },
+    BudgetExceeded { limit: BudgetLimit, spend: Spend },
+    TaskFinished { status: TaskStatus, #[serde(default)] error: Option<ErrorBody> },
+    #[serde(other)]
+    Unknown,
+}
+```
+
+### Errors
+
+Two new `ErrorCode` variants (additive within `v1`, RFC 0001):
+
+| Code | HTTP | Meaning | Retryable |
+|---|---|---|---|
+| `policy_denied` | 403 | The action is not allowed by `Policy` (and cannot be approved) | No |
+| `budget_exceeded` | 402 | A run or task reached a `Budget` limit | No |
+
+`Unauthorized` stays for "not authenticated or not allowed by auth"; `policy_denied` is
+about what an agent may do, which callers need to tell apart in the UI.
+
+### Mapping of Mastra features
+
+Based on the Mastra docs on 2026-12-06 ([Harness overview](https://mastra.ai/docs/harness/overview),
+[`createCodingAgent`](https://mastra.ai/reference/coding-agent/create-coding-agent),
+[AgentController](https://mastra.ai/docs/harness/agent-controller)).
+
+| Mastra | What it is there | Krusta | Crate | Phase |
+|---|---|---|---|---|
+| Workspaces (`Workspace`, `LocalFilesystem`, `LocalSandbox`) | Filesystem + sandbox given to an agent | `Workspace` / `WorkspaceProvider` traits; `SandboxWorkspace` (any `Sandbox`), `LocalWorkspace` (git worktree). Unlike Mastra's local default, a local workspace runs commands through the same `Policy` | `krusta-core` (traits), `krusta-workspace` | 1 (Sandbox) to 6 |
+| Coding Agent (`createCodingAgent`) | Agent with workspace tools, task tracking, retries and an optional goal | `krusta_agent::coding::CodingAgent::builder(model)` adds workspace tools (`read_file`, `write_file`, `list`, `exec`, `diff`, `commit`) each with a `ToolRisk`, plus task tracking and default retry policies. Plain builder output: everything it adds can be done by hand | `krusta-agent` | 6 |
+| AgentController | Sessions around a shared agent runtime with modes, state, approvals, steering, queueing and stop | `krusta_harness::Controller`: sessions keyed by `ThreadId`, `Mode` (for example `plan` read-only vs `build`), approvals through `Approval` + `GateKind::ToolCall`, steering through signals, `cancel` | `krusta-harness` | 4 to 6 |
+| Harness Goals (`AgentGoalConfig`, judge prompt) | Keep working on a thread-scoped objective until done or out of budget | `krusta_harness::Goal { objective, judge: Box<dyn GoalJudge>, budget: Budget }`. In the factory the judge is **not** a model: the `verify` stage's `QualityReport::passes` is the judge for `implement` | `krusta-harness` | 4 to 6 |
+| Signals and signal providers | Events from GitHub, Slack, CI delivered to threads | Forge webhooks become signals that resume or steer a task | `krusta-harness`, `krusta-server` | 6 |
+| Background tasks / durable agents | Long work that survives restarts | Factory task = durable workflow run; stages are steps; checkpoint per stage | `krusta-workflow` | 4 |
+
+### Example (target API, not compiled yet)
+
+```rust
+let factory = Factory::builder()
+    .forge(GithubForge::from_env()?)
+    .workspaces(SandboxWorkspace::new(DaytonaProvider::from_env()?))
+    .store(store.clone())
+    .policy(Policy::default())               // auto-approves `sandboxed`, never `protected`
+    .verifier(QualityVerifier::default())   // cargo xtask quality --json
+    .models(ModelRouter::single(claude))
+    .build()?;
+
+let task = factory
+    .submit(
+        TaskSource::Issue {
+            issue: IssueRef { forge: ForgeKind::Github, repo: "krusta-ai/krusta".parse()?, number: 200 },
+        },
+        Budget::small(),
+    )
+    .await?;
+// The task runs to the `plan` gate and waits. A person approves in Studio, Slack or with
+// `krusta factory approve <approval id>`; the task resumes from its checkpoint.
+```
+
+## What Phase 1 should anticipate
+
+None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
+
+| Phase 1 area | Ask |
+|---|---|
+| Agent and tools | `ToolSpec` gets an additive `risk: ToolRisk` field (Phase 1 can default it and ignore it). The tool loop should have one place where a call is checked before it runs, so `Policy` and approvals plug in there and suspend the run with `RunEvent::Suspended` instead of failing. Enforce a per-run token limit (`max_tokens`) and stop with `budget_exceeded` once the code exists. |
+| Sandbox (Daytona) | Keep `SandboxSpec` additive: Phase 6 adds optional `resources` (cpu, memory, disk), `network` (allowed hosts) and `auto_stop_ms`. `exec` must keep env, cwd and timeout working, because `SandboxWorkspace` runs `git` and the quality command through it. Make sure a sandbox can `git clone` over HTTPS with a token passed by env, not in the URL. |
+| Store and runs | `RunTarget` is `#[non_exhaustive]`; Phase 4 adds `Workflow`, and the factory runs as a workflow. Keep checkpoints opaque JSON so a whole `FactoryTask` fits in one. |
+| Server | Reserve `/v1/factory/...` and `/v1/approvals/{id}` (decide) in the OpenAPI draft; implement `POST /v1/runs/{id}/resume` with a JSON payload in the shape the approval flow will use. Keep SSE generic over the event type (`RunEvent` now, `FactoryEvent` later). |
+| CLI | Reserve the `krusta factory` subcommand name. |
+| Studio | Render unknown event types without failing (they will include factory events) and plan a place for suspended runs waiting for approval. |
+
+## Alternatives considered
+
+- **Let a model review decide when work is done.** Rejected: models agree with plausible
+  code. Tests and the quality command are cheap, deterministic and already written. A
+  model review can only add blocking signals.
+- **Configurable gates for everything, including merge.** Rejected: the factory must not
+  be able to make itself autonomous by editing a config file. The merge gate and the list
+  of protected actions are in code; changing them is an RFC.
+- **One big agent with all tools instead of stages.** Rejected: separate stages give
+  checkpoints, separate budgets, separate models, a human gate at the right place and a
+  trace that is easy to read. Mastra's `createCodingAgent` is one agent; the factory uses
+  it for `implement`, not for the whole pipeline.
+- **Push directly to the default branch behind a check.** Rejected: pull requests give a
+  place for human review, CI and an audit trail for free on every forge.
+- **Put the factory types in `krusta-factory` only.** Rejected for the records, events and
+  `ProtectedAction`: they cross process boundaries (API, Studio, Cloud, Go clients), so
+  they are wire types and live in `krusta-core` (RFC 0001). The engine stays out of core.
+- **Mirror Mastra's local workspace default (commands on the host).** Rejected as the
+  default for the factory: the factory always uses a sandbox. `LocalWorkspace` exists for
+  `krusta dev` and still goes through `Policy`.
+
+## Open questions
+
+- **Default `ToolRisk` for tools that do not declare one.** `external` (safe, more approval
+  prompts) or `sandboxed` (convenient)? Recommendation: `external`, so a forgotten
+  declaration fails safe.
+- **Cost accounting.** `Budget::max_cost_micro_usd` needs a price table per model. Does it
+  live in `ModelInfo` (provider-owned) or in config? Until then only tokens are enforced.
+- **Parallel implementation.** The medium horizon splits a plan across several agents,
+  each in its own worktree, and merges the results. Does that need `Plan::steps` to carry
+  dependencies now, or can it be added later as an optional field? Leaning to later.
+- **Transactions.** Updating a `FactoryTask` and appending a checkpoint should be atomic;
+  this is the same question RFC 0003 leaves open for `ThreadStore` + `RunStore`.
+- **Who can approve.** "A person with write access" is checked against the forge. Does
+  Krusta keep its own RBAC (Cloud, Phase 7) and how do the two combine?
+- **Monorepos.** One task touching several crates is fine; one task touching several
+  repositories is out of scope for now.
