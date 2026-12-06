@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::error::ErrorBody;
 use crate::id::{RunId, ToolCallId, ToolName};
 use crate::message::Message;
-use crate::run::{RunStatus, Usage};
+use crate::run::{AgentVersion, RunStatus, Usage};
 
 /// Something that happened during a run.
 ///
@@ -86,8 +86,47 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ErrorBody>,
     },
+    /// A journal step starts (RFC 0012). The events it produces (deltas, tool events)
+    /// follow, so a client knows which output belongs to which step.
+    StepStarted {
+        /// The step's position in the run's journal. Not the envelope's `seq`, which
+        /// numbers events.
+        step_seq: u64,
+        /// What the step is.
+        kind: StepEventKind,
+    },
+    /// A step is attempted again after its worker stopped. The events of the failed
+    /// attempt were already sent: drop what was shown since the matching
+    /// [`StepStarted`](Self::StepStarted).
+    StepRetracted {
+        /// The step's position in the run's journal.
+        step_seq: u64,
+    },
+    /// The run resumed on another version of its agent.
+    AgentVersionChanged {
+        /// The version that ran before.
+        from: AgentVersion,
+        /// The version that runs now.
+        to: AgentVersion,
+    },
     /// An event type added by a newer version of the protocol. Never sent by this
     /// version; clients skip it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a journal step is, in a [`RunEvent::StepStarted`] event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StepEventKind {
+    /// A model call.
+    ModelCall,
+    /// A tool call.
+    ToolCall,
+    /// A durable wait.
+    Wait,
+    /// A kind added by a newer version.
     #[serde(other)]
     Unknown,
 }
@@ -128,6 +167,9 @@ impl RunEvent {
             Self::Message { .. } => "message",
             Self::Suspended { .. } => "suspended",
             Self::RunFinished { .. } => "run_finished",
+            Self::StepStarted { .. } => "step_started",
+            Self::StepRetracted { .. } => "step_retracted",
+            Self::AgentVersionChanged { .. } => "agent_version_changed",
             Self::Unknown => "unknown",
         }
     }
@@ -184,6 +226,32 @@ mod tests {
     }
 
     #[test]
+    fn step_events_wire_format() {
+        let event = RunEvent::StepStarted {
+            step_seq: 7,
+            kind: StepEventKind::ModelCall,
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            json!({"type": "step_started", "step_seq": 7, "kind": "model_call"})
+        );
+        assert_eq!(serde_json::from_value::<RunEvent>(value).unwrap(), event);
+
+        let newer: RunEvent = serde_json::from_value(
+            json!({"type": "step_started", "step_seq": 1, "kind": "sub_run"}),
+        )
+        .unwrap();
+        assert_eq!(
+            newer,
+            RunEvent::StepStarted {
+                step_seq: 1,
+                kind: StepEventKind::Unknown
+            }
+        );
+    }
+
+    #[test]
     fn unknown_event_types_do_not_fail() {
         let env: EventEnvelope = serde_json::from_value(
             json!({"run_id": "run_1", "seq": 4, "type": "from_the_future", "extra": 1}),
@@ -223,6 +291,15 @@ mod tests {
                 status: RunStatus::Completed,
                 usage: Usage::default(),
                 error: None,
+            },
+            RunEvent::StepStarted {
+                step_seq: 0,
+                kind: StepEventKind::ToolCall,
+            },
+            RunEvent::StepRetracted { step_seq: 0 },
+            RunEvent::AgentVersionChanged {
+                from: AgentVersion::of(&json!({"model": "a"})),
+                to: AgentVersion::of(&json!({"model": "b"})),
             },
             RunEvent::Unknown,
         ];
