@@ -285,7 +285,8 @@ group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails 
 ### Ownership
 
 RFC 0006 ("Ownership") already scopes everything to the caller that created it: runs,
-threads (per resource), their messages and traces belong to `Owner::of(context)`, and other
+threads (per resource), their messages and traces belong to the caller's owner
+(`Caller::owner`, a `Principal`, in the caller's tenant), and other
 callers get `404` or an empty listing. `krusta-laravel` adds nothing to that; it only
 makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
 `"<KIND>:<id>"` user ids). So:
@@ -300,7 +301,7 @@ makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
   visible to no Laravel user).
 - `Krusta::run` and `Krusta::dispatch` go through `RunManager`, which records and checks
   the owner like the `/v1` routes. App code that reads `ServerState::store()` directly
-  checks `Owner::owns` itself (RFC 0006).
+  checks `Caller::owns` itself (RFC 0006).
 
 Tests cover each route and `run` with two users, and two user types with the same id.
 
@@ -562,7 +563,8 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 
 ## Open questions
 
-- `tenant_id` from Laravel (team, organization): a hook on `LaravelAuth`, or apps wrap it
+- The tenant from Laravel (team, organization; `caller.scope` of RFC 0011): a hook on
+  `LaravelAuth`, or apps wrap it
   in their own `Authenticator` (which must override `authenticate_parts`, not only
   `authenticate`).
 - Live events for queued runs before phase 6 (Laravel broadcasting is an option).
