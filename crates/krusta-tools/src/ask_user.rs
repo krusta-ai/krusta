@@ -22,9 +22,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// The arguments come from the model: a client shows them as plain text, never as markup.
 /// They are checked before the run suspends
-/// ([`Tool::check_input`](krusta_core::tool::Tool::check_input)): a malformed question (an empty question or label, a repeated label, `multi_select`
-/// without options, an unknown `selection_mode`) goes back to the model as `invalid_input`
-/// and is never shown to a person.
+/// ([`Tool::check_input`](krusta_core::tool::Tool::check_input)): a malformed question
+/// (an empty question or label, a repeated label, `multi_select` without options, an
+/// unknown `selection_mode`) goes back to the model as `invalid_input` and is never shown
+/// to a person.
 ///
 /// When the tool runs without an answer (approved without an `output`, or called outside
 /// a run), it returns a readable fallback with the question and options, so the model can
