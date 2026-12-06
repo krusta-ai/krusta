@@ -152,8 +152,9 @@ export function KrustaChat({ labels: labelOverrides, className, ...options }: Kr
         <section className="krusta-chat__approval" aria-label={labels.approvalTitle}>
           <p className="krusta-chat__approval-title">{labels.approvalTitle}</p>
           <p className="krusta-chat__approval-reason">{pendingApproval.reason}</p>
-          {pendingApproval.toolCalls.map((call) => (
-            <Fragment key={call.callId}>
+          {pendingApproval.toolCalls.map((call, i) => (
+            // Ids are not guaranteed unique and the list never changes: key by position.
+            <Fragment key={i}>
               <code className="krusta-chat__approval-tool">{call.name}</code>
               <pre className="krusta-chat__arguments">{formatJson(call.arguments)}</pre>
             </Fragment>

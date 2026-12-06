@@ -150,7 +150,8 @@ describe.each(Object.entries(frameworks))("%s KrustaChat", (_name, mountChat) =>
   it("shows every call the run waits on", async () => {
     const calls = [
       { call_id: "c1", name: "refund", arguments: { amount: 10 } },
-      { call_id: "c2", name: "email", arguments: { to: "ana" } },
+      // Ids are not guaranteed unique: a repeated one must not break rendering.
+      { call_id: "c1", name: "email", arguments: { to: "ana" } },
     ];
     const { root, settle } = setup([[env(0, "run_started"), suspended(1, { calls })]]);
     type(root, "refund");

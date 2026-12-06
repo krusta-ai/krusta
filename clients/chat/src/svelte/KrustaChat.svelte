@@ -82,7 +82,7 @@
     <section class="krusta-chat__approval" aria-label={labels.approvalTitle}>
       <p class="krusta-chat__approval-title">{labels.approvalTitle}</p>
       <p class="krusta-chat__approval-reason">{$chat.pendingApproval.reason}</p>
-      {#each $chat.pendingApproval.toolCalls as call (call.callId)}
+      {#each $chat.pendingApproval.toolCalls as call, i (i)}
         <code class="krusta-chat__approval-tool">{call.name}</code>
         <pre class="krusta-chat__arguments">{formatJson(call.arguments)}</pre>
       {/each}

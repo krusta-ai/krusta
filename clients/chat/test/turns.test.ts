@@ -86,3 +86,30 @@ describe("toolCallsFromPayload", () => {
     }
   });
 });
+describe("turnsFromMessages", () => {
+  const msg = (id: string, role: Message["role"], content: Message["content"]): Message =>
+    ({ id, role, content, created_at: 0 }) as Message;
+
+  it("merges assistant messages and tool results into one turn and hides system messages", () => {
+    const turns = turnsFromMessages([
+      msg("s", "system", [{ type: "text", text: "be nice" }]),
+      msg("u1", "user", [{ type: "text", text: "Hi" }]),
+      msg("a1", "assistant", [{ type: "tool_call", call_id: "c1", name: "lookup", arguments: {} }]),
+      msg("t1", "tool", [{ type: "tool_result", call_id: "c1", output: 42, is_error: true }]),
+      msg("a2", "assistant", [{ type: "text", text: "Done" }]),
+    ]);
+    expect(turns).toEqual([
+      { id: "u1", role: "user", text: "Hi" },
+      {
+        id: "a1",
+        role: "assistant",
+        status: "completed",
+        lastSeq: -1,
+        parts: [
+          { type: "tool_call", callId: "c1", name: "lookup", arguments: {}, result: { output: 42, isError: true } },
+          { type: "text", text: "Done" },
+        ],
+      },
+    ]);
+  });
+});
