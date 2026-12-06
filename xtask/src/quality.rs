@@ -147,6 +147,14 @@ const CHECKS: &[Check] = &[
         env: &[],
         requires: None,
     },
+    // No error source is a formatted string (AGENTS.md rule 31).
+    Check {
+        name: "error-sources",
+        program: "cargo",
+        args: Args::Fixed(&["xtask", "error-sources", "--check"]),
+        env: &[],
+        requires: None,
+    },
     Check {
         name: "deny",
         program: "cargo",

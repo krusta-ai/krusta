@@ -3,6 +3,7 @@
 //! - `cargo xtask quality [--json] [--strict]`: every quality gate, one report.
 //! - `cargo xtask metrics [--json]`: coverage, complexity and hotspots (guidance only).
 //! - `cargo xtask schema [--check]`: regenerate (or verify) `spec/schemas/`.
+//! - `cargo xtask error-sources [--check]`: no error source is a formatted string.
 //! - `cargo xtask studio`: build the Studio UI (`ui/`) into `crates/krusta-studio/assets/`.
 //!
 //! The "xtask" pattern keeps automation in Rust, in the repository, with no Makefile or
@@ -15,6 +16,7 @@
     reason = "a command-line tool: printing is its job"
 )]
 
+mod error_sources;
 mod metrics;
 mod quality;
 mod schema;
@@ -30,6 +32,7 @@ commands:
   quality [--json] [--strict]   run every quality gate (--strict: missing tools fail)
   metrics [--json]              coverage, complexity and hotspots; never fails (guidance)
   schema [--check]              regenerate spec/schemas (--check: fail if out of date)
+  error-sources [--check]       fail if an error source is a formatted string (--check: quiet on success)
   studio                        build the Studio UI into crates/krusta-studio/assets (needs pnpm)
 ";
 
@@ -39,6 +42,7 @@ enum Command {
     Quality { json: bool, strict: bool },
     Metrics { json: bool },
     Schema { check: bool },
+    ErrorSources { check: bool },
     Studio,
 }
 
@@ -47,6 +51,7 @@ fn main() -> ExitCode {
         Ok(Command::Quality { json, strict }) => quality::run(json, strict),
         Ok(Command::Metrics { json }) => metrics::run(json),
         Ok(Command::Schema { check }) => schema::run(check),
+        Ok(Command::ErrorSources { check }) => error_sources::run(check),
         Ok(Command::Studio) => studio::run(),
         Err(message) => {
             eprint!("{message}\n\n{USAGE}");
@@ -75,6 +80,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             json: flag("--json"),
         }),
         "schema" => only(&["--check"]).map(|()| Command::Schema {
+            check: flag("--check"),
+        }),
+        "error-sources" => only(&["--check"]).map(|()| Command::ErrorSources {
             check: flag("--check"),
         }),
         "studio" => only(&[]).map(|()| Command::Studio),
@@ -114,6 +122,10 @@ mod tests {
         assert_eq!(
             parse_strs(&["schema", "--check"]),
             Ok(Command::Schema { check: true })
+        );
+        assert_eq!(
+            parse_strs(&["error-sources", "--check"]),
+            Ok(Command::ErrorSources { check: true })
         );
         assert_eq!(parse_strs(&["studio"]), Ok(Command::Studio));
         assert_eq!(

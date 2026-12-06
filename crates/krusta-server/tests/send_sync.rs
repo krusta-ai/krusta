@@ -1,7 +1,12 @@
 //! Compile-time checks: the server handles are `Send + Sync` and the futures of their main
 //! `async fn`s are `Send` (AGENTS.md rules 12 and 35). This file only has to compile.
 
-use krusta_server::{RunManager, Server, ServerBuilder, ServerState};
+use std::sync::Arc;
+
+use krusta_core::api::CreateRunRequest;
+use krusta_core::id::RunId;
+use krusta_core::runner::{AgentRunner, RequestContext};
+use krusta_server::{RunManager, Server, ServerBuilder, ServerState, StoredRunGuard};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -9,6 +14,7 @@ const _: () = {
     assert_send_sync::<Server>();
     assert_send_sync::<ServerState>();
     assert_send_sync::<RunManager>();
+    assert_send_sync::<StoredRunGuard>();
     // A builder is moved, not shared: `Send` is enough (custom routes are `FnOnce + Send`).
     assert_send_type::<ServerBuilder>();
 };
@@ -18,4 +24,18 @@ fn assert_send<T: Send>(_: &T) {}
 #[expect(dead_code, reason = "compile-time check only")]
 fn server_futures_are_send(server: Server) {
     assert_send(&server.serve("127.0.0.1:0"));
+}
+
+#[expect(dead_code, reason = "compile-time check only")]
+fn stored_run_futures_are_send(
+    runs: &Arc<RunManager>,
+    agent: Arc<dyn AgentRunner>,
+    request: CreateRunRequest,
+    caller: RequestContext,
+    run_id: &RunId,
+    guard: StoredRunGuard,
+) {
+    assert_send(&runs.store_pending(&agent, request, caller));
+    assert_send(&runs.start_stored(agent, run_id));
+    assert_send(&guard.wait());
 }

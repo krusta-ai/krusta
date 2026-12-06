@@ -1,0 +1,70 @@
+@import 'tailwindcss';
+
+@source '../js';
+
+@source not '../../src';
+@source not '../../storage';
+@source not '../../target';
+
+@theme {
+    --font-sans:
+        'Instrument Sans', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
+        'Segoe UI Symbol', 'Noto Color Emoji';
+    --font-serif: 'Instrument Serif', ui-serif, Georgia, serif;
+}
+
+/* @krusta/chat ships without styles: these give its classes the app's look. */
+@layer components {
+    .krusta-chat {
+        @apply flex flex-col gap-4;
+    }
+    .krusta-chat__turns {
+        @apply flex flex-col gap-3;
+    }
+    .krusta-chat__turn {
+        @apply max-w-[85%] rounded-lg px-4 py-2 whitespace-pre-wrap;
+    }
+    .krusta-chat__turn[data-role='user'] {
+        @apply self-end bg-[#1b1b18] text-white;
+    }
+    .krusta-chat__turn[data-role='assistant'] {
+        @apply self-start border border-[#19140035] bg-white;
+    }
+    .krusta-chat__error {
+        @apply text-sm text-[#F53003];
+    }
+    .krusta-chat__notice,
+    .krusta-chat__suspended {
+        @apply text-sm text-[#706f6c];
+    }
+    .krusta-chat__approval {
+        @apply flex flex-wrap items-center gap-2 rounded-lg border border-[#f8b803] bg-[#fff8e1] p-4;
+    }
+    .krusta-chat__approval-title {
+        @apply w-full font-medium;
+    }
+    .krusta-chat__approve,
+    .krusta-chat__reject,
+    .krusta-chat__send,
+    .krusta-chat__stop {
+        @apply cursor-pointer rounded-sm px-4 py-2 disabled:cursor-default disabled:opacity-50;
+    }
+    .krusta-chat__approve,
+    .krusta-chat__send {
+        @apply bg-[#1b1b18] text-white;
+    }
+    .krusta-chat__reject,
+    .krusta-chat__stop {
+        @apply border border-[#19140035];
+    }
+    .krusta-chat__composer {
+        @apply flex items-end gap-2;
+    }
+    .krusta-chat__composer textarea {
+        @apply flex-1 rounded-sm border border-[#19140035] px-3 py-2;
+    }
+    .krusta-chat__arguments,
+    .krusta-chat__result {
+        @apply overflow-x-auto text-xs;
+    }
+}

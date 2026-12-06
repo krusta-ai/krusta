@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use krusta_core::runner::RequestContext;
-use krusta_core::{Error, ErrorCode, Result};
+use krusta_core::{Error, Result};
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
@@ -162,7 +162,7 @@ impl Authenticator for SimpleAuth {
             }
         }
         user.map(RequestContext::for_user)
-            .ok_or_else(|| Error::new(ErrorCode::Unauthorized, "missing or invalid API token"))
+            .ok_or_else(|| Error::unauthorized("missing or invalid API token"))
     }
 }
 
@@ -211,6 +211,7 @@ pub(crate) async fn require_auth(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use krusta_core::ErrorCode;
 
     fn headers(value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();

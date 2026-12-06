@@ -3,8 +3,8 @@
 //! Three connectors, all working on Redis 7+ and [Valkey](https://valkey.io):
 //!
 //! - [`RedisCache`]: a [`Cache`](krusta_core::connector::Cache) on `GET` / `SET PX` / `DEL`.
-//! - [`RedisStore`]: a [`Store`](krusta_core::connector::Store) (threads, messages, runs
-//!   and checkpoints), used as the agent memory store.
+//! - [`RedisStore`]: a [`Store`](krusta_core::connector::Store) (threads, messages, runs,
+//!   checkpoints and queued-run records), used as the agent memory store.
 //! - [`RedisQueue`]: an at-least-once [`Queue`](krusta_core::connector::Queue) with leases.
 //!
 //! Each one is built from a URL with `connect` or from an existing

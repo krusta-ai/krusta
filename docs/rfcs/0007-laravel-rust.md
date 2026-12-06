@@ -291,8 +291,10 @@ makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
 `"<KIND>:<id>"` user ids). So:
 
 - Threads and messages: only the user whose run created the thread sees them.
-- Resources: ids are global (RFC 0006, "Taken ids"), so apps use resource ids scoped per
-  user, for example the caller's user id, and generated thread ids.
+- Resources: ids are global (RFC 0006, "Taken ids"), so apps use one resource id per user
+  that other callers cannot guess, for example a random UUID generated once and stored on
+  the user's row. Ids derived from the user id (`user:5`) are predictable, so another
+  caller could claim one first. Apps also use generated thread ids.
 - Runs: owner-checked live and when read back from the store, so queued runs are too.
 - Traces: visible only to a caller that owns every run they name (a trace naming no run is
   visible to no Laravel user).
@@ -327,7 +329,9 @@ impl RunStore for LaravelStore { /* ... */ }
 // `Store` comes from krusta-core's blanket impl.
 ```
 
-- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`. On
+- Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`, and
+  `krusta_queued_runs` (`run_id` primary key and a JSON `body`: one queued-run record per
+  run, with no foreign key to the run, added by a second package migration). On
   PostgreSQL the columns and types match `krusta-postgres` (`JSONB` payloads), so an app can
   switch between the two stores on the same database; the migrations use
   `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and ids are
@@ -470,9 +474,10 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 
 ```rust
 impl RunManager {
-    /// Validates `request` like `start` (owner checks included), resolves or creates the
-    /// thread with `caller` as its owner, stores the queued-run record and then a `pending`
-    /// run owned by `caller`, and returns the run id. Nothing runs yet.
+    /// Validates `request` like `start`, stores the queued-run record, resolves or creates
+    /// the thread with `caller` as its owner (owner checks included), stores a `pending`
+    /// run owned by `caller`, and returns the run id. Nothing runs yet. If a step after the
+    /// record fails, the record is deleted.
     pub async fn store_pending(
         &self,
         agent: &Arc<dyn AgentRunner>,
@@ -499,7 +504,8 @@ impl RunManager {
 pub struct StoredRunGuard { /* run id, manager, abort handle */ }
 
 impl StoredRunGuard {
-    /// Waits for the segment to end and returns the run and its new messages.
+    /// Waits for the segment to end and the run to be stored, and returns the run and its
+    /// new messages; fails with the store's error when the run could not be stored.
     pub async fn wait(self) -> Result<RunResult>;
 }
 ```
