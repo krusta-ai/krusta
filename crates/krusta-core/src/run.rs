@@ -41,6 +41,23 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// The wire name of the status, as in JSON and query strings.
+    ///
+    /// ```
+    /// use krusta_core::run::RunStatus;
+    /// assert_eq!(RunStatus::Suspended.as_str(), "suspended");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Suspended => "suspended",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
     /// Whether the run has finished and can never change again.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
@@ -253,6 +270,23 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn as_str_matches_serde() {
+        for status in [
+            RunStatus::Pending,
+            RunStatus::Running,
+            RunStatus::Suspended,
+            RunStatus::Completed,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+        ] {
+            assert_eq!(
+                serde_json::to_value(status).ok(),
+                Some(serde_json::Value::from(status.as_str()))
+            );
+        }
+    }
+
     use super::*;
 
     const ALL: [RunStatus; 6] = [

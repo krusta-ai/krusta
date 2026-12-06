@@ -37,14 +37,14 @@ mod stream;
 use std::time::Duration;
 
 use krusta_core::api::{
-    AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunResult, TraceDetail,
+    AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunInfo, RunResult, TraceDetail,
     TraceSummary,
 };
 use krusta_core::connector::Thread;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::run::Run;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use reqwest::header::{ACCEPT, HeaderMap};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
@@ -257,6 +257,24 @@ impl Client {
     /// `GET /v1/runs/{run_id}`. `None` when the server does not know the run.
     pub async fn get_run(&self, run_id: &RunId) -> Result<Option<Run>> {
         optional(send(self.request(Method::GET, &format!("/v1/runs/{run_id}"))).await).await
+    }
+
+    /// `GET /v1/runs`: the runs the server keeps in memory, newest first, optionally of one
+    /// status and one agent. Suspended runs carry their [`RunInfo::suspension`].
+    pub async fn list_runs(
+        &self,
+        status: Option<RunStatus>,
+        agent_id: Option<&AgentId>,
+        page: &PageRequest,
+    ) -> Result<Page<RunInfo>> {
+        let mut query = page_query(page);
+        if let Some(status) = status {
+            query.push(("status", status.as_str().to_owned()));
+        }
+        if let Some(agent) = agent_id {
+            query.push(("agent_id", agent.to_string()));
+        }
+        json(send(self.request(Method::GET, "/v1/runs").query(&query)).await?).await
     }
 
     /// `GET /v1/runs/{run_id}/events`: the events of a run after `after` (a `seq`), or from

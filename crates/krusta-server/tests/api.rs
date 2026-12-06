@@ -12,7 +12,7 @@ use axum::routing::get;
 use axum::{Router, extract::State};
 use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
-use krusta_core::api::{AgentInfo, RunResult};
+use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::message::Message;
@@ -499,6 +499,108 @@ async fn suspended_runs_resume_with_the_next_seq() {
             .collect::<Vec<_>>(),
         vec![(2, "text_delta"), (3, "run_finished")]
     );
+}
+
+async fn list_runs(router: &Router, query: &str) -> Page<RunInfo> {
+    let res = send(
+        router,
+        request(Method::GET, &format!("/v1/runs{query}"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    serde_json::from_value(json_body(res).await).unwrap()
+}
+
+/// Starts one run per agent, in order, with distinct creation times.
+async fn start_runs(router: &Router, agents: &[&str]) -> Vec<RunId> {
+    let mut ids = Vec::new();
+    for agent in agents {
+        let res = send(
+            router,
+            request(
+                Method::POST,
+                &format!("/v1/agents/{agent}/runs"),
+                Some(run_body("Oi")),
+            ),
+        )
+        .await;
+        let result: RunResult = serde_json::from_value(json_body(res).await).unwrap();
+        ids.push(result.run.id);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ids
+}
+
+#[tokio::test]
+async fn runs_are_listed_with_their_suspension() {
+    let mut support = FakeAgent::new(
+        "support",
+        vec![
+            RunEvent::RunStarted,
+            RunEvent::Suspended {
+                reason: "approve tool".into(),
+                payload: json!({"call_id": "c1"}),
+            },
+        ],
+    );
+    support.resume_script = vec![finished()];
+    let hello = FakeAgent::new("hello", vec![RunEvent::RunStarted, finished()]);
+    let router = server(vec![Arc::new(support), Arc::new(hello)]);
+    let ids = start_runs(&router, &["hello", "support", "hello"]).await;
+
+    let all = list_runs(&router, "").await;
+    let listed: Vec<_> = all.items.iter().map(|info| info.run.id.clone()).collect();
+    assert_eq!(listed, ids.iter().rev().cloned().collect::<Vec<_>>());
+    assert!(all.next_cursor.is_none());
+
+    let waiting = list_runs(&router, "?status=suspended").await;
+    assert_eq!(waiting.items.len(), 1);
+    let info = &waiting.items[0];
+    assert_eq!(info.run.id, ids[1]);
+    let suspension = info.suspension.as_ref().unwrap();
+    assert_eq!(suspension.reason, "approve tool");
+    assert_eq!(suspension.payload, json!({"call_id": "c1"}));
+
+    let first = list_runs(&router, "?agent_id=hello&limit=1").await;
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].run.id, ids[2]);
+    assert!(first.items[0].suspension.is_none());
+    let cursor = first.next_cursor.unwrap();
+    let second = list_runs(&router, &format!("?agent_id=hello&limit=1&cursor={cursor}")).await;
+    assert_eq!(second.items[0].run.id, ids[0]);
+    assert!(second.next_cursor.is_none());
+
+    for bad in ["?status=sleeping", "?cursor=x", "?limit=0", "?agent_id=.."] {
+        let res = send(
+            &router,
+            request(Method::GET, &format!("/v1/runs{bad}"), None),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            &format!("/v1/runs/{}/resume", ids[1]),
+            Some(json!({"payload": {"approved": true}})),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    sse_body(
+        send(
+            &router,
+            request(Method::GET, &format!("/v1/runs/{}/events", ids[1]), None),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(list_runs(&router, "?status=suspended").await.items.len(), 0);
+    let done = list_runs(&router, "?status=completed&agent_id=support").await;
+    assert_eq!(done.items.len(), 1);
+    assert!(done.items[0].suspension.is_none());
 }
 
 #[tokio::test]

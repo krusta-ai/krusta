@@ -431,7 +431,23 @@ async fn threads_messages_and_traces() {
     let mut req = request("Oi");
     req.thread_id = Some(thread.clone());
     req.resource_id = Some(resource.clone());
-    client.create_run(&agent("hello"), &req).await.unwrap();
+    let created = client.create_run(&agent("hello"), &req).await.unwrap();
+
+    let runs = client
+        .list_runs(
+            Some(RunStatus::Completed),
+            Some(&agent("hello")),
+            &PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs.items[0].run.id, created.run.id);
+    assert!(runs.items[0].suspension.is_none());
+    let none = client
+        .list_runs(Some(RunStatus::Suspended), None, &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(none.items.len(), 0);
 
     let page = client
         .list_threads(&resource, &PageRequest::default())

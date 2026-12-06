@@ -266,6 +266,9 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
   it("runs: suspend, resume", async () => {
     const result = await krusta.createRun("echo", input("suspend"));
     expect(result.run.status).toBe("suspended");
+    const waiting = await krusta.listRuns({ status: "suspended", agentId: "echo", limit: 100 });
+    const listed = waiting.items.find((info) => info.run.id === result.run.id);
+    expect(listed?.suspension?.reason).toBeTruthy();
     const resumed = await krusta.raw.POST("/v1/runs/{run_id}/resume", {
       params: { path: { run_id: result.run.id } },
       body: { payload: { approved: true } },
@@ -332,6 +335,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => anonymous.deleteThread(threadId),
       () => anonymous.listMessages(threadId),
       () => anonymous.listTraces(),
+      () => anonymous.listRuns(),
       () => anonymous.getTrace("0".repeat(32)),
     ];
     for (const call of calls) await rejects(call(), 401, "unauthorized");

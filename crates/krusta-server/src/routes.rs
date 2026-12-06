@@ -15,6 +15,7 @@ use krusta_core::api::{AgentInfo, CreateRunRequest, HealthResponse, ResumeRunReq
 use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::RunStatus;
 use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -74,6 +75,7 @@ pub(crate) fn protected() -> Router<ServerState> {
     Router::new()
         .route("/agents", get(list_agents))
         .route("/agents/{agent_id}/runs", post(create_run))
+        .route("/runs", get(list_runs))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(stream_events))
         .route("/runs/{run_id}/resume", post(resume_run))
@@ -240,6 +242,25 @@ struct ListThreadsQuery {
     #[serde(default = "default_limit")]
     limit: u32,
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    status: Option<RunStatus>,
+    agent_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+async fn list_runs(
+    State(state): State<ServerState>,
+    ApiQuery(query): ApiQuery<RunsQuery>,
+) -> ApiResult<Response> {
+    let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
+    let page = page(query.limit, query.cursor)?;
+    let runs = state.runs().list(query.status, agent.as_ref(), &page)?;
+    Ok(Json(runs).into_response())
 }
 
 #[derive(Deserialize)]

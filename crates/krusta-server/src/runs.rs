@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::api::{CreateRunRequest, RunResult};
+use krusta_core::api::{CreateRunRequest, RunInfo, RunResult, Suspension};
 use krusta_core::connector::{Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use serde_json::Value;
@@ -98,6 +99,8 @@ struct EntryState {
     messages: VecDeque<Message>,
     /// A resume is calling the agent; a second resume is refused.
     resuming: bool,
+    /// Why the run is suspended; `Some` exactly while it is.
+    suspension: Option<Suspension>,
     /// A cancel was requested; it wins over a later suspend or resume.
     cancel_requested: bool,
     /// Where the run's usage comes from.
@@ -170,9 +173,16 @@ impl EntryState {
             }
             Outcome::Suspended { reason, payload } => {
                 log_transition(&id, self.run.transition(RunStatus::Suspended));
+                self.suspension = Some(Suspension {
+                    reason: reason.clone(),
+                    payload: payload.clone(),
+                });
                 RunEvent::Suspended { reason, payload }
             }
         };
+        if self.run.status() != RunStatus::Suspended {
+            self.suspension = None;
+        }
         self.append(event, max);
         self.segment_closed = true;
         if self.run.status().is_terminal() {
@@ -337,6 +347,7 @@ impl RunManager {
                 messages: VecDeque::new(),
                 resuming: false,
                 cancel_requested: false,
+                suspension: None,
                 usage_source: UsageSource::RunFinished,
             }),
             version: watch::Sender::new(0),
@@ -479,6 +490,7 @@ impl RunManager {
                 Ok(stream) => match state.run.transition(RunStatus::Running) {
                     Ok(()) => {
                         state.segment_closed = false;
+                        state.suspension = None;
                         Ok((stream, state.run.clone()))
                     }
                     Err(err) => Err(err),
@@ -542,6 +554,53 @@ impl RunManager {
         self.persist(&entry).await;
         let run = entry.lock().run.clone();
         Ok(run)
+    }
+
+    /// Runs whose logs this server keeps (live, suspended, and finished within the
+    /// retention), newest first, optionally filtered by status and agent.
+    ///
+    /// The cursor is an opaque position in that list.
+    pub fn list(
+        &self,
+        status: Option<RunStatus>,
+        agent: Option<&AgentId>,
+        page: &PageRequest,
+    ) -> Result<Page<RunInfo>> {
+        let offset = match &page.cursor {
+            Some(cursor) => cursor
+                .parse::<usize>()
+                .map_err(|_| Error::invalid_input("invalid cursor"))?,
+            None => 0,
+        };
+        let entries: Vec<Arc<Entry>> = self.runs().values().cloned().collect();
+        let mut all: Vec<RunInfo> = entries
+            .iter()
+            .map(|entry| {
+                let state = entry.lock();
+                RunInfo {
+                    run: state.run.clone(),
+                    suspension: state.suspension.clone(),
+                }
+            })
+            .filter(|info| status.is_none_or(|s| info.run.status() == s))
+            .filter(|info| {
+                agent.is_none_or(|a| match &info.run.target {
+                    RunTarget::Agent { agent_id } => agent_id == a,
+                    _ => false,
+                })
+            })
+            .collect();
+        all.sort_by(|a, b| {
+            b.run
+                .created_at
+                .cmp(&a.run.created_at)
+                .then_with(|| b.run.id.cmp(&a.run.id))
+        });
+        let limit = page.effective_limit();
+        let items: Vec<RunInfo> = all.iter().skip(offset).take(limit).cloned().collect();
+        let end = offset.saturating_add(items.len());
+        let next_cursor = (end < all.len()).then(|| end.to_string());
+        Ok(Page { items, next_cursor })
     }
 
     /// The latest state of a run: from memory when live, otherwise from the store.

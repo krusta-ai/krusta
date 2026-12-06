@@ -76,6 +76,31 @@ paths:
               schema: { $ref: "../schemas/EventEnvelope.schema.json" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/runs:
+    get:
+      operationId: listRuns
+      description: >
+        Runs this server keeps in memory (running, suspended, and recently finished),
+        newest first. Suspended runs carry the reason and payload they wait on, so a
+        client can show pending approvals.
+      parameters:
+        - { name: status, in: query, schema: { $ref: "../schemas/RunStatus.schema.json" } }
+        - { name: agent_id, in: query, schema: { $ref: "#/components/schemas/Id" } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Runs, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/RunInfo.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/runs/{run_id}:
     parameters:
       - { $ref: "#/components/parameters/RunId" }

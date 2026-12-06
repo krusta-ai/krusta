@@ -28,7 +28,9 @@ import type {
   Page,
   ResumeRunRequest,
   Run,
+  RunInfo,
   RunResult,
+  RunStatus,
   Thread,
   TraceDetail,
   TraceSummary,
@@ -93,6 +95,11 @@ export interface KrustaClient {
   streamRun(agentId: string, request: CreateRunRequest, options?: StreamOptions): AsyncIterable<EventEnvelope>;
   /** `GET /v1/runs/{run_id}`. */
   getRun(runId: string, options?: RequestOptions): Promise<Run>;
+  /**
+   * `GET /v1/runs`: runs the server keeps in memory, newest first. Suspended runs carry
+   * their `suspension` (reason and payload), e.g. for an approvals screen.
+   */
+  listRuns(options?: PageOptions & { status?: RunStatus; agentId?: string }): Promise<Page<RunInfo>>;
   /** `GET /v1/runs/{run_id}/events`: (re)attaches to a run's event stream. */
   streamRunEvents(runId: string, options?: StreamRunEventsOptions): AsyncIterable<EventEnvelope>;
   /** `POST /v1/runs/{run_id}/resume`. Follow progress with {@link streamRunEvents}. */
@@ -266,6 +273,15 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
       return unwrap(
         await client.GET("/v1/threads/{thread_id}/messages", {
           params: { path: { thread_id: safeId(threadId) }, query: { limit, cursor } },
+          signal,
+        }),
+      );
+    },
+
+    async listRuns({ signal, limit, cursor, status, agentId } = {}) {
+      return unwrap(
+        await client.GET("/v1/runs", {
+          params: { query: { status, agent_id: agentId, limit, cursor } },
           signal,
         }),
       );

@@ -79,7 +79,8 @@ panics, the `RunManager` appends `RunFinished { status: failed, error: internal 
 Request and response bodies are wire types in `krusta-core` (AGENTS.md rule 17), exported
 to `spec/schemas/` and referenced by the OpenAPI document instead of inline schemas:
 `HealthResponse`, `AgentInfo`, `InputMessage`, `CreateRunRequest`, `RunResult`,
-`ResumeRunRequest`, `TraceSummary`, `TraceDetail`. Lists use the existing `Page<T>` shape.
+`ResumeRunRequest`, `RunInfo`, `Suspension`, `TraceSummary`, `TraceDetail`. Lists use the
+existing `Page<T>` shape.
 
 ### Public API of `krusta-server`
 
@@ -165,6 +166,11 @@ Tokio task, so a client that disconnects mid-request never leaves a run half-sta
 Unknown paths under `/v1` answer `404` without authentication; this reveals only which
 routes exist, which the public spec already does. The log is per process: multi-instance
 resume (Redis Streams) is phase 6 (#122).
+
+`GET /v1/runs?status=&agent_id=&limit=&cursor=` lists the runs this process keeps in memory
+(running, suspended, and finished within `retain_finished_for`), newest first, as
+`Page<RunInfo>`. `RunInfo { run, suspension? }` carries the `reason` and `payload` of a
+suspended run, so a client can show pending approvals without replaying each event log.
 
 ### Authentication and middleware (issue #34)
 
@@ -271,7 +277,8 @@ PR that adds it (AGENTS.md rule 5):
 
 - Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
   instances: phase 6 with the `PubSub` trait.
-- Listing runs (`GET /v1/runs`) needs a `RunStore::list_runs`; added when the Studio needs it.
+- `GET /v1/runs` lists only the runs in memory. Listing older runs from storage needs a
+  `RunStore::list_runs`; added when a client needs history.
 - Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004
   (agent runtime, in progress). RFC 0005 (CLI) is also in progress.
 - `trace_id` is a `String` with a schema pattern, like `SpanRecord.trace_id`; a `TraceId`
