@@ -1,0 +1,64 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/UncertainEffectResolution.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A person's answer about a `non_idempotent` tool call whose worker stopped before it\nrecorded an outcome ([`RunPause::UncertainEffect`](crate::run::RunPause)): did the\neffect happen? Needs the same permission as approving a tool call, and is written to\nthe audit log.\n\n```\nuse krusta_core::tool::UncertainEffectResolution;\nuse serde_json::json;\n\nlet answer: UncertainEffectResolution =\n    serde_json::from_value(json!({\"type\": \"happened\", \"output\": {\"refund_id\": \"r_1\"}}))?;\nassert!(matches!(answer, UncertainEffectResolution::Happened { .. }));\n# Ok::<(), serde_json::Error>(())\n```",
+  "oneOf": [
+    {
+      "description": "It happened: the call is recorded as completed with this output, which the model\nsees.",
+      "properties": {
+        "output": {
+          "description": "The call's result, as the tool would have returned it."
+        },
+        "type": {
+          "const": "happened",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "output"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "It did not happen: the call runs again with the same effect key.",
+      "properties": {
+        "type": {
+          "const": "not_happened",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Fail the run with `tool`.",
+      "properties": {
+        "type": {
+          "const": "fail_run",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An answer added by a newer version. Rejected with `invalid_input`.",
+      "properties": {
+        "type": {
+          "const": "unknown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "UncertainEffectResolution"
+}
