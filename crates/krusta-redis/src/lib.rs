@@ -31,12 +31,36 @@
 //!     cache.set("greeting", b"hello".to_vec(), Some(Duration::from_secs(60))).await?;
 //!
 //!     let store = RedisStore::new(manager).with_prefix("my_app:");
+//!     store.migrate().await?;
 //!     let thread = Thread::new(ResourceId::try_from("user_1")?);
 //!     store.create_thread(&thread).await?;
 //!     assert_eq!(store.get_thread(&thread.tenant_id, &thread.id).await?, Some(thread));
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Migrations
+//!
+//! [`RedisStore`] keys every record by tenant (RFC 0011): `<prefix>t/<tenant>/thread:<id>`
+//! and so on (see [`RedisStore`] for the full layout). [`RedisStore::migrate`] brings the
+//! keys of earlier releases to this layout and records the version in
+//! `<prefix>store_version`; [`RedisStore::connect`] runs it, a store built with
+//! [`RedisStore::new`] calls it itself. Version 1 moves the records of earlier releases
+//! (`<prefix>thread:<id>`, ...) to the tenant recorded in their owner (or a queued run's
+//! context), or `default`, and rewrites those owners and contexts in the current shape:
+//! an owner `{"user_id", "tenant_id"}` becomes a `Principal`, a context with `user_id` and
+//! `tenant_id` gets a `caller`. Messages, the thread index and checkpoints follow their
+//! thread and run. A value that is not JSON moves to `default` as it is, and reading it
+//! fails with `backend` as before.
+//!
+//! The migration first reads every earlier record and checks the tenant it moves to: an
+//! earlier tenant that is not a valid [`TenantId`](krusta_core::id::TenantId) fails it with
+//! `backend` before anything moved, naming the key, for the operator to fix and migrate
+//! again. Then each record moves in one Lua script, only if it is still at its earlier key
+//! with the value just read, so running the migration twice, or from several processes at
+//! once, moves each record once. Stop processes running an earlier release first: they
+//! write keys without a tenant. `RedisCache` and `RedisQueue` keep their layout; tenants
+//! reach them through `TenantCache` and `TenantQueue` (`tenant/name`).
 //!
 //! # Deployment notes
 //!
@@ -48,6 +72,7 @@
 //!   with `appendfsync everysec` or stricter when Redis holds runs and checkpoints.
 
 mod cache;
+mod migrate;
 mod queue;
 mod store;
 
