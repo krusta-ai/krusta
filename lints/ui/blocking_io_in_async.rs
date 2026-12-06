@@ -60,6 +60,19 @@ async fn in_spawn_blocking(path: &Path) -> std::io::Result<String> {
     task::spawn_blocking(move || std::fs::read_to_string(path))
 }
 
+async fn in_spawn_blocking_block(path: &Path) -> std::io::Result<String> {
+    task::spawn_blocking({
+        let path = path.to_path_buf();
+        move || std::fs::read_to_string(path)
+    })
+}
+
+// Known limit: a closure stored before it is passed is flagged. Write it inline instead.
+async fn stored_then_passed(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    let job = move || std::fs::read(path);
+    task::spawn_blocking(job)
+}
+
 async fn in_thread(path: PathBuf) {
     let _ = std::thread::spawn(move || std::fs::read(path));
 }
@@ -68,10 +81,9 @@ fn sync_fn(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-async fn not_blocking(path: &Path, addr: std::net::SocketAddr) -> bool {
+async fn not_blocking(path: &Path, addr: std::net::SocketAddr, meta: std::fs::Metadata) -> bool {
     let _options = std::fs::File::options();
-    let _ = std::fs::Permissions::readonly;
-    path.extension().is_some() && addr.port() > 0
+    path.extension().is_some() && addr.port() > 0 && meta.permissions().readonly()
 }
 
 fn main() {
@@ -85,9 +97,11 @@ fn main() {
         async_closure(),
         FileStore.load(),
         in_spawn_blocking(Path::new("a")),
+        in_spawn_blocking_block(Path::new("a")),
+        stored_then_passed(PathBuf::new()),
         in_thread(PathBuf::new()),
         sync_fn(Path::new("a")),
-        not_blocking(Path::new("a"), addr),
     );
+    let _ = not_blocking;
     let _ = method_calls;
 }

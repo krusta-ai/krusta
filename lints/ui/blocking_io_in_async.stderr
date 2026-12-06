@@ -79,5 +79,13 @@ LL |         std::fs::read("store")
    |
    = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
 
-warning: 10 warnings emitted
+warning: `std::fs::read` blocks the async runtime
+  --> $DIR/blocking_io_in_async.rs:72:23
+   |
+LL |     let job = move || std::fs::read(path);
+   |                       ^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
+
+warning: 11 warnings emitted
 

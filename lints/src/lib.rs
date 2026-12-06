@@ -44,9 +44,9 @@ declare_lint! {
     /// Flags calls to blocking standard-library I/O (`std::fs` functions and `File`,
     /// `std::thread::sleep`, `std::net` connects, binds, accepts, sends, receives and DNS
     /// lookups) whose code runs on the async task: inside an `async fn` or an `async` block,
-    /// including closures called there (`paths.iter().map(|p| std::fs::read(p))`). A
-    /// closure handed to a blocking-work API (`spawn_blocking`, `block_in_place`,
-    /// `std::thread::spawn`) runs off the task and is not flagged.
+    /// including closures defined there (`paths.iter().map(|p| std::fs::read(p))`). A
+    /// closure passed straight to a blocking-work API (`spawn_blocking`, `block_in_place`,
+    /// `std::thread::spawn`, also through a block) runs off the task and is not flagged.
     ///
     /// ### Why is this bad?
     ///
@@ -56,8 +56,14 @@ declare_lint! {
     /// ### Known problems
     ///
     /// It sees direct calls only: blocking I/O behind a helper function or a function
-    /// pointer, a trait method such as `std::io::Read::read` on a file, a `Drop`, or
-    /// `std::process` calls are not found.
+    /// pointer, a trait method such as `std::io::Read::read` on a file, a `Drop`,
+    /// `std::process` calls and platform extensions (`std::os::unix::fs`) are not found.
+    ///
+    /// Any closure defined in async code counts as running there, unless it is passed
+    /// straight to `spawn_blocking`, `block_in_place` or `std::thread::spawn`. A closure
+    /// first stored in a variable, kept as a callback for sync code, or given to another
+    /// pool (`rayon::spawn`) is flagged: write it inline in the `spawn_blocking` call, or
+    /// add an exception.
     ///
     /// ### Exceptions
     ///
@@ -168,7 +174,18 @@ fn runs_on_async_task(cx: &LateContext<'_>, mut owner: LocalDefId) -> bool {
         }
         let closure = cx.tcx.local_def_id_to_hir_id(owner);
         let outer = cx.tcx.hir_enclosing_body_owner(closure);
-        if let Node::Expr(call) = cx.tcx.parent_hir_node(closure)
+        // `spawn_blocking({ let p = p.clone(); move || .. })`: step out of blocks whose
+        // value is the closure to reach the call it is passed to.
+        let mut argument = closure;
+        let mut parent = cx.tcx.parent_hir_node(argument);
+        while let Node::Block(block) = parent
+            && block.expr.is_some_and(|tail| tail.hir_id == argument)
+            && let Node::Expr(block_expr) = cx.tcx.parent_hir_node(block.hir_id)
+        {
+            argument = block_expr.hir_id;
+            parent = cx.tcx.parent_hir_node(argument);
+        }
+        if let Node::Expr(call) = parent
             && let Some(callee) = called_fn(cx.tcx.typeck(outer), call)
             && is_offloader(&cx.tcx.def_path_str(callee))
         {

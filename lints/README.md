@@ -5,7 +5,7 @@ rules from [`AGENTS.md`](../AGENTS.md) that clippy cannot:
 
 | Lint | Rule | Flags |
 | --- | --- | --- |
-| `blocking_io_in_async` | 13 | `std::fs` functions and `File`, `std::thread::sleep` and blocking `std::net` calls that run on the async task: in an `async fn`, `async` block or closure, or a plain closure called there. A closure handed to `spawn_blocking`, `block_in_place` or `std::thread::spawn` is not flagged. |
+| `blocking_io_in_async` | 13 | `std::fs` functions and `File`, `std::thread::sleep` and blocking `std::net` calls that run on the async task: in an `async fn`, `async` block or closure, or a plain closure defined there. A closure passed straight to `spawn_blocking`, `block_in_place` or `std::thread::spawn` is not flagged; one stored in a variable first is (write it inline). |
 | `public_type_not_send_sync` | 12 | An exported struct, enum or union without type parameters that is not `Send + Sync`. A type named `...Builder` only needs `Send`. |
 
 `cargo xtask quality` runs them as the `lints` check, on library and binary code (tests may

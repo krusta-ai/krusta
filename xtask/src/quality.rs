@@ -485,6 +485,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_hints_name_every_tool_a_check_needs() {
+        assert_eq!(
+            install_hint("cargo-dylint"),
+            "cargo install cargo-dylint dylint-link --locked"
+        );
+        assert_eq!(
+            install_hint("cargo-deny"),
+            "cargo install cargo-deny --locked"
+        );
+    }
+
+    #[test]
     fn detects_installed_tools_and_cargo_subcommands() {
         assert!(is_installed("cargo"));
         // Ships with the toolchain, as `cargo-fmt` and as `cargo fmt`.
