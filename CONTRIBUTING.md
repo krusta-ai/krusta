@@ -88,8 +88,8 @@ when their pull request merges.
 
    It runs fmt, clippy, tests and doctests, rustdoc, schema drift, cargo-deny,
    cargo-machete, each Cargo feature on its own (cargo-hack) and, after the first release,
-   cargo-semver-checks against the latest `vX.Y.Z` tag. CI runs the same command with `--strict`, plus MSRV, templates, backend
-   conformance and the TypeScript client.
+   cargo-semver-checks against the latest `vX.Y.Z` tag. CI runs the same command with
+   `--strict`, plus MSRV, templates, backend conformance and the TypeScript client.
 6. **Wire types**: if you changed one, run `cargo xtask schema` and commit `spec/schemas/`.
    Never edit `spec/schemas/` by hand.
 7. **Labels**: the pull request carries the same `type:*` and `crate:*` labels as its issue,

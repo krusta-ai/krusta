@@ -59,7 +59,12 @@ enum Args {
     Fixed(&'static [&'static str]),
     /// Arguments that depend on the repository. An error (such as `git` failing) fails the
     /// check.
-    Computed(fn(&Path) -> Result<Plan, String>),
+    Computed {
+        /// The command as the report shows it when the check does not run, for example
+        /// `cargo semver-checks`.
+        label: &'static str,
+        plan: fn(&Path) -> Result<Plan, String>,
+    },
 }
 
 /// What a check with computed arguments does.
@@ -158,8 +163,9 @@ const CHECKS: &[Check] = &[
     },
     // Every feature of every crate compiles on its own (plus no features and all features).
     // `--no-dev-deps` keeps dev-dependencies from enabling features the crate forgot to
-    // declare (cargo-hack removes them from the manifests while it runs and restores them). A full `--feature-powerset` is not cheap: `krusta` has 15 features (120 pairs
-    // at depth 2), and `krusta-core`'s two features give nothing beyond each feature alone and
+    // declare (cargo-hack removes them from the manifests while it runs and restores them).
+    // A full `--feature-powerset` is not cheap: `krusta` has 15 features (120 pairs at
+    // depth 2), and `krusta-core`'s two features give nothing beyond each feature alone and
     // `--all-features`.
     Check {
         name: "features",
@@ -180,7 +186,10 @@ const CHECKS: &[Check] = &[
     Check {
         name: "semver",
         program: "cargo",
-        args: Args::Computed(semver_args),
+        args: Args::Computed {
+            label: "cargo semver-checks",
+            plan: semver_args,
+        },
         env: &[],
         requires: Some("cargo-semver-checks"),
     },
@@ -191,7 +200,16 @@ const CHECKS: &[Check] = &[
 /// such tag yet. CI checks out the full history so the tags are there.
 fn semver_args(root: &Path) -> Result<Plan, String> {
     let output = Command::new("git")
-        .args(["tag", "--list", "v[0-9]*", "--sort=-v:refname"])
+        // `--merged HEAD`: only releases this tree descends from, so a branch cut before the
+        // newest release is not compared with items it never had.
+        .args([
+            "tag",
+            "--list",
+            "v[0-9]*",
+            "--merged",
+            "HEAD",
+            "--sort=-v:refname",
+        ])
         .current_dir(root)
         .output()
         .map_err(|err| format!("could not run `git tag`: {err}"))?;
@@ -271,11 +289,12 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
         Args::Fixed(args) => Ok(Plan::Run(
             args.iter().map(|arg| (*arg).to_owned()).collect(),
         )),
-        Args::Computed(compute) => compute(root),
+        Args::Computed { plan, .. } => plan(root),
     };
-    let command = match &plan {
-        Ok(Plan::Run(args)) => format!("{} {}", check.program, args.join(" ")),
-        _ => check.program.to_owned(),
+    let command = match (&plan, &check.args) {
+        (Ok(Plan::Run(args)), _) => format!("{} {}", check.program, args.join(" ")),
+        (_, Args::Computed { label, .. }) => (*label).to_owned(),
+        (_, Args::Fixed(_)) => check.program.to_owned(),
     };
     let result = |status, output: String| CheckResult {
         name: check.name,
@@ -286,6 +305,11 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
         output,
     };
 
+    // A check that does not apply yet is skipped before its tool is looked for, so that
+    // `--strict` does not fail on a tool nothing would run.
+    if let Ok(Plan::NotYet(reason)) = plan {
+        return result(Status::Skipped, reason);
+    }
     if let Some(tool) = check.requires.filter(|tool| !is_installed(tool)) {
         let message = format!("{tool} is not installed: {}", install_hint(tool));
         return result(
@@ -386,6 +410,46 @@ mod tests {
         // Ships with the toolchain, as `cargo-fmt` and as `cargo fmt`.
         assert!(is_installed("cargo-fmt"));
         assert!(!is_installed("cargo-krusta-does-not-exist"));
+    }
+
+    fn computed(plan: fn(&Path) -> Result<Plan, String>) -> Check {
+        Check {
+            name: "computed",
+            program: "cargo",
+            args: Args::Computed {
+                label: "cargo computed",
+                plan,
+            },
+            env: &[],
+            requires: Some("cargo-krusta-does-not-exist"),
+        }
+    }
+
+    #[test]
+    fn not_yet_skips_with_its_reason_even_strict_and_without_the_tool() {
+        let check = computed(|_| Ok(Plan::NotYet("no release yet".to_owned())));
+        let result = run_check(&check, Path::new("."), true);
+        assert!(result.status == Status::Skipped);
+        assert_eq!(result.output, "no release yet");
+        assert_eq!(result.command, "cargo computed");
+    }
+
+    #[test]
+    fn a_plan_error_fails_the_check() {
+        let check = Check {
+            requires: None,
+            ..computed(|_| Err("git failed".to_owned()))
+        };
+        let result = run_check(&check, Path::new("."), false);
+        assert!(result.status == Status::Fail);
+        assert_eq!(result.output, "git failed");
+    }
+
+    #[test]
+    fn a_missing_tool_fails_a_runnable_check_only_when_strict() {
+        let check = computed(|_| Ok(Plan::Run(vec!["computed".to_owned()])));
+        assert!(run_check(&check, Path::new("."), true).status == Status::Fail);
+        assert!(run_check(&check, Path::new("."), false).status == Status::Skipped);
     }
 
     #[test]
