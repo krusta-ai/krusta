@@ -63,7 +63,8 @@ impl Thread {
 /// For backends whose tables have no tenant column yet (RFC 0011, order of work, step
 /// 4): `unsupported` for a write in any tenant but `default`, so a record is never stored
 /// without its tenant and read back in another one. Such a backend answers reads in
-/// another tenant as empty ([`TenantId::is_local`]): nothing can have been written there.
+/// another tenant as empty, or `not_found` where a missing container is an error (a
+/// vector index) ([`TenantId::is_local`]): nothing can have been written there.
 ///
 /// ```
 /// use krusta_core::connector::ensure_local_tenant;

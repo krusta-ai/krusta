@@ -637,8 +637,8 @@ Order of PRs, each small and with a test that fails without it:
    server (step 5). `VectorStore` and `BlobStore` follow the same way (Postgres vectors,
    Cloudflare Vectorize and R2 keep `default` only until step 4), then the resource
    methods and the `Cache`/`Queue` prefixes.
-4. One PR per backend (SQLite, Postgres, Redis, Cloudflare D1, Laravel) with its
-   migration. Existing rows go to the tenant recorded in their owner, or `default`.
+4. One PR per backend (SQLite, Postgres and pgvector, Redis, Cloudflare D1, Vectorize
+   and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their owner, or `default`.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
    resources, per-tenant limits.
 6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.

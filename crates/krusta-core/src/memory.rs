@@ -677,6 +677,27 @@ impl Queue for MemoryQueue {
 mod tests {
     use super::*;
 
+    /// Tenants sort as one block each, so a listing never leaves its tenant: not with an
+    /// empty prefix, and not for a tenant whose id is a prefix of another (`a`, `ab`).
+    #[tokio::test]
+    async fn blob_listing_stays_in_its_tenant() {
+        let store = MemoryBlobStore::new();
+        let a = TenantId::try_from("a").unwrap();
+        let ab = TenantId::try_from("ab").unwrap();
+        for (tenant, key) in [(&a, "x"), (&ab, "x"), (&ab, "y"), (&a, "z")] {
+            store.put(tenant, key, Vec::new(), None).await.unwrap();
+        }
+        let keys = |page: Page<BlobMeta>| -> Vec<String> {
+            page.items.into_iter().map(|meta| meta.key).collect()
+        };
+        let all = PageRequest::first(10);
+        assert_eq!(keys(store.list(&a, "", &all).await.unwrap()), ["x", "z"]);
+        assert_eq!(keys(store.list(&ab, "", &all).await.unwrap()), ["x", "y"]);
+        assert_eq!(keys(store.list(&ab, "y", &all).await.unwrap()), ["y"]);
+        let none = store.list(&TenantId::local(), "", &all).await.unwrap();
+        assert_eq!(none.items, []);
+    }
+
     #[test]
     fn debug_names_the_type_without_contents() {
         assert_eq!(format!("{:?}", MemoryStore::new()), "MemoryStore { .. }");
