@@ -20,6 +20,7 @@ pub mod connector;
 pub mod error;
 pub mod event;
 pub mod id;
+pub mod journal;
 pub mod message;
 pub mod page;
 pub mod policy;
