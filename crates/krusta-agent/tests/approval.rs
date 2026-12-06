@@ -566,7 +566,10 @@ async fn an_approved_call_with_an_output_returns_it_without_running_the_tool() {
         vec![("c1".into(), json!("Pro"), false)]
     );
     // The model saw the provided result.
-    assert_eq!(model.requests()[1].messages.len(), 3);
+    assert_eq!(
+        results(&model.requests()[1].messages[2]),
+        vec![("c1".into(), json!("Pro"), false)]
+    );
 }
 
 #[tokio::test]
