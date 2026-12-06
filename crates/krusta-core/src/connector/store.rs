@@ -122,13 +122,17 @@ pub trait ThreadStore: Send + Sync {
 ///   the latest `seq + 1` afterwards. This is what makes two workers resuming the same run
 ///   safe: only one of them can write the next checkpoint.
 /// - `latest_checkpoint` returns the one with the highest `seq`.
-/// - `transition_run` replaces the run only if the stored one has status `from`, in one
-///   atomic step, and says whether it did; a missing run is `Ok(false)`. It fails with
-///   `invalid_input` when `to.id` is not `id`.
-/// - `put_queued_run` inserts or replaces the record of a run; `get_queued_run` returns
-///   `Ok(None)` for unknown ids; `delete_queued_run` is idempotent. Records are independent
-///   of runs: deleting one never touches the run.
-/// - A backend that cannot do the last four answers `unsupported` (the provided methods do).
+/// - `transition_run` first fails with `invalid_input` when `to.id` is not `id` (even for a
+///   missing run). Then, in one atomic step, it replaces run `id` (and only it) with `to`,
+///   stored whole, owner included, if the status `get_run` would return is `from`, and
+///   says whether it did; a missing run is `Ok(false)` and nothing is created. It does not
+///   check that `from -> to` is a valid lifecycle step: callers do.
+/// - `put_queued_run` inserts or replaces the record of run `id` (and only it);
+///   `get_queued_run` returns `Ok(None)` for unknown ids; `delete_queued_run` is
+///   idempotent. Records are independent of runs: deleting one never touches the run.
+/// - These four are optional: each method a backend cannot do answers `unsupported` (the
+///   provided methods do). Queued runs need all four, so a backend implements either all
+///   of them or none.
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// Inserts or replaces a run.

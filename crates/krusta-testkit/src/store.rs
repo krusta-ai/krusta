@@ -34,9 +34,12 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
 /// anything when the store answers `unsupported`.
 async fn optional_run_store_checks<S: Store, F: Fn() -> S>(make: &F) {
     transition_run_is_conditional(make()).await;
+    transition_run_touches_only_its_run(make()).await;
     transition_run_leaves_missing_runs_alone(make()).await;
     transition_run_rejects_another_id(make()).await;
     queued_runs_round_trip(make()).await;
+    deleting_a_queued_run_is_idempotent(make()).await;
+    deleting_a_queued_run_keeps_the_run(make()).await;
 }
 
 /// Whether `result` is the `unsupported` answer of a store that does not implement an
@@ -338,6 +341,38 @@ pub async fn transition_run_is_conditional(store: impl Store) {
     assert!(!again, "a second pending -> running transition won");
 }
 
+/// `transition_run` changes only the run it names. Skipped (passes) for a store that
+/// answers `unsupported`.
+pub async fn transition_run_touches_only_its_run(store: impl Store) {
+    let pending = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
+    let mut running = pending.clone();
+    running
+        .transition(RunStatus::Running)
+        .expect("Run::transition to running");
+    let bystander = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
+    store.put_run(&pending).await.expect("put_run");
+    store
+        .put_run(&bystander)
+        .await
+        .expect("put_run (bystander)");
+
+    let moved = store
+        .transition_run(&pending.id, RunStatus::Pending, &running)
+        .await;
+    if unsupported(&moved) {
+        return;
+    }
+    assert!(moved.expect("transition_run"));
+    assert_eq!(
+        store
+            .get_run(&bystander.id)
+            .await
+            .expect("get_run (bystander)"),
+        Some(bystander),
+        "transition_run changed another run"
+    );
+}
+
 /// `transition_run` of a missing run is `Ok(false)` and creates nothing. Skipped (passes)
 /// for a store that answers `unsupported`.
 pub async fn transition_run_leaves_missing_runs_alone(store: impl Store) {
@@ -370,8 +405,8 @@ pub async fn transition_run_rejects_another_id(store: impl Store) {
     assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
 
-/// A queued-run record reads back unchanged (request and the full context), is replaced
-/// by a second put, and deleting it is idempotent. Skipped (passes) for a store that
+/// A queued-run record reads back unchanged (request and the full context) and is
+/// replaced by a second put. Skipped (passes) for a store that
 /// answers `unsupported`.
 pub async fn queued_runs_round_trip(store: impl Store) {
     let run_id = RunId::generate();
@@ -392,7 +427,7 @@ pub async fn queued_runs_round_trip(store: impl Store) {
         "plan".into(),
         serde_json::json!({"tier": "pro", "seats": 3}),
     );
-    let queued = QueuedRun::new(request.clone(), context.clone());
+    let queued = QueuedRun::new(request.clone(), context);
     store
         .put_queued_run(&run_id, &queued)
         .await
@@ -411,6 +446,25 @@ pub async fn queued_runs_round_trip(store: impl Store) {
         store.get_queued_run(&run_id).await.expect("get_queued_run"),
         Some(replaced)
     );
+}
+
+/// Deleting a queued-run record removes only that record, and deleting it again is not
+/// an error. Skipped (passes) for a store that answers `unsupported`.
+pub async fn deleting_a_queued_run_is_idempotent(store: impl Store) {
+    let run_id = RunId::generate();
+    let other_id = RunId::generate();
+    let queued = queued_run("ana");
+    let put = store.put_queued_run(&run_id, &queued).await;
+    if unsupported(&put) {
+        return;
+    }
+    put.expect("put_queued_run");
+    // A record of another run, which deleting the first must not touch.
+    let other = queued_run("caio");
+    store
+        .put_queued_run(&other_id, &other)
+        .await
+        .expect("put_queued_run (other run)");
 
     store
         .delete_queued_run(&run_id)
@@ -424,4 +478,41 @@ pub async fn queued_runs_round_trip(store: impl Store) {
         .delete_queued_run(&run_id)
         .await
         .expect("delete_queued_run (already deleted)");
+    assert_eq!(
+        store
+            .get_queued_run(&other_id)
+            .await
+            .expect("get_queued_run (other run)"),
+        Some(other),
+        "another run's record changed"
+    );
+}
+
+/// A small queued-run record for `user`.
+fn queued_run(user: &str) -> QueuedRun {
+    QueuedRun::new(
+        CreateRunRequest {
+            messages: vec![InputMessage::user("Oi")],
+            thread_id: None,
+            resource_id: None,
+        },
+        RequestContext::for_user(user),
+    )
+}
+
+/// Deleting a run's queued-run record leaves the run itself. Skipped (passes) for a store
+/// that answers `unsupported`.
+pub async fn deleting_a_queued_run_keeps_the_run(store: impl Store) {
+    let run = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
+    store.put_run(&run).await.expect("put_run");
+    let put = store.put_queued_run(&run.id, &queued_run("ana")).await;
+    if unsupported(&put) {
+        return;
+    }
+    put.expect("put_queued_run");
+    store
+        .delete_queued_run(&run.id)
+        .await
+        .expect("delete_queued_run");
+    assert_eq!(store.get_run(&run.id).await.expect("get_run"), Some(run));
 }
