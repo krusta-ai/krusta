@@ -324,25 +324,87 @@
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "type": "string"
     },
-    "Owner": {
-      "description": "Who created a run or a thread: the user and tenant of the request that created it.\nServers show a run or thread only to its owner.",
-      "properties": {
-        "tenant_id": {
-          "description": "The caller's tenant.",
-          "type": [
-            "string",
-            "null"
-          ]
+    "Principal": {
+      "description": "Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a\nkind this version does not know) never matches an owner and is never allowed anything.\nAn agent principal is built with [`Principal::agent`], which checks the chain depth;\ndeserializing checks it too.",
+      "oneOf": [
+        {
+          "description": "A user of the application.",
+          "properties": {
+            "type": {
+              "const": "user",
+              "type": "string"
+            },
+            "user_id": {
+              "$ref": "#/$defs/UserId",
+              "description": "The user."
+            }
+          },
+          "required": [
+            "type",
+            "user_id"
+          ],
+          "type": "object"
         },
-        "user_id": {
-          "description": "The caller's user.",
-          "type": [
-            "string",
-            "null"
-          ]
+        {
+          "description": "A service account: the identity behind an API key.",
+          "properties": {
+            "service_account_id": {
+              "$ref": "#/$defs/ServiceAccountId",
+              "description": "The service account."
+            },
+            "type": {
+              "const": "service_account",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "service_account_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An agent during a run. It may do at most what `on_behalf_of` may do.",
+          "properties": {
+            "agent_id": {
+              "$ref": "#/$defs/AgentId",
+              "description": "The agent."
+            },
+            "on_behalf_of": {
+              "$ref": "#/$defs/Principal",
+              "description": "Who the agent acts for."
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "description": "The run the agent acts in."
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "agent_id",
+            "run_id",
+            "on_behalf_of"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A kind of principal this version does not know.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
         }
-      },
-      "type": "object"
+      ]
     },
     "ResourceId": {
       "description": "Identifier of a resource.",
@@ -401,13 +463,13 @@
         "owner": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Owner"
+              "$ref": "#/$defs/Principal"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Who started the run, if a caller with a user or tenant did."
+          "description": "Who started the run: the subject of the caller's principal; absent when\nauthentication was off."
         },
         "resource_id": {
           "anyOf": [
@@ -427,6 +489,11 @@
         "target": {
           "$ref": "#/$defs/RunTarget",
           "description": "What runs."
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId",
+          "default": "default",
+          "description": "The tenant the run lives in; records of earlier releases read as `default`."
         },
         "thread_id": {
           "anyOf": [
@@ -539,6 +606,20 @@
         }
       ]
     },
+    "ServiceAccountId": {
+      "description": "Identifier of a service account.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
     "ThreadId": {
       "description": "Identifier of a thread.",
       "maxLength": 128,
@@ -586,6 +667,13 @@
         "output_tokens"
       ],
       "type": "object"
+    },
+    "UserId": {
+      "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters.",
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+      "type": "string"
     }
   },
   "$id": "https://krusta.ai/spec/v1/schemas/RunResult.schema.json",

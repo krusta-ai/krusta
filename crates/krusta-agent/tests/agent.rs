@@ -284,14 +284,19 @@ async fn invalid_input_is_rejected_before_calling_the_model() {
 async fn dynamic_instructions_use_the_request_context() {
     let model = ScriptedModel::new([text("hi ana")]);
     let agent = agent(Arc::clone(&model))
-        .instructions_fn(|ctx| format!("Help {}.", ctx.user_id.as_deref().unwrap_or("guest")))
+        .instructions_fn(|ctx| {
+            let user = ctx.caller.principal.as_ref().and_then(|p| p.user_id());
+            format!("Help {}.", user.map_or("guest", |u| u.as_str()))
+        })
         .build()
         .unwrap();
 
     agent
         .generate(
             "Hi",
-            GenerateOptions::default().with_context(RequestContext::for_user("ana")),
+            GenerateOptions::default().with_context(RequestContext::for_user(
+                "ana".try_into().expect("a valid id"),
+            )),
         )
         .await
         .unwrap();

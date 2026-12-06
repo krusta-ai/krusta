@@ -12,30 +12,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::id::{AgentId, RunId, ServiceAccountId, UserId};
+use crate::id::{AgentId, RunId, ServiceAccountId, TenantId, UserId};
 use crate::scope::Scope;
 
 /// The deepest `on_behalf_of` chain a [`Principal`] may have: an agent acting for an agent
 /// acting for ... a user, at most this many agents deep.
 pub const MAX_DELEGATION_DEPTH: usize = 8;
 
-/// Who acts. `Unknown` (a kind this version does not know) never matches an owner and is
-/// never allowed anything.
-///
-/// Build an agent principal with [`Principal::agent`], which checks the chain depth;
+/// Who acts: a user, a service account, or an agent acting for one of them. `Unknown` (a
+/// kind this version does not know) never matches an owner and is never allowed anything.
+/// An agent principal is built with [`Principal::agent`], which checks the chain depth;
 /// deserializing checks it too.
-///
-/// ```
-/// use krusta_core::id::{AgentId, RunId, UserId};
-/// use krusta_core::principal::Principal;
-///
-/// let ana = Principal::User { user_id: UserId::try_from("ana")? };
-/// let agent = Principal::agent(AgentId::try_from("support")?, RunId::generate(), ana.clone())?;
-/// // A record the agent creates belongs to the user it acts for.
-/// assert_eq!(agent.subject(), &ana);
-/// assert_eq!(agent.key().map(String::from).as_deref(), Some("user:ana"));
-/// # Ok::<(), krusta_core::Error>(())
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", try_from = "PrincipalRepr")]
 #[non_exhaustive]
@@ -68,6 +55,18 @@ pub enum Principal {
 impl Principal {
     /// An agent acting for `on_behalf_of` in `run_id`.
     ///
+    /// ```
+    /// use krusta_core::id::{AgentId, RunId, UserId};
+    /// use krusta_core::principal::Principal;
+    ///
+    /// let ana = Principal::User { user_id: UserId::try_from("ana")? };
+    /// let agent = Principal::agent(AgentId::try_from("support")?, RunId::generate(), ana.clone())?;
+    /// // A record the agent creates belongs to the user it acts for.
+    /// assert_eq!(agent.subject(), &ana);
+    /// assert_eq!(agent.key().map(String::from).as_deref(), Some("user:ana"));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// `invalid_input` when the chain would be deeper than [`MAX_DELEGATION_DEPTH`] agents.
@@ -99,6 +98,25 @@ impl Principal {
                 "service_account:{service_account_id}"
             ))),
             Self::Agent { .. } | Self::Unknown => None,
+        }
+    }
+
+    /// The user at the end of the `on_behalf_of` chain, if the subject is a user.
+    ///
+    /// ```
+    /// use krusta_core::id::UserId;
+    /// use krusta_core::principal::Principal;
+    ///
+    /// let ana = UserId::try_from("ana")?;
+    /// let principal = Principal::User { user_id: ana.clone() };
+    /// assert_eq!(principal.user_id(), Some(&ana));
+    /// assert_eq!(Principal::Unknown.user_id(), None);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn user_id(&self) -> Option<&UserId> {
+        match self.subject() {
+            Self::User { user_id } => Some(user_id),
+            _ => None,
         }
     }
 
@@ -251,6 +269,110 @@ impl Caller {
     pub fn with_roles(self, roles: Vec<ProjectRole>) -> Self {
         Self { roles, ..self }
     }
+
+    /// The owner of what this caller creates: the [`subject`](Principal::subject) of its
+    /// principal, so a record an agent creates belongs to the user or service account it
+    /// acts for. `None` when authentication is off.
+    pub fn owner(&self) -> Option<Principal> {
+        self.principal.as_ref().map(|p| p.subject().clone())
+    }
+
+    /// Whether this caller owns a record of `tenant` whose owner is `owner`: the caller's
+    /// tenant and the same subject. A caller without a principal (authentication off)
+    /// owns exactly the records without an owner; a principal whose subject is `Unknown`
+    /// owns nothing.
+    ///
+    /// ```
+    /// use krusta_core::id::{TenantId, UserId};
+    /// use krusta_core::principal::{Caller, Principal};
+    /// use krusta_core::scope::Scope;
+    ///
+    /// let user = |id: &str| -> krusta_core::Result<Caller> {
+    ///     let user_id = UserId::try_from(id)?;
+    ///     Ok(Caller::new(Some(Principal::User { user_id }), Scope::local()))
+    /// };
+    /// let ana = user("ana")?;
+    /// let local = TenantId::local();
+    /// assert!(ana.owns(&local, ana.owner().as_ref()));
+    /// assert!(!ana.owns(&TenantId::try_from("acme")?, ana.owner().as_ref()));
+    /// assert!(!user("bia")?.owns(&local, ana.owner().as_ref()));
+    /// assert!(!ana.owns(&local, None));
+    /// assert!(Caller::default().owns(&local, None));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn owns(&self, tenant: &TenantId, owner: Option<&Principal>) -> bool {
+        if *tenant != self.scope.tenant_id {
+            return false;
+        }
+        match (&self.principal, owner) {
+            (None, None) => true,
+            (Some(principal), Some(owner)) => {
+                principal.key().is_some() && principal.subject() == owner
+            }
+            _ => false,
+        }
+    }
+}
+
+/// An owner read back from a backend's own column: a [`Principal`], or the owner object
+/// of earlier releases (see [`Thread::owner`](crate::connector::Thread::owner)). Backends
+/// that keep the owner apart from the record deserialize this and store the `Principal`.
+///
+/// ```
+/// use krusta_core::principal::StoredOwner;
+///
+/// let earlier: StoredOwner = serde_json::from_str(r#"{"user_id": "ana"}"#)?;
+/// let current: StoredOwner = serde_json::from_str(r#"{"type": "user", "user_id": "ana"}"#)?;
+/// assert_eq!(earlier, current);
+/// assert!(earlier.0.is_some());
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct StoredOwner(
+    #[serde(deserialize_with = "deserialize_stored_owner")] pub Option<Principal>,
+);
+
+/// The owner object of earlier releases: untagged, with optional user and tenant.
+#[derive(Deserialize)]
+struct EarlierOwner {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
+}
+
+/// Reads a stored owner: a [`Principal`], or the owner object of earlier releases
+/// (`{"user_id": ...}`, untagged), which reads as [`Principal::User`]. An earlier owner
+/// with a `tenant_id` fails: which tenant its record belongs to is the operator's call
+/// (RFC 0011, "Breaking changes"), never a silent guess.
+pub(crate) fn deserialize_stored_owner<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Principal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if value.get("type").is_some() {
+        return Principal::deserialize(value)
+            .map(Some)
+            .map_err(D::Error::custom);
+    }
+    let earlier = EarlierOwner::deserialize(value).map_err(D::Error::custom)?;
+    if earlier.tenant_id.is_some() {
+        return Err(D::Error::custom(
+            "an owner with a tenant from an earlier release needs a migration to a tenant (RFC 0011)",
+        ));
+    }
+    earlier
+        .user_id
+        .map(|id| UserId::try_from(id).map(|user_id| Principal::User { user_id }))
+        .transpose()
+        .map_err(D::Error::custom)
 }
 
 /// A built-in role in a project or tenant. `Unknown` (a role this version does not know)
@@ -344,6 +466,47 @@ mod tests {
     fn unknown_roles_read_as_unknown() {
         let role: ProjectRole = serde_json::from_value(json!("auditor")).unwrap();
         assert_eq!(role, ProjectRole::Unknown);
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Stored {
+        #[serde(default, deserialize_with = "deserialize_stored_owner")]
+        owner: Option<Principal>,
+    }
+
+    #[test]
+    fn stored_owners_of_earlier_releases_still_read() {
+        let read = |owner: serde_json::Value| {
+            serde_json::from_value::<Stored>(json!({ "owner": owner })).map(|s| s.owner)
+        };
+        assert_eq!(read(json!({ "user_id": "ana" })).unwrap(), Some(ana()));
+        assert_eq!(
+            read(json!({ "type": "user", "user_id": "ana" })).unwrap(),
+            Some(ana())
+        );
+        assert_eq!(read(json!(null)).unwrap(), None);
+        assert_eq!(read(json!({})).unwrap(), None);
+        assert!(read(json!({ "user_id": "ana", "tenant_id": "acme" })).is_err());
+        assert!(read(json!({ "tenant_id": "acme" })).is_err());
+        assert!(read(json!({ "user_id": "" })).is_err());
+        let missing: Stored = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(missing.owner, None);
+    }
+
+    #[test]
+    fn unknown_subjects_own_nothing() {
+        let unknown = Caller::new(Some(Principal::Unknown), Scope::local());
+        let tenant = TenantId::local();
+        assert!(!unknown.owns(&tenant, None));
+        assert!(!unknown.owns(&tenant, Some(&Principal::Unknown)));
+    }
+
+    #[test]
+    fn an_agent_owns_what_its_user_owns() {
+        let agent = Principal::agent(AgentId::try_from("a").unwrap(), RunId::generate(), ana());
+        let caller = Caller::new(Some(agent.unwrap()), Scope::local());
+        assert_eq!(caller.owner(), Some(ana()));
+        assert!(caller.owns(&TenantId::local(), Some(&ana())));
     }
 
     #[test]

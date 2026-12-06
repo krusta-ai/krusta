@@ -114,7 +114,13 @@ impl Krusta {
         agent: &AgentId,
         caller: &RequestContext,
     ) -> Result<Arc<dyn AgentRunner>> {
-        if caller.user_id.is_none() {
+        if caller
+            .caller
+            .principal
+            .as_ref()
+            .and_then(|p| p.user_id())
+            .is_none()
+        {
             return Err(Error::invalid_input(
                 "a run needs a caller with a user: take it from `krusta_laravel::caller`",
             ));

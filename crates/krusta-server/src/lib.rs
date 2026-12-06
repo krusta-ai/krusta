@@ -24,7 +24,7 @@
 //! - Bearer-token auth ([`SimpleAuth`], or your own [`Authenticator`]); `/v1/health` and
 //!   routes added with [`ServerBuilder::merge`] stay public.
 //! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
-//!   and the authenticated [`Caller`]; and any Tower middleware ([`ServerBuilder::layer`]).
+//!   and the authenticated [`CallerContext`]; and any Tower middleware ([`ServerBuilder::layer`]).
 
 mod access;
 mod auth;
@@ -55,7 +55,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use tower::{Layer, Service};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 
-pub use auth::{API_KEY_ENV, Authenticator, Caller, SimpleAuth};
+pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth};
 pub use error::ApiError;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
@@ -191,10 +191,10 @@ impl ServerBuilder {
     ///
     /// ```
     /// use axum::{Router, extract::State, routing::get};
-    /// use krusta_server::{Caller, Server, ServerState};
+    /// use krusta_server::{CallerContext, Server, ServerState};
     ///
-    /// async fn count(State(state): State<ServerState>, Caller(who): Caller) -> String {
-    ///     format!("{:?} sees {} agents", who.user_id, state.agents().count())
+    /// async fn count(State(state): State<ServerState>, CallerContext(who): CallerContext) -> String {
+    ///     format!("{:?} sees {} agents", who.caller.principal, state.agents().count())
     /// }
     ///
     /// let server = Server::builder()

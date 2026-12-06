@@ -112,14 +112,9 @@ impl ThreadCursor {
     /// use krusta_core::page::ThreadCursor;
     /// use krusta_core::time::Timestamp;
     ///
-    /// let thread = Thread {
-    ///     id: ThreadId::try_from("thr_1")?,
-    ///     resource_id: ResourceId::try_from("user_1")?,
-    ///     title: None,
-    ///     metadata: Default::default(),
-    ///     owner: None,
-    ///     created_at: Timestamp(42),
-    /// };
+    /// let mut thread = Thread::new(ResourceId::try_from("user_1")?);
+    /// thread.id = ThreadId::try_from("thr_1")?;
+    /// thread.created_at = Timestamp(42);
     /// assert_eq!(ThreadCursor::after(&thread).to_string(), "42:thr_1");
     /// # Ok::<(), krusta_core::Error>(())
     /// ```

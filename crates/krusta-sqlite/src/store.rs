@@ -3,10 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant,
+};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
+use krusta_core::principal::StoredOwner;
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -328,10 +331,14 @@ const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owne
 fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
     let metadata: Map<String, Value> = from_json(&get::<String>(row, 3)?, "thread metadata")?;
     let owner = get::<Option<String>>(row, 5)?
-        .map(|text| from_json(&text, "thread owner"))
-        .transpose()?;
+        .map(|text| from_json::<StoredOwner>(&text, "thread owner"))
+        .transpose()?
+        .and_then(|StoredOwner(owner)| owner);
     Ok(Thread {
         id: stored_id::<ThreadId>(row, 0, "thread id")?,
+        // No tenant column until the backend keys by tenant (RFC 0011); `create_thread`
+        // stores threads of `default` only.
+        tenant_id: TenantId::local(),
         resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
@@ -355,6 +362,7 @@ fn collect_rows<T>(
 #[async_trait]
 impl ThreadStore for SqliteStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        ensure_local_tenant(&thread.tenant_id, "SqliteStore")?;
         let metadata = to_json(&thread.metadata)?;
         let owner = thread.owner.as_ref().map(to_json).transpose()?;
         let thread = thread.clone();
@@ -860,6 +868,55 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
         assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// Owners and queued contexts stored by earlier releases: a user alone still reads,
+    /// one that names a tenant is a `backend` error until the tenant migration.
+    #[tokio::test]
+    async fn earlier_owners_and_contexts_read_or_fail_as_backend() {
+        let store = SqliteStore::in_memory().unwrap();
+        let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+        store.create_thread(&thread).await.unwrap();
+        let set_owner = |owner: &'static str| {
+            store.call(move |conn| {
+                conn.execute("UPDATE krusta_threads SET owner = ?1", [owner])
+                    .map_err(Error::backend)
+            })
+        };
+
+        set_owner(r#"{"user_id": "ana"}"#).await.unwrap();
+        let read = store.get_thread(&thread.id).await.unwrap().unwrap();
+        let ana = krusta_core::principal::Principal::User {
+            user_id: krusta_core::id::UserId::from_static("ana"),
+        };
+        assert_eq!(read.owner, Some(ana));
+        let read_owner = read.owner;
+
+        set_owner(r#"{"user_id": "ana", "tenant_id": "acme"}"#)
+            .await
+            .unwrap();
+        let err = store.get_thread(&thread.id).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+
+        let set_context = |context: &'static str| {
+            let body = format!(r#"{{"request": {{"messages": []}}, "context": {context}}}"#);
+            store.call(move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO krusta_queued_runs (run_id, body) VALUES ('q', ?1)",
+                    [body],
+                )
+                .map_err(Error::backend)
+            })
+        };
+        let queued = RunId::try_from("q").unwrap();
+        set_context(r#"{"user_id": "ana"}"#).await.unwrap();
+        let read = store.get_queued_run(&queued).await.unwrap().unwrap();
+        assert_eq!(read.context.caller.owner(), read_owner);
+        set_context(r#"{"user_id": "ana", "tenant_id": "acme"}"#)
+            .await
+            .unwrap();
+        let err = store.get_queued_run(&queued).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
     }
 
     /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.

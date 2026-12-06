@@ -212,9 +212,8 @@ async fn postgres_tables_without_owner_are_adopted() {
     .unwrap();
     schema::create_tables(conn).await.unwrap();
     let mut thread = Thread::new(ResourceId::try_from("r1").unwrap());
-    thread.owner = Some(krusta_core::owner::Owner {
-        user_id: Some("user:5".into()),
-        tenant_id: None,
+    thread.owner = Some(krusta_core::principal::Principal::User {
+        user_id: "user:5".try_into().expect("a valid id"),
     });
     db.store.create_thread(&thread).await.unwrap();
     assert_eq!(db.store.get_thread(&thread.id).await.unwrap(), Some(thread));

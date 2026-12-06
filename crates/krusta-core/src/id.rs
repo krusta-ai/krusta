@@ -254,9 +254,54 @@ pub const MAX_USER_ID_LEN: usize = 256;
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 #[serde(try_from = "String", into = "String")]
-pub struct UserId(String);
+pub struct UserId(Cow<'static, str>);
+
+/// Whether `id` follows the [`UserId`] rule. A `const fn`, so [`UserId::from_static`] can
+/// check literals at compile time.
+const fn is_valid_user_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let mut chars = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // C0 controls and DEL, then C1 controls (U+0080..=U+009F, encoded C2 80..=C2 9F).
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if b == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9f {
+            return false;
+        }
+        // Count characters by their first byte (continuation bytes are 10xxxxxx).
+        if b & 0xc0 != 0x80 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    chars >= 1 && chars <= MAX_USER_ID_LEN
+}
 
 impl UserId {
+    /// Builds a user id from a string literal, checked at compile time in `const` context.
+    ///
+    /// ```
+    /// use krusta_core::id::UserId;
+    ///
+    /// const ANA: UserId = UserId::from_static("ana");
+    /// assert_eq!(ANA.as_str(), "ana");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is invalid. In a `const` item this panic becomes a compile error,
+    /// which is the intended use.
+    pub const fn from_static(id: &'static str) -> Self {
+        assert!(
+            is_valid_user_id(id),
+            "invalid user id: use 1 to 256 characters without control characters"
+        );
+        Self(Cow::Borrowed(id))
+    }
+
     /// The id as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -277,7 +322,7 @@ impl TryFrom<String> for UserId {
                 "user id must not contain control characters",
             ));
         }
-        Ok(Self(value))
+        Ok(Self(Cow::Owned(value)))
     }
 }
 
@@ -297,7 +342,7 @@ impl std::str::FromStr for UserId {
 
 impl From<UserId> for String {
     fn from(id: UserId) -> String {
-        id.0
+        id.0.into_owned()
     }
 }
 
@@ -539,6 +584,25 @@ mod tests {
             assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{bad:?}");
         }
         assert!(serde_json::from_str::<UserId>("\"\"").is_err());
+    }
+
+    #[test]
+    fn static_user_ids_follow_the_same_rule() {
+        const ANA: UserId = UserId::from_static("ana");
+        assert_eq!(ANA, UserId::try_from("ana").unwrap());
+        for id in [
+            "auth0|123",
+            "José",
+            "用",
+            "tab\there",
+            "c1\u{85}",
+            "",
+            "\u{7f}",
+        ] {
+            assert_eq!(is_valid_user_id(id), UserId::try_from(id).is_ok(), "{id:?}");
+        }
+        assert!(is_valid_user_id(&"用".repeat(MAX_USER_ID_LEN)));
+        assert!(!is_valid_user_id(&"用".repeat(MAX_USER_ID_LEN + 1)));
     }
 
     #[test]

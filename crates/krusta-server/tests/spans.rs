@@ -331,7 +331,7 @@ fn request() -> CreateRunRequest {
 }
 
 fn caller() -> RequestContext {
-    RequestContext::for_user("ana")
+    RequestContext::for_user(krusta_core::id::UserId::from_static("ana"))
 }
 
 /// The span's id, which exists since the test subscriber enables every span.

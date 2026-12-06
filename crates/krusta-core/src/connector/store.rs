@@ -4,10 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::CreateRunRequest;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::id::{ResourceId, RunId, TenantId, ThreadId};
 use crate::message::Message;
-use crate::owner::Owner;
 use crate::page::{Page, PageRequest};
 use crate::principal::Principal;
 use crate::run::{Run, RunStatus};
@@ -17,8 +16,11 @@ use crate::time::Timestamp;
 /// A conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Thread {
-    /// Unique id.
+    /// Unique id within its tenant.
     pub id: ThreadId,
+    /// The tenant the thread lives in; records of earlier releases read as `default`.
+    #[serde(default = "TenantId::local")]
+    pub tenant_id: TenantId,
     /// Resource the thread belongs to (for example a user's memory scope). Threads are
     /// always listed per resource.
     pub resource_id: ResourceId,
@@ -28,10 +30,17 @@ pub struct Thread {
     /// Free-form application data.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
-    /// Who created the thread, if a caller with a user or tenant did. Stored and returned
-    /// as is; servers show a thread only to its owner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<Owner>,
+    /// Who created the thread: the subject of the caller's principal; absent when
+    /// authentication was off. Stored and returned as is; servers show a thread only to
+    /// its owner.
+    // Also reads the owner object of earlier releases (`deserialize_stored_owner`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::principal::deserialize_stored_owner"
+    )]
+    #[schemars(with = "Option<Principal>")]
+    pub owner: Option<Principal>,
     /// Creation time.
     pub created_at: Timestamp,
 }
@@ -41,6 +50,7 @@ impl Thread {
     pub fn new(resource_id: ResourceId) -> Self {
         Self {
             id: ThreadId::generate(),
+            tenant_id: TenantId::local(),
             resource_id,
             title: None,
             metadata: Map::new(),
@@ -48,6 +58,29 @@ impl Thread {
             created_at: Timestamp::now(),
         }
     }
+}
+
+/// For backends whose tables have no tenant column yet (RFC 0011, order of work, step
+/// 4): `unsupported` for a record of any tenant but `default`, so a record is never stored
+/// without its tenant and read back in another one.
+///
+/// ```
+/// use krusta_core::connector::ensure_local_tenant;
+/// use krusta_core::id::TenantId;
+///
+/// assert!(ensure_local_tenant(&TenantId::local(), "SQLite").is_ok());
+/// let err = ensure_local_tenant(&TenantId::try_from("acme")?, "SQLite").unwrap_err();
+/// assert_eq!(err.code(), krusta_core::ErrorCode::Unsupported);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn ensure_local_tenant(tenant: &TenantId, backend: &str) -> Result<()> {
+    if *tenant == TenantId::local() {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        format!("{backend} stores threads of the `default` tenant only, not `{tenant}`"),
+    ))
 }
 
 /// Where a subthread hangs in its tree (RFC 0011): a subagent's conversation, a workflow
@@ -188,7 +221,9 @@ impl QueuedRun {
 /// # Contract (checked by `krusta_testkit::store`)
 ///
 /// - `create_thread` fails with `conflict` if the id exists; `get_thread` and
-///   `list_threads` return every field as created, `owner` included.
+///   `list_threads` return every field as created, `owner` and `tenant_id` included. A
+///   backend that cannot keep the tenant yet answers `create_thread` of any tenant but
+///   `default` with `unsupported` ([`ensure_local_tenant`]).
 /// - `get_thread` returns `Ok(None)` for unknown ids; absence is not an error.
 /// - `list_threads` returns only the resource's threads, newest first.
 /// - `append_messages` fails with `not_found` if the thread does not exist, and appends

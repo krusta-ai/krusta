@@ -50,8 +50,8 @@ pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Kr
 }
 
 /// The newest thread of `resource` that `context` owns. App code that reads the store
-/// directly checks ownership itself (RFC 0007, "Ownership"): the same rule as
-/// `Owner::owns`, the same user and tenant.
+/// directly checks ownership itself (RFC 0007, "Ownership") with `Caller::owns`, the rule
+/// the server uses.
 async fn latest_thread(
     store: &dyn Store,
     resource: &ResourceId,
@@ -62,12 +62,10 @@ async fn latest_thread(
     let mut request = PageRequest::first(MAX_PAGE_SIZE);
     loop {
         let page = store.list_threads(resource, &request).await.map_err(to_laravel_error)?;
-        let mine = page.items.into_iter().find(|thread| {
-            thread
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.user_id == context.user_id && owner.tenant_id == context.tenant_id)
-        });
+        let mine = page
+            .items
+            .into_iter()
+            .find(|thread| thread.owner.is_some() && context.caller.owns(&thread.tenant_id, thread.owner.as_ref()));
         match (mine, page.next_cursor) {
             (Some(thread), _) => return Ok(Some(thread)),
             (None, Some(cursor)) => request.cursor = Some(cursor),

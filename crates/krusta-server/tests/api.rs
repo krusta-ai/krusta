@@ -20,13 +20,13 @@ use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::owner::Owner;
 use krusta_core::page::Page;
+use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{Error, ErrorCode, Result};
-use krusta_server::{Caller, Server, ServerState, SimpleAuth, StreamConfig};
+use krusta_server::{CallerContext, Server, ServerState, SimpleAuth, StreamConfig};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
@@ -279,7 +279,17 @@ async fn create_run_waits_and_returns_messages() {
     {
         let seen = agent.seen.lock().unwrap();
         assert_eq!(seen[0].messages[0].text(), "Oi");
-        assert_eq!(seen[0].context.user_id.as_deref(), Some("tester"));
+        assert_eq!(
+            seen[0]
+                .context
+                .caller
+                .principal
+                .as_ref()
+                .and_then(Principal::key)
+                .map(String::from)
+                .as_deref(),
+            Some("user:tester")
+        );
     }
 
     let res = send(
@@ -699,8 +709,11 @@ async fn stored_runs_are_hidden_from_other_users() {
     let run: Run = serde_json::from_value(json_body(res).await).unwrap();
     assert_eq!(run.status(), RunStatus::Completed);
     assert_eq!(
-        run.owner.and_then(|owner| owner.user_id).as_deref(),
-        Some("tester")
+        run.owner
+            .and_then(|owner| owner.key())
+            .map(String::from)
+            .as_deref(),
+        Some("user:tester")
     );
     let res = send(
         &router,
@@ -713,9 +726,8 @@ async fn stored_runs_are_hidden_from_other_users() {
 /// A run left `running` in the store by a previous process, owned by `owner`.
 async fn stored_running_run(server: &Server, owner: Option<&str>) -> RunId {
     let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
-    run.owner = owner.map(|user| Owner {
-        user_id: Some(user.into()),
-        tenant_id: None,
+    run.owner = owner.map(|user| Principal::User {
+        user_id: user.try_into().expect("a valid id"),
     });
     run.transition(RunStatus::Running).unwrap();
     server.state().store().put_run(&run).await.unwrap();
@@ -984,13 +996,16 @@ async fn authenticate_parts_can_read_request_extensions() {
             parts: &axum::http::request::Parts,
         ) -> Result<RequestContext> {
             match parts.extensions.get::<Forwarded>() {
-                Some(Forwarded(user)) => Ok(RequestContext::for_user(user.clone())),
+                Some(Forwarded(user)) => Ok(RequestContext::for_user(user.as_str().try_into()?)),
                 None => self.authenticate(&parts.headers).await,
             }
         }
     }
-    async fn whoami(Caller(caller): Caller) -> String {
-        caller.user_id.unwrap_or_default()
+    async fn whoami(CallerContext(caller): CallerContext) -> String {
+        match caller.caller.principal {
+            Some(Principal::User { user_id }) => user_id.into(),
+            _ => String::new(),
+        }
     }
     let server = Server::builder()
         .auth(Arc::new(ForwardedAuth))
@@ -1017,10 +1032,49 @@ async fn authenticate_parts_can_read_request_extensions() {
     );
 }
 
+/// An authenticator that lets a request in without naming a caller would put it with the
+/// callers of an open API, sharing what has no owner: the server answers `401` instead.
+#[tokio::test]
+async fn an_authenticated_context_without_a_principal_is_rejected() {
+    struct Anonymous;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for Anonymous {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            Ok(RequestContext::default())
+        }
+    }
+    let server = Server::builder().auth(Arc::new(Anonymous)).build().unwrap();
+    let res = send(&server.router(), request(Method::GET, "/v1/agents", None)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The server is single-tenant (RFC 0006, `TenancyMode::Single`): a caller that an
+/// authenticator puts in another tenant is rejected, never served from `default`.
+#[tokio::test]
+async fn a_caller_of_another_tenant_is_rejected() {
+    struct Acme;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for Acme {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            let ana = Principal::User {
+                user_id: krusta_core::id::UserId::from_static("ana"),
+            };
+            let scope = krusta_core::scope::Scope::tenant("acme".try_into()?);
+            Ok(RequestContext::new(krusta_core::principal::Caller::new(
+                Some(ana),
+                scope,
+            )))
+        }
+    }
+    let server = Server::builder().auth(Arc::new(Acme)).build().unwrap();
+    let res = send(&server.router(), request(Method::GET, "/v1/agents", None)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// Issue #35: a custom route reaches an agent through the shared state, behind auth.
 #[tokio::test]
 async fn custom_routes_reach_agents_and_require_auth() {
-    async fn ask(State(state): State<ServerState>, Caller(caller): Caller) -> String {
+    async fn ask(State(state): State<ServerState>, CallerContext(caller): CallerContext) -> String {
         let agent = state.agent(&AgentId::try_from("support").unwrap()).unwrap();
         let id = state
             .runs()
@@ -1149,7 +1203,10 @@ async fn threads_of_other_users_are_hidden() {
     let res = send(&router, request(Method::GET, "/v1/threads/t1", None)).await;
     assert_eq!(res.status(), StatusCode::OK);
     let thread: Value = json_body(res).await;
-    assert_eq!(thread["owner"]["user_id"], "tester");
+    assert_eq!(
+        thread["owner"],
+        json!({ "type": "user", "user_id": "tester" })
+    );
     let res = send(
         &router,
         request(Method::GET, "/v1/threads?resource_id=r1", None),
@@ -1234,9 +1291,8 @@ async fn racing_server(owner: &str) -> Router {
     let mut theirs =
         krusta_core::connector::Thread::new(krusta_core::id::ResourceId::try_from("r9").unwrap());
     theirs.id = ThreadId::try_from("t9").unwrap();
-    theirs.owner = Some(Owner {
-        user_id: Some(owner.into()),
-        tenant_id: None,
+    theirs.owner = Some(Principal::User {
+        user_id: owner.try_into().expect("a valid id"),
     });
     krusta_core::connector::ThreadStore::create_thread(&store.inner, &theirs)
         .await
@@ -1314,9 +1370,8 @@ async fn a_resource_id_used_by_another_caller_stays_usable() {
     for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "other", 2_000)] {
         let mut thread = krusta_core::connector::Thread::new(resource.clone());
         thread.id = ThreadId::try_from(id).unwrap();
-        thread.owner = Some(Owner {
-            user_id: Some(user.into()),
-            tenant_id: None,
+        thread.owner = Some(Principal::User {
+            user_id: user.try_into().expect("a valid id"),
         });
         thread.created_at = krusta_core::time::Timestamp(millis);
         store.create_thread(&thread).await.unwrap();

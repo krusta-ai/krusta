@@ -205,12 +205,12 @@ impl StructuringModel {
 /// use std::num::NonZeroU32;
 ///
 /// use krusta_agent::GenerateOptions;
-/// use krusta_core::id::ThreadId;
+/// use krusta_core::id::{ThreadId, UserId};
 /// use krusta_core::runner::RequestContext;
 ///
 /// let opts = GenerateOptions::default()
 ///     .with_thread(ThreadId::try_from("t_1")?)
-///     .with_context(RequestContext::for_user("ana"))
+///     .with_context(RequestContext::for_user(UserId::try_from("ana")?))
 ///     .with_max_steps(NonZeroU32::new(3).unwrap());
 /// assert_eq!(opts.max_steps.map(NonZeroU32::get), Some(3));
 /// assert_eq!(opts.structured_retries, 1);
