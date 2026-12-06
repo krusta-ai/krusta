@@ -567,14 +567,20 @@ impl D1Store {
             // failed on its first statement and changed nothing.
             Err(err) => match self.schema_version().await {
                 Ok(SCHEMA_VERSION) => Ok(()),
-                // Only `TENANT_GUARD` violates a constraint: the copies keep unique keys.
-                _ if err.code() == ErrorCode::Conflict => Err(Error::new(
-                    ErrorCode::Backend,
-                    "D1 tenant migration rolled back: a row written since its checks names a \
-                     tenant they did not see; stop processes of earlier releases and migrate \
-                     again",
-                )
-                .with_source(err)),
+                // `TENANT_GUARD` breaks the `CHECK` on `krusta_schema`; the copies keep
+                // unique keys. Any other constraint (such as a foreign key into these tables
+                // created since the checks) also rolls the batch back.
+                _ if err.code() == ErrorCode::Conflict => {
+                    let message = if err.message().contains("CHECK constraint failed") {
+                        "D1 tenant migration rolled back: a row written since its checks \
+                         names a tenant they did not see; stop processes of earlier releases \
+                         and migrate again"
+                    } else {
+                        "D1 tenant migration rolled back: a constraint failed, such as a \
+                         foreign key into its tables created since its checks"
+                    };
+                    Err(Error::new(ErrorCode::Backend, message).with_source(err))
+                }
                 _ => Err(err),
             },
         }

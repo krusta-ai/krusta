@@ -1033,6 +1033,32 @@ async fn a_tenant_written_after_the_checks_fails_the_migration() {
     assert!(err.message().contains("a@b.com"), "the checks now see it");
 }
 
+/// A foreign key into the store created between the checks and the migration rolls the
+/// migration back, and the error does not blame a late tenant.
+#[tokio::test]
+async fn a_foreign_key_created_after_the_checks_rolls_the_migration_back() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "late-fk");
+    // Requests: 1 reads the version, 2 and 3 check, 4 migrates.
+    fake.before_request(4, |conn| {
+        conn.execute_batch(
+            "CREATE TABLE app_notes (thread_id TEXT REFERENCES krusta_threads (id)); \
+             INSERT INTO app_notes VALUES ('t_user');",
+        )
+        .unwrap();
+    });
+    let store = D1Store::new(client(addr, TOKEN), "late-fk").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("rolled back"), "{}", err.message());
+    assert!(
+        !err.message().contains("tenant they did not see"),
+        "{}",
+        err.message()
+    );
+    assert!(!keyed_by_tenant(&fake, "late-fk"), "the batch rolled back");
+}
+
 /// A foreign key from an application table into the store stops the tenant migration
 /// before it changes anything, so no application row is deleted.
 #[tokio::test]
