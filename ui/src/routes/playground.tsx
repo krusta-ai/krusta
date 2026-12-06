@@ -29,12 +29,21 @@ function Chat({ agentId }: { agentId: string }) {
   const [input, setInput] = useState("");
   const [abort, setAbort] = useState<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  // Id of the run being streamed. Runs outlive the connection, so leaving the page or
+  // starting a new chat must cancel it on the server, not just close the stream.
+  const activeRun = useRef<string | undefined>(undefined);
   const busy = abort !== null;
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
   }, [turns]);
-  useEffect(() => () => abort?.abort(), [abort]);
+  useEffect(
+    () => () => {
+      if (activeRun.current) void cancelRun(activeRun.current).catch(() => undefined);
+      abort?.abort();
+    },
+    [abort],
+  );
 
   const updateLast = (fn: (turn: AssistantTurn) => AssistantTurn) => {
     setTurns((prev) => {
@@ -53,9 +62,11 @@ function Chat({ agentId }: { agentId: string }) {
         { messages: [{ role: "user", content: [{ type: "text", text }] }], thread_id: threadId, resource_id: "studio" },
         {
           onRunId: (runId) => {
+            activeRun.current = runId;
             updateLast((turn) => ({ ...turn, run_id: runId }));
           },
           onEvent: (event) => {
+            activeRun.current ??= event.run_id;
             updateLast((turn) => applyEvent(turn, event));
           },
         },
@@ -73,6 +84,7 @@ function Chat({ agentId }: { agentId: string }) {
         aborted ? { ...turn, status: "cancelled" } : { ...turn, status: "failed", error: errorBody(err) },
       );
     } finally {
+      activeRun.current = undefined;
       setAbort(null);
       void queryClient.invalidateQueries({ queryKey: ["traces"] });
     }
@@ -100,7 +112,7 @@ function Chat({ agentId }: { agentId: string }) {
   };
 
   const reset = () => {
-    abort?.abort();
+    stop();
     setTurns([]);
     setThreadId(newThreadId());
   };
