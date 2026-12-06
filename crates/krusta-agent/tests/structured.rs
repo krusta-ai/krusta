@@ -7,10 +7,14 @@ mod support;
 
 use std::sync::Arc;
 
+<<<<<<< HEAD
 use krusta_agent::{
     Agent, GenerateOptions, OnInvalidOutput, SchemaFormat, SchemaInjection, StructuringInput,
     StructuringModel,
 };
+=======
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringInput, StructuringModel};
+>>>>>>> origin/main
 use krusta_core::ErrorCode;
 use krusta_core::message::Role;
 use serde::Deserialize;
@@ -451,6 +455,7 @@ async fn an_invalid_structured_answer_uses_the_fallback_or_fails() {
     assert_eq!(err.code(), ErrorCode::Model);
     assert!(err.message().contains("still no json"), "{}", err.message());
 }
+<<<<<<< HEAD
 
 #[tokio::test]
 async fn native_injection_does_not_fall_back() {
@@ -553,3 +558,5 @@ async fn a_structuring_model_follows_the_injection_mode() {
     assert!(request.output_schema.is_none());
     assert!(request.messages[0].text().contains("JSON Schema"));
 }
+=======
+>>>>>>> origin/main

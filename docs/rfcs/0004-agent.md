@@ -268,7 +268,19 @@ calls `ModelProvider::stream`.
    run is `completed`, `text` may be empty, `finish_reason` is that of the last
    model call (normally `tool_calls`).
 
-`ToolContext` gets `run_id`, `call_id`, `thread_id` and `resource_id` of the run.
+`ToolContext` gets `run_id`, `call_id`, `thread_id` and `resource_id` of the run, the
+`agent_id`, the caller's `RequestContext` as `request` (an `Arc` shared by every call of the
+run, typed `extensions` included) and a `cancellation` token (`krusta_core::cancel`,
+std-only) that fires when the run's state is dropped: finished, failed, cancelled, or a
+dropped stream. A tool that only awaits is already cancelled by the drop; the token is for
+work it started elsewhere. `AgentBuilder::context_values::<T>()` makes a run whose context
+`values` do not parse as `T` fail with `invalid_input` before any model call;
+`ToolContext::values_as::<T>()` (and `RequestContext::values_as`) gives tools the same check;
+its error reaches the model and never quotes the values.
+A JSON Schema validator was not added (rule 5): serde parsing is the check that matters. A run suspended for approval keeps its
+context (extensions included) until it is resumed or expires, and the resumed tools see the
+starting caller's context, not the approver's; passing the resumer's identity to tools is an
+open question.
 
 #### The call check (future approval and policies)
 
@@ -304,7 +316,12 @@ pub struct ToolApprovalResponse {
     pub reason: Option<String>,         // shown to the model when declined
     pub calls: Vec<ToolCallApproval>,   // per-call decisions
 }
-pub struct ToolCallApproval { pub call_id: ToolCallId, pub approved: bool, pub reason: Option<String> }
+pub struct ToolCallApproval {
+    pub call_id: ToolCallId,
+    pub approved: bool,
+    pub reason: Option<String>,
+    pub output: Option<Value>,          // result provided by the client (#516)
+}
 
 // krusta_agent
 pub enum StopReason { Finished, MaxSteps, Suspended }
@@ -334,11 +351,13 @@ impl AgentBuilder {
    `ToolApprovalResponse`, otherwise `invalid_input`) run the pending step: approved calls
    run, declined ones become an error result with code `cancelled` and the message "a person
    declined this call of `<tool>`: <reason>", then the loop continues with the remaining
-   `max_steps` budget (none left → `StopReason::MaxSteps`). The resumed stream starts with
+   `max_steps` budget (none left → `StopReason::MaxSteps`). An approved entry of `calls`
+   with an `output` does not run its tool: the model receives `output` as a successful
+   result (how `ask_user` returns a person's answer; JSON `null` counts as absent). The resumed stream starts with
    the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
-   names one twice, is `invalid_input`. Both leave the run suspended.
+   names one twice, or declines a call and gives it an `output`, is `invalid_input`. Both leave the run suspended.
 5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
    `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
    most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). They do
@@ -698,8 +717,6 @@ Rules of `http_fetch`:
   for one run) is additive if needed.
 - **Tool error redaction** is by code only. A tool returning `tool` or `invalid_input`
   with secrets in the message still leaks them; tools own their messages.
-- **`RequestContext` in `ToolContext`**: tools may need the caller (tenant, user). Adding
-  a field to the `#[non_exhaustive]` `ToolContext` is additive but changes `krusta-core`.
 - **Tool result events** are sent in call order after all calls of a step finish, which
   keeps the order deterministic but delays the result of a fast call behind a slow one.
   Emitting on completion is possible if clients ask for it.

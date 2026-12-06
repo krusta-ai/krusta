@@ -1,5 +1,9 @@
 //! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`], [`StructuringModel`],
+<<<<<<< HEAD
 //! [`StructuringInput`], [`SchemaInjection`], [`SchemaFormat`].
+=======
+//! [`StructuringInput`].
+>>>>>>> origin/main
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -44,6 +48,7 @@ pub enum OnInvalidOutput {
     Fallback(Value),
 }
 
+<<<<<<< HEAD
 /// How [`Agent::generate_as`](crate::Agent::generate_as) gives the model the output schema.
 ///
 /// ```
@@ -88,6 +93,8 @@ pub enum SchemaFormat {
     Compact,
 }
 
+=======
+>>>>>>> origin/main
 /// A second model that turns the agent's final answer into the output type of
 /// [`Agent::generate_as`](crate::Agent::generate_as).
 ///
@@ -228,10 +235,13 @@ pub struct GenerateOptions {
     /// A second model that turns the answer into the output type of `generate_as`. `None`
     /// (the default): the agent's own model answers with the schema.
     pub structuring: Option<StructuringModel>,
+<<<<<<< HEAD
     /// How `generate_as` gives the model the schema. Default [`SchemaInjection::Auto`].
     pub schema_injection: SchemaInjection,
     /// How the schema is written in instructions. Default [`SchemaFormat::Full`].
     pub schema_format: SchemaFormat,
+=======
+>>>>>>> origin/main
 }
 
 impl Default for GenerateOptions {
@@ -247,8 +257,11 @@ impl Default for GenerateOptions {
             structured_retries: 1,
             on_invalid_output: OnInvalidOutput::Strict,
             structuring: None,
+<<<<<<< HEAD
             schema_injection: SchemaInjection::Auto,
             schema_format: SchemaFormat::Full,
+=======
+>>>>>>> origin/main
         }
     }
 }
@@ -266,8 +279,11 @@ impl fmt::Debug for GenerateOptions {
             .field("structured_retries", &self.structured_retries)
             .field("on_invalid_output", &self.on_invalid_output)
             .field("structuring", &self.structuring)
+<<<<<<< HEAD
             .field("schema_injection", &self.schema_injection)
             .field("schema_format", &self.schema_format)
+=======
+>>>>>>> origin/main
             .finish()
     }
 }
@@ -342,6 +358,7 @@ impl GenerateOptions {
         self
     }
 
+<<<<<<< HEAD
     /// Sets how `generate_as` gives the model the schema.
     #[must_use]
     pub fn with_schema_injection(mut self, injection: SchemaInjection) -> Self {
@@ -356,6 +373,8 @@ impl GenerateOptions {
         self
     }
 
+=======
+>>>>>>> origin/main
     /// Has `generate_as` structure the answer with a second model.
     #[must_use]
     pub fn with_structuring_model(mut self, structuring: StructuringModel) -> Self {

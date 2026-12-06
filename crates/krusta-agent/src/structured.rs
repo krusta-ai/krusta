@@ -13,7 +13,10 @@ use std::sync::Arc;
 use crate::input::AgentInput;
 use crate::options::{GenerateOptions, StructuringInput, StructuringModel};
 use crate::output::{AgentOutput, InvalidAnswer, Structured};
+<<<<<<< HEAD
 use crate::schema::SchemaPrompt;
+=======
+>>>>>>> origin/main
 use crate::trace::{RunTracer, SpanError};
 
 /// System instructions of a structuring call without its own.
@@ -80,8 +83,12 @@ pub(crate) fn invalid_output(err: serde_json::Error, raw: &str) -> Error {
 /// The structured-output half of one `generate_as` run: schema, retries, fallback,
 /// structuring model and the trace error to report.
 pub(crate) struct OutputJob<T> {
+<<<<<<< HEAD
     /// The schema and how it is sent (to the agent's model, or to the structuring model).
     schema: SchemaPrompt,
+=======
+    schema: Value,
+>>>>>>> origin/main
     /// Corrections left.
     pub(crate) retries: u32,
     fallback: Option<T>,
@@ -107,11 +114,15 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
             .filter(|s| s.input == StructuringInput::Conversation)
             .map(|_| input.messages().to_vec());
         Self {
+<<<<<<< HEAD
             schema: SchemaPrompt::new(
                 output_schema::<T>(),
                 options.schema_injection,
                 options.schema_format,
             ),
+=======
+            schema: output_schema::<T>(),
+>>>>>>> origin/main
             retries: options.structured_retries,
             fallback,
             structuring,
@@ -121,9 +132,15 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
         }
     }
 
+<<<<<<< HEAD
     /// The schema of the agent's own requests: none with a structuring model, which
     /// answers in prose and leaves the schema to the structuring call.
     pub(crate) fn agent_schema(&self) -> Option<SchemaPrompt> {
+=======
+    /// The `output_schema` of the agent's own requests: none with a structuring model,
+    /// which answers in prose and leaves the schema to the structuring call.
+    pub(crate) fn agent_schema(&self) -> Option<Value> {
+>>>>>>> origin/main
         self.structuring.is_none().then(|| self.schema.clone())
     }
 
@@ -154,7 +171,11 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
         });
         let attempt = structure::<T>(
             structuring,
+<<<<<<< HEAD
             self.schema.clone(),
+=======
+            &self.schema,
+>>>>>>> origin/main
             transcript.as_deref(),
             &output.text,
             self.retries,
@@ -205,11 +226,20 @@ pub(crate) struct Attempt<T> {
 }
 
 /// Asks the structuring model to turn `answer` into `T`, retrying up to `retries` times
+<<<<<<< HEAD
 /// after an answer that does not parse. The schema goes in as `schema` says, with the same
 /// `Auto` fallback as the agent's own model. Each call is a `chat` span of the run's trace.
 pub(crate) async fn structure<T: DeserializeOwned>(
     structuring: &StructuringModel,
     mut schema: SchemaPrompt,
+=======
+/// after an answer that does not parse. Falls back to schema-in-instructions once when the
+/// provider answers `unsupported` to `output_schema`, like the agent's own model. Each call
+/// is a `chat` span of the run's trace.
+pub(crate) async fn structure<T: DeserializeOwned>(
+    structuring: &StructuringModel,
+    schema: &Value,
+>>>>>>> origin/main
     transcript: Option<&str>,
     answer: &str,
     mut retries: u32,
@@ -227,14 +257,22 @@ pub(crate) async fn structure<T: DeserializeOwned>(
         None => format!("Convert this answer into the JSON value:\n\n{answer}"),
     };
     let mut request = ModelRequest {
+<<<<<<< HEAD
         system: None,
         messages: vec![Message::user(prompt)],
         tools: Vec::new(),
         output_schema: None,
+=======
+        system: Some(system),
+        messages: vec![Message::user(prompt)],
+        tools: Vec::new(),
+        output_schema: Some(schema.clone()),
+>>>>>>> origin/main
         settings: ModelSettings::default(),
     };
     let mut usage = Usage::default();
     loop {
+<<<<<<< HEAD
         let mut inline = schema.apply(Some(&system), &mut request);
         let mut response = call(structuring, &request, tracer).await;
         if let Err(err) = &response
@@ -246,6 +284,18 @@ pub(crate) async fn structure<T: DeserializeOwned>(
             response = call(structuring, &request, tracer).await;
         }
         SchemaPrompt::restore(&mut request, inline);
+=======
+        let mut response = call(structuring, &request, tracer).await;
+        if let Err(err) = &response
+            && err.code() == ErrorCode::Unsupported
+            && request.output_schema.is_some()
+        {
+            request.output_schema = None;
+            let system = request.system.take().unwrap_or_default();
+            request.system = Some(format!("{system}\n\n{}", fallback_instructions(schema)));
+            response = call(structuring, &request, tracer).await;
+        }
+>>>>>>> origin/main
         let response = response?;
         usage += response.usage;
         let text = response.message.text();

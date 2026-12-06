@@ -118,10 +118,14 @@ mod trace;
 
 pub use agent::{Agent, AgentBuilder, DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_MAX_STEPS};
 pub use input::AgentInput;
+<<<<<<< HEAD
 pub use options::{
     GenerateOptions, OnInvalidOutput, SchemaFormat, SchemaInjection, StructuringInput,
     StructuringModel,
 };
+=======
+pub use options::{GenerateOptions, OnInvalidOutput, StructuringInput, StructuringModel};
+>>>>>>> origin/main
 pub use output::{AgentOutput, InvalidAnswer, Step, StopReason, Structured};
 pub use stream::AgentStream;
 pub use suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL};
