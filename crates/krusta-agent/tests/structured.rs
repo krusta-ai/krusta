@@ -7,7 +7,7 @@ mod support;
 
 use std::sync::Arc;
 
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
 use krusta_core::ErrorCode;
 use krusta_core::message::Role;
 use serde::Deserialize;
@@ -293,4 +293,137 @@ async fn fallback_is_used_once_the_retries_are_spent() {
     assert_eq!(model.requests().len(), 2);
     let roles: Vec<Role> = result.output.messages.iter().map(|m| m.role).collect();
     assert_eq!(roles, [Role::Assistant, Role::User, Role::Assistant]);
+}
+
+fn structuring(model: &Arc<ScriptedModel>) -> StructuringModel {
+    StructuringModel::from_arc(Arc::clone(model) as _)
+}
+
+#[tokio::test]
+async fn a_structuring_model_turns_the_answer_into_the_value() {
+    let main = ScriptedModel::new([text("It is 29 degrees in Recife.")]);
+    let structurer = ScriptedModel::new([text(r#"{"city": "Recife", "celsius": 29}"#)]);
+
+    let result = agent(&main)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default().with_structuring_model(structuring(&structurer)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.city, "Recife");
+    assert!(result.invalid.is_none());
+    assert_eq!(result.output.text, "It is 29 degrees in Recife.");
+    assert_eq!(
+        result.output.messages.len(),
+        1,
+        "structuring calls are not messages"
+    );
+    assert_eq!(result.output.usage().total(), 24, "both calls count");
+    let main_requests = main.requests();
+    assert_eq!(main_requests.len(), 1);
+    assert!(
+        main_requests[0].output_schema.is_none(),
+        "the agent answers in prose"
+    );
+    let requests = structurer.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request.output_schema.as_ref().unwrap()["properties"]["celsius"]["type"],
+        "number"
+    );
+    assert_eq!(request.tools.len(), 0, "no tools");
+    assert_eq!(request.messages.len(), 1, "no history by default");
+    assert!(
+        request.messages[0]
+            .text()
+            .contains("It is 29 degrees in Recife.")
+    );
+    assert!(request.system.as_deref().unwrap().contains("JSON"));
+}
+
+#[tokio::test]
+async fn a_structuring_model_can_see_the_history_and_its_own_instructions() {
+    let main = ScriptedModel::new([text("Hot.")]);
+    let structurer = ScriptedModel::new([text(r#"{"city": "Recife", "celsius": 31}"#)]);
+
+    agent(&main)
+        .generate_as::<Weather>(
+            "Weather in Recife?",
+            GenerateOptions::default().with_structuring_model(
+                structuring(&structurer)
+                    .with_history(true)
+                    .with_instructions("Extract the weather."),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let request = &structurer.requests()[0];
+    let roles: Vec<Role> = request.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
+    assert_eq!(request.messages[0].text(), "Weather in Recife?");
+    assert_eq!(request.system.as_deref(), Some("Extract the weather."));
+}
+
+#[tokio::test]
+async fn a_structuring_model_is_retried_and_falls_back_to_instructions() {
+    let main = ScriptedModel::new([text("29 degrees in Recife.")]);
+    let structurer = ScriptedModel::rejecting_output_schema([
+        text("Recife"),
+        text(r#"{"city": "Recife", "celsius": 29}"#),
+    ]);
+
+    let result = agent(&main)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default().with_structuring_model(structuring(&structurer)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.celsius, 29.0);
+    assert_eq!(main.requests().len(), 1, "the agent's run is not repeated");
+    let requests = structurer.requests();
+    assert_eq!(requests.len(), 3, "rejected, invalid answer, retry");
+    assert!(requests[1].output_schema.is_none());
+    assert!(requests[1].system.as_deref().unwrap().contains("celsius"));
+    assert_eq!(
+        requests[2].messages.len(),
+        3,
+        "answer, invalid reply, correction"
+    );
+    assert!(requests[2].messages[2].text().contains("not valid"));
+}
+
+#[tokio::test]
+async fn an_invalid_structured_answer_uses_the_fallback_or_fails() {
+    let main = ScriptedModel::new([text("Hot."), text("Hot.")]);
+    let structurer = ScriptedModel::new([text("no json"), text("still no json")]);
+    let options = || {
+        GenerateOptions::default()
+            .with_structured_retries(0)
+            .with_structuring_model(structuring(&structurer))
+    };
+
+    let result = agent(&main)
+        .generate_as::<Weather>(
+            "Weather?",
+            options().with_on_invalid_output(OnInvalidOutput::Fallback(
+                json!({"city": "?", "celsius": 0}),
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.value.city, "?");
+    assert!(result.invalid.is_some());
+
+    let err = agent(&main)
+        .generate_as::<Weather>("Weather?", options())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Model);
+    assert!(err.message().contains("still no json"), "{}", err.message());
 }

@@ -89,6 +89,17 @@ pub struct Structured<T> {
     pub invalid: Option<InvalidAnswer>,
 }
 
+impl<T> Structured<T> {
+    /// A result whose value is the model's answer.
+    pub(crate) fn parsed(value: T, output: AgentOutput) -> Self {
+        Self {
+            value,
+            output,
+            invalid: None,
+        }
+    }
+}
+
 /// Why the model's last answer was not used as the value of a [`Structured`] result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

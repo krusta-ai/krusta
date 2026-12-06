@@ -117,7 +117,7 @@ mod trace;
 
 pub use agent::{Agent, AgentBuilder, DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_MAX_STEPS};
 pub use input::AgentInput;
-pub use options::{GenerateOptions, OnInvalidOutput};
+pub use options::{GenerateOptions, OnInvalidOutput, StructuringModel};
 pub use output::{AgentOutput, InvalidAnswer, Step, StopReason, Structured};
 pub use stream::AgentStream;
 pub use suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL};

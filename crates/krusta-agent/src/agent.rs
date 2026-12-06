@@ -17,10 +17,10 @@ use serde::de::DeserializeOwned;
 
 use crate::input::AgentInput;
 use crate::options::{GenerateOptions, OnInvalidOutput};
-use crate::output::{AgentOutput, InvalidAnswer, StopReason, Structured};
+use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
-use crate::structured;
+use crate::structured::{self, OutputJob};
 use crate::suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL, SuspendedRuns};
 use crate::trace::{RunTracer, SpanError};
 
@@ -473,6 +473,15 @@ impl Agent {
     /// With memory, the history is saved only when the run completes (a parsed value or the
     /// fallback).
     ///
+    /// With [`GenerateOptions::structuring`] the agent's model gets no `output_schema` and
+    /// answers freely; once its run completes (and, with memory, is saved), the
+    /// [`StructuringModel`](crate::StructuringModel) receives the final answer (and the
+    /// run's input and messages when `include_history` is set) with the schema. Retries,
+    /// the schema-in-instructions fallback and [`OnInvalidOutput`] then apply to the
+    /// structuring calls; their usage is added to the run's, and they are not part of
+    /// `output.messages`. A structuring failure fails `generate_as`, but the agent's run is
+    /// already saved.
+    ///
     /// A call to a tool that needs approval fails the run with `unsupported`: a structured
     /// run cannot be suspended yet. Use [`generate`](Self::generate) or
     /// [`stream`](Self::stream) with such tools.
@@ -521,7 +530,7 @@ impl Agent {
     where
         T: JsonSchema + DeserializeOwned,
     {
-        let mut fallback = match &options.on_invalid_output {
+        let fallback = match &options.on_invalid_output {
             OnInvalidOutput::Strict => None,
             OnInvalidOutput::Fallback(value) => {
                 Some(serde_json::from_value::<T>(value.clone()).map_err(|err| {
@@ -534,17 +543,16 @@ impl Agent {
             }
         };
         let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
-        let mut retries = options.structured_retries;
+        let input: AgentInput = input.into();
+        let mut job = OutputJob::new(&mut options, &input, fallback);
         let mut state = RunState::new(
             Arc::clone(&self.config),
             run_id,
-            input.into(),
+            input,
             options,
-            Some(structured::output_schema::<T>()),
+            job.agent_schema(),
         )?;
-        let tracer = state.tracer();
-        // The trace's error when the run's own error quotes the model's answer.
-        let mut trace_error = None;
+        job.tracer = state.tracer();
         let result = async {
             loop {
                 let stop = state.run_steps(&Sink::Discard).await?;
@@ -558,44 +566,34 @@ impl Agent {
                         "the run reached max_steps without a final answer to parse",
                     ));
                 }
+                if job.has_structuring_model() {
+                    let mut output = state.finish(stop).await?;
+                    return match job.structure(&mut output).await? {
+                        Ok(value) => Ok(Structured::parsed(value, output)),
+                        Err((err, text)) => job.give_up(err, &text, output),
+                    };
+                }
                 let text = state.last_text();
                 let err = match structured::parse::<T>(&text) {
-                    Ok(value) => {
-                        let output = state.finish(stop).await?;
-                        return Ok(Structured {
-                            value,
-                            output,
-                            invalid: None,
-                        });
-                    }
+                    Ok(value) => return Ok(Structured::parsed(value, state.finish(stop).await?)),
                     Err(err) => err,
                 };
-                if retries > 0 {
-                    retries -= 1;
+                if job.retries > 0 {
+                    job.retries -= 1;
                     state.push_message(structured::retry_message(&err));
                     continue;
                 }
-                if let Some(value) = fallback.take() {
-                    let output = state.finish(stop).await?;
-                    if let Some(tracer) = &tracer {
-                        tracer.record_output_fallback();
-                    }
-                    return Ok(Structured {
-                        value,
-                        output,
-                        invalid: Some(InvalidAnswer::from_parse_error(&err)),
-                    });
+                if !job.has_fallback() {
+                    return Err(job.invalid(err, &text));
                 }
-                trace_error = Some(SpanError::InvalidOutput {
-                    line: err.line(),
-                    column: err.column(),
-                });
-                return Err(structured::invalid_output(err, &text));
+                let output = state.finish(stop).await?;
+                return job.give_up(err, &text, output);
             }
         }
         .await;
         let run_error = result.as_ref().err().map(SpanError::Run);
-        end_trace(tracer, trace_error.or(run_error)).await;
+        let trace_error = job.trace_error.take();
+        end_trace(job.tracer.take(), trace_error.or(run_error)).await;
         result
     }
 

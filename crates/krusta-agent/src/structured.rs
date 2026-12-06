@@ -1,10 +1,24 @@
 //! Helpers for structured output (`Agent::generate_as`).
 
-use krusta_core::Error;
+use krusta_core::connector::{ModelRequest, ModelResponse, ModelSettings};
 use krusta_core::message::Message;
+use krusta_core::run::Usage;
+use krusta_core::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+use std::sync::Arc;
+
+use crate::input::AgentInput;
+use crate::options::{GenerateOptions, StructuringModel};
+use crate::output::{AgentOutput, InvalidAnswer, Structured};
+use crate::trace::{RunTracer, SpanError};
+
+/// System instructions of a structuring call without its own.
+const STRUCTURING_INSTRUCTIONS: &str = "You convert another assistant's answer into a JSON \
+     value that matches the requested JSON Schema. Use only information from the answer \
+     and the conversation; do not add facts.";
 
 /// Longest raw answer, in bytes, quoted in an invalid-output error.
 const MAX_RAW_IN_ERROR: usize = 2048;
@@ -68,6 +82,203 @@ pub(crate) fn invalid_output(err: serde_json::Error, raw: &str) -> Error {
         &raw[..end]
     ))
     .with_source(err)
+}
+
+/// The structured-output half of one `generate_as` run: schema, retries, fallback,
+/// structuring model and the trace error to report.
+pub(crate) struct OutputJob<T> {
+    schema: Value,
+    /// Corrections left.
+    pub(crate) retries: u32,
+    fallback: Option<T>,
+    structuring: Option<StructuringModel>,
+    /// The run's input, kept for a structuring model that sees the history.
+    history: Option<Vec<Message>>,
+    /// The run's tracer, once the run started.
+    pub(crate) tracer: Option<Arc<RunTracer>>,
+    /// The trace's error when the run's own error quotes the model's answer.
+    pub(crate) trace_error: Option<SpanError<'static>>,
+}
+
+impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
+    /// Takes the structured-output settings out of `options`.
+    pub(crate) fn new(
+        options: &mut GenerateOptions,
+        input: &AgentInput,
+        fallback: Option<T>,
+    ) -> Self {
+        let structuring = options.structuring.take();
+        let history = structuring
+            .as_ref()
+            .filter(|s| s.include_history)
+            .map(|_| input.messages().to_vec());
+        Self {
+            schema: output_schema::<T>(),
+            retries: options.structured_retries,
+            fallback,
+            structuring,
+            history,
+            tracer: None,
+            trace_error: None,
+        }
+    }
+
+    /// The `output_schema` of the agent's own requests: none with a structuring model,
+    /// which answers in prose and leaves the schema to the structuring call.
+    pub(crate) fn agent_schema(&self) -> Option<Value> {
+        self.structuring.is_none().then(|| self.schema.clone())
+    }
+
+    pub(crate) fn has_structuring_model(&self) -> bool {
+        self.structuring.is_some()
+    }
+
+    pub(crate) fn has_fallback(&self) -> bool {
+        self.fallback.is_some()
+    }
+
+    /// Asks the structuring model to turn `output`'s answer into `T`, adding its usage to
+    /// the run's. Called only when [`has_structuring_model`](Self::has_structuring_model).
+    pub(crate) async fn structure(
+        &mut self,
+        output: &mut AgentOutput,
+    ) -> Result<std::result::Result<T, (serde_json::Error, String)>> {
+        let Some(structuring) = &self.structuring else {
+            return Err(Error::internal(
+                "generate_as: structuring without a structuring model",
+            ));
+        };
+        let mut messages = self.history.take().unwrap_or_default();
+        if structuring.include_history {
+            messages.extend(output.messages.iter().cloned());
+        }
+        let attempt = structure::<T>(
+            structuring,
+            &self.schema,
+            messages,
+            &output.text,
+            self.retries,
+            self.tracer.as_deref(),
+        )
+        .await?;
+        output.run.usage += attempt.usage;
+        Ok(attempt.result)
+    }
+
+    /// Ends a completed run whose last answer did not parse: the fallback value when one
+    /// is configured, otherwise the invalid-output error.
+    pub(crate) fn give_up(
+        &mut self,
+        err: serde_json::Error,
+        text: &str,
+        output: AgentOutput,
+    ) -> Result<Structured<T>> {
+        let Some(value) = self.fallback.take() else {
+            return Err(self.invalid(err, text));
+        };
+        if let Some(tracer) = &self.tracer {
+            tracer.record_output_fallback();
+        }
+        Ok(Structured {
+            value,
+            output,
+            invalid: Some(InvalidAnswer::from_parse_error(&err)),
+        })
+    }
+
+    /// The invalid-output error, recording its fixed trace error.
+    pub(crate) fn invalid(&mut self, err: serde_json::Error, text: &str) -> Error {
+        self.trace_error = Some(SpanError::InvalidOutput {
+            line: err.line(),
+            column: err.column(),
+        });
+        invalid_output(err, text)
+    }
+}
+
+/// What a [`structure`] call produced.
+pub(crate) struct Attempt<T> {
+    /// The value, or the parse error of the last attempt and its raw text.
+    pub(crate) result: std::result::Result<T, (serde_json::Error, String)>,
+    /// Usage of every structuring call.
+    pub(crate) usage: Usage,
+}
+
+/// Asks the structuring model to turn `answer` into `T`, retrying up to `retries` times
+/// after an answer that does not parse. Falls back to schema-in-instructions once when the
+/// provider answers `unsupported` to `output_schema`, like the agent's own model. Each call
+/// is a `chat` span of the run's trace.
+pub(crate) async fn structure<T: DeserializeOwned>(
+    structuring: &StructuringModel,
+    schema: &Value,
+    mut messages: Vec<Message>,
+    answer: &str,
+    mut retries: u32,
+    tracer: Option<&RunTracer>,
+) -> Result<Attempt<T>> {
+    let system = structuring
+        .instructions
+        .clone()
+        .unwrap_or_else(|| STRUCTURING_INSTRUCTIONS.to_owned());
+    messages.push(Message::user(format!(
+        "Convert this answer into the JSON value:\n\n{answer}"
+    )));
+    let mut request = ModelRequest {
+        system: Some(system),
+        messages,
+        tools: Vec::new(),
+        output_schema: Some(schema.clone()),
+        settings: ModelSettings::default(),
+    };
+    let mut usage = Usage::default();
+    loop {
+        let mut response = call(structuring, &request, tracer).await;
+        if let Err(err) = &response
+            && err.code() == ErrorCode::Unsupported
+            && request.output_schema.is_some()
+        {
+            request.output_schema = None;
+            let system = request.system.take().unwrap_or_default();
+            request.system = Some(format!("{system}\n\n{}", fallback_instructions(schema)));
+            response = call(structuring, &request, tracer).await;
+        }
+        let response = response?;
+        usage += response.usage;
+        let text = response.message.text();
+        match parse::<T>(&text) {
+            Ok(value) => {
+                return Ok(Attempt {
+                    result: Ok(value),
+                    usage,
+                });
+            }
+            Err(err) if retries > 0 => {
+                retries -= 1;
+                request.messages.push(response.message);
+                request.messages.push(retry_message(&err));
+            }
+            Err(err) => {
+                return Ok(Attempt {
+                    result: Err((err, text)),
+                    usage,
+                });
+            }
+        }
+    }
+}
+
+/// One structuring call, in a `chat` span when tracing.
+async fn call(
+    structuring: &StructuringModel,
+    request: &ModelRequest,
+    tracer: Option<&RunTracer>,
+) -> Result<ModelResponse> {
+    let span = tracer.map(|tracer| (tracer, tracer.start_chat(&structuring.model.info())));
+    let result = structuring.model.generate(request).await;
+    if let Some((tracer, span_id)) = span {
+        tracer.end_chat(&span_id, result.as_ref().map(|r| r.usage));
+    }
+    result
 }
 
 #[cfg(test)]
