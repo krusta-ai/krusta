@@ -1,13 +1,15 @@
-//! [`D1Store`]: threads, messages, runs, checkpoints and queued-run records in a
-//! Cloudflare D1 database, over the D1 REST API.
+//! [`D1Store`]: threads, messages, runs, checkpoints, queued-run records and resources in
+//! a Cloudflare D1 database, over the D1 REST API.
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
+    resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
+use krusta_core::principal::PrincipalKey;
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::{Error, ErrorCode, Result};
 use reqwest::Method;
@@ -17,9 +19,14 @@ use serde_json::{Map, Value};
 
 use crate::client::{ApiFailure, CloudflareClient};
 
-/// Statements run by [`D1Store::migrate`], in order. Every one is idempotent; new ones are
-/// appended, released ones never change.
-const MIGRATIONS: &[&str] = &[
+/// The schema version this release writes into `krusta_schema`. Version 1 is the schema
+/// of earlier releases, which recorded no version; version 2 keys every table by tenant.
+const SCHEMA_VERSION: i64 = 2;
+
+/// The tables of schema version 1, as earlier releases created them. Every statement is
+/// idempotent; [`D1Store::migrate`] runs them before [`TENANT_MIGRATION`] so a fresh
+/// database and an earlier one take the same path. Released statements never change.
+const SCHEMA_V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS krusta_threads (
         id TEXT PRIMARY KEY,
         resource_id TEXT NOT NULL,
@@ -50,60 +57,315 @@ const MIGRATIONS: &[&str] = &[
     )",
 ];
 
+/// Whether `$1` (a JSON column) holds an owner of an earlier release at `$2` (a JSON
+/// path): an object without `type`, `{"user_id"?, "tenant_id"?}`. `CASE` evaluates
+/// `json_type` only for valid JSON, which it needs.
+macro_rules! earlier_owner {
+    ($body:literal, $path:literal) => {
+        concat!(
+            "CASE WHEN json_valid(",
+            $body,
+            ") THEN json_type(",
+            $body,
+            ", '",
+            $path,
+            "') = 'object' AND json_type(",
+            $body,
+            ", '",
+            $path,
+            ".type') IS NULL ELSE 0 END"
+        )
+    };
+}
+
+/// Threads and runs of schema version 1 with the tenant each one moves to: the tenant of
+/// an earlier owner, else the `tenant_id` of the body, else `default`. Columns: `tenant`
+/// plus the table's own columns and `earlier`. A body that is not JSON goes to `default`.
+macro_rules! v1_with_tenant {
+    ($table:literal, $columns:literal) => {
+        concat!(
+            "SELECT ",
+            $columns,
+            ", earlier, CAST(
+                 CASE WHEN earlier
+                      THEN COALESCE(json_extract(body, '$.owner.tenant_id'),
+                                    json_extract(body, '$.tenant_id'), 'default')
+                      WHEN json_valid(body)
+                      THEN COALESCE(json_extract(body, '$.tenant_id'), 'default')
+                      ELSE 'default' END AS TEXT) AS tenant
+             FROM (SELECT ",
+            $columns,
+            ", ",
+            earlier_owner!("body", "$.owner"),
+            " AS earlier FROM ",
+            $table,
+            ")"
+        )
+    };
+}
+
+/// Threads of schema version 1 with their tenant ([`v1_with_tenant!`]).
+macro_rules! v1_threads {
+    () => {
+        v1_with_tenant!("krusta_threads", "id, resource_id, created_at, body")
+    };
+}
+
+/// Runs of schema version 1 with their tenant ([`v1_with_tenant!`]).
+macro_rules! v1_runs {
+    () => {
+        v1_with_tenant!("krusta_runs", "id, body")
+    };
+}
+
+/// Queued runs of schema version 1 with the tenant of their context: an earlier context
+/// (`user_id` and `tenant_id` instead of `caller`) gives its `tenant_id`, a current one
+/// its caller's tenant, else `default`.
+macro_rules! v1_queued_runs {
+    () => {
+        "SELECT run_id, body, earlier, CAST(
+             CASE WHEN earlier
+                  THEN COALESCE(json_extract(body, '$.context.tenant_id'), 'default')
+                  WHEN json_valid(body)
+                  THEN COALESCE(json_extract(body, '$.context.caller.scope.tenant_id'),
+                                'default')
+                  ELSE 'default' END AS TEXT) AS tenant
+         FROM (
+             SELECT run_id, body,
+                 CASE WHEN json_valid(body)
+                      THEN json_type(body, '$.context.caller') IS NULL
+                           AND (json_type(body, '$.context.user_id') IS NOT NULL
+                                OR json_type(body, '$.context.tenant_id') IS NOT NULL)
+                      ELSE 0 END AS earlier
+             FROM krusta_queued_runs
+         )"
+    };
+}
+
+/// The body of an earlier thread or run in the current shape: `tenant_id` set to the
+/// row's tenant, and an earlier owner rewritten as a `Principal` (`{"type": "user", ...}`
+/// with its `user_id`, or `null` when it had only a tenant).
+macro_rules! current_body {
+    () => {
+        "CASE WHEN earlier
+              THEN json_set(body, '$.tenant_id', tenant, '$.owner', json(
+                       CASE WHEN json_extract(body, '$.owner.user_id') IS NOT NULL
+                            THEN json_object('type', 'user',
+                                             'user_id', json_extract(body, '$.owner.user_id'))
+                            END))
+              WHEN json_valid(body) THEN json_set(body, '$.tenant_id', tenant)
+              ELSE body END"
+    };
+}
+
+/// Every distinct tenant the tenant migration would write, for [`D1Store::migrate`] to
+/// check with [`TenantId`] before it changes anything. Checkpoints and messages follow
+/// their run and thread, so they add none.
+const V1_TENANTS: &str = concat!(
+    "SELECT DISTINCT tenant FROM (",
+    "SELECT tenant FROM (",
+    v1_threads!(),
+    ") UNION ",
+    "SELECT tenant FROM (",
+    v1_runs!(),
+    ") UNION ",
+    "SELECT tenant FROM (",
+    v1_queued_runs!(),
+    "))"
+);
+
+/// Application tables whose schema names a `krusta_` table after `REFERENCES`: the
+/// tenant migration drops and rebuilds the store's tables, which would delete rows that
+/// cascade from them. `sqlite_master` is the one schema source D1 documents.
+const FOREIGN_KEYS_INTO_KRUSTA: &str = "SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name NOT LIKE 'krusta\\_%' ESCAPE '\\'
+      AND lower(sql) LIKE '%references%krusta\\_%' ESCAPE '\\'
+    LIMIT 1";
+
+/// Schema version 2 (RFC 0011): `tenant_id` becomes the first column of every key, so the
+/// same id in two tenants names two records. `SQLite` cannot change a primary key in
+/// place, so each table is rebuilt: create the new table, copy the rows, drop the old one,
+/// rename. Existing rows go to the tenant recorded in their owner (or a queued run's
+/// context), or `default`; messages and checkpoints follow their thread and run; earlier
+/// owners and contexts are rewritten in the current shape.
+///
+/// All statements go in one `batch` request, which D1 runs as one SQL transaction (as the
+/// docs of D1's `batch()` describe it): if one fails, none is kept. The first one creates `krusta_schema` without `IF NOT EXISTS`, so
+/// a second migration that raced this one fails before it reads anything.
+const TENANT_MIGRATION: &[&str] = &[
+    "CREATE TABLE krusta_schema (
+        id INTEGER PRIMARY KEY CHECK (id = 0),
+        version INTEGER NOT NULL
+    )",
+    "CREATE TABLE krusta_threads_v2 (
+        tenant_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, id)
+    )",
+    concat!(
+        "INSERT INTO krusta_threads_v2 (tenant_id, id, resource_id, created_at, body)
+         SELECT tenant, id, resource_id, created_at, ",
+        current_body!(),
+        " FROM (",
+        v1_threads!(),
+        ")"
+    ),
+    "CREATE TABLE krusta_messages_v2 (
+        tenant_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        pos INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, thread_id, pos),
+        FOREIGN KEY (tenant_id, thread_id)
+            REFERENCES krusta_threads_v2 (tenant_id, id) ON DELETE CASCADE
+    )",
+    // Messages without a thread could never be read, and are not copied. Thread ids were
+    // unique before this migration, so the join finds at most one thread.
+    "INSERT INTO krusta_messages_v2 (tenant_id, thread_id, pos, body)
+     SELECT t.tenant_id, m.thread_id, m.pos, m.body
+     FROM krusta_messages AS m JOIN krusta_threads_v2 AS t ON t.id = m.thread_id",
+    "CREATE TABLE krusta_runs_v2 (
+        tenant_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, id)
+    )",
+    concat!(
+        "INSERT INTO krusta_runs_v2 (tenant_id, id, body) SELECT tenant, id, ",
+        current_body!(),
+        " FROM (",
+        v1_runs!(),
+        ")"
+    ),
+    "CREATE TABLE krusta_checkpoints_v2 (
+        tenant_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, run_id, seq)
+    )",
+    // Run ids were unique before this migration, so the join finds at most one run.
+    "INSERT INTO krusta_checkpoints_v2 (tenant_id, run_id, seq, body)
+     SELECT COALESCE(r.tenant_id, 'default'), c.run_id, c.seq, c.body
+     FROM krusta_checkpoints AS c LEFT JOIN krusta_runs_v2 AS r ON r.id = c.run_id",
+    "CREATE TABLE krusta_queued_runs_v2 (
+        tenant_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, run_id)
+    )",
+    concat!(
+        "INSERT INTO krusta_queued_runs_v2 (tenant_id, run_id, body)
+         SELECT tenant, run_id,
+             CASE WHEN earlier
+                  THEN json_set(
+                           json_remove(body, '$.context.user_id', '$.context.tenant_id'),
+                           '$.context.caller',
+                           json_object(
+                               'principal', json(
+                                   CASE WHEN json_extract(body, '$.context.user_id') IS NOT NULL
+                                        THEN json_object('type', 'user', 'user_id',
+                                                         json_extract(body, '$.context.user_id'))
+                                        END),
+                               'scope', json_object('tenant_id', tenant),
+                               'roles', json_array()))
+                  ELSE body END
+         FROM (",
+        v1_queued_runs!(),
+        ")"
+    ),
+    // Messages first: they reference the old threads.
+    "DROP TABLE krusta_messages",
+    "DROP TABLE krusta_threads",
+    "DROP TABLE krusta_runs",
+    "DROP TABLE krusta_checkpoints",
+    "DROP TABLE krusta_queued_runs",
+    // Renaming a table also renames it in the foreign keys that point at it.
+    "ALTER TABLE krusta_threads_v2 RENAME TO krusta_threads",
+    "ALTER TABLE krusta_messages_v2 RENAME TO krusta_messages",
+    "ALTER TABLE krusta_runs_v2 RENAME TO krusta_runs",
+    "ALTER TABLE krusta_checkpoints_v2 RENAME TO krusta_checkpoints",
+    "ALTER TABLE krusta_queued_runs_v2 RENAME TO krusta_queued_runs",
+    // Serves `list_threads`: per tenant and resource, newest first, id as tie-breaker.
+    "CREATE INDEX krusta_threads_by_tenant_resource
+        ON krusta_threads (tenant_id, resource_id, created_at DESC, id)",
+    // Resources (RFC 0011): keyed by tenant, owner key (empty for no owner) and id. The
+    // body is the JSON `Resource`.
+    "CREATE TABLE krusta_resources (
+        tenant_id TEXT NOT NULL,
+        owner_key TEXT NOT NULL,
+        id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, owner_key, id)
+    )",
+    "INSERT INTO krusta_schema (id, version) VALUES (0, 2)",
+];
+
 /// Appends all messages in one statement, so the append is atomic on its own (see the
-/// type docs). `?2` is a JSON array of serialized messages; positions continue after the
-/// thread's last one. Nothing is written when the thread does not exist.
-const APPEND_MESSAGES: &str = "INSERT INTO krusta_messages (thread_id, pos, body)
-    SELECT ?1,
-           (SELECT COALESCE(MAX(pos), -1) FROM krusta_messages WHERE thread_id = ?1)
+/// type docs). `?1` is the tenant, `?3` a JSON array of serialized messages; positions
+/// continue after the thread's last one. Nothing is written when the thread does not
+/// exist in the tenant.
+const APPEND_MESSAGES: &str = "INSERT INTO krusta_messages (tenant_id, thread_id, pos, body)
+    SELECT ?1, ?2,
+           (SELECT COALESCE(MAX(pos), -1) FROM krusta_messages
+            WHERE tenant_id = ?1 AND thread_id = ?2)
                + 1 + CAST(j.key AS INTEGER),
            j.value
-    FROM json_each(?2) AS j
-    WHERE EXISTS (SELECT 1 FROM krusta_threads WHERE id = ?1)";
+    FROM json_each(?3) AS j
+    WHERE EXISTS (SELECT 1 FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2)";
 
-/// Writes checkpoint `?2` only if it is exactly `latest + 1` (0 for the first). The
-/// primary key on `(run_id, seq)` backs this up: a duplicate is ignored, never written.
-const PUT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints (run_id, seq, body)
-    SELECT ?1, CAST(?2 AS INTEGER), ?3
-    WHERE (SELECT COALESCE(MAX(seq), -1) + 1 FROM krusta_checkpoints WHERE run_id = ?1)
-          = CAST(?2 AS INTEGER)
+/// Writes checkpoint `?3` of tenant `?1` only if it is exactly `latest + 1` (0 for the
+/// first). The primary key on `(tenant_id, run_id, seq)` backs this up: a duplicate is
+/// ignored, never written.
+const PUT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints (tenant_id, run_id, seq, body)
+    SELECT ?1, ?2, CAST(?3 AS INTEGER), ?4
+    WHERE (SELECT COALESCE(MAX(seq), -1) + 1 FROM krusta_checkpoints
+           WHERE tenant_id = ?1 AND run_id = ?2)
+          = CAST(?3 AS INTEGER)
     ON CONFLICT DO NOTHING";
 
-/// Replaces run `?1` with body `?3` only if the status stored in its body is `?2`. One
-/// statement, so the comparison and the write are atomic; zero rows changed means the
-/// run is missing or has another status.
-const TRANSITION_RUN: &str = "UPDATE krusta_runs SET body = ?3
-    WHERE id = ?1 AND json_extract(body, '$.status') = ?2";
+/// Replaces run `?2` of tenant `?1` with body `?4` only if the status stored in its body
+/// is `?3`. One statement, so the comparison and the write are atomic; zero rows changed
+/// means the run is missing or has another status.
+const TRANSITION_RUN: &str = "UPDATE krusta_runs SET body = ?4
+    WHERE tenant_id = ?1 AND id = ?2 AND json_extract(body, '$.status') = ?3";
 
 /// A [`Store`](krusta_core::connector::Store) in a Cloudflare D1 database, for apps
 /// running outside Workers (servers, CLIs, sandboxes).
 ///
 /// It talks to `POST /accounts/{account_id}/d1/database/{database_id}/query` with bound
-/// parameters. Call [`migrate`](Self::migrate) once (it is idempotent) to create the
-/// `krusta_*` tables.
+/// parameters. Call [`migrate`](Self::migrate) once (it is idempotent) to create or
+/// upgrade the `krusta_*` tables.
 ///
 /// # How the contract is kept
 ///
-/// - **Checkpoints**: `PRIMARY KEY (run_id, seq)` plus one conditional
+/// - **Tenants** (RFC 0011): every key starts with `tenant_id`, so the same id in two
+///   tenants names two records, and every statement is bound to one tenant.
+/// - **Checkpoints**: `PRIMARY KEY (tenant_id, run_id, seq)` plus one conditional
 ///   `INSERT ... SELECT ... WHERE seq = latest + 1 ON CONFLICT DO NOTHING`. D1 runs one
 ///   statement at a time on the database's primary, so the check and the write cannot
 ///   interleave with another writer; zero rows written (or a constraint error) is a
 ///   `conflict`.
-/// - **Atomic appends**: the D1 REST docs do not say whether several statements in one
-///   request (`sql` with `;` or the `batch` form) run in one transaction, so this store
-///   does not rely on it. `append_messages` is a single `INSERT ... SELECT` over
-///   `json_each(?)`, and a single `SQLite` statement is always atomic. It writes nothing
-///   when the thread is missing, which is reported as `not_found`.
+/// - **Atomic appends**: `append_messages` is a single `INSERT ... SELECT` over
+///   `json_each(?)`, and a single `SQLite` statement is always atomic, so it does not
+///   depend on how D1 groups the statements of a request. It writes nothing when the
+///   thread is missing, which is reported as `not_found`.
 /// - **Deletes**: messages reference their thread with `ON DELETE CASCADE` (D1 enforces
 ///   foreign keys by default), and the same request also deletes the messages explicitly,
 ///   so a database with foreign keys disabled is cleaned up too.
 /// - **Conditional run writes**: `transition_run` is a single
-///   `UPDATE ... WHERE id = ? AND json_extract(body, '$.status') = ?`, atomic like any
-///   single `SQLite` statement; the `changes` count in the response's `meta` says whether
-///   it wrote. A run row whose body is not JSON fails the statement (`backend`).
+///   `UPDATE ... WHERE tenant_id = ? AND id = ? AND json_extract(body, '$.status') = ?`,
+///   atomic like any single `SQLite` statement; the `changes` count in the response's
+///   `meta` says whether it wrote. A run row whose body is not JSON fails the statement
+///   (`backend`).
 /// - **Queued runs**: records live in their own `krusta_queued_runs` table (body = the
 ///   record as JSON), with no foreign key to the run, like checkpoints: deleting one never
 ///   touches the run, and nothing but `delete_queued_run` removes one.
+/// - **Resources**: JSON documents keyed by `(tenant_id, owner key, id)`, the owner key
+///   empty for a resource with no owner.
 ///
 /// Parameters are always sent as strings, as the REST API documents them; the SQL casts
 /// them to integers where needed.
@@ -135,6 +397,12 @@ pub struct D1Store {
 struct Statement<'a> {
     sql: &'a str,
     params: Vec<String>,
+}
+
+impl<'a> Statement<'a> {
+    fn new(sql: &'a str, params: Vec<String>) -> Self {
+        Self { sql, params }
+    }
 }
 
 /// Body of a multi-statement request.
@@ -190,17 +458,145 @@ impl D1Store {
         &self.database_id
     }
 
-    /// Creates the `krusta_*` tables and indexes if they do not exist. Safe to run on
-    /// every start.
+    /// Creates the `krusta_*` tables and indexes, or brings those of an earlier release up
+    /// to date. Safe to run on every start, and from several processes at once: an
+    /// up-to-date database only reads `sqlite_master` and `krusta_schema`.
+    ///
+    /// The schema version lives in the `krusta_schema` table. The tables of earlier
+    /// releases (which recorded no version) are keyed by tenant (RFC 0011) in one `batch`
+    /// request, which D1 runs as one SQL transaction: it applies completely or not at all.
+    /// Their rows go to the tenant recorded in their owner (or a queued run's context), or
+    /// `default`, and earlier owners and contexts are rewritten in the current shape;
+    /// messages and checkpoints follow their thread and run.
+    ///
+    /// Fails with `backend`, before it changes anything, when:
+    /// - the database was written by a newer release (a higher schema version);
+    /// - an earlier owner or context names a tenant that [`TenantId`] rejects (fix the
+    ///   stored value and migrate again);
+    /// - an application table has a foreign key into a `krusta_` table: the migration
+    ///   rebuilds those tables, which would delete rows that cascade from them (drop the key
+    ///   and migrate again).
+    ///
+    /// Stop processes running an earlier release before migrating: their statements are
+    /// not bound to a tenant, and a row they write between the checks and the migration is
+    /// not checked.
     pub async fn migrate(&self) -> Result<()> {
-        let statements = MIGRATIONS
+        let version = self.schema_version().await?;
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version > SCHEMA_VERSION {
+            return Err(Error::new(
+                ErrorCode::Backend,
+                format!(
+                    "D1 schema version {version} is newer than {SCHEMA_VERSION}, the newest \
+                     this release knows; upgrade krusta-cloudflare"
+                ),
+            ));
+        }
+        if version == 1 {
+            self.check_tenant_migration().await?;
+        }
+        let statements = SCHEMA_V1
             .iter()
-            .map(|sql| Statement {
-                sql,
-                params: Vec::new(),
-            })
+            .chain(TENANT_MIGRATION)
+            .map(|sql| Statement::new(sql, Vec::new()))
             .collect();
-        self.batch(statements).await.map(drop)
+        match self.batch(statements).await {
+            Ok(_) => Ok(()),
+            // Another process migrated first: its batch created `krusta_schema`, so ours
+            // failed on its first statement and changed nothing.
+            Err(err) => match self.schema_version().await {
+                Ok(SCHEMA_VERSION) => Ok(()),
+                _ => Err(err),
+            },
+        }
+    }
+
+    /// The schema version: the one recorded in `krusta_schema`, else 1 when tables of an
+    /// earlier release exist, else 0 (a fresh database).
+    async fn schema_version(&self) -> Result<i64> {
+        let tables = self
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                   AND name IN ('krusta_schema', 'krusta_threads', 'krusta_messages',
+                                'krusta_runs', 'krusta_checkpoints', 'krusta_queued_runs')",
+                Vec::new(),
+            )
+            .await?
+            .results;
+        let has = |table: &str| {
+            tables
+                .iter()
+                .any(|row| row.get("name").and_then(Value::as_str) == Some(table))
+        };
+        if has("krusta_schema") {
+            let rows = self
+                .query("SELECT version FROM krusta_schema WHERE id = 0", Vec::new())
+                .await?
+                .results;
+            return match rows.first() {
+                Some(row) => integer_column(row, "version"),
+                None => Err(Error::new(
+                    ErrorCode::Backend,
+                    "D1 table krusta_schema has no version row",
+                )),
+            };
+        }
+        Ok(i64::from(!tables.is_empty()))
+    }
+
+    /// The checks of the tenant migration, before it changes anything: no application
+    /// table references a `krusta_` table, and every tenant it would write is a valid
+    /// [`TenantId`]. Earlier releases stored tenants as free-form strings; a row moved to a
+    /// tenant that `TenantId` rejects could never be read.
+    async fn check_tenant_migration(&self) -> Result<()> {
+        // Tables an earlier release did not create yet are created empty first, so the
+        // tenant query below finds every table it reads.
+        let mut statements: Vec<_> = SCHEMA_V1
+            .iter()
+            .map(|sql| Statement::new(sql, Vec::new()))
+            .collect();
+        statements.push(Statement::new(FOREIGN_KEYS_INTO_KRUSTA, Vec::new()));
+        statements.push(Statement::new(V1_TENANTS, Vec::new()));
+        let mut results = self
+            .batch(statements)
+            .await?
+            .into_iter()
+            .skip(SCHEMA_V1.len());
+        let (Some(foreign_keys), Some(tenants)) = (results.next(), results.next()) else {
+            return Err(Error::new(
+                ErrorCode::Backend,
+                "D1 returned fewer results than statements",
+            ));
+        };
+        if let Some(row) = foreign_keys.results.first() {
+            let table = row.get("name").and_then(Value::as_str).unwrap_or("?");
+            return Err(Error::new(
+                ErrorCode::Backend,
+                format!(
+                    "cannot migrate to tenants: table {table} has a foreign key into a \
+                     krusta_ table, which the migration rebuilds; drop the key and migrate \
+                     again"
+                ),
+            ));
+        }
+        for row in &tenants.results {
+            let tenant = row.get("tenant").and_then(Value::as_str).ok_or_else(|| {
+                Error::new(ErrorCode::Backend, "D1 row without text column `tenant`")
+            })?;
+            if let Err(err) = TenantId::try_from(tenant) {
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!(
+                        "cannot migrate D1 to tenants: `{tenant}`, recorded in an earlier \
+                         owner or context, is not a valid tenant id; fix it and migrate again"
+                    ),
+                )
+                .with_source(err));
+            }
+        }
+        Ok(())
     }
 
     /// Runs one statement and returns its result.
@@ -236,11 +632,11 @@ impl D1Store {
             .collect()
     }
 
-    async fn thread_exists(&self, id: &ThreadId) -> Result<bool> {
+    async fn thread_exists(&self, tenant: &TenantId, id: &ThreadId) -> Result<bool> {
         let result = self
             .query(
-                "SELECT 1 AS found FROM krusta_threads WHERE id = ?1",
-                vec![id.to_string()],
+                "SELECT 1 AS found FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2",
+                vec![tenant.to_string(), id.to_string()],
             )
             .await?;
         Ok(!result.results.is_empty())
@@ -301,13 +697,12 @@ fn fetch_limit(page: &PageRequest) -> String {
 #[async_trait]
 impl ThreadStore for D1Store {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
-        // No tenant in the keys until the backend keys by tenant (RFC 0011).
-        ensure_local_tenant(&thread.tenant_id, "D1Store")?;
         let result = self
             .query(
-                "INSERT INTO krusta_threads (id, resource_id, created_at, body)
-                 VALUES (?1, ?2, CAST(?3 AS INTEGER), ?4) ON CONFLICT DO NOTHING",
+                "INSERT INTO krusta_threads (tenant_id, id, resource_id, created_at, body)
+                 VALUES (?1, ?2, ?3, CAST(?4 AS INTEGER), ?5) ON CONFLICT DO NOTHING",
                 vec![
+                    thread.tenant_id.to_string(),
                     thread.id.to_string(),
                     thread.resource_id.to_string(),
                     thread.created_at.as_millis().to_string(),
@@ -325,13 +720,10 @@ impl ThreadStore for D1Store {
     }
 
     async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let threads = self
             .bodies(
-                "SELECT body FROM krusta_threads WHERE id = ?1",
-                vec![id.to_string()],
+                "SELECT body FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2",
+                vec![tenant.to_string(), id.to_string()],
             )
             .await?;
         Ok(threads.into_iter().next())
@@ -343,29 +735,27 @@ impl ThreadStore for D1Store {
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
+        // Separate statements for the first page and the following ones, so the keyset
+        // bound is a plain condition the index on
+        // (tenant_id, resource_id, created_at DESC, id) serves.
         let mut threads: Vec<Thread> = match page.cursor.as_deref() {
             None => {
                 self.bodies(
-                    "SELECT body FROM krusta_threads WHERE resource_id = ?1
-                     ORDER BY created_at DESC, id ASC LIMIT CAST(?2 AS INTEGER)",
-                    vec![resource.to_string(), fetch_limit(page)],
+                    "SELECT body FROM krusta_threads WHERE tenant_id = ?1 AND resource_id = ?2
+                     ORDER BY created_at DESC, id ASC LIMIT CAST(?3 AS INTEGER)",
+                    vec![tenant.to_string(), resource.to_string(), fetch_limit(page)],
                 )
                 .await?
             }
             Some(cursor) => {
                 let ThreadCursor { created_at, id } = ThreadCursor::try_from(cursor)?;
                 self.bodies(
-                    "SELECT body FROM krusta_threads WHERE resource_id = ?1
-                       AND (created_at < CAST(?2 AS INTEGER)
-                            OR (created_at = CAST(?2 AS INTEGER) AND id > ?3))
-                     ORDER BY created_at DESC, id ASC LIMIT CAST(?4 AS INTEGER)",
+                    "SELECT body FROM krusta_threads WHERE tenant_id = ?1 AND resource_id = ?2
+                       AND (created_at < CAST(?3 AS INTEGER)
+                            OR (created_at = CAST(?3 AS INTEGER) AND id > ?4))
+                     ORDER BY created_at DESC, id ASC LIMIT CAST(?5 AS INTEGER)",
                     vec![
+                        tenant.to_string(),
                         resource.to_string(),
                         created_at.as_millis().to_string(),
                         id,
@@ -390,16 +780,16 @@ impl ThreadStore for D1Store {
     }
 
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
-        ensure_local_tenant(tenant, "D1Store")?;
+        let params = || vec![tenant.to_string(), id.to_string()];
         self.batch(vec![
-            Statement {
-                sql: "DELETE FROM krusta_threads WHERE id = ?1",
-                params: vec![id.to_string()],
-            },
-            Statement {
-                sql: "DELETE FROM krusta_messages WHERE thread_id = ?1",
-                params: vec![id.to_string()],
-            },
+            Statement::new(
+                "DELETE FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2",
+                params(),
+            ),
+            Statement::new(
+                "DELETE FROM krusta_messages WHERE tenant_id = ?1 AND thread_id = ?2",
+                params(),
+            ),
         ])
         .await
         .map(drop)
@@ -411,9 +801,8 @@ impl ThreadStore for D1Store {
         thread: &ThreadId,
         messages: &[Message],
     ) -> Result<()> {
-        ensure_local_tenant(tenant, "D1Store")?;
         if messages.is_empty() {
-            return if self.thread_exists(thread).await? {
+            return if self.thread_exists(tenant, thread).await? {
                 Ok(())
             } else {
                 Err(Error::not_found("thread", thread))
@@ -421,7 +810,10 @@ impl ThreadStore for D1Store {
         }
         let bodies = messages.iter().map(to_json).collect::<Result<Vec<_>>>()?;
         let result = self
-            .query(APPEND_MESSAGES, vec![thread.to_string(), to_json(&bodies)?])
+            .query(
+                APPEND_MESSAGES,
+                vec![tenant.to_string(), thread.to_string(), to_json(&bodies)?],
+            )
             .await?;
         if result.meta.changes == 0 {
             return Err(Error::not_found("thread", thread));
@@ -435,14 +827,8 @@ impl ThreadStore for D1Store {
         thread: &ThreadId,
         page: &PageRequest,
     ) -> Result<Page<Message>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         // Positions start at 0, so the first page is everything after -1: one statement
-        // whose plain `pos > ?2` bound seeks the primary key (thread_id, pos).
+        // whose plain `pos > ?3` bound seeks the primary key (tenant_id, thread_id, pos).
         let MessageCursor(after) = match page.cursor.as_deref() {
             Some(cursor) => MessageCursor::try_from(cursor)?,
             None => MessageCursor(-1),
@@ -450,9 +836,14 @@ impl ThreadStore for D1Store {
         let result = self
             .query(
                 "SELECT pos, body FROM krusta_messages
-                 WHERE thread_id = ?1 AND pos > CAST(?2 AS INTEGER)
-                 ORDER BY pos LIMIT CAST(?3 AS INTEGER)",
-                vec![thread.to_string(), after.to_string(), fetch_limit(page)],
+                 WHERE tenant_id = ?1 AND thread_id = ?2 AND pos > CAST(?3 AS INTEGER)
+                 ORDER BY pos LIMIT CAST(?4 AS INTEGER)",
+                vec![
+                    tenant.to_string(),
+                    thread.to_string(),
+                    after.to_string(),
+                    fetch_limit(page),
+                ],
             )
             .await?;
         let mut rows = result.results;
@@ -471,36 +862,68 @@ impl ThreadStore for D1Store {
             .collect::<Result<_>>()?;
         Ok(Page { items, next_cursor })
     }
+
+    async fn put_resource(&self, resource: &Resource) -> Result<()> {
+        let owner_key = resource.owner_key()?;
+        self.query(
+            "INSERT INTO krusta_resources (tenant_id, owner_key, id, body)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (tenant_id, owner_key, id) DO UPDATE SET body = excluded.body",
+            vec![
+                resource.tenant_id.to_string(),
+                owner_key,
+                resource.id.to_string(),
+                to_json(resource)?,
+            ],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn get_resource(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&PrincipalKey>,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>> {
+        let resources = self
+            .bodies(
+                "SELECT body FROM krusta_resources
+                 WHERE tenant_id = ?1 AND owner_key = ?2 AND id = ?3",
+                vec![
+                    tenant.to_string(),
+                    resource_owner_key(owner).to_owned(),
+                    id.to_string(),
+                ],
+            )
+            .await?;
+        Ok(resources.into_iter().next())
+    }
 }
 
 #[async_trait]
 impl RunStore for D1Store {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        ensure_local_tenant(&run.tenant_id, "D1Store")?;
         self.query(
-            "INSERT INTO krusta_runs (id, body) VALUES (?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-            vec![run.id.to_string(), to_json(run)?],
+            "INSERT INTO krusta_runs (tenant_id, id, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT (tenant_id, id) DO UPDATE SET body = excluded.body",
+            vec![run.tenant_id.to_string(), run.id.to_string(), to_json(run)?],
         )
         .await
         .map(drop)
     }
 
     async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let runs = self
             .bodies(
-                "SELECT body FROM krusta_runs WHERE id = ?1",
-                vec![id.to_string()],
+                "SELECT body FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2",
+                vec![tenant.to_string(), id.to_string()],
             )
             .await?;
         Ok(runs.into_iter().next())
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        ensure_local_tenant(tenant, "D1Store")?;
         // SQLite integers are signed 64-bit.
         if i64::try_from(checkpoint.seq).is_err() {
             return Err(Error::invalid_input(format!(
@@ -512,6 +935,7 @@ impl RunStore for D1Store {
             .query(
                 PUT_CHECKPOINT,
                 vec![
+                    tenant.to_string(),
                     checkpoint.run_id.to_string(),
                     checkpoint.seq.to_string(),
                     to_json(checkpoint)?,
@@ -532,14 +956,11 @@ impl RunStore for D1Store {
         tenant: &TenantId,
         run: &RunId,
     ) -> Result<Option<Checkpoint>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let checkpoints = self
             .bodies(
-                "SELECT body FROM krusta_checkpoints WHERE run_id = ?1
+                "SELECT body FROM krusta_checkpoints WHERE tenant_id = ?1 AND run_id = ?2
                  ORDER BY seq DESC LIMIT 1",
-                vec![run.to_string()],
+                vec![tenant.to_string(), run.to_string()],
             )
             .await?;
         Ok(checkpoints.into_iter().next())
@@ -559,11 +980,15 @@ impl RunStore for D1Store {
             )));
         }
         ensure_same_tenant(tenant, &to.tenant_id)?;
-        ensure_local_tenant(tenant, "D1Store")?;
         let result = self
             .query(
                 TRANSITION_RUN,
-                vec![id.to_string(), from.as_str().to_owned(), to_json(to)?],
+                vec![
+                    tenant.to_string(),
+                    id.to_string(),
+                    from.as_str().to_owned(),
+                    to_json(to)?,
+                ],
             )
             .await?;
         Ok(result.meta.changes > 0)
@@ -576,34 +1001,29 @@ impl RunStore for D1Store {
         queued: &QueuedRun,
     ) -> Result<()> {
         ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
-        ensure_local_tenant(tenant, "D1Store")?;
         self.query(
-            "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, ?2)
-             ON CONFLICT (run_id) DO UPDATE SET body = excluded.body",
-            vec![id.to_string(), to_json(queued)?],
+            "INSERT INTO krusta_queued_runs (tenant_id, run_id, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT (tenant_id, run_id) DO UPDATE SET body = excluded.body",
+            vec![tenant.to_string(), id.to_string(), to_json(queued)?],
         )
         .await
         .map(drop)
     }
 
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let records = self
             .bodies(
-                "SELECT body FROM krusta_queued_runs WHERE run_id = ?1",
-                vec![id.to_string()],
+                "SELECT body FROM krusta_queued_runs WHERE tenant_id = ?1 AND run_id = ?2",
+                vec![tenant.to_string(), id.to_string()],
             )
             .await?;
         Ok(records.into_iter().next())
     }
 
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
-        ensure_local_tenant(tenant, "D1Store")?;
         self.query(
-            "DELETE FROM krusta_queued_runs WHERE run_id = ?1",
-            vec![id.to_string()],
+            "DELETE FROM krusta_queued_runs WHERE tenant_id = ?1 AND run_id = ?2",
+            vec![tenant.to_string(), id.to_string()],
         )
         .await
         .map(drop)
