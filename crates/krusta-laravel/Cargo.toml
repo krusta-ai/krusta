@@ -34,6 +34,9 @@ async-trait.workspace = true
 # and laravel-rust.
 axum.workspace = true
 tower.workspace = true
+# `Handle::try_current` for cleanup that a dropped `Krusta::dispatch` spawns (AGENTS.md rule
+# 33). Already in the tree through krusta-server and laravel-rust.
+tokio.workspace = true
 # The framework itself. No default features: the app decides on Inertia and views, and a
 # database driver comes only through the driver features above.
 # Renamed to its library name, `laravel`, so code and tools see the same name.

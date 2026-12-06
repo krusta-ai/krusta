@@ -1,6 +1,10 @@
 //! Queued runs in a Laravel Rust test app (RFC 0007, "Background runs on the app's queues").
 #![cfg(feature = "queue")]
-#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "tests fail loudly on errors"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -282,8 +286,11 @@ impl RunStore for Recording {
     }
 }
 
-/// A queue driver whose pushes always fail.
-struct Broken;
+/// A queue driver whose pushes fail, or never finish when `hangs`.
+#[derive(Clone, Copy)]
+struct Broken {
+    hangs: bool,
+}
 
 /// The jobs `Broken` reserves: none.
 enum NoJob {}
@@ -297,9 +304,15 @@ impl Driver for Broken {
         _payload: String,
         _delay: Duration,
     ) -> impl Future<Output = laravel::Result<()>> {
-        std::future::ready(Err(laravel::Error::from(std::io::Error::other(
-            "queue down",
-        ))))
+        let hangs = self.hangs;
+        async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(laravel::Error::from(std::io::Error::other(
+                "queue down at 10.0.0.5:6379",
+            )))
+        }
     }
 
     fn reserve(&self, _queues: &[String]) -> impl Future<Output = laravel::Result<Option<NoJob>>> {
@@ -337,8 +350,8 @@ impl ReservedJob for NoJob {
     }
 }
 
-#[tokio::test]
-async fn a_failed_push_stores_the_run_as_failed() {
+/// A Krusta on a `Recording` store, and an app whose queue uses `Broken`.
+fn broken_queue(hangs: bool) -> (Krusta, Arc<Recording>, Application) {
     let store = Arc::new(Recording::default());
     let agent = FakeAgent {
         id: echo(),
@@ -356,15 +369,35 @@ async fn a_failed_push_stores_the_run_as_failed() {
                 config
                     .queue
                     .add_connection("broken", ConnectionConfig::custom("broken"));
-                config.queue.default = "broken".to_owned();
+                "broken".clone_into(&mut config.queue.default);
             })
             .with_services(move |app| {
                 app.instance(krusta);
-                app.queue()
-                    .extend("broken", async |_app, _definition| Ok(Broken));
+                if hangs {
+                    app.queue().extend("broken", async |_app, _definition| {
+                        Ok(Broken { hangs: true })
+                    });
+                } else {
+                    app.queue().extend("broken", async |_app, _definition| {
+                        Ok(Broken { hangs: false })
+                    });
+                }
             })
             .create()
     };
+    (krusta, store, app)
+}
+
+/// The run `store` stored first, with its stored error.
+async fn first_run(store: &Recording) -> Run {
+    let runs = store.runs.lock().unwrap().clone();
+    let run_id = runs.first().expect("the run was stored before the push");
+    store.get_run(run_id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_push_stores_the_run_as_failed() {
+    let (krusta, store, app) = broken_queue(false);
 
     let error = app
         .scope(async || krusta.dispatch(&echo(), hello(), ana()).await)
@@ -372,10 +405,87 @@ async fn a_failed_push_stores_the_run_as_failed() {
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::Backend);
 
-    let runs = store.runs.lock().unwrap().clone();
-    let run_id = runs.first().expect("the run was stored before the push");
-    assert_eq!(status(&krusta, run_id).await, RunStatus::Failed);
-    assert!(store.get_queued_run(run_id).await.unwrap().is_none());
+    let run = first_run(&store).await;
+    assert_eq!(run.status(), RunStatus::Failed);
+    // The owner reads the run: the driver's error (a host) stays out of it.
+    let stored = run.error().unwrap();
+    assert_eq!(stored.message, "the queued job could not be pushed");
+    assert!(store.get_queued_run(&run.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_dispatch_dropped_mid_push_leaves_no_pending_run() {
+    let (krusta, store, app) = broken_queue(true);
+
+    let dropped = app
+        .scope(async || {
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                krusta.dispatch(&echo(), hello(), ana()),
+            )
+            .await
+        })
+        .await;
+    assert!(dropped.is_err(), "the push never finishes");
+
+    // The cleanup runs on a spawned task.
+    let mut run = first_run(&store).await;
+    for _ in 0..100 {
+        if run.status() != RunStatus::Pending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        run = first_run(&store).await;
+    }
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert_eq!(run.error().map(|e| e.code), Some(ErrorCode::Cancelled));
+    assert!(store.get_queued_run(&run.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_job_that_fails_before_starting_the_run_fails_it_in_its_failed_hook() {
+    // The worker's Krusta shares the store but lacks the agent, so `handle` fails before
+    // `start_stored`; the `sync` connection then runs the `failed` hook.
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let web = {
+        let agent = FakeAgent {
+            id: echo(),
+            behaviour: Behaviour::Answer,
+        };
+        let builder = Server::builder()
+            .agent(Arc::new(agent))
+            .store(Arc::clone(&store));
+        Krusta::new(builder).unwrap()
+    };
+    let worker = Krusta::new(Server::builder().store(Arc::clone(&store))).unwrap();
+    let app = app(&worker);
+
+    let run_id = app
+        .scope(async || {
+            let fake = queue::fake();
+            let run_id = web.dispatch(&echo(), hello(), ana()).await.unwrap();
+            fake.assert_pushed::<RunAgent>();
+            run_id
+        })
+        .await;
+    assert_eq!(status(&web, &run_id).await, RunStatus::Pending);
+
+    let error = app
+        .scope(async || {
+            RunAgent {
+                run_id: run_id.clone(),
+            }
+            .dispatch()
+            .await
+        })
+        .await;
+    assert!(error.is_err(), "the job fails on the sync connection");
+    let run = store.get_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert_eq!(
+        run.error().map(|e| e.message.as_str()),
+        Some("the queued job failed")
+    );
 }
 
 #[tokio::test]

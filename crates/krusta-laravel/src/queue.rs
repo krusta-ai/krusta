@@ -5,9 +5,9 @@ use std::sync::Arc;
 use krusta_core::api::CreateRunRequest;
 use krusta_core::connector::Store;
 use krusta_core::id::{AgentId, RunId};
-use krusta_core::run::RunTarget;
+use krusta_core::run::{RunStatus, RunTarget};
 use krusta_core::runner::RequestContext;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use laravel::container::Inject;
 use laravel::queue::{Queueable, job};
 use serde::{Deserialize, Serialize};
@@ -42,12 +42,23 @@ impl RunAgent {
             .map_err(to_laravel_error)
     }
 
-    /// Stores the run as `failed` unless it already ended. Safe to call more than once.
-    async fn failed(self, error: &laravel::Error, krusta: Inject<Krusta>) -> laravel::Result<()> {
-        let error = Error::internal("the queued job failed").with_source(error.clone());
-        fail_run(krusta.server().state().store(), &self.run_id, &error)
-            .await
-            .map_err(to_laravel_error)
+    /// Stores the run as `failed` if it is still `pending` or `running`, for example when
+    /// the worker running it was killed. Safe to call more than once.
+    ///
+    /// A suspended run is left as it is: nothing is stuck, it waits for a person. A run
+    /// that another worker is still driving can show `failed` for a moment, until that
+    /// worker stores how it ended.
+    async fn failed(self, _error: &laravel::Error, krusta: Inject<Krusta>) -> laravel::Result<()> {
+        // A fixed message: the run's owner reads it. Laravel reports the job's error.
+        let stored = Error::internal("the queued job failed");
+        fail_run(
+            krusta.server().state().store(),
+            &self.run_id,
+            &stored,
+            Stuck::PendingOrRunning,
+        )
+        .await
+        .map_err(to_laravel_error)
     }
 }
 
@@ -74,12 +85,39 @@ async fn run_stored(krusta: &Krusta, run_id: &RunId) -> Result<()> {
     }
 }
 
-/// Stores run `run_id` as failed with `error` unless it already ended, and deletes its
-/// queued-run record. A run that changed in between (another worker ended it) is left as
-/// it is.
-async fn fail_run(store: &Arc<dyn Store>, run_id: &RunId, error: &Error) -> Result<()> {
+/// Which statuses [`fail_run`] treats as stuck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stuck {
+    /// Only `pending`: the job may have started on a worker, which then owns the run.
+    Pending,
+    /// `pending` or `running`: the job failed for good, so nothing drives the run.
+    PendingOrRunning,
+}
+
+impl Stuck {
+    const fn covers(self, status: RunStatus) -> bool {
+        match status {
+            RunStatus::Pending => true,
+            RunStatus::Running => matches!(self, Self::PendingOrRunning),
+            RunStatus::Suspended
+            | RunStatus::Completed
+            | RunStatus::Failed
+            | RunStatus::Cancelled => false,
+        }
+    }
+}
+
+/// Stores run `run_id` as failed with `error` if its status is `stuck`, and deletes its
+/// queued-run record. A run that changed in between (another worker moved it on) is left
+/// as it is. `error` is stored as is, so its owner reads it: give it a fixed message.
+async fn fail_run(
+    store: &Arc<dyn Store>,
+    run_id: &RunId,
+    error: &Error,
+    stuck: Stuck,
+) -> Result<()> {
     if let Some(run) = store.get_run(run_id).await?
-        && !run.status().is_terminal()
+        && stuck.covers(run.status())
     {
         let from = run.status();
         let mut failed = run;
@@ -88,6 +126,39 @@ async fn fail_run(store: &Arc<dyn Store>, run_id: &RunId, error: &Error) -> Resu
         store.transition_run(run_id, from, &failed).await?;
     }
     store.delete_queued_run(run_id).await
+}
+
+/// Fails a dispatched run whose job was never pushed: armed while `dispatch` pushes the
+/// job, so a dispatch dropped mid-push (a request timeout) leaves no `pending` run that
+/// nothing will start. Its `Drop` spawns the write, since `Drop` cannot await.
+struct PushGuard {
+    store: Arc<dyn Store>,
+    run_id: Option<RunId>,
+}
+
+impl Drop for PushGuard {
+    fn drop(&mut self) {
+        let Some(run_id) = self.run_id.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            report_cleanup(
+                &run_id,
+                Error::internal("no runtime to store the run as failed"),
+            );
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        drop(handle.spawn(async move {
+            let error = Error::new(
+                ErrorCode::Cancelled,
+                "the run was dispatched but not queued",
+            );
+            if let Err(cleanup) = fail_run(&store, &run_id, &error, Stuck::Pending).await {
+                report_cleanup(&run_id, cleanup);
+            }
+        }));
+    }
 }
 
 impl Krusta {
@@ -106,6 +177,11 @@ impl Krusta {
     /// - `not_found` for an unknown agent, or another caller's thread or resource.
     /// - `unsupported` when the store cannot keep queued runs.
     /// - `backend` when the job could not be pushed; the run is then stored as `failed`.
+    ///   On the `sync` connection (tests, local tools) the job runs inside the push, so a
+    ///   failed job also answers `backend`, and the run keeps how it ended.
+    ///
+    /// Dropping the future before the push ends stores the run as `failed` (code
+    /// `cancelled`), so no `pending` run is left without a job.
     pub async fn dispatch(
         &self,
         agent: &AgentId,
@@ -115,15 +191,22 @@ impl Krusta {
         let runner = self.runner_for(agent, &caller)?;
         let state = self.server().state();
         let run_id = state.runs().store_pending(&runner, request, caller).await?;
+        let mut guard = PushGuard {
+            store: Arc::clone(state.store()),
+            run_id: Some(run_id.clone()),
+        };
         let pushed = RunAgent {
             run_id: run_id.clone(),
         }
         .dispatch()
         .await;
+        guard.run_id = None;
         if let Err(err) = pushed {
             let err = Error::backend(err);
+            // A fixed message: the run's owner reads it; the caller gets `err` itself.
+            let stored = Error::new(ErrorCode::Backend, "the queued job could not be pushed");
             // The cleanup error never hides the push error.
-            if let Err(cleanup) = fail_run(state.store(), &run_id, &err).await {
+            if let Err(cleanup) = fail_run(state.store(), &run_id, &stored, Stuck::Pending).await {
                 report_cleanup(&run_id, cleanup);
             }
             return Err(err);
@@ -144,7 +227,7 @@ mod tests {
     use super::*;
     use krusta_core::connector::{QueuedRun, RunStore};
     use krusta_core::memory::MemoryStore;
-    use krusta_core::run::{Run, RunStatus};
+    use krusta_core::run::Run;
 
     fn request() -> CreateRunRequest {
         serde_json::from_value(serde_json::json!({
@@ -177,11 +260,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_that_did_not_end_is_failed_and_its_record_deleted() {
-        for status in [RunStatus::Pending, RunStatus::Running, RunStatus::Suspended] {
+        for status in [RunStatus::Pending, RunStatus::Running] {
             let (store, run_id) = stored(status).await;
-            fail_run(&store, &run_id, &Error::internal("worker died"))
-                .await
-                .expect("failed");
+            fail_run(
+                &store,
+                &run_id,
+                &Error::internal("worker died"),
+                Stuck::PendingOrRunning,
+            )
+            .await
+            .expect("failed");
             let run = store.get_run(&run_id).await.expect("read").expect("exists");
             assert_eq!(run.status(), RunStatus::Failed, "from {status}");
             assert!(store.get_queued_run(&run_id).await.expect("read").is_none());
@@ -197,9 +285,14 @@ mod tests {
         ] {
             let (store, run_id) = stored(status).await;
             let before = store.get_run(&run_id).await.expect("read");
-            fail_run(&store, &run_id, &Error::internal("late"))
-                .await
-                .expect("idempotent");
+            fail_run(
+                &store,
+                &run_id,
+                &Error::internal("late"),
+                Stuck::PendingOrRunning,
+            )
+            .await
+            .expect("idempotent");
             assert_eq!(
                 store.get_run(&run_id).await.expect("read"),
                 before,
@@ -209,11 +302,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_push_cleanup_leaves_a_started_run_alone() {
+        let (store, run_id) = stored(RunStatus::Running).await;
+        fail_run(&store, &run_id, &Error::internal("push"), Stuck::Pending)
+            .await
+            .expect("nothing to fail");
+        let run = store.get_run(&run_id).await.expect("read").expect("exists");
+        assert_eq!(run.status(), RunStatus::Running);
+    }
+
+    #[tokio::test]
     async fn a_missing_run_is_not_an_error() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
         let run_id = RunId::generate();
-        fail_run(&store, &run_id, &Error::internal("gone"))
-            .await
-            .expect("nothing to fail");
+        fail_run(
+            &store,
+            &run_id,
+            &Error::internal("gone"),
+            Stuck::PendingOrRunning,
+        )
+        .await
+        .expect("nothing to fail");
     }
 }
