@@ -44,7 +44,8 @@ logs users in and owns the database; Krusta runs the agents and keeps their conv
 `krusta.dispatch(&agent, request, caller)` stores a `pending` run and queues the
 `krusta.run_agent` job; a worker (`laravel queue:work`) runs it on the same database. Use it
 for work nobody waits for; the chat page streams instead (a queued run cannot be streamed).
-Dispatch after a database transaction, never inside one. `tests/queue.rs` shows how to test it
+Dispatch after a database transaction, never inside one: a rollback discards the job and
+leaves the run `pending`. `tests/queue.rs` shows how to test it
 with the `database` queue and `queue:work --stop-when-empty`.
 
 ## Adding a tool

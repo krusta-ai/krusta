@@ -7,7 +7,7 @@ use krusta::api::{CreateRunRequest, InputMessage};
 use krusta::id::{AgentId, ResourceId};
 use krusta::run::RunStatus;
 use krusta::runner::RequestContext;
-use krusta_laravel::Krusta;
+use krusta_laravel::{Krusta, KrustaUser};
 use laravel::Application;
 use laravel::testing::prelude::*;
 
@@ -22,17 +22,25 @@ fn request(user: &User, text: &str) -> CreateRunRequest {
     CreateRunRequest {
         messages: vec![InputMessage::user(text)],
         thread_id: None,
-        resource_id: ResourceId::try_from(user.krusta_resource.to_string()).ok(),
+        resource_id: Some(
+            ResourceId::try_from(user.krusta_resource.to_string()).expect("a UUID is a valid resource id"),
+        ),
     }
 }
 
 /// The caller `krusta_laravel::caller` gives `user` in a request (tests run outside one).
 fn caller(user: &User) -> RequestContext {
-    RequestContext::for_user(format!("user:{}", user.id))
+    RequestContext::for_user(format!("{}:{}", <User as KrustaUser>::KIND, user.id))
 }
 
 async fn status(krusta: &Krusta, run: &krusta::id::RunId) -> Option<RunStatus> {
-    let run = krusta.server().state().store().get_run(run).await.ok().flatten();
+    let run = krusta
+        .server()
+        .state()
+        .store()
+        .get_run(run)
+        .await
+        .expect("the store reads");
     run.map(|run| run.status())
 }
 
