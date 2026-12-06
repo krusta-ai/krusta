@@ -385,6 +385,7 @@ pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<Span
 /// assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
 /// ```
 #[must_use]
+#[derive(Clone)]
 pub struct AgentBuilder {
     id: String,
     description: Option<String>,

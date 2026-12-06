@@ -852,6 +852,42 @@ async fn input_is_validated() {
 }
 
 #[tokio::test]
+async fn invalid_input_is_not_answered_as_rate_limited() {
+    let (agent, _tx) = FakeAgent::channel("support");
+    let router = server_with(
+        vec![Arc::new(agent)],
+        StreamConfig::default().max_live_runs(1),
+    );
+    let mut req = request(
+        Method::POST,
+        "/v1/agents/support/runs",
+        Some(run_body("Oi")),
+    );
+    req.headers_mut()
+        .insert(header::ACCEPT, "text/event-stream".parse().unwrap());
+    assert_eq!(send(&router, req).await.status(), StatusCode::OK);
+
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/v1/agents/support/runs",
+            Some(json!({"messages": []})),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(res).await["error"]["code"], "invalid_input");
+
+    let res = send(
+        &router,
+        request(Method::POST, "/v1/agents/support/runs", Some(run_body("x"))),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn undecodable_path_ids_answer_the_error_envelope() {
     let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
     let cases = [
@@ -1452,6 +1488,95 @@ async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.status(), RunStatus::Cancelled);
+}
+
+/// A store that keeps runs as JSON, like the database backends, so a target this
+/// version does not know survives in storage.
+#[derive(Default)]
+struct JsonRunStore {
+    threads: krusta_core::memory::MemoryStore,
+    runs: Mutex<std::collections::HashMap<RunId, Value>>,
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::ThreadStore for JsonRunStore {
+    async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
+        self.threads.create_thread(t).await
+    }
+    async fn get_thread(
+        &self,
+        id: &krusta_core::id::ThreadId,
+    ) -> Result<Option<krusta_core::connector::Thread>> {
+        self.threads.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        r: &krusta_core::id::ResourceId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::connector::Thread>> {
+        self.threads.list_threads(r, p).await
+    }
+    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.threads.delete_thread(id).await
+    }
+    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
+        self.threads.append_messages(t, m).await
+    }
+    async fn list_messages(
+        &self,
+        t: &krusta_core::id::ThreadId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<Message>> {
+        self.threads.list_messages(t, p).await
+    }
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::RunStore for JsonRunStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        let value = serde_json::to_value(run).unwrap();
+        self.runs.lock().unwrap().insert(run.id.clone(), value);
+        Ok(())
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        let value = self.runs.lock().unwrap().get(id).cloned();
+        Ok(value.map(|v| serde_json::from_value(v).unwrap()))
+    }
+    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
+        self.threads.put_checkpoint(c).await
+    }
+    async fn latest_checkpoint(
+        &self,
+        r: &RunId,
+    ) -> Result<Option<krusta_core::connector::Checkpoint>> {
+        self.threads.latest_checkpoint(r).await
+    }
+}
+
+/// Cancelling a stored run whose target this version does not know is refused, and the
+/// stored target is kept instead of being overwritten with `unknown`.
+#[tokio::test]
+async fn cancel_keeps_a_stored_run_with_an_unknown_target() {
+    let store = Arc::new(JsonRunStore::default());
+    let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
+    run.transition(RunStatus::Running).unwrap();
+    let id = run.id.clone();
+    let mut value = serde_json::to_value(&run).unwrap();
+    value["target"] = json!({"type": "workflow", "workflow_id": "w1"});
+    store.runs.lock().unwrap().insert(id.clone(), value);
+    let server = Server::builder().store(store.clone()).build().unwrap();
+
+    let err = server
+        .state()
+        .runs()
+        .cancel(&id, &RequestContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    let stored = store.runs.lock().unwrap().get(&id).cloned().unwrap();
+    assert_eq!(stored["target"]["type"], "workflow");
+    assert_eq!(stored["target"]["workflow_id"], "w1");
+    assert_eq!(stored["status"], "running");
 }
 
 #[tokio::test]

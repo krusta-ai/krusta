@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use krusta_core::app::{
-    AppConfig, AppManifest, CONFIG_FILE, MANIFEST_FILE, MAX_FILE_LEN, ManifestFile, ProjectPath,
-    Sha256Hex,
+    AppConfig, AppManifest, CONFIG_FILE, MANIFEST_FILE, ManifestFile, ProjectPath, Sha256Hex,
+    read_small_file,
 };
 use krusta_core::id::RunId;
 use krusta_core::time::Timestamp;
@@ -94,7 +94,7 @@ fn write_bundle(
     // Read krusta.json again now that the (possibly long) build is done, and bundle exactly
     // the bytes that were parsed, so the copy, the instructions and the manifest agree.
     let config_path = ProjectPath::try_from(CONFIG_FILE)?;
-    let config_text = read_config(&inside_root(&project.root, &config_path)?)?;
+    let config_text = read_small_file(&inside_root(&project.root, &config_path)?)?;
     let config = AppConfig::from_json(&config_text)?;
     if config.name != project.config.name {
         return Err(Error::invalid_input(
@@ -104,10 +104,9 @@ fn write_bundle(
     fs::write(config_path.resolve(staging), &config_text)
         .map_err(crate::io_error("cannot write krusta.json into the bundle"))?;
 
-    // Bundle path -> source file. A BTreeMap keeps the manifest sorted and drops duplicates
-    // (two agents sharing one instructions file).
+    // Bundle path -> source file. A BTreeMap drops duplicates (two agents sharing one
+    // instructions file).
     let mut sources = BTreeMap::new();
-    sources.insert(entrypoint.clone(), executable.to_path_buf());
     for path in config
         .agents()
         .iter()
@@ -122,10 +121,17 @@ fn write_bundle(
         sources.insert(path.clone(), source);
     }
 
+    // Instructions files get the same checks as at runtime (RFC 0005), so a bundle that
+    // builds also starts.
     let mut files = sources
         .iter()
-        .map(|(path, source)| copy_file(source, &path.resolve(staging), path))
+        .map(|(path, source)| copy_text_file(source, staging, path))
         .collect::<Result<Vec<_>>>()?;
+    files.push(copy_file(
+        executable,
+        &entrypoint.resolve(staging),
+        &entrypoint,
+    )?);
     files.push(describe(staging, config_path)?);
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -145,21 +151,6 @@ fn write_bundle(
     fs::write(staging.join(MANIFEST_FILE), json)
         .map_err(crate::io_error("cannot write the manifest"))?;
     Ok(manifest)
-}
-
-/// Reads `krusta.json`, refusing files over the size the runtime would read.
-fn read_config(path: &Path) -> Result<String> {
-    let file = fs::File::open(path).map_err(crate::io_error("cannot read krusta.json"))?;
-    let mut text = String::new();
-    file.take(MAX_FILE_LEN + 1)
-        .read_to_string(&mut text)
-        .map_err(crate::io_error("cannot read krusta.json"))?;
-    if text.len() as u64 > MAX_FILE_LEN {
-        return Err(Error::invalid_input(format!(
-            "krusta.json is larger than {MAX_FILE_LEN} bytes"
-        )));
-    }
-    Ok(text)
 }
 
 /// Resolves `path` under `root` and checks, after following symbolic links, that it is a
@@ -201,6 +192,20 @@ fn copy_file(source: &Path, dest: &Path, path: &ProjectPath) -> Result<ManifestF
         sha256,
         size_bytes,
     })
+}
+
+/// Reads `source` with the runtime's checks (regular UTF-8 file, at most 1 MiB), writes it
+/// to `path` in `staging` and describes the copy for the manifest.
+fn copy_text_file(source: &Path, staging: &Path, path: &ProjectPath) -> Result<ManifestFile> {
+    let text = read_small_file(source)?;
+    let dest = path.resolve(staging);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(crate::io_error("cannot create a bundle directory"))?;
+    }
+    fs::write(&dest, text).map_err(crate::io_error(&format!(
+        "cannot write {path} into the bundle"
+    )))?;
+    describe(staging, path.clone())
 }
 
 /// The manifest entry of `path`, read from the bundle in `staging`.
@@ -326,6 +331,56 @@ mod tests {
         // Only `out` is left: no staging or backup directory behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A project with one agent whose instructions are `instructions`, plus a fake binary.
+    fn project_with_instructions(name: &str, instructions: &[u8]) -> (PathBuf, Project) {
+        let dir = temp_dir(name);
+        let root = dir.join("project");
+        fs::create_dir_all(root.join("agents")).unwrap();
+        let config_json = r#"{"name":"demo","agents":[{"id":"a","instructions":"agents/a.md"}]}"#;
+        fs::write(root.join(CONFIG_FILE), config_json).unwrap();
+        fs::write(root.join("agents/a.md"), instructions).unwrap();
+        fs::write(dir.join("demo"), "binary").unwrap();
+        fs::create_dir_all(dir.join("staging")).unwrap();
+        let project = Project {
+            root: root.canonicalize().unwrap(),
+            config: AppConfig::from_json(config_json).unwrap(),
+            version: "0.1.0".to_owned(),
+            target_dir: dir.join("target"),
+        };
+        (dir, project)
+    }
+
+    #[test]
+    fn write_bundle_copies_instructions() {
+        let (dir, project) = project_with_instructions("bundle-ok", b"Be brief.");
+        let manifest =
+            write_bundle(&project, &dir.join("demo"), "host", &dir.join("staging")).unwrap();
+        let paths: Vec<_> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["agents/a.md", "demo", CONFIG_FILE]);
+        let copied = fs::read_to_string(dir.join("staging/agents/a.md")).unwrap();
+        assert_eq!(copied, "Be brief.");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_bundle_refuses_instructions_the_runtime_would_refuse() {
+        let max = usize::try_from(krusta_core::app::MAX_FILE_LEN).unwrap();
+        for (name, instructions) in [
+            ("bundle-big", vec![b'a'; max + 1]),
+            ("bundle-utf8", vec![0xff, 0xfe]),
+        ] {
+            let (dir, project) = project_with_instructions(name, &instructions);
+            let err = write_bundle(&project, &dir.join("demo"), "host", &dir.join("staging"))
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                krusta_core::ErrorCode::InvalidInput,
+                "{name}: {err}"
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(unix)]

@@ -78,7 +78,8 @@ impl RunStatus {
     }
 }
 
-/// What a run executes.
+/// What a run executes. An open enum: targets may be added in `v1` (a workflow target is
+/// planned), and readers map any target they do not know to `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -88,6 +89,14 @@ pub enum RunTarget {
         /// The agent.
         agent_id: AgentId,
     },
+    /// A target added by a newer version of the protocol, read by an older reader. Never
+    /// created by this version.
+    ///
+    /// Its fields are lost, so a run with this target cannot be executed or resumed, and
+    /// must not be written back to storage. It exists only so old readers do not fail on
+    /// runs from newer servers.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Token usage, summed over every model call of a run.
@@ -365,6 +374,15 @@ mod tests {
         value["status"] = "failed".into();
         value.as_object_mut().unwrap().remove("error");
         assert!(serde_json::from_value::<Run>(value).is_err());
+    }
+
+    #[test]
+    fn unknown_target_reads_as_unknown() {
+        let run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let mut value = serde_json::to_value(&run).unwrap();
+        value["target"] = serde_json::json!({"type": "workflow", "workflow_id": "w1"});
+        let read: Run = serde_json::from_value(value).unwrap();
+        assert_eq!(read.target, RunTarget::Unknown);
     }
 
     #[test]

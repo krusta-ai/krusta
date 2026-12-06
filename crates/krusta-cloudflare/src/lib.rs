@@ -41,7 +41,7 @@ mod vectorize;
 
 pub use client::{
     CloudflareClient, DEFAULT_API_BASE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
-    ENV_ACCOUNT_ID, ENV_API_TOKEN,
+    ENV_ACCOUNT_ID, ENV_API_TOKEN, MAX_RESPONSE_BYTES,
 };
 pub use d1::D1Store;
 pub use r2::{ENV_R2_ACCESS_KEY_ID, ENV_R2_SECRET_ACCESS_KEY, R2BlobStore, R2Credentials};
