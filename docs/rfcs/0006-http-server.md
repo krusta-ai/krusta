@@ -203,9 +203,9 @@ A queue worker starts runs that a web process stored earlier:
 
 ```rust
 impl RunManager {
-    /// Validates like `start` (owner checks included), resolves or creates the thread,
-    /// stores the queued-run record (`QueuedRun`: the request and the caller's full
-    /// `RequestContext`) and then a `pending` run owned by the caller. Nothing runs.
+    /// Validates like `start`, stores the queued-run record (`QueuedRun`: the request and
+    /// the caller's full `RequestContext`), resolves or creates the thread (owner checks
+    /// included) and stores a `pending` run owned by the caller. Nothing runs.
     pub async fn store_pending(&self, agent: &Arc<dyn AgentRunner>, request: CreateRunRequest,
         caller: RequestContext) -> Result<RunId>;
     /// `pending -> running` with `RunStore::transition_run`, then starts the agent with the
@@ -235,8 +235,8 @@ impl StoredRunGuard {
   removes it from the table; the write runs on a spawned task, since `Drop` cannot await.
 - A started stored run is live in the worker while its segment runs (cancel works there as
   for any live run) and leaves the table when the segment ends, so suspended runs do not
-  hold `max_live_runs` slots (resuming a suspended one there answers `conflict`, like any
-  run that is not live). Its record is deleted when the run is stored with a terminal
+  hold `max_live_runs` slots. `resume` of such a run answers `conflict`, also while it is
+  still in the table. Its record is deleted when the run is stored with a terminal
   status.
 
 ### Ownership

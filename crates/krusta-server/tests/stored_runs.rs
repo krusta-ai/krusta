@@ -523,7 +523,7 @@ async fn runs_store_thread(server: &Server) -> Option<Thread> {
         .unwrap()
 }
 
-/// A store whose writes of finished runs are slow, to drop a guard while the run's task is
+/// A store whose writes of finished or suspended runs are slow, to drop a guard while the run's task is
 /// storing the run.
 struct SlowStore(MemoryStore);
 
@@ -556,7 +556,7 @@ impl ThreadStore for SlowStore {
 #[async_trait::async_trait]
 impl RunStore for SlowStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        if run.status().is_terminal() {
+        if run.status().is_terminal() || run.status() == RunStatus::Suspended {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         self.0.put_run(run).await
@@ -690,5 +690,89 @@ async fn an_invalid_stored_record_is_a_backend_error() {
     assert!(
         std::error::Error::source(&err).is_some(),
         "the cause was dropped"
+    );
+}
+
+fn suspending_agent() -> Arc<FakeAgent> {
+    let script = vec![
+        RunEvent::RunStarted,
+        RunEvent::Suspended {
+            reason: "approval".into(),
+            payload: json!({"tool": "refund"}),
+        },
+    ];
+    FakeAgent::new("hello", Script::Events(script))
+}
+
+/// A queued run cannot be resumed, even in the moment between its suspension and its
+/// leaving the table (while the suspended run is being stored).
+#[tokio::test]
+async fn a_queued_run_cannot_be_resumed_in_the_worker() {
+    let (_server, runs) = manager_on(Arc::new(SlowStore(MemoryStore::new())));
+    let agent = suspending_agent();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    // Let the run suspend; the slow store keeps it in the table while it is stored.
+    for _ in 0..100 {
+        let suspended = runs.get(&id, &caller()).await.unwrap().unwrap();
+        if suspended.status() == RunStatus::Suspended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let err = runs
+        .resume(&id, json!({"approved": true}), caller())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    assert_eq!(
+        guard.wait().await.unwrap().run.status(),
+        RunStatus::Suspended
+    );
+}
+
+/// A guard dropped after its run was stored and left the table writes nothing: the store
+/// may hold a newer state by then.
+#[tokio::test]
+async fn a_late_guard_drop_keeps_a_newer_stored_state() {
+    let (server, runs) = manager();
+    let agent = suspending_agent();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    eventually(&server, &id, |run| run.status() == RunStatus::Suspended).await;
+    for _ in 0..100 {
+        let listed = runs
+            .list(&caller(), None, None, &PageRequest::default())
+            .unwrap();
+        if listed.items.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Not live any more: cancelled through the store, as another process would.
+    let cancelled = runs.cancel(&id, &caller()).await.unwrap();
+    assert_eq!(cancelled.status(), RunStatus::Cancelled);
+
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let run = server.state().store().get_run(&id).await.unwrap().unwrap();
+    assert_eq!(
+        run.status(),
+        RunStatus::Cancelled,
+        "the guard undid the cancel"
     );
 }
