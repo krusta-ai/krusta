@@ -69,7 +69,8 @@ log. The server creates the thread (empty) before starting the run when it does 
 **Buggy runners:** if a stream ends without `RunFinished` or `Suspended`, or the task
 panics, the `RunManager` appends `RunFinished { status: failed, error: internal }` itself.
 
-**Input:** `InputMessage` accepts only the `user` role and at least one part; `system`,
+**Input:** `InputMessage` accepts only the `user` role and at least one part, and only
+`text` and `image` parts (tool calls, tool results and reasoning are model or runtime output); `system`,
 `assistant` and `tool` input would let callers inject instructions or fake tool results.
 `CreateRunRequest.messages` must not be empty. Both answer `invalid_input`.
 

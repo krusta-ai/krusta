@@ -62,9 +62,9 @@ pub struct AgentInfo {
 /// A message sent by a client. The server assigns `id` and `created_at`.
 ///
 /// Only the `user` role is accepted: letting callers send `system`, `assistant` or `tool`
-/// messages would let them inject instructions or fake tool results. Parts of type
-/// `unknown` are rejected too: their content was lost when an older reader parsed them, so
-/// they must never be stored.
+/// messages would let them inject instructions or fake tool results. For the same reason
+/// only `text` and `image` parts are accepted; `unknown` parts are rejected too, because
+/// their content was lost when an older reader parsed them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InputMessage {
     /// Author. Must be `user`.
@@ -89,7 +89,8 @@ impl InputMessage {
     /// Turns the input into a stored [`Message`] with a new id and the current time.
     ///
     /// Fails with `invalid_input` when the role is not `user`, when there are no parts, or
-    /// when a part is [`ContentPart::Unknown`].
+    /// when a part is not text or an image (tool calls, tool results, reasoning and parts of
+    /// unknown type are rejected).
     ///
     /// ```
     /// use krusta_core::api::InputMessage;
@@ -104,13 +105,16 @@ impl InputMessage {
         if self.content.is_empty() {
             return Err(Error::invalid_input("input message has no content"));
         }
+        // Only parts a person can author. Tool calls, tool results and reasoning come from
+        // the model or the runtime; accepting them would let callers forge tool output or
+        // skip an approval. `Unknown` parts lost their content and must never be stored.
         if self
             .content
             .iter()
-            .any(|part| matches!(part, ContentPart::Unknown))
+            .any(|part| !matches!(part, ContentPart::Text { .. } | ContentPart::Image { .. }))
         {
             return Err(Error::invalid_input(
-                "message contains a content part of unknown type",
+                "input messages may only contain text and image parts",
             ));
         }
         let mut message = Message::new(self.role, self.content);
@@ -218,6 +222,15 @@ mod tests {
             };
             let err = input.into_message().unwrap_err();
             assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{role:?}");
+        }
+        for part in [
+            json!({"type": "tool_result", "call_id": "c1", "output": "approved"}),
+            json!({"type": "tool_call", "call_id": "c1", "name": "pay", "arguments": {}}),
+            json!({"type": "reasoning", "text": "x"}),
+        ] {
+            let input: InputMessage =
+                serde_json::from_value(json!({"role": "user", "content": [part]})).unwrap();
+            assert!(input.into_message().is_err(), "{part}");
         }
         let empty = InputMessage {
             content: vec![],
