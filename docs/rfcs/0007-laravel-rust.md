@@ -391,7 +391,9 @@ that want the right status use:
 
 ```rust
 /// Converts a Krusta error to a Laravel error with the status of its code
-/// (`ErrorCode::http_status`: 400, 401, 404, 409, 429, 501, ...). The message is kept.
+/// (`ErrorCode::http_status`: 400, 401, 404, 409, 429, 501, ...). Client errors (4xx)
+/// keep their message in the response; server errors keep the Krusta error as their
+/// source, which Laravel reports and hides from responses outside debug mode.
 pub fn to_laravel_error(error: krusta_core::Error) -> laravel::Error;
 ```
 
