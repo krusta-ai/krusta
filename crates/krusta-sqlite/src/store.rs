@@ -3,12 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim, ensure_fence_for};
+use krusta_core::claim::{
+    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+};
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
     ensure_same_tenant, resource_owner_key,
 };
-use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -54,7 +56,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   reads and writes in one `BEGIN IMMEDIATE` transaction, so a claim and a fenced write
 ///   never interleave; of several workers claiming one run, exactly one wins. Expiry is
 ///   measured by the process clock: processes that share the file should keep their
-///   clocks in sync (NTP).
+///   clocks in sync (NTP). `list_lapsed_claims` reads `krusta_run_claims` through an index
+///   on unreleased claims by expiry, and named leases are rows of `krusta_leases`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -1030,6 +1033,104 @@ impl RunStore for SqliteStore {
         })
         .await
     }
+
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let grace = lapse_grace(grace)?;
+        let now = Timestamp::now().as_millis();
+        let limit = i64::from(limit);
+        let rows = self
+            .call(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT c.tenant_id, c.run_id, c.owner, c.generation, c.expires_at, \
+                         c.takeovers, c.released \
+                         FROM krusta_run_claims AS c \
+                         JOIN krusta_runs AS r ON r.tenant_id = c.tenant_id AND r.id = c.run_id \
+                         WHERE c.released = 0 AND c.expires_at <= ?1 - ?2 \
+                         AND json_extract(r.body, '$.status') NOT IN (?4, ?5, ?6) \
+                         ORDER BY c.expires_at, c.tenant_id, c.run_id LIMIT ?3",
+                    )
+                    .map_err(Error::backend)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            now,
+                            grace,
+                            limit,
+                            TERMINAL[0].as_str(),
+                            TERMINAL[1].as_str(),
+                            TERMINAL[2].as_str()
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                ClaimRow::read(row, 2)?,
+                            ))
+                        },
+                    )
+                    .map_err(Error::backend)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Error::backend)?;
+                Ok(rows)
+            })
+            .await?;
+        rows.into_iter()
+            .map(|(tenant, run_id, row)| {
+                let tenant = TenantId::try_from(tenant).map_err(|err| corrupt_id("tenant", err))?;
+                let run_id = RunId::try_from(run_id).map_err(|err| corrupt_id("run id", err))?;
+                Ok(row.into_claim(tenant, run_id)?.claim)
+            })
+            .collect()
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let name = name.clone();
+        let owner = owner.clone();
+        self.write(move |tx| {
+            let now = Timestamp::now();
+            let lease = NamedLease::new(name.clone(), owner.clone(), ttl.expires_at(now));
+            // Takes a free or expired lease, or keeps one `owner` holds; changes nothing
+            // while another owner holds it live.
+            let written = tx
+                .prepare_cached(
+                    "INSERT INTO krusta_leases (name, owner, expires_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, \
+                     expires_at = excluded.expires_at \
+                     WHERE krusta_leases.owner = excluded.owner OR krusta_leases.expires_at <= ?4",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        name.as_str(),
+                        owner.as_str(),
+                        lease.expires_at.as_millis(),
+                        now.as_millis()
+                    ])
+                })
+                .map_err(Error::backend)?;
+            Ok((written > 0).then_some(lease))
+        })
+        .await
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let name = name.clone();
+        let owner = owner.clone();
+        self.write(move |tx| {
+            tx.execute(
+                "DELETE FROM krusta_leases WHERE name = ?1 AND owner = ?2",
+                [name.as_str(), owner.as_str()],
+            )
+            .map_err(Error::backend)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 /// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
@@ -1137,57 +1238,84 @@ fn generation_column(generation: u64) -> rusqlite::Result<i64> {
     i64::try_from(generation).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
 }
 
-/// Reads the latest claim of run `id`, released or not.
-fn read_claim(tx: &Transaction<'_>, tenant: &TenantId, id: &RunId) -> Result<Option<StoredClaim>> {
-    let row = tx
-        .prepare_cached(
-            "SELECT owner, generation, expires_at, takeovers, released FROM krusta_run_claims \
-             WHERE tenant_id = ?1 AND run_id = ?2",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_row([tenant.as_str(), id.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .optional()
+/// The statuses for which [`RunStatus::is_terminal`] holds, for SQL that filters on the
+/// stored status (checked by `terminal_statuses_match_is_terminal`).
+const TERMINAL: [RunStatus; 3] = [
+    RunStatus::Completed,
+    RunStatus::Failed,
+    RunStatus::Cancelled,
+];
+
+/// The claim columns `owner, generation, expires_at, takeovers, released`, as read.
+struct ClaimRow {
+    owner: String,
+    generation: i64,
+    expires_at: i64,
+    takeovers: i64,
+    released: i64,
+}
+
+impl ClaimRow {
+    /// Reads the five claim columns of `row` from column `first` on.
+    fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            owner: row.get(first)?,
+            generation: row.get(first + 1)?,
+            expires_at: row.get(first + 2)?,
+            takeovers: row.get(first + 3)?,
+            released: row.get(first + 4)?,
         })
-        .map_err(Error::backend)?;
-    let Some((owner, generation, expires_at, takeovers, released)) = row else {
-        return Ok(None);
-    };
-    let corrupt = |what: &str, err: std::num::TryFromIntError| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("corrupt claim {what} of run `{id}` in SQLite"),
-        )
-        .with_source(err)
-    };
-    let claim = RunClaim::new(
-        tenant.clone(),
-        id.clone(),
-        WorkerId::try_from(owner).map_err(|err| {
+    }
+
+    /// The claim of run `id` in `tenant`; a value out of range is corrupt stored data.
+    fn into_claim(self, tenant: TenantId, id: RunId) -> Result<StoredClaim> {
+        let corrupt = |what: &str, err: std::num::TryFromIntError| {
             Error::new(
                 ErrorCode::Backend,
-                format!(
-                    "corrupt claim owner of run `{id}` in SQLite: {}",
-                    err.message()
-                ),
+                format!("corrupt claim {what} of run `{id}` in SQLite"),
             )
             .with_source(err)
-        })?,
-        u64::try_from(generation).map_err(|err| corrupt("generation", err))?,
-        Timestamp(expires_at),
-        u32::try_from(takeovers).map_err(|err| corrupt("takeovers", err))?,
-    );
-    Ok(Some(StoredClaim {
-        claim,
-        released: released != 0,
-    }))
+        };
+        let owner = WorkerId::try_from(self.owner).map_err(|err| corrupt_id("claim owner", err))?;
+        let generation =
+            u64::try_from(self.generation).map_err(|err| corrupt("generation", err))?;
+        let takeovers = u32::try_from(self.takeovers).map_err(|err| corrupt("takeovers", err))?;
+        Ok(StoredClaim {
+            claim: RunClaim::new(
+                tenant,
+                id,
+                owner,
+                generation,
+                Timestamp(self.expires_at),
+                takeovers,
+            ),
+            released: self.released != 0,
+        })
+    }
+}
+
+/// The `backend` error of an id read back that its newtype rejects.
+fn corrupt_id(what: &str, err: Error) -> Error {
+    Error::new(
+        ErrorCode::Backend,
+        format!("corrupt {what} in SQLite: {}", err.message()),
+    )
+    .with_source(err)
+}
+
+/// Reads the latest claim of run `id`, released or not.
+fn read_claim(tx: &Transaction<'_>, tenant: &TenantId, id: &RunId) -> Result<Option<StoredClaim>> {
+    tx.prepare_cached(
+        "SELECT owner, generation, expires_at, takeovers, released FROM krusta_run_claims \
+         WHERE tenant_id = ?1 AND run_id = ?2",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([tenant.as_str(), id.as_str()], |row| ClaimRow::read(row, 0))
+            .optional()
+    })
+    .map_err(Error::backend)?
+    .map(|row| row.into_claim(tenant.clone(), id.clone()))
+    .transpose()
 }
 
 /// The run's claim when `fence` is current (its generation, not released); `conflict`
@@ -1616,6 +1744,25 @@ mod tests {
             .unwrap();
         let read = store.get_queued_run(&TenantId::local(), &id).await.unwrap();
         assert_eq!(read, Some(queued));
+    }
+
+    #[test]
+    fn terminal_statuses_match_is_terminal() {
+        let all = [
+            RunStatus::Pending,
+            RunStatus::Running,
+            RunStatus::Suspended,
+            RunStatus::Completed,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+        ];
+        for status in all {
+            assert_eq!(
+                status.is_terminal(),
+                super::TERMINAL.contains(&status),
+                "{status:?}"
+            );
+        }
     }
 
     /// A database at schema version 4 (before run claims) holding a run gets the claims
