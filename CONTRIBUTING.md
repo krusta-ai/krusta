@@ -31,7 +31,8 @@ reviewers who want a checklist. If anything here disagrees with an RFC in [`docs
 
 You need the Rust toolchain from [`rust-toolchain.toml`](rust-toolchain.toml) (stable, with
 `rustfmt` and `clippy`; `rustup` installs it on first use). The minimum supported Rust
-version is 1.89. Optional tools that the quality gate runs when present:
+version is 1.89; a few optional crates declare more, and `cargo xtask msrv --install` checks
+each crate with its own. Optional tools that the quality gate runs when present:
 
 ```sh
 cargo install cargo-deny cargo-machete cargo-hack cargo-semver-checks cargo-dylint dylint-link --locked

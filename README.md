@@ -32,7 +32,8 @@ cargo xtask schema                # regenerate spec/schemas after changing a wir
 Optional tools used by `quality` (skipped locally when missing, required in CI):
 `cargo install cargo-deny cargo-machete cargo-hack cargo-semver-checks cargo-dylint dylint-link --locked`.
 
-Minimum supported Rust version: **1.89** (edition 2024).
+Minimum supported Rust version: **1.89** (edition 2024). The `rig` feature needs 1.97.1
+and the `laravel` feature 1.99, because of their dependencies.
 
 ## License
 

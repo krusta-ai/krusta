@@ -109,19 +109,19 @@ jobs:
             target/metrics/coverage.json
 
   msrv:
-    name: MSRV (1.89)
+    name: MSRV (each crate's rust-version)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.89"
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # `+1.89` overrides rust-toolchain.toml, which pins stable for development.
-      # krusta-model-rig (and the `rig` feature of `krusta`) need Rust 1.97.1 because of
-      # rig-core, and krusta-laravel (the `laravel` feature) needs 1.99 because of
-      # laravel-rust; the quality job on stable covers them. Everything else keeps 1.89.
-      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-sqlite -p krusta-memory -p krusta-sandbox -p krusta-tools -p krusta-cloudflare -p krusta-daytona -p krusta-otlp -p krusta-studio -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/sqlite,krusta/sandbox,krusta/tools,krusta/cloudflare,krusta/daytona,krusta/otlp,krusta/studio
+      # Groups the workspace packages by their `rust-version` (1.89 for most; 1.97.1 for
+      # krusta-model-rig because of rig-core; 1.99 for krusta-laravel because of
+      # laravel-rust) and runs `cargo +<version> check --all-targets` once per version, with
+      # every feature on the version it needs. `--install` adds the toolchains.
+      - run: cargo xtask msrv --install
 
   templates:
     name: krusta new templates

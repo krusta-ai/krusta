@@ -4,6 +4,8 @@
 //! - `cargo xtask metrics [--json]`: coverage, complexity and hotspots (guidance only).
 //! - `cargo xtask schema [--check]`: regenerate (or verify) `spec/schemas/`.
 //! - `cargo xtask error-sources [--check]`: no error source is a formatted string.
+//! - `cargo xtask msrv [--install | --toolchains]`: build every package with the Rust
+//!   version it declares.
 //! - `cargo xtask studio`: build the Studio UI (`ui/`) into `crates/krusta-studio/assets/`.
 //!
 //! The "xtask" pattern keeps automation in Rust, in the repository, with no Makefile or
@@ -18,6 +20,7 @@
 
 mod error_sources;
 mod metrics;
+mod msrv;
 mod quality;
 mod schema;
 mod studio;
@@ -33,6 +36,8 @@ commands:
   metrics [--json]              coverage, complexity and hotspots; never fails (guidance)
   schema [--check]              regenerate spec/schemas (--check: fail if out of date)
   error-sources [--check]       fail if an error source is a formatted string (--check: quiet on success)
+  msrv [--install|--toolchains] build every package with its rust-version (--install: rustup
+                                installs missing toolchains first; --toolchains: only list them)
   studio                        build the Studio UI into crates/krusta-studio/assets (needs pnpm)
 ";
 
@@ -43,6 +48,7 @@ enum Command {
     Metrics { json: bool },
     Schema { check: bool },
     ErrorSources { check: bool },
+    Msrv(msrv::Mode),
     Studio,
 }
 
@@ -52,6 +58,7 @@ fn main() -> ExitCode {
         Ok(Command::Metrics { json }) => metrics::run(json),
         Ok(Command::Schema { check }) => schema::run(check),
         Ok(Command::ErrorSources { check }) => error_sources::run(check),
+        Ok(Command::Msrv(mode)) => msrv::run(mode),
         Ok(Command::Studio) => studio::run(),
         Err(message) => {
             eprint!("{message}\n\n{USAGE}");
@@ -84,6 +91,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
         }),
         "error-sources" => only(&["--check"]).map(|()| Command::ErrorSources {
             check: flag("--check"),
+        }),
+        "msrv" => only(&["--install", "--toolchains"]).and_then(|()| {
+            match (flag("--install"), flag("--toolchains")) {
+                (false, false) => Ok(Command::Msrv(msrv::Mode::Check)),
+                (true, false) => Ok(Command::Msrv(msrv::Mode::InstallAndCheck)),
+                (false, true) => Ok(Command::Msrv(msrv::Mode::Toolchains)),
+                (true, true) => Err("`msrv` takes --install or --toolchains, not both".to_owned()),
+            }
         }),
         "studio" => only(&[]).map(|()| Command::Studio),
         _ => Err(format!("unknown command {command:?}")),
@@ -128,6 +143,15 @@ mod tests {
             Ok(Command::ErrorSources { check: true })
         );
         assert_eq!(parse_strs(&["studio"]), Ok(Command::Studio));
+        assert_eq!(parse_strs(&["msrv"]), Ok(Command::Msrv(msrv::Mode::Check)));
+        assert_eq!(
+            parse_strs(&["msrv", "--install"]),
+            Ok(Command::Msrv(msrv::Mode::InstallAndCheck))
+        );
+        assert_eq!(
+            parse_strs(&["msrv", "--toolchains"]),
+            Ok(Command::Msrv(msrv::Mode::Toolchains))
+        );
         assert_eq!(
             parse_strs(&["metrics", "--json"]),
             Ok(Command::Metrics { json: true })
@@ -141,6 +165,8 @@ mod tests {
             &["quality", "--json", "--fast"],
             &["quality", "--check"],
             &["studio", "--json"],
+            &["msrv", "--json"],
+            &["msrv", "--install", "--toolchains"],
             &["metrics", "--strict"],
             &["lint"],
             &[],
