@@ -83,7 +83,7 @@
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
 pub use krusta_core::{
-    api, app, connector, event, id, message, page, run, runner, time, tool, trace,
+    api, app, connector, event, id, message, page, principal, run, runner, scope, time, tool, trace,
 };
 
 /// The `schemars` crate (1.x) Krusta derives JSON Schemas with. See

@@ -177,6 +177,8 @@ pub enum Principal {
     User { user_id: UserId },
     ServiceAccount { service_account_id: ServiceAccountId },
     /// An agent during a run. It may do at most what `on_behalf_of` may do.
+    /// `#[non_exhaustive]`: built only by `Principal::agent`, which checks the depth.
+    #[non_exhaustive]
     Agent { agent_id: AgentId, run_id: RunId, on_behalf_of: Box<Principal> },
     #[serde(other)]
     Unknown,
