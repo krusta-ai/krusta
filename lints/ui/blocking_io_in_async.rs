@@ -30,8 +30,9 @@ fn async_block(path: &'static Path) -> impl Future<Output = bool> {
     async move { path.exists() && std::fs::metadata(path).is_ok() }
 }
 
-async fn method_calls(file: std::fs::File) {
+async fn method_calls(file: std::fs::File, dir: PathBuf) {
     let _ = file.sync_all();
+    let _ = dir.is_dir() && dir.canonicalize().is_ok();
     let _ = "localhost:80".to_socket_addrs();
 }
 

@@ -60,7 +60,7 @@ pub fn info_names_the_model(model: &impl ModelProvider) {
 
 /// `generate` returns an assistant message with text.
 pub async fn generate_answers_as_assistant(model: impl ModelProvider) {
-    let response = model.generate(&request()).await.unwrap();
+    let response = model.generate(&request()).await.expect("generate");
     assert_eq!(response.message.role, Role::Assistant);
     assert!(
         !response.message.text().is_empty(),
@@ -70,7 +70,12 @@ pub async fn generate_answers_as_assistant(model: impl ModelProvider) {
 
 /// A successful stream has text and ends with exactly one `Finish`, its last item.
 pub async fn stream_ends_with_one_finish(model: impl ModelProvider) {
-    let events: Vec<Result<ModelEvent>> = model.stream(&request()).await.unwrap().collect().await;
+    let events: Vec<Result<ModelEvent>> = model
+        .stream(&request())
+        .await
+        .expect("stream")
+        .collect()
+        .await;
     assert_stream_contract(&events);
     assert!(
         matches!(events.last(), Some(Ok(ModelEvent::Finish { .. }))),
@@ -146,6 +151,26 @@ mod tests {
         ) -> Result<BoxStream<'static, Result<ModelEvent>>> {
             Ok(stream::iter([Ok(text("Hi")), Ok(finish()), Ok(text("!"))]).boxed())
         }
+    }
+
+    /// Fails every call.
+    struct Overloaded;
+
+    #[async_trait]
+    impl ModelProvider for Overloaded {
+        fn info(&self) -> ModelInfo {
+            Hello.info()
+        }
+
+        async fn generate(&self, _request: &ModelRequest) -> Result<ModelResponse> {
+            Err(Error::backend("overloaded"))
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "generate: ")]
+    async fn a_failed_call_is_named() {
+        generate_answers_as_assistant(Overloaded).await;
     }
 
     #[tokio::test]

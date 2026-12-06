@@ -40,7 +40,9 @@ pub trait TraceQuery: Send + Sync {
 /// ```
 /// use krusta_server::MemoryTraces;
 ///
-/// let traces = MemoryTraces::new(1000);
+/// let traces = MemoryTraces::new(1000)?;
+/// assert!(MemoryTraces::new(0).is_err());
+/// # Ok::<(), krusta_core::Error>(())
 /// ```
 pub struct MemoryTraces {
     capacity: usize,
@@ -124,10 +126,24 @@ impl std::fmt::Debug for MemoryTraces {
 }
 
 impl MemoryTraces {
-    /// Keeps at most `capacity` traces (at least 1).
-    pub fn new(capacity: usize) -> Self {
+    /// Keeps at most `capacity` traces.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` when `capacity` is zero.
+    pub fn new(capacity: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err(Error::invalid_input(
+                "the trace capacity must be at least 1",
+            ));
+        }
+        Ok(Self::with_capacity(capacity))
+    }
+
+    /// Keeps at most `capacity` traces; `capacity` is not zero.
+    fn with_capacity(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
+            capacity,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -138,8 +154,9 @@ impl MemoryTraces {
 }
 
 impl Default for MemoryTraces {
+    /// Keeps at most 1000 traces.
     fn default() -> Self {
-        Self::new(1000)
+        Self::with_capacity(1000)
     }
 }
 
@@ -283,7 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_newest_first_and_evicts_oldest() {
-        let traces = MemoryTraces::new(2);
+        let traces = MemoryTraces::new(2).unwrap();
         let a = TraceId::from_u128(0xa);
         let b = TraceId::from_u128(0xb);
         let c = TraceId::from_u128(0xc);
@@ -312,6 +329,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(none.items, vec![]);
+    }
+
+    #[test]
+    fn a_zero_capacity_is_invalid_input() {
+        let err = MemoryTraces::new(0).unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
     }
 
     #[tokio::test]
