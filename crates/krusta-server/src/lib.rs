@@ -303,7 +303,7 @@ fn try_merge<S: Clone + Send + Sync + 'static>(a: Router<S>, b: Router<S>) -> Re
     std::panic::catch_unwind(AssertUnwindSafe(|| a.merge(b))).map_err(|payload| {
         let err = Error::conflict("custom routes overlap existing routes");
         match panic_message(payload) {
-            Some(message) => err.with_source(message),
+            Some(message) => err.with_source(RoutePanic(message)),
             None => err,
         }
     })
@@ -319,6 +319,18 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> Option<String> {
             .map(|message| (*message).to_owned()),
     }
 }
+
+/// The message of the panic Axum raised for overlapping routes, kept as an error source.
+#[derive(Debug)]
+struct RoutePanic(String);
+
+impl std::fmt::Display for RoutePanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RoutePanic {}
 
 /// A configured Krusta HTTP server. Cheap to clone.
 #[derive(Clone)]
@@ -541,7 +553,10 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Conflict);
         assert_eq!(err.message(), "custom routes overlap existing routes");
         let source = std::error::Error::source(&err).expect("the panic message is kept");
-        assert!(source.to_string().contains("/x"), "{source}");
+        let panic = source
+            .downcast_ref::<RoutePanic>()
+            .expect("the source is the route panic");
+        assert!(panic.0.contains("/x"), "{panic}");
     }
 
     #[tokio::test]
