@@ -31,8 +31,8 @@ pub struct VectorRecord {
 
 /// Metadata filter, translated by each backend to its native query language.
 ///
-/// A small subset on purpose. `Eq`, `In` and `And` work on every backend; `Or` and `Not`
-/// may fail with `unsupported` (Cloudflare Vectorize cannot express them).
+/// A small subset on purpose. Every backend supports the simple forms of `Eq`, `In` and
+/// `And`; `Or` and `Not` may fail with `unsupported`. See the [`VectorStore`] contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -114,9 +114,12 @@ pub struct VectorMatch {
 ///   in-memory backend compares [`serde_json::Value`]s (`1` differs from `1.0`). Store a
 ///   number always in the same form (all integers or all floats) to get the same results
 ///   everywhere.
-/// - [`Filter::Eq`], [`Filter::In`] and [`Filter::And`] work on every backend.
-///   [`Filter::Or`] and [`Filter::Not`] either return the right matches or fail with
-///   `unsupported`; they never return different matches.
+/// - A filter either returns the right matches or fails with `unsupported`; it never
+///   returns different matches. Every backend supports [`Filter::Eq`], [`Filter::In`] and
+///   [`Filter::And`], but may reject a specific form it cannot express exactly (Cloudflare
+///   Vectorize: the same field twice in one `And`, an empty `In`, field names that are
+///   empty, contain `.` or start with `$`). [`Filter::Or`] and [`Filter::Not`] may fail
+///   with `unsupported` as a whole (Vectorize rejects both).
 /// - `delete` ignores missing ids.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
