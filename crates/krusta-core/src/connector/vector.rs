@@ -31,7 +31,8 @@ pub struct VectorRecord {
 
 /// Metadata filter, translated by each backend to its native query language.
 ///
-/// A small, portable subset on purpose: anything every backend can express.
+/// A small subset on purpose. `Eq`, `In` and `And` work on every backend; `Or` and `Not`
+/// may fail with `unsupported` (Cloudflare Vectorize cannot express them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -113,6 +114,9 @@ pub struct VectorMatch {
 ///   in-memory backend compares [`serde_json::Value`]s (`1` differs from `1.0`). Store a
 ///   number always in the same form (all integers or all floats) to get the same results
 ///   everywhere.
+/// - [`Filter::Eq`], [`Filter::In`] and [`Filter::And`] work on every backend.
+///   [`Filter::Or`] and [`Filter::Not`] either return the right matches or fail with
+///   `unsupported`; they never return different matches.
 /// - `delete` ignores missing ids.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
