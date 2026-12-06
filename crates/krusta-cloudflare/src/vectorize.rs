@@ -76,7 +76,8 @@ struct IndexInfo {
 /// # Behaviour worth knowing
 ///
 /// - **Mutations are asynchronous.** Vectorize acknowledges an upsert or delete with a
-///   mutation id and applies it a few seconds later. By default this store returns as soon
+///   mutation id and applies it later, which can take a couple of minutes (more than two
+///   minutes was seen on a new index). By default this store returns as soon
 ///   as Vectorize accepted the mutation, so a query right after may not see it. With
 ///   [`with_mutation_wait`](Self::with_mutation_wait) it polls the index `info` endpoint
 ///   until `processedUpToMutation` reaches the mutation (or the timeout passes, which is a
@@ -110,7 +111,7 @@ struct IndexInfo {
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// let store = VectorizeStore::new(CloudflareClient::from_env()?)
-///     .with_mutation_wait(Duration::from_secs(60));
+///     .with_mutation_wait(Duration::from_secs(300));
 /// // Indexes are kept per tenant; this store keeps `default` only for now.
 /// let tenant = TenantId::local();
 /// store.create_index(&tenant, "docs", 32, DistanceMetric::Cosine).await?;
