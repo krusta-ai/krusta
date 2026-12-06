@@ -80,6 +80,9 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 trybuild = "1"
 wiremock = "0.6"
+# Benchmarks (dev-dependency only). No default features: no plotting, no rayon, no HTML
+# reports; the console summary is enough.
+criterion = { version = "0.8", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

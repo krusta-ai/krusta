@@ -41,6 +41,15 @@ impl Sink {
             let _ = tx.send(event).await;
         }
     }
+
+    /// Like [`emit`](Self::emit), but builds the event only when it is sent: with
+    /// [`Sink::Discard`] nothing is built (and nothing cloned).
+    pub(crate) async fn emit_with(&self, event: impl FnOnce() -> RunEvent) {
+        if let Self::Channel(tx) = self {
+            // See `emit`.
+            let _ = tx.send(event()).await;
+        }
+    }
 }
 
 /// Structured output requested by `generate_as`.
@@ -77,9 +86,12 @@ pub(crate) struct RunState {
     run: Run,
     system: Option<String>,
     settings: krusta_core::connector::ModelSettings,
+    /// Moved into each [`ModelRequest`] and back after the call (see
+    /// [`call_model`](Self::call_model)).
     tools: Vec<ToolSpec>,
     max_steps: u32,
-    /// Recalled history, then the input, then every message the run created.
+    /// Recalled history, then the input, then every message the run created. Moved into
+    /// each [`ModelRequest`] and back after the call, never cloned.
     conversation: Vec<Message>,
     /// Index of the first input message (the length of the recalled history).
     input_start: usize,
@@ -139,7 +151,7 @@ impl RunState {
             model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
             system: config.instructions.resolve(&options.context),
             settings: options.settings.unwrap_or_else(|| config.settings.clone()),
-            tools: config.tools.iter().map(|t| t.spec.clone()).collect(),
+            tools: config.tool_specs.clone(),
             input_start: 0,
             new_start: conversation.len(),
             conversation,
@@ -228,7 +240,7 @@ impl RunState {
             .await;
             let message = response.message;
             let calls = tool_calls(&message);
-            sink.emit(RunEvent::Message {
+            sink.emit_with(|| RunEvent::Message {
                 message: message.clone(),
             })
             .await;
@@ -237,7 +249,7 @@ impl RunState {
                 None
             } else {
                 let results = self.run_tools(calls, sink).await;
-                sink.emit(RunEvent::Message {
+                sink.emit_with(|| RunEvent::Message {
                     message: results.clone(),
                 })
                 .await;
@@ -284,25 +296,37 @@ impl RunState {
     /// One model call. Falls back to schema-in-instructions once per run when a request with
     /// `output_schema` fails with `unsupported` (any `unsupported` error, whatever its
     /// message).
+    ///
+    /// The conversation, the tool specs and the settings are moved into the request and
+    /// taken back once the call returns, so a step costs no copy of the history. If the
+    /// call's future is dropped they are lost, but so is the run: nothing reads them after.
     async fn call_model(&mut self, sink: &Sink) -> Result<ModelResponse> {
-        let request = self.request();
-        match self.send(&request, sink).await {
-            Err(err)
-                if err.code() == ErrorCode::Unsupported
-                    && self.output.as_ref().is_some_and(|o| o.native) =>
-            {
-                if let Some(output) = self.output.as_mut() {
-                    output.native = false;
-                }
-                let request = self.request();
-                self.send(&request, sink).await
-            }
-            other => other,
+        let (system, output_schema) = self.prompt();
+        let mut request = ModelRequest {
+            system,
+            messages: std::mem::take(&mut self.conversation),
+            tools: std::mem::take(&mut self.tools),
+            output_schema,
+            settings: std::mem::take(&mut self.settings),
+        };
+        let mut result = self.send(&request, sink).await;
+        if let Err(err) = &result
+            && err.code() == ErrorCode::Unsupported
+            && let Some(output) = self.output.as_mut().filter(|o| o.native)
+        {
+            output.native = false;
+            (request.system, request.output_schema) = self.prompt();
+            result = self.send(&request, sink).await;
         }
+        self.conversation = request.messages;
+        self.tools = request.tools;
+        self.settings = request.settings;
+        result
     }
 
-    fn request(&self) -> ModelRequest {
-        let (system, output_schema) = match &self.output {
+    /// The system instructions and output schema of the next request.
+    fn prompt(&self) -> (Option<String>, Option<Value>) {
+        match &self.output {
             None => (self.system.clone(), None),
             Some(output) if output.native => (self.system.clone(), Some(output.schema.clone())),
             Some(output) => {
@@ -313,13 +337,6 @@ impl RunState {
                 };
                 (Some(system), None)
             }
-        };
-        ModelRequest {
-            system,
-            messages: self.conversation.clone(),
-            tools: self.tools.clone(),
-            output_schema,
-            settings: self.settings.clone(),
         }
     }
 
@@ -414,7 +431,7 @@ impl RunState {
                 is_error,
             } = part
             {
-                sink.emit(RunEvent::ToolResult {
+                sink.emit_with(|| RunEvent::ToolResult {
                     call_id: call_id.clone(),
                     output: output.clone(),
                     is_error: *is_error,
