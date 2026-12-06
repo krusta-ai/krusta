@@ -127,6 +127,12 @@ impl<T: JsonSchema + DeserializeOwned> OutputJob<T> {
         self.structuring.is_none().then(|| self.schema.clone())
     }
 
+    /// Whether the agent's own model answers through the `final_answer` tool (a
+    /// structuring model has no tools of the agent to collide with).
+    pub(crate) fn uses_final_answer_tool(&self) -> bool {
+        self.structuring.is_none() && self.schema.answers_with_tool()
+    }
+
     pub(crate) fn has_structuring_model(&self) -> bool {
         self.structuring.is_some()
     }
@@ -248,7 +254,9 @@ pub(crate) async fn structure<T: DeserializeOwned>(
         SchemaPrompt::restore(&mut request, inline);
         let response = response?;
         usage += response.usage;
-        let text = response.message.text();
+        let text = schema
+            .final_answer(&response.message)
+            .unwrap_or_else(|| response.message.text());
         match parse::<T>(&text) {
             Ok(value) => {
                 return Ok(Attempt {
@@ -258,7 +266,12 @@ pub(crate) async fn structure<T: DeserializeOwned>(
             }
             Err(err) if retries > 0 => {
                 retries -= 1;
+                // A `final_answer` call needs its result before the correction.
+                let closing = schema
+                    .final_answer(&response.message)
+                    .map(|_| crate::schema::final_answer_results(&response.message));
                 request.messages.push(response.message);
+                request.messages.extend(closing);
                 request.messages.push(retry_message(&err));
             }
             Err(err) => {

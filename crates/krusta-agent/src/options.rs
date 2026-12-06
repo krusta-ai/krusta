@@ -72,6 +72,14 @@ pub enum SchemaInjection {
     /// (not to the stored conversation), no `output_schema`. Some models follow the last
     /// message better than the system instructions.
     LastUserMessage,
+    /// A synthetic `final_answer` tool whose arguments are the answer, offered next to the
+    /// agent's own tools (not stored with them), and an instruction to call it. For
+    /// providers that cannot combine tools with `output_schema`, or follow tool schemas
+    /// better than instructions. A schema that is not an object is wrapped as
+    /// `{ value: ... }`. A plain-text answer is still parsed; an agent with its own tool
+    /// named `final_answer` fails with `invalid_input` (unless a structuring model
+    /// answers, which has none of the agent's tools).
+    FinalAnswerTool,
 }
 
 /// How the schema is written in the instructions of [`SchemaInjection::System`] and

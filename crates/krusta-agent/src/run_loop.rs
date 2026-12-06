@@ -29,7 +29,7 @@ use crate::agent::AgentConfig;
 use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::output::{AgentOutput, Step, StopReason};
-use crate::schema::SchemaPrompt;
+use crate::schema::{self, Applied, SchemaPrompt};
 use crate::trace::RunTracer;
 
 /// Where the loop sends its events.
@@ -224,6 +224,17 @@ impl RunState {
             .unwrap_or_default()
     }
 
+    /// The answer to parse for `generate_as`: the `final_answer` tool's arguments when the
+    /// last assistant message called it, otherwise [`last_text`](Self::last_text).
+    pub(crate) fn answer(&self) -> String {
+        self.conversation[self.new_start..]
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .and_then(|m| self.output.as_ref()?.final_answer(m))
+            .unwrap_or_else(|| self.last_text())
+    }
+
     /// Appends a message created outside the loop (a structured-output correction).
     pub(crate) fn push_message(&mut self, message: Message) {
         self.conversation.push(message);
@@ -287,6 +298,30 @@ impl RunState {
             })
             .await;
             self.conversation.push(message.clone());
+            if self
+                .output
+                .as_ref()
+                .is_some_and(SchemaPrompt::answers_with_tool)
+                && calls
+                    .iter()
+                    .any(|call| call.name == schema::FINAL_ANSWER_TOOL)
+            {
+                // The answer is the `final_answer` call: close the step without running
+                // tools, with results that keep the transcript valid.
+                let results = schema::final_answer_results(&message);
+                sink.emit_with(|| RunEvent::Message {
+                    message: results.clone(),
+                })
+                .await;
+                self.conversation.push(results.clone());
+                self.steps.push(Step {
+                    message,
+                    tool_results: Some(results),
+                    usage: response.usage,
+                    finish_reason: response.finish_reason,
+                });
+                return Ok(StopReason::Finished);
+            }
             if calls.is_empty() {
                 self.steps.push(Step {
                     message,
@@ -518,7 +553,9 @@ impl RunState {
         let mut inline = self
             .output
             .as_ref()
-            .and_then(|output| output.apply(system, &mut request));
+            .map_or_else(Applied::default, |output| {
+                output.apply(system, &mut request)
+            });
         let mut result = self.send(&request, sink).await;
         if let Err(err) = &result
             && err.code() == ErrorCode::Unsupported

@@ -557,3 +557,176 @@ async fn a_structuring_model_follows_the_injection_mode() {
     assert!(request.output_schema.is_none());
     assert!(request.messages[0].text().contains("JSON Schema"));
 }
+
+fn with_lookup(model: &Arc<ScriptedModel>, tool: &'static str) -> Agent {
+    Agent::builder("structured")
+        .model_arc(Arc::clone(model) as _)
+        .tool_arc(Echo::new(tool))
+        .build()
+        .unwrap()
+}
+
+fn final_answer_tool() -> GenerateOptions {
+    GenerateOptions::default().with_schema_injection(SchemaInjection::FinalAnswerTool)
+}
+
+#[tokio::test]
+async fn the_final_answer_tool_works_next_to_the_agents_tools() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "lookup", json!({"city": "Recife"}))]),
+        calls(&[(
+            "c2",
+            "final_answer",
+            json!({"city": "Recife", "celsius": 29}),
+        )]),
+    ]);
+
+    let result = with_lookup(&model, "lookup")
+        .generate_as::<Weather>("Weather?", final_answer_tool())
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.celsius, 29.0);
+    let requests = model.requests();
+    for request in &requests {
+        assert!(request.output_schema.is_none());
+        let names: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["lookup", "final_answer"],
+            "added per request, never kept"
+        );
+    }
+    let roles: Vec<Role> = result.output.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::Assistant, Role::Tool, Role::Assistant, Role::Tool],
+        "the final_answer call is closed by a tool result"
+    );
+    assert_eq!(result.output.steps.len(), 2);
+}
+
+#[tokio::test]
+async fn other_calls_next_to_the_final_answer_do_not_run() {
+    let model = ScriptedModel::new([calls(&[
+        (
+            "c1",
+            "final_answer",
+            json!({"city": "Recife", "celsius": 29}),
+        ),
+        ("c2", "lookup", json!({})),
+    ])]);
+
+    let result = with_lookup(&model, "lookup")
+        .generate_as::<Weather>("Weather?", final_answer_tool())
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.city, "Recife");
+    let results = &result.output.messages[1];
+    let errors: Vec<bool> = results
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            krusta_core::message::ContentPart::ToolResult { is_error, .. } => Some(*is_error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [false, true]);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_final_answer_arguments_are_corrected() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "final_answer", json!({"city": "Recife"}))]),
+        calls(&[(
+            "c2",
+            "final_answer",
+            json!({"city": "Recife", "celsius": 30}),
+        )]),
+    ]);
+
+    let result = agent(&model)
+        .generate_as::<Weather>("Weather?", final_answer_tool())
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.celsius, 30.0);
+    let retry = &model.requests()[1].messages;
+    let roles: Vec<Role> = retry.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant, Role::Tool, Role::User]);
+    assert!(retry[3].text().contains("celsius"), "{}", retry[3].text());
+}
+
+#[tokio::test]
+async fn a_non_object_answer_is_wrapped_in_value() {
+    let model = ScriptedModel::new([calls(&[("c1", "final_answer", json!({"value": [1, 2]}))])]);
+
+    let result = agent(&model)
+        .generate_as::<Vec<i64>>("Numbers?", final_answer_tool())
+        .await
+        .unwrap();
+
+    assert_eq!(result.value, [1, 2]);
+}
+
+#[tokio::test]
+async fn an_agent_tool_named_final_answer_is_rejected() {
+    let model = ScriptedModel::new([text("{}")]);
+
+    let err = with_lookup(&model, "final_answer")
+        .generate_as::<Weather>("Weather?", final_answer_tool())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert_eq!(model.requests().len(), 0, "no model call");
+}
+
+#[tokio::test]
+async fn a_structuring_model_can_answer_with_the_final_answer_tool() {
+    let main = ScriptedModel::new([text("29 degrees in Recife.")]);
+    let structurer = ScriptedModel::new([
+        calls(&[("c1", "final_answer", json!({"city": "Recife"}))]),
+        calls(&[(
+            "c2",
+            "final_answer",
+            json!({"city": "Recife", "celsius": 29}),
+        )]),
+    ]);
+
+    let result = agent(&main)
+        .generate_as::<Weather>(
+            "Weather?",
+            final_answer_tool().with_structuring_model(structuring(&structurer)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.celsius, 29.0);
+    let requests = structurer.requests();
+    assert_eq!(requests[0].tools.len(), 1);
+    let roles: Vec<Role> = requests[1].messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant, Role::Tool, Role::User]);
+}
+
+#[tokio::test]
+async fn the_final_answer_on_the_last_allowed_step_finishes() {
+    let model = ScriptedModel::new([calls(&[(
+        "c1",
+        "final_answer",
+        json!({"city": "Recife", "celsius": 29}),
+    )])]);
+
+    let result = agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            final_answer_tool().with_max_steps(std::num::NonZeroU32::MIN),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.city, "Recife");
+    assert_eq!(result.output.stop, krusta_agent::StopReason::Finished);
+}
