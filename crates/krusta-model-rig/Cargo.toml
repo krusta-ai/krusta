@@ -20,6 +20,10 @@ rig-core = { version = "0.47", default-features = false, features = ["reqwest", 
 
 [dev-dependencies]
 krusta-testkit.workspace = true
+# The ignored live tests run `Agent::generate_as` and `stream_as` against real providers.
+krusta-agent.workspace = true
+schemars.workspace = true
+serde.workspace = true
 # `test-utils` gives `RecordingHttpClient` and friends: HTTP is faked, no network in tests.
 rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
 tokio.workspace = true
