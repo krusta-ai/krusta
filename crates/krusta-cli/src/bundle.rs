@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use krusta_core::app::{
-    AppManifest, CONFIG_FILE, MANIFEST_FILE, ManifestFile, ProjectPath, Sha256Hex,
+    AppConfig, AppManifest, CONFIG_FILE, MANIFEST_FILE, MAX_FILE_LEN, ManifestFile, ProjectPath,
+    Sha256Hex,
 };
+use krusta_core::id::RunId;
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result, WIRE_VERSION};
 use sha2::{Digest, Sha256};
@@ -52,19 +54,28 @@ pub(crate) fn run(project: &Project, args: &BuildArgs) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// A fresh, empty directory next to `out`.
-fn staging_dir(out: &Path) -> Result<PathBuf> {
+/// A sibling of `out` with a fresh, unique name: `<out>.<suffix>-<unique>`. Nothing that
+/// exists is ever reused or deleted to make room for it.
+fn sibling(out: &Path, suffix: &str) -> Result<PathBuf> {
     let name = out
         .file_name()
         .ok_or_else(|| Error::invalid_input(format!("--out {} has no file name", out.display())))?;
-    let mut staging_name = name.to_os_string();
-    staging_name.push(format!(".tmp-{}", std::process::id()));
-    let staging = out.with_file_name(staging_name);
-    if staging.exists() {
-        fs::remove_dir_all(&staging)
-            .map_err(crate::io_error("cannot clean the staging directory"))?;
+    let mut sibling_name = name.to_os_string();
+    sibling_name.push(format!(".{suffix}-{}", RunId::generate()));
+    Ok(out.with_file_name(sibling_name))
+}
+
+/// A new, empty directory next to `out`. Fails rather than reuse an existing one.
+fn staging_dir(out: &Path) -> Result<PathBuf> {
+    let staging = sibling(out, "tmp")?;
+    if let Some(parent) = staging
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(crate::io_error("cannot create the output directory"))?;
     }
-    fs::create_dir_all(&staging).map_err(crate::io_error("cannot create the bundle directory"))?;
+    fs::create_dir(&staging).map_err(crate::io_error("cannot create the staging directory"))?;
     Ok(staging)
 }
 
@@ -80,21 +91,29 @@ fn write_bundle(
         .ok_or_else(|| Error::invalid_input("the binary has no UTF-8 file name"))?;
     let entrypoint = ProjectPath::try_from(exe_name)?;
 
+    // Read krusta.json again now that the (possibly long) build is done, and bundle exactly
+    // the bytes that were parsed, so the copy, the instructions and the manifest agree.
+    let config_path = ProjectPath::try_from(CONFIG_FILE)?;
+    let config_text = read_config(&inside_root(&project.root, &config_path)?)?;
+    let config = AppConfig::from_json(&config_text)?;
+    if config.name != project.config.name {
+        return Err(Error::invalid_input(
+            "the app name in krusta.json changed during the build; run `krusta build` again",
+        ));
+    }
+    fs::write(config_path.resolve(staging), &config_text)
+        .map_err(crate::io_error("cannot write krusta.json into the bundle"))?;
+
     // Bundle path -> source file. A BTreeMap keeps the manifest sorted and drops duplicates
     // (two agents sharing one instructions file).
     let mut sources = BTreeMap::new();
     sources.insert(entrypoint.clone(), executable.to_path_buf());
-    sources.insert(
-        ProjectPath::try_from(CONFIG_FILE)?,
-        project.root.join(CONFIG_FILE),
-    );
-    for path in project
-        .config
+    for path in config
         .agents
         .iter()
         .filter_map(|agent| agent.instructions.as_ref())
     {
-        if *path == entrypoint || path.as_str() == MANIFEST_FILE {
+        if *path == entrypoint || *path == config_path || path.as_str() == MANIFEST_FILE {
             return Err(Error::invalid_input(format!(
                 "instructions file {path} would overwrite the bundle's {path}; rename it"
             )));
@@ -103,10 +122,12 @@ fn write_bundle(
         sources.insert(path.clone(), source);
     }
 
-    let files = sources
+    let mut files = sources
         .iter()
         .map(|(path, source)| copy_file(source, &path.resolve(staging), path))
         .collect::<Result<Vec<_>>>()?;
+    files.push(describe(staging, config_path)?);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
 
     let manifest = AppManifest {
         wire_version: WIRE_VERSION.to_owned(),
@@ -116,7 +137,7 @@ fn write_bundle(
         built_at: Timestamp::now(),
         target: target.to_owned(),
         entrypoint,
-        agents: project.config.agents.clone(),
+        agents: config.agents,
         files,
     };
     manifest.validate()?;
@@ -126,24 +147,37 @@ fn write_bundle(
     Ok(manifest)
 }
 
+/// Reads `krusta.json`, refusing files over the size the runtime would read.
+fn read_config(path: &Path) -> Result<String> {
+    let len = fs::metadata(path)
+        .map_err(crate::io_error("cannot read krusta.json"))?
+        .len();
+    if len > MAX_FILE_LEN {
+        return Err(Error::invalid_input(format!(
+            "krusta.json is larger than {MAX_FILE_LEN} bytes"
+        )));
+    }
+    fs::read_to_string(path).map_err(crate::io_error("cannot read krusta.json"))
+}
+
 /// Resolves `path` under `root` and checks, after following symbolic links, that it is a
 /// regular file still inside `root`. `ProjectPath` is only a lexical guarantee.
 fn inside_root(root: &Path, path: &ProjectPath) -> Result<PathBuf> {
     let resolved = path.resolve(root);
     let real = resolved.canonicalize().map_err(|err| {
         Error::invalid_input(format!(
-            "instructions file {path} listed in {CONFIG_FILE} cannot be read: {err}"
+            "{path} (listed in {CONFIG_FILE}) cannot be read: {err}"
         ))
     })?;
     if !real.starts_with(root) {
         return Err(Error::invalid_input(format!(
-            "instructions file {path} resolves outside the project ({}); refusing to bundle it",
+            "{path} resolves outside the project ({}); refusing to bundle it",
             real.display()
         )));
     }
     if !real.is_file() {
         return Err(Error::invalid_input(format!(
-            "instructions file {path} is not a regular file"
+            "{path} is not a regular file"
         )));
     }
     Ok(real)
@@ -162,6 +196,16 @@ fn copy_file(source: &Path, dest: &Path, path: &ProjectPath) -> Result<ManifestF
     let (sha256, size_bytes) = digest(dest)?;
     Ok(ManifestFile {
         path: path.clone(),
+        sha256,
+        size_bytes,
+    })
+}
+
+/// The manifest entry of `path`, read from the bundle in `staging`.
+fn describe(staging: &Path, path: ProjectPath) -> Result<ManifestFile> {
+    let (sha256, size_bytes) = digest(&path.resolve(staging))?;
+    Ok(ManifestFile {
+        path,
         sha256,
         size_bytes,
     })
@@ -195,21 +239,35 @@ pub(crate) fn digest(path: &Path) -> Result<(Sha256Hex, u64)> {
     Ok((Sha256Hex::try_from(hex)?, size))
 }
 
-/// Moves `staging` to `out`. An existing `out` is replaced only if it is a previous bundle
-/// (it holds a manifest), so a mistyped `--out` never deletes someone's directory.
+/// Moves `staging` to `out`. An existing `out` is replaced only if it is empty or a previous
+/// bundle (it holds a manifest that parses), so a mistyped `--out` never deletes someone's
+/// directory. The old bundle is moved aside first and put back if the move fails.
 fn replace_dir(staging: &Path, out: &Path) -> Result<()> {
-    if out.exists() {
-        let is_bundle = out.join(MANIFEST_FILE).is_file();
-        let is_empty = fs::read_dir(out).is_ok_and(|mut entries| entries.next().is_none());
-        if !is_bundle && !is_empty {
-            return Err(Error::conflict(format!(
-                "{} exists and is not a Krusta bundle; choose another --out",
-                out.display()
-            )));
-        }
-        fs::remove_dir_all(out).map_err(crate::io_error("cannot remove the previous bundle"))?;
+    if !out.exists() {
+        return fs::rename(staging, out)
+            .map_err(crate::io_error("cannot move the bundle into place"));
     }
-    fs::rename(staging, out).map_err(crate::io_error("cannot move the bundle into place"))
+    let is_bundle = fs::read_to_string(out.join(MANIFEST_FILE))
+        .ok()
+        .and_then(|json| serde_json::from_str::<AppManifest>(&json).ok())
+        .is_some();
+    let is_empty = fs::read_dir(out).is_ok_and(|mut entries| entries.next().is_none());
+    if !is_bundle && !is_empty {
+        return Err(Error::conflict(format!(
+            "{} exists and is not a Krusta bundle; choose another --out",
+            out.display()
+        )));
+    }
+    let backup = sibling(out, "old")?;
+    fs::rename(out, &backup).map_err(crate::io_error("cannot move the previous bundle aside"))?;
+    if let Err(err) = fs::rename(staging, out) {
+        // Put the previous bundle back; if even that fails, say where it is.
+        if fs::rename(&backup, out).is_err() {
+            crate::say(&format!("the previous bundle is in {}", backup.display()));
+        }
+        return Err(crate::io_error("cannot move the bundle into place")(err));
+    }
+    fs::remove_dir_all(&backup).map_err(crate::io_error("cannot remove the previous bundle"))
 }
 
 #[cfg(test)]
@@ -217,10 +275,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "krusta-cli-{name}-{}",
-            krusta_core::id::RunId::generate()
-        ));
+        let dir = std::env::temp_dir().join(format!("krusta-cli-{name}-{}", RunId::generate()));
         fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
@@ -249,12 +304,18 @@ mod tests {
         assert!(replace_dir(&staging, &out).is_err());
         assert!(out.join("precious.txt").is_file());
 
-        fs::remove_file(out.join("precious.txt")).unwrap();
+        // A file named like a manifest is not enough.
         fs::write(out.join(MANIFEST_FILE), "{}").unwrap();
+        assert!(replace_dir(&staging, &out).is_err());
+        assert!(out.join("precious.txt").is_file());
+
+        fs::remove_file(out.join("precious.txt")).unwrap();
+        fs::remove_file(out.join(MANIFEST_FILE)).unwrap();
         fs::write(staging.join("new"), "").unwrap();
         replace_dir(&staging, &out).unwrap();
         assert!(out.join("new").is_file());
-        assert!(!out.join(MANIFEST_FILE).exists());
+        // Only `out` is left: no staging or backup directory behind.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

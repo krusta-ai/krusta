@@ -23,7 +23,14 @@ use crate::args::Command;
 use crate::project::Project;
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1)) {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| Error::invalid_input(format!("argument {arg:?} is not valid UTF-8")))
+        })
+        .collect::<Result<Vec<_>>>();
+    match args.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             say(&format!("error: {err}"));

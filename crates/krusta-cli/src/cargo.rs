@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use serde::Deserialize;
 
 use crate::args::Profile;
@@ -46,7 +46,7 @@ pub(crate) fn build(project: &Project, profile: Profile, target: Option<&str>) -
         .wait()
         .map_err(crate::io_error("cannot wait for `cargo build`"))?;
     if !status.success() {
-        return Err(Error::invalid_input("`cargo build` failed"));
+        return Err(Error::new(ErrorCode::Backend, "`cargo build` failed"));
     }
     executable.ok_or_else(|| {
         Error::invalid_input(format!(
@@ -91,6 +91,9 @@ pub(crate) fn host_triple() -> Result<String> {
         .arg("-vV")
         .output()
         .map_err(crate::io_error("cannot run `rustc -vV`"))?;
+    if !output.status.success() {
+        return Err(Error::new(ErrorCode::Backend, "`rustc -vV` failed"));
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| line.strip_prefix("host: "))

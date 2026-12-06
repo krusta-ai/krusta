@@ -54,6 +54,8 @@ fn main() {
 }
 "#;
 
+const KRUSTA_JSON: &str = r#"{"name":"demo","agents":[{"id":"a","instructions":"agents/a.md"}]}"#;
+
 /// A throwaway project with its own target directory.
 struct Fixture {
     dir: PathBuf,
@@ -73,11 +75,7 @@ impl Fixture {
         )
         .unwrap();
         fs::write(dir.join("src/main.rs"), MAIN_RS).unwrap();
-        fs::write(
-            dir.join("krusta.json"),
-            r#"{"name":"demo","agents":[{"id":"a","instructions":"agents/a.md"}]}"#,
-        )
-        .unwrap();
+        fs::write(dir.join("krusta.json"), KRUSTA_JSON).unwrap();
         fs::write(dir.join("agents/a.md"), "Be brief.\n").unwrap();
         Self {
             dir: dir.canonicalize().unwrap(),
@@ -217,6 +215,18 @@ fn wait_for_body(addr: SocketAddr, expected: &str, timeout: Duration) -> Duratio
     panic!("expected {expected:?} within {timeout:?}, last answer {last:?}");
 }
 
+/// Waits until the `krusta dev` log contains `line`.
+fn wait_for_log(log: &Path, line: &str) {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(180) {
+        if fs::read_to_string(log).unwrap_or_default().contains(line) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{line:?} not in the log");
+}
+
 /// Stops `krusta dev` and the app it runs, and returns what the CLI printed.
 fn stop(mut dev: Child, addr: SocketAddr, log: &Path) -> String {
     let _ = get(addr, "/quit");
@@ -251,6 +261,29 @@ fn dev_restarts_without_rebuilding_on_instructions_and_rebuilds_on_rust() {
         fs::write(project.dir.join("src/main.rs"), main_rs).unwrap();
         let rebuild = wait_for_body(addr, "two|dev|Be kind.", Duration::from_secs(180));
         eprintln!("cold start {cold:?}, instructions restart {restart:?}, rebuild {rebuild:?}");
+
+        // A failed build keeps the running app.
+        fs::write(
+            project.dir.join("src/main.rs"),
+            "fn main() { syntax error }",
+        )
+        .unwrap();
+        wait_for_log(&log, "build failed, keeping the running app");
+        assert_eq!(get(addr, "/v1/health").as_deref(), Some("two|dev|Be kind."));
+
+        // A Rust change made together with an invalid krusta.json is not lost: it is
+        // rebuilt once krusta.json is fixed, even though that last change is config only.
+        fs::write(project.dir.join("krusta.json"), "{ not json").unwrap();
+        fs::write(
+            project.dir.join("src/main.rs"),
+            MAIN_RS.replace("\"one\"", "\"three\""),
+        )
+        .unwrap();
+        wait_for_log(&log, "krusta.json is invalid, keeping the running app");
+        assert_eq!(get(addr, "/v1/health").as_deref(), Some("two|dev|Be kind."));
+        std::thread::sleep(Duration::from_millis(500));
+        fs::write(project.dir.join("krusta.json"), KRUSTA_JSON).unwrap();
+        wait_for_body(addr, "three|dev|Be kind.", Duration::from_secs(180));
     });
     let output = stop(dev, addr, &log);
     if let Err(panic) = result {
