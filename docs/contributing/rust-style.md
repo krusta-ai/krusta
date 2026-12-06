@@ -66,8 +66,14 @@ Prefer an enum with data over a struct with optional fields that must be set tog
 ## Errors
 
 - Return `krusta_core::Result<T>` from fallible functions. Build errors with the
-  constructors: `Error::invalid_input`, `Error::not_found`, `Error::conflict`,
-  `Error::backend`, `Error::unsupported`. Keep the cause with `.with_source(err)`.
+  constructors, one per `ErrorCode`: `Error::invalid_input`, `Error::not_found`,
+  `Error::conflict`, `Error::unauthorized`, `Error::timeout`, `Error::cancelled`,
+  `Error::rate_limited`, `Error::model`, `Error::tool`, `Error::backend`,
+  `Error::unsupported`, `Error::internal`. Keep the cause with `.with_source(err)`.
+- `Error::backend(err)` uses the cause's text as the message. To add your own message,
+  write `Error::new(ErrorCode::Backend, "cannot read thread").with_source(err)`. Never
+  pass a formatted string as the source (`Error::backend(format!("...: {err}"))`): it
+  prints the text twice and drops the real cause.
 - Propagate with `?`. Map foreign errors once, at the boundary
   (`.map_err(Error::backend)?`), not in every caller.
 - No `unwrap`, `expect`, `panic!`, `todo!` or `unimplemented!` outside tests. If a value
