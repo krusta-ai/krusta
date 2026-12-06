@@ -1,15 +1,30 @@
-//! How `generate_as` gives a model its output schema: as `ModelRequest::output_schema` or
-//! as instructions in the system prompt or the last user message.
+//! How `generate_as` gives a model its output schema: as `ModelRequest::output_schema`, as
+//! instructions in the system prompt or the last user message, or as a `final_answer` tool.
 
 use krusta_core::connector::ModelRequest;
-use krusta_core::message::{ContentPart, Role};
-use serde_json::{Map, Value};
+use krusta_core::id::ToolName;
+use krusta_core::message::{ContentPart, Message, Role};
+use krusta_core::tool::ToolSpec;
+use serde_json::{Map, Value, json};
 
 use crate::options::{SchemaFormat, SchemaInjection};
 
 /// Deepest nesting the compact sketch follows, a guard for the stack; recursive types are
 /// cut at their first repeat instead.
 const MAX_SKETCH_DEPTH: usize = 64;
+
+/// The synthetic tool of [`SchemaInjection::FinalAnswerTool`].
+pub(crate) const FINAL_ANSWER_TOOL: ToolName = ToolName::from_static("final_answer");
+
+/// What [`SchemaPrompt::apply`] added to a request, for [`SchemaPrompt::restore`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[must_use]
+pub(crate) struct Applied {
+    /// Index of the message that got an extra instructions part.
+    inline: Option<usize>,
+    /// Whether the `final_answer` tool spec was pushed onto `request.tools`.
+    tool: bool,
+}
 
 /// The output schema of one run (or one structuring call) and how it is sent.
 #[derive(Debug, Clone)]
@@ -29,41 +44,117 @@ impl SchemaPrompt {
     }
 
     /// Puts the schema into `request`, whose system instructions are reset to `system`.
-    /// Returns the index of the message that got an extra instructions part, for
-    /// [`restore`](Self::restore).
-    pub(crate) fn apply(&self, system: Option<&str>, request: &mut ModelRequest) -> Option<usize> {
+    /// What it added to the messages and tools is taken out by [`restore`](Self::restore).
+    pub(crate) fn apply(&self, system: Option<&str>, request: &mut ModelRequest) -> Applied {
         request.system = system.map(str::to_owned);
         request.output_schema = None;
         match self.injection {
             SchemaInjection::Auto | SchemaInjection::Native => {
                 request.output_schema = Some(self.schema.clone());
-                None
+                Applied::default()
             }
             SchemaInjection::System => {
                 request.system = Some(append(system, &self.instructions()));
-                None
+                Applied::default()
+            }
+            SchemaInjection::FinalAnswerTool => {
+                request.system = Some(append(
+                    system,
+                    &format!(
+                        "When you have the final answer, give it by calling the \
+                         `{FINAL_ANSWER_TOOL}` tool, and give it only that way."
+                    ),
+                ));
+                request.tools.push(ToolSpec {
+                    name: FINAL_ANSWER_TOOL,
+                    description: "Gives the final answer. Its arguments are the answer.".to_owned(),
+                    input_schema: self.tool_schema(),
+                    output_schema: None,
+                    requires_approval: false,
+                });
+                Applied {
+                    inline: None,
+                    tool: true,
+                }
             }
             SchemaInjection::LastUserMessage => {
                 let Some(index) = request.messages.iter().rposition(|m| m.role == Role::User)
                 else {
                     // No user message to carry it: the system instructions do.
                     request.system = Some(append(system, &self.instructions()));
-                    return None;
+                    return Applied::default();
                 };
                 request.messages[index]
                     .content
                     .push(ContentPart::text(format!("\n\n{}", self.instructions())));
-                Some(index)
+                Applied {
+                    inline: Some(index),
+                    tool: false,
+                }
             }
         }
     }
 
-    /// Removes the part [`apply`](Self::apply) added to a message, so the stored
-    /// conversation never holds the schema instructions.
-    pub(crate) fn restore(request: &mut ModelRequest, inline: Option<usize>) {
-        if let Some(message) = inline.and_then(|index| request.messages.get_mut(index)) {
+    /// Removes what [`apply`](Self::apply) added to the messages and tools, so the stored
+    /// conversation and tool list never hold them.
+    pub(crate) fn restore(request: &mut ModelRequest, applied: Applied) {
+        if let Some(message) = applied
+            .inline
+            .and_then(|index| request.messages.get_mut(index))
+        {
             message.content.pop();
         }
+        if applied.tool {
+            request.tools.pop();
+        }
+    }
+
+    /// Whether the model answers by calling the `final_answer` tool.
+    pub(crate) fn answers_with_tool(&self) -> bool {
+        self.injection == SchemaInjection::FinalAnswerTool
+    }
+
+    /// The answer `message` gives through the `final_answer` tool, as JSON text; `None`
+    /// in other modes or when it does not call the tool.
+    pub(crate) fn final_answer(&self, message: &Message) -> Option<String> {
+        if !self.answers_with_tool() {
+            return None;
+        }
+        message.content.iter().find_map(|part| match part {
+            ContentPart::ToolCall {
+                name, arguments, ..
+            } if *name == FINAL_ANSWER_TOOL => Some(if self.wraps() {
+                arguments.get("value").unwrap_or(&Value::Null).to_string()
+            } else {
+                arguments.to_string()
+            }),
+            _ => None,
+        })
+    }
+
+    /// Whether the schema is not an object and the tool takes it as `{ value: ... }`
+    /// (providers require an object for a tool's arguments).
+    fn wraps(&self) -> bool {
+        self.schema.get("type").and_then(Value::as_str) != Some("object")
+    }
+
+    /// The `final_answer` tool's input schema.
+    fn tool_schema(&self) -> Value {
+        if !self.wraps() {
+            return self.schema.clone();
+        }
+        let mut value = self.schema.clone();
+        // `$ref`s point at the root's `$defs`: keep them at the new root.
+        let defs = value.as_object_mut().and_then(|o| o.remove("$defs"));
+        let mut wrapper = json!({
+            "type": "object",
+            "properties": {"value": value},
+            "required": ["value"],
+        });
+        if let (Some(defs), Some(object)) = (defs, wrapper.as_object_mut()) {
+            object.insert("$defs".to_owned(), defs);
+        }
+        wrapper
     }
 
     /// After an `unsupported` answer to a request: switches `Auto` to `System` and returns
@@ -92,6 +183,36 @@ impl SchemaPrompt {
             ),
         }
     }
+}
+
+/// The `tool` message that closes an assistant message which called `final_answer`, so the
+/// transcript stays valid: `final_answer` is acknowledged, any other call in the same
+/// message is reported as not run.
+pub(crate) fn final_answer_results(message: &Message) -> Message {
+    let results = message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolCall { call_id, name, .. } => Some(if *name == FINAL_ANSWER_TOOL {
+                ContentPart::ToolResult {
+                    call_id: call_id.clone(),
+                    output: json!({"status": "accepted"}),
+                    is_error: false,
+                }
+            } else {
+                ContentPart::ToolResult {
+                    call_id: call_id.clone(),
+                    output: json!({"error": {
+                        "code": "cancelled",
+                        "message": "not run: the final answer was given",
+                    }}),
+                    is_error: true,
+                }
+            }),
+            _ => None,
+        })
+        .collect();
+    Message::new(Role::Tool, results)
 }
 
 fn append(system: Option<&str>, instructions: &str) -> String {
@@ -381,7 +502,7 @@ mod tests {
         );
         let mut request = request();
         let inline = prompt.apply(Some("Be brief."), &mut request);
-        assert_eq!(inline, Some(0));
+        assert_eq!(inline.inline, Some(0));
         assert_eq!(request.system.as_deref(), Some("Be brief."));
         assert!(request.output_schema.is_none());
         assert!(
@@ -403,7 +524,7 @@ mod tests {
         let mut request = request();
         request.messages.remove(0);
         let inline = prompt.apply(Some("Be brief."), &mut request);
-        assert_eq!(inline, None);
+        assert_eq!(inline, Applied::default());
         assert_eq!(
             request.system.as_deref(),
             Some(
@@ -414,13 +535,72 @@ mod tests {
     }
 
     #[test]
+    fn final_answer_tool_wraps_non_objects_and_is_restored() {
+        let schema = crate::structured::output_schema::<Vec<Day>>();
+        let prompt =
+            SchemaPrompt::new(schema, SchemaInjection::FinalAnswerTool, SchemaFormat::Full);
+        let mut request = request();
+        let applied = prompt.apply(None, &mut request);
+        assert!(request.output_schema.is_none());
+        assert!(
+            request
+                .system
+                .as_deref()
+                .unwrap()
+                .contains("`final_answer`")
+        );
+        let spec = &request.tools[0];
+        assert_eq!(spec.name, FINAL_ANSWER_TOOL);
+        assert_eq!(spec.input_schema["type"], "object");
+        assert_eq!(spec.input_schema["required"], serde_json::json!(["value"]));
+        assert!(
+            spec.input_schema["$defs"]["Day"].is_object(),
+            "$defs stay at the root"
+        );
+        SchemaPrompt::restore(&mut request, applied);
+        assert_eq!(request.tools.len(), 0);
+
+        let call = Message::new(
+            Role::Assistant,
+            vec![
+                ContentPart::ToolCall {
+                    call_id: krusta_core::id::ToolCallId::try_from("c1").unwrap(),
+                    name: FINAL_ANSWER_TOOL,
+                    arguments: serde_json::json!({"value": [{"max": 30}]}),
+                },
+                ContentPart::ToolCall {
+                    call_id: krusta_core::id::ToolCallId::try_from("c2").unwrap(),
+                    name: ToolName::from_static("lookup"),
+                    arguments: serde_json::json!({}),
+                },
+            ],
+        );
+        assert_eq!(
+            prompt.final_answer(&call).as_deref(),
+            Some(r#"[{"max":30}]"#)
+        );
+        let results = final_answer_results(&call);
+        assert_eq!(results.role, Role::Tool);
+        assert!(matches!(
+            &results.content[..],
+            [
+                ContentPart::ToolResult {
+                    is_error: false,
+                    ..
+                },
+                ContentPart::ToolResult { is_error: true, .. }
+            ]
+        ));
+    }
+
+    #[test]
     fn only_auto_falls_back_once() {
         let schema = serde_json::json!({"type": "integer"});
         let mut auto = SchemaPrompt::new(schema.clone(), SchemaInjection::Auto, SchemaFormat::Full);
         assert!(auto.fall_back());
         assert!(!auto.fall_back());
         let mut request = request();
-        auto.apply(None, &mut request);
+        let _applied = auto.apply(None, &mut request);
         assert!(request.output_schema.is_none());
         assert!(request.system.unwrap().contains("JSON Schema"));
         let mut native = SchemaPrompt::new(schema, SchemaInjection::Native, SchemaFormat::Full);

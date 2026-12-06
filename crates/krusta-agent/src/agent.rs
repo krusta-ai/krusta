@@ -19,6 +19,7 @@ use crate::input::AgentInput;
 use crate::options::{GenerateOptions, OnInvalidOutput};
 use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
+use crate::schema::FINAL_ANSWER_TOOL;
 use crate::stream::AgentStream;
 use crate::structured::{self, OutputJob};
 use crate::suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL, SuspendedRuns};
@@ -556,6 +557,19 @@ impl Agent {
         let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
         let input: AgentInput = input.into();
         let mut job = OutputJob::new(&mut options, &input, fallback);
+        if job.uses_final_answer_tool()
+            && self
+                .config
+                .tool_specs
+                .iter()
+                .any(|spec| spec.name == FINAL_ANSWER_TOOL)
+        {
+            return Err(Error::invalid_input(format!(
+                "agent `{}` has a tool named `{FINAL_ANSWER_TOOL}`, which \
+                 SchemaInjection::FinalAnswerTool needs for itself",
+                self.config.id
+            )));
+        }
         let mut state = RunState::new(
             Arc::clone(&self.config),
             run_id,
@@ -584,7 +598,7 @@ impl Agent {
                         Err((err, text)) => job.give_up(err, &text, output),
                     };
                 }
-                let text = state.last_text();
+                let text = state.answer();
                 let err = match structured::parse::<T>(&text) {
                     Ok(value) => return Ok(Structured::parsed(value, state.finish(stop).await?)),
                     Err(err) => err,
