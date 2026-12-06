@@ -381,7 +381,29 @@ export interface components {
             /** @description Tools the agent can call. */
             tools: components["schemas"]["ToolSpec"][];
         };
-        /** @description Where the bytes of a media part come from. */
+        /** @description Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment. */
+        BlobKey: string;
+        /**
+         * @description A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
+         *     payloads and media in messages (RFC 0012, "Content by reference").
+         */
+        BlobRef: {
+            /** @description MIME type, if known. */
+            content_type?: string | null;
+            /** @description Key, relative to the tenant. */
+            key: components["schemas"]["BlobKey"];
+            /**
+             * Format: uint64
+             * @description Size in bytes.
+             */
+            size: number;
+        };
+        /**
+         * @description Where the bytes of a media part come from.
+         *
+         *     Only the server writes [`Blob`](Self::Blob) references: client input that contains one,
+         *     or a source this version does not know, is rejected (RFC 0012, "Content by reference").
+         */
         MediaSource: {
             /** @constant */
             type: "url";
@@ -392,6 +414,14 @@ export interface components {
             data: string;
             /** @constant */
             type: "base64";
+        } | {
+            /** @description The stored blob. */
+            blob: components["schemas"]["BlobRef"];
+            /** @constant */
+            type: "blob";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /** @description Identifier of a tool call. */
         ToolCallId: string;

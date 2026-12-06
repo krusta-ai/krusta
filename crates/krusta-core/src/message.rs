@@ -48,8 +48,12 @@ impl fmt::Display for Role {
 }
 
 /// Where the bytes of a media part come from.
+///
+/// Only the server writes [`Blob`](Self::Blob) references: client input that contains one,
+/// or a source this version does not know, is rejected (RFC 0012, "Content by reference").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum MediaSource {
     /// A URL the model provider can fetch.
     Url {
@@ -61,6 +65,16 @@ pub enum MediaSource {
         /// The base64 data, without a `data:` prefix.
         data: String,
     },
+    /// Bytes stored in the tenant's `BlobStore`. The model provider adapter resolves the
+    /// reference when it builds a request, so providers never see it.
+    Blob {
+        /// The stored blob.
+        blob: BlobRef,
+    },
+    /// A source added by a newer version. Its content was lost when this version parsed
+    /// it, so it is never sent to a model or accepted as input.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Maximum length of a [`BlobKey`], in bytes.
@@ -161,7 +175,7 @@ impl JsonSchema for BlobKey {
 }
 
 /// A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
-/// payloads and, later, media in messages (RFC 0012, "Content by reference").
+/// payloads and media in messages (RFC 0012, "Content by reference").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct BlobRef {
@@ -324,6 +338,24 @@ impl Message {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn media_sources_round_trip_and_keep_unknown_kinds() {
+        let blob = MediaSource::Blob {
+            blob: BlobRef::new(BlobKey::try_from("runs/run_1/media/0").unwrap(), 3),
+        };
+        let wire = serde_json::to_value(&blob).unwrap();
+        assert_eq!(
+            wire,
+            json!({"type": "blob", "blob": {"key": "runs/run_1/media/0", "size": 3}})
+        );
+        assert_eq!(serde_json::from_value::<MediaSource>(wire).unwrap(), blob);
+        let unknown: MediaSource =
+            serde_json::from_value(json!({"type": "from_the_future", "id": "x"})).unwrap();
+        assert_eq!(unknown, MediaSource::Unknown);
+        let bad_key = json!({"type": "blob", "blob": {"key": "/etc/passwd", "size": 3}});
+        assert!(serde_json::from_value::<MediaSource>(bad_key).is_err());
+    }
 
     #[test]
     fn role_as_str_matches_serde() {
