@@ -55,10 +55,13 @@ impl Default for StreamConfig {
 }
 
 impl StreamConfig {
-    /// Sets [`StreamConfig::max_events_per_run`] (at least 1).
+    /// Sets [`StreamConfig::max_events_per_run`]. Zero makes [`ServerBuilder::build`]
+    /// fail with `invalid_input`.
+    ///
+    /// [`ServerBuilder::build`]: crate::ServerBuilder::build
     #[must_use]
     pub fn max_events_per_run(mut self, max: usize) -> Self {
-        self.max_events_per_run = max.max(1);
+        self.max_events_per_run = max;
         self
     }
 
@@ -69,18 +72,45 @@ impl StreamConfig {
         self
     }
 
-    /// Sets [`StreamConfig::max_live_runs`] (at least 1).
+    /// Sets [`StreamConfig::max_live_runs`]. Zero makes [`ServerBuilder::build`] fail
+    /// with `invalid_input`.
+    ///
+    /// [`ServerBuilder::build`]: crate::ServerBuilder::build
     #[must_use]
     pub fn max_live_runs(mut self, max: usize) -> Self {
-        self.max_live_runs = max.max(1);
+        self.max_live_runs = max;
         self
     }
 
-    /// Sets [`StreamConfig::keep_alive`].
+    /// Sets [`StreamConfig::keep_alive`]. Zero makes [`ServerBuilder::build`] fail with
+    /// `invalid_input`.
+    ///
+    /// [`ServerBuilder::build`]: crate::ServerBuilder::build
     #[must_use]
     pub fn keep_alive(mut self, interval: Duration) -> Self {
         self.keep_alive = interval;
         self
+    }
+
+    /// Checks the settings: `max_events_per_run`, `max_live_runs` and `keep_alive` must not
+    /// be zero. `retain_finished_for` may be: finished runs are then dropped at once.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.max_events_per_run == 0 {
+            return Err(Error::invalid_input(
+                "stream config: max_events_per_run must be at least 1",
+            ));
+        }
+        if self.max_live_runs == 0 {
+            return Err(Error::invalid_input(
+                "stream config: max_live_runs must be at least 1",
+            ));
+        }
+        if self.keep_alive.is_zero() {
+            return Err(Error::invalid_input(
+                "stream config: keep_alive must be longer than zero",
+            ));
+        }
+        Ok(())
     }
 }
 
