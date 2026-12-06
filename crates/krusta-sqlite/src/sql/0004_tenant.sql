@@ -11,8 +11,11 @@
 -- - Messages and checkpoints take the tenant of their thread and run.
 -- - A queued run whose context is of an earlier release (`user_id` and `tenant_id`
 --   instead of `caller`) gets a `caller` with that user and tenant.
--- A tenant id that is not valid is kept as it is: reading the row fails with `backend`,
--- so the operator sees it instead of the row landing in `default`.
+-- - An earlier owner with only a tenant leaves no owner (`"owner": null` in a run body).
+-- A tenant id that is not valid fails the migration after this script (`migrate` checks
+-- every tenant written here), so nothing lands in `default` or out of reach. A value that
+-- is not JSON is copied as it is, in `default`, and reading it fails with `backend` as
+-- before.
 
 CREATE TABLE krusta_threads_v4 (
     tenant_id   TEXT NOT NULL,
@@ -28,16 +31,21 @@ CREATE TABLE krusta_threads_v4 (
 INSERT INTO krusta_threads_v4
     (tenant_id, id, resource_id, title, metadata, created_at, owner)
 SELECT
-    CASE WHEN owner IS NOT NULL AND json_type(owner, '$.type') IS NULL
-         THEN COALESCE(json_extract(owner, '$.tenant_id'), 'default')
+    CASE WHEN earlier THEN COALESCE(json_extract(owner, '$.tenant_id'), 'default')
          ELSE 'default' END,
     id, resource_id, title, metadata, created_at,
-    CASE WHEN owner IS NOT NULL AND json_type(owner, '$.type') IS NULL
+    CASE WHEN earlier
          THEN CASE WHEN json_extract(owner, '$.user_id') IS NOT NULL
                    THEN json_object('type', 'user', 'user_id', json_extract(owner, '$.user_id'))
                    END
          ELSE owner END
-FROM krusta_threads;
+FROM (
+    SELECT *,
+        -- `CASE` evaluates `json_type` only for valid JSON, which it needs.
+        CASE WHEN json_valid(owner) THEN json_type(owner, '$.type') IS NULL ELSE 0 END
+            AS earlier
+    FROM krusta_threads
+);
 
 CREATE TABLE krusta_messages_v4 (
     tenant_id TEXT NOT NULL,
@@ -70,17 +78,21 @@ SELECT tenant, id,
                        THEN json_object('type', 'user',
                                         'user_id', json_extract(body, '$.owner.user_id'))
                        END))
-         ELSE json_set(body, '$.tenant_id', tenant) END
+         WHEN json_valid(body) THEN json_set(body, '$.tenant_id', tenant)
+         ELSE body END
 FROM (
     SELECT id, body, earlier,
         CASE WHEN earlier
              THEN COALESCE(json_extract(body, '$.owner.tenant_id'),
                            json_extract(body, '$.tenant_id'), 'default')
-             ELSE COALESCE(json_extract(body, '$.tenant_id'), 'default') END AS tenant
+             WHEN json_valid(body) THEN COALESCE(json_extract(body, '$.tenant_id'), 'default')
+             ELSE 'default' END AS tenant
     FROM (
         SELECT id, body,
-            json_type(body, '$.owner') = 'object'
-                AND json_type(body, '$.owner.type') IS NULL AS earlier
+            CASE WHEN json_valid(body)
+                 THEN json_type(body, '$.owner') = 'object'
+                      AND json_type(body, '$.owner.type') IS NULL
+                 ELSE 0 END AS earlier
         FROM krusta_runs
     )
 );
@@ -125,13 +137,16 @@ FROM (
     SELECT run_id, body, earlier,
         CASE WHEN earlier
              THEN COALESCE(json_extract(body, '$.context.tenant_id'), 'default')
-             ELSE COALESCE(json_extract(body, '$.context.caller.scope.tenant_id'), 'default')
-             END AS tenant
+             WHEN json_valid(body)
+             THEN COALESCE(json_extract(body, '$.context.caller.scope.tenant_id'), 'default')
+             ELSE 'default' END AS tenant
     FROM (
         SELECT run_id, body,
-            json_type(body, '$.context.caller') IS NULL
-                AND (json_type(body, '$.context.user_id') IS NOT NULL
-                     OR json_type(body, '$.context.tenant_id') IS NOT NULL) AS earlier
+            CASE WHEN json_valid(body)
+                 THEN json_type(body, '$.context.caller') IS NULL
+                      AND (json_type(body, '$.context.user_id') IS NOT NULL
+                           OR json_type(body, '$.context.tenant_id') IS NOT NULL)
+                 ELSE 0 END AS earlier
         FROM krusta_queued_runs
     )
 );

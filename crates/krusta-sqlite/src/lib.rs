@@ -18,7 +18,10 @@
 //! newer version of this crate (a higher `user_version`) fails instead of guessing.
 //! Every key starts with the tenant (RFC 0011). Schema version 4 moved the rows of earlier
 //! releases to the tenant recorded in their owner (or a queued run's context), or
-//! `default`, and rewrote those owners and contexts in the current shape.
+//! `default`, and rewrote those owners and contexts in the current shape; an earlier
+//! tenant that is not a valid [`TenantId`](krusta_core::id::TenantId) fails the migration,
+//! which rolls back. It rebuilds the `krusta_` tables, so application views or triggers on
+//! them must be dropped before it and created again after.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads

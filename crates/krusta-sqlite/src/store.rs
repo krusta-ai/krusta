@@ -36,15 +36,14 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - Messages are numbered per thread. `append_messages` runs in one write transaction,
 ///   so it writes all messages or none and concurrent appends never interleave.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
-///   `(tenant_id, run_id, seq)`, in a write transaction: of several writers racing on the same `seq`,
-///   exactly one wins and the others get `conflict`.
+///   `(tenant_id, run_id, seq)`, in a write transaction: of several writers racing on the
+///   same `seq`, exactly one wins and the others get `conflict`.
 /// - `transition_run` reads the stored run, compares its status with `from` and replaces
 ///   it inside one `BEGIN IMMEDIATE` transaction, which holds the database write lock
 ///   from the read to the commit: of several writers racing from the same status, exactly
 ///   one sees it and wins.
-/// - Queued-run records are JSON documents in their own table, keyed by tenant and run id,
-///   and
-///   independent of the run row (a record may exist without its run and the other way
+/// - Queued-run records are JSON documents in their own table, keyed by tenant and run
+///   id, and independent of the run row (a record may exist without its run and the other way
 ///   round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
@@ -246,9 +245,51 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     {
         tx.execute_batch(sql).map_err(Error::backend)?;
     }
+    if current < TENANT_VERSION {
+        check_migrated_tenants(&tx)?;
+    }
     tx.pragma_update(None, "user_version", latest_version())
         .map_err(Error::backend)?;
     tx.commit().map_err(Error::backend)
+}
+
+/// The schema version that keys every table by tenant (`0004_tenant.sql`).
+const TENANT_VERSION: i64 = 4;
+
+/// Tables whose `tenant_id` the tenant migration computed from stored owners and contexts.
+const MIGRATED_TENANT_TABLES: [&str; 4] = [
+    "krusta_threads",
+    "krusta_runs",
+    "krusta_checkpoints",
+    "krusta_queued_runs",
+];
+
+/// Checks every tenant id the tenant migration wrote. Earlier releases stored tenants as
+/// free-form strings; a row moved to a tenant that [`TenantId`] rejects could never be
+/// read, so the migration fails (and rolls back) instead, naming the table and value, for
+/// the operator to fix the stored owner and open the store again.
+fn check_migrated_tenants(tx: &Transaction<'_>) -> Result<()> {
+    for table in MIGRATED_TENANT_TABLES {
+        let mut stmt = tx
+            .prepare(&format!("SELECT DISTINCT tenant_id FROM {table}"))
+            .map_err(Error::backend)?;
+        let mut rows = stmt.query([]).map_err(Error::backend)?;
+        while let Some(row) = rows.next().map_err(Error::backend)? {
+            let tenant: String = get(row, 0)?;
+            if let Err(err) = TenantId::try_from(tenant.clone()) {
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!(
+                        "cannot migrate {table} to tenants: `{tenant}`, recorded in an \
+                         earlier owner or context, is not a valid tenant id; fix it and open \
+                         the store again"
+                    ),
+                )
+                .with_source(err));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Schema version after applying every embedded migration.
@@ -997,15 +1038,22 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
     }
 
-    /// A database at schema version 3 (before tenants) holding records of earlier
-    /// releases, as `SqliteStore` would have left them.
-    fn database_before_tenants() -> rusqlite::Connection {
+    /// An empty database at schema `version`, as that release of `SqliteStore` made it.
+    fn database_at(version: usize) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &super::MIGRATIONS[..3] {
+        for sql in &super::MIGRATIONS[..version] {
             conn.execute_batch(sql).unwrap();
         }
-        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.pragma_update(None, "user_version", i64::try_from(version).unwrap())
+            .unwrap();
+        conn
+    }
+
+    /// A database at schema version 3 (before tenants) holding records of earlier
+    /// releases, as `SqliteStore` would have left them, and one corrupt record of each.
+    fn database_before_tenants() -> rusqlite::Connection {
+        let conn = database_at(3);
         let run = |id: &str, owner: &str| {
             let mut body =
                 serde_json::to_value(Run::for_agent(AgentId::try_from("a").unwrap())).unwrap();
@@ -1021,7 +1069,8 @@ mod tests {
                 ('t_tenant', 'r', '{}', 2, '{"tenant_id": "globex"}'),
                 ('t_user', 'r', '{}', 3, '{"user_id": "bia"}'),
                 ('t_new', 'r', '{}', 4, '{"type": "user", "user_id": "caio"}'),
-                ('t_none', 'r', '{}', 5, NULL);
+                ('t_none', 'r', '{}', 5, NULL),
+                ('t_bad', 'r', '{}', 6, 'not json');
             INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) VALUES
                 ('run_acme', 0, '{}', 1), ('run_gone', 0, '{}', 1);
             INSERT INTO krusta_queued_runs (run_id, body) VALUES
@@ -1037,7 +1086,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO krusta_runs (id, body) VALUES ('run_acme', ?1), ('run_user', ?2)",
+            "INSERT INTO krusta_runs (id, body) \
+             VALUES ('run_acme', ?1), ('run_user', ?2), ('run_bad', 'not json')",
             [
                 run("run_acme", r#"{"user_id": "ana", "tenant_id": "acme"}"#),
                 run("run_user", r#"{"user_id": "bia"}"#),
@@ -1109,6 +1159,10 @@ mod tests {
             (read.tenant_id, read.owner),
             (tenant("acme"), Some(user("ana")))
         );
+        assert_eq!(
+            store.get_run(&local, &run_id("run_acme")).await.unwrap(),
+            None
+        );
         let read = store.get_run(&local, &run_id("run_user")).await.unwrap();
         assert_eq!(read.expect("run_user").owner, Some(user("bia")));
         let checkpoint = store
@@ -1121,7 +1175,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkpoint.map(|c| c.seq), Some(0));
+    }
 
+    /// The tenant migration moves a queued run of an earlier release to the tenant its
+    /// context names, and gives it a `caller` that reads back.
+    #[tokio::test]
+    async fn the_tenant_migration_moves_queued_runs_to_their_contexts_tenant() {
+        let mut conn = database_before_tenants();
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let tenant = |id: &str| TenantId::try_from(id).unwrap();
+        let user = |id: &str| krusta_core::principal::Principal::User {
+            user_id: krusta_core::id::UserId::try_from(id).unwrap(),
+        };
+        let run_id = |id: &str| RunId::try_from(id).unwrap();
+        let local = TenantId::local();
         let queued = store
             .get_queued_run(&tenant("acme"), &run_id("q_acme"))
             .await
@@ -1135,6 +1203,76 @@ mod tests {
             .unwrap()
             .expect("q_user");
         assert_eq!(queued.context.caller.principal, Some(user("bia")));
+    }
+
+    /// Corrupt records keep failing their own reads after the tenant migration, as
+    /// before it, and the rebuilt tables keep their foreign keys.
+    #[tokio::test]
+    async fn the_tenant_migration_keeps_corrupt_records_and_foreign_keys() {
+        let mut conn = database_before_tenants();
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let local = TenantId::local();
+        let thread = |id: &str| krusta_core::id::ThreadId::try_from(id).unwrap();
+        let run_id = |id: &str| RunId::try_from(id).unwrap();
+        let err = store
+            .get_thread(&local, &thread("t_bad"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        let err = store.get_run(&local, &run_id("run_bad")).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+
+        let violations = store
+            .call(|conn| {
+                let mut stmt = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .map_err(Error::backend)?;
+                let mut rows = stmt.query([]).map_err(Error::backend)?;
+                Ok(rows.next().map_err(Error::backend)?.is_some())
+            })
+            .await
+            .unwrap();
+        assert!(!violations, "foreign keys hold after the migration");
+    }
+
+    /// An earlier owner whose tenant `TenantId` rejects fails the migration, which rolls
+    /// back: the database stays at version 3, nothing moved out of reach.
+    #[test]
+    fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
+        let mut conn = database_before_tenants();
+        conn.execute(
+            "UPDATE krusta_threads SET owner = ?1 WHERE id = 't_user'",
+            [r#"{"user_id": "bia", "tenant_id": "a@b.com"}"#],
+        )
+        .unwrap();
+        let err = super::configure(&mut conn).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(err.message().contains("a@b.com"), "{}", err.message());
+        assert!(std::error::Error::source(&err).is_some());
+        assert_eq!(super::user_version(&conn).unwrap(), 3);
+    }
+
+    /// A database at schema version 2 (before queued runs) gets every later table on open.
+    #[tokio::test]
+    async fn a_version_2_database_is_upgraded() {
+        use krusta_core::connector::QueuedRun;
+        use krusta_core::runner::RequestContext;
+
+        let mut conn = database_at(2);
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let id = RunId::generate();
+        let queued = QueuedRun::new(
+            serde_json::from_str(r#"{"messages": []}"#).unwrap(),
+            RequestContext::default(),
+        );
+        store
+            .put_queued_run(&TenantId::local(), &id, &queued)
+            .await
+            .unwrap();
+        let read = store.get_queued_run(&TenantId::local(), &id).await.unwrap();
+        assert_eq!(read, Some(queued));
     }
 
     /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.
