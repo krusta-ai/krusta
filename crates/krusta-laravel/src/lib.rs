@@ -5,8 +5,13 @@
 //! authentication ([`KrustaUser`], [`caller`]), and Krusta errors turned into Laravel errors
 //! with the right HTTP status ([`to_laravel_error`]).
 //!
-//! The routes that mount the HTTP API v1 inside the app, the `Krusta` service, the store on
-//! the app's database and queued runs follow in later releases, as described in RFC 0007.
+//! The app builds a [`Krusta`] service from its agents and a store, and mounts the HTTP API
+//! v1 in its own route file with [`routes`]. Laravel authenticates each request and
+//! [`LaravelAuth`] makes its user the Krusta caller, so each user sees only their own runs,
+//! threads and traces.
+//!
+//! The store on the app's database and queued runs follow in later releases, as described
+//! in RFC 0007.
 //!
 //! # Features
 //!
@@ -14,13 +19,19 @@
 //! - `postgres`, `mysql`, `sqlite`: the store on the app's database. Turn on the one that
 //!   matches the app's own `laravel-rust` database driver feature.
 
+mod auth;
 mod caller;
 mod error;
+mod krusta;
 mod provider;
+mod routes;
 
+pub use auth::{LaravelAuth, LaravelCaller};
 pub use caller::{KrustaUser, caller};
 pub use error::to_laravel_error;
+pub use krusta::Krusta;
 pub use provider::KrustaServiceProvider;
+pub use routes::{forward, routes};
 
 /// Request and job timeout for work that waits for a run segment to end: 10 minutes.
 ///
