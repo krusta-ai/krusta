@@ -91,6 +91,9 @@ missing_docs = "warn"
 unreachable_pub = "warn"
 missing_debug_implementations = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
+# `cfg_attr(dylint_lib = "krusta_lints", expect(...))` names an exception to a Krusta lint
+# (`lints/`), which plain builds do not know.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 
 [workspace.lints.clippy]
 # Selected pedantic lints (see AGENTS.md and RFC 0002). Not the whole group on purpose:

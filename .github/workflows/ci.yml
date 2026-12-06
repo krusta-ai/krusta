@@ -67,6 +67,8 @@ jobs:
         with:
           tool: dylint-link
       # rustup installs the toolchain from lints/rust-toolchain.toml on first use.
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
   # Guidance metrics (AGENTS.md rules 24 and 25): coverage, complexity and hotspots. Never

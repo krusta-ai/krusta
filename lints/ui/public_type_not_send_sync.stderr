@@ -23,13 +23,29 @@ LL | pub struct ServerBuilder {
    |
    = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
 
+warning: public type `Borrowed` is not Send + Sync
+  --> $DIR/public_type_not_send_sync.rs:32:12
+   |
+LL | pub struct Borrowed<'a> {
+   |            ^^^^^^^^
+   |
+   = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
+
+warning: public type `Buffer` is not Send + Sync
+  --> $DIR/public_type_not_send_sync.rs:36:12
+   |
+LL | pub struct Buffer<const N: usize> {
+   |            ^^^^^^
+   |
+   = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
+
 warning: public type `ReexportedOnly` is not Send + Sync
-  --> $DIR/public_type_not_send_sync.rs:38:16
+  --> $DIR/public_type_not_send_sync.rs:46:16
    |
 LL |     pub struct ReexportedOnly {
    |                ^^^^^^^^^^^^^^
    |
    = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
 
-warning: 4 warnings emitted
+warning: 6 warnings emitted
 

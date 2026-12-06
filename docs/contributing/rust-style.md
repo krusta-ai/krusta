@@ -23,6 +23,10 @@ Most of these rules are enforced by tools (`rustfmt`, the clippy lints in the wo
   only where the lint fires under some features, cfgs or targets but not others (there
   `expect` would fail), and in macro output.
 - `unsafe` is forbidden in the workspace.
+- Krusta's own lints (`lints/`, run by the `lints` quality check) flag blocking I/O in async
+  code (`blocking_io_in_async`, rule 13) and exported types that are not `Send + Sync`
+  (`public_type_not_send_sync`, rule 12). Plain builds do not know them, so an exception
+  is `#[cfg_attr(dylint_lib = "krusta_lints", expect(lint, reason = "..."))]`.
 - Complexity lints (`cognitive_complexity`, `too_many_lines`) are guidance. Split a function
   because it is hard to read, not to silence a number.
 

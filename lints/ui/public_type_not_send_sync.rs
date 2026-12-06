@@ -1,5 +1,5 @@
-// Exported types must be `Send + Sync`; a `...Builder` only `Send`. Private and generic
-// types are not checked.
+// Exported types must be `Send + Sync`; a `...Builder` only `Send`. Private types and
+// types with type parameters are not checked; lifetime and const parameters are.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -27,6 +27,14 @@ pub struct ServerBuilder {
 
 pub struct Generic<T> {
     pub value: T,
+}
+
+pub struct Borrowed<'a> {
+    pub count: &'a Cell<u32>,
+}
+
+pub struct Buffer<const N: usize> {
+    pub bytes: Rc<[u8; N]>,
 }
 
 struct Private {

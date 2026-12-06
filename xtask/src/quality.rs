@@ -424,6 +424,7 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
 fn install_hint(tool: &str) -> String {
     match tool {
         "pnpm" => "install Node.js 22.12+ and run `corepack enable`".to_owned(),
+        "cargo-dylint" => "cargo install cargo-dylint dylint-link --locked".to_owned(),
         _ => format!("cargo install {tool} --locked"),
     }
 }

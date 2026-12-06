@@ -11,15 +11,19 @@
 
 extern crate rustc_hir;
 extern crate rustc_lint;
+extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
 use clippy_utils::diagnostics::span_lint_and_help;
 use clippy_utils::ty::implements_trait;
 use rustc_hir::def::{DefKind, Res};
-use rustc_hir::def_id::DefId;
-use rustc_hir::{CoroutineDesugaring, CoroutineKind, Expr, ExprKind, Item, ItemKind};
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_hir::{
+    CoroutineDesugaring, CoroutineKind, Expr, ExprKind, GenericParamKind, Item, ItemKind, Node,
+};
 use rustc_lint::{LateContext, LateLintPass};
+use rustc_middle::ty::TypeckResults;
 use rustc_session::{declare_lint, declare_lint_pass};
 use rustc_span::sym;
 
@@ -39,8 +43,10 @@ declare_lint! {
     ///
     /// Flags calls to blocking standard-library I/O (`std::fs` functions and `File`,
     /// `std::thread::sleep`, `std::net` connects, binds, accepts, sends, receives and DNS
-    /// lookups) whose code runs on the async task: inside an `async fn` or an `async` block. A closure is its own body, so the usual fix, a closure passed to
-    /// `tokio::task::spawn_blocking`, is not flagged.
+    /// lookups) whose code runs on the async task: inside an `async fn` or an `async` block,
+    /// including closures called there (`paths.iter().map(|p| std::fs::read(p))`). A
+    /// closure handed to a blocking-work API (`spawn_blocking`, `block_in_place`,
+    /// `std::thread::spawn`) runs off the task and is not flagged.
     ///
     /// ### Why is this bad?
     ///
@@ -49,8 +55,14 @@ declare_lint! {
     ///
     /// ### Known problems
     ///
-    /// It sees direct calls only: blocking I/O behind a helper function, a trait method
-    /// such as `std::io::Read::read` on a file, or a `Drop` is not found.
+    /// It sees direct calls only: blocking I/O behind a helper function or a function
+    /// pointer, a trait method such as `std::io::Read::read` on a file, a `Drop`, or
+    /// `std::process` calls are not found.
+    ///
+    /// ### Exceptions
+    ///
+    /// The lint is unknown to plain builds, so an exception names the dylint library:
+    /// `#[cfg_attr(dylint_lib = "krusta_lints", expect(blocking_io_in_async, reason = "..."))]`.
     ///
     /// ### Example
     ///
@@ -97,31 +109,39 @@ const BLOCKING: &[&str] = &[
 ];
 
 /// Whether the item at `path` blocks: one of [`BLOCKING`], a free function of `std::fs`
-/// (`std::fs::read`, ...) or an associated function of `std::fs::File` (`open`,
-/// `sync_all`, ...). Plain data such as `std::net::SocketAddr` or `std::fs::Metadata` does
-/// not block.
+/// (`std::fs::read`, ...) or an associated function of `std::fs::File` other than
+/// `options` (`open`, `sync_all`, ...). Plain data such as `std::net::SocketAddr` or
+/// `std::fs::Metadata` does not block.
 fn is_blocking(path: &str) -> bool {
-    BLOCKING.contains(&path)
-        || path
-            .strip_prefix("std::fs::")
-            .is_some_and(|rest| !rest.contains("::") && rest.starts_with(|c: char| c.is_ascii_lowercase()))
-        || path.starts_with("std::fs::File::")
+    let free_fs_fn = path.strip_prefix("std::fs::").is_some_and(|rest| {
+        !rest.contains("::") && rest.starts_with(|c: char| c.is_ascii_lowercase())
+    });
+    let file_fn = path
+        .strip_prefix("std::fs::File::")
+        .is_some_and(|name| name != "options");
+    BLOCKING.contains(&path) || free_fs_fn || file_fn
+}
+
+/// Whether a call hands its closure to code that runs it off the async task.
+fn is_offloader(path: &str) -> bool {
+    path.ends_with("::spawn_blocking")
+        || path.ends_with("::block_in_place")
+        || (path.starts_with("std::thread::")
+            && (path.ends_with("::spawn") || path.ends_with("::spawn_scoped")))
 }
 
 impl<'tcx> LateLintPass<'tcx> for BlockingIoInAsync {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
-        let Some(callee) = called_fn(cx, expr) else {
+        if !matches!(expr.kind, ExprKind::Call(..) | ExprKind::MethodCall(..))
+            || !runs_on_async_task(cx, cx.tcx.hir_enclosing_body_owner(expr.hir_id))
+        {
+            return;
+        }
+        let Some(callee) = called_fn(cx.typeck_results(), expr) else {
             return;
         };
         let path = cx.tcx.def_path_str(callee);
         if !is_blocking(&path) {
-            return;
-        }
-        let owner = cx.tcx.hir_enclosing_body_owner(expr.hir_id);
-        if !matches!(
-            cx.tcx.coroutine_kind(owner),
-            Some(CoroutineKind::Desugared(CoroutineDesugaring::Async, _))
-        ) {
             return;
         }
         span_lint_and_help(
@@ -135,17 +155,40 @@ impl<'tcx> LateLintPass<'tcx> for BlockingIoInAsync {
     }
 }
 
+/// Whether code in the body of `owner` runs on an async task: `owner` is an `async fn` or
+/// `async` block, or a closure inside one that is not handed to an offloader such as
+/// `spawn_blocking`.
+fn runs_on_async_task(cx: &LateContext<'_>, mut owner: LocalDefId) -> bool {
+    loop {
+        match cx.tcx.coroutine_kind(owner) {
+            Some(CoroutineKind::Desugared(CoroutineDesugaring::Async, _)) => return true,
+            Some(_) => return false,
+            None if cx.tcx.def_kind(owner) != DefKind::Closure => return false,
+            None => {}
+        }
+        let closure = cx.tcx.local_def_id_to_hir_id(owner);
+        let outer = cx.tcx.hir_enclosing_body_owner(closure);
+        if let Node::Expr(call) = cx.tcx.parent_hir_node(closure)
+            && let Some(callee) = called_fn(cx.tcx.typeck(outer), call)
+            && is_offloader(&cx.tcx.def_path_str(callee))
+        {
+            return false;
+        }
+        owner = outer;
+    }
+}
+
 /// The function or method a call expression calls, if it is a known item.
-fn called_fn(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<DefId> {
+fn called_fn(typeck: &TypeckResults<'_>, expr: &Expr<'_>) -> Option<DefId> {
     match expr.kind {
         ExprKind::Call(callee, _) => match callee.kind {
-            ExprKind::Path(ref qpath) => match cx.qpath_res(qpath, callee.hir_id) {
+            ExprKind::Path(ref qpath) => match typeck.qpath_res(qpath, callee.hir_id) {
                 Res::Def(DefKind::Fn | DefKind::AssocFn, def_id) => Some(def_id),
                 _ => None,
             },
             _ => None,
         },
-        ExprKind::MethodCall(..) => cx.typeck_results().type_dependent_def_id(expr.hir_id),
+        ExprKind::MethodCall(..) => typeck.type_dependent_def_id(expr.hir_id),
         _ => None,
     }
 }
@@ -164,8 +207,14 @@ declare_lint! {
     ///
     /// ### Known problems
     ///
-    /// Generic types are skipped: whether they are `Send + Sync` depends on their type
-    /// arguments.
+    /// Types with type parameters are skipped: whether they are `Send + Sync` depends on
+    /// their type arguments. Lifetime and const parameters are checked. A type that is
+    /// public but not nameable (returned by a `pub fn` from a private module) is not
+    /// checked.
+    ///
+    /// ### Exceptions
+    ///
+    /// `#[cfg_attr(dylint_lib = "krusta_lints", expect(public_type_not_send_sync, reason = "..."))]`.
     ///
     /// ### Example
     ///
@@ -198,10 +247,18 @@ impl<'tcx> LateLintPass<'tcx> for PublicTypeNotSendSync {
             return;
         };
         let def_id = item.owner_id.def_id;
-        if !generics.params.is_empty() || !cx.effective_visibilities.is_exported(def_id) {
+        let has_type_params = generics
+            .params
+            .iter()
+            .any(|param| matches!(param.kind, GenericParamKind::Type { .. }));
+        if has_type_params || !cx.effective_visibilities.is_exported(def_id) {
             return;
         }
-        let ty = cx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+        let ty = cx
+            .tcx
+            .type_of(def_id)
+            .instantiate_identity()
+            .skip_norm_wip();
         let implements = |name| {
             cx.tcx
                 .get_diagnostic_item(name)
@@ -227,7 +284,10 @@ impl<'tcx> LateLintPass<'tcx> for PublicTypeNotSendSync {
 
 #[test]
 fn ui() {
-    dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), concat!(env!("CARGO_MANIFEST_DIR"), "/ui"))
-        .rustc_flags(["--edition=2024"])
-        .run();
+    dylint_testing::ui::Test::src_base(
+        env!("CARGO_PKG_NAME"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/ui"),
+    )
+    .rustc_flags(["--edition=2024"])
+    .run();
 }
