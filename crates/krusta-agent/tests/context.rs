@@ -53,7 +53,10 @@ async fn a_tool_sees_the_caller_and_the_agent() {
     assert_eq!(ctx.request.user_id.as_deref(), Some("ana"));
     assert_eq!(ctx.request.extensions.get::<Db>(), Some(&Db("primary")));
     assert_eq!(ctx.values_as::<Values>().unwrap().plan, "pro");
-    assert_eq!(ctx.agent_id.as_ref().map(krusta_core::id::AgentId::as_str), Some("support"));
+    assert_eq!(
+        ctx.agent_id.as_ref().map(krusta_core::id::AgentId::as_str),
+        Some("support")
+    );
     assert!(ctx.cancellation.is_cancelled(), "the run is over");
 }
 

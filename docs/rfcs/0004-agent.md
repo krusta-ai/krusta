@@ -2,7 +2,7 @@
 
 - Status: Proposed
 - Phase: 1
-- Issues: #14, #15, #16, #17
+- Issues: #14, #15, #16, #17, #18, #19
 
 ## Summary
 
@@ -66,7 +66,10 @@ impl Agent {
     ) -> Result<Structured<T>>;
 }
 
+/// Clone (an invalid id is kept in an `Arc` until `build`), so one partly configured
+/// builder can start several agents. `Debug` shows the model's info, not the provider.
 #[must_use]
+#[derive(Clone)]
 pub struct AgentBuilder { /* … */ }
 impl AgentBuilder {
     pub fn description(self, description: impl Into<String>) -> Self;
@@ -89,7 +92,8 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent>;
 }
 
-/// The new messages of a run. From &str / String (one user message), Message, Vec<Message>.
+/// The new messages of a run. From &str / String (one user message), Message, Vec<Message>;
+/// also FromIterator<Message>.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentInput { /* Vec<Message> */ }
 impl AgentInput {
@@ -98,8 +102,9 @@ impl AgentInput {
     pub fn into_messages(self) -> Vec<Message>;
 }
 
-/// Per-run options; `Default` uses the agent's own settings.
-#[derive(Clone, Debug)]
+/// Per-run options; `Default` uses the agent's own settings. `Debug` is written by hand
+/// and shows the override model's `ModelInfo`, not the provider.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct GenerateOptions {
     pub run_id: Option<RunId>,                    // generated when None
@@ -112,7 +117,7 @@ pub struct GenerateOptions {
     pub structured_retries: u32,                  // default 1
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
-// with_model, with_model_arc, with_structured_retries
+// with_model, with_model_arc, with_structured_retries (all #[must_use])
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -148,7 +153,9 @@ impl AgentOutput { pub fn usage(&self) -> Usage; }
 #[non_exhaustive]
 pub struct Structured<T> { pub value: T, pub output: AgentOutput }
 
-/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time).
+/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time),
+/// and a `FusedStream`: once it returned `None` it keeps returning `None`.
+#[must_use = "streams do nothing unless polled"]
 pub struct AgentStream { /* driver future + bounded receiver */ }
 impl AgentStream { pub fn run_id(&self) -> &RunId; }
 
@@ -192,11 +199,13 @@ calls `ModelProvider::stream`.
    reach the model, the transcript or the thread. A tool that wants the model to see a
    reason uses another code (`tool`, `invalid_input`, ...).
 7. **Model failures fail the run**: `generate` returns the error; the stream ends with
-   `RunFinished { status: failed, error }`.
+   `RunFinished { status: failed, error }`. A model stream that ends without a finish
+   event is a `model` error too.
 8. **`max_steps`** bounds model calls. When the last allowed call still asks for tools,
    those tools run (so every tool call in the transcript has a result and the thread can
    continue), then the loop stops with `StopReason::MaxSteps`. This is not an error: the
-   run is `completed`, `text` may be empty, `finish_reason` is `tool_calls`.
+   run is `completed`, `text` may be empty, `finish_reason` is that of the last
+   model call (normally `tool_calls`).
 
 `ToolContext` gets `run_id`, `call_id`, `thread_id` and `resource_id` of the run, the
 `agent_id`, the caller's `RequestContext` as `request` (an `Arc` shared by every call of the
@@ -367,7 +376,7 @@ for the SDK and the wire means the server forwards events unchanged.
 `generate_as::<T>` sends `output_schema = schema_for!(T)` (as JSON, without the
 `$schema` key) on every model request of the run; providers apply it to the text answer,
 tool calls are unaffected, so tools still work. The last assistant text is parsed as JSON;
-a fenced ```` ```json ```` block is accepted when the bare text does not parse.
+the first fenced code block (```` ```json ````, any other tag or none) is accepted when the bare text does not parse.
 
 - **Retry.** When parsing fails (invalid JSON or a serde mismatch with `T`) and
   `structured_retries` (default 1) remain, the agent appends a user message with the serde
@@ -384,7 +393,7 @@ a fenced ```` ```json ```` block is accepted when the bare text does not parse.
   `unsupported` error of such a request (the error's message is not inspected), at most
   once per run; a later `unsupported` fails the run.
 - **`MaxSteps`.** A loop that stops with `StopReason::MaxSteps` has no final answer: the
-  run fails with `ErrorCode::Model` ("reached max_steps without a final answer") at once,
+  run fails with `ErrorCode::Model` ("the run reached max_steps without a final answer to parse") at once,
   without a retry, since a correction message would only spend another budget on the
   same tool loop. A tool-call fallback (a synthetic
   `final_answer` tool) is an open question.
@@ -399,7 +408,9 @@ impl AgentRunner for Agent {
     fn description(&self) -> Option<&str>;
     fn tools(&self) -> Vec<ToolSpec>;
     /// Options from RunInput: run_id, thread_id, resource_id, context.
-    /// Err(invalid_input) for empty messages; otherwise an AgentStream.
+    /// Err(invalid_input) for empty messages or, with memory, a thread without a
+    /// resource; Err(not_found) when recall finds another resource's thread;
+    /// otherwise an AgentStream.
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
     /// Payload: a ToolApprovalResponse. See Tool approval.
     async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
@@ -465,6 +476,78 @@ calls in flight) with `error` `"cancelled"` and exports them with
 by another executor) those spans are dropped, without a panic. A stream dropped before it
 is ever polled still exports its root span, `cancelled`, with no children. This is the
 only task the agent spawns, and it only runs the exporter.
+
+### Built-in tools
+
+`krusta-tools` holds first-party tools (#23), behind the facade feature `tools`
+(`pub use krusta_tools as tools;`). It depends on `krusta-core`, `reqwest` and `url`, not
+on `krusta-agent`: a tool is an ordinary `TypedTool`.
+
+```rust
+pub const DEFAULT_MAX_CHARS: usize = 100_000;
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);         // whole call
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);  // per connection
+pub const MAX_REDIRECTS: usize = 5;
+pub const MAX_CHARS_LIMIT: usize = 10_000_000;                         // largest max_chars
+
+/// Which addresses `http_fetch` may connect to.
+#[non_exhaustive]
+pub enum NetworkAccess {
+    Public,        // default: globally routable unicast only, and never `localhost`
+    Unrestricted,  // private networks and this machine too (pair it with an allow-list)
+}
+
+/// `http_fetch`: GET a URL, return its text.
+pub struct HttpFetch { /* reqwest client, URL policy, limits */ }    // Clone, Send + Sync
+impl HttpFetch {
+    pub fn new() -> Result<Self>;              // every default
+    pub fn builder() -> HttpFetchBuilder;
+}
+impl TypedTool for HttpFetch { /* Input = HttpFetchInput, Output = HttpFetchOutput */ }
+
+pub struct HttpFetchBuilder { /* ... */ }
+impl HttpFetchBuilder {
+    pub fn allow_host(self, host: impl Into<String>) -> Self;  // narrows, never widens
+    pub fn allow_hosts<I: IntoIterator<Item = S>, S: Into<String>>(self, hosts: I) -> Self;
+    pub fn max_chars(self, max_chars: usize) -> Self;
+    pub fn timeout(self, timeout: Duration) -> Self;
+    pub fn connect_timeout(self, timeout: Duration) -> Self;
+    pub fn network_access(self, network: NetworkAccess) -> Self;
+    /// invalid_input: a zero limit, max_chars above MAX_CHARS_LIMIT, or an allow-list entry
+    /// that is not one exact host (no wildcard, port, path or userinfo) or that the
+    /// network access refuses (a private address or `localhost` under `Public`).
+    pub fn build(self) -> Result<HttpFetch>;
+}
+
+pub struct HttpFetchInput { pub url: String }
+pub struct HttpFetchOutput {
+    pub url: String,                   // final URL, after redirects
+    pub status: u16,                   // any status is a result, 404 included
+    pub content_type: Option<String>,
+    pub content: String,               // lossy UTF-8, at most max_chars characters
+    pub truncated: bool,
+}
+```
+
+Rules of `http_fetch`:
+
+- Only `http` and `https` URLs without credentials. With `Public`, IP literals in the URL
+  and every address of a DNS answer must be public (the IANA special-purpose ranges, cloud
+  metadata at `169.254.169.254` included, are refused, as are IPv6 forms that embed such an
+  IPv4 address). The check runs inside the client's DNS resolver, so the connection only
+  uses checked addresses and DNS rebinding cannot slip past it. System proxies are
+  ignored, since a proxy would resolve names itself.
+- At most `MAX_REDIRECTS` redirects, each checked like the first URL (scheme, network,
+  allow-list). A redirect to another scheme is not followed: the 3xx is the result.
+- The body is read up to `4 * max_chars` bytes and cut to `max_chars` characters, with
+  `truncated: true`.
+- Errors: a refused URL is `invalid_input`; running out of time is `timeout`; a refused
+  redirect or DNS answer, or a connection failure, is `tool` with the cause chain in the
+  message. None of these codes is masked by the tool loop, so the model sees why. A
+  refused DNS answer does not name the address, so a model cannot map a private network
+  through refused names.
+
+`ask_user` joins this crate once tool approval (#19) lands.
 
 ### Facade
 

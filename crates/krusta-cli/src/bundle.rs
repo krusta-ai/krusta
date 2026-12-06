@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -223,9 +224,20 @@ fn describe(staging: &Path, path: ProjectPath) -> Result<ManifestFile> {
 /// SHA-256 and size of a file.
 fn digest(path: &Path) -> Result<(Sha256Hex, u64)> {
     let mut file = fs::File::open(path).map_err(crate::io_error("cannot read a bundle file"))?;
+    // `sha2` 0.11 no longer implements `std::io::Write`, so the file is fed in chunks.
     let mut hasher = Sha256::new();
-    let size = std::io::copy(&mut file, &mut hasher)
-        .map_err(crate::io_error("cannot read a bundle file"))?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(crate::io_error("cannot read a bundle file")(err)),
+        };
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
     let hex = hasher
         .finalize()
         .iter()
@@ -296,6 +308,20 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(size, 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn digest_of_content_larger_than_one_chunk() {
+        // FIPS 180-2 test vector: one million `a`, read in several chunks.
+        let dir = temp_dir("digest-large");
+        fs::write(dir.join("a"), vec![b'a'; 1_000_000]).unwrap();
+        let (hex, size) = digest(&dir.join("a")).unwrap();
+        assert_eq!(
+            hex.as_str(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        assert_eq!(size, 1_000_000);
         fs::remove_dir_all(dir).unwrap();
     }
 

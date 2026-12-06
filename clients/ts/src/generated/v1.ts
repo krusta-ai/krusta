@@ -134,7 +134,7 @@ export interface paths {
         put?: never;
         /**
          * Resume a suspended run
-         * @description Resumes a suspended run (for example after a human approval).
+         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason. A payload that does not match the pending calls is `invalid_input` and leaves the run suspended.
          */
         post: operations["resumeRun"];
         delete?: never;
@@ -309,6 +309,12 @@ export interface components {
             name: components["schemas"]["ToolName"];
             /** @description JSON Schema of the output, when known. */
             output_schema?: unknown;
+            /**
+             * @description Whether a person must approve each call before it runs. The agent then suspends
+             *     the run with a [`ToolApprovalRequest`] and continues when it is resumed with a
+             *     [`ToolApprovalResponse`]. Model providers ignore it.
+             */
+            requires_approval?: boolean;
         };
         /**
          * AgentInfo
