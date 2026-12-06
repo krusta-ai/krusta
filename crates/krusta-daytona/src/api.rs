@@ -240,6 +240,12 @@ impl Api {
     }
 }
 
+/// Daytona SDK version whose command-logs format this crate expects, sent as
+/// `X-Daytona-SDK-Version` on that request only. The toolbox picks the shape from it: without it,
+/// `GET /process/session/{id}/command/{cmd}/logs` answers with plain text that merges
+/// stdout and stderr; from 0.167.0 on it answers with JSON (`output`, `stdout`, `stderr`).
+pub(crate) const SDK_COMPAT_VERSION: &str = "0.167.0";
+
 /// Longest error body read to build an error message.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 

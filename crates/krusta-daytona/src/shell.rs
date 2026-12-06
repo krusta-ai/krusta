@@ -23,10 +23,19 @@ pub(crate) fn quote(arg: &str) -> String {
     out
 }
 
+/// Appended to every command line: prints one newline on stdout and one on stderr, then
+/// restores the command's exit status. Daytona stores session output line by line and
+/// adds a newline to a last line that lacks one, so `printf abc` would come back as
+/// `abc\n`. With these sentinels the real output always ends where a line ends, and
+/// [`strip_sentinel`] removes them afterwards. `(exit N)` sets `$?` without ending the
+/// session shell, which a plain `exit` would do (Daytona then reports no exit code).
+const SENTINELS: &str = "; __krusta_status=$?; echo; echo >&2; (exit $__krusta_status)";
+
 /// Builds the shell line for `argv`, run in `cwd` when given.
 ///
 /// Standard input comes from `/dev/null`: Daytona session commands otherwise share the
 /// session shell's input, and a program reading stdin would hang or eat later input.
+/// The line ends with [`SENTINELS`].
 pub(crate) fn command_line(argv: &[String], cwd: Option<&str>) -> Result<String> {
     if argv.is_empty() {
         return Err(Error::invalid_input(
@@ -45,9 +54,19 @@ pub(crate) fn command_line(argv: &[String], cwd: Option<&str>) -> Result<String>
     }
     let program = argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     Ok(match cwd {
-        Some(dir) => format!("cd {} && {program} < /dev/null", quote(dir)),
-        None => format!("{program} < /dev/null"),
+        Some(dir) => format!("cd {} && {program} < /dev/null{SENTINELS}", quote(dir)),
+        None => format!("{program} < /dev/null{SENTINELS}"),
     })
+}
+
+/// Removes the newline that [`SENTINELS`] printed at the end of one stream.
+///
+/// Only for a command that finished: one killed at its timeout never printed it.
+pub(crate) fn strip_sentinel(mut stream: String) -> String {
+    if stream.ends_with('\n') {
+        stream.pop();
+    }
+    stream
 }
 
 #[cfg(test)]
@@ -82,11 +101,11 @@ mod tests {
     fn builds_command_lines() {
         assert_eq!(
             command_line(&argv(&["echo", "$HOME", "it's"]), None).unwrap(),
-            "'echo' '$HOME' 'it'\\''s' < /dev/null"
+            format!("'echo' '$HOME' 'it'\\''s' < /dev/null{SENTINELS}")
         );
         assert_eq!(
             command_line(&argv(&["pwd"]), Some("/tmp/a b")).unwrap(),
-            "cd '/tmp/a b' && 'pwd' < /dev/null"
+            format!("cd '/tmp/a b' && 'pwd' < /dev/null{SENTINELS}")
         );
     }
 
@@ -106,7 +125,47 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{line}");
         let expected = args[1..].join("|") + "|";
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        let stdout = strip_sentinel(String::from_utf8(out.stdout).unwrap());
+        assert_eq!(stdout, expected);
+        assert_eq!(strip_sentinel(String::from_utf8(out.stderr).unwrap()), "");
+    }
+
+    /// The sentinels keep the exit status and end each stream with exactly one newline.
+    #[test]
+    fn sentinels_keep_status_and_bytes() {
+        let line = command_line(
+            &argv(&["sh", "-c", "printf out; printf err >&2; exit 3"]),
+            None,
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&line)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{line}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "out\n");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), "err\n");
+        assert_eq!(strip_sentinel("out\n".to_owned()), "out");
+        assert_eq!(strip_sentinel("out\n\n".to_owned()), "out\n");
+        assert_eq!(strip_sentinel("\n".to_owned()), "");
+        assert_eq!(strip_sentinel(String::new()), "");
+    }
+
+    /// A missing `cwd` fails the line with `cd`'s status and message, and still prints the
+    /// sentinels, so the stripped streams hold only `cd`'s error.
+    #[test]
+    fn failing_cd_reports_its_status() {
+        let line = command_line(&argv(&["echo", "never"]), Some("/no/such/dir")).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&line)
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0), "{line}");
+        assert_eq!(strip_sentinel(String::from_utf8(out.stdout).unwrap()), "");
+        let stderr = strip_sentinel(String::from_utf8(out.stderr).unwrap());
+        assert!(stderr.contains("/no/such/dir"), "{stderr:?}");
     }
 
     #[test]

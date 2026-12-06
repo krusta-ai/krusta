@@ -68,9 +68,14 @@ async fn mock_session(server: &MockServer, exit_code: Option<i32>) {
     Mock::given(method("GET"))
         .and(path_regex(format!("{SESSION}/command/cmd-1/logs$")))
         .and(header("accept", "application/json"))
+        // Like real Daytona: without this header the logs come back as merged plain text.
+        .and(header("x-daytona-sdk-version", "0.167.0"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({ "output": "outerr", "stdout": "out\n", "stderr": "err\n" })),
+                // Ends with the sentinel newline the command line printed.
+                .set_body_json(
+                    json!({ "output": "outerr", "stdout": "out\n\n", "stderr": "err\n" }),
+                ),
         )
         .mount(server)
         .await;
@@ -226,7 +231,8 @@ async fn exec_quotes_argv_and_returns_separate_streams() {
     Mock::given(method("POST"))
         .and(path_regex(format!("{SESSION}/exec$")))
         .and(body_partial_json(json!({
-            "command": "cd '/tmp/a b' && 'echo' '$HOME' 'it'\\''s' < /dev/null"
+            "command": "cd '/tmp/a b' && 'echo' '$HOME' 'it'\\''s' < /dev/null; \
+                __krusta_status=$?; echo; echo >&2; (exit $__krusta_status)"
         })))
         .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "cmdId": "cmd-1" })))
         .expect(1)
@@ -239,7 +245,7 @@ async fn exec_quotes_argv_and_returns_separate_streams() {
     let out = sandbox.exec(&request).await.unwrap();
     assert_eq!(out.exit_code, Some(3));
     assert_eq!(out.stdout, "out\n");
-    assert_eq!(out.stderr, "err\n");
+    assert_eq!(out.stderr, "err");
 }
 
 #[tokio::test]
@@ -253,6 +259,9 @@ async fn exec_timeout_returns_no_exit_code_and_kills_the_session() {
     let started = std::time::Instant::now();
     let out = sandbox.exec(&request).await.unwrap();
     assert_eq!(out.exit_code, None);
+    // A killed command never printed the sentinels: its output is returned as received.
+    assert_eq!(out.stdout, "out\n\n");
+    assert_eq!(out.stderr, "err\n");
     assert!(started.elapsed() < Duration::from_secs(3));
     // `delete session` expectation is verified when the server drops.
 }

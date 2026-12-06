@@ -692,4 +692,17 @@ mod tests {
     fn python_runs_isolated_by_default() {
         assert_eq!(Language::Python.default_interpreter(), ["python3", "-I"]);
     }
+
+    #[test]
+    fn typescript_sets_a_module_kind_ts_node_accepts() {
+        assert_eq!(
+            Language::TypeScript.default_interpreter(),
+            [
+                "ts-node",
+                "--transpile-only",
+                "--compilerOptions",
+                r#"{"module":"commonjs"}"#
+            ]
+        );
+    }
 }

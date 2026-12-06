@@ -54,6 +54,8 @@ pub trait SandboxProvider: Send + Sync {
 ///
 /// - `exec` runs `command` as argv, without a shell, with the spec's `env` and in `cwd`
 ///   when given. A command that exits non-zero is `Ok` with its exit code, not an error.
+/// - `stdout` and `stderr` of a finished command are what it printed, byte for byte (before
+///   lossy UTF-8 decoding): nothing is added, trimmed or merged.
 /// - A command still running after `timeout` is killed and returns `exit_code: None`.
 /// - `write_file` creates parent directories; `read_file` of a missing file fails with
 ///   `not_found`.
