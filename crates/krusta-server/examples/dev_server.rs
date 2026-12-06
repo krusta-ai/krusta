@@ -1,0 +1,211 @@
+//! A Krusta server with scripted agents, for client end-to-end and contract tests.
+//!
+//! ```sh
+//! KRUSTA_ADDR=127.0.0.1:0 KRUSTA_API_KEY=dev-token cargo run -p krusta-server --example dev_server
+//! ```
+//!
+//! - Agent `echo` answers with the text of the user's last message. When that text is
+//!   `suspend`, the run suspends instead; resuming it finishes with `resumed`.
+//! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`).
+//! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`.
+//! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
+//!   line, `listening on http://<addr>`, to stdout once bound.
+#![allow(clippy::print_stdout)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures_util::stream::{BoxStream, StreamExt};
+use krusta_core::connector::{Store, TraceExporter};
+use krusta_core::event::RunEvent;
+use krusta_core::id::{AgentId, RunId, ThreadId};
+use krusta_core::memory::MemoryStore;
+use krusta_core::message::{Message, Role};
+use krusta_core::run::{RunStatus, Usage};
+use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::tool::ToolSpec;
+use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, UnixNanos, attr};
+use krusta_core::{Error, Result};
+use krusta_server::{MemoryTraces, Server, SimpleAuth};
+use serde_json::{Map, Value, json};
+
+/// Id of the preloaded trace.
+const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+/// Token used when `KRUSTA_API_KEY` is not set.
+const DEFAULT_TOKEN: &str = "dev-token";
+/// Address used when `KRUSTA_ADDR` is not set.
+const DEFAULT_ADDR: &str = "127.0.0.1:0";
+
+/// Answers with the user's text; suspends on `suspend`.
+struct Echo {
+    id: AgentId,
+    store: Arc<dyn Store>,
+    /// Thread of each suspended run, to persist the message written on resume.
+    suspended: Mutex<HashMap<RunId, Option<ThreadId>>>,
+}
+
+impl Echo {
+    async fn persist(&self, thread: Option<&ThreadId>, messages: &[Message]) -> Result<()> {
+        match thread {
+            Some(thread) => self.store.append_messages(thread, messages).await,
+            None => Ok(()),
+        }
+    }
+}
+
+fn finished(text: &str) -> RunEvent {
+    RunEvent::RunFinished {
+        status: RunStatus::Completed,
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: u64::try_from(text.split_whitespace().count()).unwrap_or(u64::MAX),
+        },
+        error: None,
+    }
+}
+
+/// `TextDelta`, `Message` and `RunFinished` for `text`, after persisting the message.
+async fn reply(
+    agent: &Echo,
+    thread: Option<&ThreadId>,
+    mut events: Vec<RunEvent>,
+    text: &str,
+) -> Result<BoxStream<'static, RunEvent>> {
+    let message = Message::assistant(text);
+    agent
+        .persist(thread, std::slice::from_ref(&message))
+        .await?;
+    events.extend([
+        RunEvent::TextDelta { text: text.into() },
+        RunEvent::Message { message },
+        finished(text),
+    ]);
+    Ok(futures_util::stream::iter(events).boxed())
+}
+
+#[async_trait::async_trait]
+impl AgentRunner for Echo {
+    fn id(&self) -> &AgentId {
+        &self.id
+    }
+
+    fn description(&self) -> Option<&str> {
+        Some("Repeats the user's message. Send `suspend` to get a suspended run.")
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+
+    async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>> {
+        let text = input
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(Message::text)
+            .ok_or_else(|| Error::invalid_input("expected a user message"))?;
+        self.persist(input.thread_id.as_ref(), &input.messages)
+            .await?;
+        if text.trim() == "suspend" {
+            self.suspended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(input.run_id, input.thread_id);
+            let events = vec![
+                RunEvent::RunStarted,
+                RunEvent::Suspended {
+                    reason: "waiting for approval".into(),
+                    payload: json!({"question": "continue?"}),
+                },
+            ];
+            return Ok(futures_util::stream::iter(events).boxed());
+        }
+        reply(
+            self,
+            input.thread_id.as_ref(),
+            vec![RunEvent::RunStarted],
+            &text,
+        )
+        .await
+    }
+
+    async fn resume(
+        &self,
+        run_id: &RunId,
+        _payload: Value,
+        _context: RequestContext,
+    ) -> Result<BoxStream<'static, RunEvent>> {
+        let thread = self
+            .suspended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(run_id)
+            .ok_or_else(|| Error::not_found("suspended run", run_id))?;
+        reply(self, thread.as_ref(), Vec::new(), "resumed").await
+    }
+}
+
+/// One finished `invoke_agent echo` span that started a second ago.
+fn preloaded_trace() -> SpanRecord {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let mut attributes = Map::new();
+    attributes.insert(attr::GEN_AI_OPERATION_NAME.into(), json!("invoke_agent"));
+    attributes.insert(attr::GEN_AI_AGENT_NAME.into(), json!("echo"));
+    SpanRecord {
+        trace_id: TRACE_ID.into(),
+        span_id: "00f067aa0ba902b7".into(),
+        parent_span_id: None,
+        name: "invoke_agent echo".into(),
+        kind: SpanKind::Agent,
+        start_time_unix_nano: UnixNanos(now.saturating_sub(1_000_000_000)),
+        end_time_unix_nano: UnixNanos(now),
+        status: SpanStatus::Ok,
+        attributes,
+    }
+}
+
+fn env_or(name: &str, default: &str) -> Result<String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let token = env_or(krusta_server::API_KEY_ENV, DEFAULT_TOKEN)?;
+    let addr = env_or(krusta_server::ADDR_ENV, DEFAULT_ADDR)?;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let traces = Arc::new(MemoryTraces::new(100));
+    traces.export(&[preloaded_trace()]).await?;
+    let echo = Echo {
+        id: AgentId::try_from("echo")?,
+        store: Arc::clone(&store),
+        suspended: Mutex::new(HashMap::new()),
+    };
+
+    let server = Server::builder()
+        .agent(Arc::new(echo))
+        .store(store)
+        .traces(traces)
+        .auth(Arc::new(SimpleAuth::new().token(token, "dev")?))
+        .build()?;
+
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| Error::invalid_input(format!("cannot bind `{addr}`: {e}")))?;
+    let local = listener.local_addr().map_err(Error::backend)?;
+    println!("listening on http://{local}");
+    krusta_server::axum::serve(listener, server.router())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(Error::backend)
+}

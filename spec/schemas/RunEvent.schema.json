@@ -511,6 +511,24 @@
       "type": "object"
     },
     {
+      "description": "One model call finished and used these tokens. Sent once per call, so the sum of\nevery `usage` event is the run's usage so far (a cancelled run keeps it).",
+      "properties": {
+        "type": {
+          "const": "usage",
+          "type": "string"
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage",
+          "description": "Tokens of this one model call, not a running total."
+        }
+      },
+      "required": [
+        "type",
+        "usage"
+      ],
+      "type": "object"
+    },
+    {
       "description": "A message is complete: an assistant turn, or the results of its tool calls.\n\nSent after the deltas and tool events that built it, so clients that only want\nfinal messages can ignore everything else.",
       "properties": {
         "message": {

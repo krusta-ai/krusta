@@ -26,6 +26,8 @@ rig = ["dep:krusta-model-rig"]
 
 # HTTP API v1 server over Axum, with SSE (RFC 0006).
 server = ["dep:krusta-server"]
+# Rust client of the HTTP API v1, with resumable SSE streams (RFC 0006).
+client = ["dep:krusta-client"]
 
 # Pluggable backends (one crate each, see RFC 0003).
 postgres = ["dep:krusta-postgres"]
@@ -55,6 +57,7 @@ krusta-redis = { workspace = true, optional = true }
 krusta-sandbox = { workspace = true, optional = true }
 krusta-sqlite = { workspace = true, optional = true }
 krusta-server = { workspace = true, optional = true }
+krusta-client = { workspace = true, optional = true }
 krusta-studio = { workspace = true, optional = true }
 
 [dev-dependencies]
