@@ -14,6 +14,7 @@ logs users in and owns the database; Krusta runs the agents and keeps their conv
 | --- | --- |
 | Agents, the `Krusta` service and the model choice | `src/agents/mod.rs` |
 | The `echo` model (no API key) | `src/agents/echo.rs` |
+| The assistant's tools | `src/agents/tools.rs` |
 | `KRUSTA_MODEL` setting | `src/config/krusta.rs`, `.env` |
 | Krusta API routes (`/krusta/v1/...`) | `src/routes/web.rs`, `krusta_laravel::routes::<User>` |
 | The chat page | `src/http/handlers/chat.rs`, `resources/js/pages/Chat.tsx` |
@@ -76,6 +77,15 @@ async fn order_status(_ctx: &ToolContext, input: OrderInput) -> krusta::Result<S
 // In `assistant`: Agent::builder(ASSISTANT).tool(OrderStatus) ...
 ```
 
+A tool that acts for the user (sends, pays, deletes) should wait for their approval: add
+`.require_approval("<tool name>")` next to `.tool(...)`, as `assistant` does for
+`send_feedback`. The run then stops with status `suspended`, the chat page shows Approve and
+Reject, and the answer resumes the run (`POST /krusta/v1/runs/{id}/resume` with
+`{"payload": {"approved": true}}`). A declined call reaches the model as an error with the
+reason. Suspended runs live in the memory of the process: a restart drops them.
+
+To try a tool with the `echo` model, send `/<tool name> <JSON arguments>`.
+
 ## Changing the model
 
 Set `KRUSTA_MODEL` in `.env` to `<provider>/<model>` (`anthropic`, `openai`, `gemini` or
@@ -86,7 +96,9 @@ the user's message: keep it for tests, which must never call a paid model.
 
 - Feature tests (`tests/chat.rs`) post to `/krusta/v1/agents/assistant/runs` with
   `acting_as(&user)` and the `sec-fetch-site: same-origin` header (the CSRF check), and read
-  the chat page with `assert_inertia()`. `src/testing.rs` sets `KRUSTA_MODEL=echo`.
+  the chat page with `assert_inertia()`. `src/testing.rs` sets `KRUSTA_MODEL=echo`. A message
+  `/<tool> <JSON>` makes `echo` call that tool; `tests/chat.rs` approves and declines
+  `send_feedback` that way.
 - Browser tests (`e2e/`, Playwright) run the real app: `npm run build`, then
   `npm run test:e2e`.
 

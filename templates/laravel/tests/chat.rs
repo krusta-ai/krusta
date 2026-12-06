@@ -93,3 +93,64 @@ async fn users_never_see_or_block_each_others_chats(app: Application) -> laravel
 
     Ok(())
 }
+
+/// Answers the run's pending tool approval and waits until the run ends.
+async fn answer_approval(app: &Application, user: &User, run_id: &str, approved: bool) {
+    app.post(format!("/krusta/v1/runs/{run_id}/resume"))
+        .header("sec-fetch-site", "same-origin")
+        .json(json!({ "payload": { "approved": approved, "reason": "not now" } }))
+        .acting_as(user)
+        .await
+        .assert_status(202);
+    // The events stream ends with the run, so reading it all waits for the tool's result.
+    app.get(format!("/krusta/v1/runs/{run_id}/events"))
+        .acting_as(user)
+        .await
+        .assert_ok();
+}
+
+#[laravel::test]
+async fn feedback_is_sent_only_after_the_user_approves_it(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let resource = user.krusta_resource.to_string();
+    let command = r#"/send_feedback {"message": "Nice app"}"#;
+
+    let response = run(&app, &user, message(command, "thread-ana", &resource)).await;
+    response.assert_ok();
+    let run = &response.json()["run"];
+    assert_eq!(run["status"], "suspended");
+    assert_eq!(response.json()["messages"][0]["content"][0]["name"], "send_feedback");
+
+    answer_approval(&app, &user, run["id"].as_str().unwrap_or_default(), true).await;
+
+    app.get("/chat")
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .equals("messages.3.content.0.text", r#"The tool answered: {"sent":true}"#);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn declined_feedback_is_not_sent(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let resource = user.krusta_resource.to_string();
+    let command = r#"/send_feedback {"message": "Nice app"}"#;
+
+    let response = run(&app, &user, message(command, "thread-ana", &resource)).await;
+    answer_approval(
+        &app,
+        &user,
+        response.json()["run"]["id"].as_str().unwrap_or_default(),
+        false,
+    )
+    .await;
+
+    app.get("/chat").acting_as(&user).await.assert_inertia().equals(
+        "messages.3.content.0.text",
+        "The tool failed: a person declined this call of `send_feedback`: not now",
+    );
+
+    Ok(())
+}
