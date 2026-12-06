@@ -385,6 +385,7 @@ impl TryFrom<&str> for Sha256Hex {
 
 impl std::str::FromStr for Sha256Hex {
     type Err = Error;
+
     fn from_str(value: &str) -> Result<Self> {
         Self::try_from(value)
     }
