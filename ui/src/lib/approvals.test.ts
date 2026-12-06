@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunInfo } from "../api/types";
-import { decideAll, formatWaiting, pendingToolCalls, selectRun, shownRun } from "./approvals";
+import { decideAll, formatWaiting, pendingToolCalls, selectRun, shownRun, failSent, clearSent, afterDecided } from "./approvals";
 import type { SentDecision } from "./approvals";
 
 function info(suspension: RunInfo["suspension"]): RunInfo {
@@ -108,5 +108,26 @@ describe("shownRun", () => {
   it("prefers the fresh row while the run is still listed", () => {
     const fresh = info({ reason: "tool_approval", payload: { type: "tool_approval", calls: [] } });
     expect(shownRun(selectRun([fresh], "r1"), pending)).toBe(fresh);
+  });
+});
+
+describe("callbacks for one run", () => {
+  const forRun = (id: string): SentDecision => ({ type: "pending", info: { ...info(null), run: { ...info(null).run, id } } });
+  const err = new Error("refused");
+
+  it("marks the run's own pending request as failed", () => {
+    expect(failSent(forRun("a"), "a", err)).toMatchObject({ type: "failed", error: err });
+  });
+
+  it("leaves a request for another run alone", () => {
+    const b = forRun("b");
+    expect(failSent(b, "a", err)).toBe(b);
+    expect(clearSent(b, "a")).toBe(b);
+    expect(clearSent(forRun("a"), "a")).toBeNull();
+  });
+
+  it("keeps the run the person picked after a late answer", () => {
+    expect(afterDecided("b", "a")).toBe("b");
+    expect(afterDecided("a", "a")).toBeNull();
   });
 });

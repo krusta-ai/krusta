@@ -80,3 +80,22 @@ export function shownRun(selection: RunSelection, sent: SentDecision | null): Ru
   }
   return null;
 }
+
+/** `sent` after the request for `runId` failed; unchanged if `sent` is for another run. */
+export function failSent(sent: SentDecision | null, runId: string, error: Error): SentDecision | null {
+  return sent?.info.run.id === runId ? { type: "failed", info: sent.info, error } : sent;
+}
+
+/** `sent` with any entry for `runId` dropped; an entry for another run is kept. */
+export function clearSent(sent: SentDecision | null, runId: string): SentDecision | null {
+  return sent?.info.run.id === runId ? null : sent;
+}
+
+/**
+ * The pinned run after the decision for `runId` was accepted: unpinned (so the run now at
+ * the top shows) only if it is still the one pinned. A late answer never moves the person
+ * away from a run they picked since.
+ */
+export function afterDecided(pinnedId: string | null, runId: string): string | null {
+  return pinnedId === runId ? null : pinnedId;
+}

@@ -202,7 +202,8 @@ interface Decision {
  * The selected run: what it waits on and the decision buttons. `onSending` runs when a
  * decision or cancel is sent (the server drops the run from the waiting list while it
  * handles it, so the page must keep this pane until the answer comes back), `onFailed`
- * when it is refused, and `onDecided` once it is accepted and the list is refreshed. Each
+ * when it is refused (after the list is refreshed, so the page knows whether the run is
+ * back), and `onDecided` once it is accepted and the list is refreshed. Each
  * gets the run's id: they can fire after the person moved on to another run.
  */
 export function RunDetail({
@@ -225,7 +226,11 @@ export function RunDetail({
   const sending = () => {
     onSending(info);
   };
-  const failed = (error: Error) => {
+  // Refresh the list before reporting a failure: the server lists a run again once a
+  // refused resume puts it back to suspended, and this pane stays mounted (and keeps its
+  // error) while the refresh runs, because the mutation is still pending.
+  const failed = async (error: Error) => {
+    await queryClient.invalidateQueries({ queryKey: ["runs"] });
     onFailed(runId, error);
   };
   const done = async () => {
@@ -236,13 +241,19 @@ export function RunDetail({
 
   const decide = useMutation({
     mutationFn: (d: Decision) => resumeRun(d.runId, decideAll(d.calls, d.approved, d.note)),
-    onMutate: sending,
+    onMutate: () => {
+      cancel.reset();
+      sending();
+    },
     onError: failed,
     onSuccess: done,
   });
   const cancel = useMutation({
     mutationFn: (id: string) => cancelRun(id),
-    onMutate: sending,
+    onMutate: () => {
+      decide.reset();
+      sending();
+    },
     onError: failed,
     onSuccess: done,
   });

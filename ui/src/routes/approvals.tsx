@@ -4,7 +4,7 @@ import { useSuspendedRuns } from "@/api/queries";
 import { RunDetail, RunGone, RunListItem } from "@/components/approvals/run-views";
 import { ErrorNotice } from "@/components/common";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
-import { selectRun, shownRun } from "@/lib/approvals";
+import { afterDecided, clearSent, failSent, selectRun, shownRun } from "@/lib/approvals";
 import type { SentDecision } from "@/lib/approvals";
 import { useNow } from "@/lib/use-now";
 
@@ -24,11 +24,6 @@ export function ApprovalsPage() {
   // run while the request is pending, and its error if it fails.
   const [sent, setSent] = useState<SentDecision | null>(null);
   const shown = shownRun(selection, sent);
-  // Callbacks for one run can fire after the person picked another: only clear state that
-  // still belongs to that run.
-  const clearSent = (runId: string) => {
-    setSent((s) => (s?.info.run.id === runId ? null : s));
-  };
 
   return (
     <>
@@ -88,13 +83,15 @@ export function ApprovalsPage() {
                   setSent({ type: "pending", info });
                 }}
                 onFailed={(runId, error) => {
-                  setSent((s) => (s?.info.run.id === runId ? { type: "failed", info: s.info, error } : s));
+                  // Callbacks can fire after the person picked another run: each only
+                  // touches state that still belongs to its own run.
+                  setSent((s) => failSent(s, runId, error));
                 }}
                 onDecided={(runId) => {
                   // The decided run left the list: move on to the run now at the top,
                   // unless the person already picked another one.
-                  clearSent(runId);
-                  setPinnedId((p) => (p === runId ? null : p));
+                  setSent((s) => clearSent(s, runId));
+                  setPinnedId((p) => afterDecided(p, runId));
                 }}
               />
             ) : (
@@ -104,7 +101,7 @@ export function ApprovalsPage() {
                   failure={sent?.type === "failed" && sent.info.run.id === selection.runId ? sent.error : null}
                   hasOthers={items.length > 0}
                   onNext={() => {
-                    clearSent(selection.runId);
+                    setSent((s) => clearSent(s, selection.runId));
                     setPinnedId(null);
                   }}
                 />
