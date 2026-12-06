@@ -15,7 +15,7 @@ Fix the decisions everything else depends on.
 - Cargo workspace, CI (fmt, clippy, tests, doctests), license, MSRV.
 - RFCs for the architecture and contracts, the Rust API style and the connector traits.
 - The quality chain: `cargo xtask quality --json` (fmt, clippy, tests, rustdoc, schema drift,
-  cargo-deny, cargo-machete), plus semver checks and non-blocking metric reports.
+  cargo-deny, cargo-machete), plus non-blocking metric reports.
 - `AGENTS.md` with the rules for contributors and coding agents.
 - Documentation site with a quick start, concepts and one page per RFC.
 
@@ -33,8 +33,8 @@ A useful agent runs locally, with a playground, traces and a sandbox.
 - Tool approval: a person approves or rejects a tool call before it runs.
 - Basic memory (history per thread) and storage backends: in-memory, SQLite, Postgres
   (with pgvector), Redis and Cloudflare D1, R2 and Vectorize.
-- Custom lints (for example, no blocking I/O inside `async fn`) and a check that every feature
-  combination builds.
+- Custom lints (for example, no blocking I/O inside `async fn`) a check that every feature
+  combination builds, and semver checks once crates are published.
 - Daytona sandbox: a code-execution tool and filesystem access.
 - OpenAPI spec for the HTTP API `v1`.
 - Axum server with the HTTP API `v1`, Server-Sent Events, simple auth and custom routes.
