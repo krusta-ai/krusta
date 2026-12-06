@@ -1,6 +1,6 @@
 import type { Message } from "@krusta/client";
 import { describe, expect, it } from "vitest";
-import { applyEvent, emptyAssistantTurn, toolCallFromPayload, turnsFromMessages } from "../src/index.js";
+import { applyEvent, emptyAssistantTurn, toolCallsFromPayload, turnsFromMessages } from "../src/index.js";
 import { env, finished, suspended } from "./helpers.js";
 
 const apply = (events: ReturnType<typeof env>[]) => events.reduce(applyEvent, emptyAssistantTurn("a"));
@@ -36,6 +36,11 @@ describe("applyEvent", () => {
     expect(turn.lastSeq).toBe(2);
   });
 
+  it("keeps a suspension that is not a tool approval, with no calls", () => {
+    const turn = apply([env(0, "run_started"), suspended(1, { question: "continue?" })]);
+    expect(turn.parts).toEqual([{ type: "suspended", reason: "approve refund", payload: { question: "continue?" }, toolCalls: [] }]);
+  });
+
   it("reads the tool call a suspension waits on", () => {
     const turn = apply([env(0, "run_started"), suspended(1)]);
     expect(turn.status).toBe("suspended");
@@ -43,8 +48,8 @@ describe("applyEvent", () => {
       {
         type: "suspended",
         reason: "approve refund",
-        payload: { call_id: "c1", name: "refund", arguments: { amount: 10 } },
-        toolCall: { callId: "c1", name: "refund", arguments: { amount: 10 } },
+        payload: { calls: [{ call_id: "c1", name: "refund", arguments: { amount: 10 } }] },
+        toolCalls: [{ callId: "c1", name: "refund", arguments: { amount: 10 } }],
       },
     ]);
   });
@@ -55,16 +60,29 @@ describe("applyEvent", () => {
   });
 });
 
-describe("toolCallFromPayload", () => {
-  it("accepts the call itself or wrapped in tool_call", () => {
-    const call = { call_id: "c", name: "n", arguments: [1] };
-    expect(toolCallFromPayload(call)).toEqual({ callId: "c", name: "n", arguments: [1] });
-    expect(toolCallFromPayload({ tool_call: call })).toEqual({ callId: "c", name: "n", arguments: [1] });
+describe("toolCallsFromPayload", () => {
+  it("reads every pending call, in order", () => {
+    const payload = {
+      calls: [
+        { call_id: "c1", name: "refund", arguments: { amount: 10 } },
+        { call_id: "c2", name: "email" },
+      ],
+    };
+    expect(toolCallsFromPayload(payload)).toEqual([
+      { callId: "c1", name: "refund", arguments: { amount: 10 } },
+      { callId: "c2", name: "email", arguments: null },
+    ]);
   });
 
-  it("returns undefined for anything else", () => {
-    for (const payload of [null, "x", [1], { question: "continue?" }, { call_id: 1, name: "n" }]) {
-      expect(toolCallFromPayload(payload)).toBeUndefined();
+  it("skips malformed entries", () => {
+    const payload = { calls: [null, { call_id: 1, name: "n" }, { call_id: "c", name: "n", arguments: [1] }] };
+    expect(toolCallsFromPayload(payload)).toEqual([{ callId: "c", name: "n", arguments: [1] }]);
+  });
+
+  it("returns no calls for anything else", () => {
+    const call = { call_id: "c", name: "n", arguments: [1] };
+    for (const payload of [null, "x", [1], { question: "continue?" }, { calls: "x" }, call, { tool_call: call }]) {
+      expect(toolCallsFromPayload(payload)).toEqual([]);
     }
   });
 });

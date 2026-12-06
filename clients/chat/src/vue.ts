@@ -184,12 +184,10 @@ export const KrustaChat = defineComponent({
           : h("section", { class: "krusta-chat__approval", "aria-label": labels.approvalTitle }, [
               h("p", { class: "krusta-chat__approval-title" }, labels.approvalTitle),
               h("p", { class: "krusta-chat__approval-reason" }, pendingApproval.reason),
-              ...(pendingApproval.toolCall === undefined
-                ? []
-                : [
-                    h("code", { class: "krusta-chat__approval-tool" }, pendingApproval.toolCall.name),
-                    h("pre", { class: "krusta-chat__arguments" }, formatJson(pendingApproval.toolCall.arguments)),
-                  ]),
+              ...pendingApproval.toolCalls.flatMap((call, i) => [
+                h("code", { class: "krusta-chat__approval-tool", key: `tool-${i}` }, call.name),
+                h("pre", { class: "krusta-chat__arguments", key: `args-${i}` }, formatJson(call.arguments)),
+              ]),
               h("button", { type: "button", class: "krusta-chat__approve", onClick: () => void approve() }, labels.approve),
               h("button", { type: "button", class: "krusta-chat__reject", onClick: () => void reject() }, labels.reject),
             ]),

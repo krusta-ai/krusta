@@ -1,0 +1,22 @@
+[package]
+name = "krusta-example-mcp-agent"
+description = "Krusta example: an agent that uses the tools of an MCP server."
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+krusta = { path = "../../crates/krusta", features = ["mcp"] }
+krusta-example-common = { path = "../common" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+# The bundled notes server, so the example runs without installing an MCP server: the
+# server side of the official MCP SDK (the client side is inside `krusta::mcp`), served
+# by axum. Both are already in the workspace.
+axum = { workspace = true, features = ["tokio", "http1"] }
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+
+[lints]
+workspace = true

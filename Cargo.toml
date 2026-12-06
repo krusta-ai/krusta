@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
-default-members = ["crates/*"]
+members = ["crates/*", "examples/*", "xtask"]
+default-members = ["crates/*", "examples/*"]
 
 [workspace.package]
 version = "0.0.0"
@@ -25,6 +25,7 @@ krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
 krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
 krusta-laravel = { path = "crates/krusta-laravel", version = "0.0.0" }
 krusta-mcp = { path = "crates/krusta-mcp", version = "0.0.0" }
+krusta-otlp = { path = "crates/krusta-otlp", version = "0.0.0" }
 krusta-sandbox = { path = "crates/krusta-sandbox", version = "0.0.0" }
 krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
 krusta-server = { path = "crates/krusta-server", version = "0.0.0" }

@@ -1,6 +1,6 @@
 # RFC 0010: Dark Factory architecture
 
-- Status: Proposed
+- Status: Accepted
 - Phase: 0 (shape), 1+ (primitives), 6 and after 0.1.0 (`krusta-factory`)
 
 ## Summary
