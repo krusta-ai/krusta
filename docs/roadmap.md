@@ -15,8 +15,7 @@ Fix the decisions everything else depends on.
 - Cargo workspace, CI (fmt, clippy, tests, doctests), license, MSRV.
 - RFCs for the architecture and contracts, the Rust API style and the connector traits.
 - The quality chain: `cargo xtask quality --json` (fmt, clippy, tests, rustdoc, schema drift,
-  cargo-deny, cargo-machete), plus custom lints, semver checks, feature combinations and
-  non-blocking metric reports.
+  cargo-deny, cargo-machete), plus semver checks and non-blocking metric reports.
 - `AGENTS.md` with the rules for contributors and coding agents.
 - Documentation site with a quick start, concepts and one page per RFC.
 
@@ -32,7 +31,10 @@ A useful agent runs locally, with a playground, traces and a sandbox.
   (Cloudflare AI Gateway, Workers AI, Microsoft Foundry) with key or Entra ID authentication.
 - MCP client: tools served over MCP are usable by agents.
 - Tool approval: a person approves or rejects a tool call before it runs.
-- Basic memory (history per thread) and `Store` backends: in-memory, SQLite and Postgres.
+- Basic memory (history per thread) and storage backends: in-memory, SQLite, Postgres
+  (with pgvector), Redis and Cloudflare D1, R2 and Vectorize.
+- Custom lints (for example, no blocking I/O inside `async fn`) and a check that every feature
+  combination builds.
 - Daytona sandbox: a code-execution tool and filesystem access.
 - OpenAPI spec for the HTTP API `v1`.
 - Axum server with the HTTP API `v1`, Server-Sent Events, simple auth and custom routes.
@@ -82,9 +84,9 @@ Runs that pause, wait for a person and resume days later.
 - Human-in-the-loop in workflows, building on tool approval from Phase 1.
 - Durable agents and background tasks; a harness with goals, a verifier and limits on
   iterations, tokens, time and cost.
-- Connectors: Cloudflare D1, KV, R2 and Queues; Redis/Valkey; MySQL; Laravel Rust queues.
-- Deploy targets: Docker image, Cloudflare Containers (`krusta deploy --target cloudflare`)
-  and Laravel Cloud.
+- Connectors: Cloudflare KV and Queues, Valkey compatibility for the Redis backend, MySQL.
+- Deploy targets: Docker image and Cloudflare Containers (`krusta deploy --target cloudflare`).
+- Agentic UI integrations: the AI SDK UI and AG-UI protocols.
 - Observe: workflow graph, suspended runs and time travel.
 
 Exit gate: a run survives a process restart; an approval workflow example runs on
@@ -96,7 +98,7 @@ Agents that remember and answer from your own data.
 
 - Working memory, semantic recall, observational memory, memory processors and threads with
   several users.
-- RAG: chunking, embeddings, `VectorStore` backends (pgvector, Cloudflare Vectorize, Qdrant),
+- RAG: chunking, embeddings, a Qdrant `VectorStore` backend,
   metadata filters, rerank and GraphRAG.
 - Knowledge: scopes, pinned context, search and importers.
 - Observe: memory and search inspector.
@@ -132,5 +134,7 @@ same contracts (`spec/`, the app manifest and the trace conventions).
 Voice agents and a stable API.
 
 - Voice: text-to-speech, speech-to-text and realtime (OpenAI, ElevenLabs, Deepgram).
+- Business integrations: Microsoft Teams, email and calendar, documents, project management
+  and CRM.
 - Long-tail integrations on demand.
 - A stable API and `krusta` 1.0.
