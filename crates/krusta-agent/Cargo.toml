@@ -20,9 +20,11 @@ futures-util.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# Only the bounded channel behind `AgentStream`. Not the workspace entry, which also turns
-# on the runtime, macros and timers: the agent never spawns tasks or sleeps.
-tokio = { version = "1", default-features = false, features = ["sync"] }
+# `sync`: the bounded channel behind `AgentStream`. `rt`: only `Handle::try_current` and
+# `Handle::spawn`, to export the spans of a dropped run (RFC 0004, Tracing). Not the
+# workspace entry, which also turns on the multi-threaded runtime, macros and timers: the
+# agent never sleeps, and spawns nothing on its own otherwise.
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 [dev-dependencies]
 krusta-core = { workspace = true, features = ["memory"] }

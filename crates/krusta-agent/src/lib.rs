@@ -14,6 +14,9 @@
 //!   run it.
 //! - With [`AgentBuilder::memory`] (a [`krusta_memory::Memory`]), runs on a thread recall
 //!   its history and save their messages.
+//! - With [`AgentBuilder::traces`] (a
+//!   [`TraceExporter`](krusta_core::connector::TraceExporter)), every run produces
+//!   OpenTelemetry GenAI spans: `invoke_agent`, `chat` and `execute_tool`.
 //!
 //! # Example
 //!
@@ -109,6 +112,7 @@ mod run_loop;
 mod runner;
 mod stream;
 mod structured;
+mod trace;
 
 pub use agent::{Agent, AgentBuilder, DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_MAX_STEPS};
 pub use input::AgentInput;

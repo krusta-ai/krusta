@@ -13,7 +13,9 @@ use krusta_core::id::RunId;
 use krusta_core::run::{RunStatus, Usage};
 use tokio::sync::mpsc;
 
+use crate::agent::end_trace;
 use crate::run_loop::{RunState, Sink};
+use crate::trace::SpanError;
 
 /// Events buffered between the run and the consumer. When the buffer is full the run waits
 /// (backpressure); nothing grows without bound.
@@ -38,7 +40,9 @@ type Driver = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///
 /// No task is spawned: the run is a future polled by [`poll_next`](Stream::poll_next)
 /// itself, so it only makes progress while the stream is polled, and dropping the stream
-/// drops the run, cancelling the model request and tool calls in flight.
+/// drops the run, cancelling the model request and tool calls in flight. (With
+/// [tracing](crate::AgentBuilder::traces), the dropped run's spans are then exported, closed
+/// as `cancelled`, from a task spawned on the current Tokio runtime.)
 pub struct AgentStream {
     run_id: RunId,
     /// `None` once the run finished. The `Mutex` only makes the stream `Sync`; it is never
@@ -110,12 +114,15 @@ async fn drive(state: Result<RunState>, sink: Sink) {
         }
     };
     sink.emit(RunEvent::RunStarted).await;
+    let tracer = state.tracer();
     let result = state.run_steps(&sink).await;
     let usage = state.usage();
     let finished = match result {
         Ok(stop) => state.finish(stop).await,
         Err(err) => Err(err),
     };
+    // Export before `RunFinished`, so a consumer that saw it can read the trace.
+    end_trace(tracer, finished.as_ref().err().map(SpanError::Run)).await;
     let finished = match finished {
         Ok(output) => RunEvent::RunFinished {
             status: RunStatus::Completed,

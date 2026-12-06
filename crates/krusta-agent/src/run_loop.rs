@@ -22,6 +22,7 @@ use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::output::{AgentOutput, Step, StopReason};
 use crate::structured;
+use crate::trace::RunTracer;
 
 /// Where the loop sends its events.
 pub(crate) enum Sink {
@@ -90,6 +91,8 @@ pub(crate) struct RunState {
     history_loaded: bool,
     steps: Vec<Step>,
     output: Option<OutputSchema>,
+    /// Records trace spans; `None` when the agent has no trace exporter.
+    tracer: Option<Arc<RunTracer>>,
 }
 
 impl RunState {
@@ -127,7 +130,12 @@ impl RunState {
         run.thread_id = options.thread_id;
         run.resource_id = options.resource_id;
         run.transition(RunStatus::Running)?;
+        let tracer = config
+            .traces
+            .as_ref()
+            .map(|exporter| Arc::new(RunTracer::start(Arc::clone(exporter), &config.id, &run)));
         Ok(Self {
+            tracer,
             model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
             system: config.instructions.resolve(&options.context),
             settings: options.settings.unwrap_or_else(|| config.settings.clone()),
@@ -146,6 +154,13 @@ impl RunState {
             }),
             config,
         })
+    }
+
+    /// The run's tracer, to [`end`](RunTracer::end) it once the run's outcome is known
+    /// (after [`finish`](Self::finish), which consumes the state). `None` without a trace
+    /// exporter.
+    pub(crate) fn tracer(&self) -> Option<Arc<RunTracer>> {
+        self.tracer.clone()
     }
 
     /// Usage so far.
@@ -308,11 +323,20 @@ impl RunState {
         }
     }
 
+    /// One model request, in a `chat` span when tracing.
     async fn send(&self, request: &ModelRequest, sink: &Sink) -> Result<ModelResponse> {
-        match sink {
+        let span = self
+            .tracer
+            .as_ref()
+            .map(|tracer| (tracer, tracer.start_chat(&self.model.info())));
+        let result = match sink {
             Sink::Discard => self.model.generate(request).await,
             Sink::Channel(_) => self.stream_model(request, sink).await,
+        };
+        if let Some((tracer, span)) = span {
+            tracer.end_chat(&span, result.as_ref().map(|r| r.usage));
         }
+        result
     }
 
     /// Streams one model answer, forwarding deltas and tool calls, and rebuilds the
@@ -402,6 +426,10 @@ impl RunState {
     }
 
     async fn run_tool(&self, call: Call) -> ContentPart {
+        let span = self
+            .tracer
+            .as_ref()
+            .map(|tracer| (tracer, tracer.start_tool(&call.name, &call.id)));
         let result = match self.check_call(&call) {
             CallDecision::Allow(tool) => {
                 let mut ctx = ToolContext::new(self.run.id.clone(), call.id.clone());
@@ -411,6 +439,9 @@ impl RunState {
             }
             CallDecision::Reject(err) => Err(err),
         };
+        if let Some((tracer, span)) = span {
+            tracer.end_tool(&span, result.as_ref().err());
+        }
         let (output, is_error) = match result {
             Ok(output) => (output, false),
             Err(err) => (error_output(&err), true),
@@ -465,10 +496,15 @@ fn tool_calls(message: &Message) -> Vec<Call> {
 /// `internal` and `backend` messages often hold internals (hosts, paths, queries): the model
 /// gets a generic message with the code instead.
 fn error_output(err: &Error) -> Value {
-    let message = match err.code() {
+    json!({"error": {"code": err.code().as_str(), "message": tool_error_message(err)}})
+}
+
+/// The message of a tool error as the model sees it: generic for
+/// `internal` and `backend`, whose messages often hold internals.
+fn tool_error_message(err: &Error) -> &str {
+    match err.code() {
         ErrorCode::Internal => "the tool failed (internal error)",
         ErrorCode::Backend => "the tool failed (backend error)",
         _ => err.message(),
-    };
-    json!({"error": {"code": err.code().as_str(), "message": message}})
+    }
 }
