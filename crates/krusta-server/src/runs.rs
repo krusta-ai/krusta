@@ -970,7 +970,7 @@ impl RunManager {
             )));
         }
         let from = run.status();
-        let tenant = run.tenant_id.clone();
+        let tenant = caller.caller.scope.tenant_id.clone();
         let store = self.store_in(&tenant);
         let mut cancelled = run;
         if !self.is_queued(&tenant, run_id).await? {

@@ -14,8 +14,8 @@ use crate::runs::RunManager;
 use crate::scoped::Scoped;
 use crate::traces::TraceQuery;
 
-/// The thread `id` in `store`'s tenant (the caller's) if `caller` owns it; another caller's thread is
-/// `None`, like an unknown one.
+/// The thread `id` in `store`'s tenant (the caller's) if `caller` owns it; another
+/// caller's thread is `None`, like an unknown one.
 pub(crate) async fn owned_thread(
     store: &Scoped<'_, dyn Store>,
     id: &ThreadId,
