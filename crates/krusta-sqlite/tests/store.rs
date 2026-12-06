@@ -1,0 +1,277 @@
+//! `SqliteStore` in memory and on a temporary file.
+
+// Test helpers outside `#[test]` functions may unwrap too.
+#![allow(clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use krusta_core::ErrorCode;
+use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::id::{ResourceId, RunId};
+use krusta_core::message::Message;
+use krusta_core::page::PageRequest;
+use krusta_core::run::Run;
+use krusta_core::time::Timestamp;
+use krusta_sqlite::SqliteStore;
+
+/// A database file in the temp directory, removed (with its WAL files) on drop.
+struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "krusta-sqlite-test-{}-{}-{}.db",
+            std::process::id(),
+            Timestamp::now().as_millis(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        Self {
+            path: std::env::temp_dir().join(name),
+        }
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = self.path.clone().into_os_string();
+            path.push(suffix);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn checkpoint(run_id: &RunId, seq: u64) -> Checkpoint {
+    Checkpoint {
+        run_id: run_id.clone(),
+        seq,
+        state: serde_json::json!({ "seq": seq }),
+        created_at: Timestamp::now(),
+    }
+}
+
+#[tokio::test]
+async fn in_memory_store_conforms() {
+    let store = SqliteStore::in_memory().unwrap();
+    krusta_testkit::store::run_all(|| store.clone()).await;
+}
+
+#[tokio::test]
+async fn file_store_conforms() {
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.path).await.unwrap();
+    krusta_testkit::store::run_all(|| store.clone()).await;
+}
+
+#[tokio::test]
+async fn data_survives_reopening_the_file() {
+    let db = TempDb::new();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    let run = Run::for_agent(krusta_core::id::AgentId::try_from("agent").unwrap());
+    let messages = vec![Message::user("one"), Message::assistant("two")];
+    {
+        let store = SqliteStore::open(&db.path).await.unwrap();
+        store.create_thread(&thread).await.unwrap();
+        store.append_messages(&thread.id, &messages).await.unwrap();
+        store.put_run(&run).await.unwrap();
+        store.put_checkpoint(&checkpoint(&run.id, 0)).await.unwrap();
+    }
+    // Opening again re-runs the (idempotent) migrations and finds the data.
+    let store = SqliteStore::open(&db.path).await.unwrap();
+    assert_eq!(
+        store.get_thread(&thread.id).await.unwrap(),
+        Some(thread.clone())
+    );
+    let page = store
+        .list_messages(&thread.id, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(page.items, messages);
+    assert_eq!(store.get_run(&run.id).await.unwrap(), Some(run.clone()));
+    let latest = store.latest_checkpoint(&run.id).await.unwrap().unwrap();
+    assert_eq!(latest.seq, 0);
+    // Numbering continues after reopening.
+    store.put_checkpoint(&checkpoint(&run.id, 1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn opening_a_newer_schema_fails() {
+    let db = TempDb::new();
+    drop(SqliteStore::open(&db.path).await.unwrap());
+    let conn = rusqlite::Connection::open(&db.path).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    let err = SqliteStore::open(&db.path).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+}
+
+#[tokio::test]
+async fn opening_without_wal_support_fails() {
+    // `:memory:` databases cannot use WAL: `SQLite` keeps `journal_mode = memory` and
+    // reports it instead of failing, so `open` must check the result.
+    let err = SqliteStore::open(":memory:").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.to_string().contains("WAL"), "{err}");
+}
+
+#[tokio::test]
+async fn opening_an_up_to_date_database_does_not_take_the_write_lock() {
+    let db = TempDb::new();
+    drop(SqliteStore::open(&db.path).await.unwrap());
+    // Another connection holds the write lock for the whole open.
+    let writer = rusqlite::Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // A pending migration would need the lock and wait the 5 second busy timeout before
+    // failing; reading `user_version` does not wait at all.
+    let opened = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        SqliteStore::open(&db.path),
+    )
+    .await
+    .expect("open waited for the write lock");
+    let store = opened.unwrap();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+/// Many tasks race to write the same `seq`; exactly one wins.
+async fn assert_one_checkpoint_wins(stores: &[SqliteStore]) {
+    for _ in 0..10 {
+        let run_id = RunId::generate();
+        for seq in 0..3 {
+            let tasks: Vec<_> = (0..8)
+                .map(|i| {
+                    let store = stores[i % stores.len()].clone();
+                    let checkpoint = checkpoint(&run_id, seq);
+                    tokio::spawn(async move { store.put_checkpoint(&checkpoint).await })
+                })
+                .collect();
+            let mut results = Vec::new();
+            for task in tasks {
+                results.push(task.await.unwrap());
+            }
+            let ok = results.iter().filter(|r| r.is_ok()).count();
+            let conflicts = results
+                .iter()
+                .filter(|r| r.as_ref().is_err_and(|e| e.code() == ErrorCode::Conflict))
+                .count();
+            assert_eq!((ok, conflicts), (1, 7), "seq {seq}: {results:?}");
+        }
+        let latest = stores[0].latest_checkpoint(&run_id).await.unwrap().unwrap();
+        assert_eq!(latest.seq, 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
+    let store = SqliteStore::in_memory().unwrap();
+    assert_one_checkpoint_wins(&[store]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_checkpoints_across_connections_let_exactly_one_win() {
+    // Separate stores on one file have separate connections, so SQLite's own locking
+    // (not the store's mutex) decides the race.
+    let db = TempDb::new();
+    let a = SqliteStore::open(&db.path).await.unwrap();
+    let b = SqliteStore::open(&db.path).await.unwrap();
+    assert_one_checkpoint_wins(&[a, b]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_appends_keep_each_batch_together() {
+    let db = TempDb::new();
+    let a = SqliteStore::open(&db.path).await.unwrap();
+    let b = SqliteStore::open(&db.path).await.unwrap();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    a.create_thread(&thread).await.unwrap();
+    let batch = |tag: &str| -> Vec<Message> {
+        (0..10)
+            .map(|i| Message::user(format!("{tag}{i}")))
+            .collect()
+    };
+    let (batch_a, batch_b) = (batch("a"), batch("b"));
+    let (ra, rb) = tokio::join!(
+        a.append_messages(&thread.id, &batch_a),
+        b.append_messages(&thread.id, &batch_b)
+    );
+    ra.unwrap();
+    rb.unwrap();
+    let page = a
+        .list_messages(&thread.id, &PageRequest::first(100))
+        .await
+        .unwrap();
+    let expected_ab: Vec<Message> = batch_a.iter().chain(&batch_b).cloned().collect();
+    let expected_ba: Vec<Message> = batch_b.iter().chain(&batch_a).cloned().collect();
+    assert!(
+        page.items == expected_ab || page.items == expected_ba,
+        "batches interleaved"
+    );
+}
+
+#[tokio::test]
+async fn thread_cursors_walk_ties_exactly_once() {
+    let store = SqliteStore::in_memory().unwrap();
+    let resource = ResourceId::try_from("pages").unwrap();
+    let mut created = Vec::new();
+    // Several threads share a `created_at`, so the cursor must break ties by id.
+    for millis in [1_000, 2_000, 2_000, 2_000, 3_000, 3_000, 4_000] {
+        let mut thread = Thread::new(resource.clone());
+        thread.created_at = Timestamp(millis);
+        store.create_thread(&thread).await.unwrap();
+        created.push(thread);
+    }
+    created.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut seen = Vec::new();
+    let mut page = PageRequest::first(2);
+    loop {
+        let result = store.list_threads(&resource, &page).await.unwrap();
+        assert!(result.items.len() <= 2);
+        seen.extend(result.items);
+        match result.next_cursor {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(seen, created);
+}
+
+#[tokio::test]
+async fn invalid_cursors_are_invalid_input() {
+    let store = SqliteStore::in_memory().unwrap();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    store.create_thread(&thread).await.unwrap();
+    let page = PageRequest {
+        limit: 10,
+        cursor: Some("not a cursor".into()),
+    };
+    let err = store.list_messages(&thread.id, &page).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let err = store
+        .list_threads(&thread.resource_id, &page)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn thread_fields_round_trip() {
+    let store = SqliteStore::in_memory().unwrap();
+    let mut thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    thread.title = Some("Título".into());
+    thread
+        .metadata
+        .insert("k".into(), serde_json::json!({ "nested": [1, 2] }));
+    store.create_thread(&thread).await.unwrap();
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
+}

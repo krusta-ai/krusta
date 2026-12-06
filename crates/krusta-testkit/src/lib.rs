@@ -26,5 +26,6 @@ pub mod blob;
 pub mod cache;
 pub mod queue;
 pub mod sandbox;
+pub mod sandbox_tools;
 pub mod store;
 pub mod vector;

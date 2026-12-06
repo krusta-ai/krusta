@@ -1,0 +1,5 @@
+error: unknown `#[tool]` argument; expected `name`, `description` or `crate`
+ --> tests/ui/fail/unknown_argument.rs:6:31
+  |
+6 | #[tool(crate = ::krusta_core, nmae = "x")]
+  |                               ^^^^

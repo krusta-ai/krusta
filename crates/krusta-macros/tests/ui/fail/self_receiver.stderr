@@ -1,0 +1,5 @@
+error: `#[tool]` functions cannot take `self`; write a free function
+  --> tests/ui/fail/self_receiver.rs:10:21
+   |
+10 |     async fn method(&self, _ctx: &ToolContext, input: u32) -> Result<u32> {
+   |                     ^
