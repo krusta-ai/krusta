@@ -36,6 +36,19 @@ describe("applyEvent", () => {
     ]);
   });
 
+  it("does not repeat a turn when its complete message arrives", () => {
+    const turn = run([
+      { type: "text_delta", text: "Oi" },
+      {
+        type: "message",
+        message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Oi" }], created_at: 1 },
+      },
+      { type: "run_finished", status: "completed", usage: {} },
+    ]);
+    expect(turn.parts).toEqual([{ type: "text", text: "Oi" }]);
+    expect(turn.last_seq).toBe(2);
+  });
+
   it("keeps unknown event types instead of failing", () => {
     const turn = run([{ type: "factory_step", step: 2 }, { type: "text_delta", text: "ok" }]);
     expect(turn.parts).toEqual([
