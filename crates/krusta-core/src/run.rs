@@ -189,7 +189,8 @@ pub struct RunRecord {
     /// Conversation the run reads and writes, if any ([`Run::thread_id`]).
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
-    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any ([`Run::resource_id`]).
+    /// Resource of the thread (whose memory the conversation feeds), scoped by its owner, if
+    /// any ([`Run::resource_id`]).
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
     /// Who started the run ([`Run::owner`]).

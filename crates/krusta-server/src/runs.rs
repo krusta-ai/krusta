@@ -694,7 +694,7 @@ impl RunManager {
 
     /// Checks the thread against the resource, creating it (owned by `caller`) when
     /// missing. Returns the resource of the run. Another caller's thread is `not_found`; a
-    /// resource id is scoped by its owner, so it needs no check (RFC 0006, "Ownership").
+    /// resource id is scoped by its owner, so it needs no check (RFC 0006, "Resources").
     async fn resolve_thread(
         &self,
         thread_id: Option<&ThreadId>,
