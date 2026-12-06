@@ -43,6 +43,37 @@ ANTHROPIC_API_KEY=...
 
 The providers are `anthropic`, `openai`, `gemini` and `ollama`.
 
+## Background runs
+
+The chat streams its runs from the web process. For work nobody waits for, queue the run
+instead; a queue worker runs it:
+
+```rust
+use krusta::api::{CreateRunRequest, InputMessage};
+use krusta::id::{AgentId, ResourceId};
+use krusta_laravel::{caller, to_laravel_error};
+
+// In a handler that takes `user: Authenticated<User>`, `auth: Auth<User>` and
+// `krusta: Inject<Krusta>`:
+let me = caller(&auth).await.map_err(to_laravel_error)?.ok_or_else(|| laravel::abort(401))?;
+let request = CreateRunRequest {
+    messages: vec![InputMessage::user("Summarize my week")],
+    thread_id: None,
+    // The user's own resource, as on the chat page.
+    resource_id: Some(ResourceId::try_from(user.krusta_resource.to_string()).map_err(to_laravel_error)?),
+};
+let agent = AgentId::try_from(ASSISTANT).map_err(to_laravel_error)?;
+let run_id = krusta.dispatch(&agent, request, me).await.map_err(to_laravel_error)?;
+```
+
+The run is stored as `pending` in the app's database, and the `krusta.run_agent` job carries
+only its id. Its owner reads it with `GET /krusta/v1/runs/{run_id}` and the thread's
+messages. `laravel dev` already starts a worker (`laravel queue:work`); in production run one
+next to the web process, on the same database. Call `dispatch` after a database transaction,
+not inside one: if the transaction rolls back, the job is discarded but the run stays
+`pending`. A queued run can take up to 10 minutes,
+so give workers a stop timeout above 20 minutes.
+
 ## Inside the Krusta repository
 
 The kit depends on this checkout of Krusta (`path` dependencies in `Cargo.toml` and `file:`
@@ -58,7 +89,7 @@ In an app of your own, replace them with the published versions.
 ## Tests
 
 ```sh
-cargo test                        # feature tests, on an in-memory SQLite database
+cargo test                        # feature tests and a queued run, on an in-memory SQLite database
 npm run build && npm run test:e2e # the browser tests, with Playwright
 ```
 

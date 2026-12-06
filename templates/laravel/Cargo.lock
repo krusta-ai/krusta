@@ -1888,6 +1888,7 @@ dependencies = [
  "laravel-rust",
  "serde",
  "serde_json",
+ "tokio",
  "tower",
 ]
 
