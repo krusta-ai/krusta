@@ -78,9 +78,11 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<()> {
             continue;
         }
         sleep(DEBOUNCE);
-        // Compare with the state after the debounce, so edits made during it count.
-        let config_result = project.reload_config();
+        // Compare with the state after the debounce, so edits made during it count. The
+        // snapshot is taken before reading krusta.json: a write in between is then seen as
+        // one more change on the next poll instead of being missed.
         let current = Snapshot::take(&project);
+        let config_result = project.reload_config();
         let Some(change) = snapshot.change_to(&current) else {
             continue;
         };
@@ -322,7 +324,9 @@ mod tests {
                     stream.read_exact(&mut byte).unwrap();
                     request.push(byte[0]);
                 }
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                // One write, errors ignored: the client closes after the status line.
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
             }
         });
         assert!(health_ok(addr));

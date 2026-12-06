@@ -39,14 +39,17 @@ fn main() {
     let listener = std::net::TcpListener::bind(&addr).unwrap();
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
-        let mut request = [0u8; 1024];
-        let read = stream.read(&mut request).unwrap_or(0);
-        let quit = request[..read].starts_with(b"GET /quit ");
-        let _ = write!(
-            stream,
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            request.push(byte[0]);
+        }
+        let quit = request.starts_with(b"GET /quit ");
+        let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
+        let _ = stream.write_all(response.as_bytes());
         if quit {
             return;
         }
@@ -190,11 +193,8 @@ fn outside_a_project_is_an_input_error() {
 fn get(addr: SocketAddr, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-    )
-    .ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
     response

@@ -149,15 +149,17 @@ fn write_bundle(
 
 /// Reads `krusta.json`, refusing files over the size the runtime would read.
 fn read_config(path: &Path) -> Result<String> {
-    let len = fs::metadata(path)
-        .map_err(crate::io_error("cannot read krusta.json"))?
-        .len();
-    if len > MAX_FILE_LEN {
+    let file = fs::File::open(path).map_err(crate::io_error("cannot read krusta.json"))?;
+    let mut text = String::new();
+    file.take(MAX_FILE_LEN + 1)
+        .read_to_string(&mut text)
+        .map_err(crate::io_error("cannot read krusta.json"))?;
+    if text.len() as u64 > MAX_FILE_LEN {
         return Err(Error::invalid_input(format!(
             "krusta.json is larger than {MAX_FILE_LEN} bytes"
         )));
     }
-    fs::read_to_string(path).map_err(crate::io_error("cannot read krusta.json"))
+    Ok(text)
 }
 
 /// Resolves `path` under `root` and checks, after following symbolic links, that it is a
@@ -267,7 +269,14 @@ fn replace_dir(staging: &Path, out: &Path) -> Result<()> {
         }
         return Err(crate::io_error("cannot move the bundle into place")(err));
     }
-    fs::remove_dir_all(&backup).map_err(crate::io_error("cannot remove the previous bundle"))
+    if let Err(err) = fs::remove_dir_all(&backup) {
+        // The new bundle is in place; a leftover backup is not a failed build.
+        crate::say(&format!(
+            "could not remove the previous bundle in {}: {err}",
+            backup.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
