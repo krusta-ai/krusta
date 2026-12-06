@@ -14,8 +14,8 @@ reviewers who want a checklist. If anything here disagrees with an RFC in [`docs
 
 ## Before you start
 
-1. **Find or open an issue.** Every change starts from an issue, except typo fixes. Use the
-   issue forms: they apply the first labels for you. Issues labelled
+1. **Find or open an issue.** Every change starts from an issue; only a typo fix from a
+   fork may skip it. Use the issue forms: they apply the first labels for you. Issues labelled
    [`good first issue`](https://github.com/krusta-ai/krusta/labels/good%20first%20issue) are
    small and well described; [`help wanted`](https://github.com/krusta-ai/krusta/labels/help%20wanted)
    means maintainers would welcome an outside pull request.
@@ -57,11 +57,25 @@ Name your branch `<type>/<issue>-<short-description>`, in lowercase with hyphens
 | `perf` | performance, with a benchmark | `perf/250-trace-batching` |
 | `test` | tests only | `test/252-server-sse-cancel` |
 | `docs` | documentation and examples | `docs/260-quick-start` |
-| `chore` | CI, release, tooling, dependencies | `chore/contributor-guide` |
+| `chore` | CI, release, tooling, dependencies | `chore/560-check-branch-names` |
 
-The type matches the issue's `type:*` label. Leave out the number only when there is no
-issue. Do not put personal names, tool names or dates in branch names. Branches are deleted
-when their pull request merges.
+The types are the [Conventional Commits](https://www.conventionalcommits.org/) types this
+repository uses, and the type matches the issue's `type:*` label (`type:rfc` work uses
+`docs`, `type:security` uses `fix`). The rest of the rule:
+
+- The issue number is required: every pull request from a branch of this repository fixes
+  an issue, so open one first, even for a small change.
+- The description is a few words in lowercase kebab-case (`a-z`, `0-9` and single hyphens).
+- The whole name is at most 60 characters.
+- No personal names, tool names (such as an editor or assistant prefix) or dates.
+
+The `Branch name` workflow checks this on every pull request from a branch of this
+repository, with [`.github/scripts/check-branch-name.sh`](.github/scripts/check-branch-name.sh);
+run the script yourself to check a name before you push. Pull requests from forks are not
+checked, since their branch names are outside this repository, but please follow the rule
+there too. Dependabot's pull requests are exempt. If the check fails, push the branch under a
+valid name, open a new pull request that links the old one, and close the old one.
+Branches are deleted when their pull request merges.
 
 ## Commits
 
