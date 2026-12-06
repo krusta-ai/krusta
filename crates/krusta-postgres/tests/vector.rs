@@ -229,7 +229,10 @@ async fn the_tenant_migration_keeps_existing_indexes_in_default() {
         .create_index(&acme, "docs", 2, DistanceMetric::Euclidean)
         .await
         .unwrap();
-    assert!(store.query(&acme, "docs", &query).await.unwrap().is_empty());
+    assert_eq!(
+        store.query(&acme, "docs", &query).await.unwrap(),
+        Vec::new()
+    );
     let err = store
         .create_index(&TenantId::local(), "docs", 2, DistanceMetric::Euclidean)
         .await
