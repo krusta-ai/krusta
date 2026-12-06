@@ -38,20 +38,21 @@
 //!
 //! # Resource isolation
 //!
-//! Every call names the thread *and* the resource (user, tenant) it acts for. A thread owned
-//! by another resource is never read or written: the call fails with
-//! [`ErrorCode::NotFound`].
+//! Every call names the thread *and* the resource it acts for. A thread of another
+//! resource is never read or written: the call fails with [`ErrorCode::NotFound`]. A
+//! resource is not an owner: who may use a thread is checked by the caller of `Memory`
+//! (the server checks the thread's owner before a run), and a resource id is scoped by
+//! that owner (RFC 0006, "Resources").
 //!
 //! # Thread ids
 //!
-//! [`save`](Memory::save) creates a missing thread, owned by the calling resource, and
+//! [`save`](Memory::save) creates a missing thread in the calling resource, and
 //! [`recall`](Memory::recall) of a missing thread returns an empty history. So a caller
-//! *can* tell another resource's thread (`not_found`) from a missing one (empty history,
-//! or a successful `save`), and the first resource to save under an id owns it. With
-//! caller-chosen ids this is an existence oracle and allows id squatting: someone who
-//! guesses a future id can claim it first. Thread ids must therefore be unguessable (for
-//! example [`ThreadId::generate`]) or scoped per resource (for example derived from the
-//! resource id), never taken unchecked from end-user input.
+//! can tell a thread of another resource (`not_found`) from a missing one (empty history,
+//! or a successful `save`), and the first resource to save under an id gets the thread.
+//! Thread ids must therefore be unguessable (for example [`ThreadId::generate`]) or scoped
+//! per resource (for example derived from the resource id), never taken unchecked from
+//! end-user input.
 //!
 //! # System messages
 //!

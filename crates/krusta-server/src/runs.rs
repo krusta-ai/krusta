@@ -693,8 +693,8 @@ impl RunManager {
     }
 
     /// Checks the thread against the resource, creating it (owned by `caller`) when
-    /// missing. Returns the resource of the run. Another caller's thread or resource is
-    /// `not_found` (RFC 0006, "Ownership").
+    /// missing. Returns the resource of the run. Another caller's thread is `not_found`; a
+    /// resource id is scoped by its owner, so it needs no check (RFC 0006, "Ownership").
     async fn resolve_thread(
         &self,
         thread_id: Option<&ThreadId>,
@@ -703,9 +703,6 @@ impl RunManager {
     ) -> Result<Option<ResourceId>> {
         let store = self.store.as_ref();
         let Some(thread_id) = thread_id else {
-            if let Some(resource) = &resource_id {
-                access::check_resource(store, resource, caller).await?;
-            }
             return Ok(resource_id);
         };
         if let Some(thread) = store.get_thread(thread_id).await? {
@@ -722,7 +719,6 @@ impl RunManager {
                     "thread `{thread_id}` belongs to another resource"
                 )));
             }
-            access::check_resource(store, &thread.resource_id, caller).await?;
             return Ok(Some(thread.resource_id));
         }
         let Some(resource) = resource_id else {
@@ -730,7 +726,6 @@ impl RunManager {
                 "`resource_id` is required to create a new thread",
             ));
         };
-        access::check_resource(store, &resource, caller).await?;
         let mut thread = Thread::new(resource.clone());
         thread.id = thread_id.clone();
         thread.owner = Owner::of(caller);

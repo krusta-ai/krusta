@@ -295,7 +295,7 @@ impl GenerateOptions {
         self
     }
 
-    /// Sets the resource (owner of the thread).
+    /// Sets the resource of the thread (whose memory the conversation feeds).
     #[must_use]
     pub fn with_resource(mut self, resource_id: ResourceId) -> Self {
         self.resource_id = Some(resource_id);

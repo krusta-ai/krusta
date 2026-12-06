@@ -15,8 +15,7 @@ pub struct User {
     pub password: PasswordHash,
     #[serde(skip)]
     pub remember_token: Option<RememberToken>,
-    /// Groups the user's Krusta conversations. Random (`str::uuid()`), so other users cannot
-    /// guess it and claim it first.
+    /// Groups the user's Krusta conversations. Random (`str::uuid()`).
     #[serde(skip)]
     pub krusta_resource: Uuid,
     pub created_at: Timestamp,
