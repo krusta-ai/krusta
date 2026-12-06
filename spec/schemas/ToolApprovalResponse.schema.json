@@ -1,0 +1,64 @@
+{
+  "$defs": {
+    "ToolCallApproval": {
+      "description": "The decision for one pending call, inside a [`ToolApprovalResponse`].",
+      "properties": {
+        "approved": {
+          "description": "Whether it may run.",
+          "type": "boolean"
+        },
+        "call_id": {
+          "$ref": "#/$defs/ToolCallId",
+          "description": "The pending call."
+        },
+        "reason": {
+          "description": "Why it was declined, shown to the model. Ignored when approved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "call_id",
+        "approved"
+      ],
+      "type": "object"
+    },
+    "ToolCallId": {
+      "description": "Identifier of a tool call.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ToolApprovalResponse.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The resume payload that approves or declines the calls of a [`ToolApprovalRequest`].\n\n`approved` (and `reason`) apply to every pending call not listed in `calls`; an entry\nof `calls` decides one call. A declined call does not run: the model receives an error\nresult with the reason instead and can answer without it.\n\n```\nuse krusta_core::tool::ToolApprovalResponse;\nuse serde_json::json;\n\n// Approve every pending call.\nlet all: ToolApprovalResponse = serde_json::from_value(json!({\"approved\": true}))?;\nassert!(all.approved);\n\n// Decline everything except one call.\nlet one: ToolApprovalResponse = serde_json::from_value(json!({\n    \"approved\": false,\n    \"reason\": \"too expensive\",\n    \"calls\": [{\"call_id\": \"call_1\", \"approved\": true}],\n}))?;\nassert_eq!(one.calls.len(), 1);\n# Ok::<(), serde_json::Error>(())\n```",
+  "properties": {
+    "approved": {
+      "description": "Decision for every pending call not listed in `calls`.",
+      "type": "boolean"
+    },
+    "calls": {
+      "description": "Decisions for single calls. Each `call_id` must be a pending call and appear once.",
+      "items": {
+        "$ref": "#/$defs/ToolCallApproval"
+      },
+      "type": "array"
+    },
+    "reason": {
+      "description": "Why the calls were declined, shown to the model. Ignored when approved.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "approved"
+  ],
+  "title": "ToolApprovalResponse",
+  "type": "object"
+}

@@ -16,4 +16,9 @@ fn assert_send<T: Send>(_: &T) {}
 fn agent_futures_are_send(agent: &Agent) {
     assert_send(&agent.generate("hi", GenerateOptions::default()));
     assert_send(&agent.generate_as::<serde_json::Value>("hi", GenerateOptions::default()));
+    let run_id = krusta_core::id::RunId::generate();
+    assert_send(&agent.resume(
+        &run_id,
+        krusta_core::tool::ToolApprovalResponse::approve_all(),
+    ));
 }
