@@ -484,13 +484,14 @@ impl Agent {
     /// With [`GenerateOptions::structuring`] the agent's model gets no `output_schema` and
     /// answers freely; once its run completes (and, with memory, is saved), the
     /// [`StructuringModel`](crate::StructuringModel) receives the final answer (and the
-    /// run's conversation with [`StructuringInput::Conversation`](crate::StructuringInput::Conversation)) with the schema, sent
-    /// the same way. Retries,
-    /// the schema-in-instructions fallback and [`OnInvalidOutput`] then apply to the
-    /// structuring calls; their usage is added to the run's, and they are not part of
-    /// `output.messages`; with a fallback, [`Structured::invalid`] describes the structuring
-    /// model's last reply, not `output.text`. A structuring failure fails `generate_as`, but
-    /// the agent's run is already saved.
+    /// run's conversation with
+    /// [`StructuringInput::Conversation`](crate::StructuringInput::Conversation)) with the
+    /// schema, sent the same way. Retries, the schema-in-instructions fallback and
+    /// [`OnInvalidOutput`] then apply to the structuring calls; their usage is added to the
+    /// run's, and they are not part of `output.messages`; with a fallback,
+    /// [`Structured::invalid`] describes the structuring model's last reply, not
+    /// `output.text`. A structuring failure fails `generate_as`, but the agent's run is
+    /// already saved.
     ///
     /// A call to a tool that needs approval fails the run with `unsupported`: a structured
     /// run cannot be suspended yet. Use [`generate`](Self::generate) or

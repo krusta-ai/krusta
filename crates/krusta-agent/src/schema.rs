@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 
 use crate::options::{SchemaFormat, SchemaInjection};
 
-/// Deepest nesting the compact sketch follows, as a size guard; recursive types are cut at
-/// their first repeat instead.
+/// Deepest nesting the compact sketch follows, a guard for the stack; recursive types are
+/// cut at their first repeat instead.
 const MAX_SKETCH_DEPTH: usize = 64;
 
 /// The output schema of one run (or one structuring call) and how it is sent.
@@ -110,6 +110,7 @@ pub(crate) fn sketch(schema: &Value) -> String {
         .or_else(|| schema.get("definitions"))
         .and_then(Value::as_object);
     Sketcher {
+        root: schema,
         defs,
         path: Vec::new(),
     }
@@ -118,6 +119,8 @@ pub(crate) fn sketch(schema: &Value) -> String {
 
 /// State of one [`sketch`]: the definitions and the `$ref` names on the current path.
 struct Sketcher<'a> {
+    /// The whole schema, which a `$ref` of `#` points back to (a recursive root type).
+    root: &'a Value,
     defs: Option<&'a Map<String, Value>>,
     path: Vec<&'a str>,
 }
@@ -131,6 +134,15 @@ impl<'a> Sketcher<'a> {
             // `true` accepts anything; `false` nothing, which no answer can match anyway.
             return "any".to_owned();
         };
+        if object.get("$ref").and_then(Value::as_str) == Some("#") {
+            // Only the root's own fields can point back to it: it is being written.
+            return self
+                .root
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Self")
+                .to_owned();
+        }
         if let Some(target) = object.get("$ref").and_then(Value::as_str) {
             let name = target.rsplit('/').next().unwrap_or(target);
             if self.path.contains(&name) {
@@ -155,7 +167,17 @@ impl<'a> Sketcher<'a> {
                 let parts: Vec<String> =
                     variants.iter().map(|v| self.sketch(v, depth + 1)).collect();
                 return if key == "allOf" {
-                    parts.join(" & ")
+                    parts
+                        .iter()
+                        .map(|p| {
+                            if is_compound(p) {
+                                format!("({p})")
+                            } else {
+                                p.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" & ")
                 } else {
                     union(parts.into_iter())
                 };
@@ -322,6 +344,19 @@ mod tests {
             "{ a?: { b?: { c?: { max: integer } | null } | null } | null, \
              days: ({ max: integer } | null)[] }"
         );
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is used")]
+    struct Comment {
+        text: String,
+        replies: Vec<Comment>,
+    }
+
+    #[test]
+    fn sketch_names_a_recursive_root_type() {
+        let schema = crate::structured::output_schema::<Comment>();
+        assert_eq!(sketch(&schema), "{ replies: Comment[], text: string }");
     }
 
     #[test]
