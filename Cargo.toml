@@ -30,6 +30,7 @@ krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
 krusta-server = { path = "crates/krusta-server", version = "0.0.0" }
 krusta-studio = { path = "crates/krusta-studio", version = "0.0.0" }
 krusta-client = { path = "crates/krusta-client", version = "0.0.0" }
+krusta-tools = { path = "crates/krusta-tools", version = "0.0.0" }
 
 async-trait = "0.1"
 futures-core = "0.3"
