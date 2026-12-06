@@ -94,7 +94,7 @@ impl AgentBuilder {
     pub fn tool_effect(self, name: impl TryInto<ToolName, Error: Into<Error>>,
         effect: ToolEffect) -> Self;
     pub fn max_invalid_tool_calls(self, max: NonZeroU32) -> Self;         // default 3
-    pub fn approval_wait(self, policy: WaitPolicy) -> Self;               // 24 h, decline
+    pub fn approval_wait(self, policy: WaitPolicy) -> Self;               // default 24 h, decline
     pub fn resume_version(self, version: ResumeVersion) -> Self;          // Latest
     /// invalid_input: invalid id, no model, two tools with one name, a `require_approval`
     /// or `tool_effect` name that is invalid or names no tool. (Zero limits
@@ -312,7 +312,8 @@ fn check_call(&self, call: &Call) -> CallDecision;
 RFC 0012 runs this method inside the tool call pipeline (parse, validate, the
 `ToolPolicy` chain, approval, before hooks, journal and run, after hooks; see "Run
 execution" below), right after the policy chain, whose decision becomes its input instead
-of `requires_approval` alone. A `Deny` is fed back like `Reject`, with code
+of `requires_approval` alone; unknown tools are then rejected earlier, at the parse
+step. A `Deny` is fed back like `Reject`, with code
 `policy_denied` (RFC 0010). `CallDecision` stays private.
 
 #### Tool approval (#19)
@@ -386,11 +387,12 @@ impl AgentBuilder {
    validation and policy chain like the model's: a schema failure is an `invalid_input`
    result the model sees, a `Deny` is a `policy_denied` result, and a policy that rewrites
    them sends the call back for approval, so a person approves what actually runs (RFC
-   0012, "Approval with edited arguments").
+   0012, "Approval with edited arguments"). Until the engine of Phase 4, an entry with
+   `arguments` is `unsupported` (never ignored) and leaves the run suspended.
 5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
    `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
-   most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). Until
-   Phase 4 they do not survive a restart (see below). A run id the
+   most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). Without
+   a durable `RunStore` they do not survive a restart (see below). A run id the
    agent already keeps suspended is `conflict` (never replaced). `Agent::discard_suspended`
    drops one; the server's cancel does not call it yet (it needs a runner hook, a follow-up),
    so a cancelled run's state stays until its TTL. Resuming takes the run out first:
@@ -437,9 +439,10 @@ in this crate uses them in Phase 4. What changes here:
   decides whether a worker with another version continues it (`Latest`, the default,
   emitting `RunEvent::AgentVersionChanged`) or leaves it (`Pinned`).
 
-Until Phase 4 the loop behaves as described in the rest of this RFC, and the builder
-methods above do not exist yet: they come with the engine that honours them, so no
-setting is ever accepted and ignored.
+Until Phase 4 the loop behaves as described in the rest of this RFC. Effects are declared
+from Phase 1 and acted on from Phase 4. The builder methods above do not exist yet, and an
+approval with edited `arguments` is `unsupported`: no setting or field is ever accepted
+and ignored.
 
 ### Memory
 
