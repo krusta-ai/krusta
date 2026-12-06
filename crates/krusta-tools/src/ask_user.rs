@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn input_parses_all_question_kinds() {
         let free: AskUserInput = serde_json::from_value(json!({"question": "Name?"})).unwrap();
-        assert!(free.options.is_empty());
+        assert_eq!(free.options, Vec::<AskUserOption>::new());
         assert_eq!(free.selection_mode, SelectionMode::SingleSelect);
 
         let multi: AskUserInput = serde_json::from_value(json!({
