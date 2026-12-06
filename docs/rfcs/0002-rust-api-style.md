@@ -5,7 +5,7 @@
 
 ## Summary
 
-Krusta takes its features from Mastra but its shape from Rust: it should read like a crate
+Krusta takes its shape from Rust: it should read like a crate
 from the Tokio, Axum and Serde authors. The [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)
 are the reference; this RFC lists the decisions specific to Krusta. Reviews check code
 against it, and `AGENTS.md` summarizes it for coding agents.
@@ -83,7 +83,7 @@ against it, and `AGENTS.md` summarizes it for coding agents.
 
 ## Alternatives considered
 
-- **Configuration objects (Mastra/TypeScript style)** like `Agent::new(AgentConfig { .. })`:
+- **Configuration objects (TypeScript style)** like `Agent::new(AgentConfig { .. })`:
   rejected in favour of builders, which allow defaults, validation and future fields
   without breaking changes.
 - **`anyhow::Error` in the public API**: rejected; callers could not branch on the kind of
