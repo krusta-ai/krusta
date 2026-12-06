@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
+    resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
-use krusta_core::principal::StoredOwner;
+use krusta_core::principal::{PrincipalKey, StoredOwner};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -22,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_store.sql"),
     include_str!("sql/0002_thread_owner.sql"),
     include_str!("sql/0003_queued_runs.sql"),
+    include_str!("sql/0004_tenant.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -29,18 +31,22 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A [`Store`](krusta_core::connector::Store) on `SQLite`.
 ///
+/// - Every key starts with the tenant (RFC 0011): the same id in two tenants names two
+///   records, and every query is bound to one tenant.
 /// - Messages are numbered per thread. `append_messages` runs in one write transaction,
 ///   so it writes all messages or none and concurrent appends never interleave.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
-///   `(run_id, seq)`, in a write transaction: of several writers racing on the same `seq`,
-///   exactly one wins and the others get `conflict`.
+///   `(tenant_id, run_id, seq)`, in a write transaction: of several writers racing on the
+///   same `seq`, exactly one wins and the others get `conflict`.
 /// - `transition_run` reads the stored run, compares its status with `from` and replaces
 ///   it inside one `BEGIN IMMEDIATE` transaction, which holds the database write lock
 ///   from the read to the commit: of several writers racing from the same status, exactly
 ///   one sees it and wins.
-/// - Queued-run records are JSON documents in their own table, keyed by run id and
-///   independent of the run row (a record may exist without its run and the other way
-///   round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
+/// - Queued-run records are JSON documents in their own table, keyed by tenant and run
+///   id, and independent of the run row (a record may exist without its run and the other
+///   way round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
+/// - Resources are JSON documents keyed by `(tenant_id, owner key, id)`, the owner key
+///   empty for a resource with no owner.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -234,6 +240,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         // Dropping the transaction rolls it back: nothing was written.
         return Ok(());
     }
+    // A fresh database (version 0) has no rows to move.
+    if (1..TENANT_VERSION).contains(&current) {
+        check_no_foreign_keys_into_krusta(&tx)?;
+    }
     // Migration `i` (from 0) brings the schema to version `i + 1`.
     for (_, sql) in (1_i64..)
         .zip(MIGRATIONS)
@@ -241,9 +251,79 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     {
         tx.execute_batch(sql).map_err(Error::backend)?;
     }
+    if current < TENANT_VERSION {
+        check_migrated_tenants(&tx)?;
+    }
     tx.pragma_update(None, "user_version", latest_version())
         .map_err(Error::backend)?;
     tx.commit().map_err(Error::backend)
+}
+
+/// The schema version that keys every table by tenant (`0004_tenant.sql`).
+const TENANT_VERSION: i64 = 4;
+
+/// Tables whose `tenant_id` the tenant migration computed from stored owners and contexts.
+const MIGRATED_TENANT_TABLES: [&str; 4] = [
+    "krusta_threads",
+    "krusta_runs",
+    "krusta_checkpoints",
+    "krusta_queued_runs",
+];
+
+/// Fails with `backend` when an application table has a foreign key into a `krusta_`
+/// table. The tenant migration drops and rebuilds those tables, which would delete
+/// application rows that cascade from them, or leave keys that no longer point at a
+/// unique column; the operator drops such keys first and opens the store again.
+fn check_no_foreign_keys_into_krusta(tx: &Transaction<'_>) -> Result<()> {
+    let found = tx
+        .query_row(
+            "SELECT m.name, f.\"table\" FROM sqlite_master AS m, \
+             pragma_foreign_key_list(m.name) AS f \
+             WHERE m.type = 'table' AND m.name NOT LIKE 'krusta\\_%' ESCAPE '\\' \
+               AND f.\"table\" LIKE 'krusta\\_%' ESCAPE '\\' LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(Error::backend)?;
+    match found {
+        None => Ok(()),
+        Some((table, target)) => Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "cannot migrate to tenants: table {table} has a foreign key into {target}, \
+                 which the migration rebuilds; drop the key and open the store again"
+            ),
+        )),
+    }
+}
+
+/// Checks every tenant id the tenant migration wrote. Earlier releases stored tenants as
+/// free-form strings; a row moved to a tenant that [`TenantId`] rejects could never be
+/// read, so the migration fails (and rolls back) instead, naming the table and value, for
+/// the operator to fix the stored owner and open the store again.
+fn check_migrated_tenants(tx: &Transaction<'_>) -> Result<()> {
+    for table in MIGRATED_TENANT_TABLES {
+        let mut stmt = tx
+            .prepare(&format!("SELECT DISTINCT tenant_id FROM {table}"))
+            .map_err(Error::backend)?;
+        let mut rows = stmt.query([]).map_err(Error::backend)?;
+        while let Some(row) = rows.next().map_err(Error::backend)? {
+            let tenant: String = get(row, 0)?;
+            if let Err(err) = TenantId::try_from(tenant.as_str()) {
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    format!(
+                        "cannot migrate {table} to tenants: `{tenant}`, recorded in an \
+                         earlier owner or context, is not a valid tenant id; fix it and open \
+                         the store again"
+                    ),
+                )
+                .with_source(err));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Schema version after applying every embedded migration.
@@ -317,16 +397,17 @@ fn stored_id<T: TryFrom<String, Error = Error>>(
     })
 }
 
-/// First page of `list_messages`: `?1` thread id, `?2` limit.
+/// First page of `list_messages`: `?1` tenant, `?2` thread id, `?3` limit.
 const FIRST_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
-     WHERE thread_id = ?1 ORDER BY position LIMIT ?2";
+     WHERE tenant_id = ?1 AND thread_id = ?2 ORDER BY position LIMIT ?3";
 
-/// Following pages of `list_messages`: `?1` thread id, `?2` last position, `?3` limit.
+/// Following pages of `list_messages`: `?1` tenant, `?2` thread id, `?3` last position,
+/// `?4` limit.
 const NEXT_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
-     WHERE thread_id = ?1 AND position > ?2 ORDER BY position LIMIT ?3";
+     WHERE tenant_id = ?1 AND thread_id = ?2 AND position > ?3 ORDER BY position LIMIT ?4";
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
-const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owner";
+const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owner, tenant_id";
 
 fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
     let metadata: Map<String, Value> = from_json(&get::<String>(row, 3)?, "thread metadata")?;
@@ -336,9 +417,7 @@ fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
         .and_then(|StoredOwner(owner)| owner);
     Ok(Thread {
         id: stored_id::<ThreadId>(row, 0, "thread id")?,
-        // No tenant column until the backend keys by tenant (RFC 0011); `create_thread`
-        // stores threads of `default` only.
-        tenant_id: TenantId::local(),
+        tenant_id: stored_id::<TenantId>(row, 6, "tenant id")?,
         resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
@@ -362,7 +441,6 @@ fn collect_rows<T>(
 #[async_trait]
 impl ThreadStore for SqliteStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
-        ensure_local_tenant(&thread.tenant_id, "SqliteStore")?;
         let metadata = to_json(&thread.metadata)?;
         let owner = thread.owner.as_ref().map(to_json).transpose()?;
         let thread = thread.clone();
@@ -370,11 +448,12 @@ impl ThreadStore for SqliteStore {
             let inserted = tx
                 .prepare_cached(
                     "INSERT INTO krusta_threads \
-                     (id, resource_id, title, metadata, created_at, owner) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING",
+                     (tenant_id, id, resource_id, title, metadata, created_at, owner) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (tenant_id, id) DO NOTHING",
                 )
                 .and_then(|mut stmt| {
                     stmt.execute(params![
+                        thread.tenant_id.as_str(),
                         thread.id.as_str(),
                         thread.resource_id.as_str(),
                         thread.title,
@@ -396,17 +475,17 @@ impl ThreadStore for SqliteStore {
     }
 
     async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
+        let tenant = tenant.clone();
         let id = id.clone();
         self.call(move |conn| {
             conn.prepare_cached(&format!(
-                "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
+                "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2"
             ))
             .and_then(|mut stmt| {
-                stmt.query_row([id.as_str()], |row| Ok(thread_from_row(row)))
-                    .optional()
+                stmt.query_row([tenant.as_str(), id.as_str()], |row| {
+                    Ok(thread_from_row(row))
+                })
+                .optional()
             })
             .map_err(Error::backend)?
             .transpose()
@@ -420,17 +499,12 @@ impl ThreadStore for SqliteStore {
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         let after = page
             .cursor
             .as_deref()
             .map(ThreadCursor::try_from)
             .transpose()?;
+        let tenant = tenant.clone();
         let resource = resource.clone();
         let limit = page.effective_limit();
         let fetch = page.limit_plus_one();
@@ -438,23 +512,26 @@ impl ThreadStore for SqliteStore {
             .call(move |conn| {
                 // Newest first, the id breaks ties (same order as `MemoryStore`). The first
                 // page and the following ones use separate statements, so the keyset bound
-                // is a plain condition the index on (resource_id, created_at DESC, id) serves.
+                // is a plain condition the index on
+                // (tenant_id, resource_id, created_at DESC, id) serves.
                 let mut stmt = match after {
                     None => conn.prepare_cached(&format!(
-                        "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE resource_id = ?1 \
-                         ORDER BY created_at DESC, id ASC LIMIT ?2"
+                        "SELECT {THREAD_COLUMNS} FROM krusta_threads \
+                         WHERE tenant_id = ?1 AND resource_id = ?2 \
+                         ORDER BY created_at DESC, id ASC LIMIT ?3"
                     )),
                     Some(_) => conn.prepare_cached(&format!(
                         "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                         WHERE resource_id = ?1 \
-                           AND (created_at < ?2 OR (created_at = ?2 AND id > ?3)) \
-                         ORDER BY created_at DESC, id ASC LIMIT ?4"
+                         WHERE tenant_id = ?1 AND resource_id = ?2 \
+                           AND (created_at < ?3 OR (created_at = ?3 AND id > ?4)) \
+                         ORDER BY created_at DESC, id ASC LIMIT ?5"
                     )),
                 }
                 .map_err(Error::backend)?;
                 let mut rows = match after {
-                    None => stmt.query(params![resource.as_str(), fetch]),
+                    None => stmt.query(params![tenant.as_str(), resource.as_str(), fetch]),
                     Some(ThreadCursor { created_at, id }) => stmt.query(params![
+                        tenant.as_str(),
                         resource.as_str(),
                         created_at.as_millis(),
                         id,
@@ -477,18 +554,21 @@ impl ThreadStore for SqliteStore {
     }
 
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
-        ensure_local_tenant(tenant, "SqliteStore")?;
+        let tenant = tenant.clone();
         let id = id.clone();
         self.write(move |tx| {
             // `ON DELETE CASCADE` removes the messages too; deleting them explicitly keeps
             // a database opened elsewhere without foreign keys clean as well.
             tx.execute(
-                "DELETE FROM krusta_messages WHERE thread_id = ?1",
-                [id.as_str()],
+                "DELETE FROM krusta_messages WHERE tenant_id = ?1 AND thread_id = ?2",
+                [tenant.as_str(), id.as_str()],
             )
             .map_err(Error::backend)?;
-            tx.execute("DELETE FROM krusta_threads WHERE id = ?1", [id.as_str()])
-                .map_err(Error::backend)?;
+            tx.execute(
+                "DELETE FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2",
+                [tenant.as_str(), id.as_str()],
+            )
+            .map_err(Error::backend)?;
             Ok(())
         })
         .await
@@ -500,13 +580,13 @@ impl ThreadStore for SqliteStore {
         thread: &ThreadId,
         messages: &[Message],
     ) -> Result<()> {
-        ensure_local_tenant(tenant, "SqliteStore")?;
         let bodies = messages.iter().map(to_json).collect::<Result<Vec<_>>>()?;
+        let tenant = tenant.clone();
         let thread = thread.clone();
         self.write(move |tx| {
             let exists = tx
-                .prepare_cached("SELECT 1 FROM krusta_threads WHERE id = ?1")
-                .and_then(|mut stmt| stmt.exists([thread.as_str()]))
+                .prepare_cached("SELECT 1 FROM krusta_threads WHERE tenant_id = ?1 AND id = ?2")
+                .and_then(|mut stmt| stmt.exists([tenant.as_str(), thread.as_str()]))
                 .map_err(Error::backend)?;
             if !exists {
                 return Err(Error::not_found("thread", &thread));
@@ -516,18 +596,21 @@ impl ThreadStore for SqliteStore {
             let next: i64 = tx
                 .prepare_cached(
                     "SELECT COALESCE(MAX(position) + 1, 0) FROM krusta_messages \
-                     WHERE thread_id = ?1",
+                     WHERE tenant_id = ?1 AND thread_id = ?2",
                 )
-                .and_then(|mut stmt| stmt.query_row([thread.as_str()], |row| row.get(0)))
+                .and_then(|mut stmt| {
+                    stmt.query_row([tenant.as_str(), thread.as_str()], |row| row.get(0))
+                })
                 .map_err(Error::backend)?;
             let mut insert = tx
                 .prepare_cached(
-                    "INSERT INTO krusta_messages (thread_id, position, body) VALUES (?1, ?2, ?3)",
+                    "INSERT INTO krusta_messages (tenant_id, thread_id, position, body) \
+                     VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(Error::backend)?;
             for (position, body) in (next..).zip(&bodies) {
                 insert
-                    .execute(params![thread.as_str(), position, body])
+                    .execute(params![tenant.as_str(), thread.as_str(), position, body])
                     .map_err(Error::backend)?;
             }
             Ok(())
@@ -541,17 +624,12 @@ impl ThreadStore for SqliteStore {
         thread: &ThreadId,
         page: &PageRequest,
     ) -> Result<Page<Message>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         let after = page
             .cursor
             .as_deref()
             .map(MessageCursor::try_from)
             .transpose()?;
+        let tenant = tenant.clone();
         let thread = thread.clone();
         let limit = page.effective_limit();
         let fetch = page.limit_plus_one();
@@ -559,16 +637,17 @@ impl ThreadStore for SqliteStore {
             .call(move |conn| {
                 // Separate statements for the first page and the following ones, so the
                 // bound is a plain `position > ?` that seeks the primary key
-                // (thread_id, position) instead of scanning the thread from its start.
+                // (tenant_id, thread_id, position) instead of scanning the thread from its
+                // start.
                 let mut stmt = match after {
                     None => conn.prepare_cached(FIRST_MESSAGES),
                     Some(_) => conn.prepare_cached(NEXT_MESSAGES),
                 }
                 .map_err(Error::backend)?;
                 let mut rows = match after {
-                    None => stmt.query(params![thread.as_str(), fetch]),
+                    None => stmt.query(params![tenant.as_str(), thread.as_str(), fetch]),
                     Some(MessageCursor(position)) => {
-                        stmt.query(params![thread.as_str(), position, fetch])
+                        stmt.query(params![tenant.as_str(), thread.as_str(), position, fetch])
                     }
                 }
                 .map_err(Error::backend)?;
@@ -590,20 +669,67 @@ impl ThreadStore for SqliteStore {
             .collect::<Result<_>>()?;
         Ok(Page { items, next_cursor })
     }
+
+    async fn put_resource(&self, resource: &Resource) -> Result<()> {
+        let owner_key = resource.owner_key()?;
+        let tenant = resource.tenant_id.clone();
+        let id = resource.id.clone();
+        let body = to_json(resource)?;
+        self.write(move |tx| {
+            tx.prepare_cached(
+                "INSERT INTO krusta_resources (tenant_id, owner_key, id, body) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (tenant_id, owner_key, id) DO UPDATE SET body = excluded.body",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![tenant.as_str(), owner_key, id.as_str(), body])
+            })
+            .map_err(Error::backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_resource(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&PrincipalKey>,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>> {
+        let tenant = tenant.clone();
+        let owner_key = resource_owner_key(owner).to_owned();
+        let id = id.clone();
+        let body = self
+            .call(move |conn| {
+                conn.prepare_cached(
+                    "SELECT body FROM krusta_resources \
+                     WHERE tenant_id = ?1 AND owner_key = ?2 AND id = ?3",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![tenant.as_str(), owner_key, id.as_str()], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                })
+                .map_err(Error::backend)
+            })
+            .await?;
+        body.map(|body| from_json(&body, "resource")).transpose()
+    }
 }
 
 #[async_trait]
 impl RunStore for SqliteStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        ensure_local_tenant(&run.tenant_id, "SqliteStore")?;
+        let tenant = run.tenant_id.clone();
         let id = run.id.clone();
         let body = to_json(run)?;
         self.write(move |tx| {
             tx.prepare_cached(
-                "INSERT INTO krusta_runs (id, body) VALUES (?1, ?2) \
-                 ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+                "INSERT INTO krusta_runs (tenant_id, id, body) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (tenant_id, id) DO UPDATE SET body = excluded.body",
             )
-            .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
+            .and_then(|mut stmt| stmt.execute(params![tenant.as_str(), id.as_str(), body]))
             .map_err(Error::backend)?;
             Ok(())
         })
@@ -611,16 +737,16 @@ impl RunStore for SqliteStore {
     }
 
     async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
+        let tenant = tenant.clone();
         let id = id.clone();
         let body = self
             .call(move |conn| {
-                conn.prepare_cached("SELECT body FROM krusta_runs WHERE id = ?1")
+                conn.prepare_cached("SELECT body FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2")
                     .and_then(|mut stmt| {
-                        stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
-                            .optional()
+                        stmt.query_row([tenant.as_str(), id.as_str()], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()
                     })
                     .map_err(Error::backend)
             })
@@ -629,12 +755,12 @@ impl RunStore for SqliteStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        ensure_local_tenant(tenant, "SqliteStore")?;
         let seq = i64::try_from(checkpoint.seq).map_err(|err| {
             Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
                 .with_source(err)
         })?;
         let state = to_json(&checkpoint.state)?;
+        let tenant = tenant.clone();
         let run_id = checkpoint.run_id.clone();
         let created_at = checkpoint.created_at.as_millis();
         self.write(move |tx| {
@@ -642,13 +768,21 @@ impl RunStore for SqliteStore {
             // writers, and the primary key backs the check up (`DO NOTHING`).
             let inserted = tx
                 .prepare_cached(
-                    "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
-                     SELECT ?1, ?2, ?3, ?4 \
-                     WHERE ?2 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
-                                 WHERE run_id = ?1) \
-                     ON CONFLICT (run_id, seq) DO NOTHING",
+                    "INSERT INTO krusta_checkpoints (tenant_id, run_id, seq, state, created_at) \
+                     SELECT ?1, ?2, ?3, ?4, ?5 \
+                     WHERE ?3 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
+                                 WHERE tenant_id = ?1 AND run_id = ?2) \
+                     ON CONFLICT (tenant_id, run_id, seq) DO NOTHING",
                 )
-                .and_then(|mut stmt| stmt.execute(params![run_id.as_str(), seq, state, created_at]))
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        tenant.as_str(),
+                        run_id.as_str(),
+                        seq,
+                        state,
+                        created_at
+                    ])
+                })
                 .map_err(Error::backend)?;
             if inserted == 0 {
                 return Err(Error::conflict(format!(
@@ -665,18 +799,16 @@ impl RunStore for SqliteStore {
         tenant: &TenantId,
         run: &RunId,
     ) -> Result<Option<Checkpoint>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
+        let tenant = tenant.clone();
         let run_id = run.clone();
         let row = self
             .call(move |conn| {
                 conn.prepare_cached(
-                    "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = ?1 \
-                     ORDER BY seq DESC LIMIT 1",
+                    "SELECT seq, state, created_at FROM krusta_checkpoints \
+                     WHERE tenant_id = ?1 AND run_id = ?2 ORDER BY seq DESC LIMIT 1",
                 )
                 .and_then(|mut stmt| {
-                    stmt.query_row([run_id.as_str()], |row| {
+                    stmt.query_row([tenant.as_str(), run_id.as_str()], |row| {
                         Ok((
                             row.get::<_, i64>(0)?,
                             row.get::<_, String>(1)?,
@@ -716,17 +848,19 @@ impl RunStore for SqliteStore {
             )));
         }
         ensure_same_tenant(tenant, &to.tenant_id)?;
-        ensure_local_tenant(tenant, "SqliteStore")?;
+        let tenant = tenant.clone();
         let id = id.clone();
         let body = to_json(to)?;
         self.write(move |tx| {
             // The immediate transaction holds the write lock from this read to the commit,
             // so no other writer can change the run in between.
             let stored = tx
-                .prepare_cached("SELECT body FROM krusta_runs WHERE id = ?1")
+                .prepare_cached("SELECT body FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2")
                 .and_then(|mut stmt| {
-                    stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
-                        .optional()
+                    stmt.query_row([tenant.as_str(), id.as_str()], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
                 })
                 .map_err(Error::backend)?;
             let Some(stored) = stored else {
@@ -737,8 +871,8 @@ impl RunStore for SqliteStore {
             if current.status() != from {
                 return Ok(false);
             }
-            tx.prepare_cached("UPDATE krusta_runs SET body = ?2 WHERE id = ?1")
-                .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
+            tx.prepare_cached("UPDATE krusta_runs SET body = ?3 WHERE tenant_id = ?1 AND id = ?2")
+                .and_then(|mut stmt| stmt.execute(params![tenant.as_str(), id.as_str(), body]))
                 .map_err(Error::backend)?;
             Ok(true)
         })
@@ -752,15 +886,15 @@ impl RunStore for SqliteStore {
         queued: &QueuedRun,
     ) -> Result<()> {
         ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
-        ensure_local_tenant(tenant, "SqliteStore")?;
+        let tenant = tenant.clone();
         let id = id.clone();
         let body = to_json(queued)?;
         self.write(move |tx| {
             tx.prepare_cached(
-                "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, ?2) \
-                 ON CONFLICT (run_id) DO UPDATE SET body = excluded.body",
+                "INSERT INTO krusta_queued_runs (tenant_id, run_id, body) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (tenant_id, run_id) DO UPDATE SET body = excluded.body",
             )
-            .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
+            .and_then(|mut stmt| stmt.execute(params![tenant.as_str(), id.as_str(), body]))
             .map_err(Error::backend)?;
             Ok(())
         })
@@ -768,30 +902,32 @@ impl RunStore for SqliteStore {
     }
 
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
+        let tenant = tenant.clone();
         let id = id.clone();
         let body = self
             .call(move |conn| {
-                conn.prepare_cached("SELECT body FROM krusta_queued_runs WHERE run_id = ?1")
-                    .and_then(|mut stmt| {
-                        stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
-                            .optional()
+                conn.prepare_cached(
+                    "SELECT body FROM krusta_queued_runs WHERE tenant_id = ?1 AND run_id = ?2",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row([tenant.as_str(), id.as_str()], |row| {
+                        row.get::<_, String>(0)
                     })
-                    .map_err(Error::backend)
+                    .optional()
+                })
+                .map_err(Error::backend)
             })
             .await?;
         body.map(|body| from_json(&body, "queued run")).transpose()
     }
 
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
-        ensure_local_tenant(tenant, "SqliteStore")?;
+        let tenant = tenant.clone();
         let id = id.clone();
         self.write(move |tx| {
             tx.execute(
-                "DELETE FROM krusta_queued_runs WHERE run_id = ?1",
-                [id.as_str()],
+                "DELETE FROM krusta_queued_runs WHERE tenant_id = ?1 AND run_id = ?2",
+                [tenant.as_str(), id.as_str()],
             )
             .map_err(Error::backend)?;
             Ok(())
@@ -913,7 +1049,8 @@ mod tests {
             .call(|conn| {
                 conn.execute_batch(
                     "UPDATE krusta_runs SET body = 'not json'; \
-                     INSERT INTO krusta_queued_runs (run_id, body) VALUES ('x', '{');",
+                     INSERT INTO krusta_queued_runs (tenant_id, run_id, body) \
+                     VALUES ('default', 'x', '{');",
                 )
                 .map_err(Error::backend)
             })
@@ -935,67 +1072,283 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
     }
 
-    /// Owners and queued contexts stored by earlier releases: a user alone still reads,
-    /// one that names a tenant is a `backend` error until the tenant migration.
+    /// An empty database at schema `version`, as that release of `SqliteStore` made it.
+    fn database_at(version: usize) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &super::MIGRATIONS[..version] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", i64::try_from(version).unwrap())
+            .unwrap();
+        conn
+    }
+
+    /// A database at schema version 3 (before tenants) holding records of earlier
+    /// releases, as `SqliteStore` would have left them, and one corrupt record of each.
+    fn database_before_tenants() -> rusqlite::Connection {
+        let conn = database_at(3);
+        let run = |id: &str, owner: &str| {
+            let mut body =
+                serde_json::to_value(Run::for_agent(AgentId::try_from("a").unwrap())).unwrap();
+            body["id"] = id.into();
+            body.as_object_mut().unwrap().remove("tenant_id");
+            body["owner"] = serde_json::from_str(owner).unwrap();
+            body.to_string()
+        };
+        conn.execute_batch(
+            r#"
+            INSERT INTO krusta_threads (id, resource_id, metadata, created_at, owner) VALUES
+                ('t_acme', 'r', '{}', 1, '{"user_id": "ana", "tenant_id": "acme"}'),
+                ('t_tenant', 'r', '{}', 2, '{"tenant_id": "globex"}'),
+                ('t_user', 'r', '{}', 3, '{"user_id": "bia"}'),
+                ('t_new', 'r', '{}', 4, '{"type": "user", "user_id": "caio"}'),
+                ('t_none', 'r', '{}', 5, NULL),
+                ('t_bad', 'r', '{}', 6, 'not json'),
+                ('t_string', 'r', '{}', 7, '"ana"');
+            INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) VALUES
+                ('run_acme', 0, '{}', 1), ('run_gone', 0, '{}', 1);
+            INSERT INTO krusta_queued_runs (run_id, body) VALUES
+                ('q_acme', '{"request": {"messages": []},
+                             "context": {"user_id": "ana", "tenant_id": "acme"}}'),
+                ('q_user', '{"request": {"messages": []}, "context": {"user_id": "bia"}}'),
+                ('q_bad', 'not json');
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO krusta_messages (thread_id, position, body) VALUES ('t_acme', 0, ?1)",
+            [serde_json::to_string(&krusta_core::message::Message::user("oi")).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO krusta_runs (id, body) \
+             VALUES ('run_acme', ?1), ('run_user', ?2), ('run_bad', 'not json')",
+            [
+                run("run_acme", r#"{"user_id": "ana", "tenant_id": "acme"}"#),
+                run("run_user", r#"{"user_id": "bia"}"#),
+            ],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// The tenant migration moves every record of an earlier release to the tenant its
+    /// owner or context names, or `default`, and rewrites earlier owners and contexts so
+    /// they read back.
     #[tokio::test]
-    async fn earlier_owners_and_contexts_read_or_fail_as_backend() {
-        let store = SqliteStore::in_memory().unwrap();
-        let thread = Thread::new(ResourceId::try_from("r1").unwrap());
-        store.create_thread(&thread).await.unwrap();
-        let set_owner = |owner: &'static str| {
-            store.call(move |conn| {
-                conn.execute("UPDATE krusta_threads SET owner = ?1", [owner])
-                    .map_err(Error::backend)
-            })
-        };
+    async fn the_tenant_migration_moves_records_to_their_owners_tenant() {
+        use krusta_core::id::{ThreadId, UserId};
+        use krusta_core::page::PageRequest;
+        use krusta_core::principal::Principal;
 
-        set_owner(r#"{"user_id": "ana"}"#).await.unwrap();
+        let mut conn = database_before_tenants();
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let tenant = |id: &str| TenantId::try_from(id).unwrap();
+        let user = |id: &str| Principal::User {
+            user_id: UserId::try_from(id).unwrap(),
+        };
+        let thread = |id: &str| ThreadId::try_from(id).unwrap();
+        let run_id = |id: &str| RunId::try_from(id).unwrap();
+        let local = TenantId::local();
+
         let read = store
-            .get_thread(&TenantId::local(), &thread.id)
+            .get_thread(&tenant("acme"), &thread("t_acme"))
             .await
             .unwrap()
-            .unwrap();
-        let ana = krusta_core::principal::Principal::User {
-            user_id: krusta_core::id::UserId::from_static("ana"),
-        };
-        assert_eq!(read.owner, Some(ana));
-        let read_owner = read.owner;
-
-        set_owner(r#"{"user_id": "ana", "tenant_id": "acme"}"#)
+            .expect("moved to acme");
+        assert_eq!(
+            (read.tenant_id, read.owner),
+            (tenant("acme"), Some(user("ana")))
+        );
+        assert_eq!(
+            store.get_thread(&local, &thread("t_acme")).await.unwrap(),
+            None
+        );
+        let messages = store
+            .list_messages(&tenant("acme"), &thread("t_acme"), &PageRequest::first(10))
             .await
             .unwrap();
+        assert_eq!(messages.items.len(), 1);
+        let read = store
+            .get_thread(&tenant("globex"), &thread("t_tenant"))
+            .await
+            .unwrap()
+            .expect("moved to globex");
+        assert_eq!(read.owner, None);
+        for (id, owner) in [
+            ("t_user", Some(user("bia"))),
+            ("t_new", Some(user("caio"))),
+            ("t_none", None),
+        ] {
+            let read = store.get_thread(&local, &thread(id)).await.unwrap();
+            assert_eq!(read.expect(id).owner, owner, "{id}");
+        }
+
+        let read = store
+            .get_run(&tenant("acme"), &run_id("run_acme"))
+            .await
+            .unwrap()
+            .expect("run moved to acme");
+        assert_eq!(
+            (read.tenant_id, read.owner),
+            (tenant("acme"), Some(user("ana")))
+        );
+        assert_eq!(
+            store.get_run(&local, &run_id("run_acme")).await.unwrap(),
+            None
+        );
+        let read = store.get_run(&local, &run_id("run_user")).await.unwrap();
+        assert_eq!(read.expect("run_user").owner, Some(user("bia")));
+        let checkpoint = store
+            .latest_checkpoint(&tenant("acme"), &run_id("run_acme"))
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.map(|c| c.seq), Some(0));
+        let checkpoint = store
+            .latest_checkpoint(&local, &run_id("run_gone"))
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.map(|c| c.seq), Some(0));
+    }
+
+    /// The tenant migration moves a queued run of an earlier release to the tenant its
+    /// context names, and gives it a `caller` that reads back.
+    #[tokio::test]
+    async fn the_tenant_migration_moves_queued_runs_to_their_contexts_tenant() {
+        let mut conn = database_before_tenants();
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let tenant = |id: &str| TenantId::try_from(id).unwrap();
+        let user = |id: &str| krusta_core::principal::Principal::User {
+            user_id: krusta_core::id::UserId::try_from(id).unwrap(),
+        };
+        let run_id = |id: &str| RunId::try_from(id).unwrap();
+        let local = TenantId::local();
+        let queued = store
+            .get_queued_run(&tenant("acme"), &run_id("q_acme"))
+            .await
+            .unwrap()
+            .expect("queued run moved to acme");
+        assert_eq!(queued.context.caller.scope.tenant_id, tenant("acme"));
+        assert_eq!(queued.context.caller.principal, Some(user("ana")));
+        let queued = store
+            .get_queued_run(&local, &run_id("q_user"))
+            .await
+            .unwrap()
+            .expect("q_user");
+        assert_eq!(queued.context.caller.principal, Some(user("bia")));
+    }
+
+    /// Corrupt records keep failing their own reads after the tenant migration, as
+    /// before it, and the rebuilt tables keep their foreign keys.
+    #[tokio::test]
+    async fn the_tenant_migration_keeps_corrupt_records_and_foreign_keys() {
+        let mut conn = database_before_tenants();
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let local = TenantId::local();
+        let thread = |id: &str| krusta_core::id::ThreadId::try_from(id).unwrap();
+        let run_id = |id: &str| RunId::try_from(id).unwrap();
         let err = store
-            .get_thread(&TenantId::local(), &thread.id)
+            .get_thread(&local, &thread("t_bad"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        let err = store.get_run(&local, &run_id("run_bad")).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        // Valid JSON that is not an owner object is not an earlier owner either.
+        let err = store
+            .get_thread(&local, &thread("t_string"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        let err = store
+            .get_queued_run(&local, &run_id("q_bad"))
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
 
-        let set_context = |context: &'static str| {
-            let body = format!(r#"{{"request": {{"messages": []}}, "context": {context}}}"#);
-            store.call(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO krusta_queued_runs (run_id, body) VALUES ('q', ?1)",
-                    [body],
-                )
-                .map_err(Error::backend)
+        let violations = store
+            .call(|conn| {
+                let mut stmt = conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .map_err(Error::backend)?;
+                let mut rows = stmt.query([]).map_err(Error::backend)?;
+                Ok(rows.next().map_err(Error::backend)?.is_some())
             })
-        };
-        let queued = RunId::try_from("q").unwrap();
-        set_context(r#"{"user_id": "ana"}"#).await.unwrap();
-        let read = store
-            .get_queued_run(&TenantId::local(), &queued)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(read.context.caller.owner(), read_owner);
-        set_context(r#"{"user_id": "ana", "tenant_id": "acme"}"#)
             .await
             .unwrap();
-        let err = store
-            .get_queued_run(&TenantId::local(), &queued)
-            .await
-            .unwrap_err();
+        assert!(!violations, "foreign keys hold after the migration");
+    }
+
+    /// An earlier owner whose tenant `TenantId` rejects fails the migration, which rolls
+    /// back: the database stays at version 3, nothing moved out of reach.
+    #[test]
+    fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
+        let mut conn = database_before_tenants();
+        conn.execute(
+            "UPDATE krusta_threads SET owner = ?1 WHERE id = 't_user'",
+            [r#"{"user_id": "bia", "tenant_id": "a@b.com"}"#],
+        )
+        .unwrap();
+        let err = super::configure(&mut conn).unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(err.message().contains("a@b.com"), "{}", err.message());
+        assert!(std::error::Error::source(&err).is_some());
+        assert_eq!(super::user_version(&conn).unwrap(), 3);
+    }
+
+    #[test]
+    fn the_tenant_version_names_the_tenant_migration() {
+        let index = usize::try_from(super::TENANT_VERSION - 1).unwrap();
+        assert_eq!(
+            super::MIGRATIONS[index],
+            include_str!("sql/0004_tenant.sql")
+        );
+    }
+
+    /// An application table with a foreign key into a `krusta_` table stops the tenant
+    /// migration before it drops anything, so no application row is deleted.
+    #[test]
+    fn a_foreign_key_into_krusta_tables_stops_the_tenant_migration() {
+        let mut conn = database_before_tenants();
+        conn.execute_batch(
+            "CREATE TABLE app_notes (thread_id TEXT REFERENCES krusta_threads (id) \
+             ON DELETE CASCADE); INSERT INTO app_notes VALUES ('t_user');",
+        )
+        .unwrap();
+        let err = super::configure(&mut conn).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(err.message().contains("app_notes"), "{}", err.message());
+        assert_eq!(super::user_version(&conn).unwrap(), 3);
+        let notes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM app_notes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(notes, 1);
+    }
+
+    /// A database at schema version 2 (before queued runs) gets every later table on open.
+    #[tokio::test]
+    async fn a_version_2_database_is_upgraded() {
+        use krusta_core::connector::QueuedRun;
+        use krusta_core::runner::RequestContext;
+
+        let mut conn = database_at(2);
+        super::configure(&mut conn).unwrap();
+        let store = SqliteStore::from_connection(conn);
+        let id = RunId::generate();
+        let queued = QueuedRun::new(
+            serde_json::from_str(r#"{"messages": []}"#).unwrap(),
+            RequestContext::default(),
+        );
+        store
+            .put_queued_run(&TenantId::local(), &id, &queued)
+            .await
+            .unwrap();
+        let read = store.get_queued_run(&TenantId::local(), &id).await.unwrap();
+        assert_eq!(read, Some(queued));
     }
 
     /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.
@@ -1015,14 +1368,14 @@ mod tests {
     fn list_messages_seeks_the_primary_key_index() {
         let store = SqliteStore::in_memory().unwrap();
         assert_eq!(
-            query_plan(&store, FIRST_MESSAGES, params!["thr_1", 51]),
-            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (thread_id=?)"
+            query_plan(&store, FIRST_MESSAGES, params!["default", "thr_1", 51]),
+            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (tenant_id=? AND thread_id=?)"
         );
         // The bound on `position` is part of the index seek, not a filter on a scan of
         // the whole thread.
         assert_eq!(
-            query_plan(&store, NEXT_MESSAGES, params!["thr_1", 10, 51]),
-            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (thread_id=? AND position>?)"
+            query_plan(&store, NEXT_MESSAGES, params!["default", "thr_1", 10, 51]),
+            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (tenant_id=? AND thread_id=? AND position>?)"
         );
     }
 }

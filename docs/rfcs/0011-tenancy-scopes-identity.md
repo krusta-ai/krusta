@@ -242,9 +242,10 @@ values only there.
 because v1 is unpublished. `owner` always records `principal.subject()`: a record that an
 agent creates belongs to the user or service account the agent acted for. The full
 `on_behalf_of` chain is kept in traces and audit events. Stored `Owner` values convert
-as: `{user_id}` becomes `User` (an id that fails `UserId` is a migration error the
-operator sees, never silently dropped); `{tenant_id}` alone becomes `owner: None` in that
-tenant; `{user_id, tenant_id}` becomes `User` in that tenant. Until a backend's migration
+as: `{user_id}` becomes `User` (an id that fails `UserId` is never silently dropped: the
+record keeps it, and reading it fails with `backend`, which the operator sees);
+`{tenant_id}` alone becomes `owner: None` in that tenant; `{user_id, tenant_id}` becomes
+`User` in that tenant. Until a backend's migration
 has moved its rows (order of work, step 4), `{user_id}` reads as `User` as it is, and an
 owner or a stored `RequestContext` that names a tenant fails with `backend`, so nothing
 lands silently in `default`. A backend without a tenant column yet answers
@@ -641,7 +642,10 @@ Order of PRs, each small and with a test that fails without it:
    4); `TenantCache` and `TenantQueue` add the `Cache`/`Queue` prefixes (`tenant/name`;
    `/` is not allowed in a tenant id).
 4. One PR per backend (SQLite, Postgres and pgvector, Redis, Cloudflare D1, Vectorize
-   and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their owner, or `default`.
+   and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their
+   owner, or `default`; messages and checkpoints follow their thread and run, a queued
+   run follows its stored context, and earlier owners and contexts are rewritten in the
+   current shape (`Principal`, `caller`), so they read back.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
    resources, per-tenant limits.
 6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
