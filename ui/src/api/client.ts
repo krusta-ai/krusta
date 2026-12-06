@@ -119,14 +119,18 @@ export async function cancelRun(runId: string): Promise<void> {
   await send(`/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST", headers: headers() });
 }
 
+/** Response header that carries the run id before any event arrives. */
+const RUN_ID_HEADER = "Krusta-Run-Id";
+
 /**
- * `POST /v1/agents/{agent_id}/runs` with `Accept: text/event-stream`. Calls `onEvent` for
- * every event until the stream ends or `signal` aborts.
+ * `POST /v1/agents/{agent_id}/runs` with `Accept: text/event-stream`. Calls `onRunId` once
+ * the response headers arrive, then `onEvent` for every event until the stream ends or
+ * `signal` aborts. Closing the stream does not stop the run: use `cancelRun`.
  */
 export async function streamRun(
   agentId: string,
   request: CreateRunRequest,
-  onEvent: (event: StreamEvent) => void,
+  handlers: { onRunId: (runId: string) => void; onEvent: (event: StreamEvent) => void },
   signal: AbortSignal,
 ): Promise<void> {
   const response = await send(`/v1/agents/${encodeURIComponent(agentId)}/runs`, {
@@ -135,6 +139,8 @@ export async function streamRun(
     body: JSON.stringify(request),
     signal,
   });
+  const runId = response.headers.get(RUN_ID_HEADER);
+  if (runId) handlers.onRunId(runId);
   if (!response.body) throw new ApiError(response.status, undefined, "The server sent no stream.");
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   const parser = new SseParser();
@@ -143,7 +149,7 @@ export async function streamRun(
     if (done) break;
     for (const message of parser.push(value)) {
       const event = parseEnvelope(message.data);
-      if (event) onEvent(event);
+      if (event) handlers.onEvent(event);
     }
   }
 }

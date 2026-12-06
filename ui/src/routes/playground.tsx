@@ -51,8 +51,13 @@ function Chat({ agentId }: { agentId: string }) {
       await streamRun(
         agentId,
         { messages: [{ role: "user", content: [{ type: "text", text }] }], thread_id: threadId, resource_id: "studio" },
-        (event) => {
-          updateLast((turn) => applyEvent(turn, event));
+        {
+          onRunId: (runId) => {
+            updateLast((turn) => ({ ...turn, run_id: runId }));
+          },
+          onEvent: (event) => {
+            updateLast((turn) => applyEvent(turn, event));
+          },
         },
         controller.signal,
       );
@@ -85,9 +90,12 @@ function Chat({ agentId }: { agentId: string }) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
   };
 
+  // The run outlives the connection, so Stop cancels it on the server; it waits until the
+  // run id arrives (response header, before any event).
+  const lastTurn = turns.at(-1);
+  const runningId = lastTurn?.role === "assistant" ? lastTurn.run_id : undefined;
   const stop = () => {
-    const last = turns.at(-1);
-    if (last?.role === "assistant" && last.run_id) void cancelRun(last.run_id).catch(() => undefined);
+    if (runningId) void cancelRun(runningId).catch(() => undefined);
     abort?.abort();
   };
 
@@ -147,7 +155,7 @@ function Chat({ agentId }: { agentId: string }) {
           onKeyDown={onKeyDown}
         />
         {busy ? (
-          <button type="button" className="button" onClick={stop}>
+          <button type="button" className="button" onClick={stop} disabled={runningId === undefined}>
             Stop
           </button>
         ) : (
