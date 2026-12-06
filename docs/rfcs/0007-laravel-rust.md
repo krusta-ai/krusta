@@ -49,8 +49,8 @@ app ──► krusta-laravel ──► krusta-server ──► krusta-core
 
 `krusta-laravel` lives in `crates/krusta-laravel`, behind the `laravel` feature of the
 `krusta` facade (AGENTS.md rule 21). It has its own `rust-version = "1.99"`, like
-`krusta-model-rig` has its own MSRV; the workspace MSRV job (1.89) does not build it, the
-stable quality job does.
+`krusta-model-rig` has its own MSRV. The MSRV job (`cargo xtask msrv`) builds it, and the
+`laravel` feature of `krusta`, with 1.99; the stable quality job builds it too.
 
 | Feature | Default | Adds |
 |---|---|---|
