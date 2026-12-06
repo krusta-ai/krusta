@@ -1,0 +1,28 @@
+[package]
+name = "krusta-client"
+description = "Rust client of the Krusta HTTP API v1, with resumable SSE run streams."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "agents", "llm", "client", "sse"]
+categories = ["api-bindings", "asynchronous", "web-programming::http-client"]
+
+[dependencies]
+krusta-core = { workspace = true, default-features = false }
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+krusta-server.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

@@ -96,6 +96,11 @@ pub use krusta_model_rig as models;
 #[cfg(feature = "server")]
 pub use krusta_server as server;
 
+/// Rust client of the HTTP API v1 (`krusta-client`), with SSE run streams that resume
+/// after a dropped connection. Feature `client`.
+#[cfg(feature = "client")]
+pub use krusta_client as client;
+
 /// `PostgreSQL` backends: `Store`, `VectorStore` (pgvector) and `Queue`. Feature `postgres`.
 #[cfg(feature = "postgres")]
 pub use krusta_postgres as postgres;
