@@ -10,8 +10,13 @@
 //! suspends and an [`Approver`] sees the code and approves or declines it. [`run_task`]
 //! asks the approver and resumes the run until it completes, then destroys the run's
 //! sandbox, even when the run fails: sandboxes cost money until they are destroyed.
+//!
+//! The run's sandbox stays alive while the approver waits, so the terminal approver of
+//! `src/main.rs` gives up after [`ANSWER_TIME_LIMIT`] (5 minutes): [`decide_from_answer`]
+//! then declines the calls.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use krusta::agent::{AgentOutput, StopReason};
 use krusta::connector::SandboxProvider;
@@ -60,6 +65,46 @@ pub fn coder(model: Arc<dyn ModelProvider>, workspace: &Workspace) -> Result<Age
 pub trait Approver: Send + Sync {
     /// The decision for every call in `request`. An error fails the run.
     async fn decide(&self, request: &ToolApprovalRequest) -> Result<ToolApprovalResponse>;
+}
+
+/// How long a person gets to answer an approval prompt: 5 minutes. Past it,
+/// [`decide_from_answer`] declines the calls, so the run and its sandbox do not wait
+/// forever.
+pub const ANSWER_TIME_LIMIT: Duration = Duration::from_mins(5);
+
+/// The decision for a person's `answer` to `Run it? [y/N]`: `y` (in any case, around
+/// whitespace) approves every call, anything else declines them all. When `answer` does
+/// not arrive within `limit`, every call is declined, with a reason that says so.
+///
+/// Fails with the error of `answer`.
+///
+/// ```
+/// use std::time::Duration;
+/// use krusta_example_daytona_sandbox::decide_from_answer;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> krusta::Result<()> {
+/// let yes = decide_from_answer(async { Ok("y\n".to_owned()) }, Duration::from_secs(1)).await?;
+/// assert!(yes.approved);
+/// let silent = decide_from_answer(std::future::pending(), Duration::from_millis(10)).await?;
+/// assert!(!silent.approved);
+/// # Ok(())
+/// # }
+/// ```
+pub async fn decide_from_answer(
+    answer: impl Future<Output = Result<String>>,
+    limit: Duration,
+) -> Result<ToolApprovalResponse> {
+    let Ok(answer) = tokio::time::timeout(limit, answer).await else {
+        return Ok(ToolApprovalResponse::decline_all(Some(format!(
+            "the user gave no answer within {limit:?}"
+        ))));
+    };
+    Ok(if answer?.trim().eq_ignore_ascii_case("y") {
+        ToolApprovalResponse::approve_all()
+    } else {
+        ToolApprovalResponse::decline_all(Some("the user declined to run this code".into()))
+    })
 }
 
 /// Runs `task`, asks `approver` whenever the run suspends for approval and resumes it,

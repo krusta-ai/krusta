@@ -13,7 +13,9 @@ Needs `DAYTONA_API_KEY`; `DAYTONA_API_URL` and `DAYTONA_TARGET` are optional. Wi
 `KRUSTA_MODEL=echo` the model never calls a tool, so no sandbox is created.
 
 Before the model's code runs, the example prints it and asks `Run it? [y/N]`. Anything but
-`y` declines the call: the code does not run, and the model is told why.
+`y` declines the call: the code does not run, and the model is told why. No answer within
+5 minutes (`ANSWER_TIME_LIMIT`) declines it too: the run's sandbox stays alive, and costs
+money, while the prompt waits.
 
 ## What it shows
 

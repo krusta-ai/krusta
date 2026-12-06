@@ -17,7 +17,7 @@ use krusta::sandbox::{Lifecycle, Workspace};
 use krusta::serde_json::{Value, json};
 use krusta::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_example_common::{Scripted, tool_results};
-use krusta_example_daytona_sandbox::{Approver, coder, run_task, workspace};
+use krusta_example_daytona_sandbox::{Approver, coder, decide_from_answer, run_task, workspace};
 
 /// Creates [`Local`] sandboxes and counts how many were created and are alive.
 #[derive(Default)]
@@ -405,4 +405,25 @@ async fn a_model_that_keeps_asking_stops_at_max_steps() {
 fn the_example_workspace_creates_one_sandbox_per_run() {
     let workspace = workspace(Arc::new(LocalProvider::default())).unwrap();
     assert_eq!(workspace.lifecycle(), Lifecycle::PerRun);
+}
+
+#[tokio::test]
+async fn an_unanswered_prompt_declines_the_calls_after_the_time_limit() {
+    let limit = Duration::from_millis(50);
+    let silent = tokio::time::timeout(
+        Duration::from_secs(5),
+        decide_from_answer(std::future::pending(), limit),
+    )
+    .await
+    .expect("the approver waited past its time limit")
+    .unwrap();
+    assert!(!silent.approved);
+    assert!(silent.reason.unwrap().contains("no answer"));
+
+    let yes = decide_from_answer(async { Ok(" Y\n".to_owned()) }, limit).await;
+    assert!(yes.unwrap().approved);
+    let no = decide_from_answer(async { Ok("n\n".to_owned()) }, limit).await;
+    assert!(!no.unwrap().approved);
+    let failed = decide_from_answer(async { Err(Error::cancelled("stdin closed")) }, limit).await;
+    assert_eq!(failed.unwrap_err().code(), ErrorCode::Cancelled);
 }
