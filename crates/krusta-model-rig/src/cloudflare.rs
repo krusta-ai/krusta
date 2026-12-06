@@ -461,15 +461,6 @@ fn connect(
     config.connect(http)
 }
 
-fn check_dimensions(dimensions: usize) -> Result<()> {
-    if dimensions == 0 {
-        return Err(Error::invalid_input(
-            "an embedding model has at least one dimension",
-        ));
-    }
-    Ok(())
-}
-
 /// Cloudflare's AI REST API (Workers AI's OpenAI-compatible endpoints): Workers AI models and,
 /// through AI Gateway, third-party models. See the [module docs](self).
 #[derive(Clone)]
@@ -528,9 +519,8 @@ impl WorkersAi {
     /// [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) when `model` is not a
     /// valid id or `dimensions` is zero.
     pub fn embedding(&self, model: &str, dimensions: usize) -> Result<RigEmbedding> {
-        let (model, info) =
-            self.embedding_model(model, dimensions, transport::http_client(self.limits)?)?;
-        Ok(RigEmbedding::new(model, info, dimensions))
+        let (model, info) = self.embedding_model(model, transport::http_client(self.limits)?)?;
+        RigEmbedding::new(model, info, dimensions)
     }
 
     fn chat_model(
@@ -546,10 +536,8 @@ impl WorkersAi {
     fn embedding_model(
         &self,
         model: &str,
-        dimensions: usize,
         http: impl HttpClientExt + 'static,
     ) -> Result<(DynModel<Embedding>, ModelInfo)> {
-        check_dimensions(dimensions)?;
         let info = ModelRef::parse(model)?.info();
         let client = connect(self.config.clone(), &self.headers, http);
         // No width in the request: Workers AI models have a fixed width and the
@@ -1016,7 +1004,7 @@ mod tests {
             .build()
             .unwrap();
         let (model, info) = workers
-            .embedding_model("@cf/baai/bge-base-en-v1.5", 3, http.clone())
+            .embedding_model("@cf/baai/bge-base-en-v1.5", http.clone())
             .unwrap();
         assert_eq!(info.provider, WORKERS_AI_PROVIDER);
 
@@ -1427,10 +1415,10 @@ mod tests {
     async fn workers_ai_embed_returns_f32_vectors_in_order() {
         let http = RecordingHttpClient::new(EMBEDDING_REPLY);
         let (model, info) = WorkersAi::new(account(), token("cf-token"))
-            .embedding_model("@cf/baai/bge-base-en-v1.5", 3, http.clone())
+            .embedding_model("@cf/baai/bge-base-en-v1.5", http.clone())
             .unwrap();
         // As `WorkersAi::embedding` wraps it.
-        let model = RigEmbedding::new(model, info, 3);
+        let model = RigEmbedding::new(model, info, 3).unwrap();
         assert_eq!(model.info().provider, WORKERS_AI_PROVIDER);
         assert_eq!(model.dimensions(), 3);
 
@@ -1456,9 +1444,10 @@ mod tests {
     async fn workers_ai_embed_refuses_vectors_of_the_wrong_width() {
         let http = RecordingHttpClient::new(EMBEDDING_REPLY);
         let (model, info) = WorkersAi::new(account(), token("cf-token"))
-            .embedding_model("@cf/baai/bge-base-en-v1.5", 768, http)
+            .embedding_model("@cf/baai/bge-base-en-v1.5", http)
             .unwrap();
         let error = RigEmbedding::new(model, info, 768)
+            .unwrap()
             .embed(&["first".to_owned(), "second".to_owned()])
             .await
             .unwrap_err();

@@ -77,6 +77,7 @@ fn embedding(base_url: &str, limits: HttpLimits) -> RigEmbedding {
         },
         3,
     )
+    .unwrap()
 }
 
 fn request() -> ModelRequest {
