@@ -272,6 +272,32 @@ impl ContentPart {
             _ => None,
         }
     }
+
+    /// Whether this part lost its content when this version parsed it: a part of unknown
+    /// type ([`ContentPart::Unknown`]) or an image whose source is
+    /// [`MediaSource::Unknown`]. Such a part is never stored or sent to a model.
+    ///
+    /// ```
+    /// use krusta_core::message::{ContentPart, MediaSource};
+    ///
+    /// assert!(ContentPart::Unknown.is_lost());
+    /// let image = ContentPart::Image {
+    ///     media_type: "image/png".into(),
+    ///     source: MediaSource::Unknown,
+    /// };
+    /// assert!(image.is_lost());
+    /// assert!(!ContentPart::text("hi").is_lost());
+    /// ```
+    pub const fn is_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Unknown
+                | Self::Image {
+                    source: MediaSource::Unknown,
+                    ..
+                }
+        )
+    }
 }
 
 /// A message in a thread.
@@ -331,6 +357,27 @@ impl Message {
             .iter()
             .filter_map(ContentPart::as_text)
             .collect()
+    }
+
+    /// Fails with `invalid_input` when a part lost its content ([`ContentPart::is_lost`]),
+    /// so the message is never stored or sent to a model.
+    ///
+    /// ```
+    /// use krusta_core::message::{ContentPart, Message, Role};
+    ///
+    /// assert!(Message::user("hi").check_not_lost().is_ok());
+    /// let lost = Message::new(Role::User, vec![ContentPart::Unknown]);
+    /// assert!(lost.check_not_lost().is_err());
+    /// ```
+    pub fn check_not_lost(&self) -> crate::Result<()> {
+        if self.content.iter().any(ContentPart::is_lost) {
+            return Err(crate::Error::invalid_input(format!(
+                "message `{}` has a content part or image source of unknown type, whose \
+                 content was lost; it cannot be stored or sent to a model",
+                self.id
+            )));
+        }
+        Ok(())
     }
 }
 
