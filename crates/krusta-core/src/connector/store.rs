@@ -207,8 +207,8 @@ impl Resource {
 
     /// The owner part of the resource's storage key: its owner's [`PrincipalKey`], or an
     /// empty string for a resource with no owner (so SQL backends never hold `NULL` in a
-    /// key column). Fails with `invalid_input` for an owner with no key
-    /// ([`Principal::Unknown`]).
+    /// key column). Fails with `invalid_input` for an owner whose subject has no key
+    /// ([`Principal::Unknown`], or an agent acting for it).
     ///
     /// ```
     /// use krusta_core::connector::Resource;
@@ -331,8 +331,9 @@ pub trait ThreadStore: Send + Sync {
 
     /// Inserts or replaces a [`Resource`], keyed by `(tenant_id, owner key, id)`
     /// ([`Resource::owner_key`]): two owners may use the same id. A resource with no owner
-    /// is stored under an empty owner key. Fails with `invalid_input` for an owner with no
-    /// key ([`Principal::Unknown`]), and writes nothing.
+    /// is stored under an empty owner key. Fails with `invalid_input` for an owner whose
+    /// subject has no key ([`Principal::Unknown`], or an agent acting for it), and writes
+    /// nothing.
     ///
     /// Provided: answers `unsupported`.
     async fn put_resource(&self, resource: &Resource) -> Result<()> {

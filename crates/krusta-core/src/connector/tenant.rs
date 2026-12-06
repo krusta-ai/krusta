@@ -100,7 +100,9 @@ impl<C: Cache> Cache for TenantCache<C> {
 /// [`tenant_key`]`(tenant, queue)` in the wrapped queue backend.
 ///
 /// Jobs and leases come back with the queue name as given, without the tenant, so a
-/// worker sees the same names it enqueued to.
+/// worker sees the same names it enqueued to. `ack` and `nack` send the lease under this
+/// tenant's queue name, so a lease of another tenant fails as long as the backend matches
+/// a lease on its queue as well as its job id and token (`MemoryQueue` does).
 ///
 /// ```
 /// use std::time::Duration;
@@ -186,6 +188,13 @@ impl<Q: Queue> Queue for TenantQueue<Q> {
     }
 }
 
+// Shared handles are `Send + Sync` (rule 35).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TenantCache<std::sync::Arc<dyn Cache>>>();
+    assert_send_sync::<TenantQueue<std::sync::Arc<dyn Queue>>>();
+};
+
 #[cfg(all(test, feature = "memory"))]
 mod tests {
     use std::sync::Arc;
@@ -198,8 +207,8 @@ mod tests {
         TenantId::try_from(id).unwrap()
     }
 
-    /// Tenants `a` and `a.b` never share a key, nor does a tenant share one with the
-    /// unwrapped cache.
+    /// Tenant `a`'s key `b/k` and tenant `a.b`'s key `k` never meet, nor does a tenant
+    /// share a key with the unwrapped cache.
     #[tokio::test]
     async fn cache_keys_stay_in_their_tenant() {
         let shared = Arc::new(MemoryCache::new());
@@ -235,6 +244,10 @@ mod tests {
         acme.nack(&lease, Duration::ZERO).await.unwrap();
         let again = acme.reserve("q", visibility).await.unwrap().unwrap();
         assert_eq!(again.job.attempts, 2);
+        let err = globex.ack(&again).await.unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::Conflict);
+        let err = globex.nack(&again, Duration::ZERO).await.unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::Conflict);
         acme.ack(&again).await.unwrap();
         assert!(acme.reserve("q", visibility).await.unwrap().is_none());
     }

@@ -44,6 +44,7 @@ pub async fn tenant_isolation_checks<S: Store, F: Fn() -> S>(make: &F) {
     run_transitions_and_queued_runs_stay_in_their_tenant(make()).await;
     single_tenant_stores_fail_closed(make()).await;
     writes_carrying_another_tenant_are_internal(make()).await;
+    resources_are_kept_per_tenant_and_owner(make()).await;
 }
 
 /// The checks of `RunStore`'s optional methods (RFC 0007): each passes without checking

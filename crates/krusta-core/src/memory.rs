@@ -632,7 +632,11 @@ fn later(now: Instant, wait: Duration) -> Result<Instant> {
 
 fn find_leased<'a>(jobs: &'a mut [QueuedJob], lease: &Lease) -> Result<&'a mut QueuedJob> {
     jobs.iter_mut()
-        .find(|q| q.job.id == lease.job.id && q.token.as_deref() == Some(lease.token.as_str()))
+        .find(|q| {
+            q.job.id == lease.job.id
+                && q.job.queue == lease.job.queue
+                && q.token.as_deref() == Some(lease.token.as_str())
+        })
         .ok_or_else(|| {
             Error::conflict(format!("lease on job `{}` is no longer held", lease.job.id))
         })

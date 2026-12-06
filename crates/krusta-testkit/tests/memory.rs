@@ -76,6 +76,26 @@ async fn memory_queue_conforms() {
     krusta_testkit::queue::run_all(MemoryQueue::new, tokio::time::sleep).await;
 }
 
+/// The tenant wrappers keep the whole `Cache` and `Queue` contract.
+#[tokio::test]
+async fn tenant_wrappers_conform() {
+    use krusta_core::connector::{TenantCache, TenantQueue};
+    use krusta_core::id::TenantId;
+    let tenant = || TenantId::try_from("acme").expect("valid tenant");
+    let ttl = Duration::from_millis(50);
+    krusta_testkit::cache::run_all(
+        || TenantCache::new(MemoryCache::new(), tenant()),
+        ttl,
+        tokio::time::sleep,
+    )
+    .await;
+    krusta_testkit::queue::run_all(
+        || TenantQueue::new(MemoryQueue::new(), tenant()),
+        tokio::time::sleep,
+    )
+    .await;
+}
+
 /// A visibility or delay too large to represent is `invalid_input`, not a panic.
 #[tokio::test]
 async fn huge_queue_durations_do_not_panic() {
