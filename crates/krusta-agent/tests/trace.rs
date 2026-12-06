@@ -91,10 +91,6 @@ fn error(message: &str) -> SpanStatus {
     }
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 #[tokio::test]
 async fn a_run_with_one_tool_call_produces_the_genai_span_tree() {
     let recorder = Arc::new(Recorder::default());
@@ -112,14 +108,12 @@ async fn a_run_with_one_tool_call_produces_the_genai_span_tree() {
     let spans = recorder.single();
     assert_eq!(spans.len(), 4, "root, chat, tool, chat");
     let root = root(&spans);
-    assert!(is_hex(&root.trace_id, 32), "{}", root.trace_id);
     for span in &spans {
         assert_eq!(span.trace_id, root.trace_id);
-        assert!(is_hex(&span.span_id, 16), "{}", span.span_id);
         assert!(span.start_time_unix_nano <= span.end_time_unix_nano);
         assert_eq!(span.status, SpanStatus::Ok, "{}", span.name);
         if span.span_id != root.span_id {
-            assert_eq!(span.parent_span_id.as_deref(), Some(root.span_id.as_str()));
+            assert_eq!(span.parent_span_id.as_ref(), Some(&root.span_id));
             assert!(span.start_time_unix_nano >= root.start_time_unix_nano);
             assert!(span.end_time_unix_nano <= root.end_time_unix_nano);
         }

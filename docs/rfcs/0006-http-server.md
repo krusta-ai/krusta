@@ -298,7 +298,7 @@ follows the same rule.
 #[async_trait]
 pub trait TraceQuery: Send + Sync {
     async fn list_traces(&self, agent: Option<&AgentId>, page: &PageRequest) -> Result<Page<TraceSummary>>;
-    async fn get_trace(&self, trace_id: &str) -> Result<Option<TraceDetail>>;
+    async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>>;
 }
 ```
 
@@ -373,5 +373,3 @@ PR that adds it (AGENTS.md rule 5):
   `RunStore::list_runs`; added when a client needs history.
 - Approving a single tool call (#19) goes through `resume` with a payload defined in RFC 0004
   (agent runtime, in progress). RFC 0005 (CLI) is also in progress.
-- `trace_id` is a `String` with a schema pattern, like `SpanRecord.trace_id`; a `TraceId`
-  newtype for both is a follow-up.

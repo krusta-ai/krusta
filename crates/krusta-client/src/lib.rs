@@ -45,6 +45,7 @@ use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use reqwest::header::{ACCEPT, HeaderMap};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
@@ -362,19 +363,7 @@ impl Client {
     }
 
     /// `GET /v1/traces/{trace_id}`. `None` when it does not exist.
-    ///
-    /// Fails with `invalid_input`, without a request, when `trace_id` is not 32 lowercase
-    /// hex characters.
-    pub async fn get_trace(&self, trace_id: &str) -> Result<Option<TraceDetail>> {
-        let valid = trace_id.len() == 32
-            && trace_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !valid {
-            return Err(Error::invalid_input(
-                "trace id must be 32 lowercase hex characters",
-            ));
-        }
+    pub async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
         optional(self.request(Method::GET, &format!("/v1/traces/{trace_id}"))).await
     }
 }
