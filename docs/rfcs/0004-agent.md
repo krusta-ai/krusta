@@ -302,7 +302,7 @@ Every tool call passes through one private method before it runs:
 ```rust
 enum CallDecision {
     Allow(Arc<dyn Tool>),
-    Reject(Error),                 // unknown tool, declined call
+    Reject(Error),                 // unknown tool, declined call, arguments that fail check_input
     NeedsApproval(Arc<dyn Tool>),  // spec.requires_approval
     Provided(Value),               // approved with a client-supplied output
 }
@@ -316,14 +316,14 @@ of `requires_approval` alone; unknown tools are then rejected earlier, at the pa
 step. A `Deny` is fed back like `Reject`, with code
 `policy_denied` (RFC 0010). `CallDecision` stays private.
 
-**Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its parse
-and validate steps already run for calls that need approval: before `check_call` returns
-`NeedsApproval`, it rejects arguments that are not a JSON object (every tool) and passes the
-others to `Tool::check_input`. An error becomes `Reject`: the model receives it as the
-call's result. A tool that implements the check (every `TypedTool`, and any tool that
-overrides `check_input`) is therefore never put in front of a person with arguments that
-do not parse; a tool with the default (MCP and other runtime tools) only gets the
-JSON-object check.
+**Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its
+validate step already runs for calls that need approval: before `check_call` returns
+`NeedsApproval`, it passes the arguments to `Tool::check_input`, and an error becomes
+`Reject`: the model receives it as the call's result (`invalid_input`). Each tool decides
+what it accepts, exactly as its `call` would: every `TypedTool` parses its `Input`, and an
+MCP tool accepts a JSON object or `null` (no arguments), as `McpTool::call` does. A tool
+that keeps the default accepts everything, so only tools that implement the check are
+guaranteed never to reach a person with arguments they would refuse.
 
 ```rust
 // krusta_core::tool
@@ -346,8 +346,8 @@ pub trait TypedTool: Send + Sync {
 ```
 
 - The blanket `Tool` impl of a `TypedTool` implements `check_input` as parsing `Input`
-  plus `validate`, with the same `invalid_input` error as `call`. Other codes are passed to
-  the model unchanged.
+  plus `validate`, with the same `invalid_input` error as `call`. An error from `validate`
+  with another code reaches the model unchanged.
 - `check_input` and `validate` are pure: the same arguments always give the same answer,
   with no I/O and no state. `check_call` runs more than once for a suspended call (when
   the step is decided, for `pending_approval`, and on resume), and must decide the same way
@@ -358,9 +358,11 @@ pub trait TypedTool: Send + Sync {
   does not wait for approval) and gets its error result in call order when the step
   finishes. If no call needs approval any more, the step runs without suspending.
 - Calls that need no approval are checked by `call` alone today (parsing twice buys
-  nothing). In Phase 4, `check_input` is step 2 of RFC 0012 for every call, and the calls
-  it rejects count against `max_invalid_tool_calls`; the early check for approval calls is
-  the interim behaviour.
+  nothing), and today's early rejections count toward nothing but `max_steps`. In Phase 4,
+  steps 1 and 2 of RFC 0012 (the JSON parse and `check_input`) run for every call, and the
+  calls they reject count against `max_invalid_tool_calls`; the early check for approval
+  calls is the interim behaviour. Step 2 is what `check_input` does: no JSON Schema
+  validator is added, so a tool with the default only gets step 1.
 - Tools written with `#[tool]` get the default `validate`; an attribute for it is an open
   question.
 
@@ -995,6 +997,8 @@ pub enum AskUserAnswer { Text(String), Choices(Vec<String>) }   // a string or a
   that survive a restart, and conditional approval through a `ToolPolicy`, are RFC
   0012), suspension from inside a tool with typed resume data, a `tool_call_resumed`
   event, `generate_as` suspension, and approvals of subagent tools.
+- **`validate` for `#[tool]`**: tools written with the attribute get the default
+  `TypedTool::validate`; an attribute argument that names a check function is possible.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
   drainable from a detached task, which it is.
 - **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the
