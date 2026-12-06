@@ -1,7 +1,7 @@
 # RFC 0010: Dark Factory architecture
 
 - Status: Proposed
-- Phase: 0 (shape), 1+ (primitives), 6 and after 1.0 (`krusta-factory`)
+- Phase: 0 (shape), 1+ (primitives), 6 and after 0.1.0 (`krusta-factory`)
 
 ## Summary
 
@@ -202,7 +202,7 @@ by the quality command), not the full log, to keep the agent's context small.
 | `krusta-agent` | `coding` module: coding-agent builder with workspace tools, goals | 6 |
 | `krusta-harness` | `AgentController` equivalent (sessions, modes, approvals, steering), `Goal` | 4 to 6 |
 | `krusta-github`, `krusta-gitlab` | `Forge` backends | 6 |
-| `krusta-factory` | The pipeline as a workflow, stage runners, default prompts, `QualityVerifier` | After 1.0 |
+| `krusta-factory` | The pipeline as a workflow, stage runners, default prompts, `QualityVerifier` | After 0.1.0 |
 
 `krusta-core` gets only types and traits (no git, no HTTP), so it stays small (AGENTS.md
 rule 5). Every type below that crosses a process boundary derives `Serialize`,

@@ -43,8 +43,8 @@ it finds as a draft advisory, as above. Once the advisory exists, the maintainer
 
 ## Supported versions
 
-Krusta has not published a release yet. Until 1.0, only the latest release (and `main`)
-receives security fixes.
+Krusta has not published a release yet. Until 1.0, only the latest release or pre-release
+(and `main`) receives security fixes.
 
 ## Scope
 

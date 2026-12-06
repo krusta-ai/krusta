@@ -44,8 +44,16 @@ that says what changed and why.
 
 Krusta follows [Semantic Versioning](https://semver.org/) as Cargo applies it:
 
-- **Before 1.0** (`0.y.z`), a breaking change bumps `y` and anything else bumps `z`. Each
-  roadmap phase ends with a minor release (`0.1`, `0.2`, ...).
+- **Before 0.1.0**, roadmap phases 1 to 7 each end with a pre-release
+  `0.1.0-alpha.N`, where `N` is the phase number (`0.1.0-alpha.1` closes Phase 1). Phase 8
+  ends with `0.1.0`. A fix published between two phases adds a number (`0.1.0-alpha.1.1`).
+  Pre-releases may break anything. Cargo picks a pre-release only when the version
+  requirement names one, and such a requirement also accepts later pre-releases and
+  releases up to 0.2.0: pin one with `=0.1.0-alpha.N` to avoid a breaking update. For the
+  same reason, in a pre-release, workspace crates depend on each other with an exact `=`
+  requirement.
+- **From 0.1.0 until 1.0** (`0.y.z`), a breaking change bumps `y` and anything else bumps
+  `z`.
 - **From 1.0**, breaking changes wait for the next major version.
 - All workspace crates share one version, set in the workspace `Cargo.toml`.
 
@@ -60,7 +68,8 @@ their description. `cargo-semver-checks` runs in CI once crates are published.
 
 Before removing a public item, mark it `#[deprecated(since = "0.y.0", note = "use X instead")]`
 for at least one minor release, and point to the replacement. Pre-1.0 we may skip this for
-items that have never been published.
+items that have never been published, and pre-releases may remove items without a
+deprecation period.
 
 ## Wire contract
 
@@ -112,4 +121,4 @@ library feature we use), and updates every place that names it: the workspace
 
 Releases are cut by maintainers from `main`. A release updates the workspace version,
 writes the changelog from merged pull requests (grouped by `type:*` label, breaking changes
-first), tags `vX.Y.Z` and publishes the crates in dependency order.
+first), tags `vX.Y.Z` (`vX.Y.Z-alpha.N` for a pre-release) and publishes the crates in dependency order.
