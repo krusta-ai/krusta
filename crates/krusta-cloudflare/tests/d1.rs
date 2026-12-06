@@ -2,7 +2,7 @@
 //! the store's real SQL (casts, conditional inserts, `json_each`, cascades) is executed.
 
 // Test helpers outside `#[test]` functions panic on failure on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

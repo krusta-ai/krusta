@@ -435,6 +435,16 @@ export interface components {
         /** @description Identifier of a run. */
         RunId: string;
         /**
+         * @description Who started a run: the user and tenant of the request that created it. Servers show a
+         *     run only to its owner.
+         */
+        RunOwner: {
+            /** @description The caller's tenant. */
+            tenant_id?: string | null;
+            /** @description The caller's user. */
+            user_id?: string | null;
+        };
+        /**
          * @description Lifecycle of a run.
          *
          *     ```text
@@ -505,6 +515,8 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
+            /** @description Who started the run, if a caller with a user or tenant did. */
+            owner?: components["schemas"]["RunOwner"] | null;
             /** @description Owner of the thread and memory, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -657,6 +669,8 @@ export interface components {
             error?: components["schemas"]["ErrorBody"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
+            /** @description Who started the run, if a caller with a user or tenant did. */
+            owner?: components["schemas"]["RunOwner"] | null;
             /** @description Owner of the thread and memory, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -735,6 +749,8 @@ export interface components {
             /** @constant */
             type: "error";
         };
+        /** @description OpenTelemetry trace id: 32 lowercase hex characters. */
+        TraceId: string;
         /**
          * TraceSummary
          * @description One trace in `GET /v1/traces`, newest first.
@@ -757,11 +773,13 @@ export interface components {
             start_time_unix_nano: components["schemas"]["UnixNanos"];
             /** @description Status of the root span. */
             status: components["schemas"]["SpanStatus"];
-            /** @description 32 lowercase hex characters. */
-            trace_id: string;
+            /** @description Id of the trace. */
+            trace_id: components["schemas"]["TraceId"];
         };
         /** @description What a span represents. Maps to the `krusta.span.kind` attribute. */
         SpanKind: "agent" | "model" | "tool" | "workflow" | "step" | "custom";
+        /** @description OpenTelemetry span id: 16 lowercase hex characters. */
+        SpanId: string;
         /** @description A finished span. */
         SpanRecord: {
             /** @description Attributes. Keys follow OpenTelemetry conventions; see [`attr`]. */
@@ -775,15 +793,15 @@ export interface components {
             /** @description Span name, for example `chat claude-sonnet-5-5`. */
             name: string;
             /** @description Parent span, absent for the root. */
-            parent_span_id?: string | null;
-            /** @description 16 lowercase hex characters (8 bytes). */
-            span_id: string;
+            parent_span_id?: components["schemas"]["SpanId"] | null;
+            /** @description The span's own id. */
+            span_id: components["schemas"]["SpanId"];
             /** @description Start, nanoseconds since the Unix epoch. */
             start_time_unix_nano: components["schemas"]["UnixNanos"];
             /** @description Outcome. */
             status: components["schemas"]["SpanStatus"];
-            /** @description 32 lowercase hex characters (16 bytes), as in OpenTelemetry. */
-            trace_id: string;
+            /** @description Trace the span belongs to. */
+            trace_id: components["schemas"]["TraceId"];
         };
         /**
          * TraceDetail
@@ -792,8 +810,8 @@ export interface components {
         "TraceDetail.schema": {
             /** @description The spans. */
             spans: components["schemas"]["SpanRecord"][];
-            /** @description 32 lowercase hex characters. */
-            trace_id: string;
+            /** @description Id of the trace. */
+            trace_id: components["schemas"]["TraceId"];
         };
     };
     responses: {
