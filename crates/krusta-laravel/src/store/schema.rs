@@ -498,11 +498,30 @@ const MYSQL_RESOURCES: &str = "CREATE TABLE IF NOT EXISTS krusta_resources (
 /// [`add_tenants`] on MySQL and MariaDB, where each DDL statement commits: checks the
 /// tenants first, then runs each step unless the catalog shows it done.
 async fn add_tenants_mysql(connection: &AnyConnection) -> laravel::Result<()> {
+    check_mysql_tenants(connection).await?;
+    mysql_move_rows(connection).await?;
+    mysql_key_by_tenant(connection).await?;
+    for sql in MYSQL_DROP_DEFAULTS {
+        connection.query(sql).statement().await?;
+    }
+    connection.query(MYSQL_RESOURCES).statement().await?;
+    connection
+        .transaction(async |tx| check_migrated_tenants(tx).await)
+        .await
+}
+
+/// Checks the tenants that [`MYSQL_MOVE_ROWS`] would write, before anything changes.
+async fn check_mysql_tenants(connection: &AnyConnection) -> laravel::Result<()> {
     for (table, sql) in MYSQL_TENANTS {
         for row in &connection.query(sql).select().await? {
             check_tenant(&row.try_get::<String>(0)?, table)?;
         }
     }
+    Ok(())
+}
+
+/// Adds the missing `tenant_id` columns and moves rows to their tenant.
+async fn mysql_move_rows(connection: &AnyConnection) -> laravel::Result<()> {
     for (table, sql) in MYSQL_ADD_COLUMNS {
         if !mysql_has_tenant_column(connection, table).await? {
             connection.query(sql).statement().await?;
@@ -515,14 +534,7 @@ async fn add_tenants_mysql(connection: &AnyConnection) -> laravel::Result<()> {
             connection.query(sql).statement().await?;
         }
     }
-    mysql_key_by_tenant(connection).await?;
-    for sql in MYSQL_DROP_DEFAULTS {
-        connection.query(sql).statement().await?;
-    }
-    connection.query(MYSQL_RESOURCES).statement().await?;
-    connection
-        .transaction(async |tx| check_migrated_tenants(tx).await)
-        .await
+    Ok(())
 }
 
 /// Puts `tenant_id` first in every primary key ([`MYSQL_NEW_KEYS`]), skipping the tables
