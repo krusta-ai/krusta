@@ -33,8 +33,8 @@ const MESSAGE_CHUNK: usize = 500;
 ///
 /// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
 /// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs`,
-/// `krusta_checkpoints` and `krusta_queued_runs`. On PostgreSQL the first four match the
-/// tables of `krusta-postgres`, so an app can switch between the two stores on one database.
+/// `krusta_checkpoints` and `krusta_queued_runs`. On PostgreSQL all five match the tables of
+/// `krusta-postgres`, so an app can switch between the two stores on one database.
 ///
 /// - Messages are numbered per thread. `append_messages` runs in one transaction that
 ///   locks the thread row, so it writes all messages or none and concurrent appends never
