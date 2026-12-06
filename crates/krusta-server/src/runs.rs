@@ -25,6 +25,7 @@ use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 use crate::access;
 use crate::error::public_error_body;
@@ -411,7 +412,7 @@ impl RunManager {
         context: RequestContext,
     ) -> Result<RunId> {
         let manager = Arc::clone(self);
-        tokio::spawn(async move { manager.start_detached(agent, request, context).await })
+        spawn_in_span(async move { manager.start_detached(agent, request, context).await })
             .await
             .map_err(|err| Error::internal("starting the run panicked").with_source(err))?
     }
@@ -558,7 +559,7 @@ impl RunManager {
     ) -> Result<Option<StoredRunGuard>> {
         let manager = Arc::clone(self);
         let run_id = run_id.clone();
-        tokio::spawn(async move { manager.start_stored_detached(agent, run_id).await })
+        spawn_in_span(async move { manager.start_stored_detached(agent, run_id).await })
             .await
             .map_err(|_| Error::internal("starting the stored run panicked"))?
     }
@@ -661,11 +662,16 @@ impl RunManager {
         };
         let manager = Arc::clone(self);
         let entry = Arc::clone(entry);
-        drop(handle.spawn(async move {
-            // Once the drive task released the run, the store may hold a newer state (a
-            // cancel from another process): `release` then writes nothing.
-            manager.release(&entry).await;
-        }));
+        drop(
+            handle.spawn(
+                async move {
+                    // Once the drive task released the run, the store may hold a newer state (a
+                    // cancel from another process): `release` then writes nothing.
+                    manager.release(&entry).await;
+                }
+                .in_current_span(),
+            ),
+        );
     }
 
     /// Checks the thread against the resource, creating it (owned by `caller`) when
@@ -769,7 +775,7 @@ impl RunManager {
         let manager = Arc::clone(self);
         let task_entry = Arc::clone(&entry);
         let task_run_id = run_id.clone();
-        let task = tokio::spawn(async move {
+        let task = spawn_in_span(async move {
             manager
                 .resume_detached(task_entry, &task_run_id, agent, payload, context)
                 .await
@@ -863,7 +869,7 @@ impl RunManager {
         let manager = Arc::clone(self);
         let run_id = run_id.clone();
         let caller = caller.clone();
-        tokio::spawn(async move { manager.cancel_detached(&run_id, &caller).await })
+        spawn_in_span(async move { manager.cancel_detached(&run_id, &caller).await })
             .await
             .map_err(|err| Error::internal("cancelling the run panicked").with_source(err))?
     }
@@ -1160,7 +1166,7 @@ impl RunManager {
         stream: BoxStream<'static, RunEvent>,
     ) -> JoinHandle<()> {
         let manager = Arc::clone(self);
-        tokio::spawn(async move { manager.drive(&entry, stream).await })
+        spawn_in_span(async move { manager.drive(&entry, stream).await })
     }
 
     /// Drains the agent stream into the log until it ends, suspends, fails or is cancelled.
@@ -1323,12 +1329,28 @@ impl Drop for RecordGuard {
             return;
         };
         let store = Arc::clone(&self.store);
-        drop(handle.spawn(async move {
-            if let Err(err) = store.delete_queued_run(&run_id).await {
-                log_store_error(&run_id, &err, "could not delete the queued run");
-            }
-        }));
+        drop(
+            handle.spawn(
+                async move {
+                    if let Err(err) = store.delete_queued_run(&run_id).await {
+                        log_store_error(&run_id, &err, "could not delete the queued run");
+                    }
+                }
+                .in_current_span(),
+            ),
+        );
     }
+}
+
+/// Spawns `future` inside the caller's current `tracing` span, so the spans and events of a
+/// run's background work nest under the request that started it (an app exporting traces
+/// sees one trace per request, not orphan spans).
+fn spawn_in_span<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(future.in_current_span())
 }
 
 /// Converts the request's messages, which must not be empty.

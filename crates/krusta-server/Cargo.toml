@@ -27,6 +27,7 @@ tracing.workspace = true
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true
+tracing-core.workspace = true
 
 [lints]
 workspace = true
