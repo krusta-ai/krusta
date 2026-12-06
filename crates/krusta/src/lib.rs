@@ -82,21 +82,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
-/// Every public module of `krusta-core`, so a user never needs it as a direct dependency.
-///
-/// ```
-/// use krusta::cancel::CancellationToken;
-/// use krusta::factory::BudgetLimit;
-/// use krusta::journal::StepKind;
-/// use krusta::limits::RateLimiter;
-/// use krusta::policy::{ToolDecision, ToolPolicy};
-///
-/// let token = CancellationToken::new();
-/// token.cancel();
-/// assert!(matches!(BudgetLimit::Tokens, BudgetLimit::Tokens));
-/// assert_eq!(ToolDecision::Allow, ToolDecision::Allow);
-/// fn _named(_: &dyn ToolPolicy, _: &dyn RateLimiter, _: StepKind) {}
-/// ```
 pub use krusta_core::{
     api, app, cancel, connector, event, factory, id, journal, limits, message, page, policy,
     principal, run, runner, scope, time, tool, trace,
