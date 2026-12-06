@@ -197,7 +197,10 @@ fn basic_template_serves_an_agent_and_studio_under_krusta_dev() {
     let result = std::panic::catch_unwind(|| {
         let cold = wait_for_log(&log, "started; ready", 1, Duration::from_secs(900));
         assert_eq!(get(addr, "/v1/health").unwrap().0, 200);
-        assert_eq!(get(addr, "/studio/").unwrap().0, 200);
+        // Studio is mounted in dev: 200 with the UI built, 503 ("not built") without it,
+        // as in CI jobs that skip the Node build. Never 404 (not mounted).
+        let studio = get(addr, "/studio/").unwrap().0;
+        assert!(matches!(studio, 200 | 503), "/studio/ answered {studio}");
         let (status, agents) = get(addr, "/v1/agents").unwrap();
         assert_eq!(status, 200);
         assert!(agents.contains("\"assistant\""), "{agents}");
