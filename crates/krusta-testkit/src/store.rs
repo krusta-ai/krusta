@@ -10,7 +10,7 @@ use krusta_core::id::{AgentId, ProjectId, ResourceId, RunId, TenantId, ThreadId,
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::principal::{Caller, Principal};
-use krusta_core::run::{Run, RunStatus};
+use krusta_core::run::{AgentVersion, Run, RunPause, RunStatus};
 use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
 use krusta_core::time::Timestamp;
@@ -262,7 +262,8 @@ pub async fn delete_thread_removes_messages_and_is_idempotent(store: impl Store)
     assert!(page.items.is_empty(), "messages survived delete_thread");
 }
 
-/// `put_run` inserts, then replaces; every field, the owner included, round-trips.
+/// `put_run` inserts, then replaces; every field, the owner and the run execution fields
+/// of RFC 0012 included, round-trips.
 pub async fn put_run_upserts(store: impl Store) {
     let mut run = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
     run.owner = Some(user("ana"));
@@ -272,6 +273,18 @@ pub async fn put_run_upserts(store: impl Store) {
     store.put_run(&run).await.expect("put_run (replace)");
     assert_eq!(
         store.get_run(&local(), &run.id).await.expect("get_run"),
+        Some(run.clone())
+    );
+    run.agent_version = Some(AgentVersion::of(&serde_json::json!({"model": "m"})));
+    run.usage_through_seq = Some(3);
+    run.pause_with(RunPause::UncertainEffect { seq: 4 })
+        .expect("Run::pause_with");
+    store.put_run(&run).await.expect("put_run (paused)");
+    assert_eq!(
+        store
+            .get_run(&local(), &run.id)
+            .await
+            .expect("get_run (paused)"),
         Some(run)
     );
     assert_eq!(

@@ -7,6 +7,41 @@
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "type": "string"
     },
+    "AgentVersion": {
+      "description": "Hash of what defines an agent's behaviour (instructions, model, tools, policies).",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "BudgetLimit": {
+      "description": "Which limit of a budget was reached.\n\n```\nuse krusta_core::factory::BudgetLimit;\n\nlet limit: BudgetLimit = serde_json::from_str(\"\\\"tokens\\\"\")?;\nassert_eq!(limit, BudgetLimit::Tokens);\n# Ok::<(), serde_json::Error>(())\n```",
+      "oneOf": [
+        {
+          "const": "tokens",
+          "description": "Tokens over every model call.",
+          "type": "string"
+        },
+        {
+          "const": "cost",
+          "description": "Cost in money.",
+          "type": "string"
+        },
+        {
+          "const": "active_time",
+          "description": "Wall-clock time while running.",
+          "type": "string"
+        },
+        {
+          "const": "implement_attempts",
+          "description": "Attempts of the factory's `implement` stage.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A limit added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
     "ErrorBody": {
       "description": "Error as it travels on the wire (HTTP response bodies, `error` events).",
       "properties": {
@@ -200,8 +235,19 @@
       "type": "string"
     },
     "Run": {
-      "description": "One execution, as stored and as returned by the HTTP API.\n\n`status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only\nways to change them, and deserialization rejects inconsistent records (an `error`\nwithout `failed`, or `failed` without an `error`).",
+      "description": "One execution, as stored and as returned by the HTTP API.\n\n`status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and\n[`Run::pause_with`] are the only ways to change them, and deserialization rejects\ninconsistent records (an `error` without `failed`, `failed` without an `error`, or a\n`pause` on a run that is not `suspended`).",
       "properties": {
+        "agent_version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentVersion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The version of the agent that started the run; absent for runs of earlier releases\nand for runs that no agent started yet (RFC 0012, \"Agent versions\")."
+        },
         "created_at": {
           "$ref": "#/$defs/Timestamp",
           "description": "Creation time."
@@ -231,6 +277,17 @@
             }
           ],
           "description": "Who started the run: the subject of the caller's principal; absent when\nauthentication was off."
+        },
+        "pause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunPause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an\nuncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a\n`suspended` run has one."
         },
         "resource_id": {
           "anyOf": [
@@ -277,7 +334,16 @@
             "input_tokens": 0,
             "output_tokens": 0
           },
-          "description": "Token usage so far."
+          "description": "Token usage so far: with a journal, exactly the usage of the steps up to\n[`usage_through_seq`](Self::usage_through_seq) (RFC 0012)."
+        },
+        "usage_through_seq": {
+          "description": "The highest journal `seq` such that every step at or below it is finished and\ncounted in [`usage`](Self::usage); absent before the first step finishes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -295,6 +361,80 @@
       "minLength": 1,
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "type": "string"
+    },
+    "RunPause": {
+      "description": "Why the engine paused a run between two effects (RFC 0012). A paused run is\n`suspended`, holds no slot, and its `Suspension` has the pause's `type` as reason and\nthe pause as payload.\n\nA pause is not a journal record: whether a limit was reached or a worker crashed\ndepends on load and luck, not on the run's code, so a replay would not see it again.\n\n```\nuse krusta_core::run::RunPause;\nuse krusta_core::time::Timestamp;\n\nlet pause = RunPause::RateLimited { until: Timestamp(1_700_000_000_000) };\nlet json = serde_json::to_value(&pause)?;\nassert_eq!(json[\"type\"], \"rate_limited\");\n# Ok::<(), serde_json::Error>(())\n```",
+      "oneOf": [
+        {
+          "description": "A flow limit is reached. The run wakes up by itself at `until`; resuming it by hand\nis `conflict`.",
+          "properties": {
+            "type": {
+              "const": "rate_limited",
+              "type": "string"
+            },
+            "until": {
+              "$ref": "#/$defs/Timestamp",
+              "description": "When the run continues."
+            }
+          },
+          "required": [
+            "type",
+            "until"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A budget limit would be crossed by the next call, which did not start. The run\nresumes with a raised budget, or is cancelled.",
+          "properties": {
+            "limit": {
+              "$ref": "#/$defs/BudgetLimit",
+              "description": "Which limit."
+            },
+            "type": {
+              "const": "budget_exceeded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `non_idempotent` tool call was started and its worker stopped before recording an\noutcome. A person answers with an\n[`UncertainEffectResolution`](crate::tool::UncertainEffectResolution).",
+          "properties": {
+            "seq": {
+              "description": "The journal position of the call.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "uncertain_effect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "seq"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A pause added by a newer version.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RunStatus": {
       "description": "Lifecycle of a run.\n\n```text\npending ──► running ──► completed\n   │          │  ▲\n   │          ▼  │\n   │       suspended          (waiting for a person or an event)\n   │          │\n   └──────────┴──────► failed | cancelled\n```",

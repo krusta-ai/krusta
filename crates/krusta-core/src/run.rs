@@ -283,9 +283,10 @@ impl AddAssign for Usage {
 
 /// One execution, as stored and as returned by the HTTP API.
 ///
-/// `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
-/// ways to change them, and deserialization rejects inconsistent records (an `error`
-/// without `failed`, or `failed` without an `error`).
+/// `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+/// [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+/// inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+/// `pause` on a run that is not `suspended`).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Run {
     /// Unique id.
@@ -313,13 +314,27 @@ pub struct Run {
     )]
     #[schemars(with = "Option<Principal>")]
     pub owner: Option<Principal>,
-    /// Token usage so far.
+    /// Token usage so far: with a journal, exactly the usage of the steps up to
+    /// [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
     #[serde(default)]
     pub usage: Usage,
+    /// The version of the agent that started the run; absent for runs of earlier releases
+    /// and for runs that no agent started yet (RFC 0012, "Agent versions").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<AgentVersion>,
+    /// The highest journal `seq` such that every step at or below it is finished and
+    /// counted in [`usage`](Self::usage); absent before the first step finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_through_seq: Option<u64>,
     /// Set exactly when `status` is `failed`; a run with `error` and any other status (or
     /// `failed` without `error`) is invalid and rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<ErrorBody>,
+    /// Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+    /// uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+    /// `suspended` run has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pause: Option<RunPause>,
     /// Creation time.
     pub created_at: Timestamp,
     /// Time of the last change.
@@ -358,10 +373,21 @@ pub struct RunRecord {
     /// Token usage so far ([`Run::usage`]).
     #[serde(default)]
     pub usage: Usage,
+    /// The version of the agent that started the run ([`Run::agent_version`]).
+    #[serde(default)]
+    pub agent_version: Option<AgentVersion>,
+    /// The journal `seq` that [`usage`](Self::usage) is complete up to
+    /// ([`Run::usage_through_seq`]).
+    #[serde(default)]
+    pub usage_through_seq: Option<u64>,
     /// Why the run failed ([`Run::error`]). Must be set exactly when `status` is `failed`,
     /// or the conversion to [`Run`] fails.
     #[serde(default)]
     pub error: Option<ErrorBody>,
+    /// Why the run is paused ([`Run::pause`]). Only a `suspended` run may have one, or the
+    /// conversion to [`Run`] fails.
+    #[serde(default)]
+    pub pause: Option<RunPause>,
     /// Creation time ([`Run::created_at`]).
     pub created_at: Timestamp,
     /// Time of the last change ([`Run::updated_at`]).
@@ -384,6 +410,12 @@ impl TryFrom<RunRecord> for Run {
                 r.id
             )));
         }
+        if r.pause.is_some() && r.status != RunStatus::Suspended {
+            return Err(Error::invalid_input(format!(
+                "run `{}`: only a suspended run may have a `pause`",
+                r.id
+            )));
+        }
         Ok(Self {
             id: r.id,
             target: r.target,
@@ -393,7 +425,10 @@ impl TryFrom<RunRecord> for Run {
             tenant_id: r.tenant_id,
             owner: r.owner,
             usage: r.usage,
+            agent_version: r.agent_version,
+            usage_through_seq: r.usage_through_seq,
             error: r.error,
+            pause: r.pause,
             created_at: r.created_at,
             updated_at: r.updated_at,
         })
@@ -413,7 +448,10 @@ impl Run {
             tenant_id: TenantId::local(),
             owner: None,
             usage: Usage::default(),
+            agent_version: None,
+            usage_through_seq: None,
             error: None,
+            pause: None,
             created_at: now,
             updated_at: now,
         }
@@ -429,7 +467,14 @@ impl Run {
         self.error.as_ref()
     }
 
-    /// Moves the run to `next`. Use [`Run::fail`] to move to `failed`.
+    /// Why the run is paused: `Some` only while it is `suspended` by the engine (a rate
+    /// limit, a budget, an uncertain effect), `None` for a tool approval or any other status.
+    pub const fn pause(&self) -> Option<&RunPause> {
+        self.pause.as_ref()
+    }
+
+    /// Moves the run to `next`, clearing any [`pause`](Self::pause). Use [`Run::fail`] to
+    /// move to `failed` and [`Run::pause_with`] to suspend it with a pause.
     ///
     /// Returns a [`Conflict`](crate::ErrorCode::Conflict) error, and leaves the run
     /// unchanged, when the transition is illegal.
@@ -441,15 +486,39 @@ impl Run {
         }
         self.check_transition(next)?;
         self.status = next;
+        self.pause = None;
         self.updated_at = Timestamp::now();
         Ok(())
     }
 
-    /// Marks the run as failed with `error`.
+    /// Suspends the run with `pause` (RFC 0012, "Flow control"). Same transition rules as
+    /// [`Run::transition`] to `suspended`; the pause is cleared by the next transition.
+    ///
+    /// ```
+    /// use krusta_core::id::AgentId;
+    /// use krusta_core::run::{Run, RunPause, RunStatus};
+    ///
+    /// let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+    /// run.transition(RunStatus::Running).unwrap();
+    /// run.pause_with(RunPause::UncertainEffect { seq: 3 }).unwrap();
+    /// assert_eq!(run.status(), RunStatus::Suspended);
+    /// run.transition(RunStatus::Running).unwrap();
+    /// assert_eq!(run.pause(), None);
+    /// ```
+    pub fn pause_with(&mut self, pause: RunPause) -> Result<()> {
+        self.check_transition(RunStatus::Suspended)?;
+        self.status = RunStatus::Suspended;
+        self.pause = Some(pause);
+        self.updated_at = Timestamp::now();
+        Ok(())
+    }
+
+    /// Marks the run as failed with `error`, clearing any [`pause`](Self::pause).
     pub fn fail(&mut self, error: &Error) -> Result<()> {
         self.check_transition(RunStatus::Failed)?;
         self.status = RunStatus::Failed;
         self.error = Some(error.to_body());
+        self.pause = None;
         self.updated_at = Timestamp::now();
         Ok(())
     }
@@ -507,6 +576,50 @@ mod tests {
         let newer: RunPause =
             serde_json::from_value(serde_json::json!({"type": "maintenance"})).unwrap();
         assert_eq!(newer, RunPause::Unknown);
+    }
+
+    #[test]
+    fn run_execution_fields_round_trip_and_pause_needs_suspended() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        run.agent_version = Some(AgentVersion::of(&serde_json::json!({"model": "m"})));
+        run.usage_through_seq = Some(7);
+        run.transition(RunStatus::Running).unwrap();
+        run.pause_with(RunPause::RateLimited {
+            until: Timestamp(9),
+        })
+        .unwrap();
+        let mut json = serde_json::to_value(&run).unwrap();
+        assert_eq!(
+            json["pause"],
+            serde_json::json!({"type": "rate_limited", "until": 9})
+        );
+        assert_eq!(json["usage_through_seq"], serde_json::json!(7));
+        assert_eq!(serde_json::from_value::<Run>(json.clone()).unwrap(), run);
+
+        json["status"] = serde_json::json!("running");
+        assert!(serde_json::from_value::<Run>(json).is_err());
+
+        let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+        let json = serde_json::to_value(&pending).unwrap();
+        for field in ["agent_version", "usage_through_seq", "pause"] {
+            assert!(json.get(field).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn transitions_and_failure_clear_the_pause() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let pause = RunPause::UncertainEffect { seq: 2 };
+        assert_eq!(
+            run.pause_with(pause.clone()).unwrap_err().code(),
+            crate::ErrorCode::Conflict
+        );
+        assert_eq!(run.pause(), None);
+        run.transition(RunStatus::Running).unwrap();
+        run.pause_with(pause.clone()).unwrap();
+        assert_eq!(run.pause(), Some(&pause));
+        run.fail(&Error::internal("boom")).unwrap();
+        assert_eq!(run.pause(), None);
     }
 
     #[test]
