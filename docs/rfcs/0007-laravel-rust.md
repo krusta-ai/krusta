@@ -27,11 +27,11 @@ What Laravel Rust gives us, as of `laravel-rust` 0.2 (beta, MIT, MSRV 1.99):
 
 | Laravel Rust | Used for |
 |---|---|
-| `ServiceProvider` (`config`, `register`, `boot`), `Registrar`, `Container` | Register migrations; check setup at boot. |
+| `ServiceProvider` (`config`, `register`, `boot`), `Registrar`, `Container` | Register the package migrations. |
 | `Registrar::singleton`, `#[singleton]`, `Inject<T>` | The `Krusta` service, injected in handlers, jobs and commands. |
 | `laravel::routing::Router` (`any`, `prefix`, `middleware`, `group`, `{*path}`) | Mount the Krusta API under a prefix chosen by the app. |
 | Handlers take any Axum extractor and return any `IntoResponse`; `Request::into_http` | Forward a request to Krusta's `axum::Router` with `tower::ServiceExt::oneshot`. |
-| Auth middleware (`Authenticate`, `Authenticate::via::<G>()`), `laravel::auth::user_id` | Who the caller is; Krusta reads the result, it does not authenticate again. |
+| Auth middleware (`Authenticate`, `Authenticate::via::<G>()`), `Auth<U>::id()` | Who the caller is; Krusta reads the result, it does not authenticate again. |
 | `Timeout` route middleware (default 30 s, `503`) | Raised on the run routes (see Routes). |
 | `laravel::db` (`AnyConnection`, `Driver`, SQLx re-export), `migrations!` | `LaravelStore` and its tables. |
 | `#[derive(Queueable)]`, `#[job]`, `dispatch()`, `failed` hook | `RunAgent` job on database, Redis, SQS or Laravel Cloud queues. |
@@ -68,10 +68,11 @@ enables a driver itself.
 ///
 /// `register` adds the package migrations (feature `store`). The `RunAgent` job registers
 /// itself (Laravel Rust collects `#[job]` impls at link time), so the provider has no job
-/// list. `boot` checks that a [`Krusta`] service is registered without building it: console
-/// commands such as `laravel migrate` boot the app too, and building agents there would
-/// need model credentials in CI and deploy steps. Apps that want agents built at startup
-/// resolve `Krusta` in a `booted` callback.
+/// list. The provider does not build [`Krusta`] at boot: console commands such as
+/// `laravel migrate` boot the app too, and building agents there would need model
+/// credentials in CI and deploy steps. A missing registration surfaces as the container's
+/// "not registered" error on first use; apps that want agents built at startup resolve
+/// `Krusta` in a `booted` callback.
 ///
 /// ```ignore
 /// // src/app.rs
@@ -85,7 +86,6 @@ pub struct KrustaServiceProvider;
 
 impl laravel::foundation::ServiceProvider for KrustaServiceProvider {
     fn register(&self, app: &mut laravel::container::Registrar);
-    async fn boot(&self, app: &laravel::container::Container) -> laravel::Result<()>;
 }
 ```
 
@@ -100,7 +100,9 @@ cannot read itself (model API keys, agent settings). Migrations follow the packa
 The app builds its agents in a service factory, where it can read config and resolve other
 services. `Krusta::new` takes the server **builder** and installs [`LaravelAuth`] itself, so
 an app cannot forget it and leave the API open to every logged-in user (with no
-authenticator, RFC 0006 makes every caller share one owner).
+authenticator, RFC 0006 makes every caller share one owner). It also turns on per-caller
+scoping (next sections), and `dispatch` needs a store shared by web and worker processes
+(`LaravelStore` or another durable store, not the default `MemoryStore`).
 
 ```rust
 /// Krusta inside a Laravel Rust app: the configured server, its agents and its store.
@@ -121,8 +123,9 @@ pub struct Krusta { /* server: krusta_server::Server */ }
 impl std::fmt::Debug for Krusta { /* agent ids only */ }
 
 impl Krusta {
-    /// Builds the server with [`LaravelAuth`] as its authenticator. An authenticator set on
-    /// `builder` is replaced. Fails like `ServerBuilder::build` (duplicate agent ids, ...).
+    /// Builds the server with [`LaravelAuth`] as its authenticator and per-caller scoping
+    /// on (`ServerBuilder::scope_to_caller`). An authenticator set on `builder` is
+    /// replaced. Fails like `ServerBuilder::build` (duplicate agent ids, ...).
     pub fn new(builder: krusta_server::ServerBuilder) -> krusta_core::Result<Self>;
 
     /// The wrapped server (its state, run manager and store).
@@ -146,10 +149,12 @@ impl Krusta {
     ) -> krusta_core::Result<RunResult>;
 
     /// Validates `request` (agent exists, messages not empty, thread and resource
-    /// consistent), stores a `pending` run owned by `caller`, queues a [`RunAgent`] job on
-    /// the app's default queue connection and returns the run id. Feature `queue`.
+    /// consistent and owned by `caller`), stores a `pending` run owned by `caller` with its
+    /// input, queues a [`RunAgent`] job that carries only ids on the app's default queue
+    /// connection, and returns the run id. Feature `queue`.
     ///
-    /// Invalid input fails here, before anything is queued.
+    /// Invalid input fails here, before anything is queued. With a `MemoryStore` it fails
+    /// with `unsupported`: the worker could not see the pending run.
     pub async fn dispatch(
         &self,
         agent: &AgentId,
@@ -157,6 +162,14 @@ impl Krusta {
         caller: RequestContext,
     ) -> krusta_core::Result<RunId>;
 }
+
+/// The caller of a Laravel request as Krusta sees it: `RequestContext::for_user` with the
+/// logged-in user's id (`Auth<U>::id()`, serialized as a JSON string without quotes for
+/// string ids). `None` for a guest. [`forward`] uses it too, so a run started from a
+/// controller is visible to the same user through the API.
+pub async fn caller<U: Authenticatable>(
+    auth: &laravel::auth::Auth<U>,
+) -> krusta_core::Result<Option<RequestContext>>;
 ```
 
 ### Routes (issue #48)
@@ -165,34 +178,35 @@ The app mounts the API in its own route file, with its own prefix, group and mid
 Laravel Rust identifies routes by handler, so the handler is `pub`.
 
 ```rust
-/// Registers the Krusta HTTP API v1 on `route`: `/v1` and `/v1/{*path}`, every method.
-///
-/// Run creation and resume answer after the run's segment ends when the client does not
-/// ask for SSE, so these routes get `Timeout::after(RUN_TIMEOUT)` instead of Laravel's
-/// 30 s default. Mount it behind authentication: without it every request is rejected by
-/// [`LaravelAuth`] with `401`.
+/// Registers the Krusta HTTP API v1 on `route` for users of type `U` (the app's
+/// `Authenticatable` user): `POST /v1/agents/{agent_id}/runs` and
+/// `POST /v1/runs/{run_id}/resume` with `Timeout::after(RUN_TIMEOUT)`, because without SSE
+/// they answer when the run's segment ends; then `/v1` and `/v1/{*path}` on every method
+/// with Laravel's default timeout. Mount it behind authentication: without it every
+/// request is rejected by [`LaravelAuth`] with `401`. The prefix must be static (no route
+/// parameters).
 ///
 /// ```ignore
 /// // src/routes/web.rs
-/// route.prefix("/krusta").middleware(Authenticate).group(krusta_laravel::routes);
+/// route.prefix("/krusta").middleware(Authenticate).group(krusta_laravel::routes::<User>);
 /// ```
-pub fn routes(route: &mut laravel::routing::Router);
+pub fn routes<U: Authenticatable>(route: &mut laravel::routing::Router);
 
 /// Request timeout for the routes that can wait for a run segment: 10 minutes.
 pub const RUN_TIMEOUT: std::time::Duration;
 
 /// Forwards one request to Krusta's router. Registered by [`routes`].
-pub async fn forward(
+pub async fn forward<U: Authenticatable>(
     krusta: Inject<Krusta>,
+    auth: laravel::auth::Auth<U>,
     request: laravel::http::Request,
 ) -> axum::response::Response;
 ```
 
 `forward`:
 
-1. Reads the caller with `laravel::auth::user_id`. `Err` (no session guard registered, or
-   resolving the user failed) answers `401` with Krusta's error envelope; `Ok(None)` adds
-   nothing.
+1. Reads the caller with [`caller`]. `Err` (resolving the user failed) answers `401` with
+   Krusta's error envelope; `Ok(None)` adds nothing, so `LaravelAuth` answers `401`.
 2. Rewrites the URI: strips the route's static prefix (taken from the matched route
    pattern, for example `/krusta` from `/krusta/v1/{*path}`) from the **raw** request path,
    keeping the query. The decoded `{*path}` value is not used, because it turns `%2F` and
@@ -219,7 +233,7 @@ clients cannot set.
 ```rust
 /// The Laravel user of a forwarded request. Only [`forward`] creates one (private field).
 #[derive(Debug, Clone)]
-pub struct LaravelCaller { /* user_id: String */ }
+pub struct LaravelCaller { /* context: RequestContext */ }
 
 /// Authenticator installed by [`Krusta::new`]: lets in requests that carry a
 /// [`LaravelCaller`], as that user, and rejects the rest with `unauthorized`.
@@ -230,15 +244,34 @@ pub struct LaravelAuth;
 impl krusta_server::Authenticator for LaravelAuth {
     /// Always `unauthorized`: headers alone never identify a Laravel user.
     async fn authenticate(&self, headers: &http::HeaderMap) -> Result<RequestContext>;
-    /// `RequestContext::user(caller.user_id)` when the extension is present.
+    /// The extension's `RequestContext` when present.
     async fn authenticate_parts(&self, parts: &http::request::Parts) -> Result<RequestContext>;
 }
 ```
 
-The user id is `laravel::auth::user_id`'s JSON value as a string (`5` for a number,
-`0199…` unquoted for a string id). It does not carry the user type: phase 2 supports one
-user type per app (the session guard's). An app whose `RequestGuard` returns another type
-(`ApiClient` 5 next to `User` 5) must give those ids a distinct form itself.
+The bridge is generic over the app's user type `U` and reads the id through the public
+`Auth<U>` extractor (`U::Id: Serialize`). One mount serves one user type; an app with
+another user type (API clients) mounts the routes a second time, in the `api` group, with
+that type, and gives its ids a distinct form if they can overlap.
+
+### Per-caller scoping
+
+RFC 0006 serves one trust domain: every valid token sees every thread, and only live runs
+are owner-checked. A Laravel app has many users, so `Krusta::new` turns on
+`ServerBuilder::scope_to_caller` (a new `krusta-server` option, see "Changes to other
+crates and RFCs"):
+
+- Threads: `create_run` without a thread creates one with `resource_id` derived from the
+  caller (`user:<user_id>`, or `tenant:<tenant_id>` when set); a `resource_id` or
+  `thread_id` in a request must belong to the caller, otherwise `404`. `list_threads`,
+  `get_thread`, `delete_thread` and `list_messages` answer only the caller's threads.
+- Runs: the owner is stored with the run and checked for runs read from the store (live
+  runs are already checked). Runs stored before owners existed are visible to no one in a
+  scoped server.
+- Traces: `/v1/traces` answers `403` in a scoped server until traces carry an owner
+  (phase 3, Observe).
+
+Tests cover each route with two users.
 
 `authenticate_parts` is a new provided method on `krusta_server::Authenticator` (see
 "Changes to other crates and RFCs").
@@ -279,49 +312,42 @@ impl Store for LaravelStore {}
 ```rust
 /// Queued job that runs one stored, `pending` run on a Laravel queue worker.
 ///
-/// Carries plain data only (Laravel serializes jobs to JSON). The worker resolves
-/// `Krusta` from the container and starts the stored run with `RunManager`.
+/// Carries ids only: the run's input and owner are stored with the pending run, so the
+/// payload stays small (SQS and some Redis setups cap message size) and no caller data
+/// lands in the jobs table.
 #[derive(Debug, Clone, laravel::queue::Queueable)]
 pub struct RunAgent {
     /// The run that `Krusta::dispatch` stored as `pending`.
     pub run_id: RunId,
-    /// The agent to run.
-    pub agent_id: AgentId,
-    /// The request validated by `dispatch`.
-    pub request: CreateRunRequest,
-    /// Who started the run.
-    pub caller: QueuedCaller,
-}
-
-/// The serializable part of a `RequestContext`: `user_id` and `tenant_id`. `values` is
-/// not queued, because job payloads are stored in the jobs table, Redis or SQS.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct QueuedCaller {
-    /// Authenticated user, when known.
-    pub user_id: Option<String>,
-    /// Tenant, when known.
-    pub tenant_id: Option<String>,
 }
 
 #[laravel::queue::job(name = "krusta.run_agent", timeout = 10.minutes())] // same as RUN_TIMEOUT
 impl RunAgent {
+    /// Starts the stored run with `RunManager::start_stored` and waits for its segment to
+    /// end. A run that is missing (for example a `MemoryStore` in the worker) fails with
+    /// `not_found`; one that is no longer `pending` is skipped.
     async fn handle(self, krusta: Inject<Krusta>) -> laravel::Result<()>;
-    /// Marks the run `failed` (job error, timeout or exhausted tries).
-    async fn failed(self, error: &laravel::Error) -> laravel::Result<()>;
+    /// Marks the run `failed` unless it is already terminal (idempotent).
+    async fn failed(self, error: &laravel::Error, krusta: Inject<Krusta>) -> laravel::Result<()>;
 }
 ```
 
 - The job name is fixed (`krusta.run_agent`): the default name is the Rust type path, and
   payloads already queued would stop resolving if it moved.
-- `handle` starts the stored run and waits for its segment to end. If the job is cancelled
-  (timeout, worker shutdown) the run is cancelled with it, so no detached task outlives its
-  job; `failed` then records the run as failed. A worker that dies abruptly leaves the run
-  `running`; Laravel retries nothing (tries: 1, a model call is not idempotent), and
-  sweeping such runs is an open question.
-- What works for a queued run in phase 2: `GET /v1/runs/{id}` (owner-checked once the
-  owner is stored, see below) and the thread's messages. It is not live in the web process,
-  so `GET /v1/runs` does not list it, there is no SSE, and `cancel` and `resume` answer
-  `conflict`. A queued run that suspends (tool approval) stays suspended; resuming it from a
+- `start_stored` returns a `StoredRunGuard`; `handle` holds it while it waits. When the
+  job's timeout drops `handle`, the guard aborts the run's task and stores the run as
+  `failed` (timeout), so no detached task outlives its job. When the segment ends the
+  run leaves the worker's in-memory table, so suspended runs do not pile up against
+  `max_live_runs`.
+- Tries: 1 (a model call is not idempotent). A worker killed abruptly has its job
+  reclaimed about a minute later; the reclaimed attempt exceeds the tries, so the job
+  fails and `failed` stores the run as failed. On `SIGTERM` the worker waits for
+  in-flight jobs.
+- What works for a queued run in phase 2: `GET /v1/runs/{id}` (owner-checked) and the
+  thread's messages. It is not live in the web process, so `GET /v1/runs` does not list
+  it and there is no SSE; `cancel` and `resume` of a run that is not live answer
+  `conflict` after the owner check (today `cancel` overwrites the stored status; changed
+  below). A queued run that suspends (tool approval) stays suspended; resuming it from a
   `ResumeRun` job is phase 4 (durable workflows). The chat (#51) therefore starts runs with
   `POST /v1/agents/{id}/runs`, not with `dispatch`.
 - Krusta's `Queue` trait is **not** implemented on Laravel queues. Laravel Rust lets a
@@ -386,8 +412,9 @@ phase 2.
   `401`; a client-sent header cannot set the caller; `POST` in the `web` group without a
   CSRF token answers `419`; a non-streaming run longer than 30 s completes.
 - Queue (`sync` and `database` connections): a dispatched run completes and is stored;
-  invalid input fails in `dispatch` with nothing queued; a failing and a timed-out run are
-  stored as `failed`.
+  invalid input and a `MemoryStore` fail in `dispatch` with nothing queued; a failing and
+  a timed-out run are stored as `failed`; `failed` after a terminal run changes nothing.
+- Scoping: every thread, message, run and trace route with two users.
 
 ## Changes to other crates and RFCs
 
@@ -397,9 +424,10 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | Change | Where | Needed by |
 |---|---|---|
 | `Authenticator::authenticate_parts(&Parts)`, provided, default `authenticate(&parts.headers)`; the server calls it instead of `authenticate` | `krusta-server`, RFC 0006 | Auth bridge (#48) |
-| `RunManager::start_stored(run_id, agent, request, caller)`: starts a run already stored as `pending` | `krusta-server`, RFC 0006 | `RunAgent` (#50) |
-| A pure `RunManager::validate(agent, &request)` (or equivalent) used by both `start` and `dispatch` | `krusta-server`, RFC 0006 | `Krusta::dispatch` (#50) |
-| The run owner (`user_id`, `tenant_id`) stored with the run, and checked when a run is read from the store (closes the RFC 0006 open question) | `krusta-core` (`Run`, optional field), `krusta-server`, stores, RFC 0006 | Queued runs (#50) |
+| `ServerBuilder::scope_to_caller()`: per-caller threads, messages, runs; traces `403` (see "Per-caller scoping") | `krusta-server`, RFC 0006 | Every multi-user mount (#48) |
+| `RunManager::store_pending(agent, request, caller) -> RunId` (validates, stores the pending run with its input) and `RunManager::start_stored(run_id) -> StoredRunGuard` | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
+| `cancel` and `resume` of a run that is not live: owner check, then `conflict` (no status overwrite) | `krusta-server`, RFC 0006 | Queued runs (#50) |
+| The run owner (`user_id`, `tenant_id`) and the pending input stored with the run, as optional fields; `cargo xtask schema` and `spec/openapi/v1.yaml` updated | `krusta-core` (`Run`), `krusta-server`, every store, RFC 0006 | Scoping, queued runs |
 
 The `krusta-server` changes wait for the open `krusta-server` fixes to merge.
 
@@ -410,7 +438,7 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 | Crate | Where | Why |
 |---|---|---|
 | `laravel-rust` (MIT, `default-features = false`, `database`) | `krusta-laravel` | The framework we integrate with; nothing else provides its provider, container, routing, DB and queue APIs. |
-| `axum`, `tower`, `async-trait`, `serde`, `http` (already in the workspace) | `krusta-laravel` | Forwarding to Krusta's router, the `Authenticator` impl, the job payload. |
+| `axum` (and `axum::http`), `tower`, `async-trait`, `serde` (already in the workspace) | `krusta-laravel` | Forwarding to Krusta's router, the `Authenticator` impl, the job payload. |
 
 `laravel-rust` is pre-1.0 and says minor releases may break APIs; `krusta-laravel` pins
 `0.2` and follows its upgrade guide. Two notes for the PR that adds it:
@@ -444,9 +472,7 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 - `tenant_id` from Laravel (team, organization): a hook on `LaravelAuth`, or apps wrap it
   in their own `Authenticator` (which must override `authenticate_parts`, not only
   `authenticate`).
-- Several user types in one app (session users and API clients with overlapping ids).
-- Sweeping runs left `running` by a worker that died, and live events for queued runs
-  before phase 6 (Laravel broadcasting is an option).
+- Live events for queued runs before phase 6 (Laravel broadcasting is an option).
 - Serving the Studio inside the app (under the same prefix, behind the app's auth).
 - Where the starter kit lives: a directory in this repository or its own repository.
 - MySQL/MariaDB in CI: the store supports them through `Driver`, but CI runs SQLite and
