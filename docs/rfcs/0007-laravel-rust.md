@@ -173,10 +173,12 @@ impl Krusta {
 }
 
 /// The caller of a Laravel request as Krusta sees it: a `RequestContext` whose `caller` is
-/// `Caller::new(Some(Principal::User { user_id }), Scope::local())` (what
-/// `RequestContext::for_user` builds), with the `UserId` `"<U::KIND>:<id>"`, where `id` is
-/// `Auth<U>::id()` serialized with `serde_json` (without quotes for string ids). An id that
-/// fails `UserId` is `invalid_input`. `None` for a guest. [`forward`] uses it too, so a run
+/// `Caller::new(Some(Principal::User { user_id }), scope)`, with the `UserId`
+/// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json` (without
+/// quotes for string ids), and `scope` the root of `KrustaUser::tenant`, or
+/// `Scope::local()` when it is `None` (what `RequestContext::for_user` builds). An id that
+/// fails `UserId`, or a tenant that fails `TenantId`, is `invalid_input`. `None` for a
+/// guest. [`forward`] uses it too, so a run
 /// started from a controller is visible to the same user through the API.
 pub async fn caller<U: KrustaUser>(
     auth: &laravel::auth::Auth<U>,
@@ -189,6 +191,15 @@ pub trait KrustaUser: Authenticatable {
     /// Short, stable, lowercase name: `[a-z][a-z0-9_]*` (`caller` answers
     /// `invalid_input` otherwise). Changing it orphans the caller's threads and runs.
     const KIND: &'static str;
+
+    /// The tenant this user acts in (RFC 0011): the relation that is the tenant, such as
+    /// the current team, as a `TenantId` string. Provided: `None`, the `default` tenant,
+    /// so a single-tenant app writes nothing. Read from the loaded user, so it is a column
+    /// of the user (`current_team_id`), not a query; an app whose tenant needs a query
+    /// wraps `LaravelAuth` in its own `Authenticator`.
+    fn tenant(&self) -> Option<String> {
+        None
+    }
 }
 ```
 
@@ -277,8 +288,21 @@ impl krusta_server::Authenticator for LaravelAuth {
 }
 ```
 
-The bridge is generic over the app's user type `U: KrustaUser` and reads the id through the
-public `Auth<U>` extractor (`U::Id: Serialize`). One mount serves one user type; an app
+The bridge is generic over the app's user type `U: KrustaUser` and reads the user through
+the public `Auth<U>` extractor (`U::Id: Serialize`), which loads it once per request: the
+id and the tenant come from the same user. Tenancy is one line in the app:
+
+```rust
+impl krusta_laravel::KrustaUser for User {
+    const KIND: &'static str = "user";
+    fn tenant(&self) -> Option<String> {
+        self.current_team_id.map(|team| format!("team:{team}"))
+    }
+}
+```
+
+A user switching teams sees the other team's threads and runs on the next request, since
+every key carries the tenant. One mount serves one user type; an app
 with another user type (API clients) implements `KrustaUser` for it with another `KIND`
 and mounts the routes a second time, in the `api` group, with that type. In the `api`
 group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails the
@@ -571,9 +595,6 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 
 ## Open questions
 
-- The tenant from Laravel (team, organization; `caller.scope` of RFC 0011): a hook on
-  `LaravelAuth`, or apps wrap it in their own `Authenticator` (which must override
-  `authenticate_parts`, not only `authenticate`).
 - Live events for queued runs before phase 6 (Laravel broadcasting is an option).
 - Serving the Studio inside the app (under the same prefix, behind the app's auth).
 - Where the starter kit lives: a directory in this repository or its own repository.
