@@ -21,7 +21,8 @@
 //! `default`, and rewrote those owners and contexts in the current shape; an earlier
 //! tenant that is not a valid [`TenantId`](krusta_core::id::TenantId) fails the migration,
 //! which rolls back. It rebuilds the `krusta_` tables, so application views or triggers on
-//! them must be dropped before it and created again after.
+//! them must be dropped before it and created again after; a foreign key from an
+//! application table into them fails the migration before it changes anything.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads

@@ -42,7 +42,9 @@ SELECT
 FROM (
     SELECT *,
         -- `CASE` evaluates `json_type` only for valid JSON, which it needs.
-        CASE WHEN json_valid(owner) THEN json_type(owner, '$.type') IS NULL ELSE 0 END
+        CASE WHEN json_valid(owner)
+             THEN json_type(owner) = 'object' AND json_type(owner, '$.type') IS NULL
+             ELSE 0 END
             AS earlier
     FROM krusta_threads
 );
@@ -73,12 +75,12 @@ CREATE TABLE krusta_runs_v4 (
 INSERT INTO krusta_runs_v4 (tenant_id, id, body)
 SELECT tenant, id,
     CASE WHEN earlier
-         THEN json_set(body, '$.tenant_id', tenant, '$.owner', json(
+         THEN json_set(body, '$.tenant_id', CAST(tenant AS TEXT), '$.owner', json(
                   CASE WHEN json_extract(body, '$.owner.user_id') IS NOT NULL
                        THEN json_object('type', 'user',
                                         'user_id', json_extract(body, '$.owner.user_id'))
                        END))
-         WHEN json_valid(body) THEN json_set(body, '$.tenant_id', tenant)
+         WHEN json_valid(body) THEN json_set(body, '$.tenant_id', CAST(tenant AS TEXT))
          ELSE body END
 FROM (
     SELECT id, body, earlier,

@@ -242,8 +242,8 @@ values only there.
 because v1 is unpublished. `owner` always records `principal.subject()`: a record that an
 agent creates belongs to the user or service account the agent acted for. The full
 `on_behalf_of` chain is kept in traces and audit events. Stored `Owner` values convert
-as: `{user_id}` becomes `User` (an id that fails `UserId` is a migration error the
-operator sees, never silently dropped); `{tenant_id}` alone becomes `owner: None` in that
+as: `{user_id}` becomes `User` (an id that fails `UserId` is never silently dropped: the
+record keeps it, and reading it fails with `backend`, which the operator sees); `{tenant_id}` alone becomes `owner: None` in that
 tenant; `{user_id, tenant_id}` becomes `User` in that tenant. Until a backend's migration
 has moved its rows (order of work, step 4), `{user_id}` reads as `User` as it is, and an
 owner or a stored `RequestContext` that names a tenant fails with `backend`, so nothing

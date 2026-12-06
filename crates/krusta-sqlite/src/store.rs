@@ -43,8 +43,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   from the read to the commit: of several writers racing from the same status, exactly
 ///   one sees it and wins.
 /// - Queued-run records are JSON documents in their own table, keyed by tenant and run
-///   id, and independent of the run row (a record may exist without its run and the other way
-///   round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
+///   id, and independent of the run row (a record may exist without its run and the other
+///   way round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -238,6 +238,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         // Dropping the transaction rolls it back: nothing was written.
         return Ok(());
     }
+    if current < TENANT_VERSION {
+        check_no_foreign_keys_into_krusta(&tx)?;
+    }
     // Migration `i` (from 0) brings the schema to version `i + 1`.
     for (_, sql) in (1_i64..)
         .zip(MIGRATIONS)
@@ -264,6 +267,34 @@ const MIGRATED_TENANT_TABLES: [&str; 4] = [
     "krusta_queued_runs",
 ];
 
+/// Fails with `backend` when an application table has a foreign key into a `krusta_`
+/// table. The tenant migration drops and rebuilds those tables, which would delete
+/// application rows that cascade from them, or leave keys that no longer point at a
+/// unique column; the operator drops such keys first and opens the store again.
+fn check_no_foreign_keys_into_krusta(tx: &Transaction<'_>) -> Result<()> {
+    let found = tx
+        .query_row(
+            "SELECT m.name, f.\"table\" FROM sqlite_master AS m, \
+             pragma_foreign_key_list(m.name) AS f \
+             WHERE m.type = 'table' AND m.name NOT LIKE 'krusta\\_%' ESCAPE '\\' \
+               AND f.\"table\" LIKE 'krusta\\_%' ESCAPE '\\' LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(Error::backend)?;
+    match found {
+        None => Ok(()),
+        Some((table, target)) => Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "cannot migrate to tenants: table {table} has a foreign key into {target}, \
+                 which the migration rebuilds; drop the key and open the store again"
+            ),
+        )),
+    }
+}
+
 /// Checks every tenant id the tenant migration wrote. Earlier releases stored tenants as
 /// free-form strings; a row moved to a tenant that [`TenantId`] rejects could never be
 /// read, so the migration fails (and rolls back) instead, naming the table and value, for
@@ -276,7 +307,7 @@ fn check_migrated_tenants(tx: &Transaction<'_>) -> Result<()> {
         let mut rows = stmt.query([]).map_err(Error::backend)?;
         while let Some(row) = rows.next().map_err(Error::backend)? {
             let tenant: String = get(row, 0)?;
-            if let Err(err) = TenantId::try_from(tenant.clone()) {
+            if let Err(err) = TenantId::try_from(tenant.as_str()) {
                 return Err(Error::new(
                     ErrorCode::Backend,
                     format!(
@@ -1070,13 +1101,15 @@ mod tests {
                 ('t_user', 'r', '{}', 3, '{"user_id": "bia"}'),
                 ('t_new', 'r', '{}', 4, '{"type": "user", "user_id": "caio"}'),
                 ('t_none', 'r', '{}', 5, NULL),
-                ('t_bad', 'r', '{}', 6, 'not json');
+                ('t_bad', 'r', '{}', 6, 'not json'),
+                ('t_string', 'r', '{}', 7, '"ana"');
             INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) VALUES
                 ('run_acme', 0, '{}', 1), ('run_gone', 0, '{}', 1);
             INSERT INTO krusta_queued_runs (run_id, body) VALUES
                 ('q_acme', '{"request": {"messages": []},
                              "context": {"user_id": "ana", "tenant_id": "acme"}}'),
-                ('q_user', '{"request": {"messages": []}, "context": {"user_id": "bia"}}');
+                ('q_user', '{"request": {"messages": []}, "context": {"user_id": "bia"}}'),
+                ('q_bad', 'not json');
             "#,
         )
         .unwrap();
@@ -1222,6 +1255,17 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Backend);
         let err = store.get_run(&local, &run_id("run_bad")).await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
+        // Valid JSON that is not an owner object is not an earlier owner either.
+        let err = store
+            .get_thread(&local, &thread("t_string"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        let err = store
+            .get_queued_run(&local, &run_id("q_bad"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
 
         let violations = store
             .call(|conn| {
@@ -1251,6 +1295,35 @@ mod tests {
         assert!(err.message().contains("a@b.com"), "{}", err.message());
         assert!(std::error::Error::source(&err).is_some());
         assert_eq!(super::user_version(&conn).unwrap(), 3);
+    }
+
+    #[test]
+    fn the_tenant_version_names_the_tenant_migration() {
+        let index = usize::try_from(super::TENANT_VERSION - 1).unwrap();
+        assert_eq!(
+            super::MIGRATIONS[index],
+            include_str!("sql/0004_tenant.sql")
+        );
+    }
+
+    /// An application table with a foreign key into a `krusta_` table stops the tenant
+    /// migration before it drops anything, so no application row is deleted.
+    #[test]
+    fn a_foreign_key_into_krusta_tables_stops_the_tenant_migration() {
+        let mut conn = database_before_tenants();
+        conn.execute_batch(
+            "CREATE TABLE app_notes (thread_id TEXT REFERENCES krusta_threads (id) \
+             ON DELETE CASCADE); INSERT INTO app_notes VALUES ('t_user');",
+        )
+        .unwrap();
+        let err = super::configure(&mut conn).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(err.message().contains("app_notes"), "{}", err.message());
+        assert_eq!(super::user_version(&conn).unwrap(), 3);
+        let notes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM app_notes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(notes, 1);
     }
 
     /// A database at schema version 2 (before queued runs) gets every later table on open.
