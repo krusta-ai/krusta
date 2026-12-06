@@ -530,7 +530,43 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   `generate_as` after the agent's run was saved, since that run did complete. This is
   also the way to combine tools with structured output on providers that cannot send
   both in one request.
-- `generate_as` has no streaming variant yet.
+- **Streaming (`stream_as`).** `Agent::stream_as::<T>(input, options)` runs like
+  `generate_as` (same options, schema modes, retries, fallback, structuring model) but
+  returns a `StructuredStream<T>` (`Stream<Item = StructuredEvent<T>>`, `Send + Sync +
+  Unpin + 'static`, fused, driven by polling like `AgentStream`, dropping it cancels the
+  run):
+
+  ```rust
+  #[derive(Debug)]
+  #[non_exhaustive]
+  pub enum StructuredEvent<T> {
+      /// A run event, exactly as `stream` yields it, except `RunFinished` (see `Done`).
+      Run(RunEvent),
+      /// The answer of the current attempt so far, parsed leniently: open strings, arrays
+      /// and objects are closed, a trailing partial number, key or literal is dropped.
+      /// Sent only when it changed. Not validated against `T`.
+      Partial(Value),
+      /// For an array output: element `index` of the current attempt is complete (another
+      /// element or the closing bracket followed it). Once per element, in order.
+      Element { index: usize, value: Value },
+      /// A correction starts a new attempt: later `Partial` and `Element` events start
+      /// again from an empty answer and index 0.
+      Retry { attempt: u32 },
+      /// The last event: what `generate_as` would have returned. The `RunFinished` the
+      /// run produced is folded into it.
+      Done(Result<Structured<T>>),
+  }
+  ```
+
+  Partial values come from the agent's text deltas (a fenced ```` ```json ```` block is
+  followed once its opening line arrives), from the `final_answer` tool's arguments when
+  the provider streams them, and, with a structuring model, from the structuring call
+  (the agent's own text then appears only as `Run(TextDelta)`). They are `Value`s, not
+  `T`: a half-written object rarely deserializes into a type with required fields, and a
+  lenient `T` would need every field optional. The lenient parser is a small private
+  function in `krusta-agent`, without a new dependency. `Element` values are `Value`s too;
+  a caller with `T = Vec<E>` deserializes each into `E`. A tool approval cannot suspend a
+  structured run (as with `generate_as`): it ends with `Done(Err(unsupported))`.
 
 ### `AgentRunner`
 
@@ -765,7 +801,9 @@ Rules of `http_fetch`:
   Emitting on completion is possible if clients ask for it.
 - **Tool timeouts and cancellation of a single call**: none today; a tool that hangs hangs
   the run until the stream is dropped.
-- **A streaming `generate_as`.**
+- **Partial values over HTTP.** `StructuredEvent` is a Rust API; the server streams
+  `RunEvent`s only. Partial objects on the wire would be a new `RunEvent` variant (an
+  additive change) once a client asks for them.
 - **`final_answer` calls in saved history.** A thread answered with `FinalAnswerTool`
   keeps the `final_answer` call and its result. A later run on that thread that does not
   offer the tool (for example an agent without tools) sends tool parts with no tools,
