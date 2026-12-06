@@ -181,11 +181,50 @@ it is absent while a resume or cancel is in progress. The cursor names the last 
 previous page (`<created_at ms>:<run id>`), so runs that start or change between two
 pages do not shift the next one.
 
-A run belongs to the caller that started it: the server records `RunOwner::of(context)`
-(`RequestContext.user_id` and `tenant_id`) in the additive `Run.owner` field. Only that
-caller lists it, reads it, streams its events, resumes or cancels it, whether the run is
-live or read back from the store; for others it answers `404`, like an unknown run. With
-authentication off, callers have no user or tenant and see only runs without an owner.
+A run belongs to the caller that started it; see [Ownership](#ownership).
+
+### Ownership
+
+Everything a caller creates through the API belongs to that caller, and every other
+caller gets the same answer as for an unknown id (`404`, or an empty listing), so the API
+never reveals that someone else's data exists.
+
+```rust
+// krusta_core::runner, next to RequestContext (replaces `run::RunOwner`; same JSON shape)
+pub struct Owner { pub user_id: Option<String>, pub tenant_id: Option<String> }
+impl Owner {
+    /// None when the context has no user and no tenant (authentication off).
+    pub fn of(context: &RequestContext) -> Option<Owner>;
+    /// `owner == Owner::of(context)`: same user and tenant; no context owns what has no owner.
+    pub fn owns(owner: Option<&Owner>, context: &RequestContext) -> bool;
+}
+// Additive, optional wire fields:
+pub struct Run    { /* ... */ pub owner: Option<Owner> }
+pub struct Thread { /* ... */ pub owner: Option<Owner> }
+```
+
+- **Runs:** the server records `Owner::of(context)` in `Run.owner` when it creates the run.
+  Only the owner lists, reads, streams, resumes or cancels it, live or read back from the
+  store.
+- **Threads:** the server records the owner in `Thread.owner` when it creates the thread
+  (on the first run that names it). `GET`/`DELETE /v1/threads/{id}` and
+  `GET /v1/threads/{id}/messages` answer as for an unknown thread to anyone else (`DELETE`
+  stays `204` and deletes nothing). A run that names another caller's thread is `404`.
+  `ThreadStore` backends store and return `owner` unchanged (conformance suite); SQL
+  backends add a nullable `owner` column in a new migration.
+- **Resources:** a resource belongs to the owner of its threads. The server checks it
+  before creating a thread in a resource, so all threads of a resource share one owner,
+  and the newest thread decides. A resource without threads is free to claim. A run or a
+  `GET /v1/threads?resource_id=` naming another caller's resource is `404`, so an agent's
+  resource-scoped memory never runs for another caller.
+- **Traces:** a trace is visible to the owner of the run in its `krusta.run.id`
+  attribute. A trace without a run is visible only to callers without user and tenant.
+  The listing filters each page, so a page can hold fewer than `limit` items;
+  `next_cursor` still continues it.
+- **Authentication off:** callers have no user or tenant: they see what has no owner, and
+  data created with authentication on stays hidden from them.
+- Data stored before owners were recorded has no owner, so with authentication on nobody
+  sees it through the API (fail closed).
 
 ### Authentication and middleware (issue #34)
 
@@ -290,6 +329,13 @@ PR that adds it (AGENTS.md rule 5):
   request.
 
 ## Open questions
+
+- Two callers that create the first thread of the same new resource at the same moment
+  can both pass the resource check. Closing that needs a stored resource record (or a
+  unique index on the first owner per resource); not needed while resource ids are chosen
+  by the application per user.
+- A resource that has memory (working memory, semantic recall) but no thread yet is free
+  to claim; the memory itself does not record an owner.
 
 - Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
   instances: phase 6 with the `PubSub` trait.
