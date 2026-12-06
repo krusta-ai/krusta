@@ -26,6 +26,7 @@ krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
 krusta-mcp = { path = "crates/krusta-mcp", version = "0.0.0" }
 krusta-sandbox = { path = "crates/krusta-sandbox", version = "0.0.0" }
 krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
+krusta-server = { path = "crates/krusta-server", version = "0.0.0" }
 krusta-studio = { path = "crates/krusta-studio", version = "0.0.0" }
 
 async-trait = "0.1"
@@ -69,8 +70,13 @@ url = "2"
 axum = { version = "0.8", default-features = false }
 rust-embed = { version = "8", features = ["mime-guess"] }
 
-# Test-only.
+# HTTP server (krusta-server). `tower` is also used by tests.
 tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-http = { version = "0.6", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+# Test-only.
+http-body-util = "0.1"
 trybuild = "1"
 wiremock = "0.6"
 

@@ -1,0 +1,735 @@
+//! Live runs: starting them, numbering and buffering their events, resuming streams.
+//!
+//! Runs are detached from HTTP connections. Each run has an in-memory event log; clients
+//! read it from any position with [`RunManager::subscribe`], which is what makes SSE
+//! streams resumable with `Last-Event-ID`.
+
+use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use futures_util::FutureExt;
+use futures_util::stream::{BoxStream, StreamExt};
+use krusta_core::api::{CreateRunRequest, RunResult};
+use krusta_core::connector::{Store, Thread};
+use krusta_core::event::{EventEnvelope, RunEvent};
+use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::message::Message;
+use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::{Error, ErrorBody, ErrorCode, Result};
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::error::public_error_body;
+
+/// Limits of the in-memory event logs.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StreamConfig {
+    /// Most events kept per run. Older ones are dropped, and resuming before them answers
+    /// `conflict`.
+    pub max_events_per_run: usize,
+    /// How long a finished run's events stay available, counted from its last event.
+    pub retain_finished_for: Duration,
+    /// Interval of SSE keep-alive comments.
+    pub keep_alive: Duration,
+    /// Most runs whose logs are kept at once. Starting a run beyond it answers
+    /// `rate_limited`. Approximate under concurrent starts. Suspended runs keep their slot
+    /// until they are resumed to completion or cancelled.
+    pub max_live_runs: usize,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            max_events_per_run: 10_000,
+            retain_finished_for: Duration::from_secs(300),
+            keep_alive: Duration::from_secs(15),
+            max_live_runs: 10_000,
+        }
+    }
+}
+
+impl StreamConfig {
+    /// Sets [`StreamConfig::max_events_per_run`] (at least 1).
+    #[must_use]
+    pub fn max_events_per_run(mut self, max: usize) -> Self {
+        self.max_events_per_run = max.max(1);
+        self
+    }
+
+    /// Sets [`StreamConfig::retain_finished_for`].
+    #[must_use]
+    pub fn retain_finished_for(mut self, duration: Duration) -> Self {
+        self.retain_finished_for = duration;
+        self
+    }
+
+    /// Sets [`StreamConfig::max_live_runs`] (at least 1).
+    #[must_use]
+    pub fn max_live_runs(mut self, max: usize) -> Self {
+        self.max_live_runs = max.max(1);
+        self
+    }
+
+    /// Sets [`StreamConfig::keep_alive`].
+    #[must_use]
+    pub fn keep_alive(mut self, interval: Duration) -> Self {
+        self.keep_alive = interval;
+        self
+    }
+}
+
+/// Mutable state of one live run. Every change of status happens together with the event
+/// that announces it, under one lock, so readers never see one without the other.
+struct EntryState {
+    run: Run,
+    agent: Arc<dyn AgentRunner>,
+    /// Seq of `events[0]`.
+    first_seq: u64,
+    events: VecDeque<EventEnvelope>,
+    next_seq: u64,
+    /// The current stream segment ended (`suspended` or `run_finished` was appended).
+    segment_closed: bool,
+    finished_at: Option<Instant>,
+    /// Completed messages of the run, capped like the event log.
+    messages: VecDeque<Message>,
+    /// A resume is calling the agent; a second resume is refused.
+    resuming: bool,
+    /// A cancel was requested; it wins over a later suspend or resume.
+    cancel_requested: bool,
+}
+
+impl EntryState {
+    /// Appends an event with the next `seq`, dropping the oldest beyond `max`.
+    fn append(&mut self, event: RunEvent, max: usize) {
+        let envelope = EventEnvelope {
+            run_id: self.run.id.clone(),
+            seq: self.next_seq,
+            event,
+        };
+        self.next_seq += 1;
+        self.events.push_back(envelope);
+        while self.events.len() > max {
+            self.events.pop_front();
+            self.first_seq += 1;
+        }
+    }
+
+    /// Moves the run to the outcome's status, appends the matching event and closes the
+    /// segment. A requested cancel turns a suspend (or a failure to resume) into a cancel.
+    fn close(&mut self, outcome: Outcome, max: usize) {
+        let outcome = match outcome {
+            Outcome::Suspended { .. } if self.cancel_requested => Outcome::Cancelled,
+            other => other,
+        };
+        let id = self.run.id.clone();
+        let event = match outcome {
+            Outcome::Completed(usage) => {
+                self.run.usage += usage;
+                log_transition(&id, self.run.transition(RunStatus::Completed));
+                RunEvent::RunFinished {
+                    status: RunStatus::Completed,
+                    usage: self.run.usage,
+                    error: None,
+                }
+            }
+            Outcome::Cancelled => {
+                log_transition(&id, self.run.transition(RunStatus::Cancelled));
+                cancelled_event(self.run.usage)
+            }
+            Outcome::Failed(body, usage) => {
+                if let Some(usage) = usage {
+                    self.run.usage += usage;
+                }
+                tracing::warn!(run_id = %id, code = %body.code, error = %body.message, "run failed");
+                // The run record is served to clients too: keep only the public message.
+                let public = public_error_body(&body);
+                log_transition(&id, self.run.fail(&Error::from(public.clone())));
+                RunEvent::RunFinished {
+                    status: RunStatus::Failed,
+                    usage: self.run.usage,
+                    error: Some(public),
+                }
+            }
+            Outcome::Suspended { reason, payload } => {
+                log_transition(&id, self.run.transition(RunStatus::Suspended));
+                RunEvent::Suspended { reason, payload }
+            }
+        };
+        self.append(event, max);
+        self.segment_closed = true;
+        if self.run.status().is_terminal() {
+            self.finished_at = Some(Instant::now());
+        }
+    }
+}
+
+fn log_transition(run_id: &RunId, result: Result<()>) {
+    if let Err(err) = result {
+        tracing::error!(run_id = %run_id, error = %err, "illegal run transition");
+    }
+}
+
+struct Entry {
+    state: Mutex<EntryState>,
+    /// Bumped after every change, to wake subscribers.
+    version: watch::Sender<u64>,
+    /// Set to `true` (never back) to stop the task draining the agent stream.
+    cancel: watch::Sender<bool>,
+    /// Serializes writes to the store; each write takes the latest snapshot.
+    persist: tokio::sync::Mutex<()>,
+}
+
+impl Entry {
+    fn lock(&self) -> MutexGuard<'_, EntryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `change` under the lock, then wakes subscribers.
+    fn update<T>(&self, change: impl FnOnce(&mut EntryState) -> T) -> T {
+        let out = change(&mut self.lock());
+        self.version.send_modify(|v| *v = v.wrapping_add(1));
+        out
+    }
+}
+
+/// Owns live runs and their event logs. One per [`Server`](crate::Server).
+pub struct RunManager {
+    store: Arc<dyn Store>,
+    config: StreamConfig,
+    runs: Mutex<HashMap<RunId, Arc<Entry>>>,
+}
+
+impl std::fmt::Debug for RunManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunManager")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunManager {
+    pub(crate) fn new(store: Arc<dyn Store>, config: StreamConfig) -> Self {
+        Self {
+            store,
+            config,
+            runs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The stream limits in use.
+    pub fn config(&self) -> &StreamConfig {
+        &self.config
+    }
+
+    fn runs(&self) -> MutexGuard<'_, HashMap<RunId, Arc<Entry>>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn entry(&self, id: &RunId) -> Option<Arc<Entry>> {
+        self.runs().get(id).cloned()
+    }
+
+    /// Drops logs of runs that finished longer ago than the retention.
+    fn prune(&self) {
+        let retain = self.config.retain_finished_for;
+        self.runs().retain(|_, entry| {
+            entry
+                .lock()
+                .finished_at
+                .is_none_or(|at| at.elapsed() < retain)
+        });
+    }
+
+    /// Validates the request, stores a pending run, starts the agent and returns the run
+    /// id. The run continues in a background task.
+    ///
+    /// The work runs in its own task, so a caller that goes away (a client disconnect, a
+    /// timeout layer) never leaves a run half-started.
+    pub async fn start(
+        self: &Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        request: CreateRunRequest,
+        context: RequestContext,
+    ) -> Result<RunId> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move { manager.start_detached(agent, request, context).await })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "starting the run panicked"))?
+    }
+
+    async fn start_detached(
+        self: Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        request: CreateRunRequest,
+        context: RequestContext,
+    ) -> Result<RunId> {
+        self.prune();
+        if self.runs().len() >= self.config.max_live_runs {
+            return Err(Error::new(
+                ErrorCode::RateLimited,
+                "too many live runs; retry later",
+            ));
+        }
+        if request.messages.is_empty() {
+            return Err(Error::invalid_input("`messages` must not be empty"));
+        }
+        let messages = request
+            .messages
+            .into_iter()
+            .map(krusta_core::api::InputMessage::into_message)
+            .collect::<Result<Vec<_>>>()?;
+
+        let resource_id = self
+            .resolve_thread(request.thread_id.as_ref(), request.resource_id)
+            .await?;
+
+        let mut run = Run::for_agent(agent.id().clone());
+        run.thread_id = request.thread_id.clone();
+        run.resource_id = resource_id.clone();
+        self.store.put_run(&run).await?;
+
+        let input = RunInput::new(run.id.clone(), messages)
+            .with_thread(request.thread_id)
+            .with_resource(resource_id)
+            .with_context(context);
+        let started = AssertUnwindSafe(async { agent.start(input).await })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_panic| Err(Error::new(ErrorCode::Internal, "the agent panicked")));
+        let stream = match started {
+            Ok(stream) => stream,
+            Err(err) => {
+                run.fail(&Error::from(crate::error::public_body(&err)))?;
+                self.store.put_run(&run).await?;
+                return Err(err);
+            }
+        };
+        run.transition(RunStatus::Running)?;
+
+        let run_id = run.id.clone();
+        let entry = Arc::new(Entry {
+            state: Mutex::new(EntryState {
+                run,
+                agent,
+                first_seq: 0,
+                events: VecDeque::new(),
+                next_seq: 0,
+                segment_closed: false,
+                finished_at: None,
+                messages: VecDeque::new(),
+                resuming: false,
+                cancel_requested: false,
+            }),
+            version: watch::Sender::new(0),
+            cancel: watch::Sender::new(false),
+            persist: tokio::sync::Mutex::new(()),
+        });
+        self.runs().insert(run_id.clone(), Arc::clone(&entry));
+        self.spawn_drive(Arc::clone(&entry), stream);
+        self.persist(&entry).await;
+        Ok(run_id)
+    }
+
+    /// Checks the thread against the resource, creating it when missing. Returns the
+    /// resource of the run.
+    async fn resolve_thread(
+        &self,
+        thread_id: Option<&ThreadId>,
+        resource_id: Option<ResourceId>,
+    ) -> Result<Option<ResourceId>> {
+        let Some(thread_id) = thread_id else {
+            return Ok(resource_id);
+        };
+        if let Some(thread) = self.store.get_thread(thread_id).await? {
+            return match resource_id {
+                Some(given) if given != thread.resource_id => Err(Error::conflict(format!(
+                    "thread `{thread_id}` belongs to another resource"
+                ))),
+                Some(given) => Ok(Some(given)),
+                None => Ok(Some(thread.resource_id)),
+            };
+        }
+        let Some(owner) = resource_id else {
+            return Err(Error::invalid_input(
+                "`resource_id` is required to create a new thread",
+            ));
+        };
+        let mut thread = Thread::new(owner.clone());
+        thread.id = thread_id.clone();
+        self.store.create_thread(&thread).await?;
+        Ok(Some(owner))
+    }
+
+    /// Resumes a suspended run with `payload`.
+    ///
+    /// Only one resume at a time calls the agent; a concurrent one answers `conflict`.
+    pub async fn resume(
+        self: &Arc<Self>,
+        run_id: &RunId,
+        payload: Value,
+        context: RequestContext,
+    ) -> Result<Run> {
+        let Some(entry) = self.entry(run_id) else {
+            return Err(match self.store.get_run(run_id).await? {
+                Some(_) => Error::conflict(format!(
+                    "run `{run_id}` is not live on this server and cannot be resumed"
+                )),
+                None => Error::not_found("run", run_id),
+            });
+        };
+        let agent = {
+            let mut state = entry.lock();
+            if state.run.status() != RunStatus::Suspended
+                || state.resuming
+                || state.cancel_requested
+            {
+                return Err(Error::conflict(format!(
+                    "run `{run_id}` is not waiting to be resumed"
+                )));
+            }
+            state.resuming = true;
+            Arc::clone(&state.agent)
+        };
+        // From here the resume runs in its own task: if the caller goes away, the run still
+        // ends up running or back in a consistent state.
+        let manager = Arc::clone(self);
+        let task_entry = Arc::clone(&entry);
+        let task_run_id = run_id.clone();
+        let task = tokio::spawn(async move {
+            manager
+                .resume_detached(task_entry, &task_run_id, agent, payload, context)
+                .await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(_panic) => {
+                let max = self.config.max_events_per_run;
+                entry.update(|state| {
+                    state.resuming = false;
+                    if state.run.status() == RunStatus::Suspended {
+                        let err = Error::new(ErrorCode::Internal, "resuming the run panicked");
+                        state.close(Outcome::Failed(err.to_body(), None), max);
+                    }
+                });
+                self.persist(&entry).await;
+                Err(Error::new(ErrorCode::Internal, "resuming the run panicked"))
+            }
+        }
+    }
+
+    async fn resume_detached(
+        self: Arc<Self>,
+        entry: Arc<Entry>,
+        run_id: &RunId,
+        agent: Arc<dyn AgentRunner>,
+        payload: Value,
+        context: RequestContext,
+    ) -> Result<Run> {
+        // Catch a panic here, not in the caller: the caller may be gone. A cancel requested
+        // meanwhile stops waiting for the agent.
+        let mut cancel = entry.cancel.subscribe();
+        let result = tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => Err(Error::new(ErrorCode::Cancelled, "run cancelled")),
+            result = AssertUnwindSafe(async { agent.resume(run_id, payload, context).await }).catch_unwind() => {
+                result.unwrap_or_else(|_panic| {
+                    Err(Error::new(ErrorCode::Internal, "the agent panicked while resuming"))
+                })
+            }
+        };
+        let max = self.config.max_events_per_run;
+        let outcome = entry.update(|state| {
+            state.resuming = false;
+            match result {
+                Err(err) => {
+                    if state.cancel_requested {
+                        // A cancel waits for this resume; record it now.
+                        state.close(Outcome::Cancelled, max);
+                        return Err(Error::conflict(format!("run `{run_id}` was cancelled")));
+                    } else if err.code() == ErrorCode::Internal {
+                        // A broken agent: fail the run rather than leave it half-resumed.
+                        state.close(Outcome::Failed(err.to_body(), None), max);
+                    }
+                    Err(err)
+                }
+                Ok(_) if state.cancel_requested => {
+                    // Cancelled while the agent was resuming: drop its stream.
+                    state.close(Outcome::Cancelled, max);
+                    Err(Error::conflict(format!("run `{run_id}` was cancelled")))
+                }
+                Ok(stream) => match state.run.transition(RunStatus::Running) {
+                    Ok(()) => {
+                        state.segment_closed = false;
+                        Ok((stream, state.run.clone()))
+                    }
+                    Err(err) => Err(err),
+                },
+            }
+        });
+        let (stream, run) = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.persist(&entry).await;
+                return Err(err);
+            }
+        };
+        self.spawn_drive(Arc::clone(&entry), stream);
+        self.persist(&entry).await;
+        Ok(run)
+    }
+
+    /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
+    /// cancelled run.
+    pub async fn cancel(self: &Arc<Self>, run_id: &RunId) -> Result<Run> {
+        // In its own task, so the stored run is updated even if the caller goes away.
+        let manager = Arc::clone(self);
+        let run_id = run_id.clone();
+        tokio::spawn(async move { manager.cancel_detached(&run_id).await })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "cancelling the run panicked"))?
+    }
+
+    async fn cancel_detached(&self, run_id: &RunId) -> Result<Run> {
+        let Some(entry) = self.entry(run_id) else {
+            // Not live in this process: a run left over by a previous process.
+            let Some(mut run) = self.store.get_run(run_id).await? else {
+                return Err(Error::not_found("run", run_id));
+            };
+            run.transition(RunStatus::Cancelled)?;
+            self.store.put_run(&run).await?;
+            return Ok(run);
+        };
+        let max = self.config.max_events_per_run;
+        let mut version = entry.version.subscribe();
+        entry.update(|state| {
+            if state.run.status().is_terminal() || state.cancel_requested {
+                return Err(Error::conflict(format!(
+                    "run `{run_id}` already finished or is being cancelled"
+                )));
+            }
+            state.cancel_requested = true;
+            if state.run.status() == RunStatus::Suspended && !state.resuming {
+                state.close(Outcome::Cancelled, max);
+            }
+            Ok(())
+        })?;
+        // A running drive task stops at its next poll; a pending resume sees the flag.
+        entry.cancel.send_replace(true);
+        while !entry.lock().run.status().is_terminal() {
+            if version.changed().await.is_err() {
+                break;
+            }
+        }
+        self.persist(&entry).await;
+        let run = entry.lock().run.clone();
+        Ok(run)
+    }
+
+    /// The latest state of a run: from memory when live, otherwise from the store.
+    pub async fn get(&self, run_id: &RunId) -> Result<Option<Run>> {
+        if let Some(entry) = self.entry(run_id) {
+            return Ok(Some(entry.lock().run.clone()));
+        }
+        self.store.get_run(run_id).await
+    }
+
+    /// Waits until the current stream segment ends and returns the run with the messages
+    /// produced so far.
+    pub async fn wait(&self, run_id: &RunId) -> Result<RunResult> {
+        let Some(entry) = self.entry(run_id) else {
+            return Err(self.missing(run_id).await);
+        };
+        let mut version = entry.version.subscribe();
+        loop {
+            {
+                let state = entry.lock();
+                if state.segment_closed {
+                    return Ok(RunResult {
+                        run: state.run.clone(),
+                        messages: state.messages.iter().cloned().collect(),
+                    });
+                }
+            }
+            if version.changed().await.is_err() {
+                return Err(Error::new(ErrorCode::Internal, "run task stopped"));
+            }
+        }
+    }
+
+    /// The run's events with `seq > after` (all of them when `after` is `None`), live, until
+    /// the current segment ends.
+    ///
+    /// Fails with `not_found` for unknown runs and `conflict` when the requested events are
+    /// no longer retained.
+    pub async fn subscribe(
+        &self,
+        run_id: &RunId,
+        after: Option<u64>,
+    ) -> Result<BoxStream<'static, EventEnvelope>> {
+        let Some(entry) = self.entry(run_id) else {
+            return Err(self.missing(run_id).await);
+        };
+        let start = after.map_or(0, |seq| seq.saturating_add(1));
+        {
+            let state = entry.lock();
+            if start < state.first_seq {
+                return Err(Error::conflict(format!(
+                    "events before seq {} of run `{run_id}` are no longer retained",
+                    state.first_seq
+                )));
+            }
+            if start > state.next_seq {
+                return Err(Error::invalid_input(format!(
+                    "`Last-Event-ID` {} is past the end of run `{run_id}`",
+                    start - 1
+                )));
+            }
+        }
+        let version = entry.version.subscribe();
+        let stream = futures_util::stream::unfold(
+            (entry, version, start, false),
+            |(entry, mut version, mut cursor, ended)| async move {
+                if ended {
+                    return None;
+                }
+                loop {
+                    version.borrow_and_update();
+                    {
+                        let state = entry.lock();
+                        if cursor < state.first_seq {
+                            // The subscriber fell behind the retention window: stop rather
+                            // than send a stream with a gap. The client reconnects and gets
+                            // a `conflict`.
+                            return None;
+                        }
+                        let index = usize::try_from(cursor - state.first_seq).ok()?;
+                        if let Some(envelope) = state.events.get(index).cloned() {
+                            cursor += 1;
+                            let last = cursor == state.next_seq && state.segment_closed;
+                            drop(state);
+                            return Some((envelope, (entry, version, cursor, last)));
+                        }
+                        if state.segment_closed {
+                            return None;
+                        }
+                    }
+                    if version.changed().await.is_err() {
+                        return None;
+                    }
+                }
+            },
+        );
+        Ok(stream.boxed())
+    }
+
+    /// The error for a run that has no live log.
+    async fn missing(&self, run_id: &RunId) -> Error {
+        match self.store.get_run(run_id).await {
+            Ok(Some(_)) => Error::conflict(format!(
+                "events of run `{run_id}` are no longer retained by this server"
+            )),
+            Ok(None) => Error::not_found("run", run_id),
+            Err(err) => err,
+        }
+    }
+
+    /// Stores the latest state of the run. Writes are serialized per run and each takes
+    /// its snapshot after acquiring the turn, so a slow write never overwrites a newer one.
+    async fn persist(&self, entry: &Entry) {
+        let _turn = entry.persist.lock().await;
+        let run = entry.lock().run.clone();
+        if let Err(err) = self.store.put_run(&run).await {
+            tracing::error!(run_id = %run.id, error = %err, "could not store run");
+        }
+    }
+
+    fn spawn_drive(self: &Arc<Self>, entry: Arc<Entry>, stream: BoxStream<'static, RunEvent>) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move { manager.drive(&entry, stream).await });
+    }
+
+    /// Drains the agent stream into the log until it ends, suspends, fails or is cancelled.
+    async fn drive(&self, entry: &Entry, mut stream: BoxStream<'static, RunEvent>) {
+        let max = self.config.max_events_per_run;
+        let mut cancel = entry.cancel.subscribe();
+        let outcome = loop {
+            let next = tokio::select! {
+                biased;
+                () = cancelled(&mut cancel) => break Outcome::Cancelled,
+                next = AssertUnwindSafe(stream.next()).catch_unwind() => next,
+            };
+            let event = match next {
+                Ok(Some(event)) => event,
+                Ok(None) => {
+                    let err = Error::new(ErrorCode::Internal, "agent stream ended early");
+                    break Outcome::Failed(err.to_body(), None);
+                }
+                Err(_panic) => {
+                    let err = Error::new(ErrorCode::Internal, "agent panicked");
+                    break Outcome::Failed(err.to_body(), None);
+                }
+            };
+            match event {
+                RunEvent::Suspended { reason, payload } => {
+                    break Outcome::Suspended { reason, payload };
+                }
+                RunEvent::RunFinished {
+                    status,
+                    usage,
+                    error,
+                } => {
+                    break match status {
+                        RunStatus::Completed => Outcome::Completed(usage),
+                        RunStatus::Cancelled => Outcome::Cancelled,
+                        RunStatus::Failed
+                        | RunStatus::Pending
+                        | RunStatus::Running
+                        | RunStatus::Suspended => Outcome::Failed(
+                            error.unwrap_or_else(|| {
+                                Error::new(ErrorCode::Internal, "run failed").to_body()
+                            }),
+                            Some(usage),
+                        ),
+                    };
+                }
+                RunEvent::Message { message } => entry.update(|state| {
+                    state.messages.push_back(message.clone());
+                    while state.messages.len() > max {
+                        state.messages.pop_front();
+                    }
+                    state.append(RunEvent::Message { message }, max);
+                }),
+                other => entry.update(|state| state.append(other, max)),
+            }
+        };
+        drop(stream);
+        entry.update(|state| state.close(outcome, max));
+        self.persist(entry).await;
+    }
+}
+
+enum Outcome {
+    Completed(Usage),
+    Cancelled,
+    Failed(ErrorBody, Option<Usage>),
+    Suspended { reason: String, payload: Value },
+}
+
+/// Completes once the cancel flag is set.
+async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+    if cancel.wait_for(|c| *c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn cancelled_event(usage: Usage) -> RunEvent {
+    RunEvent::RunFinished {
+        status: RunStatus::Cancelled,
+        usage,
+        error: None,
+    }
+}

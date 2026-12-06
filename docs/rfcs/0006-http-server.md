@@ -160,7 +160,10 @@ SSE frames: `id: <seq>`, `event: <type>`, `data: <EventEnvelope JSON>`. The stre
 `run_finished` (or `suspended`). `seq` never restarts: a resumed run continues with the next
 number in the same log. A suspended run's log is kept until the run finishes (bounded by
 `max_events_per_run`); `retain_finished_for` starts at the terminal event. A `Last-Event-ID` older than the retained window answers
-`409 conflict` instead of a stream with a gap. The log is per process: multi-instance
+`409 conflict` instead of a stream with a gap. Starting and resuming run in their own
+Tokio task, so a client that disconnects mid-request never leaves a run half-started.
+Unknown paths under `/v1` answer `404` without authentication; this reveals only which
+routes exist, which the public spec already does. The log is per process: multi-instance
 resume (Redis Streams) is phase 6 (#122).
 
 ### Authentication and middleware (issue #34)

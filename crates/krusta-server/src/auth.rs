@@ -1,0 +1,203 @@
+//! Authentication: the [`Authenticator`] trait and [`SimpleAuth`] bearer tokens.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use krusta_core::runner::RequestContext;
+use krusta_core::{Error, ErrorCode, Result};
+use sha2::{Digest, Sha256};
+
+use crate::error::ApiError;
+
+/// Decides who a request comes from.
+///
+/// Return `Ok(context)` to let the request in, or an error with code `unauthorized` to
+/// answer `401`. Any other error code is answered with its own status.
+#[async_trait]
+pub trait Authenticator: Send + Sync {
+    /// Authenticates a request from its headers.
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<RequestContext>;
+}
+
+/// Static bearer tokens (`Authorization: Bearer <token>`).
+///
+/// Tokens are kept as SHA-256 digests and compared in constant time: neither a token's
+/// content nor its length leaks through response timing, and with several tokens every
+/// digest is compared, so timing does not reveal which one matched.
+///
+/// ```
+/// use krusta_server::SimpleAuth;
+///
+/// let auth = SimpleAuth::new().token("s3cret-token", "ana")?;
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Clone, Default)]
+pub struct SimpleAuth {
+    tokens: Vec<([u8; 32], String)>,
+}
+
+impl std::fmt::Debug for SimpleAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimpleAuth")
+            .field("tokens", &self.tokens.len())
+            .finish()
+    }
+}
+
+/// Name of the environment variable read by [`SimpleAuth::from_env`].
+pub const API_KEY_ENV: &str = "KRUSTA_API_KEY";
+
+impl SimpleAuth {
+    /// No tokens: every request is rejected until [`SimpleAuth::token`] adds one.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accepts `token` as user `user_id`. Empty tokens are rejected with `invalid_input`.
+    pub fn token(mut self, token: impl Into<String>, user_id: impl Into<String>) -> Result<Self> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(Error::invalid_input("API token must not be empty"));
+        }
+        self.tokens.push((digest(token.as_bytes()), user_id.into()));
+        Ok(self)
+    }
+
+    /// Reads one token from `KRUSTA_API_KEY`, as user `default`. `Ok(None)` when unset.
+    pub fn from_env() -> Result<Option<Self>> {
+        match std::env::var(API_KEY_ENV) {
+            Ok(token) => Self::new().token(token, "default").map(Some),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Constant-time equality of two digests: no early exit on the first difference.
+fn digests_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// The bearer token of a request, if any.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
+}
+
+#[async_trait]
+impl Authenticator for SimpleAuth {
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<RequestContext> {
+        let presented = bearer(headers).map(|t| digest(t.as_bytes()));
+        let mut user = None;
+        if let Some(presented) = presented {
+            for (expected, user_id) in &self.tokens {
+                // No `break`: compare every token so timing does not tell which matched.
+                if digests_equal(&presented, expected) && user.is_none() {
+                    user = Some(user_id);
+                }
+            }
+        }
+        user.map(RequestContext::for_user)
+            .ok_or_else(|| Error::new(ErrorCode::Unauthorized, "missing or invalid API token"))
+    }
+}
+
+/// The authenticated caller. Use it as an extractor in custom routes.
+///
+/// Without an authenticator configured, it holds an empty context.
+#[derive(Debug, Clone, Default)]
+pub struct Caller(pub RequestContext);
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = std::result::Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Ok(parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .unwrap_or_default()))
+    }
+}
+
+/// Middleware: authenticates the request and stores the [`Caller`] in its extensions.
+pub(crate) async fn require_auth(
+    State(auth): State<Option<Arc<dyn Authenticator>>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let context = match &auth {
+        Some(auth) => match auth.authenticate(request.headers()).await {
+            Ok(context) => context,
+            Err(err) => return ApiError(err).into_response(),
+        },
+        None => RequestContext::default(),
+    };
+    request.extensions_mut().insert(Caller(context));
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[tokio::test]
+    async fn valid_and_invalid_tokens() {
+        let auth = SimpleAuth::new()
+            .token("alpha", "ana")
+            .unwrap()
+            .token("beta", "bia")
+            .unwrap();
+        let ctx = auth.authenticate(&headers("Bearer beta")).await.unwrap();
+        assert_eq!(ctx.user_id.as_deref(), Some("bia"));
+        let ctx = auth.authenticate(&headers("bearer alpha")).await.unwrap();
+        assert_eq!(ctx.user_id.as_deref(), Some("ana"));
+        for bad in [
+            "Bearer gamma",
+            "Bearer alph",
+            "Basic alpha",
+            "alpha",
+            "Bearer ",
+        ] {
+            let err = auth.authenticate(&headers(bad)).await.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Unauthorized, "{bad}");
+        }
+        let err = auth.authenticate(&HeaderMap::new()).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unauthorized);
+    }
+
+    #[test]
+    fn empty_tokens_are_rejected() {
+        assert!(SimpleAuth::new().token("  ", "x").is_err());
+    }
+
+    #[test]
+    fn debug_does_not_print_tokens() {
+        let auth = SimpleAuth::new().token("alpha", "ana").unwrap();
+        assert!(!format!("{auth:?}").contains("alpha"));
+    }
+}

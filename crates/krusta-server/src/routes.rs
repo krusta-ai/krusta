@@ -1,0 +1,354 @@
+//! Handlers of the v1 routes.
+
+use std::convert::Infallible;
+
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{BoxStream, StreamExt};
+use krusta_core::api::{AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest};
+use krusta_core::event::EventEnvelope;
+use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::{Error, ErrorCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::auth::Caller;
+use crate::error::ApiError;
+use crate::state::ServerState;
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// Header carrying the id of a newly created run.
+pub const RUN_ID_HEADER: &str = "krusta-run-id";
+
+/// JSON body extractor that answers `invalid_input` in the API's error format.
+pub(crate) struct ApiJson<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(json_rejection(&rejection)),
+        }
+    }
+}
+
+fn json_rejection(rejection: &JsonRejection) -> ApiError {
+    ApiError(Error::invalid_input(rejection.body_text()))
+}
+
+/// Query extractor that answers `invalid_input` in the API's error format.
+pub(crate) struct ApiQuery<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::extract::Query::<T>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(query_rejection(&rejection)),
+        }
+    }
+}
+
+fn query_rejection(rejection: &QueryRejection) -> ApiError {
+    ApiError(Error::invalid_input(rejection.body_text()))
+}
+
+/// Parses a path segment into an id newtype, answering `invalid_input`.
+fn id<T: TryFrom<String, Error = Error>>(raw: String) -> ApiResult<T> {
+    T::try_from(raw).map_err(ApiError)
+}
+
+/// The routes under `/v1` that need authentication.
+pub(crate) fn protected() -> Router<ServerState> {
+    Router::new()
+        .route("/agents", get(list_agents))
+        .route("/agents/{agent_id}/runs", post(create_run))
+        .route("/runs/{run_id}", get(get_run))
+        .route("/runs/{run_id}/events", get(stream_events))
+        .route("/runs/{run_id}/resume", post(resume_run))
+        .route("/runs/{run_id}/cancel", post(cancel_run))
+        .route("/threads", get(list_threads))
+        .route(
+            "/threads/{thread_id}",
+            get(get_thread).delete(delete_thread),
+        )
+        .route("/threads/{thread_id}/messages", get(list_messages))
+        .route("/traces", get(list_traces))
+        .route("/traces/{trace_id}", get(get_trace))
+}
+
+/// The public routes under `/v1`.
+pub(crate) fn public() -> Router<ServerState> {
+    Router::new().route("/health", get(health))
+}
+
+/// Answer for unknown paths under `/v1`.
+pub(crate) async fn not_found() -> ApiError {
+    ApiError(Error::new(ErrorCode::NotFound, "no such route"))
+}
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse::default())
+}
+
+async fn list_agents(State(state): State<ServerState>) -> Json<Page<AgentInfo>> {
+    let items = state
+        .agents()
+        .map(|agent| AgentInfo {
+            id: agent.id().clone(),
+            description: agent.description().map(str::to_owned),
+            tools: agent.tools(),
+        })
+        .collect();
+    Json(Page {
+        items,
+        next_cursor: None,
+    })
+}
+
+fn wants_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.contains("text/event-stream"))
+}
+
+async fn create_run(
+    State(state): State<ServerState>,
+    Path(agent_id): Path<String>,
+    Caller(context): Caller,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<CreateRunRequest>,
+) -> ApiResult<Response> {
+    let agent_id: AgentId = id(agent_id)?;
+    let agent = state
+        .agent(&agent_id)
+        .ok_or_else(|| Error::not_found("agent", &agent_id))?;
+    let run_id = state.runs().start(agent, request, context).await?;
+    let run_header = HeaderValue::from_str(run_id.as_str())
+        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+    let result = if wants_sse(&headers) {
+        state
+            .runs()
+            .subscribe(&run_id, None)
+            .await
+            .map(|events| sse(events, &state))
+    } else {
+        state
+            .runs()
+            .wait(&run_id)
+            .await
+            .map(|result| Json(result).into_response())
+    };
+    // The run exists even when streaming it failed: always tell the client its id.
+    let mut response = result.unwrap_or_else(|err| ApiError(err).into_response());
+    response.headers_mut().insert(RUN_ID_HEADER, run_header);
+    Ok(response)
+}
+
+fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Response {
+    let frames = events.map(|envelope| {
+        let kind = serde_json::to_value(&envelope)
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let event = Event::default()
+            .id(envelope.seq.to_string())
+            .event(kind)
+            .json_data(&envelope)
+            .unwrap_or_else(|_| Event::default().comment("unserializable event"));
+        Ok::<_, Infallible>(event)
+    });
+    Sse::new(frames)
+        .keep_alive(KeepAlive::new().interval(state.runs().config().keep_alive))
+        .into_response()
+}
+
+async fn get_run(
+    State(state): State<ServerState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Response> {
+    let run_id: RunId = id(run_id)?;
+    let run = state
+        .runs()
+        .get(&run_id)
+        .await?
+        .ok_or_else(|| Error::not_found("run", &run_id))?;
+    Ok(Json(run).into_response())
+}
+
+async fn stream_events(
+    State(state): State<ServerState>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let run_id: RunId = id(run_id)?;
+    let after = match headers.get("last-event-id") {
+        None => None,
+        Some(value) => Some(
+            value
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .ok_or_else(|| {
+                    Error::invalid_input("`Last-Event-ID` must be a non-negative integer")
+                })?,
+        ),
+    };
+    let events = state.runs().subscribe(&run_id, after).await?;
+    Ok(sse(events, &state))
+}
+
+async fn resume_run(
+    State(state): State<ServerState>,
+    Path(run_id): Path<String>,
+    Caller(context): Caller,
+    ApiJson(request): ApiJson<ResumeRunRequest>,
+) -> ApiResult<Response> {
+    let run_id: RunId = id(run_id)?;
+    let run = state
+        .runs()
+        .resume(&run_id, request.payload, context)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(run)).into_response())
+}
+
+async fn cancel_run(
+    State(state): State<ServerState>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Response> {
+    let run_id: RunId = id(run_id)?;
+    let run = state.runs().cancel(&run_id).await?;
+    Ok(Json(run).into_response())
+}
+
+#[derive(Deserialize)]
+struct ListThreadsQuery {
+    resource_id: String,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TracesQuery {
+    agent_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+const fn default_limit() -> u32 {
+    50
+}
+
+fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
+    if !(1..=krusta_core::page::MAX_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError(Error::invalid_input(format!(
+            "`limit` must be between 1 and {}",
+            krusta_core::page::MAX_PAGE_SIZE
+        ))));
+    }
+    Ok(PageRequest { limit, cursor })
+}
+
+async fn list_threads(
+    State(state): State<ServerState>,
+    ApiQuery(query): ApiQuery<ListThreadsQuery>,
+) -> ApiResult<Response> {
+    let resource: ResourceId = id(query.resource_id)?;
+    let page = page(query.limit, query.cursor)?;
+    let threads = state.store().list_threads(&resource, &page).await?;
+    Ok(Json(threads).into_response())
+}
+
+async fn get_thread(
+    State(state): State<ServerState>,
+    Path(thread_id): Path<String>,
+) -> ApiResult<Response> {
+    let thread_id: ThreadId = id(thread_id)?;
+    let thread = state
+        .store()
+        .get_thread(&thread_id)
+        .await?
+        .ok_or_else(|| Error::not_found("thread", &thread_id))?;
+    Ok(Json(thread).into_response())
+}
+
+async fn delete_thread(
+    State(state): State<ServerState>,
+    Path(thread_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let thread_id: ThreadId = id(thread_id)?;
+    state.store().delete_thread(&thread_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_messages(
+    State(state): State<ServerState>,
+    Path(thread_id): Path<String>,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> ApiResult<Response> {
+    let thread_id: ThreadId = id(thread_id)?;
+    let page = page(query.limit, query.cursor)?;
+    if state.store().get_thread(&thread_id).await?.is_none() {
+        return Err(ApiError(Error::not_found("thread", &thread_id)));
+    }
+    let messages = state.store().list_messages(&thread_id, &page).await?;
+    Ok(Json(messages).into_response())
+}
+
+fn traces(state: &ServerState) -> ApiResult<&std::sync::Arc<dyn crate::TraceQuery>> {
+    state
+        .traces()
+        .ok_or_else(|| ApiError(Error::unsupported("this server does not keep traces")))
+}
+
+async fn list_traces(
+    State(state): State<ServerState>,
+    ApiQuery(query): ApiQuery<TracesQuery>,
+) -> ApiResult<Response> {
+    let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
+    let page = page(query.limit, query.cursor)?;
+    let list = traces(&state)?.list_traces(agent.as_ref(), &page).await?;
+    Ok(Json(list).into_response())
+}
+
+async fn get_trace(
+    State(state): State<ServerState>,
+    Path(trace_id): Path<String>,
+) -> ApiResult<Response> {
+    let valid = trace_id.len() == 32
+        && trace_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !valid {
+        return Err(ApiError(Error::invalid_input(
+            "trace id must be 32 lowercase hex characters",
+        )));
+    }
+    let trace = traces(&state)?
+        .get_trace(&trace_id)
+        .await?
+        .ok_or_else(|| Error::not_found("trace", &trace_id))?;
+    Ok(Json(trace).into_response())
+}

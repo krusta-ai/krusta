@@ -24,6 +24,9 @@ macros = ["dep:krusta-macros"]
 # Cloudflare AI Gateway and Workers AI. Needs Rust 1.97.1+.
 rig = ["dep:krusta-model-rig"]
 
+# HTTP API v1 server over Axum, with SSE (RFC 0006).
+server = ["dep:krusta-server"]
+
 # Pluggable backends (one crate each, see RFC 0003).
 postgres = ["dep:krusta-postgres"]
 redis = ["dep:krusta-redis"]
@@ -51,6 +54,7 @@ krusta-postgres = { workspace = true, optional = true }
 krusta-redis = { workspace = true, optional = true }
 krusta-sandbox = { workspace = true, optional = true }
 krusta-sqlite = { workspace = true, optional = true }
+krusta-server = { workspace = true, optional = true }
 krusta-studio = { workspace = true, optional = true }
 
 [dev-dependencies]
