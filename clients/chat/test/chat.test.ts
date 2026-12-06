@@ -136,7 +136,7 @@ describe("createChat", () => {
     const after = createChat({ client: second.client, agentId: "a", threadId: "t", storage });
     await after.restore();
 
-    expect(second.calls[0]).toMatchObject({ method: "streamRunEvents", args: ["run-1", { lastEventId: undefined }] });
+    expect(second.calls.find((c) => c.method === "streamRunEvents")).toMatchObject({ args: ["run-1", { lastEventId: undefined }] });
     expect(after.getState().turns).toHaveLength(1);
     expect(lastTurn(after)).toMatchObject({ status: "completed", parts: [{ type: "text", text: "Hello" }] });
     expect(storage.items.has("krusta-chat:a:t")).toBe(false);
@@ -155,7 +155,7 @@ describe("createChat", () => {
     hold.open();
     await flush();
     await chat.restore("run-1");
-    expect(calls[1]).toMatchObject({ method: "streamRunEvents", args: ["run-1", { lastEventId: 1 }] });
+    expect(calls.filter((c) => c.method === "streamRunEvents")).toMatchObject([{ args: ["run-1", { lastEventId: 1 }] }]);
     expect(chat.getState().turns).toHaveLength(2);
     expect(lastTurn(chat)).toMatchObject({ status: "completed", parts: [{ type: "text", text: "ab" }] });
   });
@@ -213,5 +213,73 @@ describe("createChat", () => {
       initialMessages: [{ id: "m1", role: "user", content: [{ type: "text", text: "earlier" }], created_at: 0 } as never],
     });
     expect(chat.getState().turns).toEqual([{ id: "m1", role: "user", text: "earlier" }]);
+  });
+
+  it("cancels a run stopped before its first event, once its id is known", async () => {
+    const hold = gate();
+    const { client, calls } = fakeClient([[hold.promise, env(0, "run_started"), env(1, "text_delta", { text: "x" })]]);
+    const chat = createChat({ client, agentId: "a" });
+    const sending = chat.send("hi");
+    await flush();
+    await chat.stop();
+    expect(chat.getState().status).toBe("ready");
+    hold.open();
+    await sending;
+    await flush();
+    expect(calls.filter((c) => c.method === "cancelRun")).toMatchObject([{ args: ["run-1"] }]);
+    expect(lastTurn(chat)).toMatchObject({ status: "cancelled", parts: [] });
+  });
+
+  it("does not let a stopped resume take over a newer run", async () => {
+    const resumed = gate();
+    const { client, calls } = fakeClient(
+      [[suspended(0)], [env(0, "run_started", { run_id: "run-2" }), env(1, "text_delta", { run_id: "run-2", text: "new" }), env(2, "run_finished", { run_id: "run-2", status: "completed", usage: { input_tokens: 0, output_tokens: 0 } })]],
+      {
+        resumeRun: async () => {
+          await resumed.promise;
+          return {} as never;
+        },
+      },
+    );
+    const chat = createChat({ client, agentId: "a" });
+    await chat.send("go");
+    const approving = chat.approve();
+    await chat.stop();
+    await chat.send("again");
+    resumed.open();
+    await approving;
+    expect(calls.filter((c) => c.method === "streamRunEvents")).toHaveLength(0);
+    expect(chat.getState().status).toBe("ready");
+    expect(lastTurn(chat)).toMatchObject({ runId: "run-2", status: "completed", parts: [{ type: "text", text: "new" }] });
+  });
+
+  it("keeps the run remembered when the stream fails for another reason than a gone run", async () => {
+    const storage = memoryStorage();
+    const { client } = fakeClient([[env(0, "run_started"), new KrustaError("unknown", "network", 0)]]);
+    const chat = createChat({ client, agentId: "a", threadId: "t", storage });
+    await chat.send("hi");
+    expect(storage.items.get("krusta-chat:a:t")).toBe("run-1");
+  });
+
+  it("does not replay a run that ended while the page was away when history is given", async () => {
+    const storage = memoryStorage();
+    storage.setItem("krusta-chat:a:t", "run-1");
+    const { client, calls } = fakeClient([], { getRun: (async () => ({ id: "run-1", status: "completed" })) as never });
+    const chat = createChat({ client, agentId: "a", threadId: "t", storage, initialMessages: [] });
+    await chat.restore();
+    expect(calls.filter((c) => c.method === "streamRunEvents")).toHaveLength(0);
+    expect(chat.getState().turns).toHaveLength(0);
+    expect(storage.items.size).toBe(0);
+  });
+
+  it("uses one thread for every message when only the owner is given", async () => {
+    const { client, calls } = fakeClient([[finished(0)], [finished(0)]]);
+    const chat = createChat({ client, agentId: "a", resourceId: "u1" });
+    await chat.send("one");
+    await chat.send("two");
+    const threads = calls.filter((c) => c.method === "streamRun").map((c) => (c.args[1] as { thread_id?: string }).thread_id);
+    expect(threads[0]).toMatch(/^[A-Za-z0-9_.:-]+$/);
+    expect(threads[1]).toBe(threads[0]);
+    expect(chat.getState().threadId).toBe(threads[0]);
   });
 });

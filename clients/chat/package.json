@@ -24,6 +24,10 @@
       "svelte": "./dist/svelte/index.js",
       "import": "./dist/svelte/index.js"
     },
+    "./svelte/store": {
+      "types": "./dist/svelte/store.d.ts",
+      "import": "./dist/svelte/store.js"
+    },
     "./svelte/KrustaChat.svelte": {
       "types": "./dist/svelte/KrustaChat.svelte.d.ts",
       "svelte": "./dist/svelte/KrustaChat.svelte"

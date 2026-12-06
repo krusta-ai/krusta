@@ -45,6 +45,10 @@ export function fakeClient(streams: Step[][] = [], overrides: Partial<KrustaClie
       calls.push({ method: "resumeRun", args });
       return {};
     },
+    getRun: async (...args: unknown[]) => {
+      calls.push({ method: "getRun", args });
+      return { id: args[0], status: "running" };
+    },
     cancelRun: async (...args: unknown[]) => {
       calls.push({ method: "cancelRun", args });
       return {};

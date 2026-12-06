@@ -80,7 +80,9 @@ Svelte 5. The component is shipped as source and compiled by your app's Svelte t
 {/key}
 ```
 
-`chatStore(options)` is the same chat as a Svelte store (`$store`) with its actions.
+`chatStore(options)` is the same chat as a Svelte store (`$store`) with its actions. Import it
+from `@krusta/chat/svelte/store` where no Svelte compiler runs (plain Node, other bundlers):
+`@krusta/chat/svelte` also exports the `.svelte` component.
 
 ## Options
 
@@ -88,7 +90,7 @@ Svelte 5. The component is shipped as source and compiled by your app's Svelte t
 | --- | --- |
 | `client` | A `KrustaClient`. |
 | `agentId` | The agent that answers. |
-| `threadId` | Conversation to continue; created on the first message when it does not exist. |
+| `threadId` | Conversation to continue; created on the first message when it does not exist (needs `resourceId`). Without it, a chat with a `resourceId` uses a random thread for its lifetime, and a chat with neither keeps no memory between messages. Pass it to keep the conversation (and reattach) across page loads. |
 | `resourceId` | Owner of the thread and the agent's memory, for example the user id. |
 | `initialMessages` | History to show first (`GET /v1/threads/{id}/messages`). |
 | `storage` | `sessionStorage` or `localStorage`: remembers the run in progress so a reloaded page reattaches to it. |
@@ -111,7 +113,14 @@ when they change.
 A dropped connection is resumed by `@krusta/client` with `Last-Event-ID`, without gaps or
 duplicates. With `storage`, the run id is kept until the run finishes, and a component that
 mounts again (after a reload or an Inertia visit) replays the run's events and continues it.
-Unmounting closes the stream but never cancels the run; the Stop button does.
+Unmounting closes the stream but never cancels the run; the Stop button does (also before
+the first event arrives: the run is cancelled as soon as its id is known). A run that ended
+while the page was away is not replayed when `initialMessages` is given, since its messages
+are in that history.
+
+A suspended run is reattached only from the `storage` it was remembered in. To approve runs
+started on another device, list them with `client.listRuns({ status: "suspended", agentId })`
+and call `chat.restore(runId)`.
 
 ## Tool approval
 

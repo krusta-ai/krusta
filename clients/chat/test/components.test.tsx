@@ -146,27 +146,36 @@ describe.each(Object.entries(frameworks))("%s KrustaChat", (_name, mountChat) =>
     expect(root.querySelector("img")).toBeNull();
     expect(root.textContent).toContain(evil);
   });
+
+  it("renders the approval box as text, never as HTML", async () => {
+    const evil = '<img src="x" onerror="alert(1)">';
+    const { root, settle } = setup([
+      [env(0, "suspended", { reason: evil, payload: { call_id: "c", name: evil, arguments: evil } })],
+    ]);
+    type(root, "hi");
+    await settle();
+    click(root, ".krusta-chat__send");
+    await settle();
+    expect(root.querySelector(".krusta-chat__approval")?.textContent).toContain(evil);
+    expect(root.querySelector("img")).toBeNull();
+  });
 });
 
 describe("react useChat", () => {
   it("reattaches once under StrictMode, without a duplicate turn", async () => {
     const { StrictMode } = await import("react");
-    const { gate, memoryStorage } = await import("./helpers.js");
+    const { memoryStorage } = await import("./helpers.js");
     const storage = memoryStorage();
     storage.setItem("krusta-chat:support:", "run-1");
-    const hold = gate();
-    // StrictMode mounts, unmounts (detach) and mounts again: two attachments.
-    const { client } = fakeClient([
-      [env(0, "run_started"), hold.promise],
-      [env(0, "run_started"), env(1, "text_delta", { text: "back" }), finished(2)],
-    ]);
+    // StrictMode mounts, unmounts (detach) and mounts again: only the second mount streams.
+    const { client, calls } = fakeClient([[env(0, "run_started"), env(1, "text_delta", { text: "back" }), finished(2)]]);
     const root = document.createElement("div");
     document.body.append(root);
     const reactRoot = createRoot(root);
     act(() => reactRoot.render(createElement(StrictMode, null, createElement(ReactChat, { client, agentId: "support", storage }))));
     cleanup = () => act(() => reactRoot.unmount());
-    hold.open();
     await act(flush);
+    expect(calls.filter((c) => c.method === "streamRunEvents")).toHaveLength(1);
     const turns = root.querySelectorAll(".krusta-chat__turn");
     expect(turns).toHaveLength(1);
     expect(turns[0]?.textContent).toBe("back");
