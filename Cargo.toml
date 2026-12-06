@@ -116,3 +116,7 @@ too_many_lines = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Krusta's own lints (`lints/`, run by `cargo xtask quality` with cargo-dylint).
+[workspace.metadata.dylint]
+libraries = [{ path = "lints" }]

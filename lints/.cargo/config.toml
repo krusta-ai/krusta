@@ -1,0 +1,3 @@
+# dylint libraries link with dylint-link (`cargo install dylint-link`).
+[target.'cfg(all())']
+linker = "dylint-link"

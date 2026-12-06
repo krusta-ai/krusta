@@ -126,6 +126,19 @@ const CHECKS: &[Check] = &[
         env: &[],
         requires: None,
     },
+    // Krusta's own lints (`lints/`, AGENTS.md rules 12 and 13) on library and binary code;
+    // tests may block in their setup. cargo-dylint builds them with their pinned nightly
+    // (rustup installs it on first use).
+    Check {
+        name: "lints",
+        program: "cargo",
+        args: Args::Fixed(&["dylint", "--all", "--", "--workspace", "--all-features"]),
+        env: &[(
+            "DYLINT_RUSTFLAGS",
+            "-D blocking_io_in_async -D public_type_not_send_sync",
+        )],
+        requires: Some("cargo-dylint"),
+    },
     Check {
         name: "test",
         program: "cargo",

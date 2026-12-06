@@ -1,0 +1,43 @@
+warning: `std::fs::read_to_string` blocks the async runtime
+  --> $DIR/blocking_io_in_async.rs:13:5
+   |
+LL |     std::fs::read_to_string(path)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
+   = note: `#[warn(blocking_io_in_async)]` on by default
+
+warning: `std::fs::File::open` blocks the async runtime
+  --> $DIR/blocking_io_in_async.rs:17:17
+   |
+LL |     let _file = std::fs::File::open(path);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
+
+warning: `std::thread::sleep` blocks the async runtime
+  --> $DIR/blocking_io_in_async.rs:18:5
+   |
+LL |     std::thread::sleep(Duration::from_millis(1));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
+
+warning: `std::net::TcpStream::connect` blocks the async runtime
+  --> $DIR/blocking_io_in_async.rs:22:19
+   |
+LL |     let _stream = std::net::TcpStream::connect("127.0.0.1:1");
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
+
+warning: `std::fs::metadata` blocks the async runtime
+  --> $DIR/blocking_io_in_async.rs:26:35
+   |
+LL |     async move { path.exists() && std::fs::metadata(path).is_ok() }
+   |                                   ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move it into `tokio::task::spawn_blocking`, or use the `tokio` equivalent
+
+warning: 5 warnings emitted
+

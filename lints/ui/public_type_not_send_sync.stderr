@@ -1,0 +1,35 @@
+warning: public type `UsesRc` is not Send + Sync
+  --> $DIR/public_type_not_send_sync.rs:12:12
+   |
+LL | pub struct UsesRc {
+   |            ^^^^^^
+   |
+   = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
+   = note: `#[warn(public_type_not_send_sync)]` on by default
+
+warning: public type `UsesCell` is not Sync
+  --> $DIR/public_type_not_send_sync.rs:16:10
+   |
+LL | pub enum UsesCell {
+   |          ^^^^^^^^
+   |
+   = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
+
+warning: public type `ServerBuilder` is not Send
+  --> $DIR/public_type_not_send_sync.rs:24:12
+   |
+LL | pub struct ServerBuilder {
+   |            ^^^^^^^^^^^^^
+   |
+   = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
+
+warning: public type `ReexportedOnly` is not Send + Sync
+  --> $DIR/public_type_not_send_sync.rs:38:16
+   |
+LL |     pub struct ReexportedOnly {
+   |                ^^^^^^^^^^^^^^
+   |
+   = help: use `Arc`, `Mutex` or atomics instead of `Rc`, `RefCell`, `Cell` or raw pointers
+
+warning: 4 warnings emitted
+
