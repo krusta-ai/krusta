@@ -1,0 +1,36 @@
+# Labels pull requests with no activity for 14 days as `stale`, with a comment. It never
+# closes them. Issues are left alone: the roadmap keeps many open on purpose.
+name: Stale pull requests
+
+on:
+  schedule:
+    - cron: "0 12 * * 1" # Mondays 12:00 UTC (09:00 in Fortaleza)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: stale-prs
+  cancel-in-progress: false
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # the action deletes its own saved-state cache
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+          days-before-pr-stale: 14
+          days-before-pr-close: -1
+          stale-pr-label: stale
+          exempt-pr-labels: pinned
+          exempt-draft-pr: true
+          stale-pr-message: >-
+            This pull request has had no activity for 14 days. Update it, close it, or label
+            it `pinned` to keep it out of this check.

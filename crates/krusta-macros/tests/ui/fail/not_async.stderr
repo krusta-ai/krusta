@@ -1,0 +1,5 @@
+error: `#[tool]` functions must be `async`
+ --> tests/ui/fail/not_async.rs:7:1
+  |
+7 | fn not_async(_ctx: &ToolContext, input: u32) -> Result<u32> {
+  | ^^

@@ -13,7 +13,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::api::{
-    self, Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SandboxDto, SandboxState,
+    Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SandboxDto, SandboxState,
     SessionExecResponse,
 };
 use crate::config::{DaytonaConfig, ImageSource};
@@ -182,6 +182,9 @@ impl SandboxProvider for DaytonaProvider {
 ///   `runAsync` and polled until Daytona reports its exit code; stdout and stderr then come
 ///   from the command's logs. The session is deleted afterwards.
 /// - `cwd` becomes `cd '<cwd>' && ...`; stdin is `/dev/null`.
+/// - Output: the command's logs are read in one response of at most
+///   [`DaytonaConfig::max_response_bytes`]; a command that printed more fails with
+///   `backend` (cap the output inside the sandbox to get a partial result instead).
 /// - Timeout: Daytona sessions have no server-side timeout, so the deadline is enforced
 ///   here. When it passes, the output so far is collected, the session is deleted (which
 ///   makes Daytona kill its processes) and `exit_code` is `None`. A command killed by a
@@ -208,23 +211,27 @@ impl DaytonaSandbox {
         timeout: Option<Duration>,
     ) -> Result<ExecOutput> {
         let deadline = timeout.map(|t| Instant::now() + t);
-        let started: SessionExecResponse = api::send_json(
-            self.api
-                .request(
-                    Method::POST,
-                    &self.url(&format!("/process/session/{session}/exec")),
-                )
-                .json(&json!({ "command": command, "runAsync": true, "async": true })),
-        )
-        .await?;
+        let started: SessionExecResponse = self
+            .api
+            .send_json(
+                self.api
+                    .request(
+                        Method::POST,
+                        &self.url(&format!("/process/session/{session}/exec")),
+                    )
+                    .json(&json!({ "command": command, "runAsync": true, "async": true })),
+            )
+            .await?;
         let command_url = self.url(&format!(
             "/process/session/{session}/command/{}",
             started.cmd_id
         ));
         let mut delay = EXEC_POLL_MIN;
         let exit_code = loop {
-            let status: CommandDto =
-                api::send_json(self.api.request(Method::GET, &command_url)).await?;
+            let status: CommandDto = self
+                .api
+                .send_json(self.api.request(Method::GET, &command_url))
+                .await?;
             if let Some(code) = status.exit_code {
                 break Some(code);
             }
@@ -241,11 +248,13 @@ impl DaytonaSandbox {
             tokio::time::sleep(wait).await;
             delay = (delay * 2).min(EXEC_POLL_MAX);
         };
-        let logs: CommandLogs = api::send_json(
-            self.api
-                .request(Method::GET, &format!("{command_url}/logs")),
-        )
-        .await?;
+        let logs: CommandLogs = self
+            .api
+            .send_json(
+                self.api
+                    .request(Method::GET, &format!("{command_url}/logs")),
+            )
+            .await?;
         Ok(ExecOutput {
             exit_code,
             stdout: logs.stdout,
@@ -263,21 +272,24 @@ impl Sandbox for DaytonaSandbox {
     async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput> {
         let command = shell::command_line(&request.command, request.cwd.as_deref())?;
         let session = next_session_id();
-        api::send(
-            self.api
-                .request(Method::POST, &self.url("/process/session"))
-                .json(&json!({ "sessionId": session })),
-        )
-        .await?;
+        self.api
+            .send(
+                self.api
+                    .request(Method::POST, &self.url("/process/session"))
+                    .json(&json!({ "sessionId": session })),
+            )
+            .await?;
         let result = self
             .run_in_session(&session, &command, request.timeout)
             .await;
         // Deleting the session also kills a command that is still running (timeout).
-        let deleted = api::send(self.api.request(
-            Method::DELETE,
-            &self.url(&format!("/process/session/{session}")),
-        ))
-        .await;
+        let deleted = self
+            .api
+            .send(self.api.request(
+                Method::DELETE,
+                &self.url(&format!("/process/session/{session}")),
+            ))
+            .await;
         match (result, deleted) {
             // A command past its timeout must not keep running unnoticed.
             (Ok(out), Err(e)) if out.exit_code.is_none() => Err(e),
@@ -290,12 +302,13 @@ impl Sandbox for DaytonaSandbox {
             return Err(Error::invalid_input(format!("invalid file path `{path}`")));
         }
         if let Some((parent, _)) = path.rsplit_once('/').filter(|(p, _)| !p.is_empty()) {
-            api::send(
-                self.api
-                    .request(Method::POST, &self.url("/files/folder"))
-                    .query(&[("path", parent), ("mode", "755")]),
-            )
-            .await?;
+            self.api
+                .send(
+                    self.api
+                        .request(Method::POST, &self.url("/files/folder"))
+                        .query(&[("path", parent), ("mode", "755")]),
+                )
+                .await?;
         }
         let part = Part::bytes(bytes.to_vec())
             .file_name(path.to_owned())
@@ -304,31 +317,30 @@ impl Sandbox for DaytonaSandbox {
         let form = Form::new()
             .text("files[0].path", path.to_owned())
             .part("files[0].file", part);
-        api::send(
-            self.api
-                .request(Method::POST, &self.url("/files/bulk-upload"))
-                .multipart(form),
-        )
-        .await?;
+        self.api
+            .send(
+                self.api
+                    .request(Method::POST, &self.url("/files/bulk-upload"))
+                    .multipart(form),
+            )
+            .await?;
         Ok(())
     }
 
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
-        let response = api::send(
-            self.api
-                .request(Method::GET, &self.url("/files/download"))
-                .query(&[("path", path)]),
-        )
-        .await
-        .map_err(|e| match e.code() {
-            ErrorCode::NotFound => Error::not_found("file", path),
-            _ => e,
-        })?;
-        let bytes = response
-            .bytes()
+        let response = self
+            .api
+            .send(
+                self.api
+                    .request(Method::GET, &self.url("/files/download"))
+                    .query(&[("path", path)]),
+            )
             .await
-            .map_err(|e| Error::new(ErrorCode::Backend, e.to_string()).with_source(e))?;
-        Ok(bytes.to_vec())
+            .map_err(|e| match e.code() {
+                ErrorCode::NotFound => Error::not_found("file", path),
+                _ => e,
+            })?;
+        self.api.body(response).await
     }
 
     async fn destroy(&self) -> Result<()> {
