@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use krusta_agent::{Agent, GenerateOptions};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput};
 use krusta_core::connector::TraceExporter;
 use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ThreadId, ToolName};
@@ -527,4 +527,44 @@ async fn a_dropped_generate_future_exports_cancelled_spans() {
         assert_eq!(span.status, error("cancelled"), "{}", span.name);
     }
     assert_eq!(named(&spans, "chat hanging").len(), 1);
+}
+
+#[tokio::test]
+async fn a_structured_fallback_marks_the_root_span_without_the_answer() {
+    const MARKER: &str = "MODEL-OUTPUT-MARKER-91c2";
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text(&format!("not json {MARKER}"))]);
+    let agent = traced(model, &recorder).build().unwrap();
+    let options = GenerateOptions::default()
+        .with_structured_retries(0)
+        .with_on_invalid_output(OnInvalidOutput::Fallback(json!({"x": 0})));
+
+    let result = agent.generate_as::<Point>("Point?", options).await.unwrap();
+    assert!(result.invalid.is_some());
+
+    let spans = recorder.single();
+    let root = root(&spans);
+    assert_eq!(root.status, SpanStatus::Ok);
+    assert_eq!(attr_of(root, attr::KRUSTA_OUTPUT_FALLBACK), &json!(true));
+    let all = serde_json::to_string(&spans).unwrap();
+    assert!(!all.contains(MARKER), "{all}");
+}
+
+#[tokio::test]
+async fn a_parsed_structured_answer_has_no_fallback_mark() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text(r#"{"x": 1}"#)]);
+    let agent = traced(model, &recorder).build().unwrap();
+
+    agent
+        .generate_as::<Point>("Point?", GenerateOptions::default())
+        .await
+        .unwrap();
+
+    let spans = recorder.single();
+    assert!(
+        !root(&spans)
+            .attributes
+            .contains_key(attr::KRUSTA_OUTPUT_FALLBACK)
+    );
 }

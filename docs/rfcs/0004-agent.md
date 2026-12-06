@@ -115,9 +115,20 @@ pub struct GenerateOptions {
     pub settings: Option<ModelSettings>,
     pub model: Option<Arc<dyn ModelProvider>>,
     pub structured_retries: u32,                  // default 1
+    pub on_invalid_output: OnInvalidOutput,       // default Strict
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
-// with_model, with_model_arc, with_structured_retries (all #[must_use])
+// with_model, with_model_arc, with_structured_retries, with_on_invalid_output
+// (all #[must_use])
+
+/// What generate_as does once the retries are spent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OnInvalidOutput {
+    #[default]
+    Strict,                 // fail with ErrorCode::Model
+    Fallback(Value),        // complete the run with this value (deserialized into T up front)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -151,7 +162,15 @@ impl AgentOutput { pub fn usage(&self) -> Usage; }
 
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub struct Structured<T> { pub value: T, pub output: AgentOutput }
+pub struct Structured<T> {
+    pub value: T,                         // parsed, or the fallback when `invalid` is Some
+    pub output: AgentOutput,
+    pub invalid: Option<InvalidAnswer>,   // why the model's last answer was not used
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidAnswer { pub message: String, pub line: usize, pub column: usize }
 
 /// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time),
 /// and a `FusedStream`: once it returned `None` it keeps returning `None`.
@@ -308,8 +327,9 @@ and `resource_id` are set:
    fails the run. `AgentOutput::messages` stays the new messages only.
 4. **A failed run saves nothing**, not even the input. The thread then holds only complete
    exchanges, and a caller retrying the request does not duplicate its input. (Recall
-   would drop a trailing unanswered user message anyway.) `generate_as` saves only when a
-   value was parsed; its correction messages are saved with the rest.
+   would drop a trailing unanswered user message anyway.) `generate_as` saves only when the
+   run completes (a parsed value or the fallback); its correction messages are saved with
+   the rest.
 5. A `thread_id` without a `resource_id` is `invalid_input` with memory (the thread's
    owner is unknown); a `resource_id` without a `thread_id` uses no memory. Without
    memory nothing is recalled or saved and the ids only reach tools and the `Run` record.
@@ -378,6 +398,16 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   the raw answer truncated to 2 KB (the serde error is the `source`). We use `model`
   rather than a new `invalid_output` code: the provider returned something unusable,
   which is exactly what `model` means, and a new `ErrorCode` is a wire change.
+- **Error strategy.** `on_invalid_output` decides what happens once the retries are spent:
+  `Strict` (default) fails as above; `Fallback(value)` completes the run with `value`
+  deserialized into `T`, and `Structured::invalid` holds the parse error (message, line,
+  column) as the flag that the value is not the model's. The fallback is deserialized
+  before the first model call, so one that does not fit `T` is `invalid_input` without
+  spending tokens (it is a `Value`, not a `T`, because `GenerateOptions` is not generic).
+  There is no separate "warn and return the raw text" strategy: a typed result has no
+  value to return. Its equivalent is `generate_as::<Option<T>>` with `Fallback(null)`: the
+  value is `None`, the raw answer is `output.text` and the problem is `invalid`. A run
+  that stops at `MaxSteps` still fails: there is no answer to fall back from.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
   the system prompt gets "Answer with only a JSON value that matches this JSON Schema …"
@@ -427,7 +457,7 @@ One trace per run (new random trace id), all children parented to the root:
 
 | Span | Kind | Attributes | Status |
 |------|------|------------|--------|
-| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind` | `ok`, or `error` `run failed: <code>` |
+| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind`, `krusta.output.fallback=true` (a `generate_as` run completed with its fallback value) | `ok`, or `error` `run failed: <code>` |
 | `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` `model call failed: <code>` |
 | `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` `tool failed: <code>` |
 
@@ -444,7 +474,8 @@ One trace per run (new random trace id), all children parented to the root:
   message (generic only for `internal` and `backend`), and the caller gets the full
   error. Two fixed messages complete the set: `generate_as`'s invalid-output error gives
   the root span `the model's answer does not match the output schema (line L, column C)`
-  (no answer, no serde message), and a dropped run gives `cancelled`.
+  (no answer, no serde message), and a dropped run gives `cancelled`. A run completed by
+  `OnInvalidOutput::Fallback` ends `ok`, marked only by `krusta.output.fallback=true`.
 - **Streaming timing.** With `stream`, a `chat` span lasts until the model's stream ends,
   and the stream is only pulled while the consumer polls the `AgentStream`: its duration
   includes the consumer's backpressure, not only the provider's latency.

@@ -7,7 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use krusta_agent::{Agent, GenerateOptions};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput};
 use krusta_core::ErrorCode;
 use krusta_core::connector::ThreadStore;
 use krusta_core::event::RunEvent;
@@ -258,4 +258,36 @@ async fn the_stream_saves_too() {
     ));
     assert_eq!(model.requests()[1].messages.len(), 3);
     assert_eq!(stored(&store, &thread).await.len(), 4);
+}
+
+#[tokio::test]
+async fn a_run_completed_by_the_structured_fallback_is_saved() {
+    let store = Arc::new(MemoryStore::new());
+    let model = ScriptedModel::new([text("It is hot."), text("Still hot.")]);
+    let agent = Agent::builder("mem")
+        .model_arc(Arc::clone(&model) as _)
+        .memory(Memory::new(Arc::clone(&store) as _))
+        .build()
+        .unwrap();
+    let (thread, resource) = ids();
+
+    let result = agent
+        .generate_as::<Option<i64>>(
+            "Temperature?",
+            options(&thread, &resource)
+                .with_on_invalid_output(OnInvalidOutput::Fallback(serde_json::Value::Null)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value, None);
+    let saved = stored(&store, &thread).await;
+    let roles: Vec<Role> = saved.iter().map(|(role, _)| *role).collect();
+    assert_eq!(
+        roles,
+        [Role::User, Role::Assistant, Role::User, Role::Assistant],
+        "input, invalid answer, correction, invalid answer"
+    );
+    assert_eq!(saved[0].1, "Temperature?");
+    assert_eq!(saved[3].1, "Still hot.");
 }
