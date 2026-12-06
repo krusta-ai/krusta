@@ -52,6 +52,8 @@ bug is `type:bug`.
 - `crate:<name>` (repository `krusta` only): the crate the change lives in, for example
   `crate:core` for `krusta-core`, `crate:krusta` for the facade, `crate:xtask` for
   repository automation.
+- In `krusta`, code changes carry `crate:*` (CLI code is `crate:cli`); add an `area:*` only
+  when the change belongs to a roadmap area that spans crates.
 - `area:<name>`: the product area across crates and repositories (`area:agents`,
   `area:storage`, `area:observe`, `area:spec`, `area:docs`, ...). Use it for epics, roadmap
   items, and in `krusta-site` and `krusta-platform`, which have no crates.

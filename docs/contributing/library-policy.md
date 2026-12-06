@@ -26,7 +26,7 @@ is needed for:
 - a new public type or trait, or a change to an existing one;
 - any change to a wire type, the HTTP API or a streamed event;
 - a new connector trait or a new kind of backend;
-- anything that contradicts an accepted RFC.
+- anything that contradicts an RFC, whether `Proposed` or `Accepted`.
 
 An RFC is not needed for bug fixes, internal refactors, docs, tests, or a new backend that
 implements an existing trait.
@@ -34,8 +34,10 @@ implements an existing trait.
 Process: open an issue labelled `type:rfc`, then a pull request that adds
 `docs/rfcs/NNNN-short-title.md` from the template in the [RFC index](../rfcs/README.md). The
 RFC holds the complete types (structs, enums, traits, errors, with doc comments) and the
-reasons behind them. It merges as `Proposed` for discussion and is marked `Accepted` once maintainers agree; the code follows in separate pull
-requests that reviewers check against it. Changing an accepted RFC takes a new pull request
+reasons behind them. It merges as `Accepted` after discussion, as the [RFC index](../rfcs/README.md) says; the code
+follows in separate pull requests that reviewers check against it. RFCs still marked
+`Proposed` (the phase 0 set) bind the code in the same way until they change. Changing an
+RFC takes a new pull request
 that says what changed and why.
 
 ## Versioning and semver

@@ -72,7 +72,8 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
 
 ### Workflow (details: CONTRIBUTING.md, docs/contributing/)
 26. Branches are `<type>/<issue>-<short-description>` with `type` in `feat`, `fix`,
-    `refactor`, `style`, `perf`, `test`, `docs`, `chore`. No personal or tool prefixes.
+    `refactor`, `style`, `perf`, `test`, `docs`, `chore` (`<type>/<short-description>` when
+    there is no issue). No personal or tool prefixes.
 27. Commit subjects and PR titles are `<crate or area>: <imperative summary>`. PR bodies
     use the template and say `Fixes #N`. PRs are squash-merged after review and green CI.
 28. Every issue and PR has exactly one `type:*` label and the `crate:*` or `area:*` labels it

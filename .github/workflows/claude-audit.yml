@@ -60,7 +60,7 @@ jobs:
                This repository and its run logs are public. Never describe a vulnerability
                that can be exploited, or a committed secret: count it in
                `withheld_vulnerabilities` and give no detail at all (no file, no title).
-               Maintainers then audit privately, as SECURITY.md describes.
+               Maintainers then follow up privately, as SECURITY.md describes.
                Every problem must point to a file and line. Skip matters of taste, and skip
                anything you are not confident about.
             3. List the issues already filed by earlier audits:
@@ -107,8 +107,8 @@ jobs:
               *) echo "Skipping finding with unknown category: $category"; continue ;;
             esac
             case "$(jq -r '.severity' <<<"$item")" in
-              critical) priority_label="priority:p0" ;;
-              high) priority_label="priority:p1" ;;
+              # p0 is for exploitable problems, which this public job never files.
+              critical|high) priority_label="priority:p1" ;;
               medium) priority_label="priority:p2" ;;
               *) priority_label="priority:p3" ;;
             esac
@@ -122,6 +122,6 @@ jobs:
           done
           withheld="$(jq -r '.withheld_vulnerabilities // 0' <<<"$FINDINGS")"
           if [[ "$withheld" =~ ^[0-9]+$ && "$withheld" -gt 0 ]]; then
-            echo "::error::The audit found $withheld possible vulnerabilities and did not file them publicly. Run a private audit (see SECURITY.md)."
+            echo "::error::The audit needs maintainer follow-up (SECURITY.md, Maintainer process)."
             exit 1
           fi

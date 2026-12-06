@@ -25,6 +25,22 @@ publicly.
 
 Please give us a reasonable time to ship a fix before you disclose the problem publicly.
 
+## Maintainer process
+
+When a maintainer, a contributor or one of our automated checks finds a problem that can be
+exploited, it is handled privately, never in a public issue:
+
+1. A maintainer opens a draft advisory (Security tab, "Advisories", "New draft security
+   advisory") with the details, the affected versions and a severity.
+2. The fix is developed in the advisory's temporary private fork, reviewed there, and
+   merged when the release is ready.
+3. The advisory is published with the release, crediting the reporter.
+
+The weekly automated audit runs in public, so it never records details of an exploitable
+problem. When it suspects one, its run fails with "needs maintainer follow-up"; a
+maintainer then runs the same audit on a private copy of the repository and records what
+it finds as a draft advisory, as above. The run is not marked resolved until that is done.
+
 ## Supported versions
 
 Krusta has not published a release yet. Until 1.0, only the latest release (and `main`)

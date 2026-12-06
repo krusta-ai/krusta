@@ -15,7 +15,7 @@ if [[ $# -lt 1 ]]; then
 fi
 repo="$1"
 file="${2:-$(dirname "$0")/../labels.json}"
-name="${repo#*/}"
+name="$(tr '[:upper:]' '[:lower:]' <<<"${repo#*/}")"
 
 # GitHub label names are case-insensitive, so compare them in lowercase.
 existing="$(gh api "repos/$repo/labels?per_page=100" --paginate --jq '.[].name | ascii_downcase')"
