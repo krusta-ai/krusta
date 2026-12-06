@@ -1,7 +1,9 @@
-//! Tables of `LaravelStore`: threads, messages, runs and checkpoints.
+//! Tables of `LaravelStore`: threads, messages, runs, checkpoints and queued-run records.
 //!
-//! The package migration in `database/migrations` calls [`create_tables`]; tests call it
-//! directly on a connection made without an app.
+//! The package migrations in `database/migrations` call [`create_tables`] and
+//! [`create_queued_runs_table`]; tests call them directly on a connection made without an
+//! app. A released migration never changes, so a table added later gets its own statements
+//! and its own migration.
 //!
 //! Every statement uses `IF NOT EXISTS`, so the migration also runs on a PostgreSQL
 //! database where `krusta-postgres` already created the same tables. Timestamps are integer
@@ -112,13 +114,46 @@ const SQLITE: &[&str] = &[
     ) STRICT",
 ];
 
-/// Creates the tables of `LaravelStore` for the connection's driver, unless they exist.
+/// `krusta_queued_runs`: one opaque JSON record (`QueuedRun`) per run id. Independent of
+/// `krusta_runs`, like `krusta_checkpoints`: no foreign key, so a record may exist without
+/// its run and is never deleted with it.
+const POSTGRES_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_runs (
+        run_id TEXT PRIMARY KEY,
+        body   JSONB NOT NULL
+    )"];
+
+const MYSQL_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_runs (
+        run_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+        body   JSON NOT NULL
+    ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4"];
+
+const SQLITE_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_runs (
+        run_id TEXT PRIMARY KEY NOT NULL,
+        body   TEXT NOT NULL
+    ) STRICT"];
+
+/// Creates the tables of the first migration (threads, messages, runs and checkpoints) for
+/// the connection's driver, unless they exist.
 pub(crate) async fn create_tables(connection: &AnyConnection) -> laravel::Result<()> {
     let statements = match connection.driver() {
         Driver::Postgres => POSTGRES,
         Driver::MySql | Driver::MariaDb => MYSQL,
         Driver::Sqlite => SQLITE,
     };
+    run(connection, statements).await
+}
+
+/// Creates `krusta_queued_runs` for the connection's driver, unless it exists.
+pub(crate) async fn create_queued_runs_table(connection: &AnyConnection) -> laravel::Result<()> {
+    let statements = match connection.driver() {
+        Driver::Postgres => POSTGRES_QUEUED_RUNS,
+        Driver::MySql | Driver::MariaDb => MYSQL_QUEUED_RUNS,
+        Driver::Sqlite => SQLITE_QUEUED_RUNS,
+    };
+    run(connection, statements).await
+}
+
+async fn run(connection: &AnyConnection, statements: &[&'static str]) -> laravel::Result<()> {
     for statement in statements {
         connection.query(*statement).statement().await?;
     }
