@@ -2,9 +2,10 @@
 //! and 25).
 //!
 //! - **coverage**: line, function and region coverage of the workspace tests, with
-//!   `cargo llvm-cov`. Writes `target/metrics/lcov.info` for editors and coverage services.
-//! - **complexity**: the most complex functions (cognitive and cyclomatic complexity), with
-//!   `rust-code-analysis-cli`.
+//!   `cargo llvm-cov`. Writes `target/metrics/lcov.info` for editors and coverage services;
+//!   the raw profiles stay under `target/llvm-cov-target/`.
+//! - **complexity**: the most complex functions (cognitive and cyclomatic complexity) of the
+//!   `.rs` files, test code included, with `rust-code-analysis-cli`.
 //! - **hotspots**: the files that are both complex and often changed: the file's cognitive
 //!   complexity times the number of commits that touched it (`git log`). Start a refactor
 //!   with these (rule 25).
@@ -19,6 +20,8 @@ use std::process::{Command, ExitCode};
 
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::quality::{is_installed, tail};
 
 /// Version of the JSON report format. Bump on breaking changes.
 const REPORT_VERSION: u32 = 1;
@@ -55,7 +58,7 @@ impl Outcome {
         }
     }
 
-    fn not_run(status: Status, output: String) -> Self {
+    fn new(status: Status, output: String) -> Self {
         Self { status, output }
     }
 }
@@ -177,7 +180,7 @@ pub(crate) fn run(json: bool) -> ExitCode {
                     functions: Vec::new(),
                 },
                 Hotspots {
-                    outcome: Outcome::not_run(Status::Skipped, reason),
+                    outcome: Outcome::new(Status::Skipped, reason),
                     files: Vec::new(),
                 },
             )
@@ -205,40 +208,37 @@ pub(crate) fn run(json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Runs a command in `root`. A missing tool is `Skipped`, a failing one `Fail`.
+/// Runs a command in `root`. A tool that is not installed is `Skipped`; one that cannot
+/// start for another reason, or fails, is `Fail`.
 fn run_tool(root: &Path, program: &str, args: &[&str]) -> Result<Vec<u8>, Outcome> {
     let command = format!("{program} {}", args.join(" "));
     match Command::new(program).args(args).current_dir(root).output() {
         Ok(out) if out.status.success() => Ok(out.stdout),
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-            Err(Outcome::not_run(
+            Err(Outcome::new(
                 Status::Fail,
                 format!("`{command}` failed:\n{}", tail(&text, OUTPUT_TAIL_LINES)),
             ))
         }
-        Err(err) => Err(Outcome::not_run(
-            Status::Skipped,
+        Err(err) => Err(Outcome::new(
+            if err.kind() == std::io::ErrorKind::NotFound {
+                Status::Skipped
+            } else {
+                Status::Fail
+            },
             format!("could not start `{command}`: {err}"),
         )),
     }
 }
 
-/// Whether a Cargo subcommand is installed (`cargo <name> --version` succeeds).
-fn has_cargo_subcommand(name: &str) -> bool {
-    Command::new("cargo")
-        .args([name, "--version"])
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
 fn coverage(root: &Path, out_dir: &Path) -> Coverage {
     let skipped = |output: String| Coverage {
-        outcome: Outcome::not_run(Status::Skipped, output),
+        outcome: Outcome::new(Status::Skipped, output),
         totals: None,
         lcov: None,
     };
-    if !has_cargo_subcommand("llvm-cov") {
+    if !is_installed("cargo-llvm-cov") {
         return skipped(
             "cargo-llvm-cov is not installed: cargo install cargo-llvm-cov --locked \
              && rustup component add llvm-tools-preview"
@@ -295,7 +295,7 @@ fn coverage(root: &Path, out_dir: &Path) -> Coverage {
             lcov: Some(format!("{OUT_DIR}/lcov.info")),
         },
         Err(message) => Coverage {
-            outcome: Outcome::not_run(Status::Fail, message),
+            outcome: Outcome::new(Status::Fail, message),
             totals: None,
             lcov: None,
         },
@@ -319,47 +319,68 @@ fn analyse(root: &Path, out_dir: &Path) -> Result<Analysis, Outcome> {
     // Old results of deleted files would otherwise stay in the report.
     if rca_dir.exists() {
         fs::remove_dir_all(&rca_dir).map_err(|err| {
-            Outcome::not_run(
+            Outcome::new(
                 Status::Fail,
                 format!("cannot clear {}: {err}", rca_dir.display()),
             )
         })?;
     }
     fs::create_dir_all(&rca_dir).map_err(|err| {
-        Outcome::not_run(
+        Outcome::new(
             Status::Fail,
             format!("cannot create {}: {err}", rca_dir.display()),
         )
     })?;
     let Some(rca_arg) = rca_dir.to_str() else {
-        return Err(Outcome::not_run(
+        return Err(Outcome::new(
             Status::Skipped,
             format!("{} is not valid UTF-8", rca_dir.display()),
         ));
     };
-    let mut args = vec!["--metrics", "--output-format", "json", "--output", rca_arg];
+    // `--include`: only Rust. The tool also measures JavaScript, such as the Studio bundle
+    // that `cargo xtask studio` builds into `crates/krusta-studio/assets/`.
+    let mut args = vec![
+        "--metrics",
+        "--output-format",
+        "json",
+        "--output",
+        rca_arg,
+        "--include",
+        "*.rs",
+    ];
     for dir in SOURCE_DIRS {
         args.extend(["--paths", dir]);
     }
     run_tool(root, "rust-code-analysis-cli", &args).map_err(|outcome| match outcome.status {
-        Status::Skipped => Outcome::not_run(
+        Status::Skipped => Outcome::new(
             Status::Skipped,
-            "rust-code-analysis-cli is not installed: \
-             cargo install rust-code-analysis-cli --locked"
-                .to_owned(),
+            format!(
+                "{}\ninstall it with: cargo install rust-code-analysis-cli --locked",
+                outcome.output
+            ),
         ),
         _ => outcome,
     })?;
 
+    let files = json_files(&rca_dir);
+    if files.is_empty() {
+        return Err(Outcome::new(
+            Status::Fail,
+            format!(
+                "rust-code-analysis-cli wrote no results to {}",
+                rca_dir.display()
+            ),
+        ));
+    }
     let mut analysis = Analysis::default();
-    for path in json_files(&rca_dir) {
+    for path in files {
         let value = fs::read(&path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))
             .and_then(|bytes| {
                 serde_json::from_slice::<Value>(&bytes)
                     .map_err(|err| format!("cannot parse {}: {err}", path.display()))
             })
-            .map_err(|message| Outcome::not_run(Status::Fail, message))?;
+            .map_err(|message| Outcome::new(Status::Fail, message))?;
         add_file(&mut analysis, &value);
     }
     Ok(analysis)
@@ -390,6 +411,9 @@ fn add_file(analysis: &mut Analysis, unit: &Value) {
         return;
     };
     let file = file.trim_start_matches("./").replace('\\', "/");
+    if Path::new(&file).extension().is_none_or(|ext| ext != "rs") {
+        return;
+    }
     if let Some(cognitive) = metric(unit, "cognitive") {
         analysis.files.insert(file.clone(), cognitive);
     }
@@ -481,11 +505,6 @@ fn hotspots(complexity: &HashMap<String, f64>, changes: &HashMap<String, u64>) -
     });
     files.truncate(TOP);
     files
-}
-
-fn tail(text: &str, lines: usize) -> String {
-    let all: Vec<&str> = text.lines().collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 fn print_outcome(section: &str, outcome: &Outcome) {
@@ -593,6 +612,24 @@ mod tests {
                 cyclomatic: 4.0,
             }]
         );
+    }
+
+    #[test]
+    fn ignores_files_that_are_not_rust() {
+        let unit = serde_json::json!({
+            "name": "crates/krusta-studio/assets/index.js",
+            "kind": "unit",
+            "metrics": {"cognitive": {"sum": 6000.0}, "cyclomatic": {"sum": 900.0}},
+            "spaces": [{
+                "name": "f", "kind": "function", "start_line": 1,
+                "metrics": {"cognitive": {"sum": 6000.0}, "cyclomatic": {"sum": 900.0}},
+                "spaces": []
+            }]
+        });
+        let mut analysis = Analysis::default();
+        add_file(&mut analysis, &unit);
+        assert_eq!(analysis.files, HashMap::new());
+        assert_eq!(analysis.functions, Vec::new());
     }
 
     #[test]
