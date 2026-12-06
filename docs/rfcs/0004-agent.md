@@ -2,7 +2,7 @@
 
 - Status: Proposed
 - Phase: 1
-- Issues: #14, #15, #16, #17
+- Issues: #14, #15, #16, #17, #18, #19
 
 ## Summary
 
@@ -66,7 +66,10 @@ impl Agent {
     ) -> Result<Structured<T>>;
 }
 
+/// Clone (an invalid id is kept in an `Arc` until `build`), so one partly configured
+/// builder can start several agents. `Debug` shows the model's info, not the provider.
 #[must_use]
+#[derive(Clone)]
 pub struct AgentBuilder { /* … */ }
 impl AgentBuilder {
     pub fn description(self, description: impl Into<String>) -> Self;
@@ -98,8 +101,9 @@ impl AgentInput {
     pub fn into_messages(self) -> Vec<Message>;
 }
 
-/// Per-run options; `Default` uses the agent's own settings.
-#[derive(Clone, Debug)]
+/// Per-run options; `Default` uses the agent's own settings. `Debug` is written by hand
+/// and shows the override model's `ModelInfo`, not the provider.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct GenerateOptions {
     pub run_id: Option<RunId>,                    // generated when None
@@ -112,7 +116,7 @@ pub struct GenerateOptions {
     pub structured_retries: u32,                  // default 1
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
-// with_model, with_model_arc, with_structured_retries
+// with_model, with_model_arc, with_structured_retries (all #[must_use])
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -148,7 +152,9 @@ impl AgentOutput { pub fn usage(&self) -> Usage; }
 #[non_exhaustive]
 pub struct Structured<T> { pub value: T, pub output: AgentOutput }
 
-/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time).
+/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time),
+/// and a `FusedStream`: once it returned `None` it keeps returning `None`.
+#[must_use = "streams do nothing unless polled"]
 pub struct AgentStream { /* driver future + bounded receiver */ }
 impl AgentStream { pub fn run_id(&self) -> &RunId; }
 
