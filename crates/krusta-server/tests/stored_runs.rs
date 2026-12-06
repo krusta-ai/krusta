@@ -1414,6 +1414,10 @@ async fn live_runs_of_two_tenants_with_the_same_id_are_kept_apart() {
         let run = run.expect("each tenant sees its own live run");
         assert_eq!(&run.tenant_id, tenant);
         assert_eq!(run.status(), RunStatus::Running);
+        let live = runs
+            .list(&in_tenant(tenant), None, None, &PageRequest::default())
+            .unwrap();
+        assert_eq!(live.items.len(), 1, "{tenant} lists only its own live run");
     }
 
     acme_tx.send(finished()).unwrap();

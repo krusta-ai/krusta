@@ -390,7 +390,7 @@ impl RunManager {
 
     /// The live run `id` of the caller's tenant if `caller` started it. A run of another
     /// caller is [`Lookup::Hidden`], answered like an unknown run; a run of another tenant
-    /// is not in the caller's part of the table at all.
+    /// has a different key and is never found.
     fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
         let key = (caller.caller.scope.tenant_id.clone(), id.clone());
         let entry = self.runs().get(&key).cloned();
