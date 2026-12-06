@@ -316,35 +316,53 @@ of `requires_approval` alone; unknown tools are then rejected earlier, at the pa
 step. A `Deny` is fed back like `Reject`, with code
 `policy_denied` (RFC 0010). `CallDecision` stays private.
 
-**Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its
-validate step already runs for calls that need approval: `check_call` passes the arguments
-to `Tool::check_input` before it returns `NeedsApproval`, and an error becomes `Reject`, so
-the model receives it as the call's result and the run does not suspend. No person is asked
-to approve a call whose arguments do not parse.
+**Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its parse
+and validate steps already run for calls that need approval: before `check_call` returns
+`NeedsApproval`, it rejects arguments that are not a JSON object (every tool) and passes the
+others to `Tool::check_input`. An error becomes `Reject`: the model receives it as the
+call's result. A tool that implements the check (every `TypedTool`, and any tool that
+overrides `check_input`) is therefore never put in front of a person with arguments that
+do not parse; a tool with the default (MCP and other runtime tools) only gets the
+JSON-object check.
 
 ```rust
 // krusta_core::tool
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Checks arguments without running the tool. Default: accepts everything (MCP and
-    /// other runtime tools, whose schema is not known as a Rust type).
-    fn check_input(&self, input: &Value) -> Result<()> { Ok(()) }
+    /// other runtime tools, whose schema is not known as a Rust type). A tool that wraps
+    /// another forwards it.
+    fn check_input(&self, _input: &Value) -> Result<()> { Ok(()) }
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value>;
 }
 pub trait TypedTool: Send + Sync {
     // ... Input, Output, NAME, DESCRIPTION, REQUIRES_APPROVAL ...
-    /// Checks parsed arguments beyond their type (an empty question, a duplicate label).
-    /// Default `Ok(())`. Runs in `check_input` and in `call`, before `run`.
-    fn validate(&self, input: &Self::Input) -> Result<()> { Ok(()) }
+    /// Checks parsed arguments beyond their type (an empty question, a duplicate label),
+    /// with `invalid_input`. Default `Ok(())`. Runs in `check_input` and in `call`, before
+    /// `run`.
+    fn validate(&self, _input: &Self::Input) -> Result<()> { Ok(()) }
     async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
 }
 ```
 
-The blanket `Tool` impl of a `TypedTool` implements `check_input` as parsing `Input` plus
-`validate`, with the same `invalid_input` error as `call`. The method is synchronous and
-cheap: it must not do I/O. Calls that need no approval are still checked by `call` alone
-(parsing twice buys nothing); a call rejected here counts against
-`max_invalid_tool_calls` once the pipeline lands.
+- The blanket `Tool` impl of a `TypedTool` implements `check_input` as parsing `Input`
+  plus `validate`, with the same `invalid_input` error as `call`. Other codes are passed to
+  the model unchanged.
+- `check_input` and `validate` are pure: the same arguments always give the same answer,
+  with no I/O and no state. `check_call` runs more than once for a suspended call (when
+  the step is decided, for `pending_approval`, and on resume), and must decide the same way
+  each time.
+- In a step with several calls, a rejected call does not stop the others: if another call
+  still needs approval, the run suspends as before; the rejected call is not in the
+  `ToolApprovalRequest` (naming it in a response is `invalid_input`, as for any call that
+  does not wait for approval) and gets its error result in call order when the step
+  finishes. If no call needs approval any more, the step runs without suspending.
+- Calls that need no approval are checked by `call` alone today (parsing twice buys
+  nothing). In Phase 4, `check_input` is step 2 of RFC 0012 for every call, and the calls
+  it rejects count against `max_invalid_tool_calls`; the early check for approval calls is
+  the interim behaviour.
+- Tools written with `#[tool]` get the default `validate`; an attribute for it is an open
+  question.
 
 #### Tool approval (#19)
 
@@ -918,16 +936,16 @@ pub enum AskUserAnswer { Text(String), Choices(Vec<String>) }   // a string or a
 ```
 
 - A call suspends the run (`tool_approval`); the pending call's `arguments` are the
-  `AskUserInput`, so the suspend payload carries the structured question. The arguments
-  are not checked before the run suspends (#521, a pre-approval check for every tool), so
-  clients handle a malformed question, for example by declining it with a reason.
+  `AskUserInput`, so the suspend payload carries the structured question. `AskUser`
+  implements `TypedTool::validate` (an empty question or label, a repeated label,
+  `multi_select` without options), so a malformed question returns `invalid_input` to the
+  model and is never shown to a person.
 - The client resumes with the answer as the call's `output`: a string (free text or single
   select) or a list of strings (multi select). Answers are not checked against the options,
   so a custom ("other") answer is allowed. Declining tells the model nobody answered.
 - When the tool runs without an answer (approved without `output`, or outside a run) it
-  checks the input (`invalid_input` for an empty question or label, a repeated label, or
-  `multi_select` without options) and returns a readable fallback with the question and
-  options, so the model can ask in its reply instead.
+  returns a readable fallback with the question and options, so the model can ask in its
+  reply instead.
 
 ### Facade
 
