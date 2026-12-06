@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(builder.endpoint, DEFAULT_ENDPOINT);
         assert_eq!(builder.timeout, DEFAULT_TIMEOUT);
         assert_eq!(builder.service_name, DEFAULT_SERVICE_NAME);
-        assert!(builder.headers.is_empty());
+        assert_eq!(builder.headers, []);
         builder.build().unwrap();
     }
 

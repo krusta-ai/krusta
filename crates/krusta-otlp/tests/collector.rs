@@ -123,7 +123,7 @@ async fn sends_one_otlp_json_request_per_batch() {
 async fn empty_batch_sends_nothing() {
     let server = collector(200).await;
     exporter(&server).export(&[]).await.unwrap();
-    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
 
 #[tokio::test]

@@ -214,6 +214,15 @@ mod tests {
     use krusta_core::trace::{TraceId, UnixNanos};
     use serde_json::json;
 
+    /// An OTLP attribute list sorted by key: `serde_json::Map` keeps insertion order when
+    /// another crate enables its `preserve_order` feature.
+    fn sorted(mut attributes: Value) -> Value {
+        if let Value::Array(items) = &mut attributes {
+            items.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+        }
+        attributes
+    }
+
     fn record(kind: SpanKind, status: SpanStatus, attributes: Value) -> SpanRecord {
         SpanRecord {
             trace_id: TraceId::from_u128(0xabc),
@@ -259,7 +268,7 @@ mod tests {
             json!({"code": 2, "message": "model call failed: timeout"})
         );
         assert_eq!(
-            span["attributes"],
+            sorted(span["attributes"].clone()),
             json!([
                 {"key": "flag", "value": {"boolValue": true}},
                 {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "12"}},
@@ -290,7 +299,7 @@ mod tests {
         let attributes = key_values(values.as_object().unwrap());
         let body = serde_json::to_value(attributes).unwrap();
         assert_eq!(
-            body,
+            sorted(body),
             json!([
                 {"key": "big", "value": {"doubleValue": 1.844_674_407_370_955_2e19}},
                 {"key": "list", "value": {"arrayValue": {"values": [
