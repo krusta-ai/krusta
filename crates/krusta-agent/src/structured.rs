@@ -345,10 +345,10 @@ async fn call(structurer: &Structurer<'_>, request: &ModelRequest) -> Result<Mod
     let span = structurer
         .tracer
         .map(|tracer| (tracer, tracer.start_chat(&model.info())));
-    let result = if matches!(structurer.sink, Sink::Discard) {
-        model.generate(request).await
-    } else {
+    let result = if structurer.sink.streams() {
         stream_model(model.as_ref(), request, structurer.sink).await
+    } else {
+        model.generate(request).await
     };
     if let Some((tracer, span_id)) = span {
         tracer.end_chat(&span_id, result.as_ref().map(|r| r.usage));

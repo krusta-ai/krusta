@@ -424,3 +424,76 @@ async fn the_stream_is_fused_and_knows_its_run() {
     assert!(futures_core::stream::FusedStream::is_terminated(&stream));
     assert!(stream.next().await.is_none());
 }
+
+#[tokio::test]
+async fn a_root_object_sends_no_elements() {
+    let model = ScriptedModel::new([chunks(
+        &["{\"city\": \"Recife\", ", "\"celsius\": 29}"],
+        &[],
+    )]);
+
+    let (seen, done) =
+        collect(agent(&model).stream_as::<Weather>("Weather?", GenerateOptions::default())).await;
+
+    assert!(done.is_ok());
+    assert!(!seen.iter().any(|s| matches!(s, Seen::Element(..))));
+}
+
+#[tokio::test]
+async fn a_failed_structuring_call_still_reports_every_usage() {
+    let main = ScriptedModel::new([text("Hot.")]);
+    let structurer =
+        ScriptedModel::new([text("not json"), Err(krusta_core::Error::backend("down"))]);
+
+    let (seen, done) = collect(
+        agent(&main).stream_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default()
+                .with_structuring_model(StructuringModel::from_arc(Arc::clone(&structurer) as _)),
+        ),
+    )
+    .await;
+
+    assert_eq!(done.unwrap_err().code(), ErrorCode::Backend);
+    let usages = seen.iter().filter(|s| **s == Seen::Usage).count();
+    assert_eq!(usages, 2, "the agent's call and the first structuring call");
+    assert_eq!(seen.last(), Some(&Seen::Done));
+}
+
+#[tokio::test]
+async fn a_tool_that_needs_approval_ends_with_unsupported() {
+    let model = ScriptedModel::new([calls(&[("c1", "refund", json!({}))])]);
+    let agent = Agent::builder("structured")
+        .model_arc(Arc::clone(&model) as _)
+        .tool_arc(Echo::new("refund"))
+        .require_approval("refund")
+        .build()
+        .unwrap();
+
+    // `collect` fails on a `Suspended` event.
+    let (seen, done) =
+        collect(agent.stream_as::<Weather>("Refund?", GenerateOptions::default())).await;
+
+    assert_eq!(done.unwrap_err().code(), ErrorCode::Unsupported);
+    assert_eq!(seen.last(), Some(&Seen::Done));
+}
+
+#[tokio::test]
+async fn dropping_the_stream_cancels_the_model_request() {
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agent = Agent::builder("structured")
+        .model(support::Hanging {
+            dropped: Arc::clone(&dropped),
+        })
+        .build()
+        .unwrap();
+    let mut stream = agent.stream_as::<Weather>("Weather?", GenerateOptions::default());
+
+    // `RunStarted`, then the first text delta: the request is in flight.
+    stream.next().await.unwrap();
+    stream.next().await.unwrap();
+    assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+    drop(stream);
+
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+}

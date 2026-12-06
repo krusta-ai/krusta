@@ -32,10 +32,10 @@ impl PartialAnswer {
             return Progress::default();
         }
         self.text.push_str(delta);
-        let Some(json) = answer_text(&self.text) else {
+        let Some((json, complete)) = answer_text(&self.text) else {
             return Progress::default();
         };
-        let Some(value) = parse_partial(json) else {
+        let Some(value) = parse_partial(json, complete) else {
             return Progress::default();
         };
         let complete = complete_elements(json);
@@ -88,23 +88,31 @@ impl PartialAnswer {
 
 /// The part of `text` that holds the JSON answer: the text itself when it starts with `{`
 /// or `[`, otherwise the body of the first fenced block once its opening line is complete.
-fn answer_text(text: &str) -> Option<&str> {
+/// The flag says whether the answer is known to be complete (its fence is closed).
+fn answer_text(text: &str) -> Option<(&str, bool)> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return Some(trimmed);
+        return Some((trimmed, false));
     }
     let start = text.find("```")?;
     let after = &text[start + 3..];
     let body = &after[after.find('\n')? + 1..];
-    Some(body.find("```").map_or(body, |end| &body[..end]))
+    Some(
+        body.find("```")
+            .map_or((body, false), |end| (&body[..end], true)),
+    )
 }
 
 /// Parses JSON that may be cut anywhere: closes an open value string and the open arrays
 /// and objects, and drops what cannot be closed yet (a number or literal that may still
-/// grow, a key, a `,` or `:` waiting for a value, a cut escape sequence). `None` when no
-/// value has started.
-pub(crate) fn parse_partial(text: &str) -> Option<Value> {
-    if let Ok(value) = serde_json::from_str(text) {
+/// grow, a key, a `,` or `:` waiting for a value, a cut escape sequence, a high surrogate
+/// waiting for its low half). `None` when no value has started. A root number or literal
+/// counts only once `complete` says the text is whole: until then it may still grow.
+pub(crate) fn parse_partial(text: &str, complete: bool) -> Option<Value> {
+    let closed = text.trim_end().ends_with(['}', ']', '"']);
+    if (complete || closed)
+        && let Ok(value) = serde_json::from_str(text)
+    {
         return Some(value);
     }
     let scan = Scan::run(text);
@@ -164,13 +172,7 @@ impl Scan {
             if let Some((key, escape)) = &mut string {
                 match escape {
                     Some(start) => {
-                        // `\uXXXX` is 6 bytes, any other escape 2.
-                        let len = if text[*start..].starts_with("\\u") {
-                            6
-                        } else {
-                            2
-                        };
-                        if i + c.len_utf8() - *start >= len {
+                        if i + c.len_utf8() - *start >= escape_len(&text[*start..]) {
                             *escape = None;
                         }
                     }
@@ -201,6 +203,10 @@ impl Scan {
                 '}' | ']' => {
                     stack.pop();
                     safe = Some((i + 1, closers(&stack)));
+                    if stack.is_empty() {
+                        // The root value is whole: what follows is not part of it.
+                        break;
+                    }
                 }
                 ',' => {
                     safe = Some((i, closers(&stack)));
@@ -226,6 +232,20 @@ impl Scan {
             closers: closers(&stack),
         }
     }
+}
+
+/// Length in bytes of the escape sequence at the start of `rest` (which starts with `\`):
+/// 2, or 6 for `\uXXXX`, or 12 when that is a high surrogate, which only makes a
+/// character together with the `\uXXXX` low surrogate after it.
+fn escape_len(rest: &str) -> usize {
+    if !rest.starts_with("\\u") {
+        return 2;
+    }
+    let high = rest
+        .get(2..6)
+        .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+        .is_some_and(|unit| (0xD800..0xDC00).contains(&unit));
+    if high { 12 } else { 6 }
 }
 
 /// How many elements of a root array in `json` are complete: followed by a `,` or the
@@ -285,33 +305,79 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn parse_partial_bare(text: &str) -> Option<Value> {
+        parse_partial(text, false)
+    }
+
+    #[test]
+    fn a_cut_surrogate_pair_is_dropped_not_the_field() {
+        assert_eq!(
+            parse_partial_bare(r#"{"a": "hi \ud83d"#),
+            Some(json!({"a": "hi "}))
+        );
+        assert_eq!(
+            parse_partial_bare(r#"{"a": "hi \ud83d\ude0"#),
+            Some(json!({"a": "hi "}))
+        );
+        assert_eq!(
+            parse_partial_bare(r#"{"a": "hi 😀"#),
+            Some(json!({"a": "hi \u{1f600}"}))
+        );
+        assert_eq!(parse_partial_bare(r#"{"a": "éé"#), Some(json!({"a": "éé"})));
+    }
+
+    #[test]
+    fn a_root_scalar_waits_until_the_answer_is_complete() {
+        assert_eq!(parse_partial("12", false), None);
+        assert_eq!(parse_partial("12\n", true), Some(json!(12)));
+        assert_eq!(parse_partial(r#""ab"#, false), Some(json!("ab")));
+        let mut answer = PartialAnswer::default();
+        assert_eq!(answer.push_text("```\n1"), Progress::default());
+        assert_eq!(answer.push_text("23"), Progress::default());
+        assert_eq!(answer.push_text("\n```").partial, Some(json!(123)));
+    }
+
+    #[test]
+    fn prose_after_the_root_value_is_ignored() {
+        assert_eq!(parse_partial_bare("[1] see {"), Some(json!([1])));
+    }
+
     #[test]
     fn closes_strings_arrays_and_objects() {
         assert_eq!(
-            parse_partial(r#"{"city": "Rec"#),
+            parse_partial_bare(r#"{"city": "Rec"#),
             Some(json!({"city": "Rec"}))
         );
         assert_eq!(
-            parse_partial(r#"[{"a": 1}, {"b": [1, 2"#),
+            parse_partial_bare(r#"[{"a": 1}, {"b": [1, 2"#),
             Some(json!([{"a": 1}, {"b": [1]}]))
         );
-        assert_eq!(parse_partial(r#"{"a": "x\"y"#), Some(json!({"a": "x\"y"})));
+        assert_eq!(
+            parse_partial_bare(r#"{"a": "x\"y"#),
+            Some(json!({"a": "x\"y"}))
+        );
     }
 
     #[test]
     fn drops_partial_numbers_keys_literals_and_escapes() {
-        assert_eq!(parse_partial(r#"{"a": 1, "b": 12"#), Some(json!({"a": 1})));
-        assert_eq!(parse_partial(r#"{"a": 1, "ci"#), Some(json!({"a": 1})));
         assert_eq!(
-            parse_partial(r#"{"a": 1, "ok": tru"#),
+            parse_partial_bare(r#"{"a": 1, "b": 12"#),
             Some(json!({"a": 1}))
         );
-        assert_eq!(parse_partial(r#"{"a": "x\u12"#), Some(json!({"a": "x"})));
-        assert_eq!(parse_partial(r#"{"a": "x\"#), Some(json!({"a": "x"})));
-        assert_eq!(parse_partial(r#"{"a":"#), Some(json!({})));
-        assert_eq!(parse_partial("  "), None);
+        assert_eq!(parse_partial_bare(r#"{"a": 1, "ci"#), Some(json!({"a": 1})));
         assert_eq!(
-            parse_partial(r#"{"a": 12}"#),
+            parse_partial_bare(r#"{"a": 1, "ok": tru"#),
+            Some(json!({"a": 1}))
+        );
+        assert_eq!(
+            parse_partial_bare(r#"{"a": "x\u12"#),
+            Some(json!({"a": "x"}))
+        );
+        assert_eq!(parse_partial_bare(r#"{"a": "x\"#), Some(json!({"a": "x"})));
+        assert_eq!(parse_partial_bare(r#"{"a":"#), Some(json!({})));
+        assert_eq!(parse_partial_bare("  "), None);
+        assert_eq!(
+            parse_partial_bare(r#"{"a": 12}"#),
             Some(json!({"a": 12})),
             "complete stays"
         );

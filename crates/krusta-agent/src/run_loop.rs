@@ -66,7 +66,7 @@ impl Sink {
     }
 
     /// Whether model requests are streamed (`false` for `generate`).
-    fn streams(&self) -> bool {
+    pub(crate) fn streams(&self) -> bool {
         !matches!(self, Self::Discard)
     }
 

@@ -53,6 +53,7 @@ pub enum StructuredEvent<T> {
     /// the request that produced them called tools, was sent again, or answered with a
     /// `final_answer` call (whose arguments follow), or a correction starts a new attempt.
     /// Later `Partial` and `Element` events start again from an empty answer and index 0.
+    /// Only a correction raises `attempt`; every other `Reset` keeps the current one.
     Reset {
         /// The attempt the next events belong to; the first attempt is 1, and each
         /// correction adds 1.
@@ -279,15 +280,19 @@ impl<T> Stream for StructuredStream<T> {
         match this.events.poll_recv(cx) {
             Poll::Ready(Some(out)) => Poll::Ready(Some(out.into())),
             // The channel closes only once the run finished and dropped its senders.
-            Poll::Ready(None) => {
-                if let State::Finished(done) = state
-                    && let Some(result) = done.take()
-                {
-                    return Poll::Ready(Some(StructuredEvent::Done(*result)));
+            Poll::Ready(None) => match state {
+                State::Finished(done) => {
+                    if let Some(result) = done.take() {
+                        return Poll::Ready(Some(StructuredEvent::Done(*result)));
+                    }
+                    this.terminated = true;
+                    Poll::Ready(None)
                 }
-                this.terminated = true;
-                Poll::Ready(None)
-            }
+                // The driver owns every sender, so this cannot happen; should it, wait for
+                // the driver (polled above, with `cx`'s waker) rather than end without
+                // `Done`.
+                State::Running(_) => Poll::Pending,
+            },
             Poll::Pending => Poll::Pending,
         }
     }
