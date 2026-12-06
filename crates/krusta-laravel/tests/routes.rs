@@ -386,10 +386,11 @@ async fn users_see_only_their_own_runs_and_threads() {
 
     for path in [
         format!("/krusta/v1/runs/{run_id}"),
+        format!("/krusta/v1/runs/{run_id}/events"),
         "/krusta/v1/threads/thread-1".to_owned(),
         "/krusta/v1/threads/thread-1/messages".to_owned(),
     ] {
-        app.get(&path).acting_as(&ANA).await.assert_status(200);
+        app.get(&path).acting_as(&ANA).await.assert_successful();
         app.get(&path).acting_as(&BIA).await.assert_status(404);
     }
     let listed = |user: User| {
@@ -416,6 +417,75 @@ async fn users_see_only_their_own_runs_and_threads() {
         .acting_as(&BIA)
         .await;
     cancel.assert_status(404);
+    let resume = app
+        .post(format!("/krusta/v1/runs/{run_id}/resume"))
+        .header("sec-fetch-site", "same-origin")
+        .json(json!({"payload": {"approved": true}}))
+        .acting_as(&BIA)
+        .await;
+    resume.assert_status(404);
+}
+
+#[tokio::test]
+async fn users_see_only_traces_of_their_own_runs() {
+    use krusta_core::connector::TraceExporter;
+    use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
+
+    let traces = Arc::new(krusta_server::MemoryTraces::new(10));
+    let builder = Server::builder()
+        .agent(FakeAgent::with(Script::Events(hello())))
+        .store(Arc::new(MemoryStore::default()))
+        .traces(traces.clone());
+    let app = app(&Krusta::new(builder).unwrap());
+    let run_id = start_run(&app, &ANA).await;
+
+    let trace_id = "a".repeat(32);
+    let mut attributes = serde_json::Map::new();
+    attributes.insert(attr::KRUSTA_RUN_ID.into(), run_id.clone().into());
+    traces
+        .export(&[SpanRecord {
+            trace_id: TraceId::try_from(trace_id.as_str()).unwrap(),
+            span_id: SpanId::try_from("0000000000000001").unwrap(),
+            parent_span_id: None,
+            name: "run".into(),
+            kind: SpanKind::Agent,
+            start_time_unix_nano: UnixNanos(1),
+            end_time_unix_nano: UnixNanos(2),
+            status: SpanStatus::Ok,
+            attributes,
+        }])
+        .await
+        .unwrap();
+
+    let listed = |user: User| {
+        let app = app.clone();
+        async move {
+            let traces = app.get("/krusta/v1/traces").acting_as(&user).await.json();
+            traces["items"].as_array().map(Vec::len)
+        }
+    };
+    assert_eq!(listed(ANA).await, Some(1));
+    assert_eq!(listed(BIA).await, Some(0));
+    let path = format!("/krusta/v1/traces/{trace_id}");
+    app.get(&path).acting_as(&ANA).await.assert_status(200);
+    app.get(&path).acting_as(&BIA).await.assert_status(404);
+}
+
+#[tokio::test]
+async fn a_body_read_by_the_csrf_check_still_reaches_krusta() {
+    let app = app(&krusta(FakeAgent::with(Script::Events(hello()))));
+
+    // With a token (and no `Sec-Fetch-Site`), the CSRF middleware reads the JSON body to look
+    // for `_token`, so `forward` must replay it.
+    let response = app
+        .post("/krusta/v1/agents/echo/runs")
+        .with_session(json!({"_token": "csrf-token"}))
+        .header("x-csrf-token", "csrf-token")
+        .json(run_body("oi"))
+        .acting_as(&ANA)
+        .await;
+    response.assert_status(200);
+    assert_eq!(response.json()["run"]["status"], "completed");
 }
 
 #[tokio::test]
@@ -486,6 +556,8 @@ async fn a_run_longer_than_laravels_default_timeout_completes() {
     start_run(&app, &ANA).await;
 }
 
+/// Through the `api` mount: a raw request needs a guard that reads headers, and the
+/// streaming path (`forward` and Krusta's SSE body) is the same in every group.
 #[tokio::test]
 async fn an_sse_run_streams_event_by_event() {
     let (tx, rx) = mpsc::unbounded_channel();

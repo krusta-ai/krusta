@@ -102,8 +102,11 @@ async fn forward_request<U: KrustaUser>(
 }
 
 /// `uri` without the app's prefix: `pattern` (the matched route, such as
-/// `/krusta/v1/{*path}`) without the suffix [`routes`] registered, stripped from the raw
-/// path. The query is kept.
+/// `/krusta/v1/{*path}`) without the suffix [`routes`] registered, cut from the raw path.
+/// The query is kept.
+///
+/// The prefix is cut by its number of segments, not compared as text: Laravel already
+/// matched it, and the raw path holds it percent-encoded (`/caf%C3%A9` for `/café`).
 fn strip_prefix(uri: &Uri, pattern: &str) -> Result<Uri> {
     let prefix = PATTERNS
         .iter()
@@ -114,11 +117,9 @@ fn strip_prefix(uri: &Uri, pattern: &str) -> Result<Uri> {
             "the prefix of `{pattern}` has route parameters; mount Krusta under a static prefix"
         )));
     }
-    let path = uri
-        .path()
-        .strip_prefix(prefix)
-        .filter(|rest| rest.starts_with(ROOT))
-        .ok_or_else(|| internal(format!("`{}` does not start with `{prefix}`", uri.path())))?;
+    let path = skip_segments(uri.path(), prefix.matches('/').count())
+        .filter(|rest| *rest == ROOT || rest.starts_with("/v1/"))
+        .ok_or_else(|| internal(format!("`{}` does not match `{pattern}`", uri.path())))?;
     let path_and_query = match uri.query() {
         Some(query) => format!("{path}?{query}"),
         None => path.to_owned(),
@@ -126,6 +127,15 @@ fn strip_prefix(uri: &Uri, pattern: &str) -> Result<Uri> {
     let path_and_query = PathAndQuery::try_from(path_and_query)
         .map_err(|err| Error::new(ErrorCode::Internal, "invalid forwarded URI").with_source(err))?;
     Ok(Uri::from(path_and_query))
+}
+
+/// `path` without its first `count` segments (`/a/b/c` without 2 is `/c`); `None` when it
+/// has fewer.
+fn skip_segments(path: &str, count: usize) -> Option<&str> {
+    (0..count).try_fold(path, |rest, _| {
+        let rest = rest.strip_prefix('/')?;
+        Some(&rest[rest.find('/').unwrap_or(rest.len())..])
+    })
 }
 
 fn internal(message: impl Into<String>) -> Error {
@@ -171,6 +181,14 @@ mod tests {
     }
 
     #[test]
+    fn encoded_prefixes_are_cut_by_segments() {
+        assert_eq!(
+            stripped("/caf%C3%A9/api/v1/runs", "/café/api/v1/{*path}").as_deref(),
+            Some("/v1/runs")
+        );
+    }
+
+    #[test]
     fn a_mount_without_prefix_keeps_the_path() {
         assert_eq!(
             stripped("/v1/agents", "/v1/{*path}").as_deref(),
@@ -181,6 +199,12 @@ mod tests {
     #[test]
     fn prefixes_with_parameters_are_rejected() {
         assert_eq!(stripped("/t/acme/v1/runs", "/t/{team}/v1/{*path}"), None);
+    }
+
+    #[test]
+    fn paths_that_do_not_continue_with_v1_are_rejected() {
+        assert_eq!(stripped("/krusta/v1x", "/krusta/v1"), None);
+        assert_eq!(stripped("/krusta", "/krusta/v1/{*path}"), None);
     }
 
     #[test]
