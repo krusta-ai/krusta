@@ -79,7 +79,7 @@ jobs:
       - run: cargo test -p krusta-cli --test templates -- --ignored --nocapture --test-threads=1
 
   backends:
-    name: Backend conformance (Postgres, Redis)
+    name: Backend conformance (Postgres, Redis, MySQL, MariaDB)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -95,9 +95,28 @@ jobs:
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 5s --health-retries 20
+      # krusta-laravel: each test creates its own database, so the tests connect as root.
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: krusta
+          MYSQL_DATABASE: krusta
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pkrusta" --health-interval 2s --health-timeout 5s --health-retries 30
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: krusta
+          MARIADB_DATABASE: krusta
+        ports: ["3307:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       KRUSTA_TEST_POSTGRES_URL: postgres://postgres:krusta@localhost:5432/krusta
       KRUSTA_TEST_REDIS_URL: redis://127.0.0.1:6379
+      KRUSTA_TEST_MYSQL_URL: mysql://root:krusta@127.0.0.1:3306/krusta
+      KRUSTA_TEST_MARIADB_URL: mariadb://root:krusta@127.0.0.1:3307/krusta
       KRUSTA_TEST_DOCKER: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -106,6 +125,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p krusta-postgres -p krusta-redis -p krusta-daytona
+      - run: cargo test -p krusta-laravel --all-features
 
   ts-client:
     name: TypeScript client (unit, e2e, contract)
