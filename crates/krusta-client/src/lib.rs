@@ -28,8 +28,13 @@
 //! ```
 //!
 //! Errors keep the code the server answered with (`{"error": ErrorBody}`); network
-//! failures are `backend` errors, or `timeout` when a timeout set on the
-//! [`reqwest::Client`] elapsed.
+//! failures are `backend` errors, or `timeout` when a timeout elapsed.
+//!
+//! Every call has a time limit: opening a connection ([`DEFAULT_CONNECT_TIMEOUT`]), a
+//! whole request ([`DEFAULT_REQUEST_TIMEOUT`], or [`DEFAULT_RUN_TIMEOUT`] for
+//! [`Client::create_run`], which waits for the run), and the silence between two reads of
+//! an event stream ([`DEFAULT_STREAM_IDLE_TIMEOUT`]). Event streams have no total limit:
+//! a run streams for as long as it lasts.
 
 mod sse;
 mod stream;
@@ -56,6 +61,22 @@ pub use reqwest;
 pub use stream::RunStream;
 
 pub use krusta_core::api::RUN_ID_HEADER;
+
+/// Default limit for opening a connection.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default limit for a whole request that is not a run or an event stream (lookups,
+/// listings, `resume_run`, `cancel_run`, ...).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default limit for [`Client::create_run`], which waits until the run finishes or
+/// suspends.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Default limit for the silence of an event stream: waiting for its response headers,
+/// then between two reads of its body. The server sends a keep-alive comment every 15
+/// seconds by default, so an idle but healthy stream never reaches it.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How a [`RunStream`] reconnects after its connection drops.
 ///
@@ -117,12 +138,26 @@ impl ReconnectPolicy {
 }
 
 /// A client of one Krusta server. Cheap to clone; clones share the connection pool.
+///
+/// Time limits, each changed by its `with_*` method:
+///
+/// | Limit | Default | Applies to |
+/// |---|---|---|
+/// | connect | [`DEFAULT_CONNECT_TIMEOUT`] | opening a connection (fixed; see [`Client::with_http`]) |
+/// | request | [`DEFAULT_REQUEST_TIMEOUT`] | every call but `create_run` and the event streams |
+/// | run | [`DEFAULT_RUN_TIMEOUT`] | [`Client::create_run`] |
+/// | stream idle | [`DEFAULT_STREAM_IDLE_TIMEOUT`] | the headers, then each read, of an event stream |
+///
+/// A call past its limit fails with `timeout`.
 #[derive(Clone)]
 pub struct Client {
     base: Url,
     http: reqwest::Client,
     token: Option<String>,
     reconnect: ReconnectPolicy,
+    request_timeout: Duration,
+    run_timeout: Duration,
+    stream_idle_timeout: Duration,
 }
 
 impl std::fmt::Debug for Client {
@@ -131,6 +166,9 @@ impl std::fmt::Debug for Client {
             .field("base", &self.base.as_str())
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("reconnect", &self.reconnect)
+            .field("request_timeout", &self.request_timeout)
+            .field("run_timeout", &self.run_timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -169,12 +207,18 @@ impl Client {
         base.set_fragment(None);
         let trimmed = base.path().trim_end_matches('/').to_owned();
         base.set_path(&trimmed);
-        let http = reqwest::Client::builder().build().map_err(network_error)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .build()
+            .map_err(network_error)?;
         Ok(Self {
             base,
             http,
             token: None,
             reconnect: ReconnectPolicy::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            run_timeout: DEFAULT_RUN_TIMEOUT,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         })
     }
 
@@ -185,7 +229,13 @@ impl Client {
         self
     }
 
-    /// Uses `http` for requests, for example one with timeouts or a proxy.
+    /// Uses `http` for requests, for example one with a proxy.
+    ///
+    /// The request, run and stream idle limits of this client still apply: on normal calls
+    /// and [`Client::create_run`] they replace any total `timeout` set on `http`. Event
+    /// streams set no total limit, so a total `timeout` on `http` still applies to them and
+    /// cuts them when it elapses (they then reconnect); leave it unset. The connect limit
+    /// is the one set on `http` (none unless it sets one).
     #[must_use]
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
@@ -199,18 +249,84 @@ impl Client {
         self
     }
 
+    /// Replaces the limit for a whole request (default [`DEFAULT_REQUEST_TIMEOUT`]), for
+    /// every call but [`Client::create_run`] and the event streams.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let client = krusta_client::Client::new("http://localhost:4111")?
+    ///     .with_request_timeout(Duration::from_secs(5))?;
+    /// assert!(client.with_request_timeout(Duration::ZERO).is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.request_timeout = non_zero(timeout, "request timeout")?;
+        Ok(self)
+    }
+
+    /// Replaces the limit for [`Client::create_run`] (default [`DEFAULT_RUN_TIMEOUT`]),
+    /// which waits until the run finishes or suspends. Past it the call fails with
+    /// `timeout`; the run keeps going on the server.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_run_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.run_timeout = non_zero(timeout, "run timeout")?;
+        Ok(self)
+    }
+
+    /// Replaces the limit for the silence of an event stream (default
+    /// [`DEFAULT_STREAM_IDLE_TIMEOUT`]): waiting for its response headers, then between two
+    /// reads of its body. Keep it above the server's keep-alive interval. A stream that
+    /// stays silent past it reconnects like after a dropped connection, and yields a
+    /// `timeout` error when no attempt is left.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.stream_idle_timeout = non_zero(timeout, "stream idle timeout")?;
+        Ok(self)
+    }
+
     /// The base URL requests go to.
     pub fn base_url(&self) -> &Url {
         &self.base
     }
 
+    /// A request limited to [`Client::with_request_timeout`] as a whole.
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.untimed_request(method, path)
+            .timeout(self.request_timeout)
+    }
+
+    /// A request with no total limit, for event streams (their idle limit is applied by
+    /// [`Client::send_stream`] and [`RunStream`]).
+    fn untimed_request(&self, method: Method, path: &str) -> RequestBuilder {
         let url = format!("{}{path}", self.base.as_str().trim_end_matches('/'));
         let builder = self.http.request(method, url);
         match &self.token {
             Some(token) => builder.bearer_auth(token),
             None => builder,
         }
+    }
+
+    /// Sends the request of an event stream, waiting for its headers at most the stream
+    /// idle limit.
+    async fn send_stream(&self, builder: RequestBuilder) -> Result<Response> {
+        tokio::time::timeout(self.stream_idle_timeout, send(builder))
+            .await
+            .map_err(|elapsed| {
+                Error::timeout(format!(
+                    "the event stream did not answer within {:?}",
+                    self.stream_idle_timeout
+                ))
+                .with_source(elapsed)
+            })?
+    }
+
+    pub(crate) const fn stream_idle_timeout(&self) -> Duration {
+        self.stream_idle_timeout
     }
 
     /// `GET /v1/health`. Needs no token.
@@ -227,29 +343,42 @@ impl Client {
 
     /// `POST /v1/agents/{agent_id}/runs`: starts a run and waits until it finishes or
     /// suspends.
+    ///
+    /// Past [`Client::with_run_timeout`] the call fails with `timeout`, but the run keeps
+    /// going on the server and its id is lost. For runs that may last long, use
+    /// [`Client::stream_run`], which has no total limit and reports the run id first.
     pub async fn create_run(
         &self,
         agent_id: &AgentId,
         request: &CreateRunRequest,
     ) -> Result<RunResult> {
         let path = format!("/v1/agents/{agent_id}/runs");
-        json(send(self.request(Method::POST, &path).json(request)).await?).await
+        let builder = self
+            .untimed_request(Method::POST, &path)
+            .timeout(self.run_timeout)
+            .json(request);
+        json(send(builder).await?).await
     }
 
     /// `POST /v1/agents/{agent_id}/runs` with `Accept: text/event-stream`: starts a run
     /// and streams its events. The stream resumes by itself after a dropped connection.
+    ///
+    /// When the response headers do not come within the stream idle limit, the call fails
+    /// with `timeout` and is not retried (`POST` is not idempotent): the run may be going
+    /// on the server without its id.
     pub async fn stream_run(
         &self,
         agent_id: &AgentId,
         request: &CreateRunRequest,
     ) -> Result<RunStream> {
         let path = format!("/v1/agents/{agent_id}/runs");
-        let response = send(
-            self.request(Method::POST, &path)
-                .header(ACCEPT, "text/event-stream")
-                .json(request),
-        )
-        .await?;
+        let response = self
+            .send_stream(
+                self.untimed_request(Method::POST, &path)
+                    .header(ACCEPT, "text/event-stream")
+                    .json(request),
+            )
+            .await?;
         let run_id = run_id_header(response.headers());
         Ok(RunStream::new(self.clone(), run_id, None, response))
     }
@@ -291,12 +420,12 @@ impl Client {
 
     pub(crate) async fn open_events(&self, run_id: &RunId, after: Option<u64>) -> Result<Response> {
         let mut builder = self
-            .request(Method::GET, &format!("/v1/runs/{run_id}/events"))
+            .untimed_request(Method::GET, &format!("/v1/runs/{run_id}/events"))
             .header(ACCEPT, "text/event-stream");
         if let Some(seq) = after {
             builder = builder.header("last-event-id", seq.to_string());
         }
-        send(builder).await
+        self.send_stream(builder).await
     }
 
     pub(crate) const fn reconnect_policy(&self) -> &ReconnectPolicy {
@@ -365,6 +494,14 @@ impl Client {
     pub async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
         optional(self.request(Method::GET, &format!("/v1/traces/{trace_id}"))).await
     }
+}
+
+/// `timeout`, or `invalid_input` naming `what` when it is zero.
+fn non_zero(timeout: Duration, what: &str) -> Result<Duration> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_input(format!("{what} must not be zero")));
+    }
+    Ok(timeout)
 }
 
 fn page_query(page: &PageRequest) -> Vec<(&'static str, String)> {
@@ -495,6 +632,28 @@ mod tests {
             .unwrap()
             .with_token("s3cret");
         assert!(!format!("{client:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn zero_timeouts_are_invalid_input() {
+        let client = Client::new("http://localhost").unwrap();
+        for result in [
+            client.clone().with_request_timeout(Duration::ZERO),
+            client.clone().with_run_timeout(Duration::ZERO),
+            client.clone().with_stream_idle_timeout(Duration::ZERO),
+        ] {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+        }
+        let client = client
+            .with_request_timeout(Duration::from_secs(1))
+            .unwrap()
+            .with_run_timeout(Duration::from_secs(2))
+            .unwrap()
+            .with_stream_idle_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(client.request_timeout, Duration::from_secs(1));
+        assert_eq!(client.run_timeout, Duration::from_secs(2));
+        assert_eq!(client.stream_idle_timeout, Duration::from_secs(3));
     }
 
     #[test]
