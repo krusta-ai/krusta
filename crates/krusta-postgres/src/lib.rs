@@ -32,7 +32,8 @@
 //! which rolls back. It replaces the primary keys of the store tables, so a foreign key
 //! from an application table into them makes it fail too: drop the key first. Stop
 //! processes running an earlier release before migrating: their reads are not bound to a
-//! tenant.
+//! tenant. Vector version 2 does the same for the vector tables (existing indexes stay in
+//! `default`), with the same caveats.
 //!
 //! Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the
@@ -120,6 +121,7 @@ use tokio_postgres::types::{FromSql, ToSql};
 /// The plain SQL of each backend's migrations, for teams that manage their schema with
 /// their own migration tool. Apply them in order: `STORE` is store version 1,
 /// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3, `STORE_TENANT` version 4.
+/// `VECTOR` is vector version 1 and `VECTOR_TENANT` version 2; `QUEUE` is queue version 1.
 /// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
 /// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
@@ -135,6 +137,9 @@ pub mod schema {
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
+    /// Keys the vector tables by tenant (vector version 2, RFC 0011). Existing indexes
+    /// and records stay in `default`.
+    pub const VECTOR_TENANT: &str = include_str!("sql/vector_0002_tenant.sql");
     /// Tables of [`PostgresQueue`](crate::PostgresQueue).
     pub const QUEUE: &str = include_str!("sql/queue.sql");
 }
@@ -247,7 +252,7 @@ impl Component {
                 schema::STORE_QUEUED_RUNS,
                 schema::STORE_TENANT,
             ],
-            Self::Vector => &[schema::VECTOR],
+            Self::Vector => &[schema::VECTOR, schema::VECTOR_TENANT],
             Self::Queue => &[schema::QUEUE],
         }
     }
