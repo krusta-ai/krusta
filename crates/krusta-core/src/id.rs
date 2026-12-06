@@ -35,6 +35,10 @@ fn generate_raw(prefix: &str) -> String {
     format!("{prefix}_{millis:011x}{:04x}{random:016x}", count & 0xffff)
 }
 
+/// JSON Schema pattern of the ids [`validate_id`] accepts: allowed characters, at least one
+/// of them not a dot. No look-around, so it works in ECMAScript and in Go (RE2).
+const ID_PATTERN: &str = "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$";
+
 fn validate_id(kind: &str, value: &str) -> Result<(), Error> {
     if value.is_empty() || value.len() > MAX_ID_LEN {
         return Err(Error::invalid_input(format!(
@@ -131,7 +135,7 @@ macro_rules! define_id {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_ID_LEN,
-                    "pattern": "^[A-Za-z0-9_.:-]+$",
+                    "pattern": ID_PATTERN,
                     "description": concat!("Identifier of a ", $kind, ".")
                 })
             }
@@ -710,6 +714,17 @@ mod tests {
         assert!(super::validate_id("id", ".hidden").is_ok());
     }
     use super::*;
+
+    #[test]
+    fn id_schema_requires_a_character_that_is_not_a_dot() {
+        let schema = schemars::schema_for!(ThreadId);
+        assert_eq!(schema.get("pattern").unwrap(), ID_PATTERN);
+        // The middle class is the allowed set without `.`, so `.` and `..` cannot match.
+        assert_eq!(
+            ID_PATTERN,
+            "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$"
+        );
+    }
 
     #[test]
     fn accepts_valid_ids() {
