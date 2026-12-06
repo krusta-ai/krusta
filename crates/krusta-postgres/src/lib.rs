@@ -244,6 +244,9 @@ impl Component {
     ///
     /// Migration 1 only uses `IF NOT EXISTS`, so it also adopts databases created before
     /// versions were recorded.
+    ///
+    /// `krusta-laravel` tests its store on these store tables: a new store migration is also
+    /// added to `KRUSTA_POSTGRES_STORE` in `krusta-laravel/src/store/tests/tenants.rs`.
     fn migrations(self) -> &'static [&'static str] {
         match self {
             Self::Store => &[

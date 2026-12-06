@@ -596,6 +596,7 @@ async fn the_postgres_migration_records_the_krusta_postgres_schema() {
 
 /// Store migrations of `krusta-postgres`, read from its sources (no dependency between
 /// the backends, rule 23), so this test sees the tables `PostgresStore::migrate` creates.
+/// A new store migration there is added here too (`Component::migrations` points here).
 const KRUSTA_POSTGRES_STORE: [&str; 4] = [
     include_str!("../../../../krusta-postgres/src/sql/store.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0002_thread_owner.sql"),
@@ -614,9 +615,24 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     for sql in KRUSTA_POSTGRES_STORE {
         conn.query(sql).unprepared().await.unwrap();
     }
+    // What `PostgresStore::migrate` records next to the tables.
+    conn.query(
+        "CREATE TABLE krusta_schema_versions (component TEXT PRIMARY KEY, \
+         version BIGINT NOT NULL CHECK (version >= 0)); \
+         INSERT INTO krusta_schema_versions VALUES ('store', 4)",
+    )
+    .unprepared()
+    .await
+    .unwrap();
     schema::create_tables(conn).await.unwrap();
     schema::create_queued_runs_table(conn).await.unwrap();
     schema::add_tenants(conn).await.unwrap();
+    let version: Option<i64> = conn
+        .query("SELECT version FROM krusta_schema_versions WHERE component = 'store'")
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(version, Some(4));
     let store = db.store.clone();
     krusta_testkit::store::run_all(|| store.clone()).await;
     db.drop().await;

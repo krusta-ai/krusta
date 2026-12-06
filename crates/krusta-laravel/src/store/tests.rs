@@ -97,15 +97,16 @@ enum Tables {
 
 async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
     match tables {
-        Tables::Current | Tables::BeforeTenants => {
+        Tables::Current => {
+            schema::create_tables(&connection).await.unwrap();
+            schema::create_queued_runs_table(&connection).await.unwrap();
+            schema::add_tenants(&connection).await.unwrap();
+        }
+        Tables::BeforeTenants => {
             schema::create_tables(&connection).await.unwrap();
             schema::create_queued_runs_table(&connection).await.unwrap();
         }
         Tables::None => {}
-    }
-    match tables {
-        Tables::Current => schema::add_tenants(&connection).await.unwrap(),
-        Tables::BeforeTenants | Tables::None => {}
     }
     LaravelStore::new(connection)
 }
