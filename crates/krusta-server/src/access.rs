@@ -9,7 +9,7 @@ use krusta_core::owner::Owner;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 
 use crate::runs::RunManager;
 use crate::traces::TraceQuery;
@@ -54,11 +54,16 @@ pub(crate) async fn list_owned_threads(
     page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<Thread>> {
-    if check_resource(store, resource, caller).await.is_err() {
-        return Ok(Page {
-            items: Vec::new(),
-            next_cursor: None,
-        });
+    match check_resource(store, resource, caller).await {
+        Ok(()) => {}
+        // Another caller's resource lists nothing; store failures stay errors.
+        Err(err) if err.code() == ErrorCode::NotFound => {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        Err(err) => return Err(err),
     }
     let mut threads = store.list_threads(resource, page).await?;
     // Defence in depth: threads created before owners were recorded have none.

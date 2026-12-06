@@ -1102,6 +1102,8 @@ async fn threads_of_other_users_are_hidden() {
 struct RacingStore {
     inner: krusta_core::memory::MemoryStore,
     missed: std::sync::atomic::AtomicBool,
+    /// Makes `list_threads` fail, like a backend outage.
+    fail_list: bool,
 }
 
 #[async_trait::async_trait]
@@ -1120,6 +1122,9 @@ impl krusta_core::connector::ThreadStore for RacingStore {
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
+        if self.fail_list {
+            return Err(Error::backend("database unavailable"));
+        }
         self.inner.list_threads(r, p).await
     }
     async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
@@ -1162,6 +1167,7 @@ async fn racing_server(owner: &str) -> Router {
     let store = Arc::new(RacingStore {
         inner: krusta_core::memory::MemoryStore::default(),
         missed: std::sync::atomic::AtomicBool::new(false),
+        fail_list: false,
     });
     let mut theirs =
         krusta_core::connector::Thread::new(krusta_core::id::ResourceId::try_from("r9").unwrap());
@@ -1181,6 +1187,29 @@ async fn racing_server(owner: &str) -> Router {
         .build()
         .unwrap()
         .router()
+}
+
+/// A store failure while checking a resource is an error, not an empty listing.
+#[tokio::test]
+async fn a_failing_store_is_not_an_empty_thread_listing() {
+    let store = Arc::new(RacingStore {
+        inner: krusta_core::memory::MemoryStore::default(),
+        missed: std::sync::atomic::AtomicBool::new(true),
+        fail_list: true,
+    });
+    let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
+    let router = Server::builder()
+        .store(store)
+        .auth(Arc::new(auth))
+        .build()
+        .unwrap()
+        .router();
+    let res = send(
+        &router,
+        request(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
 }
 
 /// A thread id taken by another caller at the same moment answers `404`, like any taken
