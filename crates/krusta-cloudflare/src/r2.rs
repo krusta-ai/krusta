@@ -504,7 +504,11 @@ mod tests {
             .map_err(invalid_listing)
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
-        assert!(std::error::Error::source(&err).is_some());
+        let source = std::error::Error::source(&err).expect("the parse error is kept");
+        assert!(
+            source.downcast_ref::<quick_xml::DeError>().is_some(),
+            "{source:?}"
+        );
     }
 
     #[test]

@@ -691,10 +691,9 @@ impl HttpMiddleware for EntraMiddleware {
                     http_client::Error::permanent(error)
                 }
             })?;
-            // The message never echoes the token.
+            // Neither the message nor `InvalidHeaderValue` (the source) echoes the token.
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {}", token.secret())).map_err(|err| {
-                    // `InvalidHeaderValue` never quotes the value, so the token stays out.
                     http_client::Error::permanent(
                         Error::invalid_input("the Entra ID token is not a valid HTTP header value")
                             .with_source(err),
