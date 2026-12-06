@@ -1,5 +1,10 @@
 {
   "$defs": {
+    "AgentVersion": {
+      "description": "Hash of what defines an agent's behaviour (instructions, model, tools, policies).",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
     "ContentPart": {
       "description": "One piece of a message. Messages are lists of parts, so text, images and tool calls can\nbe mixed in one turn.\n\nOn the wire the variant is the `type` field: `{\"type\": \"text\", \"text\": \"Hi\"}`.",
       "oneOf": [
@@ -384,6 +389,31 @@
         }
       ]
     },
+    "StepEventKind": {
+      "description": "What a journal step is, in a [`RunEvent::StepStarted`] event.",
+      "oneOf": [
+        {
+          "const": "model_call",
+          "description": "A model call.",
+          "type": "string"
+        },
+        {
+          "const": "tool_call",
+          "description": "A tool call.",
+          "type": "string"
+        },
+        {
+          "const": "wait",
+          "description": "A durable wait.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
     "Timestamp": {
       "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
       "format": "int64",
@@ -620,6 +650,74 @@
         "type",
         "status",
         "usage"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A journal step starts (RFC 0012). The events it produces (deltas, tool events)\nfollow, so a client knows which output belongs to which step.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/StepEventKind",
+          "description": "What the step is."
+        },
+        "step_seq": {
+          "description": "The step's position in the run's journal. Not the envelope's `seq`, which\nnumbers events.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "step_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "step_seq",
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A step is attempted again after its worker stopped. The events of the failed\nattempt were already sent: drop what was shown since the matching\n[`StepStarted`](Self::StepStarted).",
+      "properties": {
+        "step_seq": {
+          "description": "The step's position in the run's journal.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "step_retracted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "step_seq"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The run resumed on another version of its agent.",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/AgentVersion",
+          "description": "The version that ran before."
+        },
+        "to": {
+          "$ref": "#/$defs/AgentVersion",
+          "description": "The version that runs now."
+        },
+        "type": {
+          "const": "agent_version_changed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "from",
+        "to"
       ],
       "type": "object"
     },

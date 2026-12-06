@@ -517,6 +517,135 @@ impl fmt::Display for ToolName {
     }
 }
 
+/// Defines a name with the rules of [`ToolName`]: 1 to 64 characters among
+/// `A-Z a-z 0-9 _ -`, built through `TryFrom` and checked on deserialization.
+macro_rules! define_name {
+    ($(#[$meta:meta])* $name:ident, $kind:literal, $schema_description:literal) => {
+        $(#[$meta])*
+        #[derive(
+            Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize,
+            serde::Deserialize,
+        )]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// The name as a string slice.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_TOOL_NAME_LEN,
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "description": $schema_description
+                })
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = Error;
+            fn try_from(value: String) -> Result<Self, Error> {
+                if is_valid_tool_name(&value) {
+                    Ok(Self(value))
+                } else {
+                    Err(Error::invalid_input(format!(
+                        concat!($kind, " {:?} must have 1 to {} characters among A-Z a-z 0-9 _ -"),
+                        value, MAX_TOOL_NAME_LEN
+                    )))
+                }
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = Error;
+            fn try_from(value: &str) -> Result<Self, Error> {
+                Self::try_from(value.to_owned())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = Error;
+            fn from_str(value: &str) -> Result<Self, Error> {
+                Self::try_from(value)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(name: $name) -> String {
+                name.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+define_name!(
+    /// Name of an external event a run can wait for (a durable wait, RFC 0012), such as
+    /// `payment_received`. Same rules as [`ToolName`]: 1 to 64 characters among
+    /// `A-Z a-z 0-9 _ -`.
+    ///
+    /// ```
+    /// use krusta_core::id::SignalName;
+    ///
+    /// assert!(SignalName::try_from("payment_received").is_ok());
+    /// assert!(SignalName::try_from("payment received").is_err());
+    /// ```
+    SignalName,
+    "signal name",
+    "Name of an external event a run waits for."
+);
+
+define_name!(
+    /// Name of a model provider, such as `anthropic` or `openai`. Same rules as
+    /// [`ToolName`].
+    ///
+    /// ```
+    /// use krusta_core::id::ProviderName;
+    ///
+    /// assert_eq!(ProviderName::try_from("anthropic")?.as_str(), "anthropic");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    ProviderName,
+    "provider name",
+    "Name of a model provider."
+);
+
+define_name!(
+    /// Name of a secret within its owner (the app, a tenant or a project), such as
+    /// `anthropic_api_key`. Same rules as [`ToolName`]. A name, never the secret's value.
+    ///
+    /// ```
+    /// use krusta_core::id::SecretName;
+    ///
+    /// assert!(SecretName::try_from("anthropic_api_key").is_ok());
+    /// assert!(SecretName::try_from("").is_err());
+    /// ```
+    SecretName,
+    "secret name",
+    "Name of a secret within its owner."
+);
+
 #[cfg(test)]
 mod tests {
 

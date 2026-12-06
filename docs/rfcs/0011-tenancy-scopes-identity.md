@@ -513,13 +513,15 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
   (tokens and cost per period, concurrent runs, queue depth) on the tenant and on the
   project. A run never exceeds its project's remaining limits, which never exceed the
   tenant's; a subthread's run gets a share of its parent's budget. This is the
-  organisation-wide ceiling RFC 0010 leaves open. The exact `Limits` fields are defined
-  with the code (Phase 4).
+  organisation-wide ceiling RFC 0010 leaves open. The rate and concurrency fields of
+  `Limits` are RFC 0012's `FlowLimit` values (`krusta_core::limits`, one per `RateKey`);
+  the token and cost ceilings are defined with the code (Phase 4).
 - **Limits per tenant.** Request rate, concurrent runs and queue depth are limited per
   tenant, and work is taken from queues fairly across tenants. A full queue answers
   `rate_limited` with a retry hint right away instead of accepting work it cannot start.
 - **Provider keys.** A model provider key is resolved by project, then tenant, then app.
-  Agents and tools receive a secret reference, never the value.
+  Agents and tools receive a secret reference (RFC 0012's `SecretRef`: its owner and its
+  name), never the value. A provider key's rate limit is counted under the key's owner.
 - **Krusta API keys** belong to one tenant (optionally one project) and act as a service
   account with roles.
 - **Idempotency.** Idempotency keys for creating runs are unique per tenant.

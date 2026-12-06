@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::cancel::CancellationToken;
 use crate::error::{Error, Result};
-use crate::id::{AgentId, ResourceId, RunId, ThreadId, ToolCallId, ToolName};
+use crate::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, ToolCallId, ToolName};
 use crate::runner::RequestContext;
 
 /// What the model is told about a tool.
@@ -155,6 +155,91 @@ impl ToolEffect {
     pub const fn is_non_idempotent(&self) -> bool {
         matches!(self, Self::NonIdempotent | Self::Unknown)
     }
+}
+
+/// A stable, opaque key for one effect of a run: the same on every attempt of one tool
+/// call, different for every other call. Give it to an API that accepts an idempotency
+/// key, so a call that runs again after a crash changes nothing more (RFC 0012).
+///
+/// It is `ek_` and the hex SHA-256 of a fixed tag (`krusta/effect_key/v1` and a NUL byte),
+/// then the tenant id and the run id, each after its length as a big-endian `u64`, then
+/// the journal position as a big-endian `u64`, so it reveals none of them. It has no parser: only
+/// [`EffectKey::new`] builds one.
+///
+/// ```
+/// use krusta_core::id::{RunId, TenantId};
+/// use krusta_core::tool::EffectKey;
+///
+/// let run = RunId::generate();
+/// let key = EffectKey::new(&TenantId::local(), &run, 4);
+/// assert_eq!(key, EffectKey::new(&TenantId::local(), &run, 4));
+/// assert_ne!(key, EffectKey::new(&TenantId::local(), &run, 5));
+/// assert!(key.as_str().starts_with("ek_"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EffectKey(String);
+
+impl EffectKey {
+    /// The key of the effect at position `seq` of `run` in `tenant`'s journal.
+    #[must_use]
+    pub fn new(tenant: &TenantId, run: &RunId, seq: u64) -> Self {
+        const TAG: &[u8] = b"krusta/effect_key/v1\0";
+        let mut bytes =
+            Vec::with_capacity(TAG.len() + 16 + tenant.as_str().len() + run.as_str().len() + 8);
+        bytes.extend_from_slice(TAG);
+        for part in [tenant.as_str(), run.as_str()] {
+            // Ids are at most 128 bytes, so the length always fits.
+            let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(part.as_bytes());
+        }
+        bytes.extend_from_slice(&seq.to_be_bytes());
+        Self(format!("ek_{}", crate::journal::sha256_hex(&bytes)))
+    }
+
+    /// The key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for EffectKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A person's answer about a `non_idempotent` tool call whose worker stopped before it
+/// recorded an outcome ([`RunPause::UncertainEffect`](crate::run::RunPause)): did the
+/// effect happen? Needs the same permission as approving a tool call, and is written to
+/// the audit log.
+///
+/// ```
+/// use krusta_core::tool::UncertainEffectResolution;
+/// use serde_json::json;
+///
+/// let answer: UncertainEffectResolution =
+///     serde_json::from_value(json!({"type": "happened", "output": {"refund_id": "r_1"}}))?;
+/// assert!(matches!(answer, UncertainEffectResolution::Happened { .. }));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UncertainEffectResolution {
+    /// It happened: the call is recorded as completed with this output, which the model
+    /// sees.
+    Happened {
+        /// The call's result, as the tool would have returned it.
+        output: Value,
+    },
+    /// It did not happen: the call runs again with the same effect key.
+    NotHappened,
+    /// Fail the run with `tool`.
+    FailRun,
+    /// An answer added by a newer version. Rejected with `invalid_input`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Information about the call, passed to every tool.
@@ -522,6 +607,30 @@ mod tests {
         assert!(effect.is_non_idempotent());
         assert!(!ToolEffect::Idempotent.is_non_idempotent());
         assert!(!ToolEffect::ReadOnly.is_non_idempotent());
+    }
+
+    #[test]
+    fn uncertain_effect_resolutions_round_trip() {
+        for answer in [
+            UncertainEffectResolution::Happened {
+                output: json!({"id": 1}),
+            },
+            UncertainEffectResolution::NotHappened,
+            UncertainEffectResolution::FailRun,
+        ] {
+            let value = serde_json::to_value(&answer).unwrap();
+            assert_eq!(
+                serde_json::from_value::<UncertainEffectResolution>(value).unwrap(),
+                answer
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(UncertainEffectResolution::NotHappened).unwrap(),
+            json!({"type": "not_happened"})
+        );
+        let newer: UncertainEffectResolution =
+            serde_json::from_value(json!({"type": "partially"})).unwrap();
+        assert_eq!(newer, UncertainEffectResolution::Unknown);
     }
 
     #[tokio::test]
