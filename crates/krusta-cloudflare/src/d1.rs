@@ -158,21 +158,43 @@ macro_rules! current_body {
     };
 }
 
-/// Every distinct tenant the tenant migration would write, for [`D1Store::migrate`] to
-/// check with [`TenantId`] before it changes anything. Checkpoints and messages follow
-/// their run and thread, so they add none.
-const V1_TENANTS: &str = concat!(
-    "SELECT DISTINCT tenant FROM (",
-    "SELECT tenant FROM (",
-    v1_threads!(),
-    ") UNION ",
-    "SELECT tenant FROM (",
-    v1_runs!(),
-    ") UNION ",
-    "SELECT tenant FROM (",
-    v1_queued_runs!(),
-    "))"
-);
+/// The tenant each row of `krusta_threads` of schema version 1 moves to, as one `tenant`
+/// column ([`v1_threads!`]). With [`V1_RUN_TENANTS`] and [`V1_QUEUED_RUN_TENANTS`], every
+/// tenant the tenant migration writes: checkpoints and messages follow their run and
+/// thread, so they add none. Each one reads only its own table, so
+/// [`D1Store::migrate`] can leave out a table an earlier release had not created yet.
+const V1_THREAD_TENANTS: &str = concat!("SELECT tenant FROM (", v1_threads!(), ")");
+
+/// The tenant of each row of `krusta_runs` of schema version 1 ([`V1_THREAD_TENANTS`]).
+const V1_RUN_TENANTS: &str = concat!("SELECT tenant FROM (", v1_runs!(), ")");
+
+/// The tenant of each row of `krusta_queued_runs` of schema version 1
+/// ([`V1_THREAD_TENANTS`]).
+const V1_QUEUED_RUN_TENANTS: &str = concat!("SELECT tenant FROM (", v1_queued_runs!(), ")");
+
+/// The tables of schema version 1 that hold a tenant, each with the query of its tenants.
+const V1_TENANT_SOURCES: [(&str, &str); 3] = [
+    ("krusta_threads", V1_THREAD_TENANTS),
+    ("krusta_runs", V1_RUN_TENANTS),
+    ("krusta_queued_runs", V1_QUEUED_RUN_TENANTS),
+];
+
+/// The distinct tenants of the given queries of [`V1_TENANT_SOURCES`].
+fn distinct_tenants<'a>(queries: impl IntoIterator<Item = &'a str>) -> String {
+    let union = queries.into_iter().collect::<Vec<_>>().join(" UNION ");
+    format!("SELECT DISTINCT tenant FROM ({union})")
+}
+
+/// The guard of the tenant migration, run inside its batch after the tables of schema
+/// version 1 exist: it fails the batch (a `CHECK` violation on `krusta_schema`) when a
+/// row names a tenant outside `?1`, the JSON array of tenants that
+/// [`D1Store::migrate`] checked before. A process of an earlier release that wrote such a
+/// row after the checks makes the migration fail instead of moving the row into a tenant
+/// nobody can read. `{tenants}` is replaced by the [`distinct_tenants`] of every source.
+const TENANT_GUARD: &str = "INSERT INTO krusta_schema (id, version)
+    SELECT 1, 0 WHERE EXISTS (
+        SELECT 1 FROM ({tenants})
+        WHERE tenant NOT IN (SELECT value FROM json_each(?1)))";
 
 /// Application tables whose schema names a `krusta_` table after `REFERENCES`: the
 /// tenant migration drops and rebuilds the store's tables, which would delete rows that
@@ -182,6 +204,14 @@ const FOREIGN_KEYS_INTO_KRUSTA: &str = "SELECT name FROM sqlite_master
       AND lower(sql) LIKE '%references%krusta\\_%' ESCAPE '\\'
     LIMIT 1";
 
+/// The first statement of every migration: it creates `krusta_schema` without
+/// `IF NOT EXISTS`, so a migration that raced another one fails before it runs anything
+/// else, even [`SCHEMA_V1`] (whose index would otherwise land on the new tables).
+const CREATE_SCHEMA_TABLE: &str = "CREATE TABLE krusta_schema (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    version INTEGER NOT NULL
+)";
+
 /// Schema version 2 (RFC 0011): `tenant_id` becomes the first column of every key, so the
 /// same id in two tenants names two records. `SQLite` cannot change a primary key in
 /// place, so each table is rebuilt: create the new table, copy the rows, drop the old one,
@@ -189,14 +219,13 @@ const FOREIGN_KEYS_INTO_KRUSTA: &str = "SELECT name FROM sqlite_master
 /// context), or `default`; messages and checkpoints follow their thread and run; earlier
 /// owners and contexts are rewritten in the current shape.
 ///
-/// All statements go in one `batch` request, which D1 runs as one SQL transaction (as the
-/// docs of D1's `batch()` describe it): if one fails, none is kept. The first one creates `krusta_schema` without `IF NOT EXISTS`, so
-/// a second migration that raced this one fails before it reads anything.
+/// [`D1Store::migrate`] sends [`CREATE_SCHEMA_TABLE`], [`SCHEMA_V1`], [`TENANT_GUARD`]
+/// and these statements in one `batch` request to the REST `/query` endpoint, and relies
+/// on D1 running that batch as one SQL transaction, so that if one statement fails none is
+/// kept. Cloudflare documents this for the Workers binding's `db.batch()`, not for the
+/// REST endpoint: the live test `a_failed_batch_changes_nothing_live` (in
+/// `tests/d1_live.rs`) checks it on a real database, with the same kinds of statements.
 const TENANT_MIGRATION: &[&str] = &[
-    "CREATE TABLE krusta_schema (
-        id INTEGER PRIMARY KEY CHECK (id = 0),
-        version INTEGER NOT NULL
-    )",
     "CREATE TABLE krusta_threads_v2 (
         tenant_id TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -463,11 +492,20 @@ impl D1Store {
     /// up-to-date database only reads `sqlite_master` and `krusta_schema`.
     ///
     /// The schema version lives in the `krusta_schema` table. The tables of earlier
-    /// releases (which recorded no version) are keyed by tenant (RFC 0011) in one `batch`
-    /// request, which D1 runs as one SQL transaction: it applies completely or not at all.
-    /// Their rows go to the tenant recorded in their owner (or a queued run's context), or
-    /// `default`, and earlier owners and contexts are rewritten in the current shape;
-    /// messages and checkpoints follow their thread and run.
+    /// releases (which recorded no version) are keyed by tenant (RFC 0011). Their rows go
+    /// to the tenant recorded in their owner (or a queued run's context), or `default`, and
+    /// earlier owners and contexts are rewritten in the current shape; messages and
+    /// checkpoints follow their thread and run.
+    ///
+    /// # All or nothing
+    ///
+    /// The whole migration is one `batch` request to the REST `/query` endpoint, and it
+    /// relies on D1 running a batch as one SQL transaction: if a statement fails, none is
+    /// kept. Cloudflare documents that for the Workers binding's `db.batch()`, not for the
+    /// REST endpoint this store uses; the live test `a_failed_batch_changes_nothing_live`
+    /// checks it on a real database. The first statement creates `krusta_schema`, so a
+    /// migration that races another one fails before it changes anything, and returns
+    /// `Ok` once it sees the other one's version.
     ///
     /// Fails with `backend`, before it changes anything, when:
     /// - the database was written by a newer release (a higher schema version);
@@ -478,8 +516,22 @@ impl D1Store {
     ///   and migrate again).
     ///
     /// Stop processes running an earlier release before migrating: their statements are
-    /// not bound to a tenant, and a row they write between the checks and the migration is
-    /// not checked.
+    /// not bound to a tenant. A row they write after the checks that names a tenant the
+    /// checks did not see fails the migration with `backend` (it changes nothing; migrate
+    /// again), and rows they write after the migration fail on the new tables.
+    ///
+    /// # Large databases
+    ///
+    /// D1 limits every statement to 30 seconds, and the client waits 60 seconds for a
+    /// whole request by default
+    /// ([`DEFAULT_REQUEST_TIMEOUT`](crate::client::DEFAULT_REQUEST_TIMEOUT); see
+    /// [`CloudflareClient::with_request_timeout`]). The migration copies each table in one
+    /// statement and runs them all in one request, so a database with many rows can fail
+    /// with `backend` (a statement over D1's limit) or `timeout`. Either way the batch is
+    /// rolled back (see above) and nothing changed, but a request that timed out on the
+    /// client may still finish on D1: call `migrate` again, which then finds the migrated
+    /// schema or migrates it. For a database too large for one request, export it, migrate
+    /// a copy with this store elsewhere, and import it.
     pub async fn migrate(&self) -> Result<()> {
         let version = self.schema_version().await?;
         if version == SCHEMA_VERSION {
@@ -494,13 +546,20 @@ impl D1Store {
                 ),
             ));
         }
-        if version == 1 {
-            self.check_tenant_migration().await?;
-        }
-        let statements = SCHEMA_V1
-            .iter()
-            .chain(TENANT_MIGRATION)
-            .map(|sql| Statement::new(sql, Vec::new()))
+        let tenants = self.check_tenant_migration().await?;
+        let tenants = Value::from(tenants).to_string();
+        let guard = TENANT_GUARD.replace(
+            "{tenants}",
+            &distinct_tenants(V1_TENANT_SOURCES.iter().map(|(_, query)| *query)),
+        );
+        let statements = std::iter::once(Statement::new(CREATE_SCHEMA_TABLE, Vec::new()))
+            .chain(SCHEMA_V1.iter().map(|sql| Statement::new(sql, Vec::new())))
+            .chain(std::iter::once(Statement::new(&guard, vec![tenants])))
+            .chain(
+                TENANT_MIGRATION
+                    .iter()
+                    .map(|sql| Statement::new(sql, Vec::new())),
+            )
             .collect();
         match self.batch(statements).await {
             Ok(_) => Ok(()),
@@ -508,6 +567,14 @@ impl D1Store {
             // failed on its first statement and changed nothing.
             Err(err) => match self.schema_version().await {
                 Ok(SCHEMA_VERSION) => Ok(()),
+                // Only `TENANT_GUARD` violates a constraint: the copies keep unique keys.
+                _ if err.code() == ErrorCode::Conflict => Err(Error::new(
+                    ErrorCode::Backend,
+                    "D1 tenant migration rolled back: a row written since its checks names a \
+                     tenant they did not see; stop processes of earlier releases and migrate \
+                     again",
+                )
+                .with_source(err)),
                 _ => Err(err),
             },
         }
@@ -549,22 +616,26 @@ impl D1Store {
     /// The checks of the tenant migration, before it changes anything: no application
     /// table references a `krusta_` table, and every tenant it would write is a valid
     /// [`TenantId`]. Earlier releases stored tenants as free-form strings; a row moved to a
-    /// tenant that `TenantId` rejects could never be read.
-    async fn check_tenant_migration(&self) -> Result<()> {
-        // Tables an earlier release did not create yet are created empty first, so the
-        // tenant query below finds every table it reads.
-        let mut statements: Vec<_> = SCHEMA_V1
-            .iter()
-            .map(|sql| Statement::new(sql, Vec::new()))
-            .collect();
-        statements.push(Statement::new(FOREIGN_KEYS_INTO_KRUSTA, Vec::new()));
-        statements.push(Statement::new(V1_TENANTS, Vec::new()));
+    /// tenant that `TenantId` rejects could never be read. Returns the tenants checked,
+    /// for [`TENANT_GUARD`].
+    ///
+    /// It only reads: the tenant query names only the tables that exist, as listed in the
+    /// same request. Creating missing tables here, in a request of its own, could put the
+    /// index of schema version 1 on the tables of a migration that another process ran
+    /// since [`schema_version`](Self::schema_version).
+    async fn check_tenant_migration(&self) -> Result<Vec<String>> {
         let mut results = self
-            .batch(statements)
+            .batch(vec![
+                Statement::new(FOREIGN_KEYS_INTO_KRUSTA, Vec::new()),
+                Statement::new(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'
+                       AND name IN ('krusta_threads', 'krusta_runs', 'krusta_queued_runs')",
+                    Vec::new(),
+                ),
+            ])
             .await?
-            .into_iter()
-            .skip(SCHEMA_V1.len());
-        let (Some(foreign_keys), Some(tenants)) = (results.next(), results.next()) else {
+            .into_iter();
+        let (Some(foreign_keys), Some(tables)) = (results.next(), results.next()) else {
             return Err(Error::new(
                 ErrorCode::Backend,
                 "D1 returned fewer results than statements",
@@ -581,22 +652,40 @@ impl D1Store {
                 ),
             ));
         }
-        for row in &tenants.results {
-            let tenant = row.get("tenant").and_then(Value::as_str).ok_or_else(|| {
-                Error::new(ErrorCode::Backend, "D1 row without text column `tenant`")
-            })?;
-            if let Err(err) = TenantId::try_from(tenant) {
-                return Err(Error::new(
-                    ErrorCode::Backend,
-                    format!(
-                        "cannot migrate D1 to tenants: `{tenant}`, recorded in an earlier \
-                         owner or context, is not a valid tenant id; fix it and migrate again"
-                    ),
-                )
-                .with_source(err));
-            }
+        let queries: Vec<&str> = V1_TENANT_SOURCES
+            .iter()
+            .filter(|(table, _)| {
+                tables
+                    .results
+                    .iter()
+                    .any(|row| row.get("name").and_then(Value::as_str) == Some(*table))
+            })
+            .map(|(_, query)| *query)
+            .collect();
+        if queries.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let rows = self.query(&distinct_tenants(queries), Vec::new()).await?;
+        rows.results
+            .iter()
+            .map(|row| {
+                let tenant = row.get("tenant").and_then(Value::as_str).ok_or_else(|| {
+                    Error::new(ErrorCode::Backend, "D1 row without text column `tenant`")
+                })?;
+                match TenantId::try_from(tenant) {
+                    Ok(_) => Ok(tenant.to_owned()),
+                    Err(err) => Err(Error::new(
+                        ErrorCode::Backend,
+                        format!(
+                            "cannot migrate D1 to tenants: `{tenant}`, recorded in an earlier \
+                             owner or context, is not a valid tenant id; fix it and migrate \
+                             again"
+                        ),
+                    )
+                    .with_source(err)),
+                }
+            })
+            .collect()
     }
 
     /// Runs one statement and returns its result.

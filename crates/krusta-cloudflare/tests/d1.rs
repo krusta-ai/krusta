@@ -33,9 +33,28 @@ const TOKEN: &str = "test-token";
 #[derive(Clone, Default)]
 struct FakeD1 {
     databases: Arc<Mutex<HashMap<String, rusqlite::Connection>>>,
+    /// Requests answered so far, over every database.
+    requests: Arc<Mutex<usize>>,
+    /// Changes to make to a database just before the request with the given number
+    /// (from 1) runs, as another process could between two requests of the store.
+    before_request: Arc<Mutex<Vec<(usize, BeforeRequest)>>>,
 }
 
+type BeforeRequest = Box<dyn FnOnce(&rusqlite::Connection) + Send>;
+
 impl FakeD1 {
+    /// Runs `change` on the database just before request number `request` (from 1).
+    fn before_request(
+        &self,
+        request: usize,
+        change: impl FnOnce(&rusqlite::Connection) + Send + 'static,
+    ) {
+        self.before_request
+            .lock()
+            .unwrap()
+            .push((request, Box::new(change)));
+    }
+
     fn create_database(&self, id: &str) {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
@@ -155,7 +174,27 @@ async fn query(
     let Some(conn) = databases.get(&database) else {
         return envelope_error(StatusCode::NOT_FOUND, 7404, "Database not found");
     };
-    // D1 runs a batch as one SQL transaction: if a statement fails, none is kept.
+    let request = {
+        let mut requests = fake.requests.lock().unwrap();
+        *requests += 1;
+        *requests
+    };
+    let changes: Vec<_> = {
+        let mut hooks = fake.before_request.lock().unwrap();
+        let (now, later) = std::mem::take(&mut *hooks)
+            .into_iter()
+            .partition(|(at, _)| *at == request);
+        *hooks = later;
+        now
+    };
+    for (_, change) in changes {
+        change(conn);
+    }
+    // A batch runs as one SQL transaction here: if a statement fails, none is kept. This
+    // is an assumption about the REST `/query` endpoint, whose docs do not promise it
+    // (Cloudflare documents it for the Workers binding's `db.batch()`). The tenant
+    // migration depends on it, and only the live test `a_failed_batch_changes_nothing_live`
+    // in `d1_live.rs` checks it against real D1; these offline tests cannot.
     let batch = body.get("batch").is_some();
     if batch {
         conn.execute_batch("BEGIN").unwrap();
@@ -856,7 +895,8 @@ async fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
 }
 
 /// A failing statement in the migration batch leaves the database as it was: D1 runs the
-/// batch as one transaction.
+/// batch as one transaction. The fake assumes that (see `query`); the live test
+/// `a_failed_batch_changes_nothing_live` checks it on real D1.
 #[tokio::test]
 async fn a_failed_tenant_migration_changes_nothing() {
     let (fake, addr) = start_fake().await;
@@ -878,6 +918,119 @@ async fn a_failed_tenant_migration_changes_nothing() {
         )
         .unwrap();
     assert_eq!(tables, 0);
+}
+
+/// The schema a migrated database has (tables and indexes), as SQL statements in an
+/// order that recreates it.
+async fn migrated_schema() -> Vec<String> {
+    let (fake, addr) = start_fake().await;
+    fresh_store(&fake, addr, "reference").await;
+    let databases = fake.databases.lock().unwrap();
+    let mut stmt = databases["reference"]
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
+             ORDER BY type = 'index', rowid",
+        )
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Names of the indexes on `krusta_threads`.
+fn thread_indexes(fake: &FakeD1, id: &str) -> Vec<String> {
+    let databases = fake.databases.lock().unwrap();
+    let mut stmt = databases[id]
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'krusta_threads' AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Another process migrates between the version read and the checks: the checks only
+/// read, so the index of schema version 1 never lands on the new tables, and the
+/// migration finds the other one's version and succeeds.
+#[tokio::test]
+async fn a_migration_racing_the_tenant_checks_leaves_the_new_schema_alone() {
+    let schema = migrated_schema().await;
+    let (fake, addr) = start_fake().await;
+    fake.create_database("raced");
+    fake.databases.lock().unwrap()["raced"]
+        .execute_batch(
+            "CREATE TABLE krusta_threads (id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, body TEXT NOT NULL)",
+        )
+        .unwrap();
+    // Request 1 reads the version (1: an earlier release); request 2 is the first check.
+    fake.before_request(2, move |conn| {
+        conn.execute_batch("DROP TABLE krusta_threads").unwrap();
+        for sql in &schema {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("INSERT INTO krusta_schema (id, version) VALUES (0, 2)")
+            .unwrap();
+    });
+    let store = D1Store::new(client(addr, TOKEN), "raced").unwrap();
+    store.migrate().await.unwrap();
+    assert!(keyed_by_tenant(&fake, "raced"));
+    assert_eq!(
+        thread_indexes(&fake, "raced"),
+        ["krusta_threads_by_tenant_resource"],
+        "no index of schema version 1 on the new table"
+    );
+}
+
+/// The checks of a failed tenant migration create nothing: a database of an earlier
+/// release that had only some of the tables keeps only those.
+#[tokio::test]
+async fn failed_tenant_checks_create_no_tables() {
+    let (fake, addr) = start_fake().await;
+    fake.create_database("partial");
+    fake.databases.lock().unwrap()["partial"]
+        .execute_batch(
+            "CREATE TABLE krusta_threads (id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, body TEXT NOT NULL);
+             INSERT INTO krusta_threads VALUES ('t', 'r', 1, \
+             '{\"owner\": {\"tenant_id\": \"a@b.com\"}}');",
+        )
+        .unwrap();
+    let store = D1Store::new(client(addr, TOKEN), "partial").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("a@b.com"), "{}", err.message());
+    let tables: i64 = fake.databases.lock().unwrap()["partial"]
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tables, 2, "krusta_threads and its primary key index only");
+}
+
+/// A process of an earlier release that writes a row with a tenant the checks did not see,
+/// between the checks and the migration, fails the migration, which changes nothing.
+#[tokio::test]
+async fn a_tenant_written_after_the_checks_fails_the_migration() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "late");
+    // Requests: 1 reads the version, 2 and 3 check, 4 migrates.
+    fake.before_request(4, |conn| {
+        conn.execute_batch(
+            "INSERT INTO krusta_runs (id, body) \
+             VALUES ('run_late', '{\"owner\": {\"tenant_id\": \"a@b.com\"}}')",
+        )
+        .unwrap();
+    });
+    let store = D1Store::new(client(addr, TOKEN), "late").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("rolled back"), "{}", err.message());
+    assert!(!keyed_by_tenant(&fake, "late"), "the batch rolled back");
+    let err = store.migrate().await.unwrap_err();
+    assert!(err.message().contains("a@b.com"), "the checks now see it");
 }
 
 /// A foreign key from an application table into the store stops the tenant migration
