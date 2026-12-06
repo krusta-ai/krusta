@@ -30,7 +30,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   exactly one wins and the others get `conflict`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
-/// Cloning is cheap: clones share the connection. See the [crate docs](crate) for
+/// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
+/// file closes the connection, which checkpoints the write-ahead log into the database
+/// file and may briefly block the dropping thread. See the [crate docs](crate) for
 /// migrations and concurrency.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
@@ -40,6 +42,12 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens the database file at `path`, creating it if needed, and applies the
     /// migrations. Uses WAL journaling, a 5 second busy timeout and foreign keys.
+    ///
+    /// # Errors
+    ///
+    /// `backend` if the file cannot be opened, if `SQLite` refuses WAL journaling for it
+    /// (for example `":memory:"` or a file system without shared memory support), or if
+    /// the migrations fail or the schema is newer than this crate supports.
     ///
     /// ```no_run
     /// # async fn run() -> krusta_core::Result<()> {
@@ -52,10 +60,7 @@ impl SqliteStore {
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
             let mut conn = Connection::open(&path).map_err(backend)?;
             conn.busy_timeout(BUSY_TIMEOUT).map_err(backend)?;
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(backend)?;
+            enable_wal(&conn)?;
             configure(&mut conn)?;
             Ok(conn)
         })
@@ -119,6 +124,21 @@ impl SqliteStore {
     }
 }
 
+/// Switches the connection to write-ahead logging and checks that `SQLite` agreed: the
+/// pragma reports the resulting mode instead of failing when WAL is not available.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(backend)?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(Error::backend(format!(
+            "SQLite could not enable WAL journaling (journal_mode is `{mode}`)"
+        )))
+    }
+}
+
 /// Turns on foreign keys and applies the pending migrations.
 fn configure(conn: &mut Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", true)
@@ -128,31 +148,56 @@ fn configure(conn: &mut Connection) -> Result<()> {
 
 /// Applies the migrations newer than the database's `user_version`, in one write
 /// transaction, so concurrent openers cannot both apply the same one.
+///
+/// The version is read first without a transaction, so opening an up-to-date database
+/// never waits for the write lock. Only when migrations are pending does it take the
+/// lock, then read the version again, since another opener may have migrated meanwhile.
 fn migrate(conn: &mut Connection) -> Result<()> {
+    if schema_is_current(user_version(conn)?)? {
+        return Ok(());
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(backend)?;
-    let current: i64 = tx
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(backend)?;
+    let current = user_version(&tx)?;
+    if schema_is_current(current)? {
+        // Dropping the transaction rolls it back: nothing was written.
+        return Ok(());
+    }
     // Migration `i` (from 0) brings the schema to version `i + 1`.
-    let versions = (1_i64..).zip(MIGRATIONS);
-    let latest = versions.clone().last().map_or(0, |(version, _)| version);
+    for (_, sql) in (1_i64..)
+        .zip(MIGRATIONS)
+        .filter(|(version, _)| *version > current)
+    {
+        tx.execute_batch(sql).map_err(backend)?;
+    }
+    tx.pragma_update(None, "user_version", latest_version())
+        .map_err(backend)?;
+    tx.commit().map_err(backend)
+}
+
+/// Schema version after applying every embedded migration.
+fn latest_version() -> i64 {
+    i64::try_from(MIGRATIONS.len()).unwrap_or(i64::MAX)
+}
+
+/// Reads `PRAGMA user_version`.
+fn user_version(conn: &Connection) -> Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(backend)
+}
+
+/// Whether schema version `current` needs no migration; an error if this crate does not
+/// know it (written by a newer version, or negative).
+fn schema_is_current(current: i64) -> Result<bool> {
+    let latest = latest_version();
     if current > latest || current < 0 {
         return Err(Error::backend(format!(
             "database schema version {current} is not supported by this version of \
              krusta-sqlite (latest is {latest})"
         )));
     }
-    if current == latest {
-        return Ok(());
-    }
-    for (_, sql) in versions.filter(|(version, _)| *version > current) {
-        tx.execute_batch(sql).map_err(backend)?;
-    }
-    tx.pragma_update(None, "user_version", latest)
-        .map_err(backend)?;
-    tx.commit().map_err(backend)
+    Ok(current == latest)
 }
 
 /// Wraps a driver error as a `backend` error.
@@ -287,25 +332,32 @@ impl ThreadStore for SqliteStore {
             .as_deref()
             .map(parse_thread_cursor)
             .transpose()?;
-        let (after_millis, after_id) = after.unzip();
         let resource = resource.clone();
         let limit = page.effective_limit();
         let fetch = limit_plus_one(page);
         let mut items = self
             .call(move |conn| {
-                // Newest first, the id breaks ties (same order as `MemoryStore`). Without a
-                // cursor the keyset condition is skipped.
-                let mut stmt = conn
-                    .prepare_cached(&format!(
+                // Newest first, the id breaks ties (same order as `MemoryStore`). The first
+                // page and the following ones use separate statements, so the keyset bound
+                // is a plain condition the index on (resource_id, created_at DESC, id) serves.
+                let mut stmt = match after {
+                    None => conn.prepare_cached(&format!(
+                        "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE resource_id = ?1 \
+                         ORDER BY created_at DESC, id ASC LIMIT ?2"
+                    )),
+                    Some(_) => conn.prepare_cached(&format!(
                         "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                         WHERE resource_id = ?1 AND (?2 IS NULL \
-                             OR created_at < ?2 OR (created_at = ?2 AND id > ?3)) \
+                         WHERE resource_id = ?1 \
+                           AND (created_at < ?2 OR (created_at = ?2 AND id > ?3)) \
                          ORDER BY created_at DESC, id ASC LIMIT ?4"
-                    ))
-                    .map_err(backend)?;
-                let mut rows = stmt
-                    .query(params![resource.as_str(), after_millis, after_id, fetch])
-                    .map_err(backend)?;
+                    )),
+                }
+                .map_err(backend)?;
+                let mut rows = match after {
+                    None => stmt.query(params![resource.as_str(), fetch]),
+                    Some((millis, id)) => stmt.query(params![resource.as_str(), millis, id, fetch]),
+                }
+                .map_err(backend)?;
                 collect_rows(&mut rows, thread_from_row)
             })
             .await?;

@@ -109,6 +109,36 @@ async fn opening_a_newer_schema_fails() {
     assert_eq!(err.code(), ErrorCode::Backend);
 }
 
+#[tokio::test]
+async fn opening_without_wal_support_fails() {
+    // `:memory:` databases cannot use WAL: `SQLite` keeps `journal_mode = memory` and
+    // reports it instead of failing, so `open` must check the result.
+    let err = SqliteStore::open(":memory:").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.to_string().contains("WAL"), "{err}");
+}
+
+#[tokio::test]
+async fn opening_an_up_to_date_database_does_not_take_the_write_lock() {
+    let db = TempDb::new();
+    drop(SqliteStore::open(&db.path).await.unwrap());
+    // Another connection holds the write lock for the whole open.
+    let writer = rusqlite::Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // A pending migration would need the lock and wait the 5 second busy timeout before
+    // failing; reading `user_version` does not wait at all.
+    let opened = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        SqliteStore::open(&db.path),
+    )
+    .await
+    .expect("open waited for the write lock");
+    let store = opened.unwrap();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    assert_eq!(store.get_thread(&thread.id).await.unwrap(), None);
+    writer.execute_batch("COMMIT").unwrap();
+}
+
 /// Many tasks race to write the same `seq`; exactly one wins.
 async fn assert_one_checkpoint_wins(stores: &[SqliteStore]) {
     for _ in 0..10 {

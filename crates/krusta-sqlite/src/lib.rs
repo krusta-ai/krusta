@@ -17,6 +17,9 @@
 //! idempotent and safe from several processes at once. Opening a database written by a
 //! newer version of this crate (a higher `user_version`) fails instead of guessing.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
+//! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
+//! this crate builds satisfies it. Opening an up-to-date database only reads
+//! `user_version`, so it does not wait for writers holding the lock.
 //!
 //! # Concurrency
 //!
@@ -25,6 +28,10 @@
 //! share the connection. Writes run in `BEGIN IMMEDIATE` transactions, so several stores
 //! (or processes) on the same file serialize their writes and wait up to the busy timeout
 //! for each other.
+//!
+//! Dropping the last clone of a store on a file closes its connection, which
+//! checkpoints the write-ahead log into the database file: the drop may block the
+//! current thread briefly.
 //!
 //! # Example
 //!
