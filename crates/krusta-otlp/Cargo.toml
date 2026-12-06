@@ -1,0 +1,27 @@
+[package]
+name = "krusta-otlp"
+description = "OTLP/HTTP trace exporter for Krusta."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "agents", "opentelemetry", "otlp", "tracing"]
+categories = ["development-tools::debugging", "asynchronous"]
+
+[dependencies]
+krusta-core.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+krusta-testkit.workspace = true
+tokio.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

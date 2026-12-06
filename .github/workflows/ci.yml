@@ -121,7 +121,7 @@ jobs:
       # krusta-model-rig (and the `rig` feature of `krusta`) need Rust 1.97.1 because of
       # rig-core, and krusta-laravel (the `laravel` feature) needs 1.99 because of
       # laravel-rust; the quality job on stable covers them. Everything else keeps 1.89.
-      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-sqlite -p krusta-memory -p krusta-sandbox -p krusta-cloudflare -p krusta-daytona -p krusta-studio -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/sqlite,krusta/sandbox,krusta/cloudflare,krusta/daytona,krusta/studio
+      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-sqlite -p krusta-memory -p krusta-sandbox -p krusta-cloudflare -p krusta-daytona -p krusta-otlp -p krusta-studio -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/sqlite,krusta/sandbox,krusta/cloudflare,krusta/daytona,krusta/otlp,krusta/studio
 
   templates:
     name: krusta new templates

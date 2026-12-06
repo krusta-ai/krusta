@@ -2073,6 +2073,7 @@ dependencies = [
  "krusta-mcp",
  "krusta-memory",
  "krusta-model-rig",
+ "krusta-otlp",
  "krusta-postgres",
  "krusta-redis",
  "krusta-sandbox",
@@ -2235,6 +2236,20 @@ dependencies = [
  "rig-core",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "krusta-otlp"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "krusta-core",
+ "krusta-testkit",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]
