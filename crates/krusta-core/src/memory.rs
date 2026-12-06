@@ -17,10 +17,10 @@ use serde_json::{Map, Value};
 use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
     Queue, QueuedRun, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord,
-    VectorStore,
+    VectorStore, ensure_same_tenant,
 };
 use crate::error::{Error, Result};
-use crate::id::{JobId, ResourceId, RunId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::run::{Run, RunStatus};
@@ -53,20 +53,28 @@ fn paginate<T: Clone>(items: &[T], page: &PageRequest) -> Result<Page<T>> {
     })
 }
 
-#[derive(Default)]
-struct StoreState {
-    threads: HashMap<ThreadId, Thread>,
-    messages: HashMap<ThreadId, Vec<Message>>,
-    runs: HashMap<RunId, Run>,
-    checkpoints: HashMap<RunId, BTreeMap<u64, Checkpoint>>,
-    queued_runs: HashMap<RunId, QueuedRun>,
+/// A thread, run or queued-run key: ids are unique per tenant (RFC 0011).
+type Key<Id> = (TenantId, Id);
+
+fn key<Id: Clone>(tenant: &TenantId, id: &Id) -> Key<Id> {
+    (tenant.clone(), id.clone())
 }
 
-/// A [`Store`](crate::connector::Store) in process memory. Data is lost on exit.
+#[derive(Default)]
+struct StoreState {
+    threads: HashMap<Key<ThreadId>, Thread>,
+    messages: HashMap<Key<ThreadId>, Vec<Message>>,
+    runs: HashMap<Key<RunId>, Run>,
+    checkpoints: HashMap<Key<RunId>, BTreeMap<u64, Checkpoint>>,
+    queued_runs: HashMap<Key<RunId>, QueuedRun>,
+}
+
+/// A [`Store`](crate::connector::Store) in process memory. Data is lost on exit. Every
+/// record is kept under its tenant, so the same id in two tenants names two records.
 ///
 /// ```
 /// use krusta_core::connector::{Thread, ThreadStore};
-/// use krusta_core::id::ResourceId;
+/// use krusta_core::id::{ResourceId, TenantId};
 /// use krusta_core::memory::MemoryStore;
 ///
 /// #[tokio::main(flavor = "current_thread")]
@@ -74,7 +82,10 @@ struct StoreState {
 ///     let store = MemoryStore::new();
 ///     let thread = Thread::new(ResourceId::try_from("user_1")?);
 ///     store.create_thread(&thread).await?;
-///     assert_eq!(store.get_thread(&thread.id).await?, Some(thread));
+///     let local = TenantId::local();
+///     assert_eq!(store.get_thread(&local, &thread.id).await?, Some(thread.clone()));
+///     let acme = TenantId::try_from("acme")?;
+///     assert_eq!(store.get_thread(&acme, &thread.id).await?, None);
 ///     Ok(())
 /// }
 /// ```
@@ -102,22 +113,24 @@ impl MemoryStore {
 impl ThreadStore for MemoryStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         let mut state = lock(&self.state)?;
-        if state.threads.contains_key(&thread.id) {
+        let id = key(&thread.tenant_id, &thread.id);
+        if state.threads.contains_key(&id) {
             return Err(Error::conflict(format!(
                 "thread `{}` already exists",
                 thread.id
             )));
         }
-        state.threads.insert(thread.id.clone(), thread.clone());
+        state.threads.insert(id, thread.clone());
         Ok(())
     }
 
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        Ok(lock(&self.state)?.threads.get(id).cloned())
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        Ok(lock(&self.state)?.threads.get(&key(tenant, id)).cloned())
     }
 
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
@@ -125,7 +138,7 @@ impl ThreadStore for MemoryStore {
         let mut threads: Vec<Thread> = state
             .threads
             .values()
-            .filter(|t| &t.resource_id == resource)
+            .filter(|t| &t.tenant_id == tenant && &t.resource_id == resource)
             .cloned()
             .collect();
         // Newest first; the id breaks ties so the order is stable across calls.
@@ -137,31 +150,43 @@ impl ThreadStore for MemoryStore {
         paginate(&threads, page)
     }
 
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
         let mut state = lock(&self.state)?;
-        state.threads.remove(id);
-        state.messages.remove(id);
+        let id = key(tenant, id);
+        state.threads.remove(&id);
+        state.messages.remove(&id);
         Ok(())
     }
 
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
         let mut state = lock(&self.state)?;
-        if !state.threads.contains_key(thread) {
+        let id = key(tenant, thread);
+        if !state.threads.contains_key(&id) {
             return Err(Error::not_found("thread", thread));
         }
         state
             .messages
-            .entry(thread.clone())
+            .entry(id)
             .or_default()
             .extend_from_slice(messages);
         Ok(())
     }
 
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
         let state = lock(&self.state)?;
         let messages = state
             .messages
-            .get(thread)
+            .get(&key(tenant, thread))
             .map(Vec::as_slice)
             .unwrap_or_default();
         paginate(messages, page)
@@ -171,19 +196,21 @@ impl ThreadStore for MemoryStore {
 #[async_trait]
 impl RunStore for MemoryStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        lock(&self.state)?.runs.insert(run.id.clone(), run.clone());
+        lock(&self.state)?
+            .runs
+            .insert(key(&run.tenant_id, &run.id), run.clone());
         Ok(())
     }
 
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        Ok(lock(&self.state)?.runs.get(id).cloned())
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        Ok(lock(&self.state)?.runs.get(&key(tenant, id)).cloned())
     }
 
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
         let mut state = lock(&self.state)?;
         let history = state
             .checkpoints
-            .entry(checkpoint.run_id.clone())
+            .entry(key(tenant, &checkpoint.run_id))
             .or_default();
         let expected = history.last_key_value().map_or(0, |(seq, _)| seq + 1);
         if checkpoint.seq != expected {
@@ -196,23 +223,35 @@ impl RunStore for MemoryStore {
         Ok(())
     }
 
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
         let state = lock(&self.state)?;
         Ok(state
             .checkpoints
-            .get(run)
+            .get(&key(tenant, run))
             .and_then(|history| history.last_key_value())
             .map(|(_, checkpoint)| checkpoint.clone()))
     }
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         if to.id != *id {
             return Err(Error::invalid_input(format!(
                 "transition_run: run `{}` given for id `{id}`",
                 to.id
             )));
         }
+        ensure_same_tenant(tenant, &to.tenant_id)?;
         let mut state = lock(&self.state)?;
-        match state.runs.get_mut(id) {
+        match state.runs.get_mut(&key(tenant, id)) {
             Some(run) if run.status() == from => {
                 *run = to.clone();
                 Ok(true)
@@ -221,19 +260,28 @@ impl RunStore for MemoryStore {
         }
     }
 
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
         lock(&self.state)?
             .queued_runs
-            .insert(id.clone(), queued.clone());
+            .insert(key(tenant, id), queued.clone());
         Ok(())
     }
 
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-        Ok(lock(&self.state)?.queued_runs.get(id).cloned())
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        Ok(lock(&self.state)?
+            .queued_runs
+            .get(&key(tenant, id))
+            .cloned())
     }
 
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-        lock(&self.state)?.queued_runs.remove(id);
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        lock(&self.state)?.queued_runs.remove(&key(tenant, id));
         Ok(())
     }
 }

@@ -13,7 +13,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::CreateRunRequest;
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Store, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -156,7 +156,12 @@ fn ana() -> RequestContext {
 
 async fn status(krusta: &Krusta, run_id: &RunId) -> RunStatus {
     let store: &Arc<dyn Store> = krusta.server().state().store();
-    store.get_run(run_id).await.unwrap().unwrap().status()
+    store
+        .get_run(&TenantId::local(), run_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .status()
 }
 
 /// Dispatches a run with the queue faked, so the job is pushed but not run.
@@ -193,14 +198,25 @@ async fn a_dispatched_run_finishes_on_the_queue_and_is_stored() {
 }
 
 #[tokio::test]
-async fn the_job_carries_only_the_run_id() {
+async fn the_job_carries_only_the_tenant_and_the_run_id() {
     let krusta = krusta(Behaviour::Answer);
     let app = app(&krusta);
     let run_id = dispatch_without_running(&app, &krusta).await;
 
     assert_eq!(status(&krusta, &run_id).await, RunStatus::Pending);
-    let payload = serde_json::to_value(RunAgent { run_id }).unwrap();
-    assert_eq!(payload.as_object().map(serde_json::Map::len), Some(1));
+    let payload = serde_json::to_value(RunAgent {
+        tenant_id: TenantId::local(),
+        run_id,
+    })
+    .unwrap();
+    let mut keys: Vec<&str> = payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["run_id", "tenant_id"]);
 }
 
 #[tokio::test]
@@ -236,24 +252,35 @@ impl ThreadStore for Recording {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         self.inner.create_thread(thread).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        self.inner.get_thread(id).await
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.inner.list_threads(resource, page).await
+        self.inner.list_threads(tenant, resource, page).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.inner.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-        self.inner.append_messages(thread, messages).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        self.inner.append_messages(tenant, thread, messages).await
     }
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
-        self.inner.list_messages(thread, page).await
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        self.inner.list_messages(tenant, thread, page).await
     }
 }
 
@@ -263,26 +290,41 @@ impl RunStore for Recording {
         self.runs.lock().unwrap().push(run.id.clone());
         self.inner.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.inner.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        self.inner.put_checkpoint(checkpoint).await
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(tenant, checkpoint).await
     }
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-        self.inner.latest_checkpoint(run).await
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(tenant, run).await
     }
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
-        self.inner.transition_run(id, from, to).await
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
+        self.inner.transition_run(tenant, id, from, to).await
     }
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-        self.inner.put_queued_run(id, queued).await
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        self.inner.put_queued_run(tenant, id, queued).await
     }
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-        self.inner.get_queued_run(id).await
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        self.inner.get_queued_run(tenant, id).await
     }
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-        self.inner.delete_queued_run(id).await
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        self.inner.delete_queued_run(tenant, id).await
     }
 }
 
@@ -392,7 +434,11 @@ fn broken_queue(hangs: bool) -> (Krusta, Arc<Recording>, Application) {
 async fn first_run(store: &Recording) -> Run {
     let runs = store.runs.lock().unwrap().clone();
     let run_id = runs.first().expect("the run was stored before the push");
-    store.get_run(run_id).await.unwrap().unwrap()
+    store
+        .get_run(&TenantId::local(), run_id)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -410,7 +456,13 @@ async fn a_failed_push_stores_the_run_as_failed() {
     // The owner reads the run: the driver's error (a host) stays out of it.
     let stored = run.error().unwrap();
     assert_eq!(stored.message, "the queued job could not be pushed");
-    assert!(store.get_queued_run(&run.id).await.unwrap().is_none());
+    assert!(
+        store
+            .get_queued_run(&TenantId::local(), &run.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -439,7 +491,13 @@ async fn a_dispatch_dropped_mid_push_leaves_no_pending_run() {
     }
     assert_eq!(run.status(), RunStatus::Failed);
     assert_eq!(run.error().map(|e| e.code), Some(ErrorCode::Cancelled));
-    assert!(store.get_queued_run(&run.id).await.unwrap().is_none());
+    assert!(
+        store
+            .get_queued_run(&TenantId::local(), &run.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -473,6 +531,7 @@ async fn a_job_that_fails_before_starting_the_run_fails_it_in_its_failed_hook() 
     let error = app
         .scope(async || {
             RunAgent {
+                tenant_id: TenantId::local(),
                 run_id: run_id.clone(),
             }
             .dispatch()
@@ -480,7 +539,11 @@ async fn a_job_that_fails_before_starting_the_run_fails_it_in_its_failed_hook() 
         })
         .await;
     assert!(error.is_err(), "the job fails on the sync connection");
-    let run = store.get_run(&run_id).await.unwrap().unwrap();
+    let run = store
+        .get_run(&TenantId::local(), &run_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(run.status(), RunStatus::Failed);
     assert_eq!(
         run.error().map(|e| e.message.as_str()),
@@ -495,6 +558,7 @@ async fn a_run_that_fails_to_start_is_stored_as_failed() {
     let run_id = dispatch_without_running(&app, &krusta).await;
 
     app.job(RunAgent {
+        tenant_id: TenantId::local(),
         run_id: run_id.clone(),
     })
     .await
@@ -511,6 +575,7 @@ async fn a_timed_out_run_is_stored_as_failed() {
     // The worker drops a job that outlives its timeout (`tokio::time::timeout`); the test
     // runner does not apply it, so drop the attempt the same way.
     let attempt = app.job(RunAgent {
+        tenant_id: TenantId::local(),
         run_id: run_id.clone(),
     });
     let timed_out = tokio::time::timeout(Duration::from_mins(10), async move {
@@ -526,7 +591,11 @@ async fn a_timed_out_run_is_stored_as_failed() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let store = krusta.server().state().store();
-    let run = store.get_run(&run_id).await.unwrap().unwrap();
+    let run = store
+        .get_run(&TenantId::local(), &run_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(run.status(), RunStatus::Failed);
     assert_eq!(run.error().map(|e| e.code), Some(ErrorCode::Timeout));
 }
@@ -539,6 +608,7 @@ async fn a_job_delivered_twice_runs_once() {
 
     for _ in 0..2 {
         app.job(RunAgent {
+            tenant_id: TenantId::local(),
             run_id: run_id.clone(),
         })
         .await
@@ -556,6 +626,7 @@ async fn a_run_cancelled_before_its_job_runs_leaves_no_record() {
     let runs = krusta.server().state().runs();
     runs.cancel(&run_id, &ana()).await.unwrap();
     app.job(RunAgent {
+        tenant_id: TenantId::local(),
         run_id: run_id.clone(),
     })
     .await
@@ -563,7 +634,13 @@ async fn a_run_cancelled_before_its_job_runs_leaves_no_record() {
 
     assert_eq!(status(&krusta, &run_id).await, RunStatus::Cancelled);
     let store = krusta.server().state().store();
-    assert!(store.get_queued_run(&run_id).await.unwrap().is_none());
+    assert!(
+        store
+            .get_queued_run(&TenantId::local(), &run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -572,6 +649,7 @@ async fn a_job_for_a_missing_run_fails() {
     let app = app(&krusta);
 
     app.job(RunAgent {
+        tenant_id: TenantId::local(),
         run_id: RunId::generate(),
     })
     .await

@@ -4,7 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant,
+    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -266,7 +266,10 @@ impl ThreadStore for LaravelStore {
         }
     }
 
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let conn = &self.connection;
         let id = id.as_str();
         db::query!(
@@ -285,9 +288,16 @@ impl ThreadStore for LaravelStore {
 
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let after = page
             .cursor
             .as_deref()
@@ -340,7 +350,8 @@ impl ThreadStore for LaravelStore {
         Ok(Page { items, next_cursor })
     }
 
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        ensure_local_tenant(tenant, "LaravelStore")?;
         let id = id.as_str();
         self.connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
@@ -360,7 +371,13 @@ impl ThreadStore for LaravelStore {
             .map_err(backend)
     }
 
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        ensure_local_tenant(tenant, "LaravelStore")?;
         let count = to_i64(messages.len(), "message count")?;
         let thread_id = thread.as_str();
         let appended = self
@@ -417,7 +434,18 @@ impl ThreadStore for LaravelStore {
         }
     }
 
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        if !tenant.is_local() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let after = page
             .cursor
             .as_deref()
@@ -466,6 +494,7 @@ impl ThreadStore for LaravelStore {
 #[async_trait]
 impl RunStore for LaravelStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
+        ensure_local_tenant(&run.tenant_id, "LaravelStore")?;
         let conn = &self.connection;
         let id = run.id.as_str();
         let body = Value::json(run);
@@ -488,7 +517,10 @@ impl RunStore for LaravelStore {
         Ok(())
     }
 
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let conn = &self.connection;
         let id = id.as_str();
         let row = db::query!(conn, "SELECT body FROM krusta_runs WHERE id = {id}")
@@ -500,7 +532,8 @@ impl RunStore for LaravelStore {
             .transpose()
     }
 
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        ensure_local_tenant(tenant, "LaravelStore")?;
         let run_id = checkpoint.run_id.as_str();
         let seq = i64::try_from(checkpoint.seq).map_err(|err| {
             Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
@@ -552,7 +585,14 @@ impl RunStore for LaravelStore {
         }
     }
 
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let conn = &self.connection;
         let run_id = run.as_str();
         let row = db::query!(
@@ -577,13 +617,21 @@ impl RunStore for LaravelStore {
         .transpose()
     }
 
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         if to.id != *id {
             return Err(Error::invalid_input(format!(
                 "transition_run: run `{}` given for id `{id}`",
                 to.id
             )));
         }
+        ensure_same_tenant(tenant, &to.tenant_id)?;
+        ensure_local_tenant(tenant, "LaravelStore")?;
         let conn = &self.connection;
         let id = id.as_str();
         let from = from.as_str();
@@ -617,7 +665,14 @@ impl RunStore for LaravelStore {
         Ok(updated == 1)
     }
 
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
+        ensure_local_tenant(tenant, "LaravelStore")?;
         let conn = &self.connection;
         let id = id.as_str();
         let body = Value::json(queued);
@@ -639,7 +694,10 @@ impl RunStore for LaravelStore {
         Ok(())
     }
 
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if !tenant.is_local() {
+            return Ok(None);
+        }
         let conn = &self.connection;
         let id = id.as_str();
         let row = db::query!(
@@ -655,7 +713,8 @@ impl RunStore for LaravelStore {
             .transpose()
     }
 
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        ensure_local_tenant(tenant, "LaravelStore")?;
         let conn = &self.connection;
         let id = id.as_str();
         db::query!(conn, "DELETE FROM krusta_queued_runs WHERE run_id = {id}")

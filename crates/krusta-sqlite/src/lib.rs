@@ -40,7 +40,7 @@
 //!
 //! ```
 //! use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-//! use krusta_core::id::{ResourceId, RunId};
+//! use krusta_core::id::{ResourceId, RunId, TenantId};
 //! use krusta_core::message::Message;
 //! use krusta_core::page::PageRequest;
 //! use krusta_core::time::Timestamp;
@@ -54,9 +54,11 @@
 //!
 //!     let thread = Thread::new(ResourceId::try_from("user_1")?);
 //!     store.create_thread(&thread).await?;
+//!     // Threads and runs are kept per tenant; this store keeps `default` only for now.
+//!     let tenant = TenantId::local();
 //!     let message = Message::user("Olá!");
-//!     store.append_messages(&thread.id, &[message.clone()]).await?;
-//!     let page = store.list_messages(&thread.id, &PageRequest::first(10)).await?;
+//!     store.append_messages(&tenant, &thread.id, &[message.clone()]).await?;
+//!     let page = store.list_messages(&tenant, &thread.id, &PageRequest::first(10)).await?;
 //!     assert_eq!(page.items, vec![message]);
 //!
 //!     let checkpoint = Checkpoint {
@@ -65,9 +67,9 @@
 //!         state: serde_json::json!({ "step": 1 }),
 //!         created_at: Timestamp::now(),
 //!     };
-//!     store.put_checkpoint(&checkpoint).await?;
+//!     store.put_checkpoint(&tenant, &checkpoint).await?;
 //!     // Writing the same `seq` again is a conflict.
-//!     let err = store.put_checkpoint(&checkpoint).await.unwrap_err();
+//!     let err = store.put_checkpoint(&tenant, &checkpoint).await.unwrap_err();
 //!     assert_eq!(err.code(), ErrorCode::Conflict);
 //!     Ok(())
 //! }

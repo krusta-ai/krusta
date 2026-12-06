@@ -18,7 +18,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
 use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, RunId, ThreadId};
+use krusta_core::id::{AgentId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::Page;
 use krusta_core::principal::Principal;
@@ -747,7 +747,13 @@ async fn stored_unfinished_runs_are_hidden_from_other_users() {
     let id = stored_running_run(&server, Some("tester")).await;
 
     assert_run_hidden_from_others(&router, &id).await;
-    let stored = server.state().store().get_run(&id).await.unwrap().unwrap();
+    let stored = server
+        .state()
+        .store()
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.status(), RunStatus::Running);
 
     // The owner can still cancel it.
@@ -1230,34 +1236,40 @@ impl krusta_core::connector::ThreadStore for RacingStore {
     async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
         self.inner.create_thread(t).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<krusta_core::connector::Thread>> {
+    async fn get_thread(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+    ) -> Result<Option<krusta_core::connector::Thread>> {
         if !self.missed.swap(true, Ordering::SeqCst) {
             return Ok(None);
         }
-        self.inner.get_thread(id).await
+        self.inner.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
         if self.fail_list {
             return Err(Error::backend("database unavailable"));
         }
-        self.inner.list_threads(r, p).await
+        self.inner.list_threads(tenant, r, p).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.inner.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, t: &ThreadId, m: &[Message]) -> Result<()> {
-        self.inner.append_messages(t, m).await
+    async fn append_messages(&self, tenant: &TenantId, t: &ThreadId, m: &[Message]) -> Result<()> {
+        self.inner.append_messages(tenant, t, m).await
     }
     async fn list_messages(
         &self,
+        tenant: &TenantId,
         t: &ThreadId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<Message>> {
-        self.inner.list_messages(t, p).await
+        self.inner.list_messages(tenant, t, p).await
     }
 }
 
@@ -1266,17 +1278,22 @@ impl krusta_core::connector::RunStore for RacingStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
         self.inner.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.inner.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
-        self.inner.put_checkpoint(c).await
+    async fn put_checkpoint(
+        &self,
+        tenant: &TenantId,
+        c: &krusta_core::connector::Checkpoint,
+    ) -> Result<()> {
+        self.inner.put_checkpoint(tenant, c).await
     }
     async fn latest_checkpoint(
         &self,
+        tenant: &TenantId,
         id: &RunId,
     ) -> Result<Option<krusta_core::connector::Checkpoint>> {
-        self.inner.latest_checkpoint(id).await
+        self.inner.latest_checkpoint(tenant, id).await
     }
 }
 
@@ -1526,29 +1543,37 @@ impl krusta_core::connector::ThreadStore for SlowStore {
     }
     async fn get_thread(
         &self,
+        tenant: &TenantId,
         id: &krusta_core::id::ThreadId,
     ) -> Result<Option<krusta_core::connector::Thread>> {
-        self.0.get_thread(id).await
+        self.0.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
-        self.0.list_threads(r, p).await
+        self.0.list_threads(tenant, r, p).await
     }
-    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
-        self.0.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.0.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
-        self.0.append_messages(t, m).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        t: &krusta_core::id::ThreadId,
+        m: &[Message],
+    ) -> Result<()> {
+        self.0.append_messages(tenant, t, m).await
     }
     async fn list_messages(
         &self,
+        tenant: &TenantId,
         t: &krusta_core::id::ThreadId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<Message>> {
-        self.0.list_messages(t, p).await
+        self.0.list_messages(tenant, t, p).await
     }
 }
 
@@ -1560,17 +1585,22 @@ impl krusta_core::connector::RunStore for SlowStore {
         }
         self.0.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.0.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.0.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
-        self.0.put_checkpoint(c).await
+    async fn put_checkpoint(
+        &self,
+        tenant: &TenantId,
+        c: &krusta_core::connector::Checkpoint,
+    ) -> Result<()> {
+        self.0.put_checkpoint(tenant, c).await
     }
     async fn latest_checkpoint(
         &self,
+        tenant: &TenantId,
         r: &RunId,
     ) -> Result<Option<krusta_core::connector::Checkpoint>> {
-        self.0.latest_checkpoint(r).await
+        self.0.latest_checkpoint(tenant, r).await
     }
 }
 
@@ -1652,7 +1682,7 @@ async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
             (2, "run_finished".to_owned())
         ]
     );
-    let stored = krusta_core::connector::RunStore::get_run(store.as_ref(), &id)
+    let stored = krusta_core::connector::RunStore::get_run(store.as_ref(), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -1674,29 +1704,37 @@ impl krusta_core::connector::ThreadStore for JsonRunStore {
     }
     async fn get_thread(
         &self,
+        tenant: &TenantId,
         id: &krusta_core::id::ThreadId,
     ) -> Result<Option<krusta_core::connector::Thread>> {
-        self.threads.get_thread(id).await
+        self.threads.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         r: &krusta_core::id::ResourceId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
-        self.threads.list_threads(r, p).await
+        self.threads.list_threads(tenant, r, p).await
     }
-    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
-        self.threads.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.threads.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
-        self.threads.append_messages(t, m).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        t: &krusta_core::id::ThreadId,
+        m: &[Message],
+    ) -> Result<()> {
+        self.threads.append_messages(tenant, t, m).await
     }
     async fn list_messages(
         &self,
+        tenant: &TenantId,
         t: &krusta_core::id::ThreadId,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<Message>> {
-        self.threads.list_messages(t, p).await
+        self.threads.list_messages(tenant, t, p).await
     }
 }
 
@@ -1707,18 +1745,23 @@ impl krusta_core::connector::RunStore for JsonRunStore {
         self.runs.lock().unwrap().insert(run.id.clone(), value);
         Ok(())
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+    async fn get_run(&self, _tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
         let value = self.runs.lock().unwrap().get(id).cloned();
         Ok(value.map(|v| serde_json::from_value(v).unwrap()))
     }
-    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
-        self.threads.put_checkpoint(c).await
+    async fn put_checkpoint(
+        &self,
+        tenant: &TenantId,
+        c: &krusta_core::connector::Checkpoint,
+    ) -> Result<()> {
+        self.threads.put_checkpoint(tenant, c).await
     }
     async fn latest_checkpoint(
         &self,
+        tenant: &TenantId,
         r: &RunId,
     ) -> Result<Option<krusta_core::connector::Checkpoint>> {
-        self.threads.latest_checkpoint(r).await
+        self.threads.latest_checkpoint(tenant, r).await
     }
 }
 

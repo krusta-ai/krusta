@@ -10,7 +10,7 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use krusta_core::id::{ResourceId, ThreadId};
+//! use krusta_core::id::{ResourceId, TenantId, ThreadId};
 //! use krusta_core::memory::MemoryStore;
 //! use krusta_core::message::Message;
 //! use krusta_memory::Memory;
@@ -21,15 +21,21 @@
 //!     // An unguessable id: see "Thread ids" below.
 //!     let thread = ThreadId::generate();
 //!     let user = ResourceId::try_from("user_1")?;
+//!     let tenant = TenantId::local();
 //!
 //!     // First run: nothing to recall yet (the thread does not exist until `save`).
-//!     assert_eq!(memory.recall(&thread, &user).await?.len(), 0);
+//!     assert_eq!(memory.recall(&tenant, &thread, &user).await?.len(), 0);
 //!     memory
-//!         .save(&thread, &user, &[Message::user("My name is Ana."), Message::assistant("Hi Ana!")])
+//!         .save(
+//!             &tenant,
+//!             &thread,
+//!             &user,
+//!             &[Message::user("My name is Ana."), Message::assistant("Hi Ana!")],
+//!         )
 //!         .await?;
 //!
 //!     // Second run: the first exchange is back in the context.
-//!     let history = memory.recall(&thread, &user).await?;
+//!     let history = memory.recall(&tenant, &thread, &user).await?;
 //!     assert_eq!(history.len(), 2);
 //!     assert_eq!(history[0].text(), "My name is Ana.");
 //!     Ok(())
@@ -38,8 +44,10 @@
 //!
 //! # Resource isolation
 //!
-//! Every call names the thread *and* the resource it acts for. A thread of another
-//! resource is never read or written: the call fails with [`ErrorCode::NotFound`]. A
+//! Every call names the tenant, the thread *and* the resource it acts for. Thread ids are
+//! unique per tenant (RFC 0011), so a call never sees a thread of another tenant, and
+//! [`save`](Memory::save) creates a missing thread in the tenant it names. A thread of
+//! another resource is never read or written: the call fails with [`ErrorCode::NotFound`]. A
 //! resource is not an owner: who may use a thread is checked by the caller of `Memory`
 //! (the server checks the thread's owner before a run), and a resource id is scoped by
 //! that owner (RFC 0006, "Resources").
@@ -78,7 +86,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use krusta_core::connector::{Thread, ThreadStore};
-use krusta_core::id::{ResourceId, ThreadId};
+use krusta_core::id::{ResourceId, TenantId, ThreadId};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::page::{MAX_PAGE_SIZE, PageRequest};
 use krusta_core::{Error, ErrorCode, Result};
@@ -138,6 +146,7 @@ impl Memory {
     }
 
     /// Loads the thread's recent history, oldest first, to put before the new user message.
+    /// The thread is read in `tenant` only: the same id in another tenant is another thread.
     ///
     /// Never writes: a thread that does not exist yields an empty history (only
     /// [`save`](Self::save) creates threads; see the crate docs on thread ids).
@@ -177,16 +186,21 @@ impl Memory {
     /// - [`ErrorCode::Backend`] if the store's pagination does not advance (a page returns
     ///   the cursor it was given, or is empty but has a next cursor).
     /// - Any error of the store.
-    pub async fn recall(&self, thread: &ThreadId, resource: &ResourceId) -> Result<Vec<Message>> {
-        let Some(before) = self.store.get_thread(thread).await? else {
+    pub async fn recall(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        resource: &ResourceId,
+    ) -> Result<Vec<Message>> {
+        let Some(before) = self.store.get_thread(tenant, thread).await? else {
             return Ok(Vec::new());
         };
         check_resource(&before, resource)?;
         if self.last_messages == 0 {
             return Ok(Vec::new());
         }
-        let mut window = self.last_window(thread).await?;
-        match self.store.get_thread(thread).await? {
+        let mut window = self.last_window(tenant, thread).await?;
+        match self.store.get_thread(tenant, thread).await? {
             Some(after)
                 if after.resource_id == before.resource_id
                     && after.created_at == before.created_at => {}
@@ -196,8 +210,8 @@ impl Memory {
         Ok(window.into())
     }
 
-    /// Appends `messages` to the thread, in the order given, creating the thread (owned by
-    /// `resource`) if it does not exist.
+    /// Appends `messages` to the thread of `tenant`, in the order given, creating the thread
+    /// (in `tenant`, owned by `resource`) if it does not exist.
     ///
     /// The append is atomic: all messages are stored or none. An empty slice only ensures
     /// the thread exists.
@@ -218,6 +232,7 @@ impl Memory {
     /// - Any error of the store.
     pub async fn save(
         &self,
+        tenant: &TenantId,
         thread: &ThreadId,
         resource: &ResourceId,
         messages: &[Message],
@@ -231,11 +246,11 @@ impl Memory {
                 message.id
             )));
         }
-        self.ensure_thread(thread, resource).await?;
+        self.ensure_thread(tenant, thread, resource).await?;
         if messages.is_empty() {
             return Ok(());
         }
-        self.store.append_messages(thread, messages).await
+        self.store.append_messages(tenant, thread, messages).await
     }
 
     /// Makes sure `id` exists and belongs to `resource`, creating it if missing.
@@ -246,16 +261,22 @@ impl Memory {
     ///
     /// Two first calls can race to create the thread; the loser gets `conflict` from
     /// `create_thread`, reads the winner's thread and checks its resource like any other.
-    async fn ensure_thread(&self, id: &ThreadId, resource: &ResourceId) -> Result<()> {
-        if let Some(existing) = self.store.get_thread(id).await? {
+    async fn ensure_thread(
+        &self,
+        tenant: &TenantId,
+        id: &ThreadId,
+        resource: &ResourceId,
+    ) -> Result<()> {
+        if let Some(existing) = self.store.get_thread(tenant, id).await? {
             return check_resource(&existing, resource);
         }
         let mut created = Thread::new(resource.clone());
         created.id = id.clone();
+        created.tenant_id = tenant.clone();
         match self.store.create_thread(&created).await {
             Ok(()) => Ok(()),
             Err(err) if err.code() == ErrorCode::Conflict => {
-                let winner = self.store.get_thread(id).await?.ok_or_else(|| {
+                let winner = self.store.get_thread(tenant, id).await?.ok_or_else(|| {
                     Error::conflict(format!(
                         "thread `{id}` was created and deleted concurrently"
                     ))
@@ -271,12 +292,12 @@ impl Memory {
     /// Walks every page and keeps a bounded queue: memory is O(window), time is
     /// O(messages in the thread). Fails with `backend` if the store's cursor does not
     /// advance, instead of looping forever.
-    async fn last_window(&self, thread: &ThreadId) -> Result<VecDeque<Message>> {
+    async fn last_window(&self, tenant: &TenantId, thread: &ThreadId) -> Result<VecDeque<Message>> {
         let n = self.last_messages;
         let mut window = VecDeque::with_capacity(n.min(MAX_PAGE_SIZE as usize));
         let mut page = PageRequest::first(MAX_PAGE_SIZE);
         loop {
-            let result = self.store.list_messages(thread, &page).await?;
+            let result = self.store.list_messages(tenant, thread, &page).await?;
             if let Some(next) = &result.next_cursor
                 && (result.items.is_empty() || page.cursor.as_ref() == Some(next))
             {

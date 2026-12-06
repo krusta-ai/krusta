@@ -14,7 +14,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -158,7 +158,12 @@ fn as_runner(agent: &Arc<FakeAgent>) -> Arc<dyn AgentRunner> {
 /// Waits (up to a second) until `check` holds for the stored run.
 async fn eventually(server: &Server, id: &RunId, check: impl Fn(&Run) -> bool) -> Run {
     for _ in 0..100 {
-        if let Some(run) = server.state().store().get_run(id).await.unwrap()
+        if let Some(run) = server
+            .state()
+            .store()
+            .get_run(&TenantId::local(), id)
+            .await
+            .unwrap()
             && check(&run)
         {
             return run;
@@ -178,14 +183,18 @@ async fn a_stored_run_waits_until_it_is_started() {
         .unwrap();
 
     let store = server.state().store();
-    let run = store.get_run(&id).await.unwrap().unwrap();
+    let run = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(run.status(), RunStatus::Pending);
     assert_eq!(
         run.owner.and_then(|o| o.key()).map(String::from).as_deref(),
         Some("user:ana")
     );
     let thread = store
-        .get_thread(&ThreadId::try_from("t_queued").unwrap())
+        .get_thread(&TenantId::local(), &ThreadId::try_from("t_queued").unwrap())
         .await
         .unwrap()
         .expect("the thread was created");
@@ -197,10 +206,54 @@ async fn a_stored_run_waits_until_it_is_started() {
             .as_deref(),
         Some("user:ana")
     );
-    let queued = store.get_queued_run(&id).await.unwrap().unwrap();
+    let queued = store
+        .get_queued_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(queued.request, request());
     assert_eq!(queued.context, caller());
     assert_eq!(agent.starts(), 0, "store_pending ran the agent");
+}
+
+#[tokio::test]
+async fn a_stored_run_is_started_only_in_its_tenant() {
+    let store = Arc::new(MemoryStore::new());
+    let (_server, runs) = manager_on(store.clone());
+    let agent = FakeAgent::hello();
+    let acme = TenantId::try_from("acme").unwrap();
+    let mut context = caller();
+    context.caller.scope = krusta_core::scope::Scope::tenant(acme.clone());
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), context)
+        .await
+        .unwrap();
+    let local = TenantId::local();
+    let thread = request().thread_id.unwrap();
+    assert_eq!(store.get_run(&local, &id).await.unwrap(), None);
+    assert_eq!(store.get_thread(&local, &thread).await.unwrap(), None);
+    assert!(store.get_thread(&acme, &thread).await.unwrap().is_some());
+
+    // The same run id in another tenant names no run.
+    let Err(err) = runs.start_stored(as_runner(&agent), &local, &id).await else {
+        panic!("the run of acme started in default");
+    };
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    assert_eq!(agent.starts(), 0);
+
+    let guard = runs
+        .start_stored(as_runner(&agent), &acme, &id)
+        .await
+        .unwrap()
+        .expect("the run was pending");
+    let result = guard.wait().await.unwrap();
+    assert_eq!(result.run.status(), RunStatus::Completed);
+    assert_eq!(result.run.tenant_id, acme);
+    assert_eq!(
+        store.get_queued_run(&acme, &id).await.unwrap(),
+        None,
+        "the finished run kept its record"
+    );
 }
 
 #[tokio::test]
@@ -213,7 +266,7 @@ async fn a_started_stored_run_runs_with_the_callers_context() {
         .unwrap();
 
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .expect("the run was pending");
@@ -237,10 +290,14 @@ async fn a_started_stored_run_runs_with_the_callers_context() {
     );
 
     let store = server.state().store();
-    let stored = store.get_run(&id).await.unwrap().unwrap();
+    let stored = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.status(), RunStatus::Completed);
     assert_eq!(
-        store.get_queued_run(&id).await.unwrap(),
+        store.get_queued_run(&TenantId::local(), &id).await.unwrap(),
         None,
         "a finished run keeps its queued-run record"
     );
@@ -260,9 +317,10 @@ async fn a_second_delivery_is_skipped() {
         .await
         .unwrap();
 
+    let local = TenantId::local();
     let (first, second) = tokio::join!(
-        runs.start_stored(as_runner(&agent), &id),
-        runs.start_stored(as_runner(&agent), &id)
+        runs.start_stored(as_runner(&agent), &local, &id),
+        runs.start_stored(as_runner(&agent), &local, &id)
     );
     let (first, second) = (first.unwrap(), second.unwrap());
     assert!(
@@ -278,7 +336,7 @@ async fn a_second_delivery_is_skipped() {
         RunStatus::Completed
     );
     assert!(
-        runs.start_stored(as_runner(&agent), &id)
+        runs.start_stored(as_runner(&agent), &TenantId::local(), &id)
             .await
             .unwrap()
             .is_none(),
@@ -291,7 +349,7 @@ async fn missing_runs_and_records_are_not_found() {
     let (server, runs) = manager();
     let agent = FakeAgent::hello();
     let err = runs
-        .start_stored(as_runner(&agent), &RunId::generate())
+        .start_stored(as_runner(&agent), &TenantId::local(), &RunId::generate())
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
@@ -300,7 +358,7 @@ async fn missing_runs_and_records_are_not_found() {
     let run = Run::for_agent(AgentId::try_from("hello").unwrap());
     server.state().store().put_run(&run).await.unwrap();
     let err = runs
-        .start_stored(as_runner(&agent), &run.id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &run.id)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
@@ -316,9 +374,18 @@ async fn a_run_of_another_agent_is_refused() {
         .await
         .unwrap();
     let other = FakeAgent::new("other", Script::Events(hello_script()));
-    let err = runs.start_stored(as_runner(&other), &id).await.unwrap_err();
+    let err = runs
+        .start_stored(as_runner(&other), &TenantId::local(), &id)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
-    let run = server.state().store().get_run(&id).await.unwrap().unwrap();
+    let run = server
+        .state()
+        .store()
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(run.status(), RunStatus::Pending, "a refused run changed");
 }
 
@@ -336,7 +403,7 @@ async fn invalid_requests_store_nothing() {
     let thread = server
         .state()
         .store()
-        .get_thread(&ThreadId::try_from("t_queued").unwrap())
+        .get_thread(&TenantId::local(), &ThreadId::try_from("t_queued").unwrap())
         .await
         .unwrap();
     assert_eq!(thread, None, "an invalid request created a thread");
@@ -350,14 +417,25 @@ async fn a_failed_start_fails_the_run_and_deletes_its_record() {
         .store_pending(&as_runner(&agent), request(), caller())
         .await
         .unwrap();
-    let err = runs.start_stored(as_runner(&agent), &id).await.unwrap_err();
+    let err = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Model);
     let store = server.state().store();
     assert_eq!(
-        store.get_run(&id).await.unwrap().unwrap().status(),
+        store
+            .get_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
         RunStatus::Failed
     );
-    assert_eq!(store.get_queued_run(&id).await.unwrap(), None);
+    assert_eq!(
+        store.get_queued_run(&TenantId::local(), &id).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -369,7 +447,7 @@ async fn dropping_the_guard_fails_the_run() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -378,7 +456,12 @@ async fn dropping_the_guard_fails_the_run() {
     let run = eventually(&server, &id, |run| run.status() == RunStatus::Failed).await;
     assert_eq!(run.error().unwrap().code, ErrorCode::Timeout);
     assert_eq!(
-        server.state().store().get_queued_run(&id).await.unwrap(),
+        server
+            .state()
+            .store()
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap(),
         None
     );
 }
@@ -392,7 +475,7 @@ async fn dropping_wait_midway_fails_the_run() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -418,7 +501,7 @@ async fn a_suspended_stored_run_keeps_its_record_and_leaves_the_table() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -428,10 +511,21 @@ async fn a_suspended_stored_run_keeps_its_record_and_leaves_the_table() {
     );
     let store = server.state().store();
     assert_eq!(
-        store.get_run(&id).await.unwrap().unwrap().status(),
+        store
+            .get_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
         RunStatus::Suspended
     );
-    assert!(store.get_queued_run(&id).await.unwrap().is_some());
+    assert!(
+        store
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let listed = runs
         .list(&caller(), None, None, &PageRequest::default())
         .unwrap();
@@ -447,7 +541,7 @@ async fn cancelling_a_started_stored_run_deletes_its_record() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -458,7 +552,12 @@ async fn cancelling_a_started_stored_run_deletes_its_record() {
         RunStatus::Cancelled
     );
     assert_eq!(
-        server.state().store().get_queued_run(&id).await.unwrap(),
+        server
+            .state()
+            .store()
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap(),
         None
     );
 }
@@ -471,24 +570,35 @@ impl ThreadStore for PlainStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         self.0.create_thread(thread).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        self.0.get_thread(id).await
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        self.0.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.0.list_threads(resource, page).await
+        self.0.list_threads(tenant, resource, page).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.0.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.0.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-        self.0.append_messages(thread, messages).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        self.0.append_messages(tenant, thread, messages).await
     }
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
-        self.0.list_messages(thread, page).await
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        self.0.list_messages(tenant, thread, page).await
     }
 }
 
@@ -497,14 +607,18 @@ impl RunStore for PlainStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
         self.0.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.0.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.0.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        self.0.put_checkpoint(checkpoint).await
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        self.0.put_checkpoint(tenant, checkpoint).await
     }
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-        self.0.latest_checkpoint(run).await
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        self.0.latest_checkpoint(tenant, run).await
     }
 }
 
@@ -528,7 +642,7 @@ async fn runs_store_thread(server: &Server) -> Option<Thread> {
     server
         .state()
         .store()
-        .get_thread(&ThreadId::try_from("t_queued").unwrap())
+        .get_thread(&TenantId::local(), &ThreadId::try_from("t_queued").unwrap())
         .await
         .unwrap()
 }
@@ -550,24 +664,35 @@ impl ThreadStore for OddStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         self.0.create_thread(thread).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        self.0.get_thread(id).await
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        self.0.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.0.list_threads(resource, page).await
+        self.0.list_threads(tenant, resource, page).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.0.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.0.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-        self.0.append_messages(thread, messages).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        self.0.append_messages(tenant, thread, messages).await
     }
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
-        self.0.list_messages(thread, page).await
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        self.0.list_messages(tenant, thread, page).await
     }
 }
 
@@ -582,26 +707,41 @@ impl RunStore for OddStore {
         }
         self.0.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.0.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.0.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        self.0.put_checkpoint(checkpoint).await
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        self.0.put_checkpoint(tenant, checkpoint).await
     }
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-        self.0.latest_checkpoint(run).await
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        self.0.latest_checkpoint(tenant, run).await
     }
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
-        self.0.transition_run(id, from, to).await
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
+        self.0.transition_run(tenant, id, from, to).await
     }
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-        self.0.put_queued_run(id, queued).await
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        self.0.put_queued_run(tenant, id, queued).await
     }
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-        self.0.get_queued_run(id).await
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        self.0.get_queued_run(tenant, id).await
     }
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-        self.0.delete_queued_run(id).await
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        self.0.delete_queued_run(tenant, id).await
     }
 }
 
@@ -616,7 +756,7 @@ async fn dropping_the_guard_while_the_run_is_stored_still_stores_it() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -632,7 +772,7 @@ async fn dropping_the_guard_while_the_run_is_stored_still_stores_it() {
         if server
             .state()
             .store()
-            .get_queued_run(&id)
+            .get_queued_run(&TenantId::local(), &id)
             .await
             .unwrap()
             .is_none()
@@ -642,7 +782,12 @@ async fn dropping_the_guard_while_the_run_is_stored_still_stores_it() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
-        server.state().store().get_queued_run(&id).await.unwrap(),
+        server
+            .state()
+            .store()
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap(),
         None
     );
     let listed = runs
@@ -664,7 +809,7 @@ async fn a_full_table_leaves_the_run_pending() {
         .await
         .unwrap();
     let _guard = runs
-        .start_stored(as_runner(&busy), &first)
+        .start_stored(as_runner(&busy), &TenantId::local(), &first)
         .await
         .unwrap()
         .unwrap();
@@ -675,14 +820,14 @@ async fn a_full_table_leaves_the_run_pending() {
         .await
         .unwrap();
     let err = runs
-        .start_stored(as_runner(&agent), &second)
+        .start_stored(as_runner(&agent), &TenantId::local(), &second)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::RateLimited);
     let run = server
         .state()
         .store()
-        .get_run(&second)
+        .get_run(&TenantId::local(), &second)
         .await
         .unwrap()
         .unwrap();
@@ -703,10 +848,13 @@ async fn an_invalid_stored_record_is_a_backend_error() {
     server
         .state()
         .store()
-        .put_queued_run(&id, &QueuedRun::new(broken, caller()))
+        .put_queued_run(&TenantId::local(), &id, &QueuedRun::new(broken, caller()))
         .await
         .unwrap();
-    let err = runs.start_stored(as_runner(&agent), &id).await.unwrap_err();
+    let err = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(
         std::error::Error::source(&err).is_some(),
@@ -736,7 +884,7 @@ async fn a_queued_run_cannot_be_resumed_in_the_worker() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -773,7 +921,7 @@ async fn a_late_guard_drop_keeps_a_newer_stored_state() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -793,7 +941,13 @@ async fn a_late_guard_drop_keeps_a_newer_stored_state() {
 
     drop(guard);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let run = server.state().store().get_run(&id).await.unwrap().unwrap();
+    let run = server
+        .state()
+        .store()
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         run.status(),
         RunStatus::Cancelled,
@@ -816,7 +970,7 @@ async fn an_abandoned_run_is_stored_even_when_pruned() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -836,7 +990,7 @@ async fn wait_reports_a_failed_final_write() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -857,11 +1011,16 @@ async fn a_pending_queued_run_is_cancelled_and_then_skipped() {
     let cancelled = runs.cancel(&id, &caller()).await.unwrap();
     assert_eq!(cancelled.status(), RunStatus::Cancelled);
     assert_eq!(
-        server.state().store().get_queued_run(&id).await.unwrap(),
+        server
+            .state()
+            .store()
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap(),
         None
     );
     assert!(
-        runs.start_stored(as_runner(&agent), &id)
+        runs.start_stored(as_runner(&agent), &TenantId::local(), &id)
             .await
             .unwrap()
             .is_none(),
@@ -882,11 +1041,15 @@ async fn a_queued_run_running_elsewhere_answers_conflict() {
         .unwrap();
     // Another process (a worker) started it.
     let store = server.state().store();
-    let mut running = store.get_run(&id).await.unwrap().unwrap();
+    let mut running = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
     running.transition(RunStatus::Running).unwrap();
     assert!(
         store
-            .transition_run(&id, RunStatus::Pending, &running)
+            .transition_run(&TenantId::local(), &id, RunStatus::Pending, &running)
             .await
             .unwrap()
     );
@@ -894,10 +1057,21 @@ async fn a_queued_run_running_elsewhere_answers_conflict() {
     let err = runs.cancel(&id, &caller()).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
     assert_eq!(
-        store.get_run(&id).await.unwrap().unwrap().status(),
+        store
+            .get_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
         RunStatus::Running
     );
-    assert!(store.get_queued_run(&id).await.unwrap().is_some());
+    assert!(
+        store
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// A queued run that suspended (and left the worker's table) is cancelled and its record
@@ -911,7 +1085,7 @@ async fn a_suspended_queued_run_is_cancelled_and_its_record_deleted() {
         .await
         .unwrap();
     let guard = runs
-        .start_stored(as_runner(&agent), &id)
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
         .await
         .unwrap()
         .unwrap();
@@ -923,10 +1097,18 @@ async fn a_suspended_queued_run_is_cancelled_and_its_record_deleted() {
     assert_eq!(cancelled.status(), RunStatus::Cancelled);
     let store = server.state().store();
     assert_eq!(
-        store.get_run(&id).await.unwrap().unwrap().status(),
+        store
+            .get_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
         RunStatus::Cancelled
     );
-    assert_eq!(store.get_queued_run(&id).await.unwrap(), None);
+    assert_eq!(
+        store.get_queued_run(&TenantId::local(), &id).await.unwrap(),
+        None
+    );
 }
 
 /// Another caller cannot cancel (or learn about) a queued run.
@@ -988,14 +1170,23 @@ impl HookStore {
         run.owner = caller().caller.owner();
         self.inner.put_run(&run).await.unwrap();
         self.inner
-            .put_queued_run(&run.id, &QueuedRun::new(request(), caller()))
+            .put_queued_run(
+                &TenantId::local(),
+                &run.id,
+                &QueuedRun::new(request(), caller()),
+            )
             .await
             .unwrap();
         run
     }
 
     async fn status(&self, id: &RunId) -> RunStatus {
-        self.inner.get_run(id).await.unwrap().unwrap().status()
+        self.inner
+            .get_run(&TenantId::local(), id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status()
     }
 }
 
@@ -1004,24 +1195,35 @@ impl ThreadStore for HookStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         self.inner.create_thread(thread).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        self.inner.get_thread(id).await
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.inner.list_threads(resource, page).await
+        self.inner.list_threads(tenant, resource, page).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.inner.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-        self.inner.append_messages(thread, messages).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        self.inner.append_messages(tenant, thread, messages).await
     }
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
-        self.inner.list_messages(thread, page).await
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        self.inner.list_messages(tenant, thread, page).await
     }
 }
 
@@ -1030,45 +1232,68 @@ impl RunStore for HookStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
         self.inner.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        let read = self.inner.get_run(id).await?;
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        let read = self.inner.get_run(tenant, id).await?;
         if self.fires(Hook::CancelledElsewhere) {
             let mut run = read.clone().expect("the run is stored");
             run.transition(RunStatus::Cancelled)?;
             self.inner.put_run(&run).await?;
-            self.inner.delete_queued_run(id).await?;
+            self.inner.delete_queued_run(tenant, id).await?;
         }
         Ok(read)
     }
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        self.inner.put_checkpoint(checkpoint).await
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(tenant, checkpoint).await
     }
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-        self.inner.latest_checkpoint(run).await
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(tenant, run).await
     }
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
-        self.inner.transition_run(id, from, to).await
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
+        self.inner.transition_run(tenant, id, from, to).await
     }
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-        self.inner.put_queued_run(id, queued).await
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        self.inner.put_queued_run(tenant, id, queued).await
     }
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
         if self.fires(Hook::WorkerFinishes) {
-            let mut run = self.inner.get_run(id).await?.expect("the run is stored");
+            let mut run = self
+                .inner
+                .get_run(tenant, id)
+                .await?
+                .expect("the run is stored");
             run.transition(RunStatus::Running)?;
             run.transition(RunStatus::Completed)?;
             self.inner.put_run(&run).await?;
-            self.inner.delete_queued_run(id).await?;
+            self.inner.delete_queued_run(tenant, id).await?;
         }
         if self.fires(Hook::WorkerStarts) {
-            let mut run = self.inner.get_run(id).await?.expect("the run is stored");
+            let mut run = self
+                .inner
+                .get_run(tenant, id)
+                .await?
+                .expect("the run is stored");
             run.transition(RunStatus::Running)?;
             self.inner.put_run(&run).await?;
         }
-        self.inner.get_queued_run(id).await
+        self.inner.get_queued_run(tenant, id).await
     }
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-        self.inner.delete_queued_run(id).await
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        self.inner.delete_queued_run(tenant, id).await
     }
 }
 
@@ -1096,7 +1321,14 @@ async fn a_cancel_racing_a_worker_start_answers_conflict() {
     let err = runs.cancel(&run.id, &caller()).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
     assert_eq!(store.status(&run.id).await, RunStatus::Running);
-    assert!(store.inner.get_queued_run(&run.id).await.unwrap().is_some());
+    assert!(
+        store
+            .inner
+            .get_queued_run(&TenantId::local(), &run.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// `start_stored` skips a run cancelled between its read of the run and its read of the
@@ -1108,7 +1340,10 @@ async fn a_run_cancelled_while_starting_is_skipped() {
     let agent = FakeAgent::hello();
     let run = store.queued().await;
 
-    let started = runs.start_stored(as_runner(&agent), &run.id).await.unwrap();
+    let started = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &run.id)
+        .await
+        .unwrap();
     assert!(started.is_none());
     assert_eq!(agent.starts(), 0);
     assert_eq!(store.status(&run.id).await, RunStatus::Cancelled);
@@ -1127,7 +1362,13 @@ async fn a_leftover_running_run_is_cancelled_without_conditional_writes() {
 
     runs.cancel(&run.id, &caller()).await.unwrap();
     assert_eq!(
-        store.0.get_run(&run.id).await.unwrap().unwrap().status(),
+        store
+            .0
+            .get_run(&TenantId::local(), &run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
         RunStatus::Cancelled
     );
 }

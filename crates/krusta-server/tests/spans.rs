@@ -17,7 +17,7 @@ use krusta_core::Result;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -235,24 +235,35 @@ impl ThreadStore for LoggingStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         self.inner.create_thread(thread).await
     }
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-        self.inner.get_thread(id).await
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(tenant, id).await
     }
     async fn list_threads(
         &self,
+        tenant: &TenantId,
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.inner.list_threads(resource, page).await
+        self.inner.list_threads(tenant, resource, page).await
     }
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        self.inner.delete_thread(id).await
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(tenant, id).await
     }
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-        self.inner.append_messages(thread, messages).await
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        self.inner.append_messages(tenant, thread, messages).await
     }
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
-        self.inner.list_messages(thread, page).await
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        self.inner.list_messages(tenant, thread, page).await
     }
 }
 
@@ -265,28 +276,43 @@ impl RunStore for LoggingStore {
         self.log("put_run");
         self.inner.put_run(run).await
     }
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-        self.inner.get_run(id).await
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(tenant, id).await
     }
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        self.inner.put_checkpoint(checkpoint).await
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(tenant, checkpoint).await
     }
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-        self.inner.latest_checkpoint(run).await
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(tenant, run).await
     }
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
         self.log("transition_run");
-        self.inner.transition_run(id, from, to).await
+        self.inner.transition_run(tenant, id, from, to).await
     }
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-        self.inner.put_queued_run(id, queued).await
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        self.inner.put_queued_run(tenant, id, queued).await
     }
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-        self.inner.get_queued_run(id).await
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        self.inner.get_queued_run(tenant, id).await
     }
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
         self.log("delete_queued_run");
-        self.inner.delete_queued_run(id).await
+        self.inner.delete_queued_run(tenant, id).await
     }
 }
 
@@ -371,7 +397,7 @@ async fn a_stored_run_works_inside_the_job_span() {
 
     let guard = t
         .runs
-        .start_stored(Arc::clone(&t.agent), &id)
+        .start_stored(Arc::clone(&t.agent), &TenantId::local(), &id)
         .instrument(job_span.clone())
         .await
         .unwrap()
@@ -453,7 +479,7 @@ async fn a_dropped_guard_cleans_up_inside_the_job_span() {
     let job_span = tracing::info_span!("job");
     let guard = t
         .runs
-        .start_stored(Arc::clone(&t.agent), &id)
+        .start_stored(Arc::clone(&t.agent), &TenantId::local(), &id)
         .instrument(job_span.clone())
         .await
         .unwrap()

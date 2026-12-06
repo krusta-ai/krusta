@@ -354,6 +354,9 @@ impl Entry {
 pub struct RunManager {
     store: Arc<dyn Store>,
     config: StreamConfig,
+    /// Live runs by id. Run ids are unique per tenant only, but generated, and each entry
+    /// keeps its tenant for the owner checks; keying the table by `(tenant, run id)` is an
+    /// open question for the tenancy mode (RFC 0011, order of work, step 5).
     runs: Mutex<HashMap<RunId, Arc<Entry>>>,
 }
 
@@ -530,10 +533,13 @@ impl RunManager {
         // The record first: a store that cannot keep it answers `unsupported` before
         // anything (thread or run) is written.
         let queued = QueuedRun::new(request.clone(), caller.clone());
-        self.store.put_queued_run(&run.id, &queued).await?;
+        self.store
+            .put_queued_run(&run.tenant_id, &run.id, &queued)
+            .await?;
         // Deletes the record if this future is dropped before the run is stored.
         let mut record = RecordGuard {
             store: Arc::clone(&self.store),
+            tenant_id: run.tenant_id.clone(),
             run_id: Some(run.id.clone()),
             span: tracing::Span::current(),
         };
@@ -551,16 +557,18 @@ impl RunManager {
         Ok(run.id)
     }
 
-    /// Starts a run stored by [`RunManager::store_pending`]: moves it from `pending` to
-    /// `running` with a conditional write ([`RunStore::transition_run`]) and starts
-    /// `agent` with the request and the [`RequestContext`] of its queued-run record.
+    /// Starts run `run_id` of `tenant`, stored by [`RunManager::store_pending`] (a job
+    /// carries the tenant with the run id, since run ids are unique per tenant): moves it
+    /// from `pending` to `running` with a conditional write ([`RunStore::transition_run`])
+    /// and starts `agent` with the request and the [`RequestContext`] of its queued-run
+    /// record.
     ///
     /// Returns `Ok(None)` when the run is no longer `pending` (already started or
     /// cancelled): at-least-once queues may deliver a job twice. Fails with `not_found`
-    /// when the run or its record is missing, `invalid_input` when the run is for another
-    /// agent, and `rate_limited` (the run stays `pending`) when the table is full. When the
-    /// agent fails to start, the run is stored as `failed`, its record deleted and the
-    /// error returned.
+    /// when the run or its record is missing in `tenant` (a run of another tenant
+    /// included), `invalid_input` when the run is for another agent, and `rate_limited`
+    /// (the run stays `pending`) when the table is full. When the agent fails to start,
+    /// the run is stored as `failed`, its record deleted and the error returned.
     ///
     /// The work runs in its own task, like [`RunManager::start`]: a caller that goes away
     /// never leaves the run `running` with nothing driving it.
@@ -569,11 +577,13 @@ impl RunManager {
     pub async fn start_stored(
         self: &Arc<Self>,
         agent: Arc<dyn AgentRunner>,
+        tenant: &TenantId,
         run_id: &RunId,
     ) -> Result<Option<StoredRunGuard>> {
         let manager = Arc::clone(self);
+        let tenant = tenant.clone();
         let run_id = run_id.clone();
-        spawn_in_span(async move { manager.start_stored_detached(agent, run_id).await })
+        spawn_in_span(async move { manager.start_stored_detached(agent, tenant, run_id).await })
             .await
             .map_err(|_| Error::internal("starting the stored run panicked"))?
     }
@@ -581,17 +591,18 @@ impl RunManager {
     async fn start_stored_detached(
         self: Arc<Self>,
         agent: Arc<dyn AgentRunner>,
+        tenant: TenantId,
         run_id: RunId,
     ) -> Result<Option<StoredRunGuard>> {
-        let Some(run) = self.store.get_run(&run_id).await? else {
+        let Some(run) = self.store.get_run(&tenant, &run_id).await? else {
             return Err(Error::not_found("run", &run_id));
         };
         if run.status() != RunStatus::Pending {
             return Ok(None);
         }
-        let Some(queued) = self.store.get_queued_run(&run_id).await? else {
+        let Some(queued) = self.store.get_queued_run(&tenant, &run_id).await? else {
             // Cancelled (which deletes the record) since the run was read: skip it.
-            return match self.store.get_run(&run_id).await? {
+            return match self.store.get_run(&tenant, &run_id).await? {
                 None => Err(Error::not_found("run", &run_id)),
                 Some(run) if run.status() == RunStatus::Pending => {
                     Err(Error::not_found("queued run", &run_id))
@@ -620,7 +631,7 @@ impl RunManager {
         running.transition(RunStatus::Running)?;
         if !self
             .store
-            .transition_run(&run_id, RunStatus::Pending, &running)
+            .transition_run(&tenant, &run_id, RunStatus::Pending, &running)
             .await?
         {
             return Ok(None);
@@ -639,10 +650,10 @@ impl RunManager {
                 // logged and never hides the agent's error.
                 match self
                     .store
-                    .transition_run(&run_id, RunStatus::Running, &failed)
+                    .transition_run(&tenant, &run_id, RunStatus::Running, &failed)
                     .await
                 {
-                    Ok(_) => self.delete_queued_run(&run_id).await,
+                    Ok(_) => self.delete_queued_run(&tenant, &run_id).await,
                     // The run stays `running`: keep its record, like any unfinished run.
                     Err(store_err) => {
                         log_store_error(&run_id, &store_err, "could not store the failed run");
@@ -712,7 +723,10 @@ impl RunManager {
         let Some(thread_id) = thread_id else {
             return Ok(resource_id);
         };
-        if let Some(thread) = store.get_thread(thread_id).await? {
+        if let Some(thread) = store
+            .get_thread(&caller.caller.scope.tenant_id, thread_id)
+            .await?
+        {
             // The owner check comes first: the `conflict` below is only for the caller's
             // own threads.
             if !caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()) {
@@ -953,12 +967,17 @@ impl RunManager {
             )));
         }
         let from = run.status();
+        let tenant = run.tenant_id.clone();
         let mut cancelled = run;
-        if !self.is_queued(run_id).await? {
+        if !self.is_queued(&tenant, run_id).await? {
             cancelled.transition(RunStatus::Cancelled)?;
             // Conditional where the store can: a queued run may have finished (and lost
             // its record) since it was read, and must not be overwritten.
-            let written = match self.store.transition_run(run_id, from, &cancelled).await {
+            let written = match self
+                .store
+                .transition_run(&tenant, run_id, from, &cancelled)
+                .await
+            {
                 Ok(written) => written,
                 Err(err) if err.code() == ErrorCode::Unsupported => {
                     self.store.put_run(&cancelled).await?;
@@ -977,18 +996,22 @@ impl RunManager {
             )));
         }
         cancelled.transition(RunStatus::Cancelled)?;
-        if !self.store.transition_run(run_id, from, &cancelled).await? {
+        if !self
+            .store
+            .transition_run(&tenant, run_id, from, &cancelled)
+            .await?
+        {
             // A worker started (or another request cancelled) it meanwhile.
             return Err(changed_during_cancel(run_id));
         }
-        self.delete_queued_run(run_id).await;
+        self.delete_queued_run(&tenant, run_id).await;
         Ok(cancelled)
     }
 
     /// Whether run `run_id` has a queued-run record. A store that cannot keep them has
     /// none.
-    async fn is_queued(&self, run_id: &RunId) -> Result<bool> {
-        match self.store.get_queued_run(run_id).await {
+    async fn is_queued(&self, tenant: &TenantId, run_id: &RunId) -> Result<bool> {
+        match self.store.get_queued_run(tenant, run_id).await {
             Ok(record) => Ok(record.is_some()),
             Err(err) if err.code() == ErrorCode::Unsupported => Ok(false),
             Err(err) => Err(err),
@@ -1066,7 +1089,7 @@ impl RunManager {
     async fn stored_run(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
         Ok(self
             .store
-            .get_run(run_id)
+            .get_run(&caller.caller.scope.tenant_id, run_id)
             .await?
             .filter(|run| caller.caller.owns(&run.tenant_id, run.owner.as_ref())))
     }
@@ -1218,15 +1241,15 @@ impl RunManager {
             return Err(err);
         }
         if entry.origin == Origin::Queued && run.status().is_terminal() {
-            self.delete_queued_run(&run.id).await;
+            self.delete_queued_run(&run.tenant_id, &run.id).await;
         }
         Ok(())
     }
 
     /// Deletes a finished run's queued-run record; a failure is logged, since the run itself
     /// is already stored.
-    async fn delete_queued_run(&self, run_id: &RunId) {
-        if let Err(err) = self.store.delete_queued_run(run_id).await {
+    async fn delete_queued_run(&self, tenant: &TenantId, run_id: &RunId) {
+        if let Err(err) = self.store.delete_queued_run(tenant, run_id).await {
             tracing::error!(run_id = %run_id, error = %err, "could not delete the queued run");
         }
     }
@@ -1389,6 +1412,8 @@ impl Drop for StoredRunGuard {
 /// task, since `Drop` cannot await.
 struct RecordGuard {
     store: Arc<dyn Store>,
+    /// The tenant of the run and its record.
+    tenant_id: TenantId,
     run_id: Option<RunId>,
     /// The span of the `store_pending` call, for the cleanup after a drop.
     span: tracing::Span,
@@ -1404,10 +1429,11 @@ impl Drop for RecordGuard {
             return;
         };
         let store = Arc::clone(&self.store);
+        let tenant = self.tenant_id.clone();
         drop(
             handle.spawn(
                 async move {
-                    if let Err(err) = store.delete_queued_run(&run_id).await {
+                    if let Err(err) = store.delete_queued_run(&tenant, &run_id).await {
                         log_store_error(&run_id, &err, "could not delete the queued run");
                     }
                 }

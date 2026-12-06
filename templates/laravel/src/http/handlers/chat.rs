@@ -1,7 +1,7 @@
 //! The chat page: the user's latest conversation with the assistant.
 
 use krusta::connector::{Store, Thread};
-use krusta::id::{ResourceId, ThreadId};
+use krusta::id::{ResourceId, TenantId, ThreadId};
 use krusta::message::Message;
 use krusta::page::{MAX_PAGE_SIZE, PageRequest};
 use krusta::runner::RequestContext;
@@ -32,7 +32,7 @@ pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Kr
     let thread = latest_thread(store.as_ref(), &resource, &context).await?;
     let (thread_id, messages) = match thread {
         Some(thread) => {
-            let messages = history(store.as_ref(), &thread.id).await?;
+            let messages = history(store.as_ref(), &thread.tenant_id, &thread.id).await?;
             (thread.id, messages)
         }
         None => (ThreadId::generate(), Vec::new()),
@@ -49,7 +49,7 @@ pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Kr
     ))
 }
 
-/// The newest thread of `resource` that `context` owns. App code that reads the store
+/// The newest thread of `resource` in the caller's tenant that `context` owns. App code that reads the store
 /// directly checks ownership itself (RFC 0007, "Ownership") with `Caller::owns`, the rule
 /// the server uses.
 async fn latest_thread(
@@ -61,7 +61,10 @@ async fn latest_thread(
     // skipped: page until the user's newest one.
     let mut request = PageRequest::first(MAX_PAGE_SIZE);
     loop {
-        let page = store.list_threads(resource, &request).await.map_err(to_laravel_error)?;
+        let page = store
+            .list_threads(&context.caller.scope.tenant_id, resource, &request)
+            .await
+            .map_err(to_laravel_error)?;
         let mine = page
             .items
             .into_iter()
@@ -76,11 +79,14 @@ async fn latest_thread(
 
 /// The thread's messages, oldest first: the newest [`HISTORY_LIMIT`] of them. The store lists
 /// oldest first only, so a very long thread is read in full (one read per 1000 messages).
-async fn history(store: &dyn Store, thread: &ThreadId) -> laravel::Result<Vec<Message>> {
+async fn history(store: &dyn Store, tenant: &TenantId, thread: &ThreadId) -> laravel::Result<Vec<Message>> {
     let mut messages = Vec::new();
     let mut request = PageRequest::first(MAX_PAGE_SIZE);
     loop {
-        let page = store.list_messages(thread, &request).await.map_err(to_laravel_error)?;
+        let page = store
+            .list_messages(tenant, thread, &request)
+            .await
+            .map_err(to_laravel_error)?;
         messages.extend(page.items);
         if messages.len() > HISTORY_LIMIT {
             messages.drain(..messages.len() - HISTORY_LIMIT);

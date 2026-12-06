@@ -61,8 +61,9 @@ impl Thread {
 }
 
 /// For backends whose tables have no tenant column yet (RFC 0011, order of work, step
-/// 4): `unsupported` for a record of any tenant but `default`, so a record is never stored
-/// without its tenant and read back in another one.
+/// 4): `unsupported` for a write in any tenant but `default`, so a record is never stored
+/// without its tenant and read back in another one. Such a backend answers reads in
+/// another tenant as empty ([`TenantId::is_local`]): nothing can have been written there.
 ///
 /// ```
 /// use krusta_core::connector::ensure_local_tenant;
@@ -74,12 +75,36 @@ impl Thread {
 /// # Ok::<(), krusta_core::Error>(())
 /// ```
 pub fn ensure_local_tenant(tenant: &TenantId, backend: &str) -> Result<()> {
-    if *tenant == TenantId::local() {
+    if tenant.is_local() {
         return Ok(());
     }
     Err(Error::new(
         ErrorCode::Unsupported,
-        format!("{backend} stores threads of the `default` tenant only, not `{tenant}`"),
+        format!("{backend} keeps records of the `default` tenant only, not `{tenant}`"),
+    ))
+}
+
+/// The `internal` error of a write whose `tenant` argument is not the tenant of the record
+/// it writes (a bug in the caller): `Ok` when they match. Backends call it first, before
+/// changing anything.
+///
+/// ```
+/// use krusta_core::connector::ensure_same_tenant;
+/// use krusta_core::id::TenantId;
+///
+/// let acme = TenantId::try_from("acme")?;
+/// assert!(ensure_same_tenant(&acme, &acme).is_ok());
+/// let err = ensure_same_tenant(&acme, &TenantId::local()).unwrap_err();
+/// assert_eq!(err.code(), krusta_core::ErrorCode::Internal);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn ensure_same_tenant(tenant: &TenantId, record: &TenantId) -> Result<()> {
+    if tenant == record {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Internal,
+        format!("a write in tenant `{tenant}` carries a record of tenant `{record}`"),
     ))
 }
 
@@ -220,10 +245,14 @@ impl QueuedRun {
 ///
 /// # Contract (checked by `krusta_testkit::store`)
 ///
-/// - `create_thread` fails with `conflict` if the id exists; `get_thread` and
-///   `list_threads` return every field as created, `owner` and `tenant_id` included. A
-///   backend that cannot keep the tenant yet answers `create_thread` of any tenant but
-///   `default` with `unsupported` ([`ensure_local_tenant`]).
+/// - Every method works in one tenant: `create_thread` in the thread's `tenant_id`, the
+///   others in their `tenant` argument (RFC 0011). A thread or message written in one
+///   tenant is never read, listed, changed or deleted through another, even with the same
+///   id. A backend that cannot keep the tenant yet answers writes in any tenant but
+///   `default` with `unsupported` and reads there as empty ([`ensure_local_tenant`]).
+/// - `create_thread` fails with `conflict` if the id exists in the thread's tenant;
+///   `get_thread` and `list_threads` return every field as created, `owner` and
+///   `tenant_id` included.
 /// - `get_thread` returns `Ok(None)` for unknown ids; absence is not an error.
 /// - `list_threads` returns only the resource's threads, newest first.
 /// - `append_messages` fails with `not_found` if the thread does not exist, and appends
@@ -232,26 +261,48 @@ impl QueuedRun {
 /// - `delete_thread` also deletes its messages and is idempotent.
 #[async_trait]
 pub trait ThreadStore: Send + Sync {
-    /// Creates a thread.
+    /// Creates a thread in its `tenant_id`.
     async fn create_thread(&self, thread: &Thread) -> Result<()>;
-    /// Reads a thread.
-    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>>;
-    /// Lists a resource's threads, newest first.
-    async fn list_threads(&self, resource: &ResourceId, page: &PageRequest)
-    -> Result<Page<Thread>>;
-    /// Deletes a thread and its messages. Deleting a missing thread succeeds.
-    async fn delete_thread(&self, id: &ThreadId) -> Result<()>;
-    /// Appends messages to a thread, atomically.
-    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()>;
-    /// Lists a thread's messages, oldest first.
-    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>>;
+    /// Reads a thread of `tenant`.
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>>;
+    /// Lists a resource's threads in `tenant`, newest first.
+    async fn list_threads(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>>;
+    /// Deletes a thread of `tenant` and its messages. Deleting a missing thread succeeds.
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()>;
+    /// Appends messages to a thread of `tenant`, atomically.
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()>;
+    /// Lists the messages of a thread of `tenant`, oldest first.
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>>;
 }
 
 /// Runs and their checkpoints.
 ///
 /// # Contract (checked by `krusta_testkit::store`)
 ///
-/// - `put_run` inserts or replaces the run with the same id.
+/// - Every method works in one tenant: `put_run` in the run's `tenant_id`, the others in
+///   their `tenant` argument (RFC 0011). A run, checkpoint or queued-run record written in
+///   one tenant is never read, changed or deleted through another, even with the same id.
+///   A write whose `tenant` argument differs from the tenant of the record it writes
+///   (`to.tenant_id` of `transition_run`, `queued.context.caller.scope.tenant_id` of
+///   `put_queued_run`) fails with `internal` and changes nothing. A backend that cannot
+///   keep the tenant yet answers writes in any tenant but `default` with `unsupported`
+///   and reads there as empty ([`ensure_local_tenant`]).
+/// - `put_run` inserts or replaces the run with the same id in its tenant.
 /// - `get_run` returns `Ok(None)` for unknown ids.
 /// - `put_checkpoint` fails with `conflict` unless `seq` is 0 for the first checkpoint or
 ///   the latest `seq + 1` afterwards. This is what makes two workers resuming the same run
@@ -270,22 +321,29 @@ pub trait ThreadStore: Send + Sync {
 ///   of them or none.
 #[async_trait]
 pub trait RunStore: Send + Sync {
-    /// Inserts or replaces a run.
+    /// Inserts or replaces a run in its `tenant_id`.
     async fn put_run(&self, run: &Run) -> Result<()>;
-    /// Reads a run.
-    async fn get_run(&self, id: &RunId) -> Result<Option<Run>>;
-    /// Writes the next checkpoint of a run.
-    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()>;
-    /// Reads the latest checkpoint of a run.
-    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>>;
+    /// Reads a run of `tenant`.
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>>;
+    /// Writes the next checkpoint of a run of `tenant`.
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()>;
+    /// Reads the latest checkpoint of a run of `tenant`.
+    async fn latest_checkpoint(&self, tenant: &TenantId, run: &RunId)
+    -> Result<Option<Checkpoint>>;
 
     /// Replaces run `id` with `to` only if its stored status is `from`, atomically. `true`
     /// when it did. Lets two processes race on a run (a queue delivering a job twice, a
     /// cancel against a start) without one overwriting the other.
     ///
     /// Provided: answers `unsupported`.
-    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
-        let _ = (id, from, to);
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
+        let _ = (tenant, id, from, to);
         Err(Error::unsupported(
             "this store cannot change a run conditionally",
         ))
@@ -294,24 +352,29 @@ pub trait RunStore: Send + Sync {
     /// Inserts or replaces the [`QueuedRun`] record of run `id`.
     ///
     /// Provided: answers `unsupported`.
-    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-        let _ = (id, queued);
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        let _ = (tenant, id, queued);
         Err(Error::unsupported("this store cannot keep queued runs"))
     }
 
     /// Reads the [`QueuedRun`] record of run `id`.
     ///
     /// Provided: answers `unsupported`.
-    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-        let _ = id;
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        let _ = (tenant, id);
         Err(Error::unsupported("this store cannot keep queued runs"))
     }
 
     /// Deletes the [`QueuedRun`] record of run `id`. Deleting a missing record succeeds.
     ///
     /// Provided: answers `unsupported`.
-    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-        let _ = id;
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        let _ = (tenant, id);
         Err(Error::unsupported("this store cannot keep queued runs"))
     }
 }

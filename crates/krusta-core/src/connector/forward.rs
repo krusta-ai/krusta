@@ -17,7 +17,7 @@ use super::{
     TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
 use crate::error::Result;
-use crate::id::{JobId, ResourceId, RunId, SandboxId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::run::{Run, RunStatus};
@@ -30,28 +30,35 @@ macro_rules! forward {
             async fn create_thread(&self, thread: &Thread) -> Result<()> {
                 (**self).create_thread(thread).await
             }
-            async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
-                (**self).get_thread(id).await
+            async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+                (**self).get_thread(tenant, id).await
             }
             async fn list_threads(
                 &self,
+                tenant: &TenantId,
                 resource: &ResourceId,
                 page: &PageRequest,
             ) -> Result<Page<Thread>> {
-                (**self).list_threads(resource, page).await
+                (**self).list_threads(tenant, resource, page).await
             }
-            async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-                (**self).delete_thread(id).await
+            async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+                (**self).delete_thread(tenant, id).await
             }
-            async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
-                (**self).append_messages(thread, messages).await
+            async fn append_messages(
+                &self,
+                tenant: &TenantId,
+                thread: &ThreadId,
+                messages: &[Message],
+            ) -> Result<()> {
+                (**self).append_messages(tenant, thread, messages).await
             }
             async fn list_messages(
                 &self,
+                tenant: &TenantId,
                 thread: &ThreadId,
                 page: &PageRequest,
             ) -> Result<Page<Message>> {
-                (**self).list_messages(thread, page).await
+                (**self).list_messages(tenant, thread, page).await
             }
         }
 
@@ -60,26 +67,41 @@ macro_rules! forward {
             async fn put_run(&self, run: &Run) -> Result<()> {
                 (**self).put_run(run).await
             }
-            async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
-                (**self).get_run(id).await
+            async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+                (**self).get_run(tenant, id).await
             }
-            async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-                (**self).put_checkpoint(checkpoint).await
+            async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+                (**self).put_checkpoint(tenant, checkpoint).await
             }
-            async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
-                (**self).latest_checkpoint(run).await
+            async fn latest_checkpoint(
+                &self,
+                tenant: &TenantId,
+                run: &RunId,
+            ) -> Result<Option<Checkpoint>> {
+                (**self).latest_checkpoint(tenant, run).await
             }
-            async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
-                (**self).transition_run(id, from, to).await
+            async fn transition_run(
+                &self,
+                tenant: &TenantId,
+                id: &RunId,
+                from: RunStatus,
+                to: &Run,
+            ) -> Result<bool> {
+                (**self).transition_run(tenant, id, from, to).await
             }
-            async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
-                (**self).put_queued_run(id, queued).await
+            async fn put_queued_run(
+                &self,
+                tenant: &TenantId,
+                id: &RunId,
+                queued: &QueuedRun,
+            ) -> Result<()> {
+                (**self).put_queued_run(tenant, id, queued).await
             }
-            async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
-                (**self).get_queued_run(id).await
+            async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+                (**self).get_queued_run(tenant, id).await
             }
-            async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
-                (**self).delete_queued_run(id).await
+            async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+                (**self).delete_queued_run(tenant, id).await
             }
         }
 

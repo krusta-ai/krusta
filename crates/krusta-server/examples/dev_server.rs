@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::connector::{Store, TraceExporter};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, RunId, ThreadId, UserId};
+use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::{Message, Role};
 use krusta_core::principal::Principal;
@@ -55,7 +55,11 @@ struct Echo {
 impl Echo {
     async fn persist(&self, thread: Option<&ThreadId>, messages: &[Message]) -> Result<()> {
         match thread {
-            Some(thread) => self.store.append_messages(thread, messages).await,
+            Some(thread) => {
+                self.store
+                    .append_messages(&TenantId::local(), thread, messages)
+                    .await
+            }
             None => Ok(()),
         }
     }

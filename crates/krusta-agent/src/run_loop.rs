@@ -215,6 +215,8 @@ impl RunState {
         run.id = run_id;
         run.thread_id = options.thread_id;
         run.resource_id = options.resource_id;
+        // Memory and the run live in the caller's tenant (RFC 0011).
+        run.tenant_id = options.context.caller.scope.tenant_id.clone();
         run.transition(RunStatus::Running)?;
         let tracer = config
             .traces
@@ -305,7 +307,7 @@ impl RunState {
         if let (Some(memory), Some(thread), Some(resource)) =
             (&self.memory, &self.run.thread_id, &self.run.resource_id)
         {
-            let history = memory.recall(thread, resource).await?;
+            let history = memory.recall(&self.run.tenant_id, thread, resource).await?;
             let len = history.len();
             self.conversation.splice(0..0, history);
             self.input_start += len;
@@ -321,7 +323,12 @@ impl RunState {
             (&self.memory, &self.run.thread_id, &self.run.resource_id)
         {
             memory
-                .save(thread, resource, &self.conversation[self.input_start..])
+                .save(
+                    &self.run.tenant_id,
+                    thread,
+                    resource,
+                    &self.conversation[self.input_start..],
+                )
                 .await?;
         }
         Ok(())

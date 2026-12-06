@@ -4,7 +4,7 @@
 use app::agents::ASSISTANT;
 use app::models::User;
 use krusta::api::{CreateRunRequest, InputMessage};
-use krusta::id::{AgentId, ResourceId};
+use krusta::id::{AgentId, ResourceId, TenantId};
 use krusta::run::RunStatus;
 use krusta::runner::RequestContext;
 use krusta_laravel::{Krusta, KrustaUser};
@@ -39,7 +39,7 @@ async fn status(krusta: &Krusta, run: &krusta::id::RunId) -> Option<RunStatus> {
         .server()
         .state()
         .store()
-        .get_run(run)
+        .get_run(&TenantId::local(), run)
         .await
         .expect("the store reads");
     run.map(|run| run.status())
