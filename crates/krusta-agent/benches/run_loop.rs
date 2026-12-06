@@ -5,7 +5,12 @@
 //! The model is a fake that answers at once, so the numbers measure the agent itself.
 //! Run with `cargo bench -p krusta-agent`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    missing_docs,
+    reason = "benchmark code: a failure should stop the run, and nothing here is public API"
+)]
 
 use std::hint::black_box;
 use std::sync::Arc;
