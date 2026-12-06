@@ -49,6 +49,12 @@ pub struct DaytonaConfig {
     pub start_timeout: Duration,
     /// Timeout of each HTTP request (not of commands: see `ExecRequest::timeout`).
     pub request_timeout: Duration,
+    /// Largest HTTP response body read from Daytona, in bytes; defaults to 16 MiB. A larger
+    /// body fails the call with `backend` instead of being buffered, so a command that
+    /// prints without limit, or a huge file read with `read_file`, cannot exhaust host
+    /// memory. It bounds the command logs of `exec` (stdout and stderr together) and the
+    /// content returned by `read_file`. Must be positive.
+    pub max_response_bytes: usize,
 }
 
 impl DaytonaConfig {
@@ -64,6 +70,7 @@ impl DaytonaConfig {
             auto_delete_minutes: Some(0),
             start_timeout: Duration::from_secs(180),
             request_timeout: Duration::from_secs(60),
+            max_response_bytes: 16 * 1024 * 1024,
         }
     }
 
@@ -95,6 +102,7 @@ impl fmt::Debug for DaytonaConfig {
             .field("auto_delete_minutes", &self.auto_delete_minutes)
             .field("start_timeout", &self.start_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
 }
