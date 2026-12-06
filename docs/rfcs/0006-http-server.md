@@ -192,9 +192,9 @@ number in the same log. A suspended run's log is kept until the run finishes (bo
 `409 conflict` instead of a stream with a gap. Starting and resuming run in their own
 Tokio task, so a client that disconnects mid-request never leaves a run half-started.
 Unknown paths under `/v1` answer `404` without authentication; this reveals only which
-routes exist, which the public spec already does. The log is per process: multi-instance
-resume (Redis Streams) is phase 6 (#122); with RFC 0012 the log moves into `RunStore` in
-Phase 4 (see "Run execution" below).
+routes exist, which the public spec already does. The log is per process until Phase 4,
+when RFC 0012 moves it into `RunStore` and any instance resumes any run (see "Run
+execution" below); pub/sub (#122, phase 6) only speeds up live delivery between servers.
 
 `GET /v1/runs?status=&agent_id=&limit=&cursor=` lists the runs this process keeps in memory
 (running, suspended, and finished within `retain_finished_for`), newest first, as
@@ -268,7 +268,11 @@ on any worker without repeating a finished effect. What changes for the server:
   `EventLog`, so any server resumes any run's stream with `Last-Event-ID`, and several
   clients follow the same run. Resume across instances then no longer depends on
   pub/sub (#122), which only speeds up live delivery between servers. `seq` keeps its
-  meaning: the event's number, without gaps.
+  meaning: the event's number, without gaps. `max_events_per_run`, `retain_finished_for`
+  and the `409 conflict` for a `Last-Event-ID` before the retained window keep their
+  meaning for the stored log. From Phase 4 no suspended run holds a `max_live_runs` slot,
+  approval waits included (RFC 0012, "Durable waits"); until then the slot rule above
+  applies.
 - **New events**, additive `RunEvent` variants:
   - `StepStarted { step_seq, kind }` before the events an effect produces, so a client
     knows which deltas and tool events belong to which journal step. `step_seq` is the
@@ -279,19 +283,21 @@ on any worker without repeating a finished effect. What changes for the server:
   - `AgentVersionChanged { from, to }` when a run resumes on another agent version.
   Older clients read them as `unknown` events and skip them.
 - **Disconnect is not cancel.** As today, closing the stream only detaches the client.
-  Only `POST /v1/runs/{id}/cancel` cancels; cancelling aborts the provider request, so
-  generation stops being billed, and the effect in flight is journaled as `cancelled` by a
-  spawned task (rule 33).
+  Only `POST /v1/runs/{id}/cancel` (or dropping a `StoredRunGuard`, above) cancels;
+  cancelling aborts the provider request, so generation stops being billed, and from
+  Phase 4 the effect in flight is journaled as `cancelled` by a spawned task (rule 33).
 - **New `Run` fields**, optional on the wire: `agent_version` (the `AgentVersion` that
-  started the run), `usage_through_seq` (the last journal step whose usage `Run.usage`
-  includes) and `pause` (the `RunPause` of a paused run).
+  started the run), `usage_through_seq` (the highest journal `seq` up to which every step
+  is finished and counted in `Run.usage`, which the engine then writes with
+  `finish_step`) and `pause` (the `RunPause` of a paused run).
 - **Pauses.** A run paused by the engine has status `suspended`, holds no
-  `max_live_runs` slot, and its `Suspension` has the pause's `type` as `reason` and the
-  `RunPause` as `payload`. `POST /v1/runs/{id}/resume` takes, per reason:
+  `max_live_runs` slot like every suspended run from Phase 4, and its `Suspension` has the
+  pause's `type` as `reason` and the `RunPause` as `payload`. `Suspension.reason` then
+  selects the type of the resume payload, and its rustdoc says so. `POST /v1/runs/{id}/resume` takes, per reason:
 
   | `reason` | Resume payload | Notes |
   |---|---|---|
-  | `tool_approval` | `ToolApprovalResponse` (RFC 0004) | Unchanged; entries may carry edited `arguments` (Phase 4) |
+  | `tool_approval` | `ToolApprovalResponse` (RFC 0004) | Unchanged; entries may carry edited `arguments` (Phase 4; `unsupported` before, RFC 0004) |
   | `rate_limited` | None | `409 conflict`: the run wakes up by itself at `until` |
   | `budget_exceeded` | A new `Budget` (RFC 0010 `RaiseBudget`) | Or cancel; may fail with `budget_exceeded` after a timeout |
   | `uncertain_effect` | `UncertainEffectResolution` | Needs the permission to approve tool calls (RFC 0011 `Action::Approve`); written to the audit log |
@@ -300,8 +306,9 @@ on any worker without repeating a finished effect. What changes for the server:
   leaves the run suspended. Until the engine of Phase 4, no run pauses this way, so only
   `tool_approval` resumes exist.
 - **Blob references in client input.** A request whose messages contain a blob reference
-  (`MediaSource::Blob`) is `invalid_input`, from the PR that adds the variant: in 0.1 only
-  the server writes references, so a client can never point a run at a blob it does not
+  (`MediaSource::Blob`) or a media source this version does not know
+  (`MediaSource::Unknown`) is `invalid_input`, from the PR that adds the variants: in 0.1
+  only the server writes references, so a client can never point a run at a blob it does not
   own. An upload route that hands out references owned by a thread can come later.
 
 ### Ownership
