@@ -18,8 +18,8 @@ that Phases 1 to 6 build the right ones. It defines:
 2. the human gates and the actions the factory may **never** take without approval;
 3. verification as backpressure: tests and `cargo xtask quality --json`, not model review;
 4. the complete types (ids, wire records, events, traits, errors) and where they live;
-5. how the Mastra Coding Agent, AgentController, Workspaces and Harness Goals map to
-   Krusta crates.
+5. which crates provide the agent building blocks the factory needs: workspaces, a coding
+   agent, an agent controller and goals.
 
 Nothing here is implemented in this RFC. The types are the contract that later PRs must
 match; a PR that needs a different shape changes this RFC first (AGENTS.md rule 1).
@@ -862,7 +862,7 @@ pub struct ReviewComment {
 ### Workspace (`krusta_core::connector::workspace`)
 
 A workspace is a repository checkout the agent works in: files plus a shell plus git,
-usually inside a `Sandbox`. It is the Krusta equivalent of Mastra's Workspace.
+usually inside a `Sandbox`.
 
 ```rust
 /// What workspace to open.
@@ -1109,20 +1109,16 @@ Two new `ErrorCode` variants (additive within `v1`, RFC 0001):
 limit and retrying does not help, unlike 429. `Unauthorized` stays for "not authenticated or not allowed by auth"; `policy_denied` is
 about what an agent may do, which callers need to tell apart in the UI.
 
-### Mapping of Mastra features
+### Agent building blocks and their crates
 
-Based on the Mastra docs on 2026-12-06 ([Harness overview](https://mastra.ai/docs/harness/overview),
-[`createCodingAgent`](https://mastra.ai/reference/coding-agent/create-coding-agent),
-[AgentController](https://mastra.ai/docs/harness/agent-controller)).
-
-| Mastra | What it is there | Krusta | Crate | Phase |
+| Building block | What it does | Krusta | Crate | Phase |
 |---|---|---|---|---|
-| Workspaces (`Workspace`, `LocalFilesystem`, `LocalSandbox`) | Filesystem + sandbox given to an agent | `Workspace` / `WorkspaceProvider` traits; `SandboxWorkspace` (any `Sandbox`), `LocalWorkspace` (git worktree). Unlike Mastra's local default, a local workspace runs commands through the same `Policy` | `krusta-core` (traits), `krusta-workspace` | 1 (Sandbox) to 6 |
-| Coding Agent (`createCodingAgent`) | Agent with workspace tools, task tracking, retries and an optional goal | `krusta_agent::coding::CodingAgent::builder(model)` adds workspace tools (`read_file`, `write_file`, `list`, `exec`, `diff`, `commit`) each with a `ToolRisk`, plus task tracking and default retry policies. Plain builder output: everything it adds can be done by hand | `krusta-agent` | 6 |
-| AgentController | Sessions around a shared agent runtime with modes, state, approvals, steering, queueing and stop | `krusta_harness::Controller`: sessions keyed by `ThreadId`, `Mode` (for example `plan` read-only vs `build`), approvals through `Approval` + `GateKind::ToolCall`, steering through signals, `cancel` | `krusta-harness` | 4 to 6 |
-| Harness Goals (`AgentGoalConfig`, judge prompt) | Keep working on a thread-scoped objective until done or out of budget | `krusta_harness::Goal { objective, judge: Box<dyn GoalJudge>, budget: Budget }`. In the factory the judge is **not** a model: the `verify` stage's `QualityReport::passes` is the judge for `implement` | `krusta-harness` | 4 to 6 |
-| Signals and signal providers | Events from GitHub, Slack, CI delivered to threads | Forge webhooks become signals that resume or steer a task | `krusta-harness`, `krusta-server` | 6 |
-| Background tasks / durable agents | Long work that survives restarts | Factory task = durable workflow run; stages are steps; checkpoint per stage | `krusta-workflow` | 4 |
+| Workspace | Filesystem, shell and git given to an agent | `Workspace` / `WorkspaceProvider` traits; `SandboxWorkspace` (any `Sandbox`), `LocalWorkspace` (git worktree). A local workspace still runs commands through `Policy` | `krusta-core` (traits), `krusta-workspace` | 1 (Sandbox) to 6 |
+| Coding agent | Agent with workspace tools, task tracking, retries and an optional goal | `krusta_agent::coding::CodingAgent::builder(model)` adds workspace tools (`read_file`, `write_file`, `list`, `exec`, `diff`, `commit`) each with a `ToolRisk`, plus task tracking and default retry policies. Plain builder output: everything it adds can be done by hand | `krusta-agent` | 6 |
+| Agent controller | Sessions around a shared agent runtime with modes, state, approvals, steering, queueing and stop | `krusta_harness::Controller`: sessions keyed by `ThreadId`, `Mode` (for example `plan` read-only vs `build`), approvals through `Approval` + `GateKind::ToolCall`, steering through signals, `cancel` | `krusta-harness` | 4 to 6 |
+| Goals | Keep working on a thread-scoped objective until done or out of budget | `krusta_harness::Goal { objective, judge: Box<dyn GoalJudge>, budget: Budget }`. In the factory the judge is **not** a model: the `verify` stage's `QualityReport::passes` is the judge for `implement` | `krusta-harness` | 4 to 6 |
+| Signals | Events from GitHub, Slack, CI delivered to threads | Forge webhooks become signals that resume or steer a task | `krusta-harness`, `krusta-server` | 6 |
+| Durable runs | Long work that survives restarts | Factory task = durable workflow run; stages are steps; checkpoint per stage | `krusta-workflow` | 4 |
 
 ### Example (target API, not compiled yet)
 
@@ -1171,15 +1167,14 @@ None of this needs factory code in Phase 1. It needs Phase 1 not to close doors:
   of protected actions are in code; changing them is an RFC.
 - **One big agent with all tools instead of stages.** Rejected: separate stages give
   checkpoints, separate budgets, separate models, a human gate at the right place and a
-  trace that is easy to read. Mastra's `createCodingAgent` is one agent; the factory uses
-  it for `implement`, not for the whole pipeline.
+  trace that is easy to read. The coding agent is used for `implement`, not for the
+  whole pipeline.
 - **Push directly to the default branch behind a check.** Rejected: pull requests give a
   place for human review, CI and an audit trail for free on every forge.
 - **Put the factory types in `krusta-factory` only.** Rejected for the records, events and
   `ProtectedAction`: they cross process boundaries (API, Studio, other runtimes, Go clients), so
   they are wire types and live in `krusta-core` (RFC 0001). The engine stays out of core.
-- **Mirror Mastra's local workspace default (commands on the host).** Rejected as the
-  default for the factory: the factory always uses a sandbox. `LocalWorkspace` exists for
+- **Run commands directly on the host by default.** Rejected for the factory: the factory always uses a sandbox. `LocalWorkspace` exists for
   `krusta dev` and still goes through `Policy`.
 
 ## Open questions
