@@ -118,18 +118,18 @@ const SQLITE: &[&str] = &[
 /// `krusta_runs`, like `krusta_checkpoints`: no foreign key, so a record may exist without
 /// its run and is never deleted with it.
 const POSTGRES_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_runs (
-        id   TEXT PRIMARY KEY,
-        body JSONB NOT NULL
+        run_id TEXT PRIMARY KEY,
+        body   JSONB NOT NULL
     )"];
 
 const MYSQL_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_runs (
-        id   VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
-        body JSON NOT NULL
+        run_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+        body   JSON NOT NULL
     ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4"];
 
 const SQLITE_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_runs (
-        id   TEXT PRIMARY KEY NOT NULL,
-        body TEXT NOT NULL
+        run_id TEXT PRIMARY KEY NOT NULL,
+        body   TEXT NOT NULL
     ) STRICT"];
 
 /// Creates the tables of the first migration (threads, messages, runs and checkpoints) for

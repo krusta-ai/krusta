@@ -496,7 +496,9 @@ async fn corrupt_queued_runs_are_backend_errors() {
     for db in databases().await {
         db.store
             .connection
-            .query("INSERT INTO krusta_queued_runs (id, body) VALUES ('broken', '{\"not\": 1}')")
+            .query(
+                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ('broken', '{\"not\": 1}')",
+            )
             .statement()
             .await
             .unwrap();

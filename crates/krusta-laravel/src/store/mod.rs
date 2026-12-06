@@ -615,12 +615,12 @@ impl RunStore for LaravelStore {
         match self.dialect() {
             Dialect::Postgres | Dialect::Sqlite => db::query!(
                 conn,
-                "INSERT INTO krusta_queued_runs (id, body) VALUES ({id}, {body}) \
-                 ON CONFLICT (id) DO UPDATE SET body = excluded.body"
+                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ({id}, {body}) \
+                 ON CONFLICT (run_id) DO UPDATE SET body = excluded.body"
             ),
             Dialect::MySql => db::query!(
                 conn,
-                "INSERT INTO krusta_queued_runs (id, body) VALUES ({id}, {body}) \
+                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ({id}, {body}) \
                  ON DUPLICATE KEY UPDATE body = VALUES(body)"
             ),
         }
@@ -633,11 +633,14 @@ impl RunStore for LaravelStore {
     async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
         let conn = &self.connection;
         let id = id.as_str();
-        let row = db::query!(conn, "SELECT body FROM krusta_queued_runs WHERE id = {id}")
-            .use_write_connection()
-            .select_one()
-            .await
-            .map_err(backend)?;
+        let row = db::query!(
+            conn,
+            "SELECT body FROM krusta_queued_runs WHERE run_id = {id}"
+        )
+        .use_write_connection()
+        .select_one()
+        .await
+        .map_err(backend)?;
         // A body that is not a `QueuedRun` fails to decode: `backend`, with the cause.
         row.map(|row| get::<Json<QueuedRun>>(&row, 0).map(|Json(queued)| queued))
             .transpose()
@@ -646,7 +649,7 @@ impl RunStore for LaravelStore {
     async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
         let conn = &self.connection;
         let id = id.as_str();
-        db::query!(conn, "DELETE FROM krusta_queued_runs WHERE id = {id}")
+        db::query!(conn, "DELETE FROM krusta_queued_runs WHERE run_id = {id}")
             .delete()
             .await
             .map_err(backend)?;
