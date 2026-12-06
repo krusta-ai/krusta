@@ -3,7 +3,7 @@
 //! Hand-written on purpose: the whole algorithm is a canonical string and four HMACs, and
 //! the official `aws-sigv4` crate would pull in the AWS Smithy runtime.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use krusta_core::{Error, ErrorCode, Result};
 use sha2::{Digest, Sha256};
 
