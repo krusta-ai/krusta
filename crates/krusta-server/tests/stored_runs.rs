@@ -1487,3 +1487,134 @@ async fn live_runs_of_two_tenants_with_the_same_id_are_kept_apart() {
         RunStatus::Completed
     );
 }
+
+/// A server on `store` whose stored runs keep a claim of `ttl`.
+fn manager_with_claims(
+    store: Arc<dyn krusta_core::connector::Store>,
+    ttl: Duration,
+) -> (Server, Arc<RunManager>) {
+    let ttl = krusta_core::claim::ClaimTtl::try_from(ttl).unwrap();
+    let server = Server::builder()
+        .store(store)
+        .streams(StreamConfig::default().claim_ttl(ttl))
+        .build()
+        .unwrap();
+    let runs = Arc::clone(server.state().runs());
+    (server, runs)
+}
+
+/// The claim another worker sees on run `id`: the one the running server holds.
+async fn held_claim(store: &MemoryStore, id: &RunId) -> krusta_core::claim::RunClaim {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    match store
+        .claim_run(
+            &TenantId::local(),
+            id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap()
+    {
+        ClaimOutcome::Held(claim) => claim,
+        other => panic!("the running run is not held: {other:?}"),
+    }
+}
+
+/// Two servers on one store get the same job: the one that claims the run starts it, the
+/// other skips it, and the claim is renewed while the run is longer than its TTL.
+#[tokio::test]
+async fn two_servers_on_one_store_start_a_run_once_and_keep_its_claim() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(300);
+    let (_a_server, a) = manager_with_claims(store.clone(), ttl);
+    let (_b_server, b) = manager_with_claims(store.clone(), ttl);
+    let (agent, events) = FakeAgent::channel();
+    let id = a
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+
+    let local = TenantId::local();
+    let guard = a
+        .start_stored(as_runner(&agent), &local, &id)
+        .await
+        .unwrap()
+        .expect("the first server starts the run");
+    let claim = held_claim(&store, &id).await;
+    assert_eq!(claim.generation, 1);
+    assert!(
+        b.start_stored(as_runner(&agent), &local, &id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the second server started a claimed run"
+    );
+
+    // Three TTLs later the claim is still held, renewed by the first server.
+    tokio::time::sleep(ttl * 3).await;
+    let renewed = held_claim(&store, &id).await;
+    assert_eq!(renewed.generation, 1);
+    assert!(
+        renewed.expires_at > claim.expires_at,
+        "the claim was not renewed"
+    );
+
+    events.send(finished()).unwrap();
+    assert_eq!(
+        guard.wait().await.unwrap().run.status(),
+        RunStatus::Completed
+    );
+    // The finished run's claim was released: no lapsed claim is left for recovery.
+    assert!(
+        store
+            .list_lapsed_claims(Duration::ZERO, 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|lapsed| lapsed.run_id != id)
+    );
+}
+
+/// When another worker takes the run (here: its claim is ended under the server), the
+/// server stops the run and stores nothing more: its job fails with `conflict`, and the
+/// stored run is left as the new owner sees it.
+#[tokio::test]
+async fn a_server_that_loses_the_claim_stops_and_writes_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(300);
+    let (_server, runs) = manager_with_claims(store.clone(), ttl);
+    let (agent, events) = FakeAgent::channel();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+        .unwrap()
+        .expect("the run starts");
+    let claim = held_claim(&store, &id).await;
+    store
+        .release_claim(&TenantId::local(), &claim.fence())
+        .await
+        .unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(5), guard.wait())
+        .await
+        .expect("the run stops after losing its claim")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    let stored = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.status(),
+        RunStatus::Running,
+        "the stale worker wrote the run"
+    );
+    drop(events);
+}
