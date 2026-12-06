@@ -109,7 +109,7 @@ fn write_bundle(
     let mut sources = BTreeMap::new();
     sources.insert(entrypoint.clone(), executable.to_path_buf());
     for path in config
-        .agents
+        .agents()
         .iter()
         .filter_map(|agent| agent.instructions.as_ref())
     {
@@ -137,7 +137,7 @@ fn write_bundle(
         built_at: Timestamp::now(),
         target: target.to_owned(),
         entrypoint,
-        agents: config.agents,
+        agents: config.agents().to_vec(),
         files,
     };
     manifest.validate()?;
