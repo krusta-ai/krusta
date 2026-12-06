@@ -18,8 +18,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::sync::Arc;
+
+use crate::cancel::CancellationToken;
 use crate::error::{Error, Result};
-use crate::id::{ResourceId, RunId, ThreadId, ToolCallId, ToolName};
+use crate::id::{AgentId, ResourceId, RunId, ThreadId, ToolCallId, ToolName};
+use crate::runner::RequestContext;
 
 /// What the model is told about a tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -52,18 +56,68 @@ pub struct ToolContext {
     pub thread_id: Option<ThreadId>,
     /// Owner of the thread, if any. Use it for authorization inside the tool.
     pub resource_id: Option<ResourceId>,
+    /// Agent that runs the tool, when an agent runs it.
+    pub agent_id: Option<AgentId>,
+    /// The caller's context (user, tenant, values, typed extensions), shared by every call
+    /// of the run. Use it for authorization and per-tenant behaviour.
+    pub request: Arc<RequestContext>,
+    /// Cancelled when the run ends, is cancelled or is dropped. A tool that starts work
+    /// outside its own future (a spawned task, a remote job) stops it when this fires.
+    pub cancellation: CancellationToken,
 }
 
 impl ToolContext {
-    /// A context for `call_id` inside `run_id`, without thread or resource.
+    /// A context for `call_id` inside `run_id`, without thread, resource, agent or caller,
+    /// and with a token that is never cancelled.
     pub fn new(run_id: RunId, call_id: ToolCallId) -> Self {
         Self {
             run_id,
             call_id,
             thread_id: None,
             resource_id: None,
+            agent_id: None,
+            request: Arc::default(),
+            cancellation: CancellationToken::new(),
         }
     }
+
+    /// The caller's free-form [`values`](RequestContext::values) parsed as `T`, for tools
+    /// that need application values (`{"plan": "pro"}`) with a known shape.
+    ///
+    /// Fails with `invalid_input` when they do not match `T`; returned from the tool, the
+    /// model receives that error.
+    ///
+    /// ```
+    /// use krusta_core::id::{RunId, ToolCallId};
+    /// use krusta_core::runner::RequestContext;
+    /// use krusta_core::tool::ToolContext;
+    /// use serde_json::json;
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Values {
+    ///     plan: String,
+    /// }
+    ///
+    /// let mut request = RequestContext::default();
+    /// request.values.insert("plan".into(), json!("pro"));
+    /// let mut ctx = ToolContext::new(RunId::generate(), ToolCallId::generate());
+    /// ctx.request = request.into();
+    /// assert_eq!(ctx.values_as::<Values>()?.plan, "pro");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn values_as<T: DeserializeOwned>(&self) -> Result<T> {
+        parse_values(&self.request)
+    }
+}
+
+/// The free-form values of `request` parsed as `T`; `invalid_input` when they do not match.
+///
+/// Shared by [`ToolContext::values_as`] and agents that validate the context of a run.
+pub fn parse_values<T: DeserializeOwned>(request: &RequestContext) -> Result<T> {
+    serde_json::from_value(Value::Object(request.values.clone())).map_err(|err| {
+        Error::invalid_input(format!("the request context values are invalid: {err}"))
+            .with_source(err)
+    })
 }
 
 /// A tool with a schema known at runtime. Object-safe: agents hold `Arc<dyn Tool>`.
