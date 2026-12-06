@@ -15,6 +15,7 @@ review checks the code against it.
 | [0007](0007-laravel-rust.md) | Laravel Rust integration (`krusta-laravel`) | Accepted |
 | [0010](0010-dark-factory.md) | Dark Factory architecture | Accepted |
 | [0011](0011-tenancy-scopes-identity.md) | Tenancy, scopes and identity | Proposed |
+| [0012](0012-run-execution-contract.md) | Run execution contract | Proposed |
 
 Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as
 `Accepted`. Changing an accepted RFC needs a new PR that says what changed and why.
