@@ -13,7 +13,7 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - `src/config/` — Application configuration structs.
 - `src/console/` — Console commands.
 - `src/events/` & `src/listeners/` — Application events and listeners.
-- `database/migrations/` — SQL migrations.
+- `database/migrations/` — Migrations (Rust files run by `laravel migrate`).
 - `resources/js/pages/` — Inertia React page components.
 - `tests/` — Feature and direct component tests (`#[laravel::test]`).
 

@@ -24,7 +24,6 @@ mimalloc = "0.1"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros"] }
 tracing = "0.1"
 
@@ -34,3 +33,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# `schemars` is for the tools you add (see `.agents/skills/building-krusta-agents`).
+[package.metadata.cargo-machete]
+ignored = ["schemars"]

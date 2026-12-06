@@ -5,6 +5,9 @@ use laravel::hash::Password;
 use laravel::inertia::{self, Page, props};
 use laravel::model::create;
 use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
+use laravel::str;
+use laravel::validation::ValidRequest;
 
 use crate::http::handlers::chat;
 use crate::models::User;
@@ -25,11 +28,18 @@ pub async fn create() -> Page {
     inertia::render("auth/Register", props! {})
 }
 
-pub async fn store(auth: Auth<User>, Valid(form): Valid<SignUp>) -> laravel::Result<Redirect> {
+pub async fn store(auth: Auth<User>, form: ValidRequest<SignUp>) -> laravel::Result<Redirect> {
+    let limit = Limit::per_minute(5);
+    let key = format!("register:{}", form.request().ip());
+
+    rate_limit::check(&key, limit).await??;
+    rate_limit::hit(&key, limit).await?;
+
     let user = create!(User {
         name: &form.name,
         email: &form.email,
         password: &form.password,
+        krusta_resource: str::uuid(),
     })
     .await?;
 

@@ -222,7 +222,7 @@ jobs:
       - run: npm run types:check
       - run: npm run build
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e

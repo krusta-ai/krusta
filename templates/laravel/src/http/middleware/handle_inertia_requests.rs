@@ -16,6 +16,11 @@ impl inertia::Middleware for HandleInertiaRequests {
         })
     }
 
+    // Logging out clears the browser history, so the back button cannot show a chat again.
+    fn configure(&self, config: inertia::Config) -> inertia::Config {
+        config.encrypt_history(true)
+    }
+
     fn error_page(&self) -> Option<&str> {
         Some("Error")
     }

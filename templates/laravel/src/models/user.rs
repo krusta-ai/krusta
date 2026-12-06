@@ -1,6 +1,7 @@
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::hash::PasswordHash;
 use laravel::model::{Faker, IntoCreate, create, factory, model};
+use laravel::str::{self, Uuid};
 use laravel::time::Timestamp;
 
 #[model]
@@ -14,6 +15,10 @@ pub struct User {
     pub password: PasswordHash,
     #[serde(skip)]
     pub remember_token: Option<RememberToken>,
+    /// Groups the user's Krusta conversations. Random (`str::uuid()`), so other users cannot
+    /// guess it and claim it first.
+    #[serde(skip)]
+    pub krusta_resource: Uuid,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -33,6 +38,7 @@ impl UserFactory {
             email: fake.unique().email(),
             email_verified_at: laravel::now(),
             password: "password",
+            krusta_resource: str::uuid(),
         })
     }
 

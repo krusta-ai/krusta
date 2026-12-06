@@ -6,23 +6,26 @@ use krusta::message::Message;
 use krusta::page::{MAX_PAGE_SIZE, PageRequest};
 use krusta::runner::RequestContext;
 use krusta_laravel::{Krusta, caller, to_laravel_error};
-use laravel::auth::Auth;
+use laravel::auth::{Auth, Authenticated};
 use laravel::container::Inject;
 use laravel::inertia::{self, Page, props};
 
 use crate::agents::ASSISTANT;
 use crate::models::User;
 
+/// The most messages the page shows: the newest ones of a longer thread.
+const HISTORY_LIMIT: usize = 1000;
+
 /// Shows the user's latest thread with its messages, or a new, empty thread.
 ///
-/// The thread's resource is the user's Krusta id (`user:<id>`), so each user's memory is their
-/// own. A new thread exists only once the first message is sent.
-pub async fn show(auth: Auth<User>, krusta: Inject<Krusta>) -> laravel::Result<Page> {
+/// The thread's resource is the user's random `krusta_resource`, so each user's memory is
+/// their own. A new thread exists only once the first message is sent.
+pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Krusta>) -> laravel::Result<Page> {
     let context = caller(&auth)
         .await
         .map_err(to_laravel_error)?
         .ok_or_else(|| laravel::abort(401))?;
-    let resource = resource_of(&context)?;
+    let resource = ResourceId::try_from(user.krusta_resource.to_string()).map_err(to_laravel_error)?;
     let store = krusta.server().state().store();
 
     let thread = latest_thread(store.as_ref(), &resource, &context).await?;
@@ -45,20 +48,16 @@ pub async fn show(auth: Auth<User>, krusta: Inject<Krusta>) -> laravel::Result<P
     ))
 }
 
-fn resource_of(context: &RequestContext) -> laravel::Result<ResourceId> {
-    let user_id = context.user_id.as_deref().unwrap_or_default();
-    ResourceId::try_from(user_id).map_err(to_laravel_error)
-}
-
-/// The newest thread of `resource` that `context` owns. Resource ids are not secret, so
-/// another user could create a thread under this one: only the owner's threads count.
+/// The newest thread of `resource` that `context` owns. App code that reads the store
+/// directly checks ownership itself (RFC 0007, "Ownership"): the same rule as
+/// `Owner::owns`, the same user and tenant.
 async fn latest_thread(
     store: &dyn Store,
     resource: &ResourceId,
     context: &RequestContext,
 ) -> laravel::Result<Option<Thread>> {
     let page = store
-        .list_threads(resource, &PageRequest::first(20))
+        .list_threads(resource, &PageRequest::first(1))
         .await
         .map_err(to_laravel_error)?;
     Ok(page.items.into_iter().find(|thread| {
@@ -69,11 +68,19 @@ async fn latest_thread(
     }))
 }
 
-/// The thread's messages, oldest first (up to the store's largest page).
+/// The thread's messages, oldest first: the newest [`HISTORY_LIMIT`] of them.
 async fn history(store: &dyn Store, thread: &ThreadId) -> laravel::Result<Vec<Message>> {
-    let page = store
-        .list_messages(thread, &PageRequest::first(MAX_PAGE_SIZE))
-        .await
-        .map_err(to_laravel_error)?;
-    Ok(page.items)
+    let mut messages = Vec::new();
+    let mut request = PageRequest::first(MAX_PAGE_SIZE);
+    loop {
+        let page = store.list_messages(thread, &request).await.map_err(to_laravel_error)?;
+        messages.extend(page.items);
+        if messages.len() > HISTORY_LIMIT {
+            messages.drain(..messages.len() - HISTORY_LIMIT);
+        }
+        match page.next_cursor {
+            Some(cursor) => request.cursor = Some(cursor),
+            None => return Ok(messages),
+        }
+    }
 }
