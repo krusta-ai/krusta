@@ -523,12 +523,20 @@ async fn runs_store_thread(server: &Server) -> Option<Thread> {
         .unwrap()
 }
 
-/// A store whose writes of finished or suspended runs are slow, to drop a guard while the run's task is
-/// storing the run.
-struct SlowStore(MemoryStore);
+/// What [`OddStore`] does with writes of finished or suspended runs.
+#[derive(Clone, Copy)]
+enum Odd {
+    /// Slow, to drop a guard while the run's task is storing the run.
+    Slow,
+    /// Failing.
+    Fails,
+}
+
+/// A store whose writes of finished or suspended runs are slow or fail.
+struct OddStore(MemoryStore, Odd);
 
 #[async_trait::async_trait]
-impl ThreadStore for SlowStore {
+impl ThreadStore for OddStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         self.0.create_thread(thread).await
     }
@@ -554,10 +562,13 @@ impl ThreadStore for SlowStore {
 }
 
 #[async_trait::async_trait]
-impl RunStore for SlowStore {
+impl RunStore for OddStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
         if run.status().is_terminal() || run.status() == RunStatus::Suspended {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            match self.1 {
+                Odd::Slow => tokio::time::sleep(Duration::from_millis(100)).await,
+                Odd::Fails => return Err(Error::new(ErrorCode::Backend, "the disk is full")),
+            }
         }
         self.0.put_run(run).await
     }
@@ -588,7 +599,7 @@ impl RunStore for SlowStore {
 /// stored as it ended, its record deleted, and it leaves the table.
 #[tokio::test]
 async fn dropping_the_guard_while_the_run_is_stored_still_stores_it() {
-    let (server, runs) = manager_on(Arc::new(SlowStore(MemoryStore::new())));
+    let (server, runs) = manager_on(Arc::new(OddStore(MemoryStore::new(), Odd::Slow)));
     let (agent, events) = FakeAgent::channel();
     let id = runs
         .store_pending(&as_runner(&agent), request(), caller())
@@ -708,7 +719,7 @@ fn suspending_agent() -> Arc<FakeAgent> {
 /// leaving the table (while the suspended run is being stored).
 #[tokio::test]
 async fn a_queued_run_cannot_be_resumed_in_the_worker() {
-    let (_server, runs) = manager_on(Arc::new(SlowStore(MemoryStore::new())));
+    let (_server, runs) = manager_on(Arc::new(OddStore(MemoryStore::new(), Odd::Slow)));
     let agent = suspending_agent();
     let id = runs
         .store_pending(&as_runner(&agent), request(), caller())
@@ -720,13 +731,16 @@ async fn a_queued_run_cannot_be_resumed_in_the_worker() {
         .unwrap()
         .unwrap();
     // Let the run suspend; the slow store keeps it in the table while it is stored.
+    let mut suspended = false;
     for _ in 0..100 {
-        let suspended = runs.get(&id, &caller()).await.unwrap().unwrap();
-        if suspended.status() == RunStatus::Suspended {
+        let run = runs.get(&id, &caller()).await.unwrap().unwrap();
+        if run.status() == RunStatus::Suspended {
+            suspended = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    assert!(suspended, "the run never suspended");
     let err = runs
         .resume(&id, json!({"approved": true}), caller())
         .await
@@ -775,4 +789,47 @@ async fn a_late_guard_drop_keeps_a_newer_stored_state() {
         RunStatus::Cancelled,
         "the guard undid the cancel"
     );
+}
+
+/// With no retention, a guard dropped mid-run still stores the run as failed, even if a
+/// prune takes the run out of the table before the write.
+#[tokio::test]
+async fn an_abandoned_run_is_stored_even_when_pruned() {
+    let server = Server::builder()
+        .streams(StreamConfig::default().retain_finished_for(Duration::ZERO))
+        .build()
+        .unwrap();
+    let runs = Arc::clone(server.state().runs());
+    let (agent, _events) = FakeAgent::channel();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(guard);
+    // Prunes the closed run before the spawned write runs.
+    let _ = runs.list(&caller(), None, None, &PageRequest::default());
+    eventually(&server, &id, |run| run.status() == RunStatus::Failed).await;
+}
+
+/// When the final state cannot be stored, `wait` says so, so the job fails.
+#[tokio::test]
+async fn wait_reports_a_failed_final_write() {
+    let (_server, runs) = manager_on(Arc::new(OddStore(MemoryStore::new(), Odd::Fails)));
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = guard.wait().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
 }

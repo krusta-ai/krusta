@@ -218,7 +218,8 @@ impl RunManager {
 pub struct StoredRunGuard { /* ... */ }
 impl StoredRunGuard {
     pub fn run_id(&self) -> RunId;
-    /// Waits for the segment to end and the run to be stored.
+    /// Waits for the segment to end and the run to be stored; fails with the store's error
+    /// when the run could not be stored.
     pub async fn wait(self) -> Result<RunResult>;
 }
 ```

@@ -136,6 +136,18 @@ struct EntryState {
     suspension: Option<Suspension>,
     /// Where the run's usage comes from.
     usage_source: UsageSource,
+    /// Whether a queued run's final state was stored and the run left the table.
+    release: Release,
+}
+
+/// Where a run started from a queue is in leaving the table. Runs started by requests
+/// stay `InTable`.
+#[derive(Debug)]
+enum Release {
+    /// Its final state is not stored yet.
+    InTable,
+    /// Its final state was written (or the write failed with `write_error`) and it left.
+    Left { write_error: Option<Error> },
 }
 
 /// Where a live run's current stream segment is. A requested cancel wins over a later
@@ -475,6 +487,7 @@ impl RunManager {
                 messages: VecDeque::new(),
                 suspension: None,
                 usage_source: UsageSource::RunFinished,
+                release: Release::InTable,
             }),
             version: watch::Sender::new(0),
             cancel: watch::Sender::new(false),
@@ -519,12 +532,9 @@ impl RunManager {
             self.store.put_run(&run).await
         }
         .await;
-        if let Err(err) = stored {
-            // Nothing will start a run that was never stored: drop its record.
-            record.run_id = None;
-            self.delete_queued_run(&run.id).await;
-            return Err(err);
-        }
+        // Nothing will start a run that was never stored: on an error the guard deletes
+        // its record.
+        stored?;
         record.run_id = None;
         Ok(run.id)
     }
@@ -634,9 +644,8 @@ impl RunManager {
 
     /// Cleans up after a guard dropped before `wait` returned, or a drive task that died:
     /// the drive task is already aborted, maybe in the middle of storing the run. A
-    /// segment still open is closed as `failed` with `err` at once; then, if the run is
-    /// still in the table, it is stored again and leaves it, on a spawned task, since
-    /// `Drop` cannot await.
+    /// segment still open is closed as `failed` with `err` at once; then the run is
+    /// released ([`RunManager::release`]) on a spawned task, since `Drop` cannot await.
     ///
     /// Until the abort lands, a drive task being polled on another thread may still append
     /// an event after the `run_finished` one; its own close is skipped, since the segment
@@ -656,24 +665,10 @@ impl RunManager {
         let manager = Arc::clone(self);
         let entry = Arc::clone(entry);
         drop(handle.spawn(async move {
-            // Once the drive task stored the run and it left the table, the store may hold
-            // a newer state (a cancel from another process): writing would undo it.
-            if manager.persist_if_live(&entry).await {
-                manager.leave(&entry);
-            }
+            // Once the drive task released the run, the store may hold a newer state (a
+            // cancel from another process): `release` then writes nothing.
+            manager.release(&entry).await;
         }));
-    }
-
-    /// Removes a queued run from the table once its segment has ended.
-    fn leave(&self, entry: &Arc<Entry>) {
-        let run_id = entry.lock().run.id.clone();
-        let mut runs = self.runs();
-        if runs
-            .get(&run_id)
-            .is_some_and(|live| Arc::ptr_eq(live, entry))
-        {
-            runs.remove(&run_id);
-        }
     }
 
     /// Checks the thread against the resource, creating it (owned by `caller`) when
@@ -1113,35 +1108,45 @@ impl RunManager {
     /// A queued run's record is deleted once the run is stored with a terminal status.
     async fn persist(&self, entry: &Entry) {
         let _turn = entry.persist.lock().await;
-        self.write(entry).await;
+        // Logged by `write`; a live run keeps its state in memory.
+        drop(self.write(entry).await);
     }
 
-    /// Like [`RunManager::persist`], but only while `entry` is still in the table, checked
-    /// in the write turn (the drive task leaves the table only after its own turn), and
-    /// says whether it was.
-    async fn persist_if_live(&self, entry: &Arc<Entry>) -> bool {
+    /// Stores a queued run's final state once and takes it out of the table, in one write
+    /// turn, so no later write (a dropped guard's) can undo a state stored after it. Does
+    /// nothing when the run was already released.
+    async fn release(&self, entry: &Arc<Entry>) {
         let _turn = entry.persist.lock().await;
-        let run_id = entry.lock().run.id.clone();
-        let live = self
-            .runs()
-            .get(&run_id)
-            .is_some_and(|current| Arc::ptr_eq(current, entry));
-        if live {
-            self.write(entry).await;
+        if matches!(entry.lock().release, Release::Left { .. }) {
+            return;
         }
-        live
+        let write_error = self.write(entry).await.err();
+        let run_id = {
+            let mut state = entry.lock();
+            state.release = Release::Left { write_error };
+            state.run.id.clone()
+        };
+        let mut runs = self.runs();
+        if runs
+            .get(&run_id)
+            .is_some_and(|live| Arc::ptr_eq(live, entry))
+        {
+            runs.remove(&run_id);
+        }
     }
 
-    /// Writes the entry's latest snapshot; the caller holds the write turn.
-    async fn write(&self, entry: &Entry) {
+    /// Writes the entry's latest snapshot; the caller holds the write turn. A failed write
+    /// is logged and returned.
+    async fn write(&self, entry: &Entry) -> Result<()> {
         let run = entry.lock().run.clone();
         if let Err(err) = self.store.put_run(&run).await {
-            tracing::error!(run_id = %run.id, error = %err, "could not store run");
-            return;
+            log_store_error(&run.id, &err, "could not store run");
+            return Err(err);
         }
         if entry.origin == Origin::Queued && run.status().is_terminal() {
             self.delete_queued_run(&run.id).await;
         }
+        Ok(())
     }
 
     /// Deletes a finished run's queued-run record; a failure is logged, since the run itself
@@ -1227,9 +1232,9 @@ impl RunManager {
                 state.close(outcome, max);
             }
         });
-        self.persist(entry).await;
-        if entry.origin == Origin::Queued {
-            self.leave(entry);
+        match entry.origin {
+            Origin::Request => self.persist(entry).await,
+            Origin::Queued => self.release(entry).await,
         }
     }
 }
@@ -1265,7 +1270,8 @@ impl StoredRunGuard {
     }
 
     /// Waits until the run's segment ends (finished or suspended) and the run is stored,
-    /// and returns the run with its new messages. The guard is disarmed only when this
+    /// and returns the run with its new messages; fails with the store's error when the
+    /// run could not be stored. The guard is disarmed only when this
     /// returns: dropping the future earlier fails the run, like dropping the guard.
     pub async fn wait(mut self) -> Result<RunResult> {
         if let Some(drive) = self.drive.as_mut() {
@@ -1279,7 +1285,13 @@ impl StoredRunGuard {
                 return Err(err);
             }
         }
-        let state = self.entry.lock();
+        let mut state = self.entry.lock();
+        // The final state could not be stored: report it, so the job fails.
+        if let Release::Left { write_error } = &mut state.release
+            && let Some(err) = write_error.take()
+        {
+            return Err(err);
+        }
         Ok(RunResult {
             run: state.run.clone(),
             messages: state.messages.iter().cloned().collect(),
