@@ -60,8 +60,8 @@ impl AgentOutput {
     }
 }
 
-/// The result of [`Agent::generate_as`](crate::Agent::generate_as): the parsed value and
-/// the run that produced it.
+/// The result of [`Agent::generate_as`](crate::Agent::generate_as): the parsed value (or
+/// the configured fallback, see [`invalid`](Self::invalid)) and the run that produced it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Structured<T> {
@@ -80,7 +80,9 @@ pub struct Structured<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InvalidAnswer {
-    /// The parse error (invalid JSON, or a mismatch with the output type).
+    /// The parse error (invalid JSON, or a mismatch with the output type). It can quote
+    /// parts of the model's answer (`invalid type: string "hot"`): treat it like the answer
+    /// before logging it.
     pub message: String,
     /// Line where parsing stopped (1-based; 0 when the error has no position).
     pub line: usize,

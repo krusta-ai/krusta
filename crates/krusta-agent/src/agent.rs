@@ -407,10 +407,10 @@ impl Agent {
                     continue;
                 }
                 if let Some(value) = fallback.take() {
+                    let output = state.finish(stop).await?;
                     if let Some(tracer) = &tracer {
                         tracer.record_output_fallback();
                     }
-                    let output = state.finish(stop).await?;
                     return Ok(Structured {
                         value,
                         output,
