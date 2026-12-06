@@ -1,0 +1,71 @@
+//! What a run returns: [`AgentOutput`], [`Step`], [`StopReason`], [`Structured`].
+
+use krusta_core::connector::FinishReason;
+use krusta_core::message::Message;
+use krusta_core::run::{Run, Usage};
+
+/// Why the tool loop stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// The model answered without asking for a tool.
+    Finished,
+    /// The run used `max_steps` model calls and the last one still asked for tools. Not an
+    /// error: the run is `completed` and the tools of the last step did run, so the
+    /// transcript stays valid for a follow-up run.
+    MaxSteps,
+}
+
+/// One model call and the tool calls it asked for.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Step {
+    /// The assistant message of this step (text, reasoning, tool calls).
+    pub message: Message,
+    /// The `tool` message with one result per tool call, in call order. `None` when the
+    /// model asked for no tool.
+    pub tool_results: Option<Message>,
+    /// Tokens used by this model call.
+    pub usage: Usage,
+    /// Why the model stopped.
+    pub finish_reason: FinishReason,
+}
+
+/// The result of [`Agent::generate`](crate::Agent::generate).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AgentOutput {
+    /// The run record: `completed`, with usage summed over every model call.
+    pub run: Run,
+    /// Messages created by the run, in order: assistant and tool messages (and, for
+    /// `generate_as` retries, the user messages that asked for a correction). The input
+    /// is not included.
+    pub messages: Vec<Message>,
+    /// Every model call, in order.
+    pub steps: Vec<Step>,
+    /// Text of the last assistant message. Empty when it has no text (for example after
+    /// [`StopReason::MaxSteps`]).
+    pub text: String,
+    /// Why the last model call stopped.
+    pub finish_reason: FinishReason,
+    /// Why the tool loop stopped.
+    pub stop: StopReason,
+}
+
+impl AgentOutput {
+    /// Total token usage of the run.
+    pub fn usage(&self) -> Usage {
+        self.run.usage
+    }
+}
+
+/// The result of [`Agent::generate_as`](crate::Agent::generate_as): the parsed value and
+/// the run that produced it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Structured<T> {
+    /// The answer, parsed.
+    pub value: T,
+    /// The run.
+    pub output: AgentOutput,
+}

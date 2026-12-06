@@ -1,0 +1,30 @@
+[package]
+name = "krusta-agent"
+description = "Krusta agent runtime: Agent builder, tool loop, streaming and structured output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "agents", "llm", "tools", "framework"]
+categories = ["asynchronous"]
+
+[dependencies]
+krusta-core.workspace = true
+async-trait.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Only the bounded channel behind `AgentStream`. Not the workspace entry, which also turns
+# on the runtime, macros and timers: the agent never spawns tasks or sleeps.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

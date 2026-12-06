@@ -6,8 +6,9 @@
 //! internal crates, so the internal layout can change without breaking users.
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
-//! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
-//! `redis`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
+//! traits, in-memory backends), the agent runtime (feature `agent`, on by default) and
+//! pluggable backends behind features: `postgres`, `redis`, `cloudflare` and `daytona`.
+//! The HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -21,6 +22,11 @@ pub use krusta_core::{app, connector, event, id, message, page, run, time, tool,
 
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
+
+/// The agent runtime: `Agent`, the tool loop, streaming and structured output. Feature
+/// `agent` (default).
+#[cfg(feature = "agent")]
+pub use krusta_agent as agent;
 
 /// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,
 /// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
@@ -46,6 +52,8 @@ pub use krusta_daytona as daytona;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {
+    #[cfg(feature = "agent")]
+    pub use krusta_agent::{Agent, GenerateOptions};
     pub use krusta_core::connector::{Cache, CacheExt, ModelProvider, Store};
     pub use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId, ToolName};
     pub use krusta_core::message::{ContentPart, Message, Role};

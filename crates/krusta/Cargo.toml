@@ -13,7 +13,9 @@ keywords = ["ai", "agents", "llm", "workflows", "framework"]
 categories = ["api-bindings", "asynchronous", "web-programming"]
 
 [features]
-default = ["memory"]
+default = ["memory", "agent"]
+# The agent runtime: `Agent`, the tool loop, streaming and structured output.
+agent = ["dep:krusta-agent"]
 # In-process backends, for `krusta dev` and tests.
 memory = ["krusta-core/memory"]
 # Model providers over rig-core: Anthropic, OpenAI, Gemini, Ollama, Microsoft Foundry,
@@ -28,6 +30,7 @@ daytona = ["dep:krusta-daytona"]
 
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
+krusta-agent = { workspace = true, optional = true }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
 krusta-model-rig = { workspace = true, optional = true }

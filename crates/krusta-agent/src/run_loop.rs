@@ -1,0 +1,401 @@
+//! The tool loop, shared by `generate`, `generate_as`, `stream` and `AgentRunner::start`.
+//!
+//! [`RunState::run_steps`] is the only implementation of the loop. Callers differ only in
+//! the [`Sink`] they pass: `generate` discards events (and calls `ModelProvider::generate`),
+//! `stream` sends them to a bounded channel (and calls `ModelProvider::stream`).
+
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use futures_util::future::join_all;
+use krusta_core::connector::{ModelEvent, ModelProvider, ModelRequest, ModelResponse};
+use krusta_core::event::RunEvent;
+use krusta_core::id::{RunId, ToolCallId, ToolName};
+use krusta_core::message::{ContentPart, Message, Role};
+use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::tool::{Tool, ToolContext, ToolSpec};
+use krusta_core::{Error, ErrorCode, Result};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::agent::AgentConfig;
+use crate::input::AgentInput;
+use crate::options::GenerateOptions;
+use crate::output::{AgentOutput, Step, StopReason};
+use crate::structured;
+
+/// Where the loop sends its events.
+pub(crate) enum Sink {
+    /// Nowhere: `generate` only needs the final output.
+    Discard,
+    /// A bounded channel read by an [`AgentStream`](crate::AgentStream).
+    Channel(mpsc::Sender<RunEvent>),
+}
+
+impl Sink {
+    /// Sends `event`, waiting while the channel is full (backpressure).
+    pub(crate) async fn emit(&self, event: RunEvent) {
+        if let Self::Channel(tx) = self {
+            // Fails only when the receiver is gone, and then this future is being dropped
+            // with it: nothing left to tell.
+            let _ = tx.send(event).await;
+        }
+    }
+}
+
+/// Structured output requested by `generate_as`.
+struct OutputSchema {
+    schema: Value,
+    /// `true` while the schema is sent as `ModelRequest::output_schema`; `false` after the
+    /// provider answered `unsupported`, when it goes into the instructions instead.
+    native: bool,
+}
+
+/// What the loop decided about one tool call before running it.
+///
+/// Every call goes through [`RunState::check_call`]. Today a call is either allowed or
+/// rejected (unknown tool); tool approval adds `NeedsApproval` and policies add `Deny`
+/// here, without touching the rest of the loop.
+enum CallDecision {
+    /// Run the tool.
+    Allow(Arc<dyn Tool>),
+    /// Do not run it; send this error back to the model as the result.
+    Reject(Error),
+}
+
+/// One tool call taken from an assistant message.
+struct Call {
+    id: ToolCallId,
+    name: ToolName,
+    arguments: Value,
+}
+
+/// Everything one run needs, and what it produced so far.
+pub(crate) struct RunState {
+    config: Arc<AgentConfig>,
+    model: Arc<dyn ModelProvider>,
+    run: Run,
+    system: Option<String>,
+    settings: krusta_core::connector::ModelSettings,
+    tools: Vec<ToolSpec>,
+    max_steps: u32,
+    /// Input followed by every message the run created.
+    conversation: Vec<Message>,
+    input_len: usize,
+    steps: Vec<Step>,
+    output: Option<OutputSchema>,
+}
+
+impl RunState {
+    /// Validates the input and options and prepares a `running` run.
+    pub(crate) fn new(
+        config: Arc<AgentConfig>,
+        run_id: RunId,
+        input: AgentInput,
+        options: GenerateOptions,
+        output_schema: Option<Value>,
+    ) -> Result<Self> {
+        let conversation = input.into_messages();
+        if conversation.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "agent `{}`: the input needs at least one message",
+                config.id
+            )));
+        }
+        let max_steps = options.max_steps.unwrap_or(config.max_steps);
+        if max_steps == 0 {
+            return Err(Error::invalid_input("max_steps must be at least 1"));
+        }
+        let mut run = Run::for_agent(config.id.clone());
+        run.id = run_id;
+        run.thread_id = options.thread_id;
+        run.resource_id = options.resource_id;
+        run.transition(RunStatus::Running)?;
+        Ok(Self {
+            model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
+            system: config.instructions.resolve(&options.context),
+            settings: options.settings.unwrap_or_else(|| config.settings.clone()),
+            tools: config.tools.iter().map(|t| t.spec.clone()).collect(),
+            input_len: conversation.len(),
+            conversation,
+            max_steps,
+            run,
+            steps: Vec::new(),
+            output: output_schema.map(|schema| OutputSchema {
+                schema,
+                native: true,
+            }),
+            config,
+        })
+    }
+
+    /// Usage so far.
+    pub(crate) fn usage(&self) -> Usage {
+        self.run.usage
+    }
+
+    /// Text of the last assistant message, empty if there is none.
+    pub(crate) fn last_text(&self) -> String {
+        self.conversation[self.input_len..]
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .map(Message::text)
+            .unwrap_or_default()
+    }
+
+    /// Appends a message created outside the loop (a structured-output correction).
+    pub(crate) fn push_message(&mut self, message: Message) {
+        self.conversation.push(message);
+    }
+
+    /// Runs the tool loop for at most `max_steps` model calls.
+    pub(crate) async fn run_steps(&mut self, sink: &Sink) -> Result<StopReason> {
+        for _ in 0..self.max_steps {
+            let response = self.call_model(sink).await?;
+            self.run.usage += response.usage;
+            let message = response.message;
+            let calls = tool_calls(&message);
+            sink.emit(RunEvent::Message {
+                message: message.clone(),
+            })
+            .await;
+            self.conversation.push(message.clone());
+            let tool_results = if calls.is_empty() {
+                None
+            } else {
+                let results = self.run_tools(calls, sink).await;
+                sink.emit(RunEvent::Message {
+                    message: results.clone(),
+                })
+                .await;
+                self.conversation.push(results.clone());
+                Some(results)
+            };
+            let finished = tool_results.is_none();
+            self.steps.push(Step {
+                message,
+                tool_results,
+                usage: response.usage,
+                finish_reason: response.finish_reason,
+            });
+            if finished {
+                return Ok(StopReason::Finished);
+            }
+        }
+        Ok(StopReason::MaxSteps)
+    }
+
+    /// Completes the run and builds the output.
+    pub(crate) fn finish(mut self, stop: StopReason) -> Result<AgentOutput> {
+        self.run.transition(RunStatus::Completed)?;
+        let text = self.last_text();
+        let finish_reason = self
+            .steps
+            .last()
+            .map_or(krusta_core::connector::FinishReason::Other, |step| {
+                step.finish_reason
+            });
+        let messages = self.conversation.split_off(self.input_len);
+        Ok(AgentOutput {
+            run: self.run,
+            messages,
+            steps: self.steps,
+            text,
+            finish_reason,
+            stop,
+        })
+    }
+
+    /// One model call. Falls back to schema-in-instructions once when the provider does not
+    /// support `output_schema`.
+    async fn call_model(&mut self, sink: &Sink) -> Result<ModelResponse> {
+        let request = self.request();
+        match self.send(&request, sink).await {
+            Err(err)
+                if err.code() == ErrorCode::Unsupported
+                    && self.output.as_ref().is_some_and(|o| o.native) =>
+            {
+                if let Some(output) = self.output.as_mut() {
+                    output.native = false;
+                }
+                let request = self.request();
+                self.send(&request, sink).await
+            }
+            other => other,
+        }
+    }
+
+    fn request(&self) -> ModelRequest {
+        let (system, output_schema) = match &self.output {
+            None => (self.system.clone(), None),
+            Some(output) if output.native => (self.system.clone(), Some(output.schema.clone())),
+            Some(output) => {
+                let schema = structured::fallback_instructions(&output.schema);
+                let system = match &self.system {
+                    Some(system) => format!("{system}\n\n{schema}"),
+                    None => schema,
+                };
+                (Some(system), None)
+            }
+        };
+        ModelRequest {
+            system,
+            messages: self.conversation.clone(),
+            tools: self.tools.clone(),
+            output_schema,
+            settings: self.settings.clone(),
+        }
+    }
+
+    async fn send(&self, request: &ModelRequest, sink: &Sink) -> Result<ModelResponse> {
+        match sink {
+            Sink::Discard => self.model.generate(request).await,
+            Sink::Channel(_) => self.stream_model(request, sink).await,
+        }
+    }
+
+    /// Streams one model answer, forwarding deltas and tool calls, and rebuilds the
+    /// complete assistant message.
+    async fn stream_model(&self, request: &ModelRequest, sink: &Sink) -> Result<ModelResponse> {
+        let mut events = self.model.stream(request).await?;
+        let mut parts: Vec<ContentPart> = Vec::new();
+        while let Some(event) = events.next().await {
+            match event? {
+                ModelEvent::TextDelta { text } => {
+                    sink.emit(RunEvent::TextDelta { text: text.clone() }).await;
+                    match parts.last_mut() {
+                        Some(ContentPart::Text { text: last }) => last.push_str(&text),
+                        _ => parts.push(ContentPart::Text { text }),
+                    }
+                }
+                ModelEvent::ReasoningDelta { text } => {
+                    sink.emit(RunEvent::ReasoningDelta { text: text.clone() })
+                        .await;
+                    match parts.last_mut() {
+                        Some(ContentPart::Reasoning { text: last }) => last.push_str(&text),
+                        _ => parts.push(ContentPart::Reasoning { text }),
+                    }
+                }
+                ModelEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    sink.emit(RunEvent::ToolCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    })
+                    .await;
+                    parts.push(ContentPart::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    });
+                }
+                ModelEvent::Finish {
+                    finish_reason,
+                    usage,
+                } => {
+                    return Ok(ModelResponse {
+                        message: Message::new(Role::Assistant, parts),
+                        finish_reason,
+                        usage,
+                    });
+                }
+                // Event kinds added later carry nothing this version can use.
+                _ => {}
+            }
+        }
+        Err(Error::new(
+            ErrorCode::Model,
+            "the model stream ended without a finish event",
+        ))
+    }
+
+    /// Runs every call concurrently (no spawn: the futures are polled together) and returns
+    /// one `tool` message with the results in call order.
+    async fn run_tools(&self, calls: Vec<Call>, sink: &Sink) -> Message {
+        let results = join_all(calls.into_iter().map(|call| self.run_tool(call))).await;
+        for part in &results {
+            if let ContentPart::ToolResult {
+                call_id,
+                output,
+                is_error,
+            } = part
+            {
+                sink.emit(RunEvent::ToolResult {
+                    call_id: call_id.clone(),
+                    output: output.clone(),
+                    is_error: *is_error,
+                })
+                .await;
+            }
+        }
+        Message::new(Role::Tool, results)
+    }
+
+    async fn run_tool(&self, call: Call) -> ContentPart {
+        let result = match self.check_call(&call) {
+            CallDecision::Allow(tool) => {
+                let mut ctx = ToolContext::new(self.run.id.clone(), call.id.clone());
+                ctx.thread_id.clone_from(&self.run.thread_id);
+                ctx.resource_id.clone_from(&self.run.resource_id);
+                tool.call(&ctx, call.arguments).await
+            }
+            CallDecision::Reject(err) => Err(err),
+        };
+        let (output, is_error) = match result {
+            Ok(output) => (output, false),
+            Err(err) => (error_output(&err), true),
+        };
+        ContentPart::ToolResult {
+            call_id: call.id,
+            output,
+            is_error,
+        }
+    }
+
+    /// The single place where a call is checked before it runs. See [`CallDecision`].
+    fn check_call(&self, call: &Call) -> CallDecision {
+        let Some(tool) = self.config.tools.iter().find(|t| t.spec.name == call.name) else {
+            let known: Vec<&str> = self.tools.iter().map(|t| t.name.as_str()).collect();
+            return CallDecision::Reject(Error::new(
+                ErrorCode::NotFound,
+                format!(
+                    "unknown tool `{}`; available tools: [{}]",
+                    call.name,
+                    known.join(", ")
+                ),
+            ));
+        };
+        CallDecision::Allow(Arc::clone(&tool.tool))
+    }
+}
+
+/// The tool calls of an assistant message, in order.
+fn tool_calls(message: &Message) -> Vec<Call> {
+    message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => Some(Call {
+                id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the model sees when a call fails: `{"error": {"code", "message"}}`, the same shape
+/// as HTTP error bodies.
+fn error_output(err: &Error) -> Value {
+    json!({"error": {"code": err.code().as_str(), "message": err.message()}})
+}
