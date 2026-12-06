@@ -17,10 +17,11 @@ Most of these rules are enforced by tools (`rustfmt`, the clippy lints in the wo
 - `rustfmt` decides formatting (`rustfmt.toml`: edition 2024, width 100). Do not fight it
   or add `#[rustfmt::skip]` without a comment saying why.
 - Clippy runs with `pedantic` as warnings and a few lints denied (see `[workspace.lints]`).
-  CI treats warnings as errors. Fix the code rather than adding `#[allow(...)]`; when an
-  allow is right, put it on the smallest item and add a comment with the reason, or use
-  `#[expect(lint, reason = "...")]` so it is removed when no longer needed. Use `#[allow]`
-  only in macro output, where the lint may or may not fire.
+  CI treats warnings as errors. Fix the code rather than silencing a lint. When an
+  exception is right, put it on the smallest item as `#[expect(lint, reason = "...")]`:
+  it warns once the exception is no longer needed. Use `#[allow(lint, reason = "...")]`
+  only where the lint fires under some features, cfgs or targets but not others (there
+  `expect` would fail), and in macro output.
 - `unsafe` is forbidden in the workspace.
 - Complexity lints (`cognitive_complexity`, `too_many_lines`) are guidance. Split a function
   because it is hard to read, not to silence a number.
@@ -77,19 +78,29 @@ Prefer an enum with data over a struct with optional fields that must be set tog
   | Data read back from storage or a remote API does not parse | `backend` |
   | A database, network or remote service fails | `backend` |
   | Address already in use, duplicate id | `conflict` |
-  | A tool or command we run fails in a way the user did not cause | `internal` or `tool` |
+  | A call to a service or child process runs out of time | `timeout` |
+  | A model provider fails or returns something unusable | `model` |
+  | A tool fails while running (including a command it starts) | `tool` |
+  | A sandbox backend's command or API fails | `backend` |
+  | A bug in Krusta (a state we thought impossible) | `internal` |
 
-- Never format an error into text. The source is how reporters show the chain, and
-  formatting it loses the original type:
+  `?` on a `serde_json::Error` converts it to `invalid_input`, which is right for a request
+  body and wrong for data read back from storage: map stored data with `Error::backend`
+  explicitly.
+
+- Always attach the cause. Only the message reaches HTTP clients (`ErrorBody`), so it
+  may include the cause's text, but the source must be the error itself, never a string
+  made from it: reporters walk the source chain, and a formatted string loses the original
+  type.
 
   ```rust
-  // No: the real error is gone, and the message is printed twice.
+  // No: the source is a string; the serde_json::Error is gone.
   .map_err(|e| Error::backend(format!("decode thread: {e}")))?;
 
-  // Yes
+  // Yes: message and source both come from the error.
   .map_err(Error::backend)?;
-  // Yes, with context
-  .map_err(|e| Error::new(ErrorCode::Backend, "decode thread").with_source(e))?;
+  // Yes, with context in the message and the real error as the source.
+  .map_err(|e| Error::new(ErrorCode::Backend, format!("decode thread: {e}")).with_source(e))?;
   ```
 - Propagate with `?`. Map foreign errors once, at the boundary
   (`.map_err(Error::backend)?`), not in every caller.
@@ -159,9 +170,9 @@ variants when the default is computed, so it is only computed when needed.
 
 ## Traits and generics
 
-- Implement the standard traits users expect: `Debug` on every public type (write it by
-  hand with `finish_non_exhaustive()` when a field cannot or should not be printed, such as
-  a secret or a lock), plus `Clone`,
+- Implement the standard traits users expect: `Debug` on every public type (by hand with
+  `finish_non_exhaustive()` when a field cannot or should not be printed, such as a secret
+  or a lock), plus `Clone`,
   `PartialEq`, `Eq`, `Hash`, `Default`, `Display` where they make sense. Conversions are
   `From`/`TryFrom`, never ad-hoc `to_x` functions for the same job.
 - Accept `impl Trait` in argument position for simple generic inputs; use named generics
@@ -184,27 +195,34 @@ variants when the default is computed, so it is only computed when needed.
 - Tokio is the runtime. Public futures and types are `Send + Sync`.
 - No blocking I/O or long CPU work inside `async fn`: use `tokio::task::spawn_blocking`.
   Watch for the hidden cases: `std::fs` in a handler, crates that read files lazily in
-  debug builds (`rust-embed` without `debug-embed`), heavy work while holding a
-  `std::sync::Mutex`, and a `Drop` that does I/O (closing a database) on a runtime thread.
-  Never hold a `std::sync` lock across an `.await`.
+  debug builds (`rust-embed` without `debug-embed`), and a `Drop` that does I/O (closing a
+  database) on a runtime thread. Keep the work done while holding a `std::sync::Mutex`
+  short, and never hold a `std::sync` lock across an `.await`.
 - Streams at trait boundaries are `BoxStream<'static, Result<T>>`, or a stream of events
   that carry their own errors (like `RunEvent`).
 - Make cancellation safe: a future can be dropped at any `.await` (a timeout, a cancelled
   run, a closed connection). It must not leave state half-written or resources behind. Do
   the fallible work first, then commit the state change. When cleanup must run (deleting a
   remote session, killing a child process), move the work into `tokio::spawn` and await
-  the handle, or use a guard whose `Drop` does the cleanup, and add a test that drops the
-  future mid-flight.
+  the handle (dropping a `JoinHandle` does not cancel the task, so the cleanup still
+  runs), use a guard whose `Drop` spawns the cleanup (a `Drop` must not do the I/O
+  itself), or `kill_on_drop(true)` for child processes. Add a test that drops the future
+  mid-flight.
 - A cleanup error never hides the main error: return the operation's error first.
-- Keep the `JoinHandle` of every task you spawn and abort it when its owner returns.
+- Background tasks that serve their owner (a shutdown-signal listener, a keep-alive) are
+  aborted when the owner returns; keep their `JoinHandle` for that. Cleanup tasks are
+  the exception: they must run to the end.
 
 ## Calls that leave the process
 
 Every call to a network service, database or child process can hang or return too much.
 
-- HTTP clients set `timeout` and `connect_timeout`; connection pools set wait and create
-  timeouts. Document the defaults on the builder and let users change them.
+- HTTP clients set `connect_timeout` and a request `timeout`; connection pools set wait
+  and create timeouts. Document the defaults on the builder and let users change them.
 - Read response bodies with a size cap, never into an unbounded buffer.
+- Streams are the exception to total limits: a request `timeout` in `reqwest` covers the
+  whole body and would cut a long SSE run. Use an idle or read timeout and cap each event
+  instead.
 - Share one client or pool per backend instead of building a new one per call.
 - Validate values before they go into URLs, host names or queries; encode path segments.
 - Do the whole read-check-write sequence atomically (one SQL transaction, one Lua script)
@@ -239,9 +257,9 @@ Follow the [Rust naming conventions](https://rust-lang.github.io/api-guidelines/
 
 ## Documentation
 
-- When the code deliberately differs from its RFC or from a trait's contract rustdoc,
-  update the RFC or the rustdoc in the same pull request.
-
+- When the code deliberately differs from a trait's contract rustdoc or a `Proposed` RFC,
+  update it in the same pull request. An `Accepted` RFC changes first, in its own pull
+  request (AGENTS.md rule 1).
 - Every public item has a doc comment (`missing_docs`). The first line is one sentence that
   says what the item is or does; details follow after a blank line.
 - Document panics (there should be none), errors that callers can act on, and invariants.
@@ -251,14 +269,21 @@ Follow the [Rust naming conventions](https://rust-lang.github.io/api-guidelines/
 
 ## Tests
 
-- Public types and the futures returned by public `async fn`s have a compile-time
-  `Send + Sync` assertion, so a refactor cannot lose it silently:
+- Public types have a compile-time `Send + Sync` assertion, and the futures returned by
+  public `async fn`s a `Send` one (futures from `#[async_trait]` are boxed `Send` but not
+  `Sync`), so a refactor cannot lose them silently:
 
   ```rust
   const _: () = {
       const fn assert_send_sync<T: Send + Sync>() {}
       assert_send_sync::<Agent>();
   };
+
+  #[expect(dead_code, reason = "compile-time check only")]
+  fn generate_is_send(agent: &Agent) {
+      fn assert_send<T: Send>(_: &T) {}
+      assert_send(&agent.generate("hi", GenerateOptions::default()));
+  }
   ```
 - Unit tests live next to the code in `#[cfg(test)] mod tests`; integration tests in the
   crate's `tests/` directory.
