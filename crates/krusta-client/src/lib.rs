@@ -86,8 +86,8 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// streams), including error bodies: 16 MiB.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default limit for the size of one event of an event stream: 1 MiB. An event stream has
-/// no total size limit.
+/// Default limit for the size of one event of an event stream: about 1 MiB (the count
+/// includes field names and newlines). An event stream has no total size limit.
 pub const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 /// How a [`RunStream`] reconnects after its connection drops.
@@ -336,9 +336,20 @@ impl Client {
 
     /// Replaces the limit for the size of one event of an event stream (default
     /// [`DEFAULT_MAX_EVENT_BYTES`]). A larger event ends the [`RunStream`] with a
-    /// `backend` error, without reconnecting.
+    /// `backend` error, without reconnecting; the events before it are still yielded.
+    ///
+    /// The limit is approximate: it counts the event's data together with its field names
+    /// (`data:`) and the newlines between its lines, so the largest data it lets through
+    /// is a few bytes smaller.
     ///
     /// Fails with `invalid_input` when `bytes` is zero.
+    ///
+    /// ```
+    /// let client = krusta_client::Client::new("http://localhost:4111")?
+    ///     .with_max_event_bytes(64 * 1024)?;
+    /// assert!(client.with_max_event_bytes(0).is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
     pub fn with_max_event_bytes(mut self, bytes: usize) -> Result<Self> {
         self.max_event_bytes = non_zero_size(bytes, "max event bytes")?;
         Ok(self)

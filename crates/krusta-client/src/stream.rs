@@ -66,20 +66,38 @@ enum BodyError {
     Invalid(Error),
 }
 
+/// Where [`body`] is: still reading, or about to end with an oversized event's error once
+/// the events completed before it were yielded.
+enum BodyState {
+    Reading(Response, SseParser),
+    Invalid(Error),
+}
+
 /// Reads `response` and parses it as it arrives. Each response gets a fresh parser, so a
 /// reconnection never continues a half-read event of the previous one. A read that waits
 /// longer than the client's stream idle limit ends the body with a `timeout` error; an
-/// event over its event size limit ends it with a `backend` one.
+/// event over its event size limit ends it with a `backend` one, after the events that
+/// came before it.
 fn body(response: Response, client: &Client) -> Body {
     let idle = client.stream_idle_timeout();
-    let state = Some((response, SseParser::new(client.max_event_bytes())));
+    let state = Some(BodyState::Reading(
+        response,
+        SseParser::new(client.max_event_bytes()),
+    ));
     futures_util::stream::unfold(state, move |state| async move {
-        let (mut response, mut parser) = state?;
+        let (mut response, mut parser) = match state? {
+            BodyState::Reading(response, parser) => (response, parser),
+            BodyState::Invalid(err) => return Some((Err(BodyError::Invalid(err)), None)),
+        };
         match tokio::time::timeout(idle, response.chunk()).await {
-            Ok(Ok(Some(bytes))) => match parser.feed(&bytes) {
-                Ok(frames) => Some((Ok(frames), Some((response, parser)))),
-                Err(err) => Some((Err(BodyError::Invalid(err)), None)),
-            },
+            Ok(Ok(Some(bytes))) => {
+                let (frames, err) = parser.feed(&bytes);
+                let next = match err {
+                    None => BodyState::Reading(response, parser),
+                    Some(err) => BodyState::Invalid(err),
+                };
+                Some((Ok(frames), Some(next)))
+            }
             Ok(Ok(None)) => None,
             Ok(Err(err)) => Some((Err(BodyError::Lost(network_error(err))), None)),
             Err(elapsed) => Some((

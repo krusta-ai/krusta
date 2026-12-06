@@ -152,3 +152,30 @@ async fn a_complete_event_under_the_limit_reads() {
         .unwrap();
     assert_eq!(first.seq, 0);
 }
+
+#[tokio::test]
+async fn events_before_an_oversized_one_are_still_yielded() {
+    // A valid event, then an oversized one, sent as one chunk.
+    let (client, calls) = events_server(
+        "data: {\"run_id\": \"run_1\", \"seq\": 0, \"type\": \"run_started\"}\n\n\
+         data: {\"run_id\": \"run_1\", \"seq\": 1, \"type\": \"run_started\"",
+        4 * LIMIT,
+    )
+    .await;
+    let run = RunId::try_from("run_1").unwrap();
+    let mut stream = client.stream_run_events(&run, None).await.unwrap();
+    let first = tokio::time::timeout(GUARD, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.seq, 0);
+    let err = tokio::time::timeout(GUARD, stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(stream.next().await.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no reconnection");
+}
