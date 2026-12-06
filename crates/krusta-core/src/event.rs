@@ -52,6 +52,12 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
+    /// One model call finished and used these tokens. Sent once per call, so the sum of
+    /// every `usage` event is the run's usage so far (a cancelled run keeps it).
+    Usage {
+        /// Tokens of this one model call, not a running total.
+        usage: Usage,
+    },
     /// A message is complete: an assistant turn, or the results of its tool calls.
     ///
     /// Sent after the deltas and tool events that built it, so clients that only want
@@ -130,6 +136,22 @@ mod tests {
         assert_eq!(value["message"]["role"], "assistant");
         let back: RunEvent = serde_json::from_value(value).unwrap();
         assert_eq!(back, RunEvent::Message { message });
+    }
+
+    #[test]
+    fn usage_event_wire_format() {
+        let event = RunEvent::Usage {
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+            },
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            json!({"type": "usage", "usage": {"input_tokens": 3, "output_tokens": 2}})
+        );
+        assert_eq!(serde_json::from_value::<RunEvent>(value).unwrap(), event);
     }
 
     #[test]
