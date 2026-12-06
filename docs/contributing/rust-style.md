@@ -19,7 +19,8 @@ Most of these rules are enforced by tools (`rustfmt`, the clippy lints in the wo
 - Clippy runs with `pedantic` as warnings and a few lints denied (see `[workspace.lints]`).
   CI treats warnings as errors. Fix the code rather than adding `#[allow(...)]`; when an
   allow is right, put it on the smallest item and add a comment with the reason, or use
-  `#[expect(lint, reason = "...")]` so it is removed when no longer needed.
+  `#[expect(lint, reason = "...")]` so it is removed when no longer needed. Use `#[allow]`
+  only in macro output, where the lint may or may not fire.
 - `unsafe` is forbidden in the workspace.
 - Complexity lints (`cognitive_complexity`, `too_many_lines`) are guidance. Split a function
   because it is hard to read, not to silence a number.
@@ -68,6 +69,28 @@ Prefer an enum with data over a struct with optional fields that must be set tog
 - Return `krusta_core::Result<T>` from fallible functions. Build errors with the
   constructors: `Error::invalid_input`, `Error::not_found`, `Error::conflict`,
   `Error::backend`, `Error::unsupported`. Keep the cause with `.with_source(err)`.
+- Pick the code by who is at fault, because callers and HTTP clients branch on it:
+
+  | Situation | Code |
+  |---|---|
+  | The caller's input is invalid (arguments, request body, config) | `invalid_input` |
+  | Data read back from storage or a remote API does not parse | `backend` |
+  | A database, network or remote service fails | `backend` |
+  | Address already in use, duplicate id | `conflict` |
+  | A tool or command we run fails in a way the user did not cause | `internal` or `tool` |
+
+- Never format an error into text. The source is how reporters show the chain, and
+  formatting it loses the original type:
+
+  ```rust
+  // No: the real error is gone, and the message is printed twice.
+  .map_err(|e| Error::backend(format!("decode thread: {e}")))?;
+
+  // Yes
+  .map_err(Error::backend)?;
+  // Yes, with context
+  .map_err(|e| Error::new(ErrorCode::Backend, "decode thread").with_source(e))?;
+  ```
 - Propagate with `?`. Map foreign errors once, at the boundary
   (`.map_err(Error::backend)?`), not in every caller.
 - No `unwrap`, `expect`, `panic!`, `todo!` or `unimplemented!` outside tests. If a value
@@ -88,8 +111,17 @@ pub async fn load(store: &dyn Store, id: &ThreadId) -> Result<Thread> {
 
 ## Validate early, return early
 
-Check inputs at the top and return with `?` before changing any state. Prefer
-`let ... else` and early returns to nested `if`/`match`.
+Check inputs at the top and return with `?` before changing any state (including side
+effects such as rate limiting or pruning). Prefer `let ... else` and early returns to
+nested `if`/`match`.
+
+Normalize and validate a value once, in one place: its newtype's `TryFrom`, or the
+builder's `build()`. Store the normalized value, so every later comparison sees the same
+thing (trimming a token for the emptiness check but hashing the untrimmed value is a bug).
+Never "fix" invalid settings silently: a zero where zero makes no sense is an
+`invalid_input` error from `build()`, not a quiet clamp to 1. When a validator already
+exists (`ToolName`, `AgentId`, a shared file reader in `krusta-core`), call it; do not
+write a second copy that drifts.
 
 ```rust
 let Some(tool) = self.tools.get(&call.name) else {
@@ -127,7 +159,9 @@ variants when the default is computed, so it is only computed when needed.
 
 ## Traits and generics
 
-- Implement the standard traits users expect: `Debug` on every public type, plus `Clone`,
+- Implement the standard traits users expect: `Debug` on every public type (write it by
+  hand with `finish_non_exhaustive()` when a field cannot or should not be printed, such as
+  a secret or a lock), plus `Clone`,
   `PartialEq`, `Eq`, `Hash`, `Default`, `Display` where they make sense. Conversions are
   `From`/`TryFrom`, never ad-hoc `to_x` functions for the same job.
 - Accept `impl Trait` in argument position for simple generic inputs; use named generics
@@ -149,10 +183,38 @@ variants when the default is computed, so it is only computed when needed.
 
 - Tokio is the runtime. Public futures and types are `Send + Sync`.
 - No blocking I/O or long CPU work inside `async fn`: use `tokio::task::spawn_blocking`.
+  Watch for the hidden cases: `std::fs` in a handler, crates that read files lazily in
+  debug builds (`rust-embed` without `debug-embed`), heavy work while holding a
+  `std::sync::Mutex`, and a `Drop` that does I/O (closing a database) on a runtime thread.
+  Never hold a `std::sync` lock across an `.await`.
 - Streams at trait boundaries are `BoxStream<'static, Result<T>>`, or a stream of events
   that carry their own errors (like `RunEvent`).
-- Make cancellation safe: a dropped future must not leave state half-written. Do the
-  fallible work first, then commit the state change.
+- Make cancellation safe: a future can be dropped at any `.await` (a timeout, a cancelled
+  run, a closed connection). It must not leave state half-written or resources behind. Do
+  the fallible work first, then commit the state change. When cleanup must run (deleting a
+  remote session, killing a child process), move the work into `tokio::spawn` and await
+  the handle, or use a guard whose `Drop` does the cleanup, and add a test that drops the
+  future mid-flight.
+- A cleanup error never hides the main error: return the operation's error first.
+- Keep the `JoinHandle` of every task you spawn and abort it when its owner returns.
+
+## Calls that leave the process
+
+Every call to a network service, database or child process can hang or return too much.
+
+- HTTP clients set `timeout` and `connect_timeout`; connection pools set wait and create
+  timeouts. Document the defaults on the builder and let users change them.
+- Read response bodies with a size cap, never into an unbounded buffer.
+- Share one client or pool per backend instead of building a new one per call.
+- Validate values before they go into URLs, host names or queries; encode path segments.
+- Do the whole read-check-write sequence atomically (one SQL transaction, one Lua script)
+  when another caller could change the data in between.
+
+## Sharing code between backends
+
+Backends never depend on each other, so logic that several of them need (cursor encoding,
+paging, decoding stored ids, file-size limits) lives in `krusta-core` and is called from
+each backend. A helper copied into a second crate is a bug waiting to drift.
 
 ## Naming
 
@@ -177,6 +239,9 @@ Follow the [Rust naming conventions](https://rust-lang.github.io/api-guidelines/
 
 ## Documentation
 
+- When the code deliberately differs from its RFC or from a trait's contract rustdoc,
+  update the RFC or the rustdoc in the same pull request.
+
 - Every public item has a doc comment (`missing_docs`). The first line is one sentence that
   says what the item is or does; details follow after a blank line.
 - Document panics (there should be none), errors that callers can act on, and invariants.
@@ -186,6 +251,15 @@ Follow the [Rust naming conventions](https://rust-lang.github.io/api-guidelines/
 
 ## Tests
 
+- Public types and the futures returned by public `async fn`s have a compile-time
+  `Send + Sync` assertion, so a refactor cannot lose it silently:
+
+  ```rust
+  const _: () = {
+      const fn assert_send_sync<T: Send + Sync>() {}
+      assert_send_sync::<Agent>();
+  };
+  ```
 - Unit tests live next to the code in `#[cfg(test)] mod tests`; integration tests in the
   crate's `tests/` directory.
 - Every bug fix comes with a test that fails before the fix.

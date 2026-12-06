@@ -42,7 +42,9 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     or `panic!` outside tests.
 11. Storage reads return `Result<Option<T>>`; absence is not an error.
 12. Public types are `Send + Sync`; async traits meant for `dyn` use `#[async_trait]`.
-13. No blocking I/O inside `async fn`; use `tokio::task::spawn_blocking`.
+13. No blocking I/O inside `async fn`; use `tokio::task::spawn_blocking`. That includes
+    `std::fs`, embedded-file reads, heavy work under a `std::sync::Mutex`, and a `Drop`
+    that does I/O (closing a database) on a runtime thread.
 14. Prefer iterators (`filter`, `map`, `collect`) when they make code shorter and clearer.
     They are zero-cost in Rust.
 15. Validate early and return early with `?`. No state changes on invalid input.
@@ -81,6 +83,28 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     `.github/labels.json`; never create one ad hoc.
 29. Issues stand on their own: title `<crate or area>: <summary>`, body with Problem,
     Location and Suggested fix. Security problems go through `SECURITY.md`, not issues.
+
+### Robustness (details: docs/contributing/rust-style.md)
+30. Every call that leaves the process has a timeout and a size limit: HTTP clients set
+    `timeout` and `connect_timeout`, pools set wait and create timeouts, response bodies
+    are read with a cap. Document the defaults on the builder.
+31. Pick the `ErrorCode` by who is at fault: `invalid_input` only for the caller's input;
+    data read back from storage or a remote API that fails to parse is `backend`; our own
+    bugs are `internal`. Keep the cause with `Error::backend(err)` or `.with_source(err)`;
+    never `format!` an error into a message or a source.
+32. Normalize and validate a value once, in one place (its newtype or the builder), and
+    keep the normalized value. Never clamp or correct invalid settings silently: `build()`
+    returns `invalid_input`. Reuse existing validators (`ToolName`, ...) instead of copying.
+33. Code is cancel-safe: if dropping the future would skip cleanup (remote sessions,
+    child processes, temporary files), run the work in a spawned task or a `Drop` guard,
+    and test dropping it mid-flight. A cleanup error never hides the main error.
+34. Logic that several backends need (cursors, paging, decoding stored ids) lives in
+    `krusta-core`, never copied between crates.
+35. Every public type implements `Debug`; lint exceptions use
+    `#[expect(lint, reason = "...")]`, not `#[allow]`; public types and the futures of
+    public `async fn`s get compile-time `Send + Sync` assertions.
+36. When code deliberately differs from its RFC or trait rustdoc, update the RFC or the
+    rustdoc in the same PR.
 
 ## Layout
 
