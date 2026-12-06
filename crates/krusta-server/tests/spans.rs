@@ -7,20 +7,25 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::ThreadId;
+
 use std::time::Duration;
 
 use futures_util::stream::{BoxStream, StreamExt};
+use krusta_core::Result;
 use krusta_core::api::{CreateRunRequest, InputMessage};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId};
+use krusta_core::id::{ResourceId, ThreadId};
 use krusta_core::memory::MemoryStore;
+use krusta_core::message::Message;
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::Run;
 use krusta_core::run::{RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
-use krusta_core::{Error, Result};
 use krusta_server::{RunManager, Server};
 use serde_json::Value;
 use tracing::field::{Field, Visit};
@@ -30,11 +35,14 @@ use tracing_core::span::Current;
 
 /// A minimal subscriber that tracks the span each thread is in (enough for
 /// `Span::current()`) and notes, for each event, its `step` field and that span.
+///
+/// It is set with `set_default`, which covers one thread: the tests keep
+/// `#[tokio::test]`'s current-thread runtime, so spawned tasks see it too.
 #[derive(Default)]
 struct Spans {
     next: AtomicU64,
     metadata: Mutex<HashMap<u64, &'static Metadata<'static>>>,
-    entered: Mutex<HashMap<ThreadId, Vec<Id>>>,
+    entered: Mutex<HashMap<std::thread::ThreadId, Vec<Id>>>,
     seen: Mutex<Vec<(String, Option<Id>)>>,
 }
 
@@ -62,8 +70,22 @@ impl Spans {
             .and_then(|stack| stack.last().cloned())
     }
 
-    fn seen(&self) -> Vec<(String, Option<Id>)> {
-        self.seen.lock().unwrap().clone()
+    /// Waits (up to a second) for an event with this `step` and returns its span.
+    async fn span_of(&self, step: &str) -> Option<Id> {
+        for _ in 0..100 {
+            let found = self
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(seen, _)| seen == step)
+                .map(|(_, span)| span.clone());
+            if let Some(span) = found {
+                return span;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no `{step}` event: {:?}", self.seen.lock().unwrap());
     }
 }
 
@@ -121,9 +143,28 @@ impl Subscriber for Recorder {
     }
 }
 
+/// What a [`SpanAgent`]'s run does after logging `stream`.
+#[derive(Clone, Copy)]
+enum Script {
+    Finishes,
+    /// Suspends; resuming it logs `resume` and `resumed`, then finishes.
+    Suspends,
+    /// Never ends.
+    Hangs,
+}
+
 /// An agent that logs an event when it starts and when its stream is polled.
 struct SpanAgent {
     id: AgentId,
+    script: Script,
+}
+
+fn finished() -> RunEvent {
+    RunEvent::RunFinished {
+        status: RunStatus::Completed,
+        usage: Usage::default(),
+        error: None,
+    }
 }
 
 #[async_trait::async_trait]
@@ -142,15 +183,22 @@ impl AgentRunner for SpanAgent {
 
     async fn start(&self, _input: RunInput) -> Result<BoxStream<'static, RunEvent>> {
         tracing::info!(step = "start");
-        Ok(futures_util::stream::once(async move {
+        let script = self.script;
+        let first = futures_util::stream::once(async move {
             tracing::info!(step = "stream");
-            RunEvent::RunFinished {
-                status: RunStatus::Completed,
-                usage: Usage::default(),
-                error: None,
+            match script {
+                Script::Finishes => finished(),
+                Script::Suspends => RunEvent::Suspended {
+                    reason: "approval".into(),
+                    payload: Value::Null,
+                },
+                Script::Hangs => RunEvent::RunStarted,
             }
+        });
+        Ok(match script {
+            Script::Hangs => first.chain(futures_util::stream::pending()).boxed(),
+            Script::Finishes | Script::Suspends => first.boxed(),
         })
-        .boxed())
     }
 
     async fn resume(
@@ -159,21 +207,121 @@ impl AgentRunner for SpanAgent {
         _payload: Value,
         _context: RequestContext,
     ) -> Result<BoxStream<'static, RunEvent>> {
-        Err(Error::unsupported("no resume"))
+        tracing::info!(step = "resume");
+        Ok(futures_util::stream::once(async {
+            tracing::info!(step = "resumed");
+            finished()
+        })
+        .boxed())
     }
 }
 
-fn setup() -> (Arc<Spans>, Server, Arc<RunManager>, Arc<dyn AgentRunner>) {
+/// A memory store that logs some writes once `logging` is on, and can hang `put_run`.
+#[derive(Default)]
+struct LoggingStore {
+    inner: MemoryStore,
+    logging: AtomicBool,
+    hang_put_run: AtomicBool,
+}
+
+impl LoggingStore {
+    fn log(&self, step: &str) {
+        if self.logging.load(Ordering::SeqCst) {
+            tracing::info!(step);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ThreadStore for LoggingStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        self.inner.create_thread(thread).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        self.inner.list_threads(resource, page).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(id).await
+    }
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        self.inner.append_messages(thread, messages).await
+    }
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        self.inner.list_messages(thread, page).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RunStore for LoggingStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        if self.hang_put_run.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.log("put_run");
+        self.inner.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(id).await
+    }
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(checkpoint).await
+    }
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(run).await
+    }
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        self.log("transition_run");
+        self.inner.transition_run(id, from, to).await
+    }
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        self.inner.put_queued_run(id, queued).await
+    }
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        self.inner.get_queued_run(id).await
+    }
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        self.log("delete_queued_run");
+        self.inner.delete_queued_run(id).await
+    }
+}
+
+struct Setup {
+    spans: Arc<Spans>,
+    store: Arc<LoggingStore>,
+    _server: Server,
+    runs: Arc<RunManager>,
+    agent: Arc<dyn AgentRunner>,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+fn setup(script: Script) -> Setup {
     let spans = Arc::new(Spans::default());
+    let subscriber = tracing::subscriber::set_default(Recorder(Arc::clone(&spans)));
+    let store = Arc::new(LoggingStore::default());
     let server = Server::builder()
-        .store(Arc::new(MemoryStore::new()))
+        .store(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>)
         .build()
         .unwrap();
     let runs = Arc::clone(server.state().runs());
     let agent = Arc::new(SpanAgent {
         id: AgentId::try_from("hello").unwrap(),
+        script,
     }) as Arc<dyn AgentRunner>;
-    (spans, server, runs, agent)
+    Setup {
+        spans,
+        store,
+        _server: server,
+        runs,
+        agent,
+        _subscriber: subscriber,
+    }
 }
 
 fn request() -> CreateRunRequest {
@@ -184,57 +332,162 @@ fn request() -> CreateRunRequest {
     }
 }
 
-/// Waits (up to a second) until the agent logged both its start and its stream.
-async fn both_seen(spans: &Spans) -> Vec<(String, Option<Id>)> {
-    for _ in 0..100 {
-        let seen = spans.seen();
-        if seen.len() == 2 {
-            return seen;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the agent did not start and stream: {:?}", spans.seen());
+fn caller() -> RequestContext {
+    RequestContext::for_user("ana")
 }
 
-fn in_span(span: &tracing::Span) -> Vec<(String, Option<Id>)> {
+/// The span's id, which exists since the test subscriber enables every span.
+fn id_of(span: &tracing::Span) -> Option<Id> {
     let id = span.id();
     assert!(id.is_some(), "the span is enabled");
-    vec![("start".to_owned(), id.clone()), ("stream".to_owned(), id)]
+    id
 }
 
-/// A run started over HTTP starts and streams inside the request's span.
+/// A run started by a request handler (`RunManager::start`) starts and streams inside the
+/// request's span.
 #[tokio::test]
 async fn a_started_run_works_inside_the_request_span() {
-    let (spans, _server, runs, agent) = setup();
-    let _guard = tracing::subscriber::set_default(Recorder(Arc::clone(&spans)));
+    let t = setup(Script::Finishes);
     let request_span = tracing::info_span!("request");
 
-    runs.start(agent, request(), RequestContext::for_user("ana"))
+    t.runs
+        .start(Arc::clone(&t.agent), request(), caller())
         .instrument(request_span.clone())
         .await
         .unwrap();
 
-    assert_eq!(both_seen(&spans).await, in_span(&request_span));
+    assert_eq!(t.spans.span_of("start").await, id_of(&request_span));
+    assert_eq!(t.spans.span_of("stream").await, id_of(&request_span));
 }
 
 /// A stored run started by a queue job starts and streams inside the job's span.
 #[tokio::test]
 async fn a_stored_run_works_inside_the_job_span() {
-    let (spans, _server, runs, agent) = setup();
-    let _guard = tracing::subscriber::set_default(Recorder(Arc::clone(&spans)));
-    let id = runs
-        .store_pending(&agent, request(), RequestContext::for_user("ana"))
+    let t = setup(Script::Finishes);
+    let id = t
+        .runs
+        .store_pending(&t.agent, request(), caller())
         .await
         .unwrap();
     let job_span = tracing::info_span!("job");
 
-    let guard = runs
-        .start_stored(Arc::clone(&agent), &id)
+    let guard = t
+        .runs
+        .start_stored(Arc::clone(&t.agent), &id)
         .instrument(job_span.clone())
         .await
         .unwrap()
         .expect("the run is pending");
     guard.wait().await.unwrap();
 
-    assert_eq!(both_seen(&spans).await, in_span(&job_span));
+    assert_eq!(t.spans.span_of("start").await, id_of(&job_span));
+    assert_eq!(t.spans.span_of("stream").await, id_of(&job_span));
+}
+
+/// A resumed run resumes and streams inside the span of the resume request, not the one
+/// that started it.
+#[tokio::test]
+async fn a_resumed_run_works_inside_the_resume_span() {
+    let t = setup(Script::Suspends);
+    let id = t
+        .runs
+        .start(Arc::clone(&t.agent), request(), caller())
+        .instrument(tracing::info_span!("request"))
+        .await
+        .unwrap();
+    let mut suspended = false;
+    for _ in 0..100 {
+        let run = t.runs.get(&id, &caller()).await.unwrap().unwrap();
+        if run.status() == RunStatus::Suspended {
+            suspended = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(suspended, "the run suspends");
+    let resume_span = tracing::info_span!("resume");
+
+    t.runs
+        .resume(&id, Value::Null, caller())
+        .instrument(resume_span.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(t.spans.span_of("resume").await, id_of(&resume_span));
+    assert_eq!(t.spans.span_of("resumed").await, id_of(&resume_span));
+}
+
+/// Cancelling a stored run writes to the store inside the cancel request's span.
+#[tokio::test]
+async fn a_cancel_works_inside_the_cancel_span() {
+    let t = setup(Script::Finishes);
+    let id = t
+        .runs
+        .store_pending(&t.agent, request(), caller())
+        .await
+        .unwrap();
+    t.store.logging.store(true, Ordering::SeqCst);
+    let cancel_span = tracing::info_span!("cancel");
+
+    t.runs
+        .cancel(&id, &caller())
+        .instrument(cancel_span.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(t.spans.span_of("transition_run").await, id_of(&cancel_span));
+    assert_eq!(
+        t.spans.span_of("delete_queued_run").await,
+        id_of(&cancel_span)
+    );
+}
+
+/// A stored run whose guard is dropped (outside any span) is stored inside the span the
+/// run was started in.
+#[tokio::test]
+async fn a_dropped_guard_cleans_up_inside_the_job_span() {
+    let t = setup(Script::Hangs);
+    let id = t
+        .runs
+        .store_pending(&t.agent, request(), caller())
+        .await
+        .unwrap();
+    let job_span = tracing::info_span!("job");
+    let guard = t
+        .runs
+        .start_stored(Arc::clone(&t.agent), &id)
+        .instrument(job_span.clone())
+        .await
+        .unwrap()
+        .expect("the run is pending");
+    t.spans.span_of("stream").await;
+    t.store.logging.store(true, Ordering::SeqCst);
+
+    drop(guard);
+
+    assert_eq!(t.spans.span_of("put_run").await, id_of(&job_span));
+}
+
+/// A `store_pending` call dropped before the run is stored deletes the record inside the
+/// call's span.
+#[tokio::test]
+async fn a_dropped_store_pending_cleans_up_inside_its_span() {
+    let t = setup(Script::Finishes);
+    t.store.hang_put_run.store(true, Ordering::SeqCst);
+    t.store.logging.store(true, Ordering::SeqCst);
+    let pending_span = tracing::info_span!("store_pending");
+
+    let stored = tokio::time::timeout(
+        Duration::from_millis(50),
+        t.runs
+            .store_pending(&t.agent, request(), caller())
+            .instrument(pending_span.clone()),
+    )
+    .await;
+    assert!(stored.is_err(), "the store hangs");
+
+    assert_eq!(
+        t.spans.span_of("delete_queued_run").await,
+        id_of(&pending_span)
+    );
 }

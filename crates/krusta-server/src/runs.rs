@@ -528,6 +528,7 @@ impl RunManager {
         let mut record = RecordGuard {
             store: Arc::clone(&self.store),
             run_id: Some(run.id.clone()),
+            span: tracing::Span::current(),
         };
         let stored = async {
             run.resource_id = self
@@ -650,6 +651,7 @@ impl RunManager {
             manager: self,
             entry,
             drive: Some(drive),
+            span: tracing::Span::current(),
         }))
     }
 
@@ -661,7 +663,10 @@ impl RunManager {
     /// Until the abort lands, a drive task being polled on another thread may still append
     /// an event after the `run_finished` one; its own close is skipped, since the segment
     /// is already closed.
-    fn abandon(self: &Arc<Self>, entry: &Arc<Entry>, err: &Error) {
+    ///
+    /// The cleanup runs in `span` (the span the run was started in), since a guard may be
+    /// dropped outside any span, for example by the runtime discarding a task's output.
+    fn abandon(self: &Arc<Self>, entry: &Arc<Entry>, err: &Error, span: &tracing::Span) {
         let max = self.config.max_events_per_run;
         entry.update(|state| {
             if !state.phase.segment_closed() {
@@ -682,7 +687,7 @@ impl RunManager {
                     // cancel from another process): `release` then writes nothing.
                     manager.release(&entry).await;
                 }
-                .in_current_span(),
+                .instrument(span.clone()),
             ),
         );
     }
@@ -1316,6 +1321,8 @@ pub struct StoredRunGuard {
     entry: Arc<Entry>,
     /// The drive task; `None` once `wait` saw it end (the guard is disarmed).
     drive: Option<JoinHandle<()>>,
+    /// The span the run was started in, for the cleanup after a drop.
+    span: tracing::Span,
 }
 
 impl std::fmt::Debug for StoredRunGuard {
@@ -1345,7 +1352,7 @@ impl StoredRunGuard {
                 // The task died (a panic, or the runtime shutting down) before storing the
                 // run: fail it and store it here.
                 let err = Error::internal("the run's task stopped unexpectedly");
-                self.manager.abandon(&self.entry, &err);
+                self.manager.abandon(&self.entry, &err, &self.span);
                 return Err(err);
             }
         }
@@ -1370,7 +1377,7 @@ impl Drop for StoredRunGuard {
             let err = Error::timeout(
                 "the run was stopped before it finished: its worker stopped waiting for it",
             );
-            self.manager.abandon(&self.entry, &err);
+            self.manager.abandon(&self.entry, &err, &self.span);
         }
     }
 }
@@ -1380,6 +1387,8 @@ impl Drop for StoredRunGuard {
 struct RecordGuard {
     store: Arc<dyn Store>,
     run_id: Option<RunId>,
+    /// The span of the `store_pending` call, for the cleanup after a drop.
+    span: tracing::Span,
 }
 
 impl Drop for RecordGuard {
@@ -1399,7 +1408,7 @@ impl Drop for RecordGuard {
                         log_store_error(&run_id, &err, "could not delete the queued run");
                     }
                 }
-                .in_current_span(),
+                .instrument(self.span.clone()),
             ),
         );
     }
@@ -1408,6 +1417,10 @@ impl Drop for RecordGuard {
 /// Spawns `future` inside the caller's current `tracing` span, so the spans and events of a
 /// run's background work nest under the request that started it (an app exporting traces
 /// sees one trace per request, not orphan spans).
+///
+/// A span closes when its last handle drops, so the request's span stays open until the
+/// run's drive task ends: an exporter records its end when the run ends, not when the
+/// response was sent.
 fn spawn_in_span<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
