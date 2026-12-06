@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{BoxStream, Stream};
@@ -18,7 +17,7 @@ use crate::sse::SseParser;
 use crate::{Client, network_error};
 
 /// The `data` of the SSE events of one response, a batch per body chunk.
-type Body = BoxStream<'static, Result<Vec<String>>>;
+type Body = BoxStream<'static, std::result::Result<Vec<String>, BodyError>>;
 type Connecting = BoxFuture<'static, Result<Response>>;
 
 /// The events of one run, as a [`Stream`] of [`EventEnvelope`]s in `seq` order.
@@ -31,6 +30,9 @@ type Connecting = BoxFuture<'static, Result<Response>>;
 /// `GET /v1/runs/{id}/events` with `Last-Event-ID` set to the last `seq` it yielded,
 /// following the client's [`ReconnectPolicy`](crate::ReconnectPolicy). It never yields a
 /// `seq` twice. When reconnecting fails for good, it yields the error and ends.
+///
+/// An event larger than [`Client::with_max_event_bytes`] ends the stream with a `backend`
+/// error, without reconnecting (the server would send the same event again).
 ///
 /// Dropping the stream closes the connection; the run keeps going on the server.
 pub struct RunStream {
@@ -56,25 +58,35 @@ impl std::fmt::Debug for RunStream {
     }
 }
 
+/// Why the body of an event stream ended early.
+enum BodyError {
+    /// The connection dropped or went silent: reconnecting may help.
+    Lost(Error),
+    /// The server sent an event over the size limit: reconnecting would read it again.
+    Invalid(Error),
+}
+
 /// Reads `response` and parses it as it arrives. Each response gets a fresh parser, so a
 /// reconnection never continues a half-read event of the previous one. A read that waits
-/// longer than `idle` ends the body with a `timeout` error.
-fn body(response: Response, idle: Duration) -> Body {
-    let state = Some((response, SseParser::new()));
+/// longer than the client's stream idle limit ends the body with a `timeout` error; an
+/// event over its event size limit ends it with a `backend` one.
+fn body(response: Response, client: &Client) -> Body {
+    let idle = client.stream_idle_timeout();
+    let state = Some((response, SseParser::new(client.max_event_bytes())));
     futures_util::stream::unfold(state, move |state| async move {
         let (mut response, mut parser) = state?;
         match tokio::time::timeout(idle, response.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                let frames = parser.feed(&bytes);
-                Some((Ok(frames), Some((response, parser))))
-            }
+            Ok(Ok(Some(bytes))) => match parser.feed(&bytes) {
+                Ok(frames) => Some((Ok(frames), Some((response, parser)))),
+                Err(err) => Some((Err(BodyError::Invalid(err)), None)),
+            },
             Ok(Ok(None)) => None,
-            Ok(Err(err)) => Some((Err(network_error(err)), None)),
+            Ok(Err(err)) => Some((Err(BodyError::Lost(network_error(err))), None)),
             Err(elapsed) => Some((
-                Err(
+                Err(BodyError::Lost(
                     Error::timeout(format!("the event stream sent nothing for {idle:?}"))
                         .with_source(elapsed),
-                ),
+                )),
                 None,
             )),
         }
@@ -89,7 +101,7 @@ impl RunStream {
         after: Option<u64>,
         response: Response,
     ) -> Self {
-        let body = body(response, client.stream_idle_timeout());
+        let body = body(response, &client);
         Self {
             client,
             run_id,
@@ -196,8 +208,7 @@ impl Stream for RunStream {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(response)) => {
                         this.connecting = None;
-                        let idle = this.client.stream_idle_timeout();
-                        this.body = Some(Mutex::new(body(response, idle)));
+                        this.body = Some(Mutex::new(body(response, &this.client)));
                     }
                     Poll::Ready(Err(err)) => {
                         this.connecting = None;
@@ -220,7 +231,11 @@ impl Stream for RunStream {
                     this.frames.extend(frames);
                     continue;
                 }
-                Poll::Ready(Some(Err(err))) => err,
+                Poll::Ready(Some(Err(BodyError::Lost(err)))) => err,
+                Poll::Ready(Some(Err(BodyError::Invalid(err)))) => {
+                    this.finish();
+                    return Poll::Ready(Some(Err(err)));
+                }
                 Poll::Ready(None) => Error::new(
                     ErrorCode::Backend,
                     "the event stream closed before the run finished or suspended",
