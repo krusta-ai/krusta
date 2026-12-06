@@ -325,6 +325,32 @@ async fn thread_cursors_walk_ties_exactly_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_duplicate_thread_leaves_the_enclosing_transaction_usable() {
+    for db in databases().await {
+        let store = &db.store;
+        let (first, second) = (
+            Thread::new(ResourceId::try_from("r1").unwrap()),
+            Thread::new(ResourceId::try_from("r1").unwrap()),
+        );
+        // Store queries join the transaction this task has open on the connection.
+        store
+            .connection
+            .transaction(async |_| {
+                store.create_thread(&first).await.unwrap();
+                let error = store.create_thread(&first).await.unwrap_err();
+                assert_eq!(error.code(), ErrorCode::Conflict);
+                store.create_thread(&second).await.unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.get_thread(&first.id).await.unwrap(), Some(first));
+        assert_eq!(store.get_thread(&second.id).await.unwrap(), Some(second));
+        db.drop().await;
+    }
+}
+
 #[tokio::test]
 async fn values_are_data_not_sql() {
     let db = sqlite().await;

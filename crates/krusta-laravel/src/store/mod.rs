@@ -239,6 +239,7 @@ impl ThreadStore for LaravelStore {
         match result {
             Ok(result) if result.rows_affected() == 1 => Ok(()),
             Ok(_) => Err(conflict()),
+            // MySQL and MariaDB: the plain insert hit the primary key.
             Err(error) if db::is_unique_violation(&error) => Err(conflict().with_source(error)),
             Err(error) => Err(backend(error)),
         }
