@@ -2,9 +2,10 @@
 //!
 //! This crate holds everything other Krusta crates agree on, and nothing else:
 //!
-//! - **Wire types** ([`message`], [`run`], [`event`], [`trace`], [`audit`]): serializable with Serde,
-//!   described with JSON Schema (`schemars`), and exported to `spec/schemas/` so that
-//!   clients in other languages (TypeScript today, Go later) speak the same format.
+//! - **Wire types** ([`message`], [`run`], [`event`], [`trace`], [`audit`]): serializable
+//!   with Serde, described with JSON Schema (`schemars`), and exported to `spec/schemas/`
+//!   so that clients in other languages (TypeScript today, Go later) speak the same
+//!   format.
 //! - **Errors** ([`Error`], [`ErrorCode`]): one error type for the whole SDK, with a stable
 //!   machine-readable code that is also used on the HTTP API.
 //! - **Connector traits** ([`connector`]): `Store`, `Cache`, `VectorStore`, `BlobStore`,

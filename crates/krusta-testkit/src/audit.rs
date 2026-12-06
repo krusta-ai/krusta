@@ -6,10 +6,10 @@
 //! `unsupported`; the read-back parts of each check are then skipped.
 
 use krusta_core::ErrorCode;
-use krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};
+use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
 use krusta_core::connector::AuditSink;
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::PageRequest;
 use krusta_core::principal::Principal;
 use krusta_core::time::Timestamp;
 
@@ -46,32 +46,42 @@ fn event(tenant: &TenantId, at: i64) -> AuditEvent {
         AuditTarget::Run {
             run_id: RunId::generate(),
         },
-        AuditDecision::Allow,
+        AccessDecision::Allow,
     )
     .at(Timestamp(1_700_000_000_000 + at))
 }
 
-/// One page of `tenant`, or `None` when the sink answers `unsupported` (write-only).
-async fn list_page(
-    sink: &impl AuditSink,
-    tenant: &TenantId,
-    page: &PageRequest,
-) -> Option<Page<AuditEvent>> {
-    match sink.list(tenant, page).await {
-        Ok(got) => Some(got),
-        Err(err) if err.code() == ErrorCode::Unsupported => None,
+/// Whether the sink reads its events back: `false` when the first page of `tenant`
+/// answers `unsupported` (a write-only sink). Every later `list` must then answer
+/// `unsupported` too, and on a readable sink it never may.
+async fn readable(sink: &impl AuditSink, tenant: &TenantId) -> bool {
+    match sink.list(tenant, &PageRequest::first(10)).await {
+        Ok(_) => true,
+        Err(err) if err.code() == ErrorCode::Unsupported => false,
         Err(err) => panic!("list failed: {err}"),
     }
 }
 
-/// Every event of `tenant`, reading pages of `limit`; `None` for a write-only sink. Fails
-/// instead of looping when the cursor does not advance.
-async fn list_all(sink: &impl AuditSink, tenant: &TenantId, limit: u32) -> Option<Vec<AuditEvent>> {
+/// A write-only sink still answers `list` with `unsupported`, never with partial data.
+async fn still_write_only(sink: &impl AuditSink, tenant: &TenantId) {
+    let err = sink
+        .list(tenant, &PageRequest::first(10))
+        .await
+        .expect_err("a write-only sink listed events");
+    assert_eq!(err.code(), ErrorCode::Unsupported, "a write-only sink");
+}
+
+/// Every event of `tenant` on a readable sink, reading pages of `limit`. Fails instead of
+/// looping when the cursor does not advance.
+async fn list_all(sink: &impl AuditSink, tenant: &TenantId, limit: u32) -> Vec<AuditEvent> {
     const MAX_PAGES: usize = 100;
     let mut events = Vec::new();
     let mut page = PageRequest::first(limit);
     for _ in 0..MAX_PAGES {
-        let got = list_page(sink, tenant, &page).await?;
+        let got = sink
+            .list(tenant, &page)
+            .await
+            .expect("list (a readable sink answers every page)");
         assert!(
             got.items.len() <= page.effective_limit(),
             "list returned more events than the page limit"
@@ -79,21 +89,42 @@ async fn list_all(sink: &impl AuditSink, tenant: &TenantId, limit: u32) -> Optio
         events.extend(got.items);
         match got.next_cursor {
             Some(cursor) => page.cursor = Some(cursor),
-            None => return Some(events),
+            None => return events,
         }
     }
     panic!("list returned {MAX_PAGES} pages: the cursor does not advance");
+}
+
+/// Checks the listed events of `tenant`, or that a write-only sink still lists nothing.
+async fn check_list(
+    sink: &impl AuditSink,
+    readable: bool,
+    tenant: &TenantId,
+    limit: u32,
+    expected: &[AuditEvent],
+    what: &str,
+) {
+    if readable {
+        assert_eq!(list_all(sink, tenant, limit).await, expected, "{what}");
+    } else {
+        still_write_only(sink, tenant).await;
+    }
 }
 
 /// Recorded events list back unchanged, agent chains and every field included; a tenant
 /// with no events lists nothing.
 pub async fn record_and_list(sink: impl AuditSink) {
     let acme = tenant("audit-rl");
-    let Some(before) = list_all(&sink, &acme, 10).await else {
-        sink.record(&event(&acme, 1)).await.expect("record");
-        return;
-    };
-    assert!(before.is_empty(), "a new tenant has no events");
+    let readable = readable(&sink, &acme).await;
+    check_list(
+        &sink,
+        readable,
+        &acme,
+        10,
+        &[],
+        "a new tenant has no events",
+    )
+    .await;
     let agent = Principal::agent(
         AgentId::try_from("support").expect("valid agent id"),
         RunId::generate(),
@@ -107,43 +138,56 @@ pub async fn record_and_list(sink: impl AuditSink) {
         AuditTarget::Thread {
             thread_id: ThreadId::generate(),
         },
-        AuditDecision::Deny,
+        AccessDecision::Deny,
     )
     .at(Timestamp(1_700_000_000_002));
     let recorded = vec![event(&acme, 1), denied];
     for e in &recorded {
         sink.record(e).await.expect("record");
     }
-    assert_eq!(list_all(&sink, &acme, 10).await, Some(recorded));
+    check_list(&sink, readable, &acme, 10, &recorded, "round trip").await;
 }
 
 /// Recording the same event twice keeps both: `record` appends, it never replaces.
 pub async fn record_only_appends(sink: impl AuditSink) {
     let acme = tenant("audit-ap");
+    let readable = readable(&sink, &acme).await;
     let recorded = event(&acme, 1);
     sink.record(&recorded).await.expect("first record");
     sink.record(&recorded).await.expect("second record");
-    if let Some(listed) = list_all(&sink, &acme, 10).await {
-        assert_eq!(
-            listed,
-            vec![recorded.clone(), recorded],
-            "recording twice keeps both events"
-        );
-    }
+    let expected = [recorded.clone(), recorded];
+    check_list(
+        &sink,
+        readable,
+        &acme,
+        10,
+        &expected,
+        "recording twice keeps both",
+    )
+    .await;
 }
 
-/// An event with an `unknown` action, target, decision or principal is `invalid_input` and
-/// is not recorded.
+/// An event with an `unknown` action, target, decision or principal (also at the end of an
+/// agent chain) is `invalid_input` and is not recorded.
 pub async fn unknown_values_are_invalid(sink: impl AuditSink) {
     let acme = tenant("audit-un");
+    let readable = readable(&sink, &acme).await;
     let mut bad = Vec::new();
-    for field in 0..4 {
+    for field in 0..5 {
         let mut e = event(&acme, 1);
         match field {
             0 => e.action = AuditAction::Unknown,
             1 => e.target = AuditTarget::Unknown,
-            2 => e.decision = AuditDecision::Unknown,
-            _ => e.principal = Principal::Unknown,
+            2 => e.decision = AccessDecision::Unknown,
+            3 => e.principal = Principal::Unknown,
+            _ => {
+                e.principal = Principal::agent(
+                    AgentId::try_from("support").expect("valid agent id"),
+                    RunId::generate(),
+                    Principal::Unknown,
+                )
+                .expect("valid agent");
+            }
         }
         bad.push(e);
     }
@@ -154,15 +198,14 @@ pub async fn unknown_values_are_invalid(sink: impl AuditSink) {
             .expect_err("an event with an unknown value was recorded");
         assert_eq!(err.code(), ErrorCode::InvalidInput, "{e:?}");
     }
-    if let Some(listed) = list_all(&sink, &acme, 10).await {
-        assert!(listed.is_empty(), "an invalid event was recorded");
-    }
+    check_list(&sink, readable, &acme, 10, &[], "no invalid event recorded").await;
 }
 
 /// One tenant never lists another tenant's events, on any page.
 pub async fn tenants_never_cross(sink: impl AuditSink) {
     let acme = tenant("audit-a");
     let globex = tenant("audit-g");
+    let readable = readable(&sink, &acme).await;
     let mut mine = Vec::new();
     let mut theirs = Vec::new();
     for n in 0..3 {
@@ -173,40 +216,38 @@ pub async fn tenants_never_cross(sink: impl AuditSink) {
         mine.push(a);
         theirs.push(g);
     }
-    if let Some(listed) = list_all(&sink, &acme, 1).await {
-        assert_eq!(listed, mine, "acme, pages of 1");
-    }
-    if let Some(listed) = list_all(&sink, &globex, 1).await {
-        assert_eq!(listed, theirs, "globex, pages of 1");
-    }
+    check_list(&sink, readable, &acme, 1, &mine, "acme, pages of 1").await;
+    check_list(&sink, readable, &globex, 1, &theirs, "globex, pages of 1").await;
 }
 
 /// Events list oldest first, in the order they were recorded (not by `at`), over pages,
 /// each event once.
 pub async fn list_pages_in_record_order(sink: impl AuditSink) {
     let acme = tenant("audit-pg");
+    let readable = readable(&sink, &acme).await;
     // `at` is out of order both ways, so a sink that sorts by `at` fails.
     let events: Vec<_> = [3, 5, 1, 4, 2].iter().map(|&at| event(&acme, at)).collect();
     for e in &events {
         sink.record(e).await.expect("record");
     }
-    if let Some(listed) = list_all(&sink, &acme, 2).await {
-        assert_eq!(listed, events, "pages of 2");
-    }
+    check_list(&sink, readable, &acme, 2, &events, "pages of 2").await;
 }
 
-/// A cursor the sink did not return is `invalid_input`.
+/// A cursor that does not decode is `invalid_input` (`unsupported` on a write-only sink).
 pub async fn broken_cursor_is_invalid_input(sink: impl AuditSink) {
     let acme = tenant("audit-cu");
+    let expected = if readable(&sink, &acme).await {
+        ErrorCode::InvalidInput
+    } else {
+        ErrorCode::Unsupported
+    };
     let page = PageRequest {
         limit: 2,
         cursor: Some("not a cursor".into()),
     };
-    match sink.list(&acme, &page).await {
-        Err(err) => assert!(
-            matches!(err.code(), ErrorCode::InvalidInput | ErrorCode::Unsupported),
-            "a broken cursor is invalid_input, got {err}"
-        ),
-        Ok(_) => panic!("a broken cursor was accepted"),
-    }
+    let err = sink
+        .list(&acme, &page)
+        .await
+        .expect_err("a broken cursor was accepted");
+    assert_eq!(err.code(), expected, "a broken cursor");
 }

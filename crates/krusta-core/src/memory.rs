@@ -1,9 +1,9 @@
 //! In-process reference backends.
 //!
 //! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`],
-//! [`MemoryQueue`] and [`MemoryAuditSink`] keep everything in the process memory. They are the
-//! default for `krusta dev` and tests, and the reference the conformance suite is written
-//! against: a new backend should behave exactly like them.
+//! [`MemoryQueue`] and [`MemoryAuditSink`] keep everything in the process memory. They are
+//! the default for `krusta dev` and tests, and the reference the conformance suite is
+//! written against: a new backend should behave exactly like them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -706,7 +706,7 @@ impl Queue for MemoryQueue {
 /// `krusta dev`, not an audit trail that must outlive the process.
 ///
 /// ```
-/// use krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};
+/// use krusta_core::audit::{AuditAction, AccessDecision, AuditEvent, AuditTarget};
 /// use krusta_core::connector::AuditSink;
 /// use krusta_core::id::{TenantId, UserId};
 /// use krusta_core::memory::MemoryAuditSink;
@@ -722,7 +722,7 @@ impl Queue for MemoryQueue {
 ///     Principal::User { user_id: UserId::try_from("ana")? },
 ///     AuditAction::ChangePolicy,
 ///     AuditTarget::Tenant,
-///     AuditDecision::Allow,
+///     AccessDecision::Allow,
 /// );
 /// sink.record(&event).await?;
 /// let page = sink.list(&acme, &PageRequest::first(10)).await?;

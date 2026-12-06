@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "AccessDecision": {
+      "description": "Whether an action was allowed. The same type answers authorization checks\n(RFC 0011's `AccessDecision`), so an audited denial and the check that denied it agree.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The action was allowed and done.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "The action was refused: the principal may not do it.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A decision this version does not know.",
+          "type": "string"
+        }
+      ]
+    },
     "AgentId": {
       "description": "Identifier of a agent.",
       "maxLength": 128,
@@ -47,12 +67,17 @@
         },
         {
           "const": "approve",
-          "description": "Approving or rejecting a tool call that needed approval (RFC 0010): `allow` when\napproved, `deny` when rejected.",
+          "description": "Approving a tool call that needed approval (RFC 0010). With `deny`, the principal\nwas not allowed to approve it.",
+          "type": "string"
+        },
+        {
+          "const": "reject",
+          "description": "Rejecting a tool call that needed approval (RFC 0010). With `deny`, the principal\nwas not allowed to reject it.",
           "type": "string"
         },
         {
           "const": "promote",
-          "description": "Promoting knowledge to a wider scope (Phase 5).",
+          "description": "Promoting knowledge to a wider scope.",
           "type": "string"
         },
         {
@@ -68,26 +93,6 @@
         {
           "const": "unknown",
           "description": "An action this version does not know.",
-          "type": "string"
-        }
-      ]
-    },
-    "AuditDecision": {
-      "description": "The outcome of an audited action.",
-      "oneOf": [
-        {
-          "const": "allow",
-          "description": "The action was allowed (an approval granted, a change made).",
-          "type": "string"
-        },
-        {
-          "const": "deny",
-          "description": "The action was denied (an approval rejected, an access refused).",
-          "type": "string"
-        },
-        {
-          "const": "unknown",
-          "description": "A decision this version does not know.",
           "type": "string"
         }
       ]
@@ -204,7 +209,7 @@
           "type": "object"
         },
         {
-          "description": "A knowledge source (Phase 5).",
+          "description": "A knowledge source.",
           "properties": {
             "source_id": {
               "$ref": "#/$defs/SourceId",
@@ -389,7 +394,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/AuditEvent.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "One audited action: who did what to which target, in which tenant, with what outcome.\n\n```\nuse krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};\nuse krusta_core::id::{RunId, TenantId, ToolCallId, UserId};\nuse krusta_core::principal::Principal;\n\n// Ana approved a tool call that needed approval.\nlet event = AuditEvent::new(\n    TenantId::try_from(\"acme\")?,\n    Principal::User { user_id: UserId::try_from(\"ana\")? },\n    AuditAction::Approve,\n    AuditTarget::ToolCall {\n        run_id: RunId::generate(),\n        tool_call_id: ToolCallId::try_from(\"call_1\")?,\n    },\n    AuditDecision::Allow,\n);\nlet json = serde_json::to_value(&event)?;\nassert_eq!(json[\"action\"], \"approve\");\nassert_eq!(json[\"target\"][\"type\"], \"tool_call\");\nassert_eq!(json[\"decision\"], \"allow\");\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "description": "One audited action: who did what to which target, in which tenant, with what outcome.\n\n```\nuse krusta_core::audit::{AuditAction, AccessDecision, AuditEvent, AuditTarget};\nuse krusta_core::id::{RunId, TenantId, ToolCallId, UserId};\nuse krusta_core::principal::Principal;\n\n// Ana approved a tool call that needed approval, and was allowed to.\nlet event = AuditEvent::new(\n    TenantId::try_from(\"acme\")?,\n    Principal::User { user_id: UserId::try_from(\"ana\")? },\n    AuditAction::Approve,\n    AuditTarget::ToolCall {\n        run_id: RunId::generate(),\n        tool_call_id: ToolCallId::try_from(\"call_1\")?,\n    },\n    AccessDecision::Allow,\n);\nlet json = serde_json::to_value(&event)?;\nassert_eq!(json[\"action\"], \"approve\");\nassert_eq!(json[\"target\"][\"type\"], \"tool_call\");\nassert_eq!(json[\"decision\"], \"allow\");\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
   "properties": {
     "action": {
       "$ref": "#/$defs/AuditAction",
@@ -400,7 +405,7 @@
       "description": "When it happened, by the clock of whoever built the event. Sinks list events in\nthe order they were recorded, not by `at`."
     },
     "decision": {
-      "$ref": "#/$defs/AuditDecision",
+      "$ref": "#/$defs/AccessDecision",
       "description": "Whether it was allowed."
     },
     "principal": {

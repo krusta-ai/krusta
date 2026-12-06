@@ -11,18 +11,21 @@ use crate::page::{Page, PageRequest};
 ///
 /// - `record` only appends. Nothing changes or deletes a recorded event, and recording the
 ///   same event twice keeps both.
-/// - `record` fails with `invalid_input` for an event that does not pass
-///   [`AuditEvent::validate`] (an `unknown` action, target, decision or principal), and
-///   records nothing.
-/// - `Ok` from `record` means the event is stored (or accepted by the external log it is
-///   forwarded to). After an error or a dropped future the event may or may not be
-///   recorded, so a retry can record it twice.
+/// - `record` calls [`AuditEvent::validate`] first: an event with an `unknown` action,
+///   target, decision or principal fails with `invalid_input` and records nothing.
+/// - `Ok` from `record` means the event is stored whole (or accepted by the external log
+///   it is forwarded to); an event is never stored in part. After an error or a dropped
+///   future the event may or may not be recorded, so a retry can record it twice.
+/// - A storage or forwarding failure is `backend`, running out of time is `timeout`, and a
+///   stored event that does not parse when listed is `backend`. Events a newer version
+///   recorded list with the values this version does not know read as `unknown`.
 /// - `list` returns the events whose `tenant_id` is `tenant`, and no other tenant's, in the
 ///   order they were recorded (oldest first, not by `at`), at most
 ///   [`PageRequest::effective_limit`] per page. Events recorded concurrently may list in
 ///   either order, and a cursor is not a change feed: a later page need not hold events
 ///   whose `record` had not returned when the earlier page was read.
-/// - The cursor is opaque. One this sink did not return is `invalid_input`.
+/// - The cursor is opaque. One that does not decode is `invalid_input`; any cursor, even
+///   one from another tenant, lists only `tenant`'s events.
 /// - A sink that cannot read its events back (one that forwards them to an external log)
 ///   answers every `list` with `unsupported`.
 ///
@@ -36,16 +39,8 @@ pub trait AuditSink: Send + Sync {
     async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>>;
 }
 
-// Shared handles are `Send + Sync`, and their futures `Send` (rule 35).
+// Shared handles are `Send + Sync` (rule 35); `#[async_trait]` makes the futures `Send`.
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + ?Sized>() {}
     assert_send_sync::<dyn AuditSink>();
 };
-
-#[expect(dead_code, reason = "compile-time check only")]
-fn futures_are_send(sink: &dyn AuditSink, event: &AuditEvent, page: &PageRequest) {
-    fn send<T: Send>(_: &T) {}
-    let tenant = TenantId::local();
-    send(&sink.record(event));
-    send(&sink.list(&tenant, page));
-}

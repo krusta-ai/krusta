@@ -16,11 +16,11 @@ use crate::time::Timestamp;
 /// One audited action: who did what to which target, in which tenant, with what outcome.
 ///
 /// ```
-/// use krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};
+/// use krusta_core::audit::{AuditAction, AccessDecision, AuditEvent, AuditTarget};
 /// use krusta_core::id::{RunId, TenantId, ToolCallId, UserId};
 /// use krusta_core::principal::Principal;
 ///
-/// // Ana approved a tool call that needed approval.
+/// // Ana approved a tool call that needed approval, and was allowed to.
 /// let event = AuditEvent::new(
 ///     TenantId::try_from("acme")?,
 ///     Principal::User { user_id: UserId::try_from("ana")? },
@@ -29,7 +29,7 @@ use crate::time::Timestamp;
 ///         run_id: RunId::generate(),
 ///         tool_call_id: ToolCallId::try_from("call_1")?,
 ///     },
-///     AuditDecision::Allow,
+///     AccessDecision::Allow,
 /// );
 /// let json = serde_json::to_value(&event)?;
 /// assert_eq!(json["action"], "approve");
@@ -49,7 +49,7 @@ pub struct AuditEvent {
     /// What it was done to.
     pub target: AuditTarget,
     /// Whether it was allowed.
-    pub decision: AuditDecision,
+    pub decision: AccessDecision,
     /// When it happened, by the clock of whoever built the event. Sinks list events in
     /// the order they were recorded, not by `at`.
     pub at: Timestamp,
@@ -62,7 +62,7 @@ impl AuditEvent {
         principal: Principal,
         action: AuditAction,
         target: AuditTarget,
-        decision: AuditDecision,
+        decision: AccessDecision,
     ) -> Self {
         Self {
             tenant_id,
@@ -86,7 +86,7 @@ impl AuditEvent {
             Some("action")
         } else if self.target == AuditTarget::Unknown {
             Some("target")
-        } else if self.decision == AuditDecision::Unknown {
+        } else if self.decision == AccessDecision::Unknown {
             Some("decision")
         } else if self.principal.subject() == &Principal::Unknown {
             Some("principal")
@@ -129,10 +129,13 @@ pub enum AuditAction {
     Resume,
     /// Cancelling a run.
     Cancel,
-    /// Approving or rejecting a tool call that needed approval (RFC 0010): `allow` when
-    /// approved, `deny` when rejected.
+    /// Approving a tool call that needed approval (RFC 0010). With `deny`, the principal
+    /// was not allowed to approve it.
     Approve,
-    /// Promoting knowledge to a wider scope (Phase 5).
+    /// Rejecting a tool call that needed approval (RFC 0010). With `deny`, the principal
+    /// was not allowed to reject it.
+    Reject,
+    /// Promoting knowledge to a wider scope.
     Promote,
     /// Moving a thread or resource to another project.
     MoveProject,
@@ -177,7 +180,7 @@ pub enum AuditTarget {
         /// The resource.
         resource_id: ResourceId,
     },
-    /// A knowledge source (Phase 5).
+    /// A knowledge source.
     Source {
         /// The source.
         source_id: SourceId,
@@ -187,14 +190,15 @@ pub enum AuditTarget {
     Unknown,
 }
 
-/// The outcome of an audited action.
+/// Whether an action was allowed. The same type answers authorization checks
+/// (RFC 0011's `AccessDecision`), so an audited denial and the check that denied it agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum AuditDecision {
-    /// The action was allowed (an approval granted, a change made).
+pub enum AccessDecision {
+    /// The action was allowed and done.
     Allow,
-    /// The action was denied (an approval rejected, an access refused).
+    /// The action was refused: the principal may not do it.
     Deny,
     /// A decision this version does not know.
     #[serde(other)]
@@ -217,7 +221,7 @@ mod tests {
             AuditTarget::Thread {
                 thread_id: ThreadId::try_from("thr_1").unwrap(),
             },
-            AuditDecision::Deny,
+            AccessDecision::Deny,
         )
         .at(Timestamp(1_700_000_000_000))
     }
@@ -249,7 +253,7 @@ mod tests {
         let back: AuditEvent = serde_json::from_value(json).unwrap();
         assert_eq!(back.action, AuditAction::Unknown);
         assert_eq!(back.target, AuditTarget::Unknown);
-        assert_eq!(back.decision, AuditDecision::Unknown);
+        assert_eq!(back.decision, AccessDecision::Unknown);
     }
 
     #[test]
@@ -270,7 +274,7 @@ mod tests {
         bad.principal = Principal::Unknown;
         assert!(bad.validate().is_err());
         let mut bad = event();
-        bad.decision = AuditDecision::Unknown;
+        bad.decision = AccessDecision::Unknown;
         assert!(bad.validate().is_err());
         let mut bad = event();
         bad.action = AuditAction::Unknown;

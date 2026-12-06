@@ -540,10 +540,12 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
   }
   ```
 
-  `action` is an open enum with the names of `Action` (below) plus `change_policy`, so a
-  denied access records the action that was tried (`delete` with `deny`); `target` is a
+  `action` is an open enum with the names of `Action` (below) plus `reject` and
+  `change_policy`, so a denied access records the action that was tried (`delete` with
+  `deny`), and an approver's answer is `approve` or `reject` with `allow`; `target` is a
   tagged union (`tenant`, `project`, `thread`, `run`, `tool_call`, `resource`, `source`);
-  `decision` is `allow` or `deny`, as in `AccessDecision`. Each reads an unknown value as
+  `decision` is the `AccessDecision` below (`allow` or `deny`), defined with the audit
+  types and reused by the `Authorizer`. Each reads an unknown value as
   `unknown`, and a sink refuses to record an event with an `unknown` value
   (`invalid_input`). `at` is the producer's clock; a sink lists in record order. Phase 4
   adds both, in `krusta_core::audit` and `krusta_core::connector`.
