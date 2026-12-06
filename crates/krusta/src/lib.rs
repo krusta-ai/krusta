@@ -25,6 +25,10 @@ pub use krusta_core::memory;
 
 /// Message history memory: the last messages of a thread, recalled into an agent's
 /// context and saved after each run ([`history::Memory`]). Always available.
+///
+/// Not to be confused with `krusta::memory` (feature `memory`), which holds the
+/// in-process *backends* such as `memory::MemoryStore`. `history::Memory` works over any
+/// `ThreadStore`, including `memory::MemoryStore`, Postgres or Redis.
 pub use krusta_memory as history;
 
 /// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,

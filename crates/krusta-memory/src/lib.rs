@@ -18,10 +18,11 @@
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> krusta_core::Result<()> {
 //!     let memory = Memory::new(Arc::new(MemoryStore::new())).last_messages(10);
-//!     let thread = ThreadId::try_from("thr_support_1")?;
+//!     // An unguessable id: see "Thread ids" below.
+//!     let thread = ThreadId::generate();
 //!     let user = ResourceId::try_from("user_1")?;
 //!
-//!     // First run: nothing to recall yet (the thread is created on first use).
+//!     // First run: nothing to recall yet (the thread does not exist until `save`).
 //!     assert!(memory.recall(&thread, &user).await?.is_empty());
 //!     memory
 //!         .save(&thread, &user, &[Message::user("My name is Ana."), Message::assistant("Hi Ana!")])
@@ -39,13 +40,31 @@
 //!
 //! Every call names the thread *and* the resource (user, tenant) it acts for. A thread owned
 //! by another resource is never read or written: the call fails with
-//! [`ErrorCode::NotFound`], exactly as if the thread did not exist.
+//! [`ErrorCode::NotFound`].
+//!
+//! # Thread ids
+//!
+//! [`save`](Memory::save) creates a missing thread, owned by the calling resource, and
+//! [`recall`](Memory::recall) of a missing thread returns an empty history. So a caller
+//! *can* tell another resource's thread (`not_found`) from a missing one (empty history,
+//! or a successful `save`), and the first resource to save under an id owns it. With
+//! caller-chosen ids this is an existence oracle and allows id squatting: someone who
+//! guesses a future id can claim it first. Thread ids must therefore be unguessable (for
+//! example [`ThreadId::generate`]) or scoped per resource (for example derived from the
+//! resource id), never taken unchecked from end-user input.
 //!
 //! # System messages
 //!
 //! Agent instructions are not history: the agent runtime sends them on every run and does
 //! not save them. A system message that the application does save is stored and recalled
 //! like any other message, in its position, and counts towards the window.
+//!
+//! # Open questions
+//!
+//! - [`save`](Memory::save) checks the owner, then appends. The store's append is not
+//!   scoped to a resource, so if the thread is deleted and recreated by another resource
+//!   between the check and the append, the messages land in the new owner's thread. Closing
+//!   this needs an owner-scoped append in [`ThreadStore`] (an RFC change).
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -73,6 +92,12 @@ pub struct Memory {
     last_messages: usize,
 }
 
+// `Memory` is shared across tasks by agent runtimes: keep it `Clone + Send + Sync`.
+const _: fn() = || {
+    fn assert_shareable<T: Clone + Send + Sync>() {}
+    assert_shareable::<Memory>();
+};
+
 impl fmt::Debug for Memory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Memory")
@@ -92,37 +117,69 @@ impl Memory {
 
     /// Sets how many of the latest messages [`recall`](Self::recall) returns, at most.
     ///
-    /// `0` turns recall off: it still checks (and creates) the thread, then returns nothing.
+    /// `0` turns recall off: it still checks the thread's owner, then returns nothing.
     #[must_use]
     pub fn last_messages(mut self, n: usize) -> Self {
         self.last_messages = n;
         self
     }
 
-    /// The configured window size (see [`last_messages`](Self::last_messages)).
-    pub fn window(&self) -> usize {
+    /// The configured maximum number of recalled messages (see
+    /// [`last_messages`](Self::last_messages)).
+    pub fn last_messages_limit(&self) -> usize {
         self.last_messages
     }
 
     /// Loads the thread's recent history, oldest first, to put before the new user message.
     ///
-    /// Creates the thread, owned by `resource`, if it does not exist. Returns at most
-    /// [`window`](Self::window) messages. If the window would start with tool results whose
-    /// tool call fell outside it, those results are dropped, so the history never opens
-    /// with an answer to a call the model cannot see; the result can then be shorter than
-    /// the window.
+    /// Never writes: a thread that does not exist yields an empty history (only
+    /// [`save`](Self::save) creates threads; see the crate docs on thread ids).
+    ///
+    /// Returns at most [`last_messages_limit`](Self::last_messages_limit) messages, trimmed
+    /// so the model gets a valid conversation, so the result can be shorter than the limit:
+    ///
+    /// 1. Leading tool results whose tool call fell outside the window are dropped
+    ///    (`Role::Tool` messages and messages holding a [`ContentPart::ToolResult`]).
+    /// 2. Leading messages before the first [`Role::User`] message are dropped. If the
+    ///    window holds no user message, it is kept as step 1 left it.
+    /// 3. A trailing assistant message whose tool calls are not all answered by a later
+    ///    [`ContentPart::ToolResult`] is dropped, with anything after it (a run that
+    ///    stopped mid tool call).
+    ///
+    /// After reading the messages, the thread is read again; if it was deleted, recreated
+    /// or changed owner meanwhile, the call fails with `not_found` rather than return
+    /// messages of a thread the caller may not own.
+    ///
+    /// # Cost
+    ///
+    /// [`ThreadStore::list_messages`] only pages oldest first, so `recall` reads every
+    /// message of the thread to keep the last ones: time and store reads are O(total
+    /// messages in the thread), memory is O(limit). This is a known limitation, to be
+    /// lifted by an additive store method that reads the newest messages first.
     ///
     /// # Errors
     ///
-    /// - [`ErrorCode::NotFound`] if the thread belongs to another resource. Nothing is read.
+    /// - [`ErrorCode::NotFound`] if the thread belongs to another resource (nothing is
+    ///   read), or was replaced while being read.
+    /// - [`ErrorCode::Backend`] if the store's pagination does not advance (a page returns
+    ///   the cursor it was given, or is empty but has a next cursor).
     /// - Any error of the store.
     pub async fn recall(&self, thread: &ThreadId, resource: &ResourceId) -> Result<Vec<Message>> {
-        self.ensure_thread(thread, resource).await?;
+        let Some(before) = self.store.get_thread(thread).await? else {
+            return Ok(Vec::new());
+        };
+        check_owner(&before, resource)?;
         if self.last_messages == 0 {
             return Ok(Vec::new());
         }
         let mut window = self.last_window(thread).await?;
-        drop_orphan_tool_results(&mut window);
+        match self.store.get_thread(thread).await? {
+            Some(after)
+                if after.resource_id == before.resource_id
+                    && after.created_at == before.created_at => {}
+            _ => return Err(Error::not_found("thread", thread)),
+        }
+        trim_window(&mut window);
         Ok(window.into())
     }
 
@@ -131,6 +188,13 @@ impl Memory {
     ///
     /// The append is atomic: all messages are stored or none. An empty slice only ensures
     /// the thread exists.
+    ///
+    /// Not idempotent: every call appends. If a call fails in a way that leaves it unclear
+    /// whether the append happened (a timeout, a lost connection), retrying it can store the
+    /// messages twice; check the history before retrying when duplicates matter.
+    ///
+    /// The owner check and the append are two store calls; see the crate's open questions
+    /// for the race between them.
     ///
     /// # Errors
     ///
@@ -163,9 +227,9 @@ impl Memory {
 
     /// Makes sure `id` exists and belongs to `resource`, creating it if missing.
     ///
-    /// A thread owned by another resource yields `not_found` rather than `unauthorized`:
-    /// a caller must not learn that another resource's thread id exists, and from its point
-    /// of view there is no such thread for it.
+    /// A thread owned by another resource yields `not_found` rather than `unauthorized`,
+    /// so the caller is not told who owns it. This does not hide that the id is taken:
+    /// see the crate docs on thread ids.
     ///
     /// Two first calls can race to create the thread; the loser gets `conflict` from
     /// `create_thread`, reads the winner's thread and checks its owner like any other.
@@ -191,14 +255,23 @@ impl Memory {
 
     /// The last `last_messages` messages of the thread, oldest first.
     ///
-    /// `list_messages` only pages oldest first, so this walks every page and keeps a
-    /// bounded queue: memory is O(window), time is O(messages in the thread).
+    /// Walks every page and keeps a bounded queue: memory is O(window), time is
+    /// O(messages in the thread). Fails with `backend` if the store's cursor does not
+    /// advance, instead of looping forever.
     async fn last_window(&self, thread: &ThreadId) -> Result<VecDeque<Message>> {
         let n = self.last_messages;
         let mut window = VecDeque::with_capacity(n.min(MAX_PAGE_SIZE as usize));
         let mut page = PageRequest::first(MAX_PAGE_SIZE);
         loop {
             let result = self.store.list_messages(thread, &page).await?;
+            if let Some(next) = &result.next_cursor
+                && (result.items.is_empty() || page.cursor.as_ref() == Some(next))
+            {
+                return Err(Error::backend(format!(
+                    "list_messages of thread `{thread}` did not advance: \
+                     a page returned no items or repeated its cursor"
+                )));
+            }
             for message in result.items {
                 if window.len() == n {
                     window.pop_front();
@@ -222,6 +295,15 @@ fn check_owner(thread: &Thread, resource: &ResourceId) -> Result<()> {
     }
 }
 
+/// Makes the window a valid conversation to send to a model (see [`Memory::recall`]).
+fn trim_window(window: &mut VecDeque<Message>) {
+    drop_orphan_tool_results(window);
+    if let Some(first_user) = window.iter().position(|m| m.role == Role::User) {
+        window.drain(..first_user);
+    }
+    drop_unanswered_tool_calls(window);
+}
+
 /// Drops leading messages that answer tool calls cut off by the window: `Role::Tool`
 /// messages and any message holding a [`ContentPart::ToolResult`]. A first message cannot
 /// see an earlier call, so every result in it is an orphan.
@@ -233,6 +315,30 @@ fn drop_orphan_tool_results(window: &mut VecDeque<Message>) {
                 .any(|p| matches!(p, ContentPart::ToolResult { .. }))
     }) {
         window.pop_front();
+    }
+}
+
+/// Drops the last assistant message holding tool calls, and everything after it, while
+/// one of its calls has no [`ContentPart::ToolResult`] after it.
+fn drop_unanswered_tool_calls(window: &mut VecDeque<Message>) {
+    while let Some(index) = window.iter().rposition(|m| {
+        m.role == Role::Assistant
+            && m.content
+                .iter()
+                .any(|p| matches!(p, ContentPart::ToolCall { .. }))
+    }) {
+        let answered = window[index].content.iter().all(|part| match part {
+            ContentPart::ToolCall { call_id, .. } => window.iter().skip(index + 1).any(|later| {
+                later.content.iter().any(|p| {
+                    matches!(p, ContentPart::ToolResult { call_id: answer, .. } if answer == call_id)
+                })
+            }),
+            _ => true,
+        });
+        if answered {
+            return;
+        }
+        window.truncate(index);
     }
 }
 
@@ -284,5 +390,61 @@ mod tests {
         let mut window: VecDeque<Message> = vec![call("c1"), result("c1")].into();
         drop_orphan_tool_results(&mut window);
         assert_eq!(window.len(), 2);
+    }
+
+    #[test]
+    fn window_starts_at_first_user_message() {
+        let mut window: VecDeque<Message> = vec![
+            result("c1"),
+            Message::assistant("done"),
+            Message::system("note"),
+            Message::user("next"),
+            Message::assistant("ok"),
+        ]
+        .into();
+        trim_window(&mut window);
+        let texts: Vec<_> = window.iter().map(Message::text).collect();
+        assert_eq!(texts, ["next", "ok"]);
+    }
+
+    #[test]
+    fn window_without_user_message_is_kept_after_tool_trimming() {
+        let mut window: VecDeque<Message> = vec![
+            result("c1"),
+            Message::assistant("a"),
+            Message::assistant("b"),
+        ]
+        .into();
+        trim_window(&mut window);
+        let texts: Vec<_> = window.iter().map(Message::text).collect();
+        assert_eq!(texts, ["a", "b"]);
+    }
+
+    #[test]
+    fn trailing_unanswered_tool_call_is_dropped() {
+        let mut window: VecDeque<Message> = vec![Message::user("q"), call("c1")].into();
+        trim_window(&mut window);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].role, Role::User);
+
+        // A call answered only in part is dropped with its partial results.
+        let mut both = call("c1");
+        both.content.extend(call("c2").content);
+        let mut window: VecDeque<Message> = vec![Message::user("q"), both, result("c1")].into();
+        trim_window(&mut window);
+        assert_eq!(window.len(), 1);
+    }
+
+    #[test]
+    fn answered_tool_calls_are_kept() {
+        let mut window: VecDeque<Message> = vec![
+            Message::user("q"),
+            call("c1"),
+            result("c1"),
+            Message::assistant("a"),
+        ]
+        .into();
+        trim_window(&mut window);
+        assert_eq!(window.len(), 4);
     }
 }

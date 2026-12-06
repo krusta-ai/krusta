@@ -2,8 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use krusta_core::connector::{Store, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, ThreadId, ToolCallId, ToolName};
@@ -54,8 +55,7 @@ async fn second_call_sees_first_exchange() {
     let (thread, user) = ids("thr_1", "user_1");
 
     assert!(memory.recall(&thread, &user).await.unwrap().is_empty());
-    let created = store.get_thread(&thread).await.unwrap().unwrap();
-    assert_eq!(created.resource_id, user);
+    assert!(store.get_thread(&thread).await.unwrap().is_none());
 
     memory
         .save(
@@ -65,6 +65,8 @@ async fn second_call_sees_first_exchange() {
         )
         .await
         .unwrap();
+    let created = store.get_thread(&thread).await.unwrap().unwrap();
+    assert_eq!(created.resource_id, user);
     let history = memory.recall(&thread, &user).await.unwrap();
     assert_eq!(texts(&history), ["hi", "hello"]);
     assert_eq!(history[0].role, Role::User);
@@ -97,6 +99,32 @@ async fn other_resource_cannot_read_or_write() {
 }
 
 #[tokio::test]
+async fn recall_never_creates_the_thread() {
+    let store = Arc::new(MemoryStore::new());
+    let memory = Memory::new(store.clone());
+    let (thread, owner) = ids("thr_1", "user_1");
+    let (_, other) = ids("thr_1", "user_2");
+
+    // Recalling a missing id, even with a zero window, neither creates nor claims it.
+    assert!(memory.recall(&thread, &other).await.unwrap().is_empty());
+    let off = memory.clone().last_messages(0);
+    assert!(off.recall(&thread, &other).await.unwrap().is_empty());
+    assert!(store.get_thread(&thread).await.unwrap().is_none());
+
+    memory
+        .save(&thread, &owner, &[Message::user("mine")])
+        .await
+        .unwrap();
+    let owner_of = store
+        .get_thread(&thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .resource_id;
+    assert_eq!(owner_of, owner);
+}
+
+#[tokio::test]
 async fn zero_window_returns_nothing_but_checks_owner() {
     let store = Arc::new(MemoryStore::new());
     let (thread, owner) = ids("thr_1", "user_1");
@@ -123,7 +151,10 @@ async fn window_size_is_respected_across_pages() {
 
     let history = memory.recall(&thread, &user).await.unwrap();
     assert_eq!(texts(&history), ["2497", "2498", "2499"]);
-    assert_eq!(Memory::new(Arc::new(MemoryStore::new())).window(), 20);
+    assert_eq!(
+        Memory::new(Arc::new(MemoryStore::new())).last_messages_limit(),
+        20
+    );
 }
 
 #[tokio::test]
@@ -141,20 +172,35 @@ async fn orphan_tool_results_are_trimmed() {
     ];
     memory.save(&thread, &user, &messages).await.unwrap();
 
-    // The last 4 are [result c1, result c1b, "sunny", "thanks"]; the call is cut off.
+    // The last 4 are [result c1, result c1b, "sunny", "thanks"]: the call is cut off, so
+    // its results go, and the window then starts at the first user message.
     let history = memory.recall(&thread, &user).await.unwrap();
-    assert_eq!(texts(&history), ["sunny", "thanks"]);
+    assert_eq!(texts(&history), ["thanks"]);
 
-    // A window that keeps the call keeps its results.
+    // A window that keeps the call (and the user message before it) keeps its results.
     let history = memory
         .clone()
-        .last_messages(5)
+        .last_messages(6)
         .recall(&thread, &user)
         .await
         .unwrap();
-    assert_eq!(history.len(), 5);
-    assert_eq!(history[0].role, Role::Assistant);
-    assert_eq!(history[1].role, Role::Tool);
+    assert_eq!(history.len(), 6);
+    assert_eq!(history[0].role, Role::User);
+    assert_eq!(history[1].role, Role::Assistant);
+    assert_eq!(history[2].role, Role::Tool);
+}
+
+#[tokio::test]
+async fn trailing_unanswered_tool_call_is_not_recalled() {
+    let store = Arc::new(MemoryStore::new());
+    let memory = Memory::new(store);
+    let (thread, user) = ids("thr_1", "user_1");
+    // A run that stopped after the model asked for a tool.
+    let messages = [Message::user("weather?"), tool_call("c1")];
+    memory.save(&thread, &user, &messages).await.unwrap();
+
+    let history = memory.recall(&thread, &user).await.unwrap();
+    assert_eq!(texts(&history), ["weather?"]);
 }
 
 #[tokio::test]
@@ -278,7 +324,135 @@ async fn lost_creation_race_rereads_and_checks_owner() {
         store.inner.create_thread(&existing).await.unwrap();
 
         let memory = Memory::new(Arc::new(store));
-        let got = memory.recall(&thread, caller).await.err().map(|e| e.code());
+        let got = memory
+            .save(&thread, caller, &[Message::user("x")])
+            .await
+            .err()
+            .map(|e| e.code());
         assert_eq!(got, expected);
+    }
+}
+
+/// A store that answers `get_thread` and `list_messages` from scripts while they last,
+/// then from an inner `MemoryStore`.
+#[derive(Default)]
+struct Scripted {
+    inner: MemoryStore,
+    threads: Mutex<VecDeque<Option<Thread>>>,
+    pages: Mutex<VecDeque<Page<Message>>>,
+}
+
+#[async_trait]
+impl ThreadStore for Scripted {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        self.inner.create_thread(thread).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        let scripted = self.threads.lock().unwrap().pop_front();
+        match scripted {
+            Some(thread) => Ok(thread),
+            None => self.inner.get_thread(id).await,
+        }
+    }
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        self.inner.list_threads(resource, page).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(id).await
+    }
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        self.inner.append_messages(thread, messages).await
+    }
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        let scripted = self.pages.lock().unwrap().pop_front();
+        match scripted {
+            Some(page) => Ok(page),
+            None => self.inner.list_messages(thread, page).await,
+        }
+    }
+}
+
+fn page(items: Vec<Message>, next: Option<&str>) -> Page<Message> {
+    Page {
+        items,
+        next_cursor: next.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn stuck_pagination_is_a_backend_error() {
+    let (thread, user) = ids("thr_1", "user_1");
+    let stuck = [
+        // The second page repeats the cursor it was asked with.
+        vec![
+            page(vec![Message::user("a")], Some("p2")),
+            page(vec![Message::user("b")], Some("p2")),
+        ],
+        // An empty page that still promises more.
+        vec![page(Vec::new(), Some("p2"))],
+    ];
+    for pages in stuck {
+        let store = Scripted::default();
+        let mut existing = Thread::new(user.clone());
+        existing.id = thread.clone();
+        store.inner.create_thread(&existing).await.unwrap();
+        *store.pages.lock().unwrap() = pages.into();
+
+        let err = Memory::new(Arc::new(store))
+            .recall(&thread, &user)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+    }
+
+    // A well-formed multi-page walk still works.
+    let store = Scripted::default();
+    let mut existing = Thread::new(user.clone());
+    existing.id = thread.clone();
+    store.inner.create_thread(&existing).await.unwrap();
+    *store.pages.lock().unwrap() = vec![
+        page(vec![Message::user("a")], Some("p2")),
+        page(vec![Message::assistant("b")], None),
+    ]
+    .into();
+    let history = Memory::new(Arc::new(store))
+        .recall(&thread, &user)
+        .await
+        .unwrap();
+    assert_eq!(texts(&history), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn thread_replaced_during_recall_is_not_found() {
+    let (thread, owner) = ids("thr_1", "user_1");
+    let (_, other) = ids("thr_1", "user_2");
+    let mut original = Thread::new(owner.clone());
+    original.id = thread.clone();
+    let mut new_owner = original.clone();
+    new_owner.resource_id = other;
+    let mut recreated = original.clone();
+    recreated.created_at = krusta_core::time::Timestamp(0);
+
+    // The second read (after the messages) sees the thread deleted, given to another
+    // resource, or deleted and recreated by the same one.
+    for second_read in [None, Some(new_owner), Some(recreated)] {
+        let store = Scripted::default();
+        store.inner.create_thread(&original).await.unwrap();
+        store
+            .inner
+            .append_messages(&thread, &[Message::user("old")])
+            .await
+            .unwrap();
+        *store.threads.lock().unwrap() = vec![Some(original.clone()), second_read].into();
+
+        let err = Memory::new(Arc::new(store))
+            .recall(&thread, &owner)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound);
     }
 }
