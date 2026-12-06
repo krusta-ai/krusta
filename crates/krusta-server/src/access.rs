@@ -11,33 +11,32 @@ use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
 
 use crate::runs::RunManager;
+use crate::scoped::Scoped;
 use crate::traces::TraceQuery;
 
-/// The thread `id` of the caller's tenant if `caller` owns it; another caller's thread is
+/// The thread `id` of `store`'s tenant (the caller's) if `caller` owns it; another caller's thread is
 /// `None`, like an unknown one.
 pub(crate) async fn owned_thread(
-    store: &dyn Store,
+    store: &Scoped<'_, dyn Store>,
     id: &ThreadId,
     caller: &RequestContext,
 ) -> Result<Option<Thread>> {
     Ok(store
-        .get_thread(&caller.caller.scope.tenant_id, id)
+        .get_thread(id)
         .await?
         .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
-/// The threads of `resource` in the caller's tenant that `caller` owns. A resource id is
+/// The threads of `resource` in `store`'s tenant (the caller's) that `caller` owns. A resource id is
 /// scoped by its owner (RFC 0006, "Resources"): other callers' threads of the same id are
 /// left out, so a page can hold fewer than `page.limit` items while `next_cursor` is set.
 pub(crate) async fn list_owned_threads(
-    store: &dyn Store,
+    store: &Scoped<'_, dyn Store>,
     resource: &ResourceId,
     page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<Thread>> {
-    let mut threads = store
-        .list_threads(&caller.caller.scope.tenant_id, resource, page)
-        .await?;
+    let mut threads = store.list_threads(resource, page).await?;
     threads
         .items
         .retain(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()));

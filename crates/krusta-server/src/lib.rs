@@ -31,6 +31,7 @@ mod auth;
 mod error;
 mod routes;
 mod runs;
+mod scoped;
 mod state;
 mod traces;
 
@@ -59,6 +60,7 @@ pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth};
 pub use error::ApiError;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
+pub use scoped::Scoped;
 pub use state::ServerState;
 pub use traces::{MemoryTraces, TraceQuery};
 
