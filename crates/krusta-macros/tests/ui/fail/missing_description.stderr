@@ -1,0 +1,5 @@
+error: missing tool description: add a doc comment or `#[tool(description = "...")]`
+ --> tests/ui/fail/missing_description.rs:6:10
+  |
+6 | async fn undocumented(_ctx: &ToolContext, input: u32) -> Result<u32> {
+  |          ^^^^^^^^^^^^

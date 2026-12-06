@@ -1,0 +1,11 @@
+error: `#[tool]` functions must return `Result<Output>`
+ --> tests/ui/fail/missing_return.rs:6:49
+  |
+6 | async fn nothing(_ctx: &ToolContext, _input: u32) {}
+  |                                                 ^
+
+error: `#[tool]` functions must return `Result<Output>`
+  --> tests/ui/fail/missing_return.rs:10:50
+   |
+10 | async fn bare(_ctx: &ToolContext, input: u32) -> u32 {
+   |                                                  ^^^

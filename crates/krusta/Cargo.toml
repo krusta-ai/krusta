@@ -13,9 +13,11 @@ keywords = ["ai", "agents", "llm", "workflows", "framework"]
 categories = ["api-bindings", "asynchronous", "web-programming"]
 
 [features]
-default = ["memory"]
+default = ["memory", "macros"]
 # In-process backends, for `krusta dev` and tests.
 memory = ["krusta-core/memory"]
+# `#[tool]`: turns an `async fn` into a `TypedTool`.
+macros = ["dep:krusta-macros"]
 # Model providers over rig-core: Anthropic, OpenAI, Gemini, Ollama, Microsoft Foundry,
 # Cloudflare AI Gateway and Workers AI. Needs Rust 1.97.1+.
 rig = ["dep:krusta-model-rig"]
@@ -30,9 +32,16 @@ daytona = ["dep:krusta-daytona"]
 krusta-core = { workspace = true, default-features = false }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
+krusta-macros = { workspace = true, optional = true }
 krusta-model-rig = { workspace = true, optional = true }
 krusta-postgres = { workspace = true, optional = true }
 krusta-redis = { workspace = true, optional = true }
+
+[dev-dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
