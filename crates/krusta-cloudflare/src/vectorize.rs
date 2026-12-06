@@ -424,7 +424,7 @@ impl VectorizeStore {
     ///
     /// Vectorize only reports the *last* processed mutation, so if another writer's
     /// mutation is processed right after this one, this can wait until the timeout.
-    pub async fn wait_for_mutation(
+    pub(crate) async fn wait_for_mutation(
         &self,
         index: &str,
         mutation_id: &str,

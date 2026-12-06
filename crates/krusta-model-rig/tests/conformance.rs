@@ -1,10 +1,7 @@
 //! The `krusta-testkit` suites against `RigModel` and `RigEmbedding`, over a faked HTTP
 //! transport. No network.
 
-#![allow(
-    clippy::unwrap_used,
-    reason = "test helpers panic on failure on purpose"
-)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::future::Future;
 

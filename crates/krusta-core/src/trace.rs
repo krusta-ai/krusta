@@ -215,6 +215,32 @@ pub enum SpanKind {
     Custom,
 }
 
+impl SpanKind {
+    /// The wire name of the kind, as in JSON and in the `krusta.span.kind` attribute.
+    ///
+    /// ```
+    /// use krusta_core::trace::SpanKind;
+    /// assert_eq!(SpanKind::Tool.as_str(), "tool");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Model => "model",
+            Self::Tool => "tool",
+            Self::Workflow => "workflow",
+            Self::Step => "step",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl fmt::Display for SpanKind {
+    /// Writes the wire name, as [`SpanKind::as_str`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Outcome of a span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -289,6 +315,21 @@ pub mod attr {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn span_kind_as_str_matches_serde() {
+        for kind in [
+            SpanKind::Agent,
+            SpanKind::Model,
+            SpanKind::Tool,
+            SpanKind::Workflow,
+            SpanKind::Step,
+            SpanKind::Custom,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+    }
 
     #[test]
     fn span_times_are_strings_on_the_wire() {

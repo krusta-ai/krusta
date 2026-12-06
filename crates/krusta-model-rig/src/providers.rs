@@ -38,7 +38,9 @@
 
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result};
+use rig_core::catalog::Transport;
 use rig_core::client::env::EnvError;
+use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::{Anthropic, AnthropicConfig};
 use rig_core::providers::gemini::{Gemini, GeminiConfig};
 use rig_core::providers::ollama::{Ollama, OllamaConfig};
@@ -229,6 +231,22 @@ pub(crate) fn non_empty(what: &str, value: String) -> Result<String> {
     }
 }
 
+/// `value` without surrounding whitespace, or `invalid_input` naming `what` unless it is
+/// non-empty printable ASCII without spaces, the shape of a key sent in an HTTP header.
+/// The value itself is never put in the error.
+pub(crate) fn header_secret(what: &str, value: String) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        Err(Error::invalid_input(format!(
+            "{what} must be non-empty printable ASCII without spaces"
+        )))
+    } else if trimmed.len() == value.len() {
+        Ok(value)
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
 /// The credential Rig read from the environment variable `var`, checked like an
 /// explicit key: trimmed, and `invalid_input` naming `var` when blank. Rig's
 /// `env::required` accepts an empty value and leaves this check to its callers.
@@ -243,6 +261,15 @@ pub(crate) fn env_key(var: &str, key: &Secret) -> Result<Secret> {
 /// Rig's environment errors name the variable, never its value.
 pub(crate) fn env_error(err: EnvError) -> Error {
     Error::invalid_input(err.to_string()).with_source(err)
+}
+
+/// Rig's process-wide reqwest client, shared by the Foundry and Cloudflare providers.
+///
+/// Fails with `unsupported` when rig-core is built without its `reqwest` feature.
+pub(crate) fn shared_http() -> Result<DynHttpClient> {
+    Transport::default()
+        .shared()
+        .ok_or_else(|| Error::unsupported("no HTTP client: rig-core's `reqwest` feature is off"))
 }
 
 #[cfg(test)]
@@ -308,6 +335,19 @@ mod tests {
             env_key("ANTHROPIC_API_KEY", &Secret::from(" k ")).unwrap(),
             Secret::from("k")
         );
+    }
+
+    #[test]
+    fn header_secret_trims_and_refuses_without_echoing() {
+        assert_eq!(header_secret("key", " k-1\n".into()).unwrap(), "k-1");
+        for bad in ["", " \t", "has space", "naïve", "bell\u{7}"] {
+            let err = header_secret("key", bad.into()).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+            assert!(
+                bad.trim().is_empty() || !err.message().contains(bad.trim()),
+                "{err}"
+            );
+        }
     }
 
     #[test]

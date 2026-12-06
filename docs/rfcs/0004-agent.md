@@ -35,9 +35,9 @@ crate. The run itself never spawns a task; tests use the workspace `tokio`.
 
 ```rust
 /// Default for `AgentBuilder::max_steps`.
-pub const DEFAULT_MAX_STEPS: u32 = 10;
+pub const DEFAULT_MAX_STEPS: NonZeroU32 = /* 10 */;
 /// Default for `AgentBuilder::max_parallel_tools`.
-pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
+pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = /* 8 */;
 
 /// A model with instructions and tools, run in a loop until it answers.
 /// Cheap to clone (Arc inside), Send + Sync + Clone + 'static (asserted at compile time).
@@ -45,13 +45,16 @@ pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 pub struct Agent { /* Arc<config> */ }
 
 impl Agent {
-    /// The id is validated by `build()`; `&str`, `String` and `AgentId` all work.
-    pub fn builder(id: impl AsRef<str>) -> AgentBuilder;
+    /// `AgentId` (used as is), `&str` and `String` (validated) all work; an invalid id
+    /// is kept and reported by `build()`. `Error: Into<Error>`, not `Error = Error`:
+    /// `AgentId` converts into itself with `Infallible` (std's blanket impl), and
+    /// krusta-core has `From<Infallible> for Error`.
+    pub fn builder(id: impl TryInto<AgentId, Error: Into<Error>>) -> AgentBuilder;
     pub fn id(&self) -> &AgentId;
     pub fn description(&self) -> Option<&str>;
     pub fn tools(&self) -> Vec<ToolSpec>;          // registration order
-    pub fn max_steps(&self) -> u32;
-    pub fn max_parallel_tools(&self) -> usize;
+    pub fn max_steps(&self) -> NonZeroU32;
+    pub fn max_parallel_tools(&self) -> NonZeroUsize;
     pub fn memory(&self) -> Option<&Memory>;
 
     pub async fn generate(&self, input: impl Into<AgentInput>, options: GenerateOptions)
@@ -76,13 +79,13 @@ impl AgentBuilder {
     pub fn tool(self, tool: impl Tool + 'static) -> Self;
     pub fn tool_arc(self, tool: Arc<dyn Tool>) -> Self;
     pub fn tools(self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self;
-    pub fn max_steps(self, max_steps: u32) -> Self;                       // default 10
-    pub fn max_parallel_tools(self, max: usize) -> Self;                  // default 8
+    pub fn max_steps(self, max_steps: NonZeroU32) -> Self;                // default 10
+    pub fn max_parallel_tools(self, max: NonZeroUsize) -> Self;           // default 8
     pub fn memory(self, memory: krusta_memory::Memory) -> Self;           // default none
     pub fn traces(self, exporter: Arc<dyn TraceExporter>) -> Self;        // default none
     pub fn settings(self, settings: ModelSettings) -> Self;
-    /// invalid_input: invalid id, no model, max_steps 0, max_parallel_tools 0,
-    /// two tools with one name.
+    /// invalid_input: invalid id, no model, two tools with one name. (Zero limits
+    /// cannot be expressed: the types are `NonZero*`.)
     pub fn build(self) -> Result<Agent>;
 }
 
@@ -103,7 +106,7 @@ pub struct GenerateOptions {
     pub thread_id: Option<ThreadId>,
     pub resource_id: Option<ResourceId>,
     pub context: RequestContext,
-    pub max_steps: Option<u32>,                   // Some(0) is invalid_input
+    pub max_steps: Option<NonZeroU32>,
     pub settings: Option<ModelSettings>,
     pub model: Option<Arc<dyn ModelProvider>>,
     pub structured_retries: u32,                  // default 1
@@ -163,7 +166,7 @@ One private implementation (`RunState::run_steps`) serves `generate`, `generate_
 events and calls `ModelProvider::generate`; `stream` sends events to a bounded channel and
 calls `ModelProvider::stream`.
 
-1. **Validate first.** Empty input, `max_steps` 0, or (with memory) a `thread_id`
+1. **Validate first.** Empty input, or (with memory) a `thread_id`
    without a `resource_id` → `invalid_input`, before any model call. The run is `Run::for_agent(id)` with the chosen `run_id`, `thread_id` and
    `resource_id`, moved to `running`.
 2. **Instructions** are resolved once per run: the static text, or `instructions_fn`

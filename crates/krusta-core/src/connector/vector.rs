@@ -31,7 +31,8 @@ pub struct VectorRecord {
 
 /// Metadata filter, translated by each backend to its native query language.
 ///
-/// A small, portable subset on purpose: anything every backend can express.
+/// A small subset on purpose. Every backend supports the simple forms of `Eq`, `In` and
+/// `And`; `Or` and `Not` may fail with `unsupported`. See the [`VectorStore`] contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -105,7 +106,21 @@ pub struct VectorMatch {
 ///   [`DistanceMetric::Cosine`] the score is the cosine similarity (1.0 for the same
 ///   direction); for [`DistanceMetric::DotProduct`] the dot product; for
 ///   [`DistanceMetric::Euclidean`] the negated distance.
-/// - [`Filter`]s compare metadata values with JSON equality.
+/// - [`Filter`]s compare metadata values with JSON equality. Strings, booleans and `null`
+///   compare the same on every backend that accepts them; a backend that cannot express a
+///   value (Cloudflare Vectorize rejects `null`, arrays, objects and strings over 64 bytes) fails with
+///   `unsupported`. Numbers may follow the backend's native JSON
+///   equality: Postgres `jsonb` compares them by value (`1` equals `1.0`), while the
+///   in-memory backend compares [`serde_json::Value`]s (`1` differs from `1.0`). Store a
+///   number always in the same form (all integers or all floats) to get the same results
+///   everywhere.
+/// - A filter either returns the right matches or fails with `unsupported`; it never
+///   returns different matches. Every backend supports [`Filter::Eq`], [`Filter::In`] and
+///   [`Filter::And`], but may reject a specific form it cannot express exactly (Cloudflare
+///   Vectorize: the same field twice in one `And`, an empty `In`, field names that are
+///   empty, contain `.` or start with `$`). [`Filter::Or`] and [`Filter::Not`] may fail
+///   with `unsupported` as a whole (Vectorize rejects both). Backend caveats, such as
+///   Vectorize fields without a metadata index, are documented on the backend.
 /// - `delete` ignores missing ids.
 #[async_trait]
 pub trait VectorStore: Send + Sync {

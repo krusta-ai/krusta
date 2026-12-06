@@ -966,6 +966,56 @@ async fn threads_are_created_listed_and_deleted() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
+/// An authenticator can trust a request extension that an outer layer set (RFC 0007's
+/// auth bridge) through `authenticate_parts`; clients cannot set extensions.
+#[tokio::test]
+async fn authenticate_parts_can_read_request_extensions() {
+    #[derive(Clone)]
+    struct Forwarded(String);
+    struct ForwardedAuth;
+    #[async_trait::async_trait]
+    impl krusta_server::Authenticator for ForwardedAuth {
+        async fn authenticate(&self, _headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+            Err(Error::unauthorized("no forwarded user"))
+        }
+        async fn authenticate_parts(
+            &self,
+            parts: &axum::http::request::Parts,
+        ) -> Result<RequestContext> {
+            match parts.extensions.get::<Forwarded>() {
+                Some(Forwarded(user)) => Ok(RequestContext::for_user(user.clone())),
+                None => self.authenticate(&parts.headers).await,
+            }
+        }
+    }
+    async fn whoami(Caller(caller): Caller) -> String {
+        caller.user_id.unwrap_or_default()
+    }
+    let server = Server::builder()
+        .auth(Arc::new(ForwardedAuth))
+        .routes(Router::new().route("/whoami", get(whoami)))
+        .build()
+        .unwrap();
+    let router = server.router();
+
+    let mut forwarded = Request::get("/whoami").body(Body::empty()).unwrap();
+    forwarded.extensions_mut().insert(Forwarded("ana".into()));
+    let res = send(&router, forwarded).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"ana");
+
+    let mut api = Request::get("/v1/agents").body(Body::empty()).unwrap();
+    api.extensions_mut().insert(Forwarded("ana".into()));
+    assert_eq!(send(&router, api).await.status(), StatusCode::OK);
+
+    let plain = Request::get("/v1/agents").body(Body::empty()).unwrap();
+    assert_eq!(
+        send(&router, plain).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 /// Issue #35: a custom route reaches an agent through the shared state, behind auth.
 #[tokio::test]
 async fn custom_routes_reach_agents_and_require_auth() {
@@ -1166,6 +1216,95 @@ async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.status(), RunStatus::Cancelled);
+}
+
+/// A store that keeps runs as JSON, like the database backends, so a target this
+/// version does not know survives in storage.
+#[derive(Default)]
+struct JsonRunStore {
+    threads: krusta_core::memory::MemoryStore,
+    runs: Mutex<std::collections::HashMap<RunId, Value>>,
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::ThreadStore for JsonRunStore {
+    async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
+        self.threads.create_thread(t).await
+    }
+    async fn get_thread(
+        &self,
+        id: &krusta_core::id::ThreadId,
+    ) -> Result<Option<krusta_core::connector::Thread>> {
+        self.threads.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        r: &krusta_core::id::ResourceId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::connector::Thread>> {
+        self.threads.list_threads(r, p).await
+    }
+    async fn delete_thread(&self, id: &krusta_core::id::ThreadId) -> Result<()> {
+        self.threads.delete_thread(id).await
+    }
+    async fn append_messages(&self, t: &krusta_core::id::ThreadId, m: &[Message]) -> Result<()> {
+        self.threads.append_messages(t, m).await
+    }
+    async fn list_messages(
+        &self,
+        t: &krusta_core::id::ThreadId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<Message>> {
+        self.threads.list_messages(t, p).await
+    }
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::RunStore for JsonRunStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        let value = serde_json::to_value(run).unwrap();
+        self.runs.lock().unwrap().insert(run.id.clone(), value);
+        Ok(())
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        let value = self.runs.lock().unwrap().get(id).cloned();
+        Ok(value.map(|v| serde_json::from_value(v).unwrap()))
+    }
+    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
+        self.threads.put_checkpoint(c).await
+    }
+    async fn latest_checkpoint(
+        &self,
+        r: &RunId,
+    ) -> Result<Option<krusta_core::connector::Checkpoint>> {
+        self.threads.latest_checkpoint(r).await
+    }
+}
+
+/// Cancelling a stored run whose target this version does not know is refused, and the
+/// stored target is kept instead of being overwritten with `unknown`.
+#[tokio::test]
+async fn cancel_keeps_a_stored_run_with_an_unknown_target() {
+    let store = Arc::new(JsonRunStore::default());
+    let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
+    run.transition(RunStatus::Running).unwrap();
+    let id = run.id.clone();
+    let mut value = serde_json::to_value(&run).unwrap();
+    value["target"] = json!({"type": "workflow", "workflow_id": "w1"});
+    store.runs.lock().unwrap().insert(id.clone(), value);
+    let server = Server::builder().store(store.clone()).build().unwrap();
+
+    let err = server
+        .state()
+        .runs()
+        .cancel(&id, &RequestContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    let stored = store.runs.lock().unwrap().get(&id).cloned().unwrap();
+    assert_eq!(stored["target"]["type"], "workflow");
+    assert_eq!(stored["target"]["workflow_id"], "w1");
+    assert_eq!(stored["status"], "running");
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use krusta_core::{Error, Result};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, RedisResult, Script};
 
-use crate::ORDER_DIGITS;
+use crate::{ORDER_DIGITS, decode, encode};
 
 /// Default key prefix of [`RedisStore`].
 const DEFAULT_PREFIX: &str = "krusta:";
@@ -206,7 +206,7 @@ fn to_isize(n: usize) -> Result<isize> {
 #[async_trait]
 impl ThreadStore for RedisStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
-        let json = serde_json::to_string(thread)?;
+        let json = encode(thread)?;
         let mut conn = self.conn.clone();
         let created: i64 = CREATE_THREAD
             .key(self.thread_key(&thread.id))
@@ -233,9 +233,7 @@ impl ThreadStore for RedisStore {
             .get(self.thread_key(id))
             .await
             .map_err(Error::backend)?;
-        json.map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(Error::from)
+        json.map(|json| decode(&json)).transpose()
     }
 
     async fn list_threads(
@@ -286,8 +284,8 @@ impl ThreadStore for RedisStore {
             found
                 .into_iter()
                 .flatten()
-                .map(|json| serde_json::from_str(&json))
-                .collect::<serde_json::Result<Vec<Thread>>>()?
+                .map(|json| decode(&json))
+                .collect::<Result<Vec<Thread>>>()?
         };
         Ok(Page { items, next_cursor })
     }
@@ -307,8 +305,8 @@ impl ThreadStore for RedisStore {
     async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
         let jsons = messages
             .iter()
-            .map(serde_json::to_string)
-            .collect::<serde_json::Result<Vec<String>>>()?;
+            .map(encode)
+            .collect::<Result<Vec<String>>>()?;
         let mut conn = self.conn.clone();
         let appended: i64 = APPEND_MESSAGES
             .key(self.thread_key(thread))
@@ -341,8 +339,8 @@ impl ThreadStore for RedisStore {
         jsons.truncate(limit);
         let items = jsons
             .iter()
-            .map(|json| serde_json::from_str(json))
-            .collect::<serde_json::Result<Vec<Message>>>()?;
+            .map(|json| decode(json))
+            .collect::<Result<Vec<Message>>>()?;
         Ok(Page { items, next_cursor })
     }
 }
@@ -350,7 +348,7 @@ impl ThreadStore for RedisStore {
 #[async_trait]
 impl RunStore for RedisStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        let json = serde_json::to_string(run)?;
+        let json = encode(run)?;
         let mut conn = self.conn.clone();
         let result: RedisResult<()> = conn.set(self.key("run", run.id.as_str()), json).await;
         result.map_err(Error::backend)
@@ -362,13 +360,11 @@ impl RunStore for RedisStore {
             .get(self.key("run", id.as_str()))
             .await
             .map_err(Error::backend)?;
-        json.map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(Error::from)
+        json.map(|json| decode(&json)).transpose()
     }
 
     async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        let json = serde_json::to_string(checkpoint)?;
+        let json = encode(checkpoint)?;
         let mut conn = self.conn.clone();
         let expected: i64 = PUT_CHECKPOINT
             .key(self.key("checkpoints", checkpoint.run_id.as_str()))
@@ -393,9 +389,7 @@ impl RunStore for RedisStore {
             .lindex(self.key("checkpoints", run.as_str()), -1)
             .await
             .map_err(Error::backend)?;
-        json.map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(Error::from)
+        json.map(|json| decode(&json)).transpose()
     }
 }
 

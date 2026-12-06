@@ -158,23 +158,18 @@ impl R2BlobStore {
     /// A store for `bucket` in the client's account, with R2 S3 credentials. Shares the
     /// client's connection pool and request timeout.
     pub fn new(
-        client: &CloudflareClient,
+        client: CloudflareClient,
         credentials: R2Credentials,
         bucket: impl Into<String>,
     ) -> Result<Self> {
         let endpoint = format!("https://{}.r2.cloudflarestorage.com", client.account_id());
-        Self::build(
-            client.http().clone(),
-            &endpoint,
-            credentials,
-            bucket,
-            "auto",
-        )
+        Self::build(client.into_http(), &endpoint, credentials, bucket, "auto")
     }
 
     /// A store for `bucket`, reading `CLOUDFLARE_ACCOUNT_ID`,
     /// `CLOUDFLARE_R2_ACCESS_KEY_ID` and `CLOUDFLARE_R2_SECRET_ACCESS_KEY`. No API token is
-    /// needed.
+    /// needed. The store gets its own connection pool (shared by its clones); use
+    /// [`new`](Self::new) to share a [`CloudflareClient`]'s.
     pub fn from_env(bucket: impl Into<String>) -> Result<Self> {
         let account_id = env_var(ENV_ACCOUNT_ID)?;
         check_account_id(&account_id)?;
@@ -189,7 +184,8 @@ impl R2BlobStore {
     }
 
     /// A store for `bucket` on any S3-compatible `endpoint` (for example
-    /// `http://localhost:9000` for `MinIO`), signing for `region` (`auto` for R2).
+    /// `http://localhost:9000` for `MinIO`), signing for `region` (`auto` for R2). The store
+    /// gets its own connection pool, shared by its clones.
     pub fn with_endpoint(
         endpoint: &str,
         credentials: R2Credentials,

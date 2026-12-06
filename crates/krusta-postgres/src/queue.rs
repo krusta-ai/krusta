@@ -8,7 +8,7 @@ use krusta_core::{Error, Result};
 use serde_json::Value;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, execute, get, query_opt};
+use crate::{PgPool, execute, get, query_opt, stored_id};
 
 /// A [`Queue`] on Postgres.
 ///
@@ -104,7 +104,7 @@ impl Queue for PostgresQueue {
         let Json(payload): Json<Value> = get(&row, 2)?;
         Ok(Some(Lease {
             job: Job {
-                id: JobId::try_from(get::<String>(&row, 0)?)?,
+                id: stored_id::<JobId>(&row, 0, "job id")?,
                 queue: get(&row, 1)?,
                 payload,
                 attempts: u32::try_from(attempts)

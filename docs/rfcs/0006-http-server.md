@@ -134,7 +134,10 @@ impl ServerState {
     pub fn agent(&self, id: &AgentId) -> Option<Arc<dyn AgentRunner>>;
     pub fn agents(&self) -> impl Iterator<Item = &Arc<dyn AgentRunner>>;
     pub fn store(&self) -> &Arc<dyn Store>;
-    pub fn runs(&self) -> &RunManager;
+    /// An `Arc`, so a handler can move a clone into a spawned task.
+    pub fn runs(&self) -> &Arc<RunManager>;
+    /// The trace reader given to `ServerBuilder::traces`, if any.
+    pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>>;
 }
 
 /// Request context extractor for custom routes (the authenticated caller).
@@ -160,8 +163,17 @@ pub struct StreamConfig {
     pub retain_finished_for: Duration,      // default 5 minutes
     /// SSE keep-alive comment interval.
     pub keep_alive: Duration,               // default 15 s
+    /// Max runs whose logs are kept at once (running, suspended, or finished within
+    /// `retain_finished_for`); starting one more answers `429 rate_limited`.
+    pub max_live_runs: usize,               // default 10_000
 }
 ```
+
+`StreamConfig` is `#[non_exhaustive]` with a setter per field
+(`StreamConfig::default().max_live_runs(100)`). `max_events_per_run`, `max_live_runs` and
+`keep_alive` must not be zero: `ServerBuilder::build` fails with `invalid_input`. The
+`max_live_runs` bound is approximate under concurrent starts, and a suspended run keeps
+its slot until it is resumed to completion or cancelled.
 
 SSE frames: `id: <seq>`, `event: <type>`, `data: <EventEnvelope JSON>`. The stream ends after
 `run_finished` (or `suspended`). `seq` never restarts: a resumed run continues with the next
@@ -258,6 +270,12 @@ breaking change.
 pub trait Authenticator: Send + Sync {
     /// Ok(context) to let the request in; Err(unauthorized) to answer 401.
     async fn authenticate(&self, headers: &http::HeaderMap) -> Result<RequestContext>;
+    /// What the server calls. Provided: `self.authenticate(&parts.headers)`. Override it
+    /// to read the method, URI or request extensions, which clients cannot set (the
+    /// Laravel auth bridge of RFC 0007 trusts an extension set by Laravel's middleware).
+    async fn authenticate_parts(&self, parts: &http::request::Parts) -> Result<RequestContext> {
+        self.authenticate(&parts.headers).await
+    }
 }
 
 /// Static bearer tokens. Compares SHA-256 digests in constant time (hand-written XOR fold,

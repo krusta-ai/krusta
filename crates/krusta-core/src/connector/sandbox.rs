@@ -30,10 +30,35 @@ pub struct ExecRequest {
     pub timeout: Option<Duration>,
 }
 
+impl ExecRequest {
+    /// A command with no working directory and no timeout.
+    ///
+    /// ```
+    /// use krusta_core::connector::ExecRequest;
+    ///
+    /// let request = ExecRequest::new(["echo", "hi"]);
+    /// assert_eq!(request.command, ["echo", "hi"]);
+    /// assert_eq!(request.cwd, None);
+    /// ```
+    pub fn new<I, S>(command: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            command: command.into_iter().map(Into::into).collect(),
+            cwd: None,
+            timeout: None,
+        }
+    }
+}
+
 /// Result of a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecOutput {
-    /// Exit code. `None` when killed (timeout, signal).
+    /// Exit code. `None` when the command was killed at its timeout, or by a signal when
+    /// the backend can tell (a backend that only sees the shell's status may report
+    /// `128 + signal` instead; see [`Sandbox`]).
     pub exit_code: Option<i32>,
     /// Standard output, lossily decoded as UTF-8.
     pub stdout: String,
@@ -57,6 +82,10 @@ pub trait SandboxProvider: Send + Sync {
 /// - `stdout` and `stderr` of a finished command are what it printed, byte for byte (before
 ///   lossy UTF-8 decoding): nothing is added, trimmed or merged.
 /// - A command still running after `timeout` is killed and returns `exit_code: None`.
+/// - A command killed by a signal *inside* the sandbox should return `exit_code: None`.
+///   Allowed variation: a backend that only sees the exit status of a shell (Daytona) may
+///   return what the shell reports, `128 + signal`, and says so in its docs. Callers must
+///   accept both `None` and `128 + signal` for a command killed by a signal.
 /// - `write_file` creates parent directories; `read_file` of a missing file fails with
 ///   `not_found`.
 /// - `destroy` is idempotent.

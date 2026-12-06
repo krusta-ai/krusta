@@ -87,7 +87,7 @@ impl ModelProvider for RigModel {
             .call(request)
             .await
             .map_err(convert::from_provider_error)?;
-        convert::from_rig_response(&response)
+        convert::from_rig_response(response)
     }
 
     /// Streams the answer as the provider sends it. Tool calls arrive whole; the stream
@@ -122,7 +122,7 @@ fn events(rig_stream: CompletionStream) -> BoxStream<'static, Result<ModelEvent>
         };
         loop {
             match rig_stream.next().await {
-                Some(Ok(item)) => match convert::from_stream_item(&item) {
+                Some(Ok(item)) => match convert::from_stream_item(item) {
                     Ok(Some(event)) => return Some((Ok(event), State::Reading(rig_stream))),
                     Ok(None) => {}
                     Err(err) => return Some((Err(err), State::Done)),

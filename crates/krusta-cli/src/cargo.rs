@@ -8,7 +8,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use serde::Deserialize;
 
 use crate::args::Profile;
-use crate::project::{Project, cargo};
+use crate::project::{Project, Target, cargo};
 
 /// Builds the app's binary and returns its path.
 ///
@@ -36,7 +36,16 @@ pub(crate) fn build(project: &Project, profile: Profile, target: Option<&str>) -
     let mut executable = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
-            let line = line.map_err(crate::io_error("cannot read cargo output"))?;
+            let line = match line {
+                Ok(line) => line,
+                Err(err) => {
+                    // Do not leave Cargo running (or a zombie) behind; the read error is
+                    // what the caller needs to see, so these results are ignored.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(crate::io_error("cannot read cargo output")(err));
+                }
+            };
             if let Some(path) = executable_in(&line, project.bin_name()) {
                 executable = Some(path);
             }
@@ -49,35 +58,28 @@ pub(crate) fn build(project: &Project, profile: Profile, target: Option<&str>) -
         return Err(Error::new(ErrorCode::Backend, "`cargo build` failed"));
     }
     executable.ok_or_else(|| {
-        Error::invalid_input(format!(
-            "`cargo build` did not report a binary named {:?}",
-            project.bin_name()
-        ))
+        Error::new(
+            ErrorCode::Backend,
+            format!(
+                "`cargo build` did not report a binary named {:?}",
+                project.bin_name()
+            ),
+        )
     })
 }
 
 #[derive(Deserialize)]
 struct Message {
     reason: String,
-    #[serde(default)]
-    target: Option<MessageTarget>,
-    #[serde(default)]
+    target: Option<Target>,
     executable: Option<PathBuf>,
-}
-
-#[derive(Deserialize)]
-struct MessageTarget {
-    name: String,
-    kind: Vec<String>,
 }
 
 /// The executable path in one line of `--message-format=json` output, if the line reports
 /// the binary `name`.
 fn executable_in(line: &str, name: &str) -> Option<PathBuf> {
     let message: Message = serde_json::from_str(line).ok()?;
-    let target = message.target?;
-    let is_our_bin = target.name == name && target.kind.iter().any(|kind| kind == "bin");
-    if message.reason == "compiler-artifact" && is_our_bin {
+    if message.reason == "compiler-artifact" && message.target?.is_bin(name) {
         message.executable
     } else {
         None
@@ -98,7 +100,12 @@ pub(crate) fn host_triple() -> Result<String> {
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .map(str::to_owned)
-        .ok_or_else(|| Error::invalid_input("`rustc -vV` did not report a host triple"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Backend,
+                "`rustc -vV` did not report a host triple",
+            )
+        })
 }
 
 #[cfg(test)]

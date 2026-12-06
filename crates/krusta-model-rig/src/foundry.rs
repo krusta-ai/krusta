@@ -2,13 +2,14 @@
 //! **v1** API, authenticated with an API key or Microsoft Entra ID.
 //!
 //! ```no_run
-//! use krusta_model_rig::foundry::{Foundry, FoundryAuth, FoundryEndpoint};
+//! use krusta_model_rig::foundry::{ApiKey, DeploymentName, Foundry, FoundryAuth, FoundryEndpoint};
 //!
 //! # fn run() -> krusta_core::Result<()> {
 //! let endpoint = FoundryEndpoint::try_from("https://my-resource.openai.azure.com")?;
-//! let foundry = Foundry::new(endpoint, FoundryAuth::api_key("<key>"));
-//! let chat = foundry.chat("gpt-4.1-nano")?; // the deployment name
-//! let embedder = foundry.embedding("text-embedding-3-small", 1536)?;
+//! let key = ApiKey::try_from(std::env::var("AZURE_OPENAI_API_KEY").unwrap_or_default())?;
+//! let foundry = Foundry::new(endpoint, FoundryAuth::api_key(key));
+//! let chat = foundry.chat(&DeploymentName::try_from("gpt-4.1-nano")?)?;
+//! let embedder = foundry.embedding(&DeploymentName::try_from("text-embedding-3-small")?, 1536)?;
 //! # let _ = (chat, embedder);
 //! # Ok(())
 //! # }
@@ -42,14 +43,17 @@
 //! [`DeploymentKind::Reasoning`]:
 //!
 //! ```no_run
-//! use krusta_model_rig::foundry::{DeploymentKind, Foundry, FoundryAuth, FoundryEndpoint};
+//! use krusta_model_rig::foundry::{
+//!     ApiKey, DeploymentKind, DeploymentName, Foundry, FoundryAuth, FoundryEndpoint,
+//! };
 //!
 //! # fn run() -> krusta_core::Result<()> {
 //! let foundry = Foundry::new(
 //!     FoundryEndpoint::try_from("https://my-resource.openai.azure.com")?,
-//!     FoundryAuth::api_key("<key>"),
+//!     FoundryAuth::api_key(ApiKey::try_from("<key>")?),
 //! );
-//! let chat = foundry.chat_with("prod-reasoner", DeploymentKind::Reasoning)?;
+//! let deployment = DeploymentName::try_from("prod-reasoner")?;
+//! let chat = foundry.chat_with(&deployment, DeploymentKind::Reasoning)?;
 //! # let _ = chat;
 //! # Ok(())
 //! # }
@@ -111,6 +115,7 @@ use rig_core::providers::openai::wire::{Auth, OPENAI};
 use rig_core::providers::registry::ProviderId;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
+use crate::providers::{header_secret, shared_http};
 use crate::{RigEmbedding, RigModel};
 
 /// OpenTelemetry `gen_ai.provider.name` reported for Foundry models.
@@ -209,6 +214,67 @@ impl FromStr for FoundryEndpoint {
     }
 }
 
+/// The name of a model deployment on a Foundry resource, sent as the request's `model`.
+///
+/// Built with `TryFrom`/`FromStr`, which trim surrounding whitespace and refuse an empty
+/// name or one containing `/`, `?` or `#`. Checked once here, so [`Foundry::chat`] and
+/// [`Foundry::embedding`] never re-check it.
+///
+/// ```
+/// use krusta_model_rig::foundry::DeploymentName;
+///
+/// let deployment = DeploymentName::try_from(" gpt-4.1-nano ")?;
+/// assert_eq!(deployment.as_str(), "gpt-4.1-nano");
+/// assert!(DeploymentName::try_from("").is_err());
+/// assert!("a/b".parse::<DeploymentName>().is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeploymentName(String);
+
+impl DeploymentName {
+    /// The deployment name, trimmed.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DeploymentName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<&str> for DeploymentName {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.is_empty() || value.contains(['/', '?', '#']) || value.contains(char::is_control) {
+            return Err(Error::invalid_input(format!(
+                "invalid Foundry deployment name {value:?}: it must be non-empty and contain no `/`, `?`, `#` or control characters"
+            )));
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl TryFrom<String> for DeploymentName {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::try_from(value.as_str())
+    }
+}
+
+impl FromStr for DeploymentName {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::try_from(s)
+    }
+}
+
 /// How requests to Foundry authenticate. A closed set.
 #[derive(Debug, Clone)]
 pub enum FoundryAuth {
@@ -221,8 +287,16 @@ pub enum FoundryAuth {
 
 impl FoundryAuth {
     /// [`FoundryAuth::ApiKey`] with `key`.
-    pub fn api_key(key: impl Into<String>) -> Self {
-        Self::ApiKey(ApiKey::new(key))
+    ///
+    /// ```
+    /// use krusta_model_rig::foundry::{ApiKey, FoundryAuth};
+    ///
+    /// let auth = FoundryAuth::api_key(ApiKey::try_from("<key>")?);
+    /// assert!(matches!(auth, FoundryAuth::ApiKey(_)));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn api_key(key: ApiKey) -> Self {
+        Self::ApiKey(key)
     }
 
     /// [`FoundryAuth::EntraId`] with `credential` at the default [`FOUNDRY_SCOPE`].
@@ -231,14 +305,39 @@ impl FoundryAuth {
     }
 }
 
-/// A Foundry resource key. `Debug` never shows it.
-#[derive(Clone)]
+/// A Foundry resource key, sent as the `api-key` header.
+///
+/// Built with `TryFrom`, with the rules of [`ApiToken`](crate::cloudflare::ApiToken):
+/// surrounding whitespace (such as the newline of a file or environment variable) is
+/// trimmed, and the rest must be non-empty printable ASCII without spaces. It is never
+/// shown: `Debug` prints `ApiKey(<redacted>)`, there is no `Display`, and errors never
+/// include it.
+///
+/// ```
+/// use krusta_model_rig::foundry::ApiKey;
+///
+/// let key = ApiKey::try_from("secret-key\n")?;
+/// assert_eq!(format!("{key:?}"), "ApiKey(<redacted>)");
+/// assert!(ApiKey::try_from("  ").is_err());
+/// assert!(ApiKey::try_from("has space".to_owned()).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);
 
-impl ApiKey {
-    /// Wraps `key`.
-    pub fn new(key: impl Into<String>) -> Self {
-        Self(key.into())
+impl TryFrom<&str> for ApiKey {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl TryFrom<String> for ApiKey {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        header_secret("a Foundry API key", value).map(Self)
     }
 }
 
@@ -425,15 +524,15 @@ impl Foundry {
 
     /// The chat model served by `deployment` (Chat Completions route), judged a
     /// reasoning model or not by its name ([`DeploymentKind::ByName`]).
-    pub fn chat(&self, deployment: &str) -> Result<RigModel> {
+    pub fn chat(&self, deployment: &DeploymentName) -> Result<RigModel> {
         self.chat_with(deployment, DeploymentKind::ByName)
     }
 
     /// The chat model served by `deployment`, of the given `kind`. Use
     /// [`DeploymentKind::Reasoning`] for a reasoning model whose deployment name does
     /// not say so.
-    pub fn chat_with(&self, deployment: &str, kind: DeploymentKind) -> Result<RigModel> {
-        let deployment = validate_deployment(deployment)?;
+    pub fn chat_with(&self, deployment: &DeploymentName, kind: DeploymentKind) -> Result<RigModel> {
+        let deployment = deployment.as_str();
         Ok(RigModel::new(
             self.chat_model(deployment, kind)?,
             model_info(deployment),
@@ -443,13 +542,17 @@ impl Foundry {
     /// The embedding model served by `deployment`, returning vectors of `dimensions`.
     /// `dimensions` is also sent to the service, which shortens vectors for models that
     /// support it (`text-embedding-3-*`).
-    pub fn embedding(&self, deployment: &str, dimensions: usize) -> Result<RigEmbedding> {
-        let deployment = validate_deployment(deployment)?;
+    pub fn embedding(
+        &self,
+        deployment: &DeploymentName,
+        dimensions: usize,
+    ) -> Result<RigEmbedding> {
         if dimensions == 0 {
             return Err(Error::invalid_input(
                 "embedding dimensions must be positive",
             ));
         }
+        let deployment = deployment.as_str();
         Ok(RigEmbedding::new(
             self.embedding_model(deployment, dimensions)?,
             model_info(deployment),
@@ -479,11 +582,7 @@ impl Foundry {
     fn client(&self) -> Result<rig_core::providers::openai::OpenAI> {
         let http = match &self.http {
             Some(http) => http.clone(),
-            None => rig_core::catalog::Transport::default()
-                .shared()
-                .ok_or_else(|| {
-                    Error::unsupported("no HTTP client: rig-core's `reqwest` feature is off")
-                })?,
+            None => shared_http()?,
         };
         let base = self.endpoint.as_str();
         Ok(match &self.auth {
@@ -518,16 +617,6 @@ impl fmt::Debug for Foundry {
             .field("auth", &auth)
             .finish_non_exhaustive()
     }
-}
-
-fn validate_deployment(deployment: &str) -> Result<&str> {
-    let deployment = deployment.trim();
-    if deployment.is_empty() || deployment.contains(['/', '?', '#']) {
-        return Err(Error::invalid_input(format!(
-            "invalid Foundry deployment name `{deployment}`"
-        )));
-    }
-    Ok(deployment)
 }
 
 /// Rig's model facts for an OpenAI reasoning model served as `deployment`.
@@ -645,6 +734,14 @@ mod tests {
         FoundryEndpoint::try_from("https://res.openai.azure.com").unwrap()
     }
 
+    fn key(value: &str) -> ApiKey {
+        ApiKey::try_from(value).unwrap()
+    }
+
+    fn deployment(value: &str) -> DeploymentName {
+        DeploymentName::try_from(value).unwrap()
+    }
+
     /// Hands out `tok-1`, `tok-2`, ... each valid for `ttl`.
     struct Counting {
         calls: AtomicUsize,
@@ -753,8 +850,8 @@ mod tests {
 
     #[test]
     fn model_info_uses_the_azure_openai_semconv_value() {
-        let foundry = Foundry::new(endpoint(), FoundryAuth::api_key("k"));
-        let model = foundry.chat("my-gpt").unwrap();
+        let foundry = Foundry::new(endpoint(), FoundryAuth::api_key(key("k")));
+        let model = foundry.chat(&deployment("my-gpt")).unwrap();
         assert_eq!(model_info("my-gpt").provider, "azure.ai.openai");
         assert!(format!("{model:?}").contains("azure.ai.openai"));
         assert!(format!("{model:?}").contains("my-gpt"));
@@ -762,31 +859,62 @@ mod tests {
 
     #[test]
     fn invalid_deployments_and_dimensions_are_refused() {
-        let foundry = Foundry::new(endpoint(), FoundryAuth::api_key("k"));
-        for bad in ["", "  ", "a/b", "a?b"] {
+        for bad in ["", "  ", "a/b", "a?b", "a#b", "a\nb", "a\u{1b}[31mb"] {
             assert_eq!(
-                foundry.chat(bad).unwrap_err().code(),
-                ErrorCode::InvalidInput
+                DeploymentName::try_from(bad).unwrap_err().code(),
+                ErrorCode::InvalidInput,
+                "{bad:?}"
             );
+            assert!(bad.parse::<DeploymentName>().is_err());
         }
+        assert_eq!(deployment(" my-gpt\n").as_str(), "my-gpt");
+        assert_eq!(deployment("my-gpt").to_string(), "my-gpt");
+
+        let foundry = Foundry::new(endpoint(), FoundryAuth::api_key(key("k")));
         assert_eq!(
-            foundry.embedding("e", 0).unwrap_err().code(),
+            foundry.embedding(&deployment("e"), 0).unwrap_err().code(),
             ErrorCode::InvalidInput
         );
     }
 
     #[test]
+    fn api_keys_are_trimmed_and_invalid_ones_refused_without_echoing() {
+        assert_eq!(key(" sk-1\n"), key("sk-1"));
+        for bad in ["", " \t", "sk secret", "sk-naïve", "sk-\u{7f}"] {
+            let error = ApiKey::try_from(bad).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidInput, "{bad:?}");
+            assert!(bad.trim().is_empty() || !error.to_string().contains(bad.trim()));
+            assert!(ApiKey::try_from(bad.to_owned()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn trimmed_api_key_is_sent_as_is() {
+        let http = RecordingHttpClient::new(CHAT_REPLY);
+        let foundry =
+            Foundry::new(endpoint(), FoundryAuth::api_key(key("  sk-1\n"))).with_http(http.clone());
+        foundry
+            .chat_model("gpt-4.1-nano", DeploymentKind::ByName)
+            .unwrap()
+            .call(CompletionRequest::new("ping"))
+            .await
+            .unwrap();
+        assert_eq!(header(&http, 0, "api-key").as_deref(), Some("sk-1"));
+    }
+
+    #[test]
     fn debug_never_shows_secrets() {
-        let key = Foundry::new(endpoint(), FoundryAuth::api_key("sk-secret"));
+        let keyed = Foundry::new(endpoint(), FoundryAuth::api_key(key("sk-secret")));
         let token = AccessToken::new("tok-secret", SystemTime::now());
         let entra = FoundryAuth::entra_id(Arc::new(StaticToken::new(token.clone())));
         for text in [
-            format!("{key:?}"),
-            format!("{:?}", FoundryAuth::api_key("sk-secret")),
+            format!("{keyed:?}"),
+            format!("{:?}", FoundryAuth::api_key(key("sk-secret"))),
+            format!("{:?}", key("sk-secret")),
             format!("{token:?}"),
             format!("{entra:?}"),
             format!("{:?}", Foundry::new(endpoint(), entra.clone())),
-            format!("{:?}", key.chat("d").unwrap()),
+            format!("{:?}", keyed.chat(&deployment("d")).unwrap()),
         ] {
             assert!(
                 !text.contains("sk-secret") && !text.contains("tok-secret"),
@@ -799,7 +927,7 @@ mod tests {
     async fn api_key_chat_sends_v1_url_api_key_header_and_body() {
         let http = RecordingHttpClient::new(CHAT_REPLY);
         let foundry =
-            Foundry::new(endpoint(), FoundryAuth::api_key("sk-1")).with_http(http.clone());
+            Foundry::new(endpoint(), FoundryAuth::api_key(key("sk-1"))).with_http(http.clone());
         let response = foundry
             .chat_model("gpt-4.1-nano", DeploymentKind::ByName)
             .unwrap()
@@ -828,7 +956,7 @@ mod tests {
     async fn api_key_embedding_sends_model_dimensions_and_maps_vectors() {
         let http = RecordingHttpClient::new(EMBED_REPLY);
         let foundry =
-            Foundry::new(endpoint(), FoundryAuth::api_key("sk-1")).with_http(http.clone());
+            Foundry::new(endpoint(), FoundryAuth::api_key(key("sk-1"))).with_http(http.clone());
         let response = foundry
             .embedding_model("text-embedding-3-small", 3)
             .unwrap()
@@ -943,7 +1071,7 @@ mod tests {
         // The same through the public `ModelProvider`, streaming or not.
         let model = Foundry::new(endpoint(), FoundryAuth::entra_id(Arc::new(Failing)))
             .with_http(http.clone())
-            .chat("gpt-4.1-nano")
+            .chat(&deployment("gpt-4.1-nano"))
             .unwrap();
         let error = model.generate(&weather_request()).await.unwrap_err();
         assert_eq!(error.code(), ErrorCode::Unauthorized);
@@ -1038,11 +1166,11 @@ mod tests {
     /// The body `kind` sends to `deployment` for [`weather_request`] (`max_output_tokens: 64`).
     async fn sent_cap(deployment: &str, kind: DeploymentKind) -> Value {
         let (http, foundry) = sequenced(
-            FoundryAuth::api_key("sk-1"),
+            FoundryAuth::api_key(key("sk-1")),
             MockHttpResponse::success_typed(Bytes::from(CHAT_REPLY), "application/json"),
         );
         foundry
-            .chat_with(deployment, kind)
+            .chat_with(&self::deployment(deployment), kind)
             .unwrap()
             .generate(&weather_request())
             .await
@@ -1073,7 +1201,7 @@ mod tests {
     #[tokio::test]
     async fn a_reasoning_deployment_still_takes_images() {
         let (http, foundry) = sequenced(
-            FoundryAuth::api_key("sk-1"),
+            FoundryAuth::api_key(key("sk-1")),
             MockHttpResponse::success_typed(Bytes::from(CHAT_REPLY), "application/json"),
         );
         let mut request = weather_request();
@@ -1090,7 +1218,7 @@ mod tests {
             ],
         )];
         foundry
-            .chat_with("prod-reasoner", DeploymentKind::Reasoning)
+            .chat_with(&deployment("prod-reasoner"), DeploymentKind::Reasoning)
             .unwrap()
             .generate(&request)
             .await
@@ -1106,13 +1234,13 @@ mod tests {
     #[tokio::test]
     async fn a_reasoning_deployment_refuses_stop_sequences_before_sending() {
         let (http, foundry) = sequenced(
-            FoundryAuth::api_key("sk-1"),
+            FoundryAuth::api_key(key("sk-1")),
             MockHttpResponse::success_typed(Bytes::from(CHAT_REPLY), "application/json"),
         );
         let mut request = weather_request();
         request.settings.stop = vec!["END".into()];
         let error = foundry
-            .chat_with("prod-reasoner", DeploymentKind::Reasoning)
+            .chat_with(&deployment("prod-reasoner"), DeploymentKind::Reasoning)
             .unwrap()
             .generate(&request)
             .await
@@ -1133,10 +1261,10 @@ mod tests {
             "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
         });
         let (http, foundry) = sequenced(
-            FoundryAuth::api_key("sk-1"),
+            FoundryAuth::api_key(key("sk-1")),
             MockHttpResponse::success_typed(Bytes::from(reply.to_string()), "application/json"),
         );
-        let model = foundry.chat("gpt-4.1-nano").unwrap();
+        let model = foundry.chat(&deployment("gpt-4.1-nano")).unwrap();
         assert_eq!(model.info(), model_info("gpt-4.1-nano"));
 
         let response = model.generate(&weather_request()).await.unwrap();
@@ -1199,7 +1327,7 @@ mod tests {
         );
 
         let events: Vec<ModelEvent> = foundry
-            .chat("gpt-4.1-nano")
+            .chat(&deployment("gpt-4.1-nano"))
             .unwrap()
             .stream(&weather_request())
             .await
@@ -1243,14 +1371,14 @@ mod tests {
     #[tokio::test]
     async fn chat_generate_maps_http_errors_to_krusta_codes() {
         let (_, foundry) = sequenced(
-            FoundryAuth::api_key("sk-1"),
+            FoundryAuth::api_key(key("sk-1")),
             MockHttpResponse::error(
                 StatusCode::TOO_MANY_REQUESTS,
                 r#"{"error":{"message":"slow"}}"#,
             ),
         );
         let error = foundry
-            .chat("gpt-4.1-nano")
+            .chat(&deployment("gpt-4.1-nano"))
             .unwrap()
             .generate(&weather_request())
             .await
@@ -1262,9 +1390,9 @@ mod tests {
     #[tokio::test]
     async fn embedding_embed_sends_inputs_and_returns_f32_vectors() {
         let http = RecordingHttpClient::new(EMBED_REPLY);
-        let model = Foundry::new(endpoint(), FoundryAuth::api_key("sk-1"))
+        let model = Foundry::new(endpoint(), FoundryAuth::api_key(key("sk-1")))
             .with_http(http.clone())
-            .embedding("text-embedding-3-small", 3)
+            .embedding(&deployment("text-embedding-3-small"), 3)
             .unwrap();
         assert_eq!(model.info(), model_info("text-embedding-3-small"));
         assert_eq!(model.dimensions(), 3);
@@ -1290,9 +1418,9 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             r#"{"error":{"message":"no"}}"#,
         );
-        let error = Foundry::new(endpoint(), FoundryAuth::api_key("sk-1"))
+        let error = Foundry::new(endpoint(), FoundryAuth::api_key(key("sk-1")))
             .with_http(http)
-            .embedding("text-embedding-3-small", 3)
+            .embedding(&deployment("text-embedding-3-small"), 3)
             .unwrap()
             .embed(&["hello".to_owned()])
             .await

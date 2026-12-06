@@ -76,3 +76,18 @@ async fn huge_queue_durations_do_not_panic() {
     let err = queue.nack(&lease, Duration::MAX).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
+
+/// Checks build unique ids, so they pass on one shared backend, even run twice in a row.
+#[tokio::test]
+async fn suites_pass_twice_on_one_shared_backend() {
+    let store = Arc::new(MemoryStore::new());
+    let vectors = Arc::new(MemoryVectorStore::new());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let queue = Arc::new(MemoryQueue::new());
+    for _ in 0..2 {
+        krusta_testkit::store::run_all(|| Arc::clone(&store)).await;
+        krusta_testkit::vector::run_all(|| Arc::clone(&vectors)).await;
+        krusta_testkit::blob::run_all(|| Arc::clone(&blobs)).await;
+        krusta_testkit::queue::run_all(|| Arc::clone(&queue), tokio::time::sleep).await;
+    }
+}

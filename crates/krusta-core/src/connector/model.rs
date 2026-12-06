@@ -167,7 +167,11 @@ fn replay(response: ModelResponse) -> Vec<ModelEvent> {
                 name,
                 arguments,
             }),
-            _ => None,
+            // Inputs to the model, not something it generates, so a stream never
+            // carries them. Listed by name so a new part type shows up here.
+            ContentPart::Image { .. } | ContentPart::ToolResult { .. } | ContentPart::Unknown => {
+                None
+            }
         })
         .collect();
     events.push(ModelEvent::Finish {

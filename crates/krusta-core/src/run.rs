@@ -4,6 +4,7 @@
 //! truth for which transitions are legal, and [`Run::transition`] refuses the rest, so no
 //! backend or caller can put a run in an impossible state.
 
+use std::fmt;
 use std::ops::{Add, AddAssign};
 
 use schemars::JsonSchema;
@@ -77,7 +78,15 @@ impl RunStatus {
     }
 }
 
-/// What a run executes.
+impl fmt::Display for RunStatus {
+    /// Writes the wire name, as [`RunStatus::as_str`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a run executes. An open enum: targets may be added in `v1` (a workflow target is
+/// planned), and readers map any target they do not know to `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -87,6 +96,14 @@ pub enum RunTarget {
         /// The agent.
         agent_id: AgentId,
     },
+    /// A target added by a newer version of the protocol, read by an older reader. Never
+    /// created by this version.
+    ///
+    /// Its fields are lost, so a run with this target cannot be executed or resumed, and
+    /// must not be written back to storage. It exists only so old readers do not fail on
+    /// runs from newer servers.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Who started a run: the user and tenant of the request that created it. Servers show a
@@ -193,22 +210,32 @@ pub struct Run {
 /// Convert with `Run::try_from(record)`, which checks the same invariants as
 /// deserialization.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[expect(missing_docs, reason = "the fields mirror `Run`, documented there")]
 pub struct RunRecord {
+    /// Unique id ([`Run::id`]).
     pub id: RunId,
+    /// What runs ([`Run::target`]).
     pub target: RunTarget,
+    /// Current status ([`Run::status`]).
     pub status: RunStatus,
+    /// Conversation the run reads and writes, if any ([`Run::thread_id`]).
     #[serde(default)]
     pub thread_id: Option<ThreadId>,
+    /// Owner of the thread and memory, if any ([`Run::resource_id`]).
     #[serde(default)]
     pub resource_id: Option<ResourceId>,
+    /// Who started the run ([`Run::owner`]).
     #[serde(default)]
     pub owner: Option<RunOwner>,
+    /// Token usage so far ([`Run::usage`]).
     #[serde(default)]
     pub usage: Usage,
+    /// Why the run failed ([`Run::error`]). Must be set exactly when `status` is `failed`,
+    /// or the conversion to [`Run`] fails.
     #[serde(default)]
     pub error: Option<ErrorBody>,
+    /// Creation time ([`Run::created_at`]).
     pub created_at: Timestamp,
+    /// Time of the last change ([`Run::updated_at`]).
     pub updated_at: Timestamp,
 }
 
@@ -299,7 +326,7 @@ impl Run {
     fn check_transition(&self, next: RunStatus) -> Result<()> {
         if !self.status.can_transition_to(next) {
             return Err(Error::conflict(format!(
-                "run `{}` cannot go from {:?} to {next:?}",
+                "run `{}` cannot go from {} to {next}",
                 self.id, self.status
             )));
         }
@@ -336,6 +363,24 @@ mod tests {
         RunStatus::Failed,
         RunStatus::Cancelled,
     ];
+
+    #[test]
+    fn display_is_the_wire_name() {
+        for status in ALL {
+            assert_eq!(status.to_string(), status.as_str());
+        }
+    }
+
+    #[test]
+    fn conflict_message_uses_wire_names() {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let err = run.transition(RunStatus::Completed).unwrap_err();
+        assert!(
+            err.message().contains("from pending to completed"),
+            "{}",
+            err.message()
+        );
+    }
 
     #[test]
     fn terminal_states_never_move() {
@@ -396,6 +441,15 @@ mod tests {
         value["status"] = "failed".into();
         value.as_object_mut().unwrap().remove("error");
         assert!(serde_json::from_value::<Run>(value).is_err());
+    }
+
+    #[test]
+    fn unknown_target_reads_as_unknown() {
+        let run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let mut value = serde_json::to_value(&run).unwrap();
+        value["target"] = serde_json::json!({"type": "workflow", "workflow_id": "w1"});
+        let read: Run = serde_json::from_value(value).unwrap();
+        assert_eq!(read.target, RunTarget::Unknown);
     }
 
     #[test]

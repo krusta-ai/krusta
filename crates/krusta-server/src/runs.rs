@@ -586,7 +586,9 @@ impl RunManager {
     }
 
     /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
-    /// cancelled run. A live run started by another caller is `not_found`.
+    /// cancelled run. A live run started by another caller is `not_found`. A stored run
+    /// whose target this server does not know ([`RunTarget::Unknown`]) is `unsupported`
+    /// and left unchanged.
     pub async fn cancel(self: &Arc<Self>, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
         // In its own task, so the stored run is updated even if the caller goes away.
         let manager = Arc::clone(self);
@@ -606,6 +608,13 @@ impl RunManager {
                 let Some(mut run) = self.stored_run(run_id, caller).await? else {
                     return Err(Error::not_found("run", run_id));
                 };
+                // A target this version does not know lost its fields when read: writing
+                // the run back would replace the real target with `unknown`.
+                if run.target == RunTarget::Unknown {
+                    return Err(Error::unsupported(format!(
+                        "run `{run_id}` has a target this server does not know and cannot be cancelled here"
+                    )));
+                }
                 run.transition(RunStatus::Cancelled)?;
                 self.store.put_run(&run).await?;
                 return Ok(run);
