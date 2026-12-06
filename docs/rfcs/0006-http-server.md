@@ -1,6 +1,6 @@
 # RFC 0006: HTTP server v1 (`krusta-server`)
 
-- Status: Proposed
+- Status: Accepted
 - Phase: 1
 - Issues: #31, #32, #33, #34, #35, #36, #18
 
@@ -60,6 +60,12 @@ pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
 `RunEvent` gains an additive variant, `Message { message: Message }`, sent once per
 completed assistant or tool-results message. The non-streaming response (`RunResult`) is
 built from these events.
+
+`RunEvent::Usage { usage }` (additive) is sent once after each model call with that call's
+tokens. When a runner sends them, the server sums them for the run's `usage`, so a
+cancelled or failed run keeps the usage of the calls that finished, and the `usage` of
+`RunFinished` is informational. A runner that sends none reports its usage only in
+`RunFinished`.
 
 **Who persists messages:** the runner. When `thread_id` is set, the `AgentRunner` (through
 its memory, RFC 0004 in progress) appends the input messages and every `RunEvent::Message`
@@ -266,6 +272,7 @@ PR that adds it (AGENTS.md rule 5):
 | `tokio` (`net`, `signal`), `futures-util` | `krusta-server` | Already used; `net` and `signal` features for binding and graceful shutdown. |
 | `sha2` (already a workspace dependency) | `krusta-server` | Fixed-length digests for the constant-time token compare. No `subtle`: the compare is a short hand-written fold. |
 | `reqwest` (already a workspace dependency) | `krusta-client` | HTTP client with rustls and streaming bodies for SSE. |
+| `@redocly/cli` (npm, dev only) | root `package.json` | Lints `spec/openapi/v1.yaml` in `cargo xtask quality` (check `openapi`, rules in `redocly.yaml`). It resolves the external `$ref`s to `spec/schemas/` that the TypeScript generator also reads; there is no maintained OpenAPI 3.1 linter in Rust. Telemetry is turned off by the check. |
 | `openapi-typescript`, `openapi-fetch` (npm) | `clients/ts` | Type generation from the spec and a typed fetch wrapper; zero runtime dependencies besides `openapi-fetch`. |
 
 ## Alternatives considered

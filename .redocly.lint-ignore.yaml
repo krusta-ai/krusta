@@ -1,0 +1,5 @@
+# Single lint findings that are intended. See redocly.yaml.
+spec/openapi/v1.yaml:
+  operation-4xx-response:
+    # `GET /v1/health` is public and takes no input: it has no client error to describe.
+    - '#/paths/~1v1~1health/get/responses'
