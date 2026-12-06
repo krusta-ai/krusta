@@ -36,7 +36,8 @@ pub struct StreamConfig {
     /// Interval of SSE keep-alive comments.
     pub keep_alive: Duration,
     /// Most runs whose logs are kept at once. Starting a run beyond it answers
-    /// `rate_limited`.
+    /// `rate_limited`. Approximate under concurrent starts. Suspended runs keep their slot
+    /// until they are resumed to completion or cancelled.
     pub max_live_runs: usize,
 }
 
@@ -245,8 +246,23 @@ impl RunManager {
 
     /// Validates the request, stores a pending run, starts the agent and returns the run
     /// id. The run continues in a background task.
+    ///
+    /// The work runs in its own task, so a caller that goes away (a client disconnect, a
+    /// timeout layer) never leaves a run half-started.
     pub async fn start(
         self: &Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        request: CreateRunRequest,
+        context: RequestContext,
+    ) -> Result<RunId> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move { manager.start_detached(agent, request, context).await })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "starting the run panicked"))?
+    }
+
+    async fn start_detached(
+        self: Arc<Self>,
         agent: Arc<dyn AgentRunner>,
         request: CreateRunRequest,
         context: RequestContext,
@@ -329,8 +345,8 @@ impl RunManager {
             persist: tokio::sync::Mutex::new(()),
         });
         self.runs().insert(run_id.clone(), Arc::clone(&entry));
+        self.spawn_drive(Arc::clone(&entry), stream);
         self.persist(&entry).await;
-        self.spawn_drive(entry, stream);
         Ok(run_id)
     }
 
@@ -364,6 +380,41 @@ impl RunManager {
             state.resuming = true;
             Arc::clone(&state.agent)
         };
+        // From here the resume runs in its own task: if the caller goes away, the run still
+        // ends up running or back in a consistent state.
+        let manager = Arc::clone(self);
+        let task_entry = Arc::clone(&entry);
+        let task_run_id = run_id.clone();
+        let task = tokio::spawn(async move {
+            manager
+                .resume_detached(task_entry, &task_run_id, agent, payload, context)
+                .await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(_panic) => {
+                let max = self.config.max_events_per_run;
+                entry.update(|state| {
+                    state.resuming = false;
+                    if state.run.status() == RunStatus::Suspended {
+                        let err = Error::new(ErrorCode::Internal, "resuming the run panicked");
+                        state.close(Outcome::Failed(err.to_body(), None), max);
+                    }
+                });
+                self.persist(&entry).await;
+                Err(Error::new(ErrorCode::Internal, "resuming the run panicked"))
+            }
+        }
+    }
+
+    async fn resume_detached(
+        self: Arc<Self>,
+        entry: Arc<Entry>,
+        run_id: &RunId,
+        agent: Arc<dyn AgentRunner>,
+        payload: Value,
+        context: RequestContext,
+    ) -> Result<Run> {
         let result = agent.resume(run_id, payload, context).await;
         let max = self.config.max_events_per_run;
         let outcome = entry.update(|state| {
@@ -390,15 +441,30 @@ impl RunManager {
                 },
             }
         });
+        let (stream, run) = match outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.persist(&entry).await;
+                return Err(err);
+            }
+        };
+        self.spawn_drive(Arc::clone(&entry), stream);
         self.persist(&entry).await;
-        let (stream, run) = outcome?;
-        self.spawn_drive(entry, stream);
         Ok(run)
     }
 
     /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
     /// cancelled run.
-    pub async fn cancel(&self, run_id: &RunId) -> Result<Run> {
+    pub async fn cancel(self: &Arc<Self>, run_id: &RunId) -> Result<Run> {
+        // In its own task, so the stored run is updated even if the caller goes away.
+        let manager = Arc::clone(self);
+        let run_id = run_id.clone();
+        tokio::spawn(async move { manager.cancel_detached(&run_id).await })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "cancelling the run panicked"))?
+    }
+
+    async fn cancel_detached(&self, run_id: &RunId) -> Result<Run> {
         let Some(entry) = self.entry(run_id) else {
             // Not live in this process: a run left over by a previous process.
             let Some(mut run) = self.store.get_run(run_id).await? else {

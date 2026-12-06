@@ -895,3 +895,42 @@ async fn custom_router_fallbacks_require_auth() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+/// A resume whose caller goes away (client disconnect, timeout layer) must not wedge the
+/// run: it completes in the background and a later cancel answers promptly.
+#[tokio::test]
+async fn a_dropped_resume_does_not_wedge_the_run() {
+    let agent = Arc::new(suspending_agent(Duration::from_millis(100)));
+    let server = Server::builder().agent(agent.clone()).build().unwrap();
+    let state = server.state().clone();
+    let id = state
+        .runs()
+        .start(
+            agent,
+            serde_json::from_value(run_body("x")).unwrap(),
+            RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    state.runs().wait(&id).await.unwrap();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(10),
+        state
+            .runs()
+            .resume(&id, json!({"approved": true}), RequestContext::default()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the resume was dropped mid-way");
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = state.runs().wait(&id).await.unwrap();
+            if result.run.status().is_terminal() {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run finishes on its own");
+    assert_eq!(done.run.status(), RunStatus::Completed);
+}
