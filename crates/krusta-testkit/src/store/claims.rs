@@ -36,15 +36,27 @@ where
     finished_runs_are_never_claimed(make()).await;
     a_run_finished_under_a_live_claim_is_finished(make()).await;
     run_writes_leave_the_claim_alone(make()).await;
-    renewing_extends_the_claim(make(), &wait).await;
     a_release_frees_the_run_and_keeps_the_generation(make()).await;
-    an_expired_claim_is_taken_over_and_fences_the_old_worker(make(), &wait).await;
-    an_expired_claim_nobody_took_stays_current(make(), &wait).await;
+    expiry_checks(&make, &wait).await;
     fenced_transitions_follow_the_claim(make()).await;
     fences_of_another_run_are_internal(make()).await;
+    a_run_never_claimed_takes_no_fenced_writes(make()).await;
     concurrent_claims_have_one_winner(make()).await;
-    concurrent_takeovers_have_one_winner(make(), &wait).await;
     claims_stay_in_their_tenant(make()).await;
+}
+
+/// The checks that wait for a claim to expire.
+async fn expiry_checks<S, F, W, Fut>(make: &F, wait: &W)
+where
+    S: Store,
+    F: Fn() -> S,
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    renewing_extends_the_claim(make(), wait).await;
+    an_expired_claim_is_taken_over_and_fences_the_old_worker(make(), wait).await;
+    an_expired_claim_nobody_took_stays_current(make(), wait).await;
+    concurrent_takeovers_have_one_winner(make(), wait).await;
 }
 
 fn ttl(duration: Duration) -> ClaimTtl {
@@ -578,6 +590,61 @@ pub async fn fences_of_another_run_are_internal(store: impl Store) {
     assert_eq!(
         store.get_run(&local(), &other.id).await.expect("get_run"),
         Some(other)
+    );
+}
+
+/// A fence is current only while its claim exists: on a run nobody claimed, fenced
+/// writes are refused with `conflict` and change nothing.
+pub async fn a_run_never_claimed_takes_no_fenced_writes(store: impl Store) {
+    let run = pending_run();
+    store.put_run(&run).await.expect("put_run");
+    let probe = store
+        .claim_run(
+            &local(),
+            &RunId::generate(),
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await;
+    if unsupported(&probe) {
+        return;
+    }
+    let fence = Fence::new(run.id.clone(), 1);
+    assert_code(
+        store
+            .put_fenced_checkpoint(&local(), &checkpoint(&run.id, 0), &fence)
+            .await,
+        ErrorCode::Conflict,
+        "put_fenced_checkpoint (never claimed)",
+    );
+    assert_code(
+        store
+            .transition_fenced_run(
+                &local(),
+                &run.id,
+                RunStatus::Pending,
+                &running(&run),
+                &fence,
+            )
+            .await,
+        ErrorCode::Conflict,
+        "transition_fenced_run (never claimed)",
+    );
+    assert_code(
+        store.renew_claim(&local(), &fence, ClaimTtl::DEFAULT).await,
+        ErrorCode::Conflict,
+        "renew_claim (never claimed)",
+    );
+    assert_eq!(
+        store.get_run(&local(), &run.id).await.expect("get_run"),
+        Some(run.clone())
+    );
+    assert_eq!(
+        store
+            .latest_checkpoint(&local(), &run.id)
+            .await
+            .expect("latest_checkpoint"),
+        None
     );
 }
 
