@@ -101,13 +101,3 @@ fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
         .with_source(err)
     })
 }
-
-/// Turns the error of re-validating a value read back from Redis (such as an id) into
-/// [`ErrorCode::Backend`], keeping the original error as its source.
-fn corrupt(err: Error) -> Error {
-    Error::new(
-        ErrorCode::Backend,
-        format!("invalid value stored in redis: {}", err.message()),
-    )
-    .with_source(err)
-}
