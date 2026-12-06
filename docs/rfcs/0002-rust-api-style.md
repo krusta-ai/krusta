@@ -47,7 +47,7 @@ against it, and `AGENTS.md` summarizes it for coding agents.
 
 ### Async
 
-9. **Tokio** is the runtime; public futures and types are `Send + Sync` so they work in
+9. **Tokio** is the runtime; public types are `Send + Sync` and public futures are `Send` so they work in
    multi-threaded runtimes and Axum handlers.
 10. **Streams are `futures::Stream`** (`BoxStream<'static, Result<T>>` at trait boundaries).
 11. **Traits meant for `dyn` use `#[async_trait]`.** Native `async fn` in traits (Rust 1.75)
