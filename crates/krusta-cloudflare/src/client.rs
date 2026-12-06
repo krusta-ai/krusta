@@ -1,6 +1,7 @@
 //! The shared HTTP client for Cloudflare's REST API (`api.cloudflare.com/client/v4`).
 
 use std::fmt;
+use std::time::Duration;
 
 use krusta_core::{Error, ErrorCode, Result};
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -9,6 +10,13 @@ use serde::de::DeserializeOwned;
 
 /// Default base URL of the Cloudflare REST API.
 pub const DEFAULT_API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+/// Default limit for a whole request (connect, send, response body). A stalled D1, R2 or
+/// Vectorize call fails with `timeout` instead of hanging the caller.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default limit for opening a connection.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Environment variable holding the Cloudflare account id.
 pub const ENV_ACCOUNT_ID: &str = "CLOUDFLARE_ACCOUNT_ID";
@@ -66,8 +74,18 @@ impl CloudflareClient {
             account_id,
             api_token,
             api_base: DEFAULT_API_BASE.to_owned(),
-            http: http_client()?,
+            http: http_client(DEFAULT_REQUEST_TIMEOUT)?,
         })
+    }
+
+    /// Replaces the limit for a whole request (default [`DEFAULT_REQUEST_TIMEOUT`]). A
+    /// request past it fails with `timeout`. Clones, and stores built from this client
+    /// before the call, keep the old limit and connection pool.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.http = http_client(timeout)?;
+        Ok(self)
     }
 
     /// A client from the `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` environment
@@ -139,9 +157,18 @@ impl CloudflareClient {
     }
 }
 
-/// Builds the shared `reqwest` client (rustls, native root certificates).
-pub(crate) fn http_client() -> Result<reqwest::Client> {
+/// Builds the shared `reqwest` client (rustls, native root certificates), with
+/// [`DEFAULT_CONNECT_TIMEOUT`] and a limit of `timeout` for each request.
+/// Fails with `invalid_input` when `timeout` is zero.
+pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_input(
+            "Cloudflare request timeout must not be zero",
+        ));
+    }
     reqwest::Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
         .build()
         .map_err(|err| Error::backend(format!("cannot build HTTP client: {err}")))
 }
@@ -217,7 +244,8 @@ pub(crate) fn status_error(status: StatusCode, message: &str) -> Error {
     Error::new(code, format!("Cloudflare HTTP {status}: {message}"))
 }
 
-/// Transport errors (DNS, TLS, connection reset, timeout) are `backend`, which is retryable.
+/// Transport errors (DNS, TLS, connection reset) are `backend`, which is retryable;
+/// timeouts are `timeout`.
 pub(crate) fn network_error(err: reqwest::Error) -> Error {
     if err.is_timeout() {
         Error::new(

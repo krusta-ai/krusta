@@ -85,3 +85,29 @@ async fn wrong_credentials_are_unauthorized() {
     let err = store.get("anything").await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unauthorized);
 }
+
+/// Runs without an S3 service: a listener that accepts connections and never answers.
+#[tokio::test]
+async fn stalled_requests_fail_with_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let credentials = R2Credentials::new("key-id", "secret").unwrap();
+    let store = R2BlobStore::with_endpoint(&format!("http://{addr}"), credentials, "b", "auto")
+        .unwrap()
+        .with_request_timeout(std::time::Duration::from_millis(200))
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), store.get("k"))
+        .await
+        .expect("the store's own timeout fires first")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout);
+
+    let zero = store.with_request_timeout(std::time::Duration::ZERO);
+    assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+}
