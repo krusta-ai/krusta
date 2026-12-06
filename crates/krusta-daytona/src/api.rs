@@ -134,7 +134,10 @@ impl Api {
             return Err(Error::invalid_input("max_response_bytes must be positive"));
         }
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", config.api_key))
-            .map_err(|_| Error::invalid_input("DAYTONA_API_KEY contains invalid characters"))?;
+            // `InvalidHeaderValue` never quotes the value, so the key stays out.
+            .map_err(|err| {
+                Error::invalid_input("DAYTONA_API_KEY contains invalid characters").with_source(err)
+            })?;
         auth.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, auth);
@@ -317,6 +320,15 @@ mod tests {
 
     fn code(status: u16, body: &str) -> ErrorCode {
         status_error(StatusCode::from_u16(status).unwrap(), body).code()
+    }
+
+    #[test]
+    fn invalid_api_key_keeps_its_source_without_echoing_the_key() {
+        let err = Api::new(&DaytonaConfig::new("se\ncret")).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let source = std::error::Error::source(&err).expect("a source");
+        let shown = format!("{err} {err:?} {source} {source:?}");
+        assert!(!shown.contains("cret"), "{shown}");
     }
 
     #[test]

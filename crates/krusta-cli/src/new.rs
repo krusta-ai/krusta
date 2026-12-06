@@ -160,7 +160,7 @@ fn render(text: &str, vars: &[(&str, &str)]) -> Result<String> {
 }
 
 fn template_bug(message: impl std::fmt::Display) -> Error {
-    Error::new(krusta_core::ErrorCode::Internal, message.to_string())
+    Error::internal(message.to_string())
 }
 
 /// The `krusta` dependency, as TOML key-value pairs inside an inline table.
@@ -170,6 +170,7 @@ fn krusta_source(source: &KrustaSource) -> Result<String> {
         KrustaSource::Path(path) => {
             let path = path.canonicalize().map_err(|err| {
                 Error::invalid_input(format!("--krusta-path {}: {err}", path.display()))
+                    .with_source(err)
             })?;
             let crate_dir = [path.join("crates").join("krusta"), path.clone()]
                 .into_iter()

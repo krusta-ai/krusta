@@ -345,7 +345,11 @@ impl TypedTool for ReadFile {
             return Err(too_big());
         }
         let content = String::from_utf8(bytes)
-            .map_err(|_| Error::invalid_input(format!("`{}` is not UTF-8 text", input.path)))?;
+            // Keep only the `Utf8Error`: the `FromUtf8Error` holds the whole file.
+            .map_err(|err| {
+                Error::invalid_input(format!("`{}` is not UTF-8 text", input.path))
+                    .with_source(err.utf8_error())
+            })?;
         Ok(ReadFileOutput {
             path: path::relative(&live.root, &file),
             content,

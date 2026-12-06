@@ -210,7 +210,7 @@ async fn stream_exports_before_run_finished_and_runner_and_generate_as_trace() {
 #[tokio::test]
 async fn model_error_sets_error_status_on_the_chat_and_root_spans() {
     let recorder = Arc::new(Recorder::default());
-    let model = ScriptedModel::new([Err(Error::new(ErrorCode::RateLimited, "slow down"))]);
+    let model = ScriptedModel::new([Err(Error::rate_limited("slow down"))]);
     let agent = traced(model, &recorder).build().unwrap();
 
     let err = agent
@@ -405,10 +405,7 @@ async fn model_backend_errors_are_redacted_on_chat_and_root_spans() {
 async fn spans_never_carry_the_message_of_a_model_error() {
     const MARKER: &str = "PROVIDER-ECHO-MARKER-91c2";
     let recorder = Arc::new(Recorder::default());
-    let model = ScriptedModel::new([Err(Error::new(
-        ErrorCode::InvalidInput,
-        format!("bad request: {MARKER}"),
-    ))]);
+    let model = ScriptedModel::new([Err(Error::invalid_input(format!("bad request: {MARKER}")))]);
     let agent = traced(model, &recorder).build().unwrap();
 
     let err = agent

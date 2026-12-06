@@ -189,8 +189,9 @@ impl ThreadStore for PostgresStore {
                 // A message that cannot be serialized is a bug, not bad input.
                 Error::internal(format!("cannot serialize message: {err}")).with_source(err)
             })?;
-        let count = i64::try_from(bodies.len()).map_err(|_| {
+        let count = i64::try_from(bodies.len()).map_err(|err| {
             Error::invalid_input(format!("message count {} is too large", bodies.len()))
+                .with_source(err)
         })?;
 
         let mut client = self.pool.get().await.map_err(Error::backend)?;

@@ -407,8 +407,7 @@ impl RunState {
                 _ => {}
             }
         }
-        Err(Error::new(
-            ErrorCode::Model,
+        Err(Error::model(
             "the model stream ended without a finish event",
         ))
     }

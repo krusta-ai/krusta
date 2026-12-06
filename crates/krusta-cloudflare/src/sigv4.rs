@@ -4,7 +4,7 @@
 //! the official `aws-sigv4` crate would pull in the AWS Smithy runtime.
 
 use hmac::{Hmac, Mac};
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use sha2::{Digest, Sha256};
 
 /// SHA-256 of an empty body, used by every request without a payload.
@@ -57,8 +57,13 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key)
-        .map_err(|err| Error::backend(format!("cannot set up HMAC-SHA256: {err}")))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("cannot set up HMAC-SHA256: {err}"),
+        )
+        .with_source(err)
+    })?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().to_vec())
 }

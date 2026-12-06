@@ -78,7 +78,7 @@ impl ModelProvider for ScriptedModel {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Err(Error::new(ErrorCode::Internal, "script exhausted")))
+            .unwrap_or_else(|| Err(Error::internal("script exhausted")))
     }
 }
 
@@ -200,7 +200,7 @@ impl Tool for Failing {
     }
 
     async fn call(&self, _ctx: &ToolContext, _input: Value) -> Result<Value> {
-        Err(Error::new(ErrorCode::Tool, "disk full"))
+        Err(Error::tool("disk full"))
     }
 }
 

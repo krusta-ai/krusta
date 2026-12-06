@@ -229,12 +229,7 @@ async fn max_steps_stops_the_loop_without_an_error() {
 
 #[tokio::test]
 async fn model_error_fails_generate_and_the_stream() {
-    let failing = || {
-        ScriptedModel::new([Err(krusta_core::Error::new(
-            ErrorCode::RateLimited,
-            "slow down",
-        ))])
-    };
+    let failing = || ScriptedModel::new([Err(krusta_core::Error::rate_limited("slow down"))]);
 
     let err = agent(failing())
         .build()
@@ -413,7 +408,7 @@ async fn usage_events_sum_to_the_run_usage() {
 async fn usage_before_a_failure_is_in_the_failed_run_usage() {
     let model = ScriptedModel::new([
         calls(&[("c1", "echo", json!({"n": 1}))]),
-        Err(krusta_core::Error::new(ErrorCode::RateLimited, "slow down")),
+        Err(krusta_core::Error::rate_limited("slow down")),
     ]);
     let agent = agent(model).tool_arc(Echo::new("echo")).build().unwrap();
 

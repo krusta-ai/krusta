@@ -51,8 +51,9 @@ impl PostgresQueue {
 
 /// A duration as whole microseconds, the resolution of Postgres intervals.
 fn micros(duration: Duration) -> Result<i64> {
-    i64::try_from(duration.as_micros())
-        .map_err(|_| Error::invalid_input(format!("duration {duration:?} is too long")))
+    i64::try_from(duration.as_micros()).map_err(|err| {
+        Error::invalid_input(format!("duration {duration:?} is too long")).with_source(err)
+    })
 }
 
 fn lost_lease(lease: &Lease) -> Error {

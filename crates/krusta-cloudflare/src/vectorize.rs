@@ -209,9 +209,10 @@ fn parse_metric(name: &str) -> Result<DistanceMetric> {
         "cosine" => Ok(DistanceMetric::Cosine),
         "euclidean" => Ok(DistanceMetric::Euclidean),
         "dot-product" => Ok(DistanceMetric::DotProduct),
-        other => Err(Error::backend(format!(
-            "unknown Vectorize metric `{other}`"
-        ))),
+        other => Err(Error::new(
+            ErrorCode::Backend,
+            format!("unknown Vectorize metric `{other}`"),
+        )),
     }
 }
 
@@ -374,7 +375,7 @@ impl VectorizeStore {
     fn cache(&self) -> Result<MutexGuard<'_, HashMap<String, IndexInfo>>> {
         self.indexes
             .lock()
-            .map_err(|_| Error::new(ErrorCode::Internal, "Vectorize cache lock poisoned"))
+            .map_err(|_| Error::internal("Vectorize cache lock poisoned"))
     }
 
     fn path(index: &str, rest: &str) -> String {
@@ -439,12 +440,9 @@ impl VectorizeStore {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "Vectorize mutation `{mutation_id}` on `{index}` not processed in {timeout:?}"
-                    ),
-                ));
+                return Err(Error::timeout(format!(
+                    "Vectorize mutation `{mutation_id}` on `{index}` not processed in {timeout:?}"
+                )));
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -543,10 +541,7 @@ fn ndjson(records: &[VectorRecord]) -> Result<String> {
             metadata: &record.metadata,
         })
         .map_err(|err| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("cannot serialize vector: {err}"),
-            )
+            Error::internal(format!("cannot serialize vector: {err}")).with_source(err)
         })?;
         body.push_str(&line);
         body.push('\n');
