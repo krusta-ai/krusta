@@ -73,7 +73,9 @@ const ORDER_DIGITS: usize = 16;
 /// The manager reconnects automatically and can be cloned to share one connection
 /// between [`RedisCache`], [`RedisStore`] and [`RedisQueue`].
 pub async fn connect(url: &str) -> Result<ConnectionManager> {
-    let client = redis::Client::open(url).map_err(Error::backend)?;
+    // A fixed message: the URL, and its password, never land in the error message.
+    let client = redis::Client::open(url)
+        .map_err(|err| Error::invalid_input("invalid connection URL").with_source(err))?;
     ConnectionManager::new(client).await.map_err(Error::backend)
 }
 
@@ -110,4 +112,17 @@ fn corrupt(err: Error) -> Error {
         format!("invalid value stored in redis: {}", err.message()),
     )
     .with_source(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unparsable_url_is_invalid_input() {
+        // Parsing happens before any network call, so no server is needed.
+        let err = connect("notaurl").await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(std::error::Error::source(&err).is_some());
+    }
 }
