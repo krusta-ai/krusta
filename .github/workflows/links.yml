@@ -27,7 +27,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: mkdir -p result
       - id: lychee
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
@@ -41,10 +40,13 @@ jobs:
           fail: false
           token: ${{ github.token }}
       - name: Classify
+        if: always()
         env:
           EXIT_CODE: ${{ steps.lychee.outputs.exit_code }}
         run: |
-          # lychee: 0 = all links fine, 2 = broken links found, anything else = lychee failed.
+          # lychee: 0 = all links fine, 2 = broken links found, anything else (or no exit code,
+          # when the action itself failed) = lychee failed.
+          mkdir -p result
           case "$EXIT_CODE" in
             0) echo ok > result/status ;;
             2) echo found > result/status ;;
@@ -100,6 +102,8 @@ jobs:
             echo
             echo "Run: $RUN_URL"
             echo
-            cat result/log
+            echo "~~~~~~~~~~text"
+            sed '/^[[:space:]]*~~~/d' result/log
+            echo "~~~~~~~~~~"
           } > body.md
           .github/scripts/report-issue.sh open "$title" scheduled-check body.md

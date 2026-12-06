@@ -9,6 +9,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: stale-prs
+  cancel-in-progress: false
+
 jobs:
   stale:
     runs-on: ubuntu-latest

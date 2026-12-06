@@ -76,21 +76,32 @@ jobs:
           JOB: ${{ matrix.name }}
         run: |
           mkdir -p result
+          # A failed `cargo update` (registry or network trouble) is a broken check, not a
+          # finding: it fails the run without filing an issue.
           set +e
           case "$JOB" in
+            latest-deps) CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow cargo update ;;
+            msrv) cargo +1.97.1 update ;;
+            *) true ;;
+          esac > result/log 2>&1
+          rc=$?
+          if [[ $rc -ne 0 ]]; then
+            cat result/log
+            echo "error-$rc" > result/status
+            exit 0
+          fi
+          case "$JOB" in
             latest-deps)
-              CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow cargo update \
-                && cargo test --workspace --all-features
+              cargo test --workspace --all-features
               ;;
             beta)
               cargo +beta test --workspace --all-features
               ;;
             msrv)
-              cargo update \
-                && cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona \
+              cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona \
                 && cargo +1.97.1 check -p krusta-model-rig --all-targets
               ;;
-          esac > result/log 2>&1
+          esac >> result/log 2>&1
           rc=$?
           set -e
           cat result/log

@@ -121,7 +121,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RUNS: ${{ env.RUNS }}
         run: |
           set -euo pipefail
           title="Flaky or failing tests found by the weekly run"
@@ -154,6 +153,9 @@ jobs:
               echo "| Test | Failed runs |"
               echo "| --- | --- |"
               sort result/failed.txt | uniq -c | sort -rn | while read -r count name; do
+                # Test names come from test output: keep only characters a Rust test path can hold, so
+                # nothing in them can render as Markdown, a link or an @mention.
+                name="$(printf '%s' "$name" | tr -cd 'A-Za-z0-9_:./ ()-' | cut -c1-200)"
                 echo "| \`$name\` | $count of $RUNS |"
               done
             fi
