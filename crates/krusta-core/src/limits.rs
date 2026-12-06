@@ -313,7 +313,8 @@ impl Permit {
 /// - A permit expires after `ttl` unless renewed, so a worker that dies returns what it
 ///   held. `renew` of an expired or unknown permit fails with `conflict`.
 /// - `settle` corrects the reservation with the real usage and releases its concurrency
-///   slot. It consumes the permit.
+///   slot. It consumes the permit; settling an expired, unknown or already settled permit
+///   fails with `conflict`.
 /// - Keys other than [`RateKey::ProviderKey`] are counted inside `tenant`.
 /// - A limiter that cannot keep one of these rules answers `unsupported` (rule 22).
 #[async_trait]
