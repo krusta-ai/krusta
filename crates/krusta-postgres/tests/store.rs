@@ -1,18 +1,18 @@
 //! `PostgresStore` against a real database (skipped without `KRUSTA_TEST_POSTGRES_URL`).
 
 // Test setup helpers outside `#[test]` functions may unwrap too.
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod common;
 
 use common::TestDb;
 use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId};
+use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::time::Timestamp;
-use krusta_postgres::PostgresStore;
+use krusta_postgres::{PostgresQueue, PostgresStore, schema};
 
 async fn store(db: &TestDb) -> PostgresStore {
     let store = PostgresStore::from_pool(db.pool.clone());
@@ -185,5 +185,88 @@ async fn connect_opens_a_pool_and_migrates() {
     store.create_thread(&thread).await.unwrap();
     assert_eq!(store.get_thread(&thread.id).await.unwrap(), Some(thread));
     store.pool().close();
+    db.drop().await;
+}
+
+/// The schema version `migrate()` recorded for `component`, if any.
+async fn schema_version(db: &TestDb, component: &str) -> Option<i64> {
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .query_opt(
+            "SELECT version FROM krusta_schema_versions WHERE component = $1",
+            &[&component],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+#[tokio::test]
+async fn migrate_records_the_schema_version_and_runs_twice() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = PostgresStore::from_pool(db.pool.clone());
+    store.migrate().await.unwrap();
+    assert_eq!(schema_version(&db, "store").await, Some(1));
+    store.migrate().await.unwrap();
+    assert_eq!(schema_version(&db, "store").await, Some(1));
+
+    // Each backend has its own version.
+    PostgresQueue::from_pool(db.pool.clone())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(schema_version(&db, "queue").await, Some(1));
+    assert_eq!(schema_version(&db, "vector").await, None);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn migrate_adopts_tables_created_before_versions_were_recorded() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    // A database migrated by an older release: the tables, a row, no version table.
+    let client = db.pool.get().await.unwrap();
+    client.batch_execute(schema::STORE).await.unwrap();
+    client
+        .execute(
+            "INSERT INTO krusta_threads (id, resource_id, created_at) VALUES ('t1', 'r1', 0)",
+            &[],
+        )
+        .await
+        .unwrap();
+    drop(client);
+
+    let store = PostgresStore::from_pool(db.pool.clone());
+    store.migrate().await.unwrap();
+    assert_eq!(schema_version(&db, "store").await, Some(1));
+    let id = ThreadId::try_from("t1").unwrap();
+    assert!(store.get_thread(&id).await.unwrap().is_some());
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn migrate_rejects_a_newer_schema_version() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = PostgresStore::from_pool(db.pool.clone());
+    store.migrate().await.unwrap();
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE krusta_schema_versions SET version = 99 WHERE component = 'store'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
     db.drop().await;
 }

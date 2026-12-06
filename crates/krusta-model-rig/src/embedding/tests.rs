@@ -152,7 +152,7 @@ async fn gemini_splits_requests_at_100_and_keeps_order() {
 
     let vectors = model.embed(&inputs).await.unwrap();
 
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss, reason = "small test values fit exactly")]
     let expected: Vec<Vec<f32>> = (0..101).map(|i| vec![i as f32, 0.0]).collect();
     assert_eq!(vectors, expected);
     let requests = http.requests();

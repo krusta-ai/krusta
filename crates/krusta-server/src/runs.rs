@@ -17,7 +17,7 @@ use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
+use krusta_core::run::{Run, RunOwner, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
@@ -236,26 +236,10 @@ fn log_transition(run_id: &RunId, result: Result<()>) {
     }
 }
 
-/// Who started a run, from the caller's [`RequestContext`]. Only that caller sees the
-/// run while it is live (listing, events, resume, cancel). Callers without a user and
-/// tenant (authentication off) share one owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Owner {
-    user_id: Option<String>,
-    tenant_id: Option<String>,
-}
-
-impl Owner {
-    fn of(context: &RequestContext) -> Self {
-        Self {
-            user_id: context.user_id.clone(),
-            tenant_id: context.tenant_id.clone(),
-        }
-    }
-
-    fn is(&self, context: &RequestContext) -> bool {
-        self.user_id == context.user_id && self.tenant_id == context.tenant_id
-    }
+/// Whether `caller` owns a run with `owner`: the same user and tenant. Callers without a
+/// user and tenant (authentication off) own the runs that have no owner.
+fn owns(owner: Option<&RunOwner>, caller: &RequestContext) -> bool {
+    owner == RunOwner::of(caller).as_ref()
 }
 
 /// Result of looking up a live run for a caller.
@@ -269,8 +253,8 @@ enum Lookup {
 }
 
 struct Entry {
-    /// Who started the run; never changes.
-    owner: Owner,
+    /// Who started the run (a copy of `run.owner`, readable without the lock).
+    owner: Option<RunOwner>,
     state: Mutex<EntryState>,
     /// Bumped after every change, to wake subscribers.
     version: watch::Sender<u64>,
@@ -334,7 +318,7 @@ impl RunManager {
     /// [`Lookup::Hidden`], answered like an unknown run.
     fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
         match self.entry(id) {
-            Some(entry) if entry.owner.is(caller) => Lookup::Live(entry),
+            Some(entry) if owns(entry.owner.as_ref(), caller) => Lookup::Live(entry),
             Some(_) => Lookup::Hidden,
             None => Lookup::NotLive,
         }
@@ -397,9 +381,10 @@ impl RunManager {
         let mut run = Run::for_agent(agent.id().clone());
         run.thread_id = request.thread_id.clone();
         run.resource_id = resource_id.clone();
+        run.owner = RunOwner::of(&context);
+        let owner = run.owner.clone();
         self.store.put_run(&run).await?;
 
-        let owner = Owner::of(&context);
         let input = RunInput::new(run.id.clone(), messages)
             .with_thread(request.thread_id)
             .with_resource(resource_id)
@@ -488,7 +473,7 @@ impl RunManager {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => {
-                return Err(match self.store.get_run(run_id).await? {
+                return Err(match self.stored_run(run_id, &context).await? {
                     Some(_) => Error::conflict(format!(
                         "run `{run_id}` is not live on this server and cannot be resumed"
                     )),
@@ -616,7 +601,7 @@ impl RunManager {
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => {
                 // Not live in this process: a run left over by a previous process.
-                let Some(mut run) = self.store.get_run(run_id).await? else {
+                let Some(mut run) = self.stored_run(run_id, caller).await? else {
                     return Err(Error::not_found("run", run_id));
                 };
                 run.transition(RunStatus::Cancelled)?;
@@ -668,7 +653,7 @@ impl RunManager {
         let entries: Vec<Arc<Entry>> = self
             .runs()
             .values()
-            .filter(|entry| entry.owner.is(caller))
+            .filter(|entry| owns(entry.owner.as_ref(), caller))
             .cloned()
             .collect();
         let mut all: Vec<RunInfo> = entries
@@ -712,8 +697,18 @@ impl RunManager {
         match self.entry_for(run_id, caller) {
             Lookup::Live(entry) => Ok(Some(entry.lock().run.clone())),
             Lookup::Hidden => Ok(None),
-            Lookup::NotLive => self.store.get_run(run_id).await,
+            Lookup::NotLive => self.stored_run(run_id, caller).await,
         }
+    }
+
+    /// The stored run `run_id` if `caller` owns it; another caller's run is `None`, like an
+    /// unknown one.
+    async fn stored_run(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
+        Ok(self
+            .store
+            .get_run(run_id)
+            .await?
+            .filter(|run| owns(run.owner.as_ref(), caller)))
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages
@@ -722,7 +717,7 @@ impl RunManager {
         let entry = match self.entry_for(run_id, caller) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
-            Lookup::NotLive => return Err(self.missing(run_id).await),
+            Lookup::NotLive => return Err(self.missing(run_id, caller).await),
         };
         let mut version = entry.version.subscribe();
         loop {
@@ -755,7 +750,7 @@ impl RunManager {
         let entry = match self.entry_for(run_id, caller) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
-            Lookup::NotLive => return Err(self.missing(run_id).await),
+            Lookup::NotLive => return Err(self.missing(run_id, caller).await),
         };
         let start = after.map_or(0, |seq| seq.saturating_add(1));
         {
@@ -811,8 +806,8 @@ impl RunManager {
     }
 
     /// The error for a run that has no live log.
-    async fn missing(&self, run_id: &RunId) -> Error {
-        match self.store.get_run(run_id).await {
+    async fn missing(&self, run_id: &RunId, caller: &RequestContext) -> Error {
+        match self.stored_run(run_id, caller).await {
             Ok(Some(_)) => Error::conflict(format!(
                 "events of run `{run_id}` are no longer retained by this server"
             )),

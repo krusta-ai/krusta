@@ -13,6 +13,8 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ORDER_DIGITS;
+
 /// Default key prefix of [`RedisQueue`].
 const DEFAULT_PREFIX: &str = "krusta:";
 
@@ -39,7 +41,7 @@ local visible_at = now_millis()
 if ARGV[3] ~= '' then
   visible_at = math.max(visible_at, tonumber(ARGV[3]))
 end
-local member = string.format('%016x', redis.call('INCR', KEYS[4])) .. ':' .. ARGV[1]
+local member = string.format('%0{ORDER_DIGITS}x', redis.call('INCR', KEYS[4])) .. ':' .. ARGV[1]
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
 redis.call('HSET', KEYS[3], ARGV[1], member)
 redis.call('ZADD', KEYS[1], visible_at, member)
@@ -61,7 +63,8 @@ local first = redis.call('ZRANGE', KEYS[1], '-inf', now, 'BYSCORE', 'LIMIT', 0, 
 if not first then
   return false
 end
-local id = string.sub(first, 18)
+-- Skips the order digits and the ':' (Lua strings start at 1).
+local id = string.sub(first, {ORDER_DIGITS} + 2)
 redis.call('ZADD', KEYS[1], now + tonumber(ARGV[1]), first)
 local attempts = redis.call('HINCRBY', KEYS[3], id, 1)
 local token = tostring(redis.call('INCR', KEYS[5]))
@@ -134,6 +137,15 @@ struct StoredJob {
 pub struct RedisQueue {
     conn: ConnectionManager,
     prefix: String,
+}
+
+// The connection is left out: its state is not useful in logs.
+impl std::fmt::Debug for RedisQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisQueue")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RedisQueue {

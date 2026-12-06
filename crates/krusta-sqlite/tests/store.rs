@@ -1,7 +1,7 @@
 //! `SqliteStore` in memory and on a temporary file.
 
 // Test helpers outside `#[test]` functions may unwrap too.
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,6 +96,47 @@ async fn data_survives_reopening_the_file() {
     assert_eq!(latest.seq, 0);
     // Numbering continues after reopening.
     store.put_checkpoint(&checkpoint(&run.id, 1)).await.unwrap();
+}
+
+/// Waits up to 5 seconds for `path` to disappear.
+fn wait_until_removed(path: &std::path::Path) -> bool {
+    for _ in 0..500 {
+        if !path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+/// A store held by a task that never finishes is dropped while the runtime shuts down,
+/// when Tokio may run or cancel the blocking close: either way the drop must not panic
+/// and must still close the connection (closing the last connection removes the `-wal`
+/// file).
+#[test]
+fn dropping_a_store_during_runtime_shutdown_closes_it() {
+    let db = TempDb::new();
+    let mut wal = db.path.clone().into_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = SqliteStore::open(&db.path).await.unwrap();
+        store
+            .create_thread(&Thread::new(ResourceId::try_from("r1").unwrap()))
+            .await
+            .unwrap();
+        assert!(wal.exists());
+        tokio::spawn(async move {
+            let _store = store;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+    });
+    drop(runtime);
+    assert!(wait_until_removed(&wal));
 }
 
 #[tokio::test]

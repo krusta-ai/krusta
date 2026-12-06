@@ -1,3 +1,4 @@
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { loadEnv } from "vite";
 import { defineConfig } from "vitest/config";
@@ -6,7 +7,11 @@ import { defineConfig } from "vitest/config";
 // `pnpm dev` proxies the API to a running `krusta dev` (KRUSTA_URL, default port 4111).
 export default defineConfig(({ mode }) => ({
   base: "/studio/",
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    // Decoded so that a checkout path with spaces or non-ASCII characters still resolves.
+    alias: { "@": decodeURIComponent(new URL("./src", import.meta.url).pathname) },
+  },
   build: {
     outDir: "../crates/krusta-studio/assets",
     emptyOutDir: true,

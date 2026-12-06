@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use krusta_core::id::ToolName;
 use krusta_core::tool::Tool;
 use krusta_core::{Error, ErrorCode, Result};
 use rmcp::model::Tool as RemoteTool;
@@ -22,15 +23,41 @@ use crate::tool::{McpTool, Shared};
 
 type Service = RunningService<RoleClient, ()>;
 
-/// A server tool that was left out of [`McpClient::tools`] because its model-facing name
-/// is not a valid [`ToolName`](krusta_core::id::ToolName).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A server tool that was left out of [`McpClient::tools`] because of its model-facing
+/// name. See [Tool names](McpClient#tool-names).
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SkippedTool {
     /// The tool's name on the server.
     pub name: String,
     /// Why it was skipped.
-    pub reason: String,
+    pub reason: SkipReason,
+}
+
+/// Why a server tool was left out of [`McpClient::tools`].
+///
+/// `Display` gives a lowercase sentence for logs, such as
+/// ``duplicate tool name `files_read` ``.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// The model-facing name (`<prefix>_<server name>`) is not a valid [`ToolName`]: the
+    /// server name holds characters outside `A-Z a-z 0-9 _ -`, or the whole name is longer
+    /// than 64 characters. Holds the [`InvalidInput`](ErrorCode::InvalidInput) error that
+    /// [`ToolName::try_from`] returned, shared so that the reason stays cheap to clone.
+    InvalidName(Arc<Error>),
+    /// An earlier tool of the same listing already has this model-facing name. The first
+    /// one is kept.
+    DuplicateName(ToolName),
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(err) => f.write_str(err.message()),
+            Self::DuplicateName(name) => write!(f, "duplicate tool name `{name}`"),
+        }
+    }
 }
 
 /// The tools of a server, as last listed.
@@ -222,7 +249,7 @@ async fn start_stdio(name: &str, server: StdioServer) -> Result<Service> {
             ErrorCode::Backend,
             format!(
                 "could not start MCP server `{name}` (`{}`): {err}",
-                server.program
+                server.program.to_string_lossy()
             ),
         )
         .with_source(err)
@@ -422,11 +449,11 @@ fn build_tools(shared: &Arc<Shared>, prefix: Option<&str>, listed: Vec<RemoteToo
             Ok(tool) if seen.insert(tool.model_name().clone()) => set.tools.push(Arc::new(tool)),
             Ok(tool) => set.skipped.push(SkippedTool {
                 name: tool.remote_name().to_owned(),
-                reason: format!("duplicate tool name `{}`", tool.model_name()),
+                reason: SkipReason::DuplicateName(tool.model_name().clone()),
             }),
             Err((name, err)) => set.skipped.push(SkippedTool {
                 name,
-                reason: err.message().to_owned(),
+                reason: SkipReason::InvalidName(Arc::new(err)),
             }),
         }
     }
@@ -435,7 +462,32 @@ fn build_tools(shared: &Arc<Shared>, prefix: Option<&str>, listed: Vec<RemoteToo
 
 #[cfg(test)]
 mod tests {
-    use super::UrlRedaction;
+    use std::sync::Arc;
+
+    use krusta_core::ErrorCode;
+    use krusta_core::id::ToolName;
+
+    use super::{SkipReason, UrlRedaction};
+
+    #[test]
+    fn skip_reason_display_and_error() {
+        let err = ToolName::try_from("srv_bad.name".to_owned()).unwrap_err();
+        let reason = SkipReason::InvalidName(Arc::new(err));
+        let SkipReason::InvalidName(inner) = &reason else {
+            panic!("expected InvalidName");
+        };
+        assert_eq!(inner.code(), ErrorCode::InvalidInput);
+        assert!(
+            reason
+                .to_string()
+                .starts_with(r#"tool name "srv_bad.name" must have"#),
+            "{reason}"
+        );
+
+        let name = ToolName::try_from("srv_read".to_owned()).unwrap();
+        let reason = SkipReason::DuplicateName(name);
+        assert_eq!(reason.to_string(), "duplicate tool name `srv_read`");
+    }
 
     #[test]
     fn scrub_hides_every_form_of_the_url_secrets() {
