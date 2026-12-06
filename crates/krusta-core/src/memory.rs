@@ -14,14 +14,16 @@ use async_trait::async_trait;
 
 use serde_json::{Map, Value};
 
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim, ensure_fence_for};
+use crate::claim::{
+    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+};
 use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
     Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
     VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
 };
 use crate::error::{Error, Result};
-use crate::id::{JobId, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -73,6 +75,8 @@ struct StoreState {
     resources: HashMap<(TenantId, String, ResourceId), Resource>,
     /// The latest claim of each run; kept after a release so generations keep growing.
     claims: HashMap<Key<RunId>, StoredClaim>,
+    /// Named leases that are held or were held; a released one is removed.
+    leases: HashMap<LeaseName, NamedLease>,
 }
 
 /// A run's latest claim.
@@ -455,6 +459,62 @@ impl RunStore for MemoryStore {
         let mut state = lock(&self.state)?;
         state.ensure_current(tenant, fence)?;
         Ok(state.transition(tenant, id, from, to))
+    }
+
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let grace = lapse_grace(grace)?;
+        let state = lock(&self.state)?;
+        let now = Timestamp::now().as_millis();
+        let mut lapsed: Vec<RunClaim> = state
+            .claims
+            .iter()
+            .filter(|(_, stored)| {
+                !stored.released && stored.claim.expires_at.as_millis().saturating_add(grace) <= now
+            })
+            .filter(|(run_key, _)| {
+                state
+                    .runs
+                    .get(*run_key)
+                    .is_some_and(|run| !run.status().is_terminal())
+            })
+            .map(|(_, stored)| stored.claim.clone())
+            .collect();
+        lapsed.sort_by(|a, b| {
+            (a.expires_at, &a.tenant_id, &a.run_id).cmp(&(b.expires_at, &b.tenant_id, &b.run_id))
+        });
+        lapsed.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(lapsed)
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let mut state = lock(&self.state)?;
+        let now = Timestamp::now();
+        if let Some(held) = state.leases.get(name)
+            && held.owner != *owner
+            && now < held.expires_at
+        {
+            return Ok(None);
+        }
+        let lease = NamedLease::new(name.clone(), owner.clone(), ttl.expires_at(now));
+        state.leases.insert(name.clone(), lease.clone());
+        Ok(Some(lease))
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let mut state = lock(&self.state)?;
+        if state
+            .leases
+            .get(name)
+            .is_some_and(|held| held.owner == *owner)
+        {
+            state.leases.remove(name);
+        }
+        Ok(())
     }
 }
 
