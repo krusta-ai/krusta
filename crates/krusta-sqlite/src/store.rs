@@ -32,11 +32,67 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
 /// file closes the connection, which checkpoints the write-ahead log into the database
-/// file and may briefly block the dropping thread. See the [crate docs](crate) for
-/// migrations and concurrency.
+/// file. Inside a Tokio runtime that close runs on the blocking thread pool, so the drop
+/// does not block an async worker. See the [crate docs](crate) for migrations and
+/// concurrency.
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<OwnedConnection>>,
+}
+
+/// The store's connection, closed off the async runtime when dropped.
+///
+/// Closing a connection on a file checkpoints the write-ahead log, which is blocking disk
+/// I/O. When a Tokio runtime is available, `Drop` moves the connection to the blocking
+/// thread pool (`spawn_blocking`) and closes it there; otherwise it closes it inline.
+/// While the runtime shuts down, Tokio may refuse or cancel the blocking task; it then
+/// drops the closure, which still closes the connection (no leak, no panic).
+#[derive(Debug)]
+struct OwnedConnection {
+    /// Always `Some` until `Drop` takes it.
+    conn: Option<Connection>,
+    /// Test hook: receives the id of the thread that closed the connection.
+    #[cfg(test)]
+    closed: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
+}
+
+impl OwnedConnection {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn: Some(conn),
+            #[cfg(test)]
+            closed: None,
+        }
+    }
+
+    /// The open connection.
+    fn get_mut(&mut self) -> Result<&mut Connection> {
+        self.conn
+            .as_mut()
+            .ok_or_else(|| Error::backend("SQLite connection already closed"))
+    }
+}
+
+impl Drop for OwnedConnection {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let closed = self.closed.take();
+        let close = move || {
+            drop(conn);
+            #[cfg(test)]
+            if let Some(closed) = closed {
+                let _ = closed.send(std::thread::current().id());
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            // Detached: nothing waits for the close.
+            Ok(runtime) => drop(runtime.spawn_blocking(close)),
+            Err(_) => close(),
+        }
+    }
 }
 
 impl SqliteStore {
@@ -84,7 +140,7 @@ impl SqliteStore {
 
     fn from_connection(conn: Connection) -> Self {
         Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(OwnedConnection::new(conn))),
         }
     }
 
@@ -99,7 +155,7 @@ impl SqliteStore {
             let mut conn = conn
                 .lock()
                 .map_err(|_| Error::backend("SQLite connection lock poisoned"))?;
-            f(&mut conn)
+            f(conn.get_mut()?)
         })
         .await
         .map_err(backend)?
@@ -308,16 +364,15 @@ impl ThreadStore for SqliteStore {
     async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         let id = id.clone();
         self.call(move |conn| {
-            let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
-                ))
-                .map_err(backend)?;
-            let mut rows = stmt.query([id.as_str()]).map_err(backend)?;
-            rows.next()
-                .map_err(backend)?
-                .map(thread_from_row)
-                .transpose()
+            conn.prepare_cached(&format!(
+                "SELECT {THREAD_COLUMNS} FROM krusta_threads WHERE id = ?1"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row([id.as_str()], |row| Ok(thread_from_row(row)))
+                    .optional()
+            })
+            .map_err(backend)?
+            .transpose()
         })
         .await
     }
@@ -556,5 +611,54 @@ impl RunStore for SqliteStore {
             })
         })
         .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+    use std::time::Duration;
+
+    use super::SqliteStore;
+
+    /// Installs the close hook on `store` and returns the receiving end.
+    fn watch_close(store: &SqliteStore) -> mpsc::Receiver<ThreadId> {
+        let (tx, rx) = mpsc::channel();
+        store.conn.lock().unwrap().closed = Some(tx);
+        rx
+    }
+
+    // `#[tokio::test]` runs a current-thread runtime on the test thread, so closing inline
+    // would report the test thread's id.
+    #[tokio::test]
+    async fn dropping_inside_a_runtime_closes_on_another_thread() {
+        let store = SqliteStore::in_memory().unwrap();
+        let closed = watch_close(&store);
+        drop(store);
+        let closed_on = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(closed_on, thread::current().id());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_on_a_worker_closes_on_another_thread() {
+        let (worker, closed) = tokio::spawn(async {
+            let store = SqliteStore::in_memory().unwrap();
+            let closed = watch_close(&store);
+            drop(store);
+            (thread::current().id(), closed)
+        })
+        .await
+        .unwrap();
+        let closed_on = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(closed_on, worker);
+    }
+
+    #[test]
+    fn dropping_outside_a_runtime_closes_inline() {
+        let store = SqliteStore::in_memory().unwrap();
+        let closed = watch_close(&store);
+        drop(store);
+        assert_eq!(closed.try_recv().unwrap(), thread::current().id());
     }
 }

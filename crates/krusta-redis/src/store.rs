@@ -12,20 +12,43 @@ use krusta_core::{Error, Result};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, RedisResult, Script};
 
+use crate::ORDER_DIGITS;
+
 /// Default key prefix of [`RedisStore`].
 const DEFAULT_PREFIX: &str = "krusta:";
 
-/// Inserts a thread unless its id exists, and indexes it under its resource.
+/// Inserts a thread unless its id exists, indexes it under its resource, and records
+/// where it is indexed.
 ///
-/// KEYS: thread, resource index. ARGV: thread JSON, index member. Returns 1 or 0.
+/// KEYS: thread, resource index, index entry. ARGV: thread JSON, index member. Returns 1
+/// or 0.
 static CREATE_THREAD: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
 if redis.call('SET', KEYS[1], ARGV[1], 'NX') then
   redis.call('ZADD', KEYS[2], 0, ARGV[2])
+  redis.call('HSET', KEYS[3], 'index', KEYS[2], 'member', ARGV[2])
   return 1
 end
 return 0
+",
+    )
+});
+
+/// Deletes a thread, its messages and its index member, without reading the thread
+/// JSON, so a corrupt thread can be deleted too.
+///
+/// KEYS: thread, messages, index entry. The resource index is read from the index entry,
+/// which is why it is not in KEYS.
+static DELETE_THREAD: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+local entry = redis.call('HMGET', KEYS[3], 'index', 'member')
+if entry[1] and entry[2] then
+  redis.call('ZREM', entry[1], entry[2])
+end
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+return 1
 ",
     )
 });
@@ -74,6 +97,7 @@ return -1
 /// | `P thread:<thread_id>` | string | the thread, as JSON |
 /// | `P messages:<thread_id>` | list | the thread's messages, as JSON, oldest first |
 /// | `P threads:<resource_id>` | sorted set | index of the resource's threads (see below) |
+/// | `P thread_index:<thread_id>` | hash | the thread's index key (`index`) and member (`member`) |
 /// | `P run:<run_id>` | string | the run, as JSON |
 /// | `P checkpoints:<run_id>` | list | the run's checkpoints, as JSON; index = `seq` |
 ///
@@ -126,6 +150,10 @@ impl RedisStore {
         self.key("messages", id.as_str())
     }
 
+    fn index_entry_key(&self, id: &ThreadId) -> String {
+        self.key("thread_index", id.as_str())
+    }
+
     fn index_key(&self, resource: &ResourceId) -> String {
         self.key("threads", resource.as_str())
     }
@@ -135,16 +163,16 @@ impl RedisStore {
 fn index_member(thread: &Thread) -> String {
     // Map i64 to u64 keeping the order (flip the sign bit), then invert it so that a
     // larger `created_at` gives a smaller member.
-    let ordered = u64::from_ne_bytes(thread.created_at.as_millis().to_ne_bytes()) ^ (1 << 63);
-    format!("{:016x}:{}", !ordered, thread.id)
+    let ordered = thread.created_at.as_millis().cast_unsigned() ^ (1 << 63);
+    format!("{:0ORDER_DIGITS$x}:{}", !ordered, thread.id)
 }
 
 /// Checks that a thread cursor looks like an index member.
 fn check_thread_cursor(cursor: &str) -> Result<()> {
-    let valid = cursor.len() > 17
-        && cursor.as_bytes().get(16) == Some(&b':')
+    let valid = cursor.len() > ORDER_DIGITS + 1
+        && cursor.as_bytes().get(ORDER_DIGITS) == Some(&b':')
         && cursor
-            .get(..16)
+            .get(..ORDER_DIGITS)
             .is_some_and(|order| order.bytes().all(|b| b.is_ascii_hexdigit()));
     if valid {
         Ok(())
@@ -174,6 +202,7 @@ impl ThreadStore for RedisStore {
         let created: i64 = CREATE_THREAD
             .key(self.thread_key(&thread.id))
             .key(self.index_key(&thread.resource_id))
+            .key(self.index_entry_key(&thread.id))
             .arg(json)
             .arg(index_member(thread))
             .invoke_async(&mut conn)
@@ -233,7 +262,7 @@ impl ThreadStore for RedisStore {
         };
         let keys: Vec<String> = members
             .iter()
-            .filter_map(|member| member.get(17..))
+            .filter_map(|member| member.get(ORDER_DIGITS + 1..))
             .map(|id| self.key("thread", id))
             .collect();
         let items = if keys.is_empty() {
@@ -255,20 +284,15 @@ impl ThreadStore for RedisStore {
     }
 
     async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
-        let thread = self.get_thread(id).await?;
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .del(self.thread_key(id))
-            .ignore()
-            .del(self.messages_key(id))
-            .ignore();
-        if let Some(thread) = &thread {
-            pipe.zrem(self.index_key(&thread.resource_id), index_member(thread))
-                .ignore();
-        }
         let mut conn = self.conn.clone();
-        let result: RedisResult<()> = pipe.query_async(&mut conn).await;
-        result.map_err(Error::backend)
+        let _: i64 = DELETE_THREAD
+            .key(self.thread_key(id))
+            .key(self.messages_key(id))
+            .key(self.index_entry_key(id))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(Error::backend)?;
+        Ok(())
     }
 
     async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
@@ -396,6 +420,18 @@ mod tests {
         for member in &members {
             check_thread_cursor(member).unwrap();
         }
+    }
+
+    #[test]
+    fn index_members_put_the_id_after_the_order_digits() {
+        let member = index_member(&thread(5, "thread_1"));
+        assert_eq!(member.len(), ORDER_DIGITS + 1 + "thread_1".len());
+        assert_eq!(member.get(ORDER_DIGITS + 1..), Some("thread_1"));
+        assert_eq!(
+            index_member(&thread(0, "a")),
+            "7fffffffffffffff:a",
+            "the sign bit is flipped, then every bit inverted"
+        );
     }
 
     #[test]

@@ -124,6 +124,17 @@
           "$ref": "#/$defs/RunId",
           "description": "Unique id."
         },
+        "owner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunOwner"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who started the run, if a caller with a user or tenant did."
+        },
         "resource_id": {
           "anyOf": [
             {
@@ -182,6 +193,26 @@
       "minLength": 1,
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "type": "string"
+    },
+    "RunOwner": {
+      "description": "Who started a run: the user and tenant of the request that created it. Servers show a\nrun only to its owner.",
+      "properties": {
+        "tenant_id": {
+          "description": "The caller's tenant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_id": {
+          "description": "The caller's user.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "RunStatus": {
       "description": "Lifecycle of a run.\n\n```text\npending ──► running ──► completed\n   │          │  ▲\n   │          ▼  │\n   │       suspended          (waiting for a person or an event)\n   │          │\n   └──────────┴──────► failed | cancelled\n```",
