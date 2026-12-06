@@ -86,7 +86,7 @@ when their pull request merges.
    cargo xtask quality --json   # must print "ok": true
    ```
 
-   It runs fmt, clippy, tests and doctests, rustdoc, schema drift, cargo-deny,
+   It runs fmt, clippy, tests and doctests, rustdoc, schema drift, error sources, cargo-deny,
    cargo-machete, each Cargo feature on its own (cargo-hack) and, after the first release,
    cargo-semver-checks against the latest `vX.Y.Z` tag. CI runs the same command with
    `--strict`, plus MSRV, templates, backend conformance and the TypeScript client.
