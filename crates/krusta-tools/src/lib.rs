@@ -19,7 +19,7 @@ mod http_fetch;
 
 pub use http_fetch::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CHARS, DEFAULT_TIMEOUT, HttpFetch, HttpFetchBuilder,
-    HttpFetchInput, HttpFetchOutput, MAX_REDIRECTS, NetworkAccess,
+    HttpFetchInput, HttpFetchOutput, MAX_CHARS_LIMIT, MAX_REDIRECTS, NetworkAccess,
 };
 
 #[cfg(test)]

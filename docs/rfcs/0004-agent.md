@@ -403,6 +403,7 @@ pub const DEFAULT_MAX_CHARS: usize = 100_000;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);         // whole call
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);  // per connection
 pub const MAX_REDIRECTS: usize = 5;
+pub const MAX_CHARS_LIMIT: usize = 10_000_000;                         // largest max_chars
 
 /// Which addresses `http_fetch` may connect to.
 #[non_exhaustive]
@@ -427,7 +428,9 @@ impl HttpFetchBuilder {
     pub fn timeout(self, timeout: Duration) -> Self;
     pub fn connect_timeout(self, timeout: Duration) -> Self;
     pub fn network_access(self, network: NetworkAccess) -> Self;
-    /// invalid_input: a zero limit, or an allow-list entry that is not a bare host.
+    /// invalid_input: a zero limit, max_chars above MAX_CHARS_LIMIT, or an allow-list entry
+    /// that is not one exact host (no wildcard, port, path or userinfo) or that the
+    /// network access refuses (a private address or `localhost` under `Public`).
     pub fn build(self) -> Result<HttpFetch>;
 }
 
@@ -455,7 +458,9 @@ Rules of `http_fetch`:
   `truncated: true`.
 - Errors: a refused URL is `invalid_input`; running out of time is `timeout`; a refused
   redirect or DNS answer, or a connection failure, is `tool` with the cause chain in the
-  message. None of these codes is masked by the tool loop, so the model sees why.
+  message. None of these codes is masked by the tool loop, so the model sees why. A
+  refused DNS answer does not name the address, so a model cannot map a private network
+  through refused names.
 
 `ask_user` joins this crate once tool approval (#19) lands.
 

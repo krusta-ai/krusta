@@ -28,6 +28,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default for [`HttpFetchBuilder::connect_timeout`]: 5 seconds per connection.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Largest [`HttpFetchBuilder::max_chars`]: 10,000,000 characters (at most 40 MB read).
+pub const MAX_CHARS_LIMIT: usize = 10_000_000;
+
 /// Most redirects one call follows. Every hop is checked like the first URL.
 pub const MAX_REDIRECTS: usize = 5;
 
@@ -161,7 +164,10 @@ impl HttpFetchBuilder {
     /// Adds a host to the allow-list. Once a host is added, only listed hosts are fetched,
     /// on every redirect too. A host is a domain name (`example.com`, which does not cover
     /// its subdomains) or an IP address (`[::1]` for IPv6), matched case-insensitively and
-    /// on any port. The allow-list narrows [`NetworkAccess`], it never widens it.
+    /// on any port. The allow-list narrows [`NetworkAccess`], it never widens it:
+    /// [`build`](Self::build) refuses wildcards, ports, paths, userinfo, and hosts the
+    /// network access refuses (`localhost` or a private address under
+    /// [`NetworkAccess::Public`]).
     pub fn allow_host(mut self, host: impl Into<String>) -> Self {
         self.allowed_hosts.push(host.into());
         self
@@ -179,7 +185,8 @@ impl HttpFetchBuilder {
 
     /// Most characters of body text returned; longer bodies are cut and marked
     /// `truncated`. At most four times this many bytes are read. Default
-    /// [`DEFAULT_MAX_CHARS`]; zero fails [`build`](Self::build).
+    /// [`DEFAULT_MAX_CHARS`]; zero or more than [`MAX_CHARS_LIMIT`] fails
+    /// [`build`](Self::build).
     pub fn max_chars(mut self, max_chars: usize) -> Self {
         self.max_chars = max_chars;
         self
@@ -208,10 +215,15 @@ impl HttpFetchBuilder {
     /// Builds the tool. Fails with `invalid_input` when a limit is zero or a host in the
     /// allow-list is not a valid host.
     pub fn build(self) -> Result<HttpFetch> {
-        if self.max_chars == 0 {
-            return Err(Error::invalid_input(
-                "http_fetch max_chars must not be zero",
-            ));
+        self.build_with(PublicResolver::default())
+    }
+
+    /// [`build`](Self::build), with the resolver used under [`NetworkAccess::Public`].
+    fn build_with(self, resolver: PublicResolver) -> Result<HttpFetch> {
+        if self.max_chars == 0 || self.max_chars > MAX_CHARS_LIMIT {
+            return Err(Error::invalid_input(format!(
+                "http_fetch max_chars must be between 1 and {MAX_CHARS_LIMIT}"
+            )));
         }
         if self.timeout.is_zero() || self.connect_timeout.is_zero() {
             return Err(Error::invalid_input("http_fetch timeouts must not be zero"));
@@ -222,7 +234,7 @@ impl HttpFetchBuilder {
             Some(
                 self.allowed_hosts
                     .iter()
-                    .map(|host| normalize_allowed_host(host))
+                    .map(|host| normalize_allowed_host(host, self.network))
                     .collect::<Result<HashSet<_>>>()?,
             )
         };
@@ -250,7 +262,7 @@ impl HttpFetchBuilder {
             // A proxy resolves names itself, out of reach of the DNS check.
             .no_proxy();
         if self.network == NetworkAccess::Public {
-            builder = builder.dns_resolver(Arc::new(PublicResolver));
+            builder = builder.dns_resolver(Arc::new(resolver));
         }
         let client = builder.build().map_err(|err| {
             Error::new(
@@ -392,6 +404,19 @@ struct UrlPolicy {
 }
 
 impl UrlPolicy {
+    /// Whether `host` is `localhost` (or a subdomain) or an address that is not public.
+    /// Domains are already lowercase (the URL and host parsers lowercase them).
+    fn is_local<S: AsRef<str>>(host: &Host<S>) -> bool {
+        match host {
+            Host::Domain(name) => {
+                let name = name.as_ref().trim_end_matches('.');
+                name == "localhost" || name.ends_with(".localhost")
+            }
+            Host::Ipv4(ip) => !address::is_public((*ip).into()),
+            Host::Ipv6(ip) => !address::is_public((*ip).into()),
+        }
+    }
+
     fn check(&self, url: &Url) -> std::result::Result<(), Refused> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Refused(format!(
@@ -405,21 +430,10 @@ impl UrlPolicy {
         let host = url
             .host()
             .ok_or_else(|| Refused("the URL has no host".to_owned()))?;
-        if self.network == NetworkAccess::Public {
-            let blocked = match host {
-                Host::Domain(name) => {
-                    let name = name.trim_end_matches('.');
-                    name.eq_ignore_ascii_case("localhost")
-                        || name.to_ascii_lowercase().ends_with(".localhost")
-                }
-                Host::Ipv4(ip) => !address::is_public(ip.into()),
-                Host::Ipv6(ip) => !address::is_public(ip.into()),
-            };
-            if blocked {
-                return Err(Refused(format!(
-                    "`{host}` is a local, private or reserved address"
-                )));
-            }
+        if self.network == NetworkAccess::Public && Self::is_local(&host) {
+            return Err(Refused(format!(
+                "`{host}` is a local, private or reserved address"
+            )));
         }
         if let Some(allowed) = &self.allowed_hosts {
             let key = host_key(&host);
@@ -433,41 +447,60 @@ impl UrlPolicy {
 
 /// The form hosts are compared in: the URL parser's (lowercase, IDNA, canonical IP
 /// addresses), without a trailing dot.
-fn host_key(host: &Host<&str>) -> String {
+fn host_key<S: AsRef<str>>(host: &Host<S>) -> String {
     host.to_string().trim_end_matches('.').to_owned()
 }
 
-/// Parses an allow-list entry like the host of a URL, so that both compare equal.
-fn normalize_allowed_host(host: &str) -> Result<String> {
+/// Parses an allow-list entry like the host of a URL, so that both compare equal, and
+/// refuses entries that could never match under `network`.
+fn normalize_allowed_host(host: &str, network: NetworkAccess) -> Result<String> {
+    let invalid =
+        |why: &str| Error::invalid_input(format!("`{host}` is not a valid http_fetch host: {why}"));
     let trimmed = host.trim();
-    let invalid = || Error::invalid_input(format!("`{host}` is not a valid host for http_fetch"));
-    if trimmed.is_empty() || trimmed.contains(['/', ':', '@']) && !trimmed.starts_with('[') {
-        return Err(invalid());
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return Err(invalid(
+            "give one exact host name or IP address, without wildcards",
+        ));
     }
-    let url =
-        Url::parse(&format!("http://{trimmed}/")).map_err(|err| invalid().with_source(err))?;
-    if url.port().is_some() || url.path() != "/" {
-        return Err(invalid());
+    let parsed = Host::parse(trimmed).map_err(|err| invalid("not a host").with_source(err))?;
+    if network == NetworkAccess::Public && UrlPolicy::is_local(&parsed) {
+        return Err(invalid(
+            "a local, private or reserved address is never fetched with NetworkAccess::Public",
+        ));
     }
-    let parsed = url.host().ok_or_else(invalid)?;
     Ok(host_key(&parsed))
 }
 
 /// DNS resolution that fails when any address of the answer is not public, so a
 /// connection only ever goes to checked addresses.
-#[derive(Debug)]
-struct PublicResolver;
+#[derive(Debug, Clone, Default)]
+struct PublicResolver {
+    /// Test-only DNS answers, by host name, used instead of a real lookup.
+    #[cfg(test)]
+    fixed: std::collections::HashMap<String, std::net::IpAddr>,
+}
+
+impl PublicResolver {
+    async fn lookup(&self, host: &str) -> std::io::Result<Vec<SocketAddr>> {
+        #[cfg(test)]
+        if let Some(ip) = self.fixed.get(host) {
+            return Ok(vec![SocketAddr::new(*ip, 0)]);
+        }
+        Ok(tokio::net::lookup_host((host, 0)).await?.collect())
+    }
+}
 
 impl Resolve for PublicResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let resolver = self.clone();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if let Some(addr) = addrs.iter().find(|addr| !address::is_public(addr.ip())) {
+            let addrs = resolver.lookup(&host).await?;
+            if addrs.iter().any(|addr| !address::is_public(addr.ip())) {
+                // The address itself stays out of the message: the model reads it, and
+                // could otherwise map a private network through refused names.
                 return Err(Box::new(Refused(format!(
-                    "`{host}` resolves to {}, a local, private or reserved address",
-                    addr.ip()
+                    "`{host}` resolves to a local, private or reserved address"
                 ))) as Box<dyn StdError + Send + Sync>);
             }
             if addrs.is_empty() {
@@ -487,7 +520,7 @@ mod tests {
             allowed_hosts: (!hosts.is_empty()).then(|| {
                 hosts
                     .iter()
-                    .map(|host| normalize_allowed_host(host).unwrap())
+                    .map(|host| normalize_allowed_host(host, network).unwrap())
                     .collect()
             }),
             network,
@@ -568,10 +601,22 @@ mod tests {
     }
 
     #[test]
-    fn allow_list_never_reaches_private_addresses() {
-        let list = policy(&["127.0.0.1", "localhost"], NetworkAccess::Public);
-        assert!(check(&list, "http://127.0.0.1/").is_err());
-        assert!(check(&list, "http://localhost/").is_err());
+    fn public_access_refuses_local_allow_list_entries() {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "[::1]",
+            "localhost",
+            "api.localhost",
+        ] {
+            let err = HttpFetch::builder().allow_host(host).build().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{host}");
+            HttpFetch::builder()
+                .network_access(NetworkAccess::Unrestricted)
+                .allow_host(host)
+                .build()
+                .unwrap();
+        }
     }
 
     #[test]
@@ -582,6 +627,10 @@ mod tests {
             "https://example.com",
             "example.com/path",
             "example.com:443",
+            "example.com?x",
+            "example.com#f",
+            "[::1]@evil.com",
+            "*.example.com",
             "user@example.com",
             "exa mple.com",
         ] {
@@ -603,11 +652,46 @@ mod tests {
 
     #[tokio::test]
     async fn resolver_refuses_names_with_private_addresses() {
-        let err = PublicResolver
+        let err = PublicResolver::default()
             .resolve("localhost".parse().unwrap())
             .await
             .err()
             .unwrap();
         assert!(err.to_string().contains("private or reserved"), "{err}");
+        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+    }
+
+    /// A `Public` tool whose DNS answers `rebind.test` with the local test server.
+    fn rebinding_tool() -> HttpFetch {
+        let resolver = PublicResolver {
+            fixed: [("rebind.test".to_owned(), [127, 0, 0, 1].into())].into(),
+        };
+        HttpFetch::builder().build_with(resolver).unwrap()
+    }
+
+    #[tokio::test]
+    async fn names_resolving_to_private_addresses_are_never_connected() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tool = rebinding_tool();
+        let url = format!("http://rebind.test:{}/", server.address().port());
+        let err = krusta_core::tool::Tool::call(&tool, &ctx(), serde_json::json!({ "url": url }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Tool, "{err}");
+        assert!(err.message().contains("private or reserved"), "{err}");
+        assert!(!err.message().contains("127.0.0.1"), "{err}");
+    }
+
+    fn ctx() -> ToolContext {
+        use krusta_core::id::{RunId, ToolCallId};
+        ToolContext::new(RunId::generate(), ToolCallId::generate())
     }
 }
