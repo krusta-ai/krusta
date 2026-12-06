@@ -34,7 +34,7 @@ implements an existing trait.
 Process: open an issue labelled `type:rfc`, then a pull request that adds
 `docs/rfcs/NNNN-short-title.md` from the template in the [RFC index](../rfcs/README.md). The
 RFC holds the complete types (structs, enums, traits, errors, with doc comments) and the
-reasons behind them. It merges as `Accepted` after review; the code follows in separate pull
+reasons behind them. It merges as `Proposed` for discussion and is marked `Accepted` once maintainers agree; the code follows in separate pull
 requests that reviewers check against it. Changing an accepted RFC takes a new pull request
 that says what changed and why.
 
@@ -79,7 +79,11 @@ traces) is specified in [`spec/`](../../spec), generated from the Rust types in
 
 The MSRV is declared in the workspace `Cargo.toml` (`rust-version`) and in `clippy.toml`,
 and tested in CI. Raising it is a minor-version change, needs a reason (a language or
-library feature we use), and updates both files and the README.
+library feature we use), and updates every place that names it: the workspace
+`Cargo.toml`, `clippy.toml`, the MSRV job in `.github/workflows/ci.yml`, the README,
+`CONTRIBUTING.md` and RFC 0002. A crate behind an optional feature may declare a higher
+`rust-version` when a dependency requires it (today `krusta-model-rig`, because of
+`rig-core`); the MSRV job then leaves that crate out and says why.
 
 ## Cargo features
 

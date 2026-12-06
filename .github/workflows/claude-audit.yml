@@ -54,9 +54,13 @@ jobs:
             1. Read AGENTS.md and CLAUDE.md (if present) and any RFCs or docs they point to.
                Their rules are the standard you audit against.
             2. Find concrete problems of two kinds:
-               - security: vulnerabilities with a real way to exploit them, committed secrets,
-                 unsafe GitHub Actions workflows, risky dependencies;
+               - security: defence-in-depth hardening with no known way to exploit it today
+                 (a missing limit, an over-broad workflow permission, a risky dependency);
                - best-practice: code that breaks a specific written rule of the project.
+               This repository and its run logs are public. Never describe a vulnerability
+               that can be exploited, or a committed secret: count it in
+               `withheld_vulnerabilities` and give no detail at all (no file, no title).
+               Maintainers then audit privately, as SECURITY.md describes.
                Every problem must point to a file and line. Skip matters of taste, and skip
                anything you are not confident about.
             3. List the issues already filed by earlier audits:
@@ -75,7 +79,7 @@ jobs:
             --permission-mode default
             --max-turns 80
             --allowedTools "Bash(gh issue list:*),Read,Grep,Glob"
-            --json-schema '{"type":"object","additionalProperties":false,"required":["issues"],"properties":{"issues":{"type":"array","maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["title","category","severity","body"],"properties":{"title":{"type":"string","minLength":5,"maxLength":200},"category":{"type":"string","enum":["security","best-practice"]},"severity":{"type":"string","enum":["critical","high","medium","low"]},"body":{"type":"string","minLength":20,"maxLength":20000}}}}}}'
+            --json-schema '{"type":"object","additionalProperties":false,"required":["issues","withheld_vulnerabilities"],"properties":{"withheld_vulnerabilities":{"type":"integer","minimum":0},"issues":{"type":"array","maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["title","category","severity","body"],"properties":{"title":{"type":"string","minLength":5,"maxLength":200},"category":{"type":"string","enum":["security","best-practice"]},"severity":{"type":"string","enum":["critical","high","medium","low"]},"body":{"type":"string","minLength":20,"maxLength":20000}}}}}}'
 
   file-issues:
     needs: audit
@@ -92,8 +96,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # type:* and priority:* labels come from .github/labels.json.
-          gh label create claude-audit --color 5319e7 --description "Found by the weekly Claude audit" || true
+          # Labels come from .github/labels.json (synced by .github/scripts/sync-labels.sh).
           existing="$(gh issue list --label claude-audit --state all --limit 500 --json title --jq '.[].title')"
           jq -c '.issues[:5][]' <<<"$FINDINGS" | while IFS= read -r item; do
             title="$(jq -r '.title | gsub("[\\r\\n]+"; " ")' <<<"$item")"
@@ -117,3 +120,8 @@ jobs:
             gh issue create --title "$title" --label claude-audit --label "$type_label" \
               --label "$priority_label" --label status:needs-triage --body-file body.md
           done
+          withheld="$(jq -r '.withheld_vulnerabilities // 0' <<<"$FINDINGS")"
+          if [[ "$withheld" =~ ^[0-9]+$ && "$withheld" -gt 0 ]]; then
+            echo "::error::The audit found $withheld possible vulnerabilities and did not file them publicly. Run a private audit (see SECURITY.md)."
+            exit 1
+          fi

@@ -1,7 +1,7 @@
 # Labels
 
 Labels say what an issue or pull request is, how urgent it is and which part of Krusta it
-touches. The list is defined in [`.github/labels.json`](../../.github/labels.json) and
+touches. The full list, for all three repositories, is defined in [`.github/labels.json`](../../.github/labels.json) and
 applied to the Krusta repositories with
 [`.github/scripts/sync-labels.sh`](../../.github/scripts/sync-labels.sh). Change labels by
 editing that file in a pull request, not in the GitHub UI.
@@ -10,7 +10,7 @@ editing that file in a pull request, not in the GitHub UI.
 
 | Group | How many | Set by |
 |---|---|---|
-| `type:*` | exactly one | the issue form, corrected at triage |
+| `type:*` | exactly one | the issue form (the code improvement form leaves it to triage) |
 | `priority:*` | exactly one | a maintainer at triage |
 | `crate:*` or `area:*` | one or more | the author or a maintainer |
 | `phase:N` + milestone | for roadmap work | a maintainer |
@@ -78,6 +78,6 @@ There is no "in progress" label: an assignee and a linked pull request say that.
 | `duplicate`, `invalid`, `wontfix`, `question` | Why an issue was closed, or that it is a question |
 
 Labels added by automation: `dependencies`, `rust`, `github_actions`, `javascript`
-(Dependabot), `scheduled-check` (scheduled CI checks), `claude-audit` (weekly automated
+(Dependabot; `javascript` in `krusta-site`), `scheduled-check` (scheduled CI checks), `claude-audit` (weekly automated
 audit, which also sets `type:*` and `priority:*`), `stale` and `pinned` (stale pull
 request check).

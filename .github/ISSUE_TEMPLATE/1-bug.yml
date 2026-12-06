@@ -21,7 +21,6 @@ body:
     attributes:
       label: How to reproduce
       description: The smallest code, command or request that shows the problem.
-      render: rust
     validations:
       required: true
   - type: textarea

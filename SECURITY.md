@@ -11,6 +11,10 @@ Report it privately through GitHub:
 Include what you found, how to reproduce it, the affected version or commit, and the impact
 you expect. A proof of concept helps, but is not required.
 
+Public issues labelled `type:security` are for hardening that cannot be exploited today.
+The weekly automated audit follows the same rule: it never files an exploitable problem
+publicly.
+
 ## What happens next
 
 - We acknowledge the report within 3 working days.

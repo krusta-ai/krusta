@@ -9,8 +9,8 @@ The detailed rules live in three companion pages:
 - [Labels](docs/contributing/labels.md): how issues and pull requests are labelled.
 
 [`AGENTS.md`](AGENTS.md) is the short version of all of this, for coding agents and for
-reviewers who want a checklist. If anything here disagrees with an accepted RFC in
-[`docs/rfcs/`](docs/rfcs), the RFC wins and this page has a bug.
+reviewers who want a checklist. If anything here disagrees with an RFC in [`docs/rfcs/`](docs/rfcs)
+(Proposed or Accepted), the RFC wins and this page has a bug.
 
 ## Before you start
 
@@ -105,6 +105,9 @@ when their pull request merges.
 - Push new commits instead of force-pushing while a review is in progress, so reviewers see
   what changed. Rebase on `main` only when there is a conflict.
 - Maintainers merge with **squash merge** once CI is green and the review is approved.
+- A maintainer's own pull request is reviewed by another maintainer. While the project has
+  a single maintainer, an independent automated review stands in: its findings are fixed
+  (security findings always for real, never waived) and it reviews again before the merge.
 
 ## Issues
 

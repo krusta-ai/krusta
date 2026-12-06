@@ -9,12 +9,17 @@
 # Needs `gh` (authenticated) and `jq`.
 set -euo pipefail
 
+if [[ $# -lt 1 ]]; then
+  echo "usage: $0 <owner/repo> [labels.json]" >&2
+  exit 2
+fi
 repo="$1"
 file="${2:-$(dirname "$0")/../labels.json}"
 name="${repo#*/}"
 
-existing="$(gh api "repos/$repo/labels?per_page=100" --paginate --jq '.[].name')"
-has() { grep -Fxq -- "$1" <<<"$existing"; }
+# GitHub label names are case-insensitive, so compare them in lowercase.
+existing="$(gh api "repos/$repo/labels?per_page=100" --paginate --jq '.[].name | ascii_downcase')"
+has() { grep -Fxq -- "$(tr '[:upper:]' '[:lower:]' <<<"$1")" <<<"$existing"; }
 urlencode() { jq -rn --arg s "$1" '$s|@uri'; }
 
 jq -c --arg r "$name" '.labels[] | select((.repos // [$r]) | index($r))' "$file" |

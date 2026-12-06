@@ -7,7 +7,7 @@ The binding decisions are in [RFC 0002](../rfcs/0002-rust-api-style.md) and summ
 rules in [`AGENTS.md`](../../AGENTS.md). This page explains them with examples and adds the
 everyday idioms reviewers look for. The general reference is the
 [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/). When this page and an
-accepted RFC disagree, the RFC wins.
+RFC disagree, the RFC wins.
 
 Most of these rules are enforced by tools (`rustfmt`, the clippy lints in the workspace
 `Cargo.toml`, `cargo xtask quality`). The rest are checked in review.
@@ -27,7 +27,8 @@ Most of these rules are enforced by tools (`rustfmt`, the clippy lints in the wo
 ## Types model the domain
 
 **Closed sets are enums, never strings or booleans.** `match` on them without a wildcard
-arm, so adding a variant shows every place to update.
+arm, so adding a variant shows every place to update. (Outside the defining crate, a
+`#[non_exhaustive]` enum such as `ErrorCode` needs a `_` arm; keep it as small as possible.)
 
 ```rust
 // No
@@ -70,7 +71,8 @@ Prefer an enum with data over a struct with optional fields that must be set tog
 - Propagate with `?`. Map foreign errors once, at the boundary
   (`.map_err(Error::backend)?`), not in every caller.
 - No `unwrap`, `expect`, `panic!`, `todo!` or `unimplemented!` outside tests. If a value
-  "cannot" be missing, encode that in the type instead.
+  "cannot" be missing, encode that in the type instead. The one exception is an assertion
+  in a `const fn` that runs at compile time, like `ToolName::from_static`.
 - Storage reads return `Result<Option<T>>`. Absence is not an error; the caller decides.
 - Error messages are lowercase, without a trailing period, and say what was wrong with the
   input: `tool name must not be empty`, not `Error!`.
@@ -115,7 +117,7 @@ loops. Use a `for` loop when the body has side effects, early returns or `?` tha
 a chain awkward.
 
 ```rust
-let names: Vec<&str> = tools.iter().map(|t| t.name().as_str()).collect();
+let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect(); // specs: &[ToolSpec]
 let total: u64 = usage.iter().map(|u| u.output_tokens).sum();
 ```
 
@@ -147,7 +149,8 @@ variants when the default is computed, so it is only computed when needed.
 
 - Tokio is the runtime. Public futures and types are `Send + Sync`.
 - No blocking I/O or long CPU work inside `async fn`: use `tokio::task::spawn_blocking`.
-- Streams at trait boundaries are `BoxStream<'static, Result<T>>`.
+- Streams at trait boundaries are `BoxStream<'static, Result<T>>`, or a stream of events
+  that carry their own errors (like `RunEvent`).
 - Make cancellation safe: a dropped future must not leave state half-written. Do the
   fallible work first, then commit the state change.
 

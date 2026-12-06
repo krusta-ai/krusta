@@ -17,5 +17,5 @@ Fixes #
 - [ ] A test fails without this change (or: no behaviour changed).
 - [ ] Public items have doc comments; examples are doctests.
 - [ ] Wire types changed: I ran `cargo xtask schema` and committed `spec/schemas/` (or: no wire type changed).
-- [ ] Public API or wire format: follows an accepted RFC, and breaking changes are labelled `semver:breaking` (or: no public change).
+- [ ] Public API or wire format: follows its RFC in `docs/rfcs/`, and breaking changes are labelled `semver:breaking` (or: no public change).
 - [ ] No new dependency, or it was approved in the issue.
