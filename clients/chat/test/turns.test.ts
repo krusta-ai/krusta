@@ -86,6 +86,7 @@ describe("toolCallsFromPayload", () => {
     }
   });
 });
+
 describe("turnsFromMessages", () => {
   const msg = (id: string, role: Message["role"], content: Message["content"]): Message =>
     ({ id, role, content, created_at: 0 }) as Message;
