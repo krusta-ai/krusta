@@ -424,6 +424,13 @@ async fn users_see_only_their_own_runs_and_threads() {
         .acting_as(&BIA)
         .await;
     resume.assert_status(404);
+    // The owner reaches the run, which is not waiting: BIA's 404 is the ownership check.
+    app.post(format!("/krusta/v1/runs/{run_id}/resume"))
+        .header("sec-fetch-site", "same-origin")
+        .json(json!({"payload": {"approved": true}}))
+        .acting_as(&ANA)
+        .await
+        .assert_status(409);
 }
 
 #[tokio::test]
