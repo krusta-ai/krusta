@@ -6,7 +6,16 @@
 //! packages by it, then runs `cargo +<version> check --all-targets` once per version. Each
 //! feature is checked with the highest version among its package and the workspace
 //! packages it turns on. That way a new crate or feature is covered without a list to keep
-//! up to date. The toolchains must be installed (`rustup toolchain install 1.89`).
+//! up to date.
+//!
+//! The toolchains must be installed: `--install` has `rustup` install the missing ones
+//! (minimal profile) first, and `--toolchains` only prints the versions, one per line, for
+//! scripts that install them separately.
+//!
+//! Known limits (none applies today; each makes the check fail, never pass by mistake):
+//! default features are not placed by version, `x/feature` does not follow `x`'s own
+//! features into further crates, and dev-dependencies on higher-version crates are not
+//! considered.
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -87,7 +96,18 @@ impl Group {
     }
 }
 
-pub(crate) fn run(install: bool) -> ExitCode {
+/// What `cargo xtask msrv` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Check every group with toolchains that are already installed.
+    Check,
+    /// Install the missing toolchains, then check.
+    InstallAndCheck,
+    /// Print the toolchains, one per line, and check nothing.
+    Toolchains,
+}
+
+pub(crate) fn run(mode: Mode) -> ExitCode {
     let root = crate::workspace_root();
     let groups = match workspace_packages(&root).and_then(|packages| plan(&packages)) {
         Ok(groups) => groups,
@@ -96,9 +116,15 @@ pub(crate) fn run(install: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if mode == Mode::Toolchains {
+        for group in &groups {
+            println!("{}", group.toolchain);
+        }
+        return ExitCode::SUCCESS;
+    }
     let mut failed = Vec::new();
     for group in &groups {
-        if install && !install_toolchain(&group.toolchain) {
+        if mode == Mode::InstallAndCheck && !install_toolchain(&group.toolchain) {
             failed.push(group.toolchain.clone());
             continue;
         }

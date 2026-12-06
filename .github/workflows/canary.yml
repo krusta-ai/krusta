@@ -61,18 +61,6 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: beta
-      - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.89"
-      - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.97.1"
-      - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.99"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: canary-${{ matrix.name }}
@@ -80,6 +68,14 @@ jobs:
           # latest-deps and msrv build crate versions that are not in the reviewed Cargo.lock:
           # never let them write a cache that other workflows restore.
           save-if: ${{ matrix.name == 'beta' }}
+      # The toolchains of every `rust-version` the crates declare. Installed before the check
+      # runs, so a download failure fails the run instead of filing a canary issue.
+      - if: matrix.name == 'msrv'
+        run: |
+          toolchains=$(cargo xtask msrv --toolchains)
+          for toolchain in $toolchains; do
+            rustup toolchain install --profile minimal "$toolchain"
+          done
       - name: Run
         env:
           JOB: ${{ matrix.name }}
