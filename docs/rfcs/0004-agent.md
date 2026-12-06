@@ -569,9 +569,13 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
 
   `Partial` and `Element` describe one model request; each request starts from an empty
   answer, and the text deltas of a request are no longer parsed once it sent a tool call.
-  A `Reset` for a request comes right before that request's `Run(Message)` (for a
-  re-send, before the second request starts). A correction always sends
-  `Reset { attempt }` (and its user message is not yielded as a
+  Order: the events a request adds at its end (its `Reset`, if any, then for an
+  answering `final_answer` call its `Partial` and `Element`s) come right before that
+  request's assistant `Run(Message)`, or, for a structuring call, which yields no
+  `Run(Message)`, right before its `Run(Usage)`. The `Reset` of a re-sent request comes
+  before the second request's first event. A correction's `Reset { attempt }` comes
+  after the failed request's last event and before the next request's first. A
+  correction always sends `Reset { attempt }` (and its user message is not yielded as a
   `Run(Message)`, as with `stream`). A request that ended with tool calls or was sent
   again sends `Reset` only when a `Partial` or `Element` was sent since the last `Reset`;
   this holds for the agent's own requests and for structuring calls, including the `Auto`
