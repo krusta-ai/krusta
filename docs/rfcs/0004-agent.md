@@ -405,12 +405,14 @@ only task the agent spawns, and it only runs the exporter.
 
 **Sampling.** `krusta_core::connector::SampledExporter` wraps any exporter and forwards
 only the traces a `krusta_core::trace::Sampler` keeps: `AlwaysOn` (the default), `AlwaysOff`,
-`Ratio(SampleRatio)` (OpenTelemetry's `TraceIdRatioBased` rule on the last 8 bytes of the
-trace id) or `Custom(Arc<dyn Sample>)`, a closure that receives a `SamplingContext` (the
+`Ratio(SampleRatio)` (the `TraceIdRatioBased` rule of the OpenTelemetry Rust and Go SDKs:
+the last 8 bytes of the trace id, shifted right by one, below `ratio * 2^63`) or
+`Custom(Arc<dyn ShouldSample>)`, a closure that receives a `SamplingContext` (the
 trace id and the root span, whose attributes carry the agent name, run id and conversation
 id). `Sampler::from_env` reads `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`;
-`parentbased_*` behave like their root sampler, since a run always starts its own trace,
-and other names are `unsupported`. The decision is a pure function of the trace id (and the
+`parentbased_*` behave like their root sampler, since a run always starts its own trace;
+names are case-insensitive. Unlike the OpenTelemetry specification, which warns and falls
+back, another name is `unsupported` and a malformed ratio `invalid_input`. The decision is a pure function of the trace id (and the
 root span for `Custom`), so the spans of one trace are kept or dropped together, in any
 batch. Sampling happens at export: an unsampled run is still recorded, which keeps the
 agent's tracing path unchanged and costs a few allocations per span.

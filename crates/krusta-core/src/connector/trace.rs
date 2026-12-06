@@ -63,30 +63,34 @@ impl<E: TraceExporter> SampledExporter<E> {
     }
 
     /// The wrapped exporter.
+    #[must_use]
     pub fn inner(&self) -> &E {
         &self.inner
     }
 
     /// The sampler.
+    #[must_use]
     pub fn sampler(&self) -> &Sampler {
         &self.sampler
     }
 
-    /// The spans of `spans` whose trace is kept, in their original order.
-    fn keep(&self, spans: &[SpanRecord]) -> Vec<SpanRecord> {
-        let mut decisions: HashMap<&TraceId, bool> = HashMap::new();
-        spans
-            .iter()
-            .filter(|span| {
-                *decisions.entry(&span.trace_id).or_insert_with(|| {
-                    let root = spans
-                        .iter()
-                        .find(|s| s.trace_id == span.trace_id && s.parent_span_id.is_none());
-                    self.sampler
-                        .should_sample(&SamplingContext::new(&span.trace_id, root))
-                })
+    /// The decision for each trace of `spans`, made once per trace with its root, if any.
+    fn decide<'a>(&self, spans: &'a [SpanRecord]) -> HashMap<&'a TraceId, bool> {
+        let mut roots: HashMap<&TraceId, Option<&SpanRecord>> = HashMap::new();
+        for span in spans {
+            let root = roots.entry(&span.trace_id).or_default();
+            if span.parent_span_id.is_none() {
+                *root = Some(span);
+            }
+        }
+        roots
+            .into_iter()
+            .map(|(trace_id, root)| {
+                let keep = self
+                    .sampler
+                    .should_sample(&SamplingContext::new(trace_id, root));
+                (trace_id, keep)
             })
-            .cloned()
             .collect()
     }
 }
@@ -94,10 +98,16 @@ impl<E: TraceExporter> SampledExporter<E> {
 #[async_trait]
 impl<E: TraceExporter> TraceExporter for SampledExporter<E> {
     async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
-        if matches!(self.sampler, Sampler::AlwaysOn) {
+        let decisions = self.decide(spans);
+        if decisions.values().all(|keep| *keep) {
+            // Nothing dropped (an empty batch included): forward without copying.
             return self.inner.export(spans).await;
         }
-        let kept = self.keep(spans);
+        let kept: Vec<SpanRecord> = spans
+            .iter()
+            .filter(|span| decisions.get(&span.trace_id).copied().unwrap_or(false))
+            .cloned()
+            .collect();
         if kept.is_empty() {
             return Ok(());
         }
@@ -108,6 +118,11 @@ impl<E: TraceExporter> TraceExporter for SampledExporter<E> {
         self.inner.shutdown().await
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SampledExporter<std::sync::Arc<dyn TraceExporter>>>();
+};
 
 #[cfg(test)]
 mod tests {
@@ -120,7 +135,7 @@ mod tests {
     struct Recorder(Mutex<Vec<Vec<SpanRecord>>>);
 
     #[async_trait]
-    impl TraceExporter for Arc<Recorder> {
+    impl TraceExporter for Recorder {
         async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
             self.0
                 .lock()
@@ -157,12 +172,12 @@ mod tests {
     #[tokio::test]
     async fn custom_sampler_keeps_whole_traces_by_their_root() {
         let recorder = Arc::new(Recorder::default());
-        let sampler = Sampler::Custom(Arc::new(|ctx: &SamplingContext<'_>| {
+        let sampler = Sampler::custom(|ctx: &SamplingContext<'_>| {
             ctx.root
                 .and_then(|root| root.attributes.get("gen_ai.agent.name"))
                 .and_then(serde_json::Value::as_str)
                 == Some("billing")
-        }));
+        });
         let exporter = SampledExporter::new(Arc::clone(&recorder), sampler);
         // Children before their root, two traces interleaved.
         let spans = [
@@ -195,7 +210,9 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let sampler = Sampler::ratio(0.5).unwrap();
         let exporter = SampledExporter::new(Arc::clone(&recorder), sampler.clone());
-        let traces: Vec<u128> = (0..64).map(|n| n * 0x0123_4567_89ab_cdef).collect();
+        let traces: Vec<u128> = (0..64_u128)
+            .map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))
+            .collect();
         for trace in &traces {
             exporter
                 .export(&[span(*trace, 2, Some(1), "a")])

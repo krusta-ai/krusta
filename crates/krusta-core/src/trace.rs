@@ -370,14 +370,16 @@ impl<'a> SamplingContext<'a> {
 /// A custom sampling decision. Implemented for every
 /// `Fn(&SamplingContext<'_>) -> bool + Send + Sync`.
 ///
-/// The decision should depend only on the context, so that the spans of one trace are kept
-/// or dropped together.
-pub trait Sample: Send + Sync {
+/// The decision should depend only on the context. A sampler that reads
+/// [`root`](SamplingContext::root) must handle `None` (a batch without the root span), and
+/// keeps whole traces only when the root arrives with its spans, as it does for the agent's
+/// batches (one per run).
+pub trait ShouldSample: Send + Sync {
     /// `true` keeps the trace.
     fn should_sample(&self, context: &SamplingContext<'_>) -> bool;
 }
 
-impl<F> Sample for F
+impl<F> ShouldSample for F
 where
     F: Fn(&SamplingContext<'_>) -> bool + Send + Sync,
 {
@@ -394,7 +396,6 @@ where
 /// in.
 ///
 /// ```
-/// use std::sync::Arc;
 /// use krusta_core::trace::{Sampler, SamplingContext, TraceId, attr};
 ///
 /// let id = TraceId::from_u128(7);
@@ -406,12 +407,12 @@ where
 /// assert_eq!(ratio.should_sample(&context), ratio.should_sample(&context));
 ///
 /// // Keep only the runs of the `billing` agent.
-/// let custom = Sampler::Custom(Arc::new(|context: &SamplingContext<'_>| {
+/// let custom = Sampler::custom(|context: &SamplingContext<'_>| {
 ///     context.root.is_some_and(|root| {
 ///         root.attributes.get(attr::GEN_AI_AGENT_NAME).and_then(|v| v.as_str())
 ///             == Some("billing")
 ///     })
-/// }));
+/// });
 /// assert!(!custom.should_sample(&context));
 /// # Ok::<(), krusta_core::Error>(())
 /// ```
@@ -425,7 +426,7 @@ pub enum Sampler {
     /// Keeps this share of traces, chosen by trace id.
     Ratio(SampleRatio),
     /// Asks the application.
-    Custom(std::sync::Arc<dyn Sample>),
+    Custom(std::sync::Arc<dyn ShouldSample>),
 }
 
 impl Default for Sampler {
@@ -452,6 +453,11 @@ impl Sampler {
         SampleRatio::try_from(ratio).map(Self::Ratio)
     }
 
+    /// [`Sampler::Custom`] from a closure or any [`ShouldSample`].
+    pub fn custom(sampler: impl ShouldSample + 'static) -> Self {
+        Self::Custom(std::sync::Arc::new(sampler))
+    }
+
     /// Reads the standard `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` variables.
     ///
     /// `always_on`, `always_off` and `traceidratio` (with the ratio in
@@ -459,8 +465,10 @@ impl Sampler {
     /// runs start their own trace, so the `parentbased_*` samplers behave like their root
     /// sampler. Unset or empty keeps [`Sampler::AlwaysOn`].
     ///
-    /// Fails with `invalid_input` for a malformed ratio, and with `unsupported` for another
-    /// sampler name (`jaeger_remote`, ...), instead of silently keeping every trace.
+    /// Names are read case-insensitively. Fails with `invalid_input` for a malformed ratio,
+    /// and with `unsupported` for another sampler name (`jaeger_remote`, ...): unlike the
+    /// OpenTelemetry specification, which warns and falls back, an invalid setting is never
+    /// replaced silently.
     pub fn from_env() -> crate::Result<Self> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -471,7 +479,7 @@ impl Sampler {
         let Some(name) = var("OTEL_TRACES_SAMPLER") else {
             return Ok(Self::AlwaysOn);
         };
-        match name.trim() {
+        match name.trim().to_ascii_lowercase().as_str() {
             "always_on" | "parentbased_always_on" => Ok(Self::AlwaysOn),
             "always_off" | "parentbased_always_off" => Ok(Self::AlwaysOff),
             "traceidratio" | "parentbased_traceidratio" => {
@@ -500,33 +508,34 @@ impl Sampler {
             Self::AlwaysOn => true,
             Self::AlwaysOff => false,
             Self::Ratio(ratio) => ratio_keeps(*ratio, context.trace_id),
-            Self::Custom(sample) => sample.should_sample(context),
+            Self::Custom(custom) => custom.should_sample(context),
         }
     }
 }
 
-/// The `TraceIdRatioBased` rule of OpenTelemetry: the last 8 bytes of the trace id, as a
-/// number, are below the ratio's share of the range.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Sampler>();
+    assert_send_sync::<SampleRatio>();
+};
+
+/// The `TraceIdRatioBased` rule of the OpenTelemetry Rust and Go SDKs: the last 8 bytes of
+/// the trace id, as a big-endian number shifted right by one, are below `ratio * 2^63`.
 fn ratio_keeps(ratio: SampleRatio, trace_id: &TraceId) -> bool {
-    if ratio.get() >= 1.0 {
-        return true;
-    }
     // Validated ids are 32 hex characters, so the last 16 always parse.
     let low = trace_id
         .as_str()
         .get(TraceId::LEN - 16..)
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .unwrap_or(0);
-    // 2^63 values, as in OpenTelemetry's reference implementations: the ratio times
-    // `i64::MAX` is the bound, compared with the id's low bits without the sign bit.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss,
-        reason = "the product is in 0..=i64::MAX, and a ratio needs no more precision"
+        reason = "the product is in 0..=2^63, and a ratio needs no more precision"
     )]
-    let bound = (ratio.get() * i64::MAX as f64) as u64;
-    (low & (i64::MAX as u64)) < bound
+    let bound = (ratio.get() * (1_u64 << 63) as f64) as u64;
+    (low >> 1) < bound
 }
 
 #[cfg(test)]
@@ -631,16 +640,25 @@ mod tests {
             assert_eq!(sampled(&sampler, n), sampled(&sampler, n));
         }
         assert!((0..1000).all(|n| sampled(&Sampler::ratio(1.0).unwrap(), n)));
-        assert!(!(0..1000).any(|n| sampled(&Sampler::ratio(0.0).unwrap(), n << 64)));
+        let none = Sampler::ratio(0.0).unwrap();
+        assert!(!(0..1000_u128).any(|n| sampled(
+            &none,
+            n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835)
+        )));
     }
 
     #[test]
-    fn ratio_looks_at_the_low_bits_only() {
-        let sampler = Sampler::ratio(0.5).unwrap();
+    fn ratio_matches_the_opentelemetry_rust_rule() {
+        let half = Sampler::ratio(0.5).unwrap();
         // Same last 8 bytes, different first 8: same decision.
-        assert_eq!(sampled(&sampler, 5), sampled(&sampler, 5 | (9 << 64)));
-        assert!(sampled(&sampler, 0), "0 is below every positive bound");
-        assert!(!sampled(&sampler, u128::from(u64::MAX >> 1)));
+        assert_eq!(sampled(&half, 5), sampled(&half, 5 | (9 << 64)));
+        assert!(sampled(&half, 0), "0 is below every positive bound");
+        // Last 8 bytes 0x8000_0000_0000_0000: shifted, 2^62, exactly the bound of 0.5.
+        let at_bound = 0x8000_0000_0000_0000_u128;
+        assert!(!sampled(&half, at_bound));
+        assert!(sampled(&Sampler::ratio(0.500_001).unwrap(), at_bound));
+        assert!(sampled(&half, at_bound - 2), "just below the bound");
+        assert!(!sampled(&half, u128::from(u64::MAX)));
     }
 
     #[test]
@@ -655,6 +673,10 @@ mod tests {
         assert!(matches!(read(&[]).unwrap(), Sampler::AlwaysOn));
         assert!(matches!(
             read(&[("OTEL_TRACES_SAMPLER", "parentbased_always_off")]).unwrap(),
+            Sampler::AlwaysOff
+        ));
+        assert!(matches!(
+            read(&[("OTEL_TRACES_SAMPLER", " ALWAYS_OFF ")]).unwrap(),
             Sampler::AlwaysOff
         ));
         let Sampler::Ratio(ratio) = read(&[
@@ -684,9 +706,7 @@ mod tests {
 
     #[test]
     fn custom_sampler_sees_the_root() {
-        let sampler = Sampler::Custom(std::sync::Arc::new(|ctx: &SamplingContext<'_>| {
-            ctx.root.is_some()
-        }));
+        let sampler = Sampler::custom(|ctx: &SamplingContext<'_>| ctx.root.is_some());
         assert!(!sampled(&sampler, 1));
         assert_eq!(format!("{sampler:?}"), "Custom(..)");
     }
