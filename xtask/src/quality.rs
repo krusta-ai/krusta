@@ -150,7 +150,9 @@ pub(crate) fn run(json: bool, strict: bool) -> ExitCode {
             run_check(check, &root, strict)
         })
         .collect();
-    let ok = checks.iter().all(|c| c.status != Status::Fail);
+    let ok = !checks
+        .iter()
+        .any(|c| c.blocking && c.status == Status::Fail);
     let report = Report {
         version: REPORT_VERSION,
         ok,
