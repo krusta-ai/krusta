@@ -32,7 +32,8 @@
 //! which rolls back. It replaces the primary keys of the store tables, so a foreign key
 //! from an application table into them makes it fail too: drop the key first. Stop
 //! processes running an earlier release before migrating: their reads are not bound to a
-//! tenant.
+//! tenant. Vector version 2 does the same for the vector tables (existing indexes stay in
+//! `default`), with the same caveats.
 //!
 //! Tables are
 //! prefixed with `krusta_` and created unqualified, so they live in the first schema of the

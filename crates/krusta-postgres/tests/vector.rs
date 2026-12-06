@@ -223,15 +223,21 @@ async fn the_tenant_migration_keeps_existing_indexes_in_default() {
         .await
         .unwrap();
     assert_eq!(matches.len(), 1);
-    // The same name in another tenant is another index.
+    // The same name in another tenant is another index, without the records of `default`.
+    let acme = TenantId::try_from("acme").unwrap();
     store
-        .create_index(
-            &TenantId::try_from("acme").unwrap(),
-            "docs",
-            3,
-            DistanceMetric::Euclidean,
-        )
+        .create_index(&acme, "docs", 2, DistanceMetric::Euclidean)
         .await
         .unwrap();
+    assert!(store.query(&acme, "docs", &query).await.unwrap().is_empty());
+    let err = store
+        .create_index(&TenantId::local(), "docs", 2, DistanceMetric::Euclidean)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        krusta_core::ErrorCode::Conflict,
+        "default keeps its settings"
+    );
     db.drop().await;
 }
