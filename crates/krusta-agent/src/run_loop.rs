@@ -434,7 +434,7 @@ impl RunState {
             CallDecision::Reject(err) => Err(err),
         };
         if let Some((tracer, span)) = span {
-            tracer.end_tool(&span, result.as_ref().err().map(tool_error_message));
+            tracer.end_tool(&span, result.as_ref().err());
         }
         let (output, is_error) = match result {
             Ok(output) => (output, false),
@@ -493,7 +493,7 @@ fn error_output(err: &Error) -> Value {
     json!({"error": {"code": err.code().as_str(), "message": tool_error_message(err)}})
 }
 
-/// The message of a tool error as the model (and the trace) sees it: generic for
+/// The message of a tool error as the model sees it: generic for
 /// `internal` and `backend`, whose messages often hold internals.
 fn tool_error_message(err: &Error) -> &str {
     match err.code() {

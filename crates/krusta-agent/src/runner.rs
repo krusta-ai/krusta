@@ -15,6 +15,7 @@ use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::run_loop::RunState;
 use crate::stream::AgentStream;
+use crate::trace::SpanError;
 
 /// Runs the agent for a server.
 ///
@@ -62,7 +63,7 @@ impl AgentRunner for Agent {
             None,
         )?;
         if let Err(err) = state.load_history().await {
-            end_trace(state.tracer(), Some(&err)).await;
+            end_trace(state.tracer(), Some(SpanError::Run(&err))).await;
             return Err(err);
         }
         Ok(Box::pin(AgentStream::new(run_id, Ok(state))))

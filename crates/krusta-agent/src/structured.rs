@@ -73,19 +73,6 @@ pub(crate) fn invalid_output(err: serde_json::Error, raw: &str) -> Error {
     .with_source(err)
 }
 
-/// The span-safe form of [`invalid_output`], for the run's trace: no raw answer and no
-/// serde message (which can quote values of the answer), only where parsing stopped.
-pub(crate) fn invalid_output_for_trace(err: &serde_json::Error) -> Error {
-    Error::new(
-        ErrorCode::Model,
-        format!(
-            "the model's answer does not match the output schema (line {}, column {})",
-            err.line(),
-            err.column()
-        ),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

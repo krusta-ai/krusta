@@ -19,7 +19,7 @@ use crate::output::{AgentOutput, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
 use crate::structured;
-use crate::trace::RunTracer;
+use crate::trace::{RunTracer, SpanError};
 
 /// Default for [`AgentBuilder::max_steps`].
 pub const DEFAULT_MAX_STEPS: u32 = 10;
@@ -191,7 +191,7 @@ impl Agent {
             state.finish(stop).await
         }
         .await;
-        end_trace(tracer, result.as_ref().err()).await;
+        end_trace(tracer, result.as_ref().err().map(SpanError::Run)).await;
         result
     }
 
@@ -348,14 +348,18 @@ impl Agent {
                         state.push_message(structured::retry_message(&err));
                     }
                     Err(err) => {
-                        trace_error = Some(structured::invalid_output_for_trace(&err));
+                        trace_error = Some(SpanError::InvalidOutput {
+                            line: err.line(),
+                            column: err.column(),
+                        });
                         return Err(structured::invalid_output(err, &text));
                     }
                 }
             }
         }
         .await;
-        end_trace(tracer, trace_error.as_ref().or(result.as_ref().err())).await;
+        let run_error = result.as_ref().err().map(SpanError::Run);
+        end_trace(tracer, trace_error.or(run_error)).await;
         result
     }
 
@@ -365,7 +369,7 @@ impl Agent {
 }
 
 /// Ends the run's trace with its outcome and exports its spans (no-op without tracing).
-pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<&Error>) {
+pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<SpanError<'_>>) {
     if let Some(tracer) = tracer {
         tracer.end(error).await;
     }
@@ -514,11 +518,13 @@ impl AgentBuilder {
     /// `execute_tool <tool>` span ([`SpanKind::Tool`]) per tool call with the tool name and
     /// call id. Attribute keys are those of [`krusta_core::trace::attr`] (OpenTelemetry
     /// GenAI conventions). A failed model call, tool call or run gets
-    /// [`SpanStatus::Error`]. Spans never carry model output: a tool error's message is
-    /// redacted like the one the model sees (see [`Agent`], Tool errors), model and run
-    /// errors with code `internal` or `backend` get a generic message, and an invalid
-    /// structured answer is reported without the answer. Runs rejected before they start
-    /// (invalid input) are not traced.
+    /// [`SpanStatus::Error`] whose message names only the error code (`tool failed:
+    /// invalid_input`, `model call failed: rate_limited`, `run failed: timeout`), never
+    /// the error's own message: spans never carry model output or internals. The tool
+    /// result the model sees keeps the full message. An invalid structured answer gives
+    /// the root span `the model's answer does not match the output schema (line L, column
+    /// C)`, a dropped run `cancelled`. Runs rejected before they start (invalid input) are
+    /// not traced.
     ///
     /// **Export.** Spans are buffered per run and exported in one batch when the run ends
     /// (before a stream's `RunFinished`). Export errors are ignored: tracing never fails a

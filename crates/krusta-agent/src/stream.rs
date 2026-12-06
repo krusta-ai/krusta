@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::end_trace;
 use crate::run_loop::{RunState, Sink};
+use crate::trace::SpanError;
 
 /// Events buffered between the run and the consumer. When the buffer is full the run waits
 /// (backpressure); nothing grows without bound.
@@ -120,7 +121,7 @@ async fn drive(state: Result<RunState>, sink: Sink) {
         Err(err) => Err(err),
     };
     // Export before `RunFinished`, so a consumer that saw it can read the trace.
-    end_trace(tracer, finished.as_ref().err()).await;
+    end_trace(tracer, finished.as_ref().err().map(SpanError::Run)).await;
     let finished = match finished {
         Ok(output) => RunEvent::RunFinished {
             status: RunStatus::Completed,

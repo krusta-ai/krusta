@@ -339,21 +339,24 @@ One trace per run (new random trace id), all children parented to the root:
 
 | Span | Kind | Attributes | Status |
 |------|------|------------|--------|
-| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind` | `ok`, or `error` with the run's error message |
-| `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` with the provider's message |
-| `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` with the message the model sees |
+| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind` | `ok`, or `error` `run failed: <code>` |
+| `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` `model call failed: <code>` |
+| `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` `tool failed: <code>` |
 
 - A structured-output fallback (`unsupported`, then a retry without `output_schema`) is
   two `chat` spans, the first with an error. A rejected call (unknown tool) still gets an
   `execute_tool` span with the `not_found` error.
-- **Error messages are redacted; spans never carry model output.** Tool error messages
-  follow the same redaction as the results fed to the model: generic for `internal` and
-  `backend`. `chat` and root span errors with code `internal` or `backend` get the generic
-  `"internal error"` / `"backend error"` (provider and storage errors often hold hosts,
-  paths or queries). `generate_as`'s invalid-output error quotes the model's raw answer to
-  the caller; its root span gets `the model's answer does not match the output schema
-  (line L, column C)` instead, without the answer or the serde message (which can quote
-  values from the answer).
+- **Spans carry error codes only; they never carry model output.** A span's error
+  message is built from the error's code alone (`<code>` is `ErrorCode::as_str`, e.g.
+  `tool failed: invalid_input`, `model call failed: rate_limited`, `run failed: timeout`),
+  never from the error's own message, in one function (`trace::span_error_status`). Error
+  messages can quote model output (a `TypedTool`'s invalid-arguments error quotes serde
+  messages with values from the model's arguments; a provider may echo the request) or
+  internals (hosts, paths, queries). The tool result fed to the model keeps the full
+  message (generic only for `internal` and `backend`), and the caller gets the full
+  error. Two fixed messages complete the set: `generate_as`'s invalid-output error gives
+  the root span `the model's answer does not match the output schema (line L, column C)`
+  (no answer, no serde message), and a dropped run gives `cancelled`.
 - **Streaming timing.** With `stream`, a `chat` span lasts until the model's stream ends,
   and the stream is only pulled while the consumer polls the `AgentStream`: its duration
   includes the consumer's backpressure, not only the provider's latency.

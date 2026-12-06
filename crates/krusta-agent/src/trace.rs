@@ -13,15 +13,50 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use krusta_core::Error;
 use krusta_core::connector::{ModelInfo, TraceExporter};
 use krusta_core::id::{AgentId, ToolCallId, ToolName};
 use krusta_core::run::{Run, Usage};
 use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, UnixNanos, attr};
-use krusta_core::{Error, ErrorCode};
 use serde_json::{Map, Value};
 
-/// Status message of spans closed because the run was dropped.
-pub(crate) const CANCELLED: &str = "cancelled";
+/// Why a span failed, as [`span_error_status`] turns it into a status.
+#[derive(Clone, Copy)]
+pub(crate) enum SpanError<'a> {
+    /// A model call failed.
+    Model(&'a Error),
+    /// A tool call failed or was rejected.
+    Tool(&'a Error),
+    /// The run failed.
+    Run(&'a Error),
+    /// `generate_as`'s final answer does not match the output schema; parsing stopped at
+    /// `line` and `column`.
+    InvalidOutput {
+        /// Line where parsing stopped.
+        line: usize,
+        /// Column where parsing stopped.
+        column: usize,
+    },
+    /// The run was dropped before it ended.
+    Cancelled,
+}
+
+/// The single place where a span's error status is built. Spans carry error codes only,
+/// never an error's message: messages can quote model output (a tool's invalid-arguments
+/// error quotes the arguments, a provider may echo the request) or internals (hosts,
+/// paths, queries).
+fn span_error_status(error: SpanError<'_>) -> SpanStatus {
+    let message = match error {
+        SpanError::Model(err) => format!("model call failed: {}", err.code().as_str()),
+        SpanError::Tool(err) => format!("tool failed: {}", err.code().as_str()),
+        SpanError::Run(err) => format!("run failed: {}", err.code().as_str()),
+        SpanError::InvalidOutput { line, column } => format!(
+            "the model's answer does not match the output schema (line {line}, column {column})"
+        ),
+        SpanError::Cancelled => "cancelled".to_owned(),
+    };
+    SpanStatus::Error { message }
+}
 
 /// Id of an open span: 16 lowercase hex characters.
 pub(crate) type SpanId = String;
@@ -142,14 +177,18 @@ impl RunTracer {
     }
 
     /// Closes a `chat` span: `Ok` with the call's usage (also added to the run's total), or
-    /// the error (its message redacted by [`span_message`]).
+    /// the error's code (see [`span_error_status`]).
     pub(crate) fn end_chat(&self, span_id: &str, result: std::result::Result<Usage, &Error>) {
         match result {
             Ok(usage) => {
                 self.lock().usage += usage;
                 self.close(span_id, SpanStatus::Ok, usage_attributes(usage));
             }
-            Err(err) => self.close(span_id, error_status(span_message(err)), Map::new()),
+            Err(err) => self.close(
+                span_id,
+                span_error_status(SpanError::Model(err)),
+                Map::new(),
+            ),
         }
     }
 
@@ -161,21 +200,20 @@ impl RunTracer {
         self.open(format!("execute_tool {name}"), SpanKind::Tool, attributes)
     }
 
-    /// Closes an `execute_tool` span: `Ok`, or an error with `message` (already redacted
-    /// like the error the model sees).
-    pub(crate) fn end_tool(&self, span_id: &str, error: Option<&str>) {
-        let status = error.map_or(SpanStatus::Ok, error_status);
+    /// Closes an `execute_tool` span: `Ok`, or the error's code (see
+    /// [`span_error_status`]). The model's tool result keeps the full message.
+    pub(crate) fn end_tool(&self, span_id: &str, error: Option<&Error>) {
+        let status = error.map_or(SpanStatus::Ok, |err| {
+            span_error_status(SpanError::Tool(err))
+        });
         self.close(span_id, status, Map::new());
     }
 
-    /// Ends the run: closes the root span with the run's outcome (the error's message
-    /// redacted by [`span_message`]; any span still open gets `cancelled`), then exports
-    /// every span in one batch. An export error is ignored: tracing never fails a run.
-    ///
-    /// The error must not quote model output: callers pass a span-safe error when the
-    /// run's own error does (`generate_as`'s invalid output).
-    pub(crate) async fn end(&self, error: Option<&Error>) {
-        let status = error.map_or(SpanStatus::Ok, |err| error_status(span_message(err)));
+    /// Ends the run: closes the root span with the run's outcome (see
+    /// [`span_error_status`]; any span still open gets `cancelled`), then exports every
+    /// span in one batch. An export error is ignored: tracing never fails a run.
+    pub(crate) async fn end(&self, error: Option<SpanError<'_>>) {
+        let status = error.map_or(SpanStatus::Ok, span_error_status);
         let batch = {
             let mut spans = self.lock();
             spans.ended = true;
@@ -199,7 +237,7 @@ impl Drop for RunTracer {
             spans,
             &self.trace_id,
             &self.root,
-            error_status(CANCELLED),
+            span_error_status(SpanError::Cancelled),
             usage,
         );
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -226,7 +264,7 @@ fn close_all(
         if open.span_id == root {
             root_span = Some(open);
         } else {
-            batch.push(open.close(trace_id, error_status(CANCELLED)));
+            batch.push(open.close(trace_id, span_error_status(SpanError::Cancelled)));
         }
     }
     if let Some(mut open) = root_span {
@@ -234,22 +272,6 @@ fn close_all(
         batch.push(open.close(trace_id, root_status));
     }
     batch
-}
-
-/// The message of a model or run error as spans carry it: generic for `internal` and
-/// `backend`, whose messages often hold internals (hosts, paths, queries), like tool errors.
-fn span_message(err: &Error) -> &str {
-    match err.code() {
-        ErrorCode::Internal => "internal error",
-        ErrorCode::Backend => "backend error",
-        _ => err.message(),
-    }
-}
-
-fn error_status(message: &str) -> SpanStatus {
-    SpanStatus::Error {
-        message: message.to_owned(),
-    }
 }
 
 fn base_attributes(operation: &str, kind: SpanKind) -> Map<String, Value> {

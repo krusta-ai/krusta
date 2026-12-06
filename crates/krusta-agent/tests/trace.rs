@@ -12,8 +12,9 @@ use futures_util::StreamExt;
 use krusta_agent::{Agent, GenerateOptions};
 use krusta_core::connector::TraceExporter;
 use krusta_core::event::RunEvent;
-use krusta_core::id::{RunId, ThreadId};
+use krusta_core::id::{RunId, ThreadId, ToolName};
 use krusta_core::runner::{AgentRunner, RunInput};
+use krusta_core::tool::{ToolContext, TypedTool};
 use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, attr};
 use krusta_core::{Error, ErrorCode, Result, async_trait};
 use serde_json::{Value, json};
@@ -226,9 +227,9 @@ async fn model_error_sets_error_status_on_the_chat_and_root_spans() {
 
     let spans = recorder.single();
     assert_eq!(spans.len(), 2);
-    assert_eq!(root(&spans).status, error("slow down"));
+    assert_eq!(root(&spans).status, error("run failed: rate_limited"));
     let chat = named(&spans, "chat scripted");
-    assert_eq!(chat[0].status, error("slow down"));
+    assert_eq!(chat[0].status, error("model call failed: rate_limited"));
     assert!(
         chat[0]
             .attributes
@@ -238,7 +239,7 @@ async fn model_error_sets_error_status_on_the_chat_and_root_spans() {
 }
 
 #[tokio::test]
-async fn tool_error_sets_error_status_on_the_tool_span_with_the_redacted_message() {
+async fn tool_error_sets_error_status_on_the_tool_span_with_the_code_only() {
     let recorder = Arc::new(Recorder::default());
     let model = ScriptedModel::new([
         calls(&[
@@ -275,16 +276,20 @@ async fn tool_error_sets_error_status_on_the_tool_span_with_the_redacted_message
     );
     assert_eq!(
         named(&spans, "execute_tool fails")[0].status,
-        error("disk full")
+        error("tool failed: tool")
     );
     assert_eq!(
         named(&spans, "execute_tool db")[0].status,
-        error("the tool failed (backend error)")
+        error("tool failed: backend")
     );
-    let unknown = &named(&spans, "execute_tool nope")[0].status;
+    assert_eq!(
+        named(&spans, "execute_tool nope")[0].status,
+        error("tool failed: not_found")
+    );
+    let all = serde_json::to_string(&spans).unwrap();
     assert!(
-        matches!(unknown, SpanStatus::Error { message } if message.starts_with("unknown tool")),
-        "{unknown:?}"
+        !all.contains("disk full") && !all.contains("secret"),
+        "{all}"
     );
 }
 
@@ -394,12 +399,87 @@ async fn model_backend_errors_are_redacted_on_chat_and_root_spans() {
     assert_eq!(err.code(), ErrorCode::Backend);
 
     let spans = recorder.single();
-    assert_eq!(root(&spans).status, error("backend error"));
+    assert_eq!(root(&spans).status, error("run failed: backend"));
     assert_eq!(
         named(&spans, "chat scripted")[0].status,
-        error("backend error")
+        error("model call failed: backend")
     );
     assert!(!serde_json::to_string(&spans).unwrap().contains("secret"));
+}
+
+#[tokio::test]
+async fn spans_never_carry_the_message_of_a_model_error() {
+    const MARKER: &str = "PROVIDER-ECHO-MARKER-91c2";
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([Err(Error::new(
+        ErrorCode::InvalidInput,
+        format!("bad request: {MARKER}"),
+    ))]);
+    let agent = traced(model, &recorder).build().unwrap();
+
+    let err = agent
+        .generate("Hi", GenerateOptions::default())
+        .await
+        .unwrap_err();
+    assert!(err.message().contains(MARKER), "the caller still gets it");
+
+    let spans = recorder.single();
+    assert_eq!(root(&spans).status, error("run failed: invalid_input"));
+    assert_eq!(
+        named(&spans, "chat scripted")[0].status,
+        error("model call failed: invalid_input")
+    );
+    let all = serde_json::to_string(&spans).unwrap();
+    assert!(!all.contains(MARKER), "{all}");
+}
+
+/// A typed tool whose argument is a number.
+struct Double;
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct DoubleInput {
+    n: i64,
+}
+
+#[async_trait]
+impl TypedTool for Double {
+    type Input = DoubleInput;
+    type Output = i64;
+    const NAME: ToolName = ToolName::from_static("double");
+    const DESCRIPTION: &'static str = "Doubles a number.";
+
+    async fn run(&self, _ctx: &ToolContext, input: DoubleInput) -> Result<i64> {
+        Ok(input.n * 2)
+    }
+}
+
+#[tokio::test]
+async fn spans_never_carry_the_model_arguments_quoted_by_a_tool_error() {
+    const MARKER: &str = "MODEL-ARGUMENT-MARKER-5d0e";
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([
+        calls(&[("c1", "double", json!({"n": MARKER}))]),
+        text("sorry"),
+    ]);
+    let agent = traced(model, &recorder).tool(Double).build().unwrap();
+
+    let output = agent
+        .generate("Double it", GenerateOptions::default())
+        .await
+        .unwrap();
+    let fed_back = serde_json::to_string(&output.messages).unwrap();
+    assert!(
+        fed_back.contains(MARKER),
+        "the model still sees the full message"
+    );
+
+    let spans = recorder.single();
+    assert_eq!(
+        named(&spans, "execute_tool double")[0].status,
+        error("tool failed: invalid_input")
+    );
+    let all = serde_json::to_string(&spans).unwrap();
+    assert!(!all.contains(MARKER), "{all}");
 }
 
 #[test]
