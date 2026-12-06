@@ -95,7 +95,7 @@ const PUT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints (run_id, seq, body)
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// let client = CloudflareClient::from_env()?;
-/// let store = D1Store::new(client, "your-d1-database-id");
+/// let store = D1Store::new(client, "your-d1-database-id")?;
 /// store.migrate().await?;
 ///
 /// let thread = Thread::new(ResourceId::try_from("user_1")?);
@@ -139,13 +139,30 @@ struct QueryMeta {
     changes: u64,
 }
 
+/// Longest D1 database id accepted (a UUID has 36 characters).
+const MAX_DATABASE_ID_LEN: usize = 64;
+
 impl D1Store {
     /// A store over the D1 database `database_id` of the client's account.
-    pub fn new(client: CloudflareClient, database_id: impl Into<String>) -> Self {
-        Self {
-            client,
-            database_id: database_id.into(),
+    ///
+    /// Fails with `invalid_input` when `database_id` is empty, longer than
+    /// 64 characters or has characters other than ASCII letters, digits and `-` (D1 ids
+    /// are UUIDs such as `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+    pub fn new(client: CloudflareClient, database_id: impl Into<String>) -> Result<Self> {
+        let database_id = database_id.into();
+        let valid = (1..=MAX_DATABASE_ID_LEN).contains(&database_id.len())
+            && database_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !valid {
+            return Err(Error::invalid_input(format!(
+                "D1 database id must be 1 to {MAX_DATABASE_ID_LEN} ASCII letters, digits or `-`"
+            )));
         }
+        Ok(Self {
+            client,
+            database_id,
+        })
     }
 
     /// The D1 database id.
@@ -468,6 +485,20 @@ impl RunStore for D1Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_ids_are_validated() {
+        let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token").unwrap();
+        let uuid = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+        assert_eq!(
+            D1Store::new(client.clone(), uuid).unwrap().database_id(),
+            uuid
+        );
+        for bad in ["", "a/b", "../x", "db?x", &"a".repeat(65)] {
+            let err = D1Store::new(client.clone(), bad).unwrap_err();
+            assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput, "{bad}");
+        }
+    }
     use crate::client::ApiError;
     use reqwest::StatusCode;
 
