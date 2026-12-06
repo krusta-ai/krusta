@@ -285,16 +285,16 @@ group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails 
 ### Ownership
 
 RFC 0006 ("Ownership") already scopes everything to the caller that created it: runs,
-threads, their messages, resources and traces belong to `Owner::of(context)`, and other
+threads (per resource), their messages and traces belong to `Owner::of(context)`, and other
 callers get `404` or an empty listing. `krusta-laravel` adds nothing to that; it only
 makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
 `"<KIND>:<id>"` user ids). So:
 
 - Threads and messages: only the user whose run created the thread sees them.
-- Resources: ids are global (RFC 0006, "Taken ids"), so apps use one resource id per user
-  that other callers cannot guess, for example a random UUID generated once and stored on
-  the user's row. Ids derived from the user id (`user:5`) are predictable, so another
-  caller could claim one first. Apps also use generated thread ids.
+- Resources: a resource id is scoped by its owner (RFC 0006, "Resources"), so any id
+  works, including one derived from the user id (`user:5`); each user only sees their own
+  threads of it. The starter kit keeps a random UUID per user, which stays valid. Apps use
+  generated thread ids.
 - Runs: owner-checked live and when read back from the store, so queued runs are too.
 - Traces: visible only to a caller that owns every run they name (a trace naming no run is
   visible to no Laravel user).
