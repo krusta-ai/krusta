@@ -693,10 +693,12 @@ impl HttpMiddleware for EntraMiddleware {
             })?;
             // The message never echoes the token.
             let mut value =
-                HeaderValue::from_str(&format!("Bearer {}", token.secret())).map_err(|_| {
-                    http_client::Error::permanent(Error::invalid_input(
-                        "the Entra ID token is not a valid HTTP header value",
-                    ))
+                HeaderValue::from_str(&format!("Bearer {}", token.secret())).map_err(|err| {
+                    // `InvalidHeaderValue` never quotes the value, so the token stays out.
+                    http_client::Error::permanent(
+                        Error::invalid_input("the Entra ID token is not a valid HTTP header value")
+                            .with_source(err),
+                    )
                 })?;
             value.set_sensitive(true);
             headers.insert("authorization", value);
@@ -776,7 +778,7 @@ mod tests {
     #[async_trait]
     impl TokenCredential for Failing {
         async fn token(&self, _scope: &str) -> Result<AccessToken> {
-            Err(Error::new(ErrorCode::Unauthorized, "no login"))
+            Err(Error::unauthorized("no login"))
         }
     }
 

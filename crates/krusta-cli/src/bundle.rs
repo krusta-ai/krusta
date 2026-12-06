@@ -147,11 +147,7 @@ fn write_bundle(
     };
     manifest.validate()?;
     let json = serde_json::to_string_pretty(&manifest).map_err(|err| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("cannot serialize the manifest: {err}"),
-        )
-        .with_source(err)
+        Error::internal(format!("cannot serialize the manifest: {err}")).with_source(err)
     })? + "\n";
     fs::write(staging.join(MANIFEST_FILE), json)
         .map_err(crate::io_error("cannot write the manifest"))?;
@@ -166,6 +162,7 @@ fn inside_root(root: &Path, path: &ProjectPath) -> Result<PathBuf> {
         Error::invalid_input(format!(
             "{path} (listed in {CONFIG_FILE}) cannot be read: {err}"
         ))
+        .with_source(err)
     })?;
     if !real.starts_with(root) {
         return Err(Error::invalid_input(format!(

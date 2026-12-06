@@ -189,7 +189,7 @@ impl D1Store {
         results
             .into_iter()
             .next()
-            .ok_or_else(|| Error::backend("D1 returned no result for a statement"))
+            .ok_or_else(|| Error::new(ErrorCode::Backend, "D1 returned no result for a statement"))
     }
 
     /// Runs several statements in one request, in order.
@@ -244,23 +244,33 @@ fn d1_error(failure: ApiFailure) -> Error {
 
 /// Decodes a JSON text column.
 fn decode_column<T: DeserializeOwned>(row: &Map<String, Value>, column: &str) -> Result<T> {
-    let text = row
-        .get(column)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::backend(format!("D1 row without text column `{column}`")))?;
-    serde_json::from_str(text)
-        .map_err(|err| Error::backend(format!("corrupt `{column}` in D1: {err}")))
+    let text = row.get(column).and_then(Value::as_str).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("D1 row without text column `{column}`"),
+        )
+    })?;
+    serde_json::from_str(text).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt `{column}` in D1: {err}"),
+        )
+        .with_source(err)
+    })
 }
 
 fn integer_column(row: &Map<String, Value>, column: &str) -> Result<i64> {
-    row.get(column)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| Error::backend(format!("D1 row without integer column `{column}`")))
+    row.get(column).and_then(Value::as_i64).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("D1 row without integer column `{column}`"),
+        )
+    })
 }
 
 fn to_json(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value)
-        .map_err(|err| Error::new(ErrorCode::Internal, format!("cannot serialize: {err}")))
+        .map_err(|err| Error::internal(format!("cannot serialize: {err}")).with_source(err))
 }
 
 /// Page size plus one as a statement parameter, to detect whether another page follows.
@@ -479,6 +489,15 @@ mod tests {
     use super::*;
     use crate::client::ApiError;
     use reqwest::StatusCode;
+
+    #[test]
+    fn corrupt_columns_keep_the_parse_error_as_source() {
+        let mut row = Map::new();
+        row.insert("data".to_owned(), Value::String("not json".to_owned()));
+        let err = decode_column::<Value>(&row, "data").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
+    }
 
     #[test]
     fn database_ids_are_validated() {

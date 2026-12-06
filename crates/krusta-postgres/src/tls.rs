@@ -204,8 +204,11 @@ fn percent_decode(raw: &str) -> Result<String> {
             i += 1;
         }
     }
-    String::from_utf8(decoded)
-        .map_err(|_| Error::invalid_input("connection string is not UTF-8 once percent-decoded"))
+    // Keep only the `Utf8Error`: the `FromUtf8Error` holds the decoded bytes, password included.
+    String::from_utf8(decoded).map_err(|err| {
+        Error::invalid_input("connection string is not UTF-8 once percent-decoded")
+            .with_source(err.utf8_error())
+    })
 }
 
 /// How the server certificate is checked.
@@ -419,6 +422,15 @@ mod tests {
             assert!(to_tokio_postgres(url).is_err(), "{url}");
             assert!(url.parse::<tokio_postgres::Config>().is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn non_utf8_decoding_keeps_a_source_without_the_bytes() {
+        let err = percent_decode("pw%ffsecret").unwrap_err();
+        let source = std::error::Error::source(&err).expect("a source");
+        let shown = format!("{err:?} {source:?}");
+        // A `FromUtf8Error` would show `bytes: [112, 119, 255, 115, ...]`.
+        assert!(!shown.contains("bytes"), "{shown}");
     }
 
     #[test]

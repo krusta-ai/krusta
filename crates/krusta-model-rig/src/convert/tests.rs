@@ -428,6 +428,15 @@ fn malformed_tool_arguments_are_passed_as_the_raw_string() {
 }
 
 #[test]
+fn unusable_tool_calls_keep_the_validation_error_as_source() {
+    let call = AssistantContent::tool_call("bad id", "t".try_into().unwrap(), json!({}));
+    let err =
+        from_rig_response(response(vec![call], Some(rig::FinishReason::ToolCalls))).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Model);
+    assert!(std::error::Error::source(&err).is_some());
+}
+
+#[test]
 fn finish_reason_mapping() {
     use rig::FinishReason as R;
     let cases = [

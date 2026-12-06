@@ -220,7 +220,7 @@ impl VectorStore for PostgresVectorStore {
             )));
         }
         let dims = i32::try_from(dimensions)
-            .map_err(|_| Error::invalid_input("dimensions out of range"))?;
+            .map_err(|err| Error::invalid_input("dimensions out of range").with_source(err))?;
         // Insert, or read back the existing settings. `DO UPDATE` with a no-op change makes
         // `RETURNING` produce the row in both cases, atomically.
         let row = query_opt(
