@@ -7,7 +7,7 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +22,9 @@ use krusta_example_daytona_sandbox::{
     AnswerLines, Approver, coder, decide_from_answer, run_task, workspace,
 };
 
-/// Creates [`Local`] sandboxes and counts how many were created and are alive.
+/// Creates [`Local`] sandboxes and counts how many were created and are alive. It follows
+/// the `Sandbox` contract (checked by `local_stand_in_follows_the_sandbox_contract`), so
+/// the tools behave here as they do on a real provider.
 #[derive(Default)]
 struct LocalProvider {
     created: AtomicUsize,
@@ -31,19 +33,23 @@ struct LocalProvider {
 
 #[async_trait]
 impl SandboxProvider for LocalProvider {
-    async fn create(&self, _spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
+    async fn create(&self, spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
         self.created.fetch_add(1, Ordering::SeqCst);
         self.alive.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Local {
             id: SandboxId::try_from("local")?,
+            spec: spec.clone(),
             alive: Arc::clone(&self.alive),
+            destroyed: AtomicBool::new(false),
         }))
     }
 }
 
 struct Local {
     id: SandboxId,
+    spec: SandboxSpec,
     alive: Arc<AtomicUsize>,
+    destroyed: AtomicBool,
 }
 
 #[async_trait]
@@ -58,11 +64,26 @@ impl Sandbox for Local {
             .split_first()
             .ok_or_else(|| Error::invalid_input("empty command"))?;
         let mut command = tokio::process::Command::new(program);
-        command.args(args).kill_on_drop(true);
+        command.args(args).envs(&self.spec.env).kill_on_drop(true);
         if let Some(cwd) = &request.cwd {
             command.current_dir(cwd);
         }
-        let out = command.output().await.map_err(Error::backend)?;
+        let run = command.output();
+        let out = match request.timeout {
+            None => run.await,
+            Some(timeout) => match tokio::time::timeout(timeout, run).await {
+                Ok(out) => out,
+                // Dropping `run` kills the command (`kill_on_drop`).
+                Err(_) => {
+                    return Ok(ExecOutput {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+            },
+        }
+        .map_err(Error::backend)?;
         Ok(ExecOutput {
             exit_code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -85,14 +106,21 @@ impl Sandbox for Local {
 
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let path = path.to_owned();
+        let shown = path.clone();
         tokio::task::spawn_blocking(move || std::fs::read(path))
             .await
             .map_err(Error::backend)?
-            .map_err(Error::backend)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => Error::not_found("file", shown).with_source(err),
+                _ => Error::backend(err),
+            })
     }
 
     async fn destroy(&self) -> Result<()> {
-        self.alive.fetch_sub(1, Ordering::SeqCst);
+        // Idempotent: only the first call counts.
+        if !self.destroyed.swap(true, Ordering::SeqCst) {
+            self.alive.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -476,4 +504,9 @@ async fn prompts_after_a_read_error_are_declined() {
     let next = answers.decide(Duration::from_secs(5)).await.unwrap();
     assert!(!next.approved);
     assert!(next.reason.unwrap().contains("cannot be read"));
+}
+
+#[tokio::test]
+async fn local_stand_in_follows_the_sandbox_contract() {
+    krusta_testkit::sandbox::run_all(&LocalProvider::default()).await;
 }
