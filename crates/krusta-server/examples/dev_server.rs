@@ -213,7 +213,7 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
-        .map_err(|e| Error::invalid_input(format!("cannot bind `{addr}`: {e}")))?;
+        .map_err(|e| Error::invalid_input(format!("cannot bind `{addr}`: {e}")).with_source(e))?;
     let local = listener.local_addr().map_err(Error::backend)?;
     println!("listening on http://{local}");
     krusta_server::axum::serve(listener, server.router())

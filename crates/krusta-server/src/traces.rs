@@ -179,7 +179,7 @@ impl TraceQuery for MemoryTraces {
         let offset = match &page.cursor {
             Some(cursor) => cursor
                 .parse::<usize>()
-                .map_err(|_| Error::invalid_input("invalid cursor"))?,
+                .map_err(|err| Error::invalid_input("invalid cursor").with_source(err))?,
             None => 0,
         };
         // Only the cheap summary clones happen under the lock; sorting happens after it.

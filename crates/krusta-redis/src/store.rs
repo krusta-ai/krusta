@@ -195,12 +195,12 @@ fn parse_offset(cursor: Option<&str>) -> Result<usize> {
     cursor.map_or(Ok(0), |cursor| {
         cursor
             .parse()
-            .map_err(|_| Error::invalid_input("invalid cursor"))
+            .map_err(|err| Error::invalid_input("invalid cursor").with_source(err))
     })
 }
 
 fn to_isize(n: usize) -> Result<isize> {
-    isize::try_from(n).map_err(|_| Error::invalid_input("cursor out of range"))
+    isize::try_from(n).map_err(|err| Error::invalid_input("cursor out of range").with_source(err))
 }
 
 #[async_trait]

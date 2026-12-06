@@ -589,8 +589,9 @@ impl RunStore for SqliteStore {
     }
 
     async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        let seq = i64::try_from(checkpoint.seq).map_err(|_| {
+        let seq = i64::try_from(checkpoint.seq).map_err(|err| {
             Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
+                .with_source(err)
         })?;
         let state = to_json(&checkpoint.state)?;
         let run_id = checkpoint.run_id.clone();
@@ -804,6 +805,28 @@ mod tests {
         let err = store.get_thread(&thread.id).await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
         assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_too_large_checkpoint_seq_keeps_the_conversion_error_as_source() {
+        use krusta_core::connector::{Checkpoint, RunStore};
+        use krusta_core::id::RunId;
+        use krusta_core::time::Timestamp;
+
+        let store = SqliteStore::in_memory().unwrap();
+        let checkpoint = Checkpoint {
+            run_id: RunId::try_from("run_1").unwrap(),
+            seq: u64::MAX,
+            state: serde_json::Value::Null,
+            created_at: Timestamp(0),
+        };
+        let err = store.put_checkpoint(&checkpoint).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let source = std::error::Error::source(&err).expect("the conversion error is kept");
+        assert!(
+            source.downcast_ref::<std::num::TryFromIntError>().is_some(),
+            "{source:?}"
+        );
     }
 
     /// Stored run and queued-run JSON that does not decode is corrupt stored data:

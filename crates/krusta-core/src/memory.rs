@@ -39,7 +39,7 @@ fn paginate<T: Clone>(items: &[T], page: &PageRequest) -> Result<Page<T>> {
     let start = match &page.cursor {
         Some(cursor) => cursor
             .parse::<usize>()
-            .map_err(|_| Error::invalid_input("invalid cursor"))?,
+            .map_err(|err| Error::invalid_input("invalid cursor").with_source(err))?,
         None => 0,
     };
     let end = start
