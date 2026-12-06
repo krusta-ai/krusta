@@ -870,6 +870,24 @@ async fn input_is_validated() {
 }
 
 #[tokio::test]
+async fn a_method_a_path_lacks_answers_the_error_envelope() {
+    let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
+    for (method, uri, allow) in [
+        (Method::PUT, "/v1/agents", "GET,HEAD"),
+        (Method::POST, "/v1/health", "GET,HEAD"),
+    ] {
+        let res = send(&router, request(method.clone(), uri, None)).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(res.headers()[header::ALLOW], allow, "{method} {uri}");
+        assert_eq!(
+            json_body(res).await["error"]["code"],
+            "route_not_found",
+            "{method} {uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_input_is_not_answered_as_rate_limited() {
     let (agent, _tx) = FakeAgent::channel("support");
     let router = server_with(
@@ -1054,8 +1072,8 @@ async fn an_authenticated_context_without_a_principal_is_rejected() {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
-/// The server is single-tenant (RFC 0006, `TenancyMode::Single`): a caller that an
-/// authenticator puts in another tenant is rejected, never served from `default`.
+/// By default the server is single-tenant (RFC 0006, `TenancyMode::Single`): a caller
+/// that an authenticator puts in another tenant is rejected, never served from `default`.
 #[tokio::test]
 async fn a_caller_of_another_tenant_is_rejected() {
     struct Acme;
@@ -1075,6 +1093,154 @@ async fn a_caller_of_another_tenant_is_rejected() {
     let server = Server::builder().auth(Arc::new(Acme)).build().unwrap();
     let res = send(&server.router(), request(Method::GET, "/v1/agents", None)).await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Puts `ana` in the tenant its token names (`<tenant>-token`), so two callers share a
+/// user id and differ only by tenant.
+struct TenantAuth;
+
+#[async_trait::async_trait]
+impl krusta_server::Authenticator for TenantAuth {
+    async fn authenticate(&self, headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| Error::unauthorized("no token"))?;
+        let tenant = token
+            .strip_suffix("-token")
+            .ok_or_else(|| Error::unauthorized("unknown token"))?;
+        let ana = Principal::User {
+            user_id: krusta_core::id::UserId::from_static("ana"),
+        };
+        let scope = krusta_core::scope::Scope::tenant(tenant.try_into()?);
+        Ok(RequestContext::new(krusta_core::principal::Caller::new(
+            Some(ana),
+            scope,
+        )))
+    }
+}
+
+fn as_tenant(tenant: &str, method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+    let mut req = request(method, uri, body);
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {tenant}-token").parse().unwrap(),
+    );
+    req
+}
+
+/// Issue #539: under `TenancyMode::Multi` the authenticator names the tenant, and two
+/// tenants use the same thread and resource ids, with the same user id, without seeing
+/// or changing each other's data.
+#[tokio::test]
+async fn multi_tenant_callers_with_the_same_ids_are_isolated() {
+    let router = Server::builder()
+        .auth(Arc::new(TenantAuth))
+        .tenancy(krusta_server::TenancyMode::Multi)
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .build()
+        .unwrap()
+        .router();
+    let mut run_ids = Vec::new();
+    for tenant in ["acme", "globex"] {
+        let mut body = run_body("Oi");
+        body["thread_id"] = json!("t1");
+        body["resource_id"] = json!("r1");
+        let res = send(
+            &router,
+            as_tenant(tenant, Method::POST, "/v1/agents/hello/runs", Some(body)),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK, "{tenant}");
+        run_ids.push(
+            json_body(res).await["run"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    for (tenant, own, other) in [
+        ("acme", &run_ids[0], &run_ids[1]),
+        ("globex", &run_ids[1], &run_ids[0]),
+    ] {
+        let res = send(
+            &router,
+            as_tenant(tenant, Method::GET, "/v1/threads?resource_id=r1", None),
+        )
+        .await;
+        let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+        assert_eq!(page.items.len(), 1, "{tenant}");
+        let res = send(&router, as_tenant(tenant, Method::GET, "/v1/runs", None)).await;
+        let page: Page<RunInfo> = serde_json::from_value(json_body(res).await).unwrap();
+        let ids: Vec<String> = page.items.iter().map(|r| r.run.id.to_string()).collect();
+        assert_eq!(ids, std::slice::from_ref(own), "{tenant}");
+        let uri = format!("/v1/runs/{other}");
+        let res = send(&router, as_tenant(tenant, Method::GET, &uri, None)).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{tenant} reads {other}"
+        );
+    }
+
+    // Deleting the thread in one tenant leaves the other tenant's thread of the same id.
+    let res = send(
+        &router,
+        as_tenant("acme", Method::DELETE, "/v1/threads/t1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let res = send(
+        &router,
+        as_tenant("acme", Method::GET, "/v1/threads/t1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = send(
+        &router,
+        as_tenant("globex", Method::GET, "/v1/threads/t1/messages", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = send(
+        &router,
+        as_tenant("globex", Method::GET, "/v1/threads/t1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Under `TenancyMode::Multi`, an authenticator that leaves the caller in `default` is a
+/// misconfiguration: the server answers `401` instead of serving the `default` tenant.
+#[tokio::test]
+async fn a_multi_tenant_server_rejects_callers_in_default() {
+    let router = Server::builder()
+        .auth(Arc::new(TenantAuth))
+        .tenancy(krusta_server::TenancyMode::Multi)
+        .build()
+        .unwrap()
+        .router();
+    let res = send(
+        &router,
+        as_tenant("default", Method::GET, "/v1/agents", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = send(&router, as_tenant("acme", Method::GET, "/v1/agents", None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Without an authenticator every caller is anonymous in `default`, in both modes.
+#[tokio::test]
+async fn a_multi_tenant_server_without_auth_serves_default() {
+    let router = Server::builder()
+        .tenancy(krusta_server::TenancyMode::Multi)
+        .build()
+        .unwrap()
+        .router();
+    let req = Request::get("/v1/agents").body(Body::empty()).unwrap();
+    assert_eq!(send(&router, req).await.status(), StatusCode::OK);
 }
 
 /// Issue #35: a custom route reaches an agent through the shared state, behind auth.
@@ -1459,7 +1625,7 @@ fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::
 async fn traces_are_visible_to_the_owner_of_their_runs() {
     use krusta_core::connector::TraceExporter;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
     let auth = SimpleAuth::new()
         .token(TOKEN, "tester")
         .unwrap()
