@@ -547,3 +547,30 @@ async fn invalid_sandbox_id_from_daytona_is_a_backend_error() {
         "the validation error is kept"
     );
 }
+
+#[tokio::test]
+async fn ids_from_daytona_cannot_leave_the_sandbox_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "../x", "state": "started" })),
+        )
+        .mount(&server)
+        .await;
+    let err = DaytonaProvider::new(config(&server))
+        .unwrap()
+        .create(&SandboxSpec::default())
+        .await
+        .err()
+        .expect("an invalid sandbox id was accepted");
+    assert_eq!(err.code(), ErrorCode::Backend);
+    for request in server.received_requests().await.unwrap() {
+        let path = request.url.path();
+        assert!(
+            path == "/api/sandbox" || path == "/api/sandbox/..%2Fx",
+            "{} {path} left the sandbox path",
+            request.method
+        );
+    }
+}
