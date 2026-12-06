@@ -53,7 +53,7 @@ quote = "1"
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
 
 # Connector backends.
-hmac = "0.12"
+hmac = "0.13"
 quick-xml = { version = "0.41", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "multipart"] }
 sha2 = "0.10"
