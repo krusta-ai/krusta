@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use krusta_core::ErrorCode;
-use krusta_core::connector::{Checkpoint, NewJob, Queue, RunStore};
+use krusta_core::api::{CreateRunRequest, InputMessage};
+use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::run::{Run, RunStatus};
+use krusta_core::runner::RequestContext;
 use krusta_core::time::Timestamp;
 use krusta_redis::{ConnectionManager, RedisCache, RedisQueue, RedisStore};
 
@@ -177,6 +179,20 @@ async fn optional_run_store_methods_are_supported() {
         None
     );
     store.delete_queued_run(&RunId::generate()).await.unwrap();
+    let queued_id = RunId::generate();
+    let queued = QueuedRun::new(
+        CreateRunRequest {
+            messages: vec![InputMessage::user("Oi")],
+            thread_id: None,
+            resource_id: None,
+        },
+        RequestContext::for_user("ana"),
+    );
+    store.put_queued_run(&queued_id, &queued).await.unwrap();
+    assert_eq!(
+        store.get_queued_run(&queued_id).await.unwrap(),
+        Some(queued)
+    );
 
     let pending = Run::for_agent(AgentId::try_from("support").unwrap());
     store.put_run(&pending).await.unwrap();
