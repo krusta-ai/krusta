@@ -43,8 +43,9 @@ impl TryFrom<String> for UnixNanos {
                 "nanosecond timestamp must be a decimal string, got {value:?}"
             )));
         }
-        value.parse().map(Self).map_err(|_| {
+        value.parse().map(Self).map_err(|err| {
             crate::Error::invalid_input(format!("timestamp {value:?} is out of range"))
+                .with_source(err)
         })
     }
 }

@@ -83,8 +83,9 @@ pub struct CorsConfig {
 impl CorsConfig {
     /// Allows `origin`. Fails with `invalid_input` when it is not a valid header value.
     pub fn allow_origin(mut self, origin: &str) -> Result<Self> {
-        let value = HeaderValue::from_str(origin)
-            .map_err(|_| Error::invalid_input(format!("invalid origin `{origin}`")))?;
+        let value = HeaderValue::from_str(origin).map_err(|err| {
+            Error::invalid_input(format!("invalid origin `{origin}`")).with_source(err)
+        })?;
         self.allowed_origins.push(value);
         Ok(self)
     }
@@ -296,10 +297,27 @@ impl ServerBuilder {
 /// Axum panics when merged routers overlap; turn that into a `conflict` error.
 ///
 /// Axum offers no fallible merge, so this catches the panic. Its message still reaches the
-/// panic hook (stderr), and with `panic = "abort"` the process aborts instead.
+/// panic hook (stderr), and with `panic = "abort"` the process aborts instead. The panic
+/// message (which names the overlapping route) is kept as the error's source.
 fn try_merge<S: Clone + Send + Sync + 'static>(a: Router<S>, b: Router<S>) -> Result<Router<S>> {
-    std::panic::catch_unwind(AssertUnwindSafe(|| a.merge(b)))
-        .map_err(|_| Error::conflict("custom routes overlap existing routes"))
+    std::panic::catch_unwind(AssertUnwindSafe(|| a.merge(b))).map_err(|payload| {
+        let err = Error::conflict("custom routes overlap existing routes");
+        match panic_message(payload) {
+            Some(message) => err.with_source(message),
+            None => err,
+        }
+    })
+}
+
+/// The message of a panic payload, when it is a string (the payload is not an error type).
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> Option<String> {
+    match payload.downcast::<String>() {
+        Ok(message) => Some(*message),
+        Err(payload) => payload
+            .downcast::<&'static str>()
+            .ok()
+            .map(|message| (*message).to_owned()),
+    }
 }
 
 /// A configured Krusta HTTP server. Cheap to clone.
@@ -499,6 +517,31 @@ mod tests {
             .build()
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn an_invalid_origin_keeps_the_header_error_as_source() {
+        let err = CorsConfig::default()
+            .allow_origin("bad\norigin")
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let source = std::error::Error::source(&err).expect("the header error is kept");
+        assert!(
+            source
+                .downcast_ref::<axum::http::header::InvalidHeaderValue>()
+                .is_some(),
+            "{source:?}"
+        );
+    }
+
+    #[test]
+    fn overlapping_routes_keep_the_panic_message_as_source() {
+        let route = || Router::<()>::new().route("/x", axum::routing::get(|| async {}));
+        let err = try_merge(route(), route()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+        assert_eq!(err.message(), "custom routes overlap existing routes");
+        let source = std::error::Error::source(&err).expect("the panic message is kept");
+        assert!(source.to_string().contains("/x"), "{source}");
     }
 
     #[tokio::test]

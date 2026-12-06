@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{BoxStream, StreamExt};
+use krusta_core::Error;
 use krusta_core::api::{
     AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunInfo, TraceDetail,
     TraceSummary,
@@ -22,7 +23,6 @@ use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::trace::TraceId;
-use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -44,13 +44,13 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
-            Err(rejection) => Err(json_rejection(&rejection)),
+            Err(rejection) => Err(json_rejection(rejection)),
         }
     }
 }
 
-fn json_rejection(rejection: &JsonRejection) -> ApiError {
-    ApiError(Error::invalid_input(rejection.body_text()))
+fn json_rejection(rejection: JsonRejection) -> ApiError {
+    ApiError(Error::invalid_input(rejection.body_text()).with_source(rejection))
 }
 
 /// Query extractor that answers `invalid_input` in the API's error format.
@@ -62,13 +62,13 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match axum::extract::Query::<T>::from_request_parts(parts, state).await {
             Ok(axum::extract::Query(value)) => Ok(Self(value)),
-            Err(rejection) => Err(query_rejection(&rejection)),
+            Err(rejection) => Err(query_rejection(rejection)),
         }
     }
 }
 
-fn query_rejection(rejection: &QueryRejection) -> ApiError {
-    ApiError(Error::invalid_input(rejection.body_text()))
+fn query_rejection(rejection: QueryRejection) -> ApiError {
+    ApiError(Error::invalid_input(rejection.body_text()).with_source(rejection))
 }
 
 /// Path extractor that answers `invalid_input` in the API's error format.
@@ -80,21 +80,23 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match Path::<T>::from_request_parts(parts, state).await {
             Ok(Path(value)) => Ok(Self(value)),
-            Err(rejection) => Err(path_rejection(&rejection)),
+            Err(rejection) => Err(path_rejection(rejection)),
         }
     }
 }
 
 /// A segment that does not decode (for example invalid UTF-8) is the caller's fault; a
 /// missing parameter is a routing bug and stays `internal`.
-fn path_rejection(rejection: &PathRejection) -> ApiError {
+fn path_rejection(rejection: PathRejection) -> ApiError {
     // Axum answers 4xx for segments the client sent wrong and 5xx for routing bugs (a
     // missing or mistyped parameter), so its status decides the code.
-    if rejection.status().is_client_error() {
-        ApiError(Error::invalid_input(rejection.body_text()))
+    let message = rejection.body_text();
+    let err = if rejection.status().is_client_error() {
+        Error::invalid_input(message)
     } else {
-        ApiError(Error::new(ErrorCode::Internal, rejection.body_text()))
-    }
+        Error::internal(message)
+    };
+    ApiError(err.with_source(rejection))
 }
 
 /// Parses a path segment into an id newtype, answering `invalid_input`.
@@ -172,7 +174,7 @@ async fn create_run(
         .ok_or_else(|| Error::not_found("agent", &agent_id))?;
     let run_id = state.runs().start(agent, request, context.clone()).await?;
     let run_header = HeaderValue::from_str(run_id.as_str())
-        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+        .map_err(|e| Error::internal(e.to_string()).with_source(e))?;
     let result = if wants_sse(&headers) {
         state
             .runs()

@@ -178,7 +178,9 @@ fn get<T: db::Decode>(row: &AnyRow, index: usize) -> Result<T> {
 }
 
 fn to_i64(value: usize, what: &str) -> Result<i64> {
-    i64::try_from(value).map_err(|_| Error::invalid_input(format!("{what} {value} is too large")))
+    i64::try_from(value).map_err(|err| {
+        Error::invalid_input(format!("{what} {value} is too large")).with_source(err)
+    })
 }
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
@@ -485,8 +487,9 @@ impl RunStore for LaravelStore {
 
     async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
         let run_id = checkpoint.run_id.as_str();
-        let seq = i64::try_from(checkpoint.seq).map_err(|_| {
+        let seq = i64::try_from(checkpoint.seq).map_err(|err| {
             Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
+                .with_source(err)
         })?;
         let state = Value::json(&checkpoint.state);
         let created_at = checkpoint.created_at.as_millis();
