@@ -252,10 +252,18 @@ async fn invalid_prefix_is_invalid_input() {
     client.close().await.unwrap();
 }
 
-async fn run<F: Future<Output = ()>>(name: &str, check: F) {
-    print!("test {name} ... ");
-    check.await;
-    println!("ok");
+/// Runs one check. The check is boxed: the MCP client's futures sit near clippy's
+/// `large_futures` limit (16 KiB) and cross it when other crates in the build turn on more
+/// features of shared dependencies.
+fn run<'a>(
+    name: &'a str,
+    check: impl Future<Output = ()> + 'a,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + 'a>> {
+    Box::pin(async move {
+        print!("test {name} ... ");
+        check.await;
+        println!("ok");
+    })
 }
 
 fn main() {

@@ -7,7 +7,7 @@
 # - beta: the full test suite on the next Rust release.
 # - msrv: the MSRV check from CI after `cargo update`. Cargo's resolver 3 prefers versions
 #   whose `rust-version` fits ours, so this catches a dependency for which no version
-#   compatible with 1.89 (and 1.97.1 for krusta-model-rig, which rig-core needs) remains.
+#   compatible with 1.89 (and 1.97.1 for krusta-model-rig, which rig-core needs, and 1.99 for krusta-laravel) remains.
 #
 # Two jobs: `check` runs the tool with a read-only token and uploads its result; `report`
 # holds the only `issues: write` token and never runs checked code. It keeps one open issue,
@@ -67,6 +67,10 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.97.1"
+      - if: matrix.name == 'msrv'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.99"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: canary-${{ matrix.name }}
@@ -102,7 +106,8 @@ jobs:
               ;;
             msrv)
               cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona \
-                && cargo +1.97.1 check -p krusta-model-rig --all-targets
+                && cargo +1.97.1 check -p krusta-model-rig --all-targets \
+                && cargo +1.99 check -p krusta-laravel --all-targets --all-features
               ;;
           esac >> result/log 2>&1
           rc=$?

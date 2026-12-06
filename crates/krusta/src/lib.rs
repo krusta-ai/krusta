@@ -211,6 +211,12 @@ pub use krusta_daytona as daytona;
 #[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
 pub use krusta_mcp as mcp;
 
+/// Krusta inside a Laravel Rust app: service provider, callers from the app's auth and
+/// Laravel errors (RFC 0007). Feature `laravel` (Rust 1.99+).
+#[cfg(feature = "laravel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "laravel")))]
+pub use krusta_laravel as laravel;
+
 /// Code execution and workspace file tools (`execute_code`, `read_file`, `write_file`,
 /// `list_dir`, `search`) over any `SandboxProvider`. Feature `sandbox`.
 #[cfg(feature = "sandbox")]

@@ -1,0 +1,9 @@
+# Same settings as the workspace clippy.toml; only the MSRV differs (laravel-rust 0.2 needs 1.99).
+msrv = "1.99"
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 6
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+doc-valid-idents = ["GenAI", "OpenTelemetry", "OpenAI", "LangSmith", "TypeScript", "JavaScript", "..", ]

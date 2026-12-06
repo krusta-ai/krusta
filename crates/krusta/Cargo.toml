@@ -45,6 +45,11 @@ mcp = ["dep:krusta-mcp"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
 
+# Krusta inside a Laravel Rust app (RFC 0007). Needs Rust 1.99+. For the store on the
+# app's database, depend on `krusta-laravel` with its `postgres`, `mysql` or `sqlite`
+# feature.
+laravel = ["dep:krusta-laravel"]
+
 # Krusta Studio, the web UI, embedded and served as an axum Router under `/studio`.
 studio = ["dep:krusta-studio"]
 
@@ -53,6 +58,7 @@ krusta-core = { workspace = true, default-features = false }
 krusta-agent = { workspace = true, optional = true }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
+krusta-laravel = { workspace = true, optional = true }
 krusta-mcp = { workspace = true, optional = true }
 krusta-macros = { workspace = true, optional = true }
 krusta-memory.workspace = true
