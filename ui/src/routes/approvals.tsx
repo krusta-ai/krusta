@@ -1,10 +1,11 @@
 import { useState } from "react";
+import type { RunInfo } from "@/api/types";
 import { isNotFound } from "@/api/client";
 import { useSuspendedRuns } from "@/api/queries";
 import { RunDetail, RunGone, RunListItem } from "@/components/approvals/run-views";
 import { ErrorNotice } from "@/components/common";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
-import { selectRun } from "@/lib/approvals";
+import { selectRun, shownRun } from "@/lib/approvals";
 import { useNow } from "@/lib/use-now";
 
 /** Runs paused until a person approves or rejects the next step. */
@@ -18,6 +19,11 @@ export function ApprovalsPage() {
   const selection = selectRun(items, pinnedId);
   if (pinnedId === null && selection.type === "run") setPinnedId(selection.info.run.id);
   const selectedId = selection.type === "run" ? selection.info.run.id : pinnedId;
+  // The run whose decision was sent from here. The server drops a run from the waiting
+  // list while it handles a resume or cancel, so a poll can land before the answer: keep
+  // showing this run (and any error) instead of saying it was decided elsewhere.
+  const [sending, setSending] = useState<RunInfo | null>(null);
+  const shown = shownRun(selection, sending, pinnedId);
 
   return (
     <>
@@ -26,7 +32,13 @@ export function ApprovalsPage() {
         <PageTitle title="Approvals" subtitle="Runs paused until a person approves or rejects the next step." />
         <div className="flex gap-5 border-b border-border">
           <h2 className="h-10 px-0.5 text-[13px] leading-10 font-normal shadow-[inset_0_-2px_0_var(--color-ember)]">
-            Pending{runs.isSuccess && <span className="ml-1.5 text-subtle">{items.length}</span>}
+            Pending
+            {runs.isSuccess && (
+              <span className="ml-1.5 text-subtle">
+                {items.length}
+                {runs.data.next_cursor ? "+" : ""}
+              </span>
+            )}
           </h2>
         </div>
         {runs.isPending && <p className="text-subtle">Loading runs…</p>}
@@ -39,12 +51,12 @@ export function ApprovalsPage() {
           ) : (
             <ErrorNotice error={runs.error} />
           ))}
-        {runs.isSuccess && selection.type === "none" && (
+        {runs.isSuccess && selection.type === "none" && shown === null && (
           <EmptyState title="No runs are waiting for approval.">
             When an agent calls a tool that needs a person&apos;s approval, its run pauses and shows up here.
           </EmptyState>
         )}
-        {selection.type !== "none" && (
+        {(selection.type !== "none" || shown !== null) && (
           <div className="flex flex-wrap items-start gap-4">
             <ul className="flex min-w-0 flex-[1_1_320px] flex-col gap-2.5" aria-label="Waiting runs">
               {items.map((info) => (
@@ -54,25 +66,30 @@ export function ApprovalsPage() {
                     now={now}
                     selected={info.run.id === selectedId}
                     onSelect={() => {
+                      setSending(null);
                       setPinnedId(info.run.id);
                     }}
                   />
                 </li>
               ))}
             </ul>
-            {selection.type === "run" ? (
+            {shown !== null ? (
               <RunDetail
-                key={selection.info.run.id}
-                info={selection.info}
+                key={shown.run.id}
+                info={shown}
                 now={now}
+                onSending={() => {
+                  setSending(shown);
+                }}
                 onDecided={() => {
                   // The decided run left the list: move on to the run now at the top.
+                  setSending(null);
                   setPinnedId(null);
                 }}
               />
             ) : (
               <RunGone
-                runId={selection.runId}
+                runId={pinnedId ?? ""}
                 hasOthers={items.length > 0}
                 onNext={() => {
                   setPinnedId(null);

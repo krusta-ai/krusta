@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunInfo } from "../api/types";
-import { decideAll, formatWaiting, pendingToolCalls, selectRun } from "./approvals";
+import { decideAll, formatWaiting, pendingToolCalls, selectRun, shownRun } from "./approvals";
 
 function info(suspension: RunInfo["suspension"]): RunInfo {
   return {
@@ -84,5 +84,23 @@ describe("selectRun", () => {
   it("says when the pinned run is gone instead of showing another", () => {
     expect(selectRun([run("b")], "a")).toEqual({ type: "gone", runId: "a" });
     expect(selectRun([], "a")).toEqual({ type: "gone", runId: "a" });
+  });
+});
+
+describe("shownRun", () => {
+  const sent = info({ reason: "tool_approval" });
+
+  it("keeps showing a run whose decision is being sent after it left the list", () => {
+    expect(shownRun(selectRun([], "r1"), sent, "r1")).toBe(sent);
+  });
+
+  it("reports a run that left the list for another reason as gone", () => {
+    expect(shownRun(selectRun([], "r1"), null, "r1")).toBeNull();
+    expect(shownRun(selectRun([], "r2"), sent, "r2")).toBeNull();
+  });
+
+  it("prefers the fresh row while the run is still listed", () => {
+    const fresh = info({ reason: "tool_approval", payload: { type: "tool_approval", calls: [] } });
+    expect(shownRun(selectRun([fresh], "r1"), sent, "r1")).toBe(fresh);
   });
 });

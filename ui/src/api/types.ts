@@ -153,7 +153,7 @@ interface Suspension {
 /** One row of `GET /v1/runs`: the run and, when suspended, why. */
 export interface RunInfo {
   run: Run;
-  suspension?: Suspension;
+  suspension?: Suspension | null;
 }
 
 /** A tool call waiting for approval (`reason: "tool_approval"`). */

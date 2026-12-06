@@ -62,3 +62,14 @@ export function selectRun(items: readonly RunInfo[], pinnedId: string | null): R
   const info = items.find((i) => i.run.id === pinnedId);
   return info ? { type: "run", info } : { type: "gone", runId: pinnedId };
 }
+
+/**
+ * The run to show in the detail pane. A run whose decision was sent from here (`sending`)
+ * stays shown while it is pinned, even after it left the waiting list: the server drops a
+ * run from the list while it handles a resume or cancel, so a poll can land before the
+ * answer does. `null` means the pinned run left the list for another reason.
+ */
+export function shownRun(selection: RunSelection, sending: RunInfo | null, pinnedId: string | null): RunInfo | null {
+  if (selection.type === "run") return selection.info;
+  return sending !== null && sending.run.id === pinnedId ? sending : null;
+}

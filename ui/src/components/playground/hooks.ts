@@ -13,7 +13,8 @@ export type RunTrace = { type: "searching" } | { type: "found"; traceId: string 
  * once per run, retried while the exporter catches up, then kept: the key is outside
  * `["traces"]`, so refreshing trace lists does not lose it once newer traces push it out.
  * `searching` while the run is going or the lookup runs; `missing` when the server keeps
- * no trace for it.
+ * no trace for it, or when the run finished without ever getting a run id (it failed to
+ * start or was stopped first), so there is nothing to look for.
  */
 export function useRunTrace(agentId: string, runId: string | undefined, finished: boolean): RunTrace {
   const lookup = useQuery({
@@ -32,7 +33,19 @@ export function useRunTrace(agentId: string, runId: string | undefined, finished
     staleTime: Infinity,
     retry: false,
   });
-  if (lookup.isError || lookup.data === null) return { type: "missing" };
-  if (lookup.data !== undefined) return { type: "found", traceId: lookup.data };
+  return runTraceState(runId, finished, lookup.isError, lookup.data);
+}
+
+/** Where the trace lookup stands, from the run and the lookup's result (`null`: gave up). */
+export function runTraceState(
+  runId: string | undefined,
+  finished: boolean,
+  failed: boolean,
+  traceId: string | null | undefined,
+): RunTrace {
+  // A run that finished without a run id never started on the server: nothing to find.
+  if (finished && runId === undefined) return { type: "missing" };
+  if (failed || traceId === null) return { type: "missing" };
+  if (traceId !== undefined) return { type: "found", traceId };
   return { type: "searching" };
 }

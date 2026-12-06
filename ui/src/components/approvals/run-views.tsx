@@ -178,25 +178,40 @@ interface Decision {
 }
 
 /**
- * The selected run: what it waits on and the decision buttons. `onDecided` runs once the
- * decision is accepted and the list is refreshed.
+ * The selected run: what it waits on and the decision buttons. `onSending` runs when a
+ * decision or cancel is sent (the server drops the run from the waiting list while it
+ * handles it, so the page must keep this pane until the answer comes back); `onDecided`
+ * runs once the decision is accepted and the list is refreshed.
  */
-export function RunDetail({ info, now, onDecided }: { info: RunInfo; now: number; onDecided: () => void }) {
+export function RunDetail({
+  info,
+  now,
+  onSending,
+  onDecided,
+}: {
+  info: RunInfo;
+  now: number;
+  onSending: () => void;
+  onDecided: () => void;
+}) {
   const queryClient = useQueryClient();
   const [note, setNote] = useState("");
   const calls = pendingToolCalls(info);
   const runId = info.run.id;
   const done = async () => {
+    setNote("");
     await queryClient.invalidateQueries({ queryKey: ["runs"] });
     onDecided();
   };
 
   const decide = useMutation({
     mutationFn: (d: Decision) => resumeRun(d.runId, decideAll(d.calls, d.approved, d.note)),
+    onMutate: onSending,
     onSuccess: done,
   });
   const cancel = useMutation({
     mutationFn: (id: string) => cancelRun(id),
+    onMutate: onSending,
     onSuccess: done,
   });
   const busy = decide.isPending || cancel.isPending;

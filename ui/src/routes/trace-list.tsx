@@ -105,7 +105,7 @@ export function TraceListPage() {
         <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
           <StatCard
             label={filtered ? "Matching traces" : traces.hasNextPage ? "Traces loaded" : "Traces"}
-            value={`${stats.count}${!filtered && traces.hasNextPage ? "+" : ""}`}
+            value={`${stats.count}${traces.hasNextPage ? "+" : ""}`}
           />
           <StatCard
             label="Error rate"
