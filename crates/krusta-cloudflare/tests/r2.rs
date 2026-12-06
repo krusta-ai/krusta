@@ -162,6 +162,7 @@ async fn oversized_listings_fail_with_backend() {
     let store = offline_store(&answering_server(announced, 0).await);
     let err = store.list("", &page).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("larger than"), "{err}");
 
     let chunked = String::from(
         "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -173,7 +174,8 @@ async fn oversized_listings_fail_with_backend() {
     assert!(err.to_string().contains("larger than"), "{err}");
 }
 
-/// Runs without an S3 service: a huge error body still gives the HTTP status's error.
+/// Runs without an S3 service: a huge error body still gives the HTTP status's error. (Only
+/// its first 64 KiB are read; this test checks the mapping, not the memory bound.)
 #[tokio::test]
 async fn huge_error_bodies_are_cut() {
     let head = String::from("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n");

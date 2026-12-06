@@ -1,7 +1,6 @@
 //! The shared HTTP client for Cloudflare's REST API (`api.cloudflare.com/client/v4`).
 
 use std::fmt;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use krusta_core::{Error, ErrorCode, Result};
@@ -85,7 +84,7 @@ impl CloudflareClient {
             account_id,
             api_token,
             api_base: DEFAULT_API_BASE.to_owned(),
-            http: default_http_client()?,
+            http: http_client(DEFAULT_REQUEST_TIMEOUT)?,
         })
     }
 
@@ -180,18 +179,6 @@ pub(crate) fn check_account_id(account_id: &str) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// The process-wide client with the default timeouts, so every client and store built
-/// without a custom timeout shares one connection pool.
-pub(crate) fn default_http_client() -> Result<reqwest::Client> {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = http_client(DEFAULT_REQUEST_TIMEOUT)?;
-    // Another thread may have won the race; either way the stored client is returned.
-    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 /// Reads a whole response body, failing with `backend` past [`MAX_RESPONSE_BYTES`]

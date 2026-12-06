@@ -253,9 +253,13 @@ enum ErrorKind {
 }
 
 /// Reads a Vectorize error identifier such as `vectorize.index.not_found`: dot-separated
-/// lower-case words under `vectorize.`, the last one naming the failure.
+/// lower-case words under `vectorize.`, the last one naming the failure. The identifier is
+/// the message's first word, so `vectorize.index.not_found: index foo` matches too.
 fn error_kind(message: &str) -> Option<ErrorKind> {
-    let rest = message.trim().strip_prefix("vectorize.")?;
+    let word = message
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .find(|word| !word.is_empty())?;
+    let rest = word.strip_prefix("vectorize.")?;
     if !rest
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'))
@@ -894,6 +898,8 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::NotFound);
         let err = vectorize_error(failure(409, "vectorize.index.duplicate_name"));
         assert_eq!(err.code(), ErrorCode::Conflict);
+        let err = vectorize_error(failure(400, "vectorize.index.not_found: index `docs`"));
+        assert_eq!(err.code(), ErrorCode::NotFound);
         assert_eq!(
             vectorize_error(failure(403, "nope")).code(),
             ErrorCode::Unauthorized

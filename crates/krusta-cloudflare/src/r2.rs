@@ -13,8 +13,8 @@ use reqwest::{Method, Response, StatusCode, Url};
 use serde::Deserialize;
 
 use crate::client::{
-    CloudflareClient, ENV_ACCOUNT_ID, check_account_id, default_http_client, env_var, http_client,
-    network_error, read_body, read_error_body, status_error, truncate,
+    CloudflareClient, DEFAULT_REQUEST_TIMEOUT, ENV_ACCOUNT_ID, check_account_id, env_var,
+    http_client, network_error, read_body, read_error_body, status_error, truncate,
 };
 use crate::sigv4::{
     EMPTY_SHA256, SignRequest, SigningKey, canonical_query, encode_path, sha256_hex, sign,
@@ -155,7 +155,8 @@ struct S3Error {
 }
 
 impl R2BlobStore {
-    /// A store for `bucket` in the client's account, with R2 S3 credentials.
+    /// A store for `bucket` in the client's account, with R2 S3 credentials. Shares the
+    /// client's connection pool and request timeout.
     pub fn new(
         client: &CloudflareClient,
         credentials: R2Credentials,
@@ -179,7 +180,7 @@ impl R2BlobStore {
         check_account_id(&account_id)?;
         let endpoint = format!("https://{account_id}.r2.cloudflarestorage.com");
         Self::build(
-            default_http_client()?,
+            http_client(DEFAULT_REQUEST_TIMEOUT)?,
             &endpoint,
             R2Credentials::from_env()?,
             bucket,
@@ -196,7 +197,7 @@ impl R2BlobStore {
         region: impl Into<String>,
     ) -> Result<Self> {
         Self::build(
-            default_http_client()?,
+            http_client(DEFAULT_REQUEST_TIMEOUT)?,
             endpoint,
             credentials,
             bucket,
@@ -205,7 +206,7 @@ impl R2BlobStore {
     }
 
     /// Replaces the limit for a whole request, body transfer included (default
-    /// [`DEFAULT_REQUEST_TIMEOUT`](crate::DEFAULT_REQUEST_TIMEOUT)). Raise it for large objects on slow links. A request
+    /// [`DEFAULT_REQUEST_TIMEOUT`]). Raise it for large objects on slow links. A request
     /// past it fails with `timeout`. Clones made before the call keep the old limit.
     ///
     /// Fails with `invalid_input` when `timeout` is zero.
