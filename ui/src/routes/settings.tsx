@@ -20,8 +20,8 @@ export function SettingsPage() {
       <header className="page-header">
         <h1>Settings</h1>
         <p className="muted">
-          <code>krusta dev</code> opens the Studio with its token already set. Paste one here to use another server
-          token. It is kept in this browser&apos;s local storage.
+          If the server requires an access token, paste it here or open the Studio with <code>?token=…</code> in the
+          URL. It is kept in this browser&apos;s local storage.
         </p>
       </header>
       <form onSubmit={save} className="form">
