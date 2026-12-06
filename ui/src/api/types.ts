@@ -87,7 +87,7 @@ export interface SpanRecord {
   start_time_unix_nano: string;
   end_time_unix_nano: string;
   status: SpanStatus;
-  attributes: Record<string, unknown>;
+  attributes?: Record<string, unknown>;
 }
 
 /** One row of `GET /v1/traces`. */

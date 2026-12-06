@@ -89,7 +89,7 @@ function SpanDetail({ span }: { span: SpanRecord }) {
         </dd>
       </dl>
       <h3>Attributes</h3>
-      <Json value={span.attributes} />
+      <Json value={span.attributes ?? {}} />
     </aside>
   );
 }

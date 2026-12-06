@@ -173,7 +173,9 @@ fn index<E: RustEmbed>() -> Response {
 
 /// Whether a request path (already percent-decoded) is a plain relative path: no empty,
 /// `.` or `..` segments and no backslashes, so it cannot name anything outside the root.
+/// One trailing slash is allowed, so client routes such as `traces/` still work.
 fn is_safe(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
     !path.contains('\\')
         && path
             .split('/')
@@ -267,6 +269,13 @@ mod tests {
         let csp = header_of(&response, header::CONTENT_SECURITY_POLICY);
         assert!(csp.contains("script-src 'self';"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(body(response).await.contains("Krusta Studio fixture"));
+    }
+
+    #[tokio::test]
+    async fn deep_link_with_trailing_slash_falls_back_to_index() {
+        let response = get::<Fixture>("/studio/traces/").await;
+        assert_eq!(response.status(), StatusCode::OK);
         assert!(body(response).await.contains("Krusta Studio fixture"));
     }
 

@@ -31,6 +31,14 @@ describe("formatDuration", () => {
     expect(formatDuration(4200)).toBe("4.20 s");
     expect(formatDuration(125_000)).toBe("2m 05s");
   });
+
+  it("never rounds into an impossible value at unit boundaries", () => {
+    expect(formatDuration(0.9996)).toBe("1.0 ms");
+    expect(formatDuration(9.97)).toBe("10.0 ms");
+    expect(formatDuration(999.6)).toBe("1.00 s");
+    expect(formatDuration(59_996)).toBe("1m 00s");
+    expect(formatDuration(119_600)).toBe("2m 00s");
+  });
 });
 
 describe("buildWaterfall", () => {

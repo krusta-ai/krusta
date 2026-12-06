@@ -15,12 +15,14 @@ export function nanosToMs(nanos: string): number {
 
 /** Short human duration: `840 µs`, `12.3 ms`, `4.20 s`, `2m 05s`. */
 export function formatDuration(ms: number): string {
-  if (ms < 1) return `${Math.round(ms * 1000)} µs`;
-  if (ms < 1000) return `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
+  if (Math.round(ms * 1000) < 1000) return `${Math.round(ms * 1000)} µs`;
+  if (ms < 10) return `${ms.toFixed(1)} ms`;
+  if (Math.round(ms) < 1000) return `${Math.round(ms)} ms`;
   const s = ms / 1000;
-  if (s < 60) return `${s.toFixed(2)} s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
+  if (Number(s.toFixed(2)) < 60) return `${s.toFixed(2)} s`;
+  // Round once, then split, so the seconds field never reads 60.
+  const total = Math.round(s);
+  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
 }
 
 /** A span placed in the waterfall. */

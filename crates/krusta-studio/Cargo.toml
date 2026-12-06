@@ -13,7 +13,7 @@ keywords = ["ai", "agents", "observability", "ui", "axum"]
 categories = ["web-programming", "development-tools"]
 # `assets/` is built by Vite (`cargo xtask studio`) and gitignored, so it is listed here
 # explicitly: the published crate must ship the built UI.
-include = ["src/**", "assets/**", "Cargo.toml", "README.md"]
+include = ["src/**", "assets/**", "build.rs", "Cargo.toml", "README.md"]
 
 [dependencies]
 axum.workspace = true

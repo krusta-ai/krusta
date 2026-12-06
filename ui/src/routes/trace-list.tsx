@@ -1,5 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import { listTraces } from "../api/client";
 import { ErrorNotice, SpanBadge } from "../components/common";
 import { durationMs, formatDuration, nanosToMs } from "../lib/trace";
@@ -17,13 +17,13 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
 /** Traces from the local store, newest first. */
 export function TraceListPage() {
   const { agent } = useSearch({ from: "/traces" });
-  const navigate = useNavigate();
   const traces = useInfiniteQuery({
     queryKey: ["traces", agent ?? null],
     queryFn: ({ pageParam, signal }) => listTraces({ limit: PAGE_SIZE, cursor: pageParam, agent_id: agent }, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
-    refetchInterval: 5_000,
+    // Refetching an infinite query refetches every loaded page: only poll the first one.
+    refetchInterval: (query) => ((query.state.data?.pages.length ?? 0) > 1 ? false : 5_000),
   });
   const rows = traces.data?.pages.flatMap((p) => p.items) ?? [];
 
@@ -70,13 +70,7 @@ export function TraceListPage() {
           </thead>
           <tbody>
             {rows.map((t) => (
-              <tr
-                key={t.trace_id}
-                className="clickable"
-                onClick={() => {
-                  void navigate({ to: "/traces/$traceId", params: { traceId: t.trace_id } });
-                }}
-              >
+              <tr key={t.trace_id}>
                 <td>
                   <Link to="/traces/$traceId" params={{ traceId: t.trace_id }} className="link">
                     {t.name}
