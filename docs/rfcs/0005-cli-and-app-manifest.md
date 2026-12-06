@@ -1,0 +1,187 @@
+# RFC 0005: CLI (`krusta new | dev | build`), project file and app manifest
+
+- Status: Proposed
+- Phase: 1
+
+## Summary
+
+A Krusta app is a normal Cargo binary plus a project file, `krusta.json`, that declares its
+agents and points to Markdown files with their instructions. A new crate, `krusta-cli`,
+ships the `krusta` binary with three commands:
+
+- `krusta new <name>` writes a project from a template.
+- `krusta dev` builds and runs the app, serves Studio, and reloads on change. Changes to
+  `krusta.json` or instructions files restart the already built binary: no recompilation.
+- `krusta build` produces a release bundle: the binary, `krusta.json`, the instructions
+  files and `krusta-manifest.json`, whose JSON Schema is part of the `v1` contract.
+
+## Motivation
+
+The compile step is the main cost of iterating on an agent in Rust: a change to a prompt
+should not wait for `rustc`. Moving what changes most often (instructions, which model
+answers) to data files makes the common edit a restart of an existing binary, which takes
+milliseconds. Everything that needs types (tools, memory, routes) stays in Rust.
+
+The manifest gives Krusta Cloud (and any other deployer) a language-neutral description of
+a bundle, generated from Rust types like every other contract (RFC 0001).
+
+## Design
+
+### Contract between the CLI and the app
+
+The CLI never links against the app. It talks to it through the environment, so any
+binary that follows these rules works with `krusta dev`, including one that does not use
+the Krusta server:
+
+| Variable | Set by | Meaning |
+|---|---|---|
+| `KRUSTA_MODE` | `krusta dev` | `dev` turns on dev-only features (Studio at `/studio`, verbose errors). Any other value, or none, is production. |
+| `KRUSTA_ADDR` | `krusta dev`, deployer | Address to serve on. Default `127.0.0.1:4111`. |
+| `KRUSTA_PROJECT_DIR` | `krusta dev` | Directory that holds `krusta.json`. |
+
+Readiness: the CLI polls `GET /v1/health` (OpenAPI v1) until it answers 200. The server
+reads `KRUSTA_ADDR` in `Server::serve_from_env()` (RFC 0006).
+
+### Types (`krusta_core::app`)
+
+```rust
+pub const CONFIG_FILE: &str = "krusta.json";
+pub const MANIFEST_FILE: &str = "krusta-manifest.json";
+pub const ENV_MODE: &str = "KRUSTA_MODE";
+pub const ENV_ADDR: &str = "KRUSTA_ADDR";
+pub const ENV_PROJECT_DIR: &str = "KRUSTA_PROJECT_DIR";
+pub const DEFAULT_ADDR: &str = "127.0.0.1:4111";
+pub const MAX_FILE_LEN: u64 = 1024 * 1024;
+
+pub enum RunMode { Dev, Production }          // from_env(), parse(Option<&str>), as_str()
+
+pub struct AppName(String);                   // ^[a-z][a-z0-9_-]{0,63}$, TryFrom
+pub struct ProjectPath(String);               // relative, `/`-separated, never leaves the root
+pub struct Sha256Hex(String);                 // ^[0-9a-f]{64}$
+
+/// krusta.json. Unknown fields are ignored; agent ids are unique (checked on deserialize).
+pub struct AppConfig {
+    pub name: AppName,
+    pub agents: Vec<AgentConfig>,
+}
+
+pub struct AgentConfig {
+    pub id: AgentId,
+    pub description: Option<String>,
+    pub model: Option<ModelInfo>,             // { provider, model }
+    pub instructions: Option<ProjectPath>,    // Markdown file
+}
+
+impl AppConfig {
+    pub fn new(name: AppName) -> Self;
+    pub fn from_json(json: &str) -> Result<Self>;
+    pub fn load(project_dir: &Path) -> Result<Self>;          // blocking, startup only
+    pub fn project_dir_from_env() -> Result<PathBuf>;
+    pub fn agent(&self, id: &AgentId) -> Option<&AgentConfig>;
+    pub fn add_agent(&mut self, agent: AgentConfig) -> Result<()>; // conflict on duplicate id
+    pub fn to_json_pretty(&self) -> Result<String>;
+}
+
+impl AgentConfig {
+    pub fn read_instructions(&self, project_dir: &Path) -> Result<Option<String>>;
+}
+
+/// krusta-manifest.json, at the root of a bundle.
+pub struct AppManifest {
+    pub wire_version: String,                 // "v1"
+    pub name: AppName,
+    pub version: String,                      // app package version
+    pub krusta_version: String,               // CLI version
+    pub built_at: Timestamp,
+    pub target: String,                       // target triple
+    pub entrypoint: ProjectPath,              // the binary, inside the bundle
+    pub agents: Vec<AgentConfig>,
+    pub files: Vec<ManifestFile>,             // sorted by path, manifest excluded
+}
+
+pub struct ManifestFile {
+    pub path: ProjectPath,
+    pub sha256: Sha256Hex,
+    pub size_bytes: u64,
+}
+```
+
+`AppConfig` and `AppManifest` are exported to `spec/schemas/`. `ProjectPath` makes it safe
+to resolve paths from a file written by someone else: it rejects absolute paths, `..`, `.`,
+empty segments, `\`, `:` and control characters. Files are read with a 1 MiB cap.
+
+How an app uses it (the agent builder is RFC 0004):
+
+```rust,ignore
+let dir = AppConfig::project_dir_from_env()?;
+let config = AppConfig::load(&dir)?;
+let support = config.agent(&"support".try_into()?).ok_or(...)?;
+let agent = Agent::builder(support.id.clone())
+    .model(provider_for(support.model.as_ref())?)
+    .instructions(support.read_instructions(&dir)?.unwrap_or_default())
+    .build()?;
+```
+
+### The `krusta` binary (`krusta-cli`)
+
+No async runtime and no new dependencies: argument parsing is hand-written (three
+commands, a few flags), file watching polls modification times every 300 ms, and child
+processes use `std::process`. Hashing uses the existing `sha2` workspace dependency.
+
+```text
+krusta new <name> [--template basic|mcp|daytona] [--krusta-path <dir>]
+krusta dev [--addr <host:port>] [--open] [--release]
+krusta build [--out <dir>] [--target <triple>]
+```
+
+The subcommand name `factory` is reserved for the Dark Factory work and must not be used
+for anything else.
+
+`krusta dev` loop:
+
+1. `cargo build` (dev profile, JSON messages) to find the binary path.
+2. Start the binary with the environment above; wait for `/v1/health`; print the Studio
+   URL (`--open` opens it in the browser).
+3. Poll `src/`, `Cargo.toml`, `build.rs`, `krusta.json` and every instructions file it lists.
+   - Rust sources or `Cargo.toml` changed: rebuild; if the build succeeds, stop the old
+     process and start the new one; if it fails, keep the old one running and print the
+     errors.
+   - Only `krusta.json` or instructions changed: validate `krusta.json`, then restart the
+     existing binary. No recompilation.
+4. Ctrl-C stops the child and exits.
+
+`krusta build` runs `cargo build --release`, then writes `target/krusta/bundle/` with the
+binary, `krusta.json`, the instructions files and `krusta-manifest.json`. Every listed
+instructions file must exist, or the build fails.
+
+Templates (`basic`, `mcp`, `daytona`) are embedded in the binary with `include_str!`.
+`--krusta-path` makes the generated `Cargo.toml` depend on a local checkout (used by tests
+and by contributors); the default is the published crate.
+
+### Dev-loop budget
+
+Measured on the `basic` template and reported in the CLI PR: cold `cargo build`,
+incremental rebuild after a one-line change in `main.rs`, and restart after an
+instructions change. The target for the last one is under one second until `/v1/health`
+answers.
+
+## Alternatives considered
+
+- **`krusta.toml`**: nicer to write by hand, but needs a `toml` dependency (rule 5) and
+  JSON gives us a JSON Schema for editor completion for free. Can be added later as a
+  second accepted format if users ask.
+- **`clap` and `notify`**: better help output and native file events. Not needed for
+  three commands and a dev loop that polls a handful of files; can be added with approval.
+- **In-process reload** (an HTTP endpoint that re-reads `krusta.json` without restarting):
+  keeps in-memory threads across reloads. Deferred: a restart is simple, works for any app,
+  and the in-memory store is a dev convenience. Revisit with the server (RFC 0006).
+- **Generating the manifest by running the binary** (`app --krusta-manifest`): would list
+  agents defined only in code. Deferred: needs every app to implement the flag; the
+  project file is enough for phase 1.
+
+## Open questions
+
+- Should `krusta dev` keep threads across restarts by defaulting to a SQLite store in
+  `target/krusta/dev.db` once `krusta-sqlite` lands?
+- Workspaces with several app binaries (`--bin`), and `krusta migrate` (issue 166).
+- Docker image output for `krusta build` (issue 89).

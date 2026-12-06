@@ -1,0 +1,107 @@
+{
+  "$defs": {
+    "AgentConfig": {
+      "description": "One agent declared in [`krusta.json`](CONFIG_FILE).\n\nOnly what you want to change without recompiling lives here. Tools, memory and\neverything else stay in Rust code.",
+      "properties": {
+        "description": {
+          "description": "What the agent does, for people (Studio, the agent list).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/AgentId",
+          "description": "Id the agent is served under (`/v1/agents/{id}`)."
+        },
+        "instructions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectPath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Markdown file with the agent's instructions, relative to the project root."
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Model that answers. `None` leaves the choice to the code."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "AppName": {
+      "description": "Name of a Krusta app; also its Cargo package and binary name.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "type": "string"
+    },
+    "ModelInfo": {
+      "description": "Which model answers.",
+      "properties": {
+        "model": {
+          "description": "Model id, for example `claude-sonnet-5-5`.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "Provider, as in OpenTelemetry's `gen_ai.provider.name` (for example `anthropic`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "model"
+      ],
+      "type": "object"
+    },
+    "ProjectPath": {
+      "description": "Path relative to the project root, with `/` separators; never leaves the root.",
+      "maxLength": 512,
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(^|/)\\.{1,2}(/|$))(?!.*//)[^\\\\:\\u0000-\\u001f\\u007f]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AppConfig.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Contents of [`krusta.json`](CONFIG_FILE), the project file.\n\nDeserializing checks that agent ids are unique. Unknown fields are ignored, so a file\nwritten for a newer Krusta still loads (fields are only ever added within `v1`).",
+  "properties": {
+    "agents": {
+      "default": [],
+      "description": "Agents the app serves, in display order. Ids are unique.",
+      "items": {
+        "$ref": "#/$defs/AgentConfig"
+      },
+      "type": "array"
+    },
+    "name": {
+      "$ref": "#/$defs/AppName",
+      "description": "Name of the app; also the Cargo package and binary name."
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "AppConfig",
+  "type": "object"
+}
