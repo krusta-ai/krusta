@@ -214,7 +214,9 @@ fn semver_args(root: &Path) -> Result<Plan, String> {
     )?;
     let Some(tag) = latest_release_tag(&tags) else {
         return Ok(Plan::NotYet(
-            "no release tag (vX.Y.Z) yet: semver checks start with the first release".to_owned(),
+            "no vX.Y.Z tag reachable from HEAD (none released yet, or a shallow checkout): \
+             semver checks start with the first release"
+                .to_owned(),
         ));
     };
     let mut args: Vec<String> = ["semver-checks", "--workspace", "--baseline-rev", tag]
@@ -248,7 +250,8 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Whether `path` (relative to the repository root) exists at `rev`.
+/// Whether `path` (relative to the repository root) exists at `rev`; `false` on any git
+/// error. A crate moved to another path since the release counts as new (open question).
 fn git_has_file(root: &Path, rev: &str, path: &str) -> bool {
     git(root, &["cat-file", "-e", &format!("{rev}:{path}")]).is_ok()
 }
@@ -363,10 +366,13 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
     };
 
     // A check that does not apply yet is skipped before its tool is looked for, so that
-    // `--strict` does not fail on a tool nothing would run.
-    if let Ok(Plan::NotYet(reason)) = plan {
-        return result(Status::Skipped, reason);
-    }
+    // `--strict` does not fail on a tool nothing would run. A planning error (git failing)
+    // is reported even when the tool is missing.
+    let args = match plan {
+        Ok(Plan::Run(args)) => args,
+        Ok(Plan::NotYet(reason)) => return result(Status::Skipped, reason),
+        Err(message) => return result(Status::Fail, message),
+    };
     if let Some(tool) = check.requires.filter(|tool| !is_installed(tool)) {
         let message = format!("{tool} is not installed: {}", install_hint(tool));
         return result(
@@ -378,12 +384,6 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
             message,
         );
     }
-    let args = match plan {
-        Ok(Plan::Run(args)) => args,
-        Ok(Plan::NotYet(reason)) => return result(Status::Skipped, reason),
-        Err(message) => return result(Status::Fail, message),
-    };
-
     let output = Command::new(check.program)
         .args(&args)
         .envs(check.env.iter().copied())
