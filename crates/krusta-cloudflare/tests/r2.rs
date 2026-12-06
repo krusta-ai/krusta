@@ -82,20 +82,32 @@ async fn keys_with_special_characters_round_trip() {
     store.delete(&TenantId::local(), &key).await.unwrap();
 }
 
+/// A wrong secret (signature mismatch) and an unknown key id are both `unauthorized`.
 #[tokio::test]
 async fn wrong_credentials_are_unauthorized() {
     let Some(endpoint) = var("KRUSTA_TEST_S3_ENDPOINT") else {
         return;
     };
-    let store = R2BlobStore::with_endpoint(
-        &endpoint,
-        R2Credentials::new("wrong", "wrong-secret").unwrap(),
-        "krusta-test",
-        "auto",
-    )
-    .unwrap();
-    let err = store.get(&TenantId::local(), "anything").await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Unauthorized);
+    let bucket = var("KRUSTA_TEST_S3_BUCKET").unwrap_or_else(|| "krusta-test".into());
+    let region = var("KRUSTA_TEST_S3_REGION").unwrap_or_else(|| "auto".into());
+    // Shaped like real R2 keys (32 and 64 hex digits): R2 answers a malformed key id with
+    // `400 InvalidArgument` before it checks the signature.
+    let unknown_id = "0".repeat(32);
+    let wrong_secret = "0".repeat(64);
+    // Without a configured key id the first case repeats the second; the other live tests
+    // fail in that setup anyway.
+    let real_id = var("KRUSTA_TEST_S3_ACCESS_KEY_ID").unwrap_or_else(|| unknown_id.clone());
+    for (case, id) in [("wrong secret", real_id), ("unknown key id", unknown_id)] {
+        let store = R2BlobStore::with_endpoint(
+            &endpoint,
+            R2Credentials::new(id, wrong_secret.clone()).unwrap(),
+            bucket.clone(),
+            region.clone(),
+        )
+        .unwrap();
+        let err = store.get(&TenantId::local(), "anything").await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unauthorized, "{case}: {err}");
+    }
 }
 
 /// Runs without an S3 service: a listener that accepts connections and never answers.

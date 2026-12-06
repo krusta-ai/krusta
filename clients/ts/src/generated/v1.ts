@@ -555,12 +555,66 @@ export interface components {
         };
         /** @description Identifier of a run. */
         RunId: string;
+        /** @description Hash of what defines an agent's behaviour (instructions, model, tools, policies). */
+        AgentVersion: string;
         /** @description Error as it travels on the wire (HTTP response bodies, `error` events). */
         ErrorBody: {
             /** @description Stable error code. */
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable message. Not stable: do not parse it. */
             message: string;
+        };
+        /**
+         * @description Which limit of a budget was reached.
+         *
+         *     ```
+         *     use krusta_core::factory::BudgetLimit;
+         *
+         *     let limit: BudgetLimit = serde_json::from_str("\"tokens\"")?;
+         *     assert_eq!(limit, BudgetLimit::Tokens);
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        BudgetLimit: "tokens" | "cost" | "active_time" | "implement_attempts" | "unknown";
+        /**
+         * @description Why the engine paused a run between two effects (RFC 0012). A paused run is
+         *     `suspended`, holds no slot, and its `Suspension` has the pause's `type` as reason and
+         *     the pause as payload.
+         *
+         *     A pause is not a journal record: whether a limit was reached or a worker crashed
+         *     depends on load and luck, not on the run's code, so a replay would not see it again.
+         *
+         *     ```
+         *     use krusta_core::run::RunPause;
+         *     use krusta_core::time::Timestamp;
+         *
+         *     let pause = RunPause::RateLimited { until: Timestamp(1_700_000_000_000) };
+         *     let json = serde_json::to_value(&pause)?;
+         *     assert_eq!(json["type"], "rate_limited");
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        RunPause: {
+            /** @constant */
+            type: "rate_limited";
+            /** @description When the run continues. */
+            until: components["schemas"]["Timestamp"];
+        } | {
+            /** @description Which limit. */
+            limit: components["schemas"]["BudgetLimit"];
+            /** @constant */
+            type: "budget_exceeded";
+        } | {
+            /**
+             * Format: uint64
+             * @description The journal position of the call.
+             */
+            seq: number;
+            /** @constant */
+            type: "uncertain_effect";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /**
          * @description Lifecycle of a run.
@@ -621,11 +675,17 @@ export interface components {
         /**
          * @description One execution, as stored and as returned by the HTTP API.
          *
-         *     `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
-         *     ways to change them, and deserialization rejects inconsistent records (an `error`
-         *     without `failed`, or `failed` without an `error`).
+         *     `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+         *     [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+         *     inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+         *     `pause` on a run that is not `suspended`).
          */
         Run: {
+            /**
+             * @description The version of the agent that started the run; absent for runs of earlier releases
+             *     and for runs that no agent started yet (RFC 0012, "Agent versions").
+             */
+            agent_version?: components["schemas"]["AgentVersion"] | null;
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
             /**
@@ -640,6 +700,12 @@ export interface components {
              *     authentication was off.
              */
             owner?: components["schemas"]["Principal"] | null;
+            /**
+             * @description Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+             *     uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+             *     `suspended` run has one.
+             */
+            pause?: components["schemas"]["RunPause"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -656,13 +722,20 @@ export interface components {
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
-             * @description Token usage so far.
+             * @description Token usage so far: with a journal, exactly the usage of the steps up to
+             *     [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
              * @default {
              *       "input_tokens": 0,
              *       "output_tokens": 0
              *     }
              */
             usage: components["schemas"]["Usage"];
+            /**
+             * Format: uint64
+             * @description The highest journal `seq` such that every step at or below it is finished and
+             *     counted in [`usage`](Self::usage); absent before the first step finishes.
+             */
+            usage_through_seq?: number | null;
         };
         /**
          * RunResult
@@ -677,8 +750,6 @@ export interface components {
         };
         /** @description What a journal step is, in a [`RunEvent::StepStarted`] event. */
         StepEventKind: "model_call" | "tool_call" | "wait" | "unknown";
-        /** @description Hash of what defines an agent's behaviour (instructions, model, tools, policies). */
-        AgentVersion: string;
         /**
          * EventEnvelope
          * @description A [`RunEvent`] with its position in the run's stream.
@@ -824,11 +895,17 @@ export interface components {
         /**
          * @description One execution, as stored and as returned by the HTTP API.
          *
-         *     `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
-         *     ways to change them, and deserialization rejects inconsistent records (an `error`
-         *     without `failed`, or `failed` without an `error`).
+         *     `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+         *     [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+         *     inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+         *     `pause` on a run that is not `suspended`).
          */
         "$defs-Run": {
+            /**
+             * @description The version of the agent that started the run; absent for runs of earlier releases
+             *     and for runs that no agent started yet (RFC 0012, "Agent versions").
+             */
+            agent_version?: components["schemas"]["AgentVersion"] | null;
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
             /**
@@ -843,6 +920,12 @@ export interface components {
              *     authentication was off.
              */
             owner?: components["schemas"]["$defs-Principal"] | null;
+            /**
+             * @description Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+             *     uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+             *     `suspended` run has one.
+             */
+            pause?: components["schemas"]["RunPause"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -859,13 +942,20 @@ export interface components {
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
-             * @description Token usage so far.
+             * @description Token usage so far: with a journal, exactly the usage of the steps up to
+             *     [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
              * @default {
              *       "input_tokens": 0,
              *       "output_tokens": 0
              *     }
              */
             usage: components["schemas"]["Usage"];
+            /**
+             * Format: uint64
+             * @description The highest journal `seq` such that every step at or below it is finished and
+             *     counted in [`usage`](Self::usage); absent before the first step finishes.
+             */
+            usage_through_seq?: number | null;
         };
         /** @description Why a run is suspended, as sent in its `suspended` event. */
         Suspension: {
@@ -917,11 +1007,17 @@ export interface components {
          * Run
          * @description One execution, as stored and as returned by the HTTP API.
          *
-         *     `status` and `error` are private: [`Run::transition`] and [`Run::fail`] are the only
-         *     ways to change them, and deserialization rejects inconsistent records (an `error`
-         *     without `failed`, or `failed` without an `error`).
+         *     `status`, `error` and `pause` are private: [`Run::transition`], [`Run::fail`] and
+         *     [`Run::pause_with`] are the only ways to change them, and deserialization rejects
+         *     inconsistent records (an `error` without `failed`, `failed` without an `error`, or a
+         *     `pause` on a run that is not `suspended`).
          */
         "Run.schema": {
+            /**
+             * @description The version of the agent that started the run; absent for runs of earlier releases
+             *     and for runs that no agent started yet (RFC 0012, "Agent versions").
+             */
+            agent_version?: components["schemas"]["AgentVersion"] | null;
             /** @description Creation time. */
             created_at: components["schemas"]["Timestamp"];
             /**
@@ -936,6 +1032,12 @@ export interface components {
              *     authentication was off.
              */
             owner?: components["schemas"]["Run.schema_$defs-Principal"] | null;
+            /**
+             * @description Why a `suspended` run waits, when the engine paused it (a rate limit, a budget, an
+             *     uncertain effect) rather than a tool approval. Read with [`Run::pause`]; only a
+             *     `suspended` run has one.
+             */
+            pause?: components["schemas"]["RunPause"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
@@ -952,13 +1054,20 @@ export interface components {
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
-             * @description Token usage so far.
+             * @description Token usage so far: with a journal, exactly the usage of the steps up to
+             *     [`usage_through_seq`](Self::usage_through_seq) (RFC 0012).
              * @default {
              *       "input_tokens": 0,
              *       "output_tokens": 0
              *     }
              */
             usage: components["schemas"]["Usage"];
+            /**
+             * Format: uint64
+             * @description The highest journal `seq` such that every step at or below it is finished and
+             *     counted in [`usage`](Self::usage); absent before the first step finishes.
+             */
+            usage_through_seq?: number | null;
         };
         /**
          * ResumeRunRequest

@@ -757,8 +757,11 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
 ```rust
 pub struct Run {
     /* ... */
+    /// Private, like `status` and `error`: read with `Run::pause()`, set with
+    /// `Run::pause_with`, cleared by `transition` and `fail`. A stored run whose `pause`
+    /// is set while its status is not `suspended` fails to decode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pause: Option<RunPause>,
+    pause: Option<RunPause>,
 }
 
 #[serde(tag = "type", rename_all = "snake_case")]

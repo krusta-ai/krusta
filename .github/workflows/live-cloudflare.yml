@@ -77,7 +77,7 @@ jobs:
           KRUSTA_TEST_S3_BUCKET: ${{ vars.KRUSTA_TEST_R2_BUCKET || 'krusta-ci-r2' }}
         run: |
           export KRUSTA_TEST_S3_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          cargo test -p krusta-cloudflare --test d1_live --test r2 --test vectorize -- --nocapture
+          cargo test --no-fail-fast -p krusta-cloudflare --test d1_live --test r2 --test vectorize -- --nocapture
       - name: Delete test Vectorize indexes
         if: always() && steps.secrets.outcome == 'success'
         shell: bash
