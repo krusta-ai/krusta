@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::api::{CreateRunRequest, RunResult};
+use krusta_core::api::{CreateRunRequest, RunInfo, RunResult, Suspension};
 use krusta_core::connector::{Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -98,6 +100,8 @@ struct EntryState {
     messages: VecDeque<Message>,
     /// A resume is calling the agent; a second resume is refused.
     resuming: bool,
+    /// Why the run is suspended; `Some` exactly while it is.
+    suspension: Option<Suspension>,
     /// A cancel was requested; it wins over a later suspend or resume.
     cancel_requested: bool,
     /// Where the run's usage comes from.
@@ -114,6 +118,14 @@ enum UsageSource {
 }
 
 impl EntryState {
+    /// The run as listed: a suspension shows only while the run waits to be resumed.
+    fn info(&self) -> RunInfo {
+        let waiting = !self.resuming && !self.cancel_requested;
+        RunInfo {
+            run: self.run.clone(),
+            suspension: self.suspension.clone().filter(|_| waiting),
+        }
+    }
     /// Appends an event with the next `seq`, dropping the oldest beyond `max`.
     fn append(&mut self, event: RunEvent, max: usize) {
         let envelope = EventEnvelope {
@@ -170,9 +182,16 @@ impl EntryState {
             }
             Outcome::Suspended { reason, payload } => {
                 log_transition(&id, self.run.transition(RunStatus::Suspended));
+                self.suspension = Some(Suspension {
+                    reason: reason.clone(),
+                    payload: payload.clone(),
+                });
                 RunEvent::Suspended { reason, payload }
             }
         };
+        if self.run.status() != RunStatus::Suspended {
+            self.suspension = None;
+        }
         self.append(event, max);
         self.segment_closed = true;
         if self.run.status().is_terminal() {
@@ -187,7 +206,41 @@ fn log_transition(run_id: &RunId, result: Result<()>) {
     }
 }
 
+/// Who started a run, from the caller's [`RequestContext`]. Only that caller sees the
+/// run while it is live (listing, events, resume, cancel). Callers without a user and
+/// tenant (authentication off) share one owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owner {
+    user_id: Option<String>,
+    tenant_id: Option<String>,
+}
+
+impl Owner {
+    fn of(context: &RequestContext) -> Self {
+        Self {
+            user_id: context.user_id.clone(),
+            tenant_id: context.tenant_id.clone(),
+        }
+    }
+
+    fn is(&self, context: &RequestContext) -> bool {
+        self.user_id == context.user_id && self.tenant_id == context.tenant_id
+    }
+}
+
+/// Result of looking up a live run for a caller.
+enum Lookup {
+    /// Live and started by the caller.
+    Live(Arc<Entry>),
+    /// Live but started by another caller.
+    Hidden,
+    /// Not live in this process (maybe in the store).
+    NotLive,
+}
+
 struct Entry {
+    /// Who started the run; never changes.
+    owner: Owner,
     state: Mutex<EntryState>,
     /// Bumped after every change, to wake subscribers.
     version: watch::Sender<u64>,
@@ -245,6 +298,16 @@ impl RunManager {
 
     fn entry(&self, id: &RunId) -> Option<Arc<Entry>> {
         self.runs().get(id).cloned()
+    }
+
+    /// The live run `id` if `caller` started it. A run of another caller is
+    /// [`Lookup::Hidden`], answered like an unknown run.
+    fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
+        match self.entry(id) {
+            Some(entry) if entry.owner.is(caller) => Lookup::Live(entry),
+            Some(_) => Lookup::Hidden,
+            None => Lookup::NotLive,
+        }
     }
 
     /// Drops logs of runs that finished longer ago than the retention.
@@ -306,6 +369,7 @@ impl RunManager {
         run.resource_id = resource_id.clone();
         self.store.put_run(&run).await?;
 
+        let owner = Owner::of(&context);
         let input = RunInput::new(run.id.clone(), messages)
             .with_thread(request.thread_id)
             .with_resource(resource_id)
@@ -326,6 +390,7 @@ impl RunManager {
 
         let run_id = run.id.clone();
         let entry = Arc::new(Entry {
+            owner,
             state: Mutex::new(EntryState {
                 run,
                 agent,
@@ -337,6 +402,7 @@ impl RunManager {
                 messages: VecDeque::new(),
                 resuming: false,
                 cancel_requested: false,
+                suspension: None,
                 usage_source: UsageSource::RunFinished,
             }),
             version: watch::Sender::new(0),
@@ -388,13 +454,17 @@ impl RunManager {
         payload: Value,
         context: RequestContext,
     ) -> Result<Run> {
-        let Some(entry) = self.entry(run_id) else {
-            return Err(match self.store.get_run(run_id).await? {
-                Some(_) => Error::conflict(format!(
-                    "run `{run_id}` is not live on this server and cannot be resumed"
-                )),
-                None => Error::not_found("run", run_id),
-            });
+        let entry = match self.entry_for(run_id, &context) {
+            Lookup::Live(entry) => entry,
+            Lookup::Hidden => return Err(Error::not_found("run", run_id)),
+            Lookup::NotLive => {
+                return Err(match self.store.get_run(run_id).await? {
+                    Some(_) => Error::conflict(format!(
+                        "run `{run_id}` is not live on this server and cannot be resumed"
+                    )),
+                    None => Error::not_found("run", run_id),
+                });
+            }
         };
         let agent = {
             let mut state = entry.lock();
@@ -479,6 +549,7 @@ impl RunManager {
                 Ok(stream) => match state.run.transition(RunStatus::Running) {
                     Ok(()) => {
                         state.segment_closed = false;
+                        state.suspension = None;
                         Ok((stream, state.run.clone()))
                     }
                     Err(err) => Err(err),
@@ -498,25 +569,30 @@ impl RunManager {
     }
 
     /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
-    /// cancelled run.
-    pub async fn cancel(self: &Arc<Self>, run_id: &RunId) -> Result<Run> {
+    /// cancelled run. A live run started by another caller is `not_found`.
+    pub async fn cancel(self: &Arc<Self>, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
         // In its own task, so the stored run is updated even if the caller goes away.
         let manager = Arc::clone(self);
         let run_id = run_id.clone();
-        tokio::spawn(async move { manager.cancel_detached(&run_id).await })
+        let caller = caller.clone();
+        tokio::spawn(async move { manager.cancel_detached(&run_id, &caller).await })
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "cancelling the run panicked"))?
     }
 
-    async fn cancel_detached(&self, run_id: &RunId) -> Result<Run> {
-        let Some(entry) = self.entry(run_id) else {
-            // Not live in this process: a run left over by a previous process.
-            let Some(mut run) = self.store.get_run(run_id).await? else {
-                return Err(Error::not_found("run", run_id));
-            };
-            run.transition(RunStatus::Cancelled)?;
-            self.store.put_run(&run).await?;
-            return Ok(run);
+    async fn cancel_detached(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
+        let entry = match self.entry_for(run_id, caller) {
+            Lookup::Live(entry) => entry,
+            Lookup::Hidden => return Err(Error::not_found("run", run_id)),
+            Lookup::NotLive => {
+                // Not live in this process: a run left over by a previous process.
+                let Some(mut run) = self.store.get_run(run_id).await? else {
+                    return Err(Error::not_found("run", run_id));
+                };
+                run.transition(RunStatus::Cancelled)?;
+                self.store.put_run(&run).await?;
+                return Ok(run);
+            }
         };
         let max = self.config.max_events_per_run;
         let mut version = entry.version.subscribe();
@@ -544,19 +620,79 @@ impl RunManager {
         Ok(run)
     }
 
-    /// The latest state of a run: from memory when live, otherwise from the store.
-    pub async fn get(&self, run_id: &RunId) -> Result<Option<Run>> {
-        if let Some(entry) = self.entry(run_id) {
-            return Ok(Some(entry.lock().run.clone()));
+    /// Runs of `caller` whose logs this server keeps (live, suspended, and finished within
+    /// the retention), newest first, optionally filtered by status and agent.
+    ///
+    /// A run counts as suspended only while it waits to be resumed: not while a resume or
+    /// a cancel is in progress. The cursor names the last run of the previous page, so
+    /// runs that start, resume or finish between two pages never shift the next page.
+    pub fn list(
+        &self,
+        caller: &RequestContext,
+        status: Option<RunStatus>,
+        agent: Option<&AgentId>,
+        page: &PageRequest,
+    ) -> Result<Page<RunInfo>> {
+        let after = page.cursor.as_deref().map(parse_run_cursor).transpose()?;
+        self.prune();
+        let entries: Vec<Arc<Entry>> = self
+            .runs()
+            .values()
+            .filter(|entry| entry.owner.is(caller))
+            .cloned()
+            .collect();
+        let mut all: Vec<RunInfo> = entries
+            .iter()
+            .map(|entry| entry.lock().info())
+            .filter(|info| {
+                status.is_none_or(|s| {
+                    info.run.status() == s
+                        && (s != RunStatus::Suspended || info.suspension.is_some())
+                })
+            })
+            .filter(|info| {
+                agent.is_none_or(|a| match &info.run.target {
+                    RunTarget::Agent { agent_id } => agent_id == a,
+                    _ => false,
+                })
+            })
+            .filter(|info| {
+                after
+                    .as_ref()
+                    .is_none_or(|(at, id)| (info.run.created_at, &info.run.id) < (*at, id))
+            })
+            .collect();
+        all.sort_by(|a, b| (b.run.created_at, &b.run.id).cmp(&(a.run.created_at, &a.run.id)));
+        let limit = page.effective_limit();
+        let more = all.len() > limit;
+        all.truncate(limit);
+        let next_cursor = more
+            .then(|| all.last())
+            .flatten()
+            .map(|last| format!("{}:{}", last.run.created_at.as_millis(), last.run.id));
+        Ok(Page {
+            items: all,
+            next_cursor,
+        })
+    }
+
+    /// The latest state of a run: from memory when live, otherwise from the store. A live
+    /// run started by another caller is `None`.
+    pub async fn get(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
+        match self.entry_for(run_id, caller) {
+            Lookup::Live(entry) => Ok(Some(entry.lock().run.clone())),
+            Lookup::Hidden => Ok(None),
+            Lookup::NotLive => self.store.get_run(run_id).await,
         }
-        self.store.get_run(run_id).await
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages
-    /// produced so far.
-    pub async fn wait(&self, run_id: &RunId) -> Result<RunResult> {
-        let Some(entry) = self.entry(run_id) else {
-            return Err(self.missing(run_id).await);
+    /// produced so far. A live run started by another caller is `not_found`.
+    pub async fn wait(&self, run_id: &RunId, caller: &RequestContext) -> Result<RunResult> {
+        let entry = match self.entry_for(run_id, caller) {
+            Lookup::Live(entry) => entry,
+            Lookup::Hidden => return Err(Error::not_found("run", run_id)),
+            Lookup::NotLive => return Err(self.missing(run_id).await),
         };
         let mut version = entry.version.subscribe();
         loop {
@@ -579,14 +715,17 @@ impl RunManager {
     /// the current segment ends.
     ///
     /// Fails with `not_found` for unknown runs and `conflict` when the requested events are
-    /// no longer retained.
+    /// no longer retained. A live run started by another caller is `not_found`.
     pub async fn subscribe(
         &self,
         run_id: &RunId,
         after: Option<u64>,
+        caller: &RequestContext,
     ) -> Result<BoxStream<'static, EventEnvelope>> {
-        let Some(entry) = self.entry(run_id) else {
-            return Err(self.missing(run_id).await);
+        let entry = match self.entry_for(run_id, caller) {
+            Lookup::Live(entry) => entry,
+            Lookup::Hidden => return Err(Error::not_found("run", run_id)),
+            Lookup::NotLive => return Err(self.missing(run_id).await),
         };
         let start = after.map_or(0, |seq| seq.saturating_add(1));
         {
@@ -752,4 +891,13 @@ fn cancelled_event(usage: Usage) -> RunEvent {
         usage,
         error: None,
     }
+}
+
+/// Parses a `GET /v1/runs` cursor: `<created_at ms>:<run id>` of the last run listed.
+fn parse_run_cursor(cursor: &str) -> Result<(Timestamp, RunId)> {
+    let invalid = || Error::invalid_input("invalid cursor");
+    let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
+    let millis = millis.parse::<i64>().map_err(|_| invalid())?;
+    let id = RunId::try_from(id).map_err(|_| invalid())?;
+    Ok((Timestamp(millis), id))
 }

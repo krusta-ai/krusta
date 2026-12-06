@@ -15,6 +15,7 @@ use krusta_core::api::{AgentInfo, CreateRunRequest, HealthResponse, ResumeRunReq
 use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
+use krusta_core::run::RunStatus;
 use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -74,6 +75,7 @@ pub(crate) fn protected() -> Router<ServerState> {
     Router::new()
         .route("/agents", get(list_agents))
         .route("/agents/{agent_id}/runs", post(create_run))
+        .route("/runs", get(list_runs))
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/events", get(stream_events))
         .route("/runs/{run_id}/resume", post(resume_run))
@@ -136,19 +138,19 @@ async fn create_run(
     let agent = state
         .agent(&agent_id)
         .ok_or_else(|| Error::not_found("agent", &agent_id))?;
-    let run_id = state.runs().start(agent, request, context).await?;
+    let run_id = state.runs().start(agent, request, context.clone()).await?;
     let run_header = HeaderValue::from_str(run_id.as_str())
         .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
     let result = if wants_sse(&headers) {
         state
             .runs()
-            .subscribe(&run_id, None)
+            .subscribe(&run_id, None, &context)
             .await
             .map(|events| sse(events, &state))
     } else {
         state
             .runs()
-            .wait(&run_id)
+            .wait(&run_id, &context)
             .await
             .map(|result| Json(result).into_response())
     };
@@ -179,11 +181,12 @@ fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Respon
 async fn get_run(
     State(state): State<ServerState>,
     Path(run_id): Path<String>,
+    Caller(context): Caller,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
     let run = state
         .runs()
-        .get(&run_id)
+        .get(&run_id, &context)
         .await?
         .ok_or_else(|| Error::not_found("run", &run_id))?;
     Ok(Json(run).into_response())
@@ -192,6 +195,7 @@ async fn get_run(
 async fn stream_events(
     State(state): State<ServerState>,
     Path(run_id): Path<String>,
+    Caller(context): Caller,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
@@ -207,7 +211,7 @@ async fn stream_events(
                 })?,
         ),
     };
-    let events = state.runs().subscribe(&run_id, after).await?;
+    let events = state.runs().subscribe(&run_id, after, &context).await?;
     Ok(sse(events, &state))
 }
 
@@ -228,9 +232,10 @@ async fn resume_run(
 async fn cancel_run(
     State(state): State<ServerState>,
     Path(run_id): Path<String>,
+    Caller(context): Caller,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
-    let run = state.runs().cancel(&run_id).await?;
+    let run = state.runs().cancel(&run_id, &context).await?;
     Ok(Json(run).into_response())
 }
 
@@ -240,6 +245,28 @@ struct ListThreadsQuery {
     #[serde(default = "default_limit")]
     limit: u32,
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RunsQuery {
+    status: Option<RunStatus>,
+    agent_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+async fn list_runs(
+    State(state): State<ServerState>,
+    Caller(context): Caller,
+    ApiQuery(query): ApiQuery<RunsQuery>,
+) -> ApiResult<Response> {
+    let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
+    let page = page(query.limit, query.cursor)?;
+    let runs = state
+        .runs()
+        .list(&context, query.status, agent.as_ref(), &page)?;
+    Ok(Json(runs).into_response())
 }
 
 #[derive(Deserialize)]

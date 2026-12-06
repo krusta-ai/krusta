@@ -33,6 +33,10 @@ export type ResumeRunRequest = Schemas["ResumeRunRequest.schema"];
 export type Thread = Schemas["Thread.schema"];
 /** A stored message. */
 export type Message = Schemas["Message.schema"];
+/** A run in a listing, with what a suspended run waits on. */
+export type RunInfo = Schemas["RunInfo.schema"];
+/** Why a run is suspended. */
+export type Suspension = Schemas["Suspension"];
 /** A trace in a listing. Times are nanoseconds as decimal strings. */
 export type TraceSummary = Schemas["TraceSummary.schema"];
 /** Every span of one trace. */

@@ -148,6 +148,26 @@ pub struct RunResult {
     pub messages: Vec<Message>,
 }
 
+/// Why a run is suspended, as sent in its `suspended` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Suspension {
+    /// Why, for display.
+    pub reason: String,
+    /// Data the resumer needs (for example the tool call awaiting approval).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub payload: Value,
+}
+
+/// One item of `GET /v1/runs`: a run and, while it is suspended, why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunInfo {
+    /// The run.
+    pub run: Run,
+    /// Set while the run is `suspended`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Suspension>,
+}
+
 /// Body of `POST /v1/runs/{run_id}/resume`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResumeRunRequest {
