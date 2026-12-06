@@ -7,10 +7,13 @@ mod common;
 
 use common::TestDb;
 use krusta_core::ErrorCode;
-use krusta_core::connector::{Checkpoint, NewJob, Queue, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::api::{CreateRunRequest, InputMessage};
+use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore, Thread, ThreadStore};
+use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
+use krusta_core::run::{Run, RunStatus};
+use krusta_core::runner::RequestContext;
 use krusta_core::time::Timestamp;
 use krusta_postgres::{PostgresQueue, PostgresStore, schema};
 
@@ -27,6 +30,80 @@ async fn store_conforms() {
     };
     let store = store(&db).await;
     krusta_testkit::store::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+/// A small queued-run record for `user`.
+fn queued_run(user: &str) -> QueuedRun {
+    QueuedRun::new(
+        CreateRunRequest {
+            messages: vec![InputMessage::user("Oi")],
+            thread_id: None,
+            resource_id: None,
+        },
+        RequestContext::for_user(user),
+    )
+}
+
+/// A `pending` run and the same run moved to `running`.
+fn pending_and_running() -> (Run, Run) {
+    let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+    let mut running = pending.clone();
+    running.transition(RunStatus::Running).unwrap();
+    (pending, running)
+}
+
+/// The optional `RunStore` methods are implemented, so the conformance checks of
+/// `store_conforms` run instead of skipping on `unsupported`.
+#[tokio::test]
+async fn queued_runs_and_transitions_are_supported() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    assert_eq!(
+        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        None
+    );
+
+    let (pending, running) = pending_and_running();
+    store.put_run(&pending).await.unwrap();
+    assert!(
+        store
+            .transition_run(&pending.id, RunStatus::Pending, &running)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+
+    let queued = queued_run("ana");
+    store.put_queued_run(&pending.id, &queued).await.unwrap();
+    assert_eq!(
+        store.get_queued_run(&pending.id).await.unwrap(),
+        Some(queued)
+    );
+    store.delete_queued_run(&pending.id).await.unwrap();
+    assert_eq!(store.get_queued_run(&pending.id).await.unwrap(), None);
+    db.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_transitions_from_the_same_status_let_exactly_one_win() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    for _ in 0..20 {
+        let (pending, running) = pending_and_running();
+        store.put_run(&pending).await.unwrap();
+        let (a, b) = tokio::join!(
+            store.transition_run(&pending.id, RunStatus::Pending, &running),
+            store.transition_run(&pending.id, RunStatus::Pending, &running)
+        );
+        let wins = [a.unwrap(), b.unwrap()];
+        assert_eq!(wins.iter().filter(|won| **won).count(), 1, "{wins:?}");
+        assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(running));
+    }
     db.drop().await;
 }
 
@@ -210,9 +287,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(2));
+    assert_eq!(schema_version(&db, "store").await, Some(3));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(2));
+    assert_eq!(schema_version(&db, "store").await, Some(3));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -243,7 +320,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(2));
+    assert_eq!(schema_version(&db, "store").await, Some(3));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(store.get_thread(&id).await.unwrap().is_some());
     db.drop().await;
@@ -312,5 +389,31 @@ async fn corrupt_stored_ids_are_backend_errors() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     drop(client);
+    db.drop().await;
+}
+
+/// A stored queued-run record that no longer parses is corrupt stored data: `backend`,
+/// with the parse error attached.
+#[tokio::test]
+async fn corrupt_queued_runs_are_backend_errors() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let id = RunId::generate();
+    store.put_queued_run(&id, &queued_run("ana")).await.unwrap();
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE krusta_queued_runs SET body = '{\"request\": 1}'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let err = store.get_queued_run(&id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
     db.drop().await;
 }
