@@ -2,8 +2,13 @@
 #
 # Builds once, then runs the whole test suite (Postgres and Redis backends included) five
 # times. A test that fails in some runs but not all is flaky; one that fails in every run is
-# broken. Either way the job keeps one open issue, labelled `scheduled-check`, listing them,
-# and closes it when all five runs pass.
+# broken. A run that fails without naming a test (a crash, a killed test binary) is reported
+# too.
+#
+# Two jobs: `check` runs the tool with a read-only token and uploads its result; `report`
+# holds the only `issues: write` token and never runs checked code. It keeps one open issue,
+# labelled `scheduled-check`, while the check finds problems, and closes it once they are
+# gone. The issue is the signal: the run itself stays green once the issue is up to date.
 name: Flaky tests
 
 on:
@@ -22,12 +27,11 @@ env:
   RUNS: "5"
 
 jobs:
-  flaky:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      issues: write
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -54,29 +58,85 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Build tests
         run: cargo test --workspace --all-features --no-run
       - name: Run the suite ${{ env.RUNS }} times
         run: |
+          mkdir -p result
+          crashed=0
           for i in $(seq 1 "$RUNS"); do
             echo "::group::run $i"
-            cargo test --workspace --all-features --no-fail-fast 2>&1 | tee "run-$i.log" || true
+            set +e
+            cargo test --workspace --all-features --no-fail-fast > "result/run-$i.log" 2>&1
+            rc=$?
+            set -e
+            cat "result/run-$i.log"
             echo "::endgroup::"
+            # "test path::name ... FAILED" -> one line per failed test of this run.
+            n="$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "result/run-$i.log" | tee -a result/failed.txt | wc -l)"
+            if [[ $rc -ne 0 && $n -eq 0 ]]; then
+              crashed=$((crashed + 1))
+              cp "result/run-$i.log" result/log
+            fi
           done
-      - name: Report
+          touch result/failed.txt
+          echo "$crashed" > result/crashed
+          if [[ -s result/failed.txt || $crashed -gt 0 ]]; then
+            echo found > result/status
+          else
+            echo ok > result/status
+          fi
+          # Keep the artifact small: only the per-test failures and one crashed log.
+          rm -f result/run-*.log
+          touch result/log
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flaky
+          path: result/
+          retention-days: 7
+
+  report:
+    needs: check
+    if: always() && needs.check.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: flaky
+          path: result
+      - name: Open, update or close the issue
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUNS: ${{ env.RUNS }}
         run: |
           set -euo pipefail
           title="Flaky or failing tests found by the weekly run"
-          # "test path::name ... FAILED" -> one line per failure, then count runs per test.
-          sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' run-*.log | sort | uniq -c | sort -rn > failures.txt || true
-          if [[ ! -s failures.txt ]]; then
-            .github/scripts/report-issue.sh close "$title" scheduled-check
-            exit 0
-          fi
+          status="$(cat result/status)"
+          case "$status" in
+            ok)
+              .github/scripts/report-issue.sh close "$title" scheduled-check
+              exit 0
+              ;;
+            found) ;;
+            *)
+              echo "The check itself failed (status: $status); see the check job's log." >&2
+              exit 1
+              ;;
+          esac
           {
             echo "The weekly run executed the whole test suite $RUNS times on the same commit."
             echo "Tests that failed in some runs but not all are flaky; tests that failed in every"
@@ -84,17 +144,29 @@ jobs:
             echo
             echo "Run: $RUN_URL"
             echo
-            echo "| Test | Failed runs |"
-            echo "| --- | --- |"
-            while read -r count name; do
-              echo "| \`$name\` | $count of $RUNS |"
-            done < failures.txt
-            echo
             echo "## Suggested fix"
             echo
             echo "Look for shared state between tests (same database rows, keys, ports or files), timing"
             echo "assumptions (sleeps, timeouts) and ordering assumptions. Give each test its own"
             echo "namespace or wait on a condition instead of a fixed delay."
+            echo
+            if [[ -s result/failed.txt ]]; then
+              echo "| Test | Failed runs |"
+              echo "| --- | --- |"
+              sort result/failed.txt | uniq -c | sort -rn | while read -r count name; do
+                echo "| \`$name\` | $count of $RUNS |"
+              done
+            fi
+            crashed="$(cat result/crashed)"
+            if [[ "$crashed" -gt 0 ]]; then
+              echo
+              echo "$crashed of $RUNS runs failed without naming a failing test (a crash, a killed"
+              echo "test binary or a harness error). Last lines of one such run:"
+              echo
+              echo "~~~~~~~~~~text"
+              sed '/^[[:space:]]*~~~/d' result/log | tail -n 150
+              echo "~~~~~~~~~~"
+            fi
+
           } > body.md
           .github/scripts/report-issue.sh open "$title" scheduled-check body.md
-          exit 1
