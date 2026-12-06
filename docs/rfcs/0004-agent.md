@@ -240,7 +240,7 @@ context (extensions included) until it is resumed or expires, and the resumed to
 starting caller's context, not the approver's; passing the resumer's identity to tools is an
 open question.
 
-#### The call check (future approval and policies)
+#### The call check (approval and policies)
 
 Every tool call passes through one private method before it runs:
 
@@ -249,6 +249,7 @@ enum CallDecision {
     Allow(Arc<dyn Tool>),
     Reject(Error),                 // unknown tool, declined call
     NeedsApproval(Arc<dyn Tool>),  // spec.requires_approval
+    Provided(Value),               // approved with a client-supplied output
 }
 fn check_call(&self, call: &Call) -> CallDecision;
 ```
@@ -290,7 +291,7 @@ impl Agent {
     pub fn pending_approval(&self, run_id: &RunId) -> Option<ToolApprovalRequest>;
 }
 impl AgentBuilder {
-    pub fn require_approval(self, name: impl TryInto<ToolName>) -> Self;
+    pub fn require_approval(self, name: impl TryInto<ToolName, Error: Into<Error>>) -> Self;
     pub fn max_suspended_runs(self, max: NonZeroUsize) -> Self;   // default 1,000
     pub fn suspended_run_ttl(self, ttl: Duration) -> Self;        // default 24 h, > 0
 }
@@ -369,7 +370,9 @@ run_started
              message (assistant)
              tool_result × N (call order, after all calls of the step finished)
              message (tool)                              (only when there were calls)
-run_finished { status, usage, error }                    (exactly once, always last)
+run_finished { status, usage, error }                    (exactly once, always last;
+                                                          a suspended run ends with
+                                                          `suspended` instead)
 ```
 
 `Usage` is sent once per successful model call, right after the call's deltas and tool
@@ -380,7 +383,7 @@ same way, and after the `unsupported` fallback the retried call is the one count
 rejected request has no usage). `RunFinished.usage` is the sum of every `Usage` event of the run.
 
 This is the `AgentRunner` contract of RFC 0006: no sequence numbers (the server adds
-them), `Message` once per completed assistant and tool message, `RunFinished` exactly once.
+them), `Message` once per completed assistant and tool message, `RunFinished` exactly once (or `Suspended`, see Tool approval).
 Invalid input from `Agent::stream` ends the stream with only `RunFinished { failed }`
 (`AgentRunner::start` returns `Err` instead, as the contract asks).
 
@@ -589,7 +592,7 @@ Rules of `http_fetch`:
   refused DNS answer does not name the address, so a model cannot map a private network
   through refused names.
 
-`ask_user` joins this crate once tool approval (#19) lands.
+`ask_user` is not in this crate yet; it will build on tool approval (#19).
 
 ### Facade
 
