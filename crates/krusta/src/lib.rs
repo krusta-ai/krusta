@@ -8,9 +8,9 @@
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends), the agent runtime (feature `agent`, on by default),
 //! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare` and
-//! `daytona`, message history memory for agents ([`history`]), and agent tools for code
-//! execution and workspace files on any sandbox behind `sandbox`. The HTTP server and the
-//! CLI come next.
+//! `daytona`, message history memory for agents ([`history`]), agent tools for code
+//! execution and workspace files on any sandbox behind `sandbox`, and the Studio web UI
+//! behind `studio`. The HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -115,6 +115,10 @@ pub use krusta_daytona as daytona;
 /// `list_dir`, `search`) over any `SandboxProvider`. Feature `sandbox`.
 #[cfg(feature = "sandbox")]
 pub use krusta_sandbox as sandbox;
+
+/// Krusta Studio, the web UI, as an axum `Router` under `/studio`. Feature `studio`.
+#[cfg(feature = "studio")]
+pub use krusta_studio as studio;
 
 /// The types most applications need, in one `use krusta::prelude::*;`.
 pub mod prelude {

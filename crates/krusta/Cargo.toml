@@ -33,6 +33,9 @@ daytona = ["dep:krusta-daytona"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
 
+# Krusta Studio, the web UI, embedded and served as an axum Router under `/studio`.
+studio = ["dep:krusta-studio"]
+
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
 krusta-agent = { workspace = true, optional = true }
@@ -45,6 +48,7 @@ krusta-postgres = { workspace = true, optional = true }
 krusta-redis = { workspace = true, optional = true }
 krusta-sandbox = { workspace = true, optional = true }
 krusta-sqlite = { workspace = true, optional = true }
+krusta-studio = { workspace = true, optional = true }
 
 [dev-dependencies]
 schemars.workspace = true

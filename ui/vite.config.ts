@@ -1,0 +1,24 @@
+import react from "@vitejs/plugin-react";
+import { loadEnv } from "vite";
+import { defineConfig } from "vitest/config";
+
+// The Studio is served by the Krusta binary under `/studio/` (see crates/krusta-studio).
+// `pnpm dev` proxies the API to a running `krusta dev` (KRUSTA_URL, default port 4111).
+export default defineConfig(({ mode }) => ({
+  base: "/studio/",
+  plugins: [react()],
+  build: {
+    outDir: "../crates/krusta-studio/assets",
+    emptyOutDir: true,
+    // Hashed file names under assets/ are cached forever by the server.
+    assetsDir: "assets",
+    sourcemap: false,
+  },
+  server: {
+    proxy: { "/v1": loadEnv(mode, ".", "KRUSTA_").KRUSTA_URL ?? "http://127.0.0.1:4111" },
+  },
+  test: {
+    environment: "node",
+    include: ["src/**/*.test.ts"],
+  },
+}));
