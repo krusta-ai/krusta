@@ -2259,9 +2259,12 @@ name = "krusta-model-rig"
 version = "0.0.0"
 dependencies = [
  "futures-util",
+ "krusta-agent",
  "krusta-core",
  "krusta-testkit",
  "rig-core",
+ "schemars",
+ "serde",
  "serde_json",
  "tokio",
 ]
