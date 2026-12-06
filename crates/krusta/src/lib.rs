@@ -17,7 +17,7 @@
 //! ```
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
-pub use krusta_core::{connector, event, id, message, page, run, time, tool, trace};
+pub use krusta_core::{app, connector, event, id, message, page, run, time, tool, trace};
 
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
