@@ -499,7 +499,7 @@ async fn users_see_only_traces_of_their_own_runs() {
     use krusta_core::connector::TraceExporter;
     use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(10));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(10).unwrap());
     let builder = Server::builder()
         .agent(FakeAgent::with(Script::Events(hello())))
         .store(Arc::new(MemoryStore::default()))
