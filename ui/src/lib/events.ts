@@ -21,6 +21,7 @@ const KNOWN_TYPES: ReadonlySet<string> = new Set<RunEvent["type"]>([
   "reasoning_delta",
   "tool_call",
   "tool_result",
+  "message",
   "suspended",
   "run_finished",
 ]);

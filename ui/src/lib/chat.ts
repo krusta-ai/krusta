@@ -86,6 +86,9 @@ export function applyEvent(turn: AssistantTurn, event: StreamEvent): AssistantTu
             : part,
         ),
       };
+    case "message":
+      // The complete message, sent after the deltas that built it: already shown.
+      return next;
     case "suspended":
       return {
         ...next,
