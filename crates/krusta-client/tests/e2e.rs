@@ -15,6 +15,7 @@ use krusta_core::page::PageRequest;
 use krusta_core::run::{RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
+use krusta_core::trace::TraceId;
 use krusta_core::{ErrorCode, Result};
 use krusta_server::axum;
 use krusta_server::axum::body::Body;
@@ -482,8 +483,8 @@ async fn threads_messages_and_traces() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);
-    let err = client.get_trace("not-hex").await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let err = client.get_trace(&TraceId::from_u128(1)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
 }
 
 /// Serves `router` on a local port and returns its URL.
@@ -522,7 +523,10 @@ async fn only_api_not_found_responses_are_absence() {
     assert!(client.get_thread(&thread).await.unwrap().is_none());
 
     // No route at all: Axum's empty 404.
-    let err = client.get_trace(&"a".repeat(32)).await.unwrap_err();
+    let err = client
+        .get_trace(&TraceId::from_u128(0xa))
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
 }
 

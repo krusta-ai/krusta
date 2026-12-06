@@ -1,5 +1,6 @@
 //! [`McpClientBuilder`]: how to reach an MCP server and how to expose its tools.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,17 +18,18 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// tools: 30 seconds.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A string that never shows up in `Debug` output (bearer tokens, environment values).
+/// A value that never shows up in `Debug` output: a bearer token (`String`) or an
+/// environment value (`OsString`).
 #[derive(Clone)]
-pub(crate) struct Secret(String);
+pub(crate) struct Secret<T = String>(T);
 
-impl Secret {
-    pub(crate) fn expose(&self) -> &str {
+impl<T> Secret<T> {
+    pub(crate) fn expose(&self) -> &T {
         &self.0
     }
 }
 
-impl fmt::Debug for Secret {
+impl<T> fmt::Debug for Secret<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("\"<redacted>\"")
     }
@@ -45,10 +47,10 @@ pub(crate) enum Transport {
 /// A server started as a child process. No shell is involved.
 #[derive(Debug, Clone)]
 pub(crate) struct StdioServer {
-    pub(crate) program: String,
-    pub(crate) args: Vec<String>,
-    pub(crate) env: Vec<(String, Secret)>,
-    pub(crate) env_from_parent: Vec<String>,
+    pub(crate) program: OsString,
+    pub(crate) args: Vec<OsString>,
+    pub(crate) env: Vec<(OsString, Secret<OsString>)>,
+    pub(crate) env_from_parent: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
 }
 
@@ -129,16 +131,17 @@ fn check_http_url(raw: &str, has_bearer: bool) -> Result<Url> {
 }
 
 /// Checks the names of all variables and the values set explicitly (no NUL).
-fn check_env(env: &[(String, Secret)], from_parent: &[String]) -> Result<()> {
+fn check_env(env: &[(OsString, Secret<OsString>)], from_parent: &[OsString]) -> Result<()> {
     for key in from_parent {
         check_env_key(key)?;
     }
     for (key, value) in env {
         check_env_key(key)?;
-        if value.expose().contains('\0') {
+        if value.expose().as_encoded_bytes().contains(&0) {
             // Never echo the value.
             return Err(Error::invalid_input(format!(
-                "environment variable `{key}` has a NUL byte in its value"
+                "environment variable `{}` has a NUL byte in its value",
+                key.to_string_lossy()
             )));
         }
     }
@@ -146,10 +149,13 @@ fn check_env(env: &[(String, Secret)], from_parent: &[String]) -> Result<()> {
 }
 
 /// An environment variable name the OS accepts: non-empty, without `=` or NUL.
-fn check_env_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.contains(['=', '\0']) {
+fn check_env_key(key: &OsStr) -> Result<()> {
+    // `=` and NUL are ASCII, so they show up as themselves in the encoded bytes on every
+    // platform.
+    if key.is_empty() || key.as_encoded_bytes().iter().any(|&b| b == b'=' || b == 0) {
         return Err(Error::invalid_input(format!(
-            "environment variable name {key:?} must be non-empty, without `=` or NUL"
+            "environment variable name {:?} must be non-empty, without `=` or NUL",
+            key.to_string_lossy()
         )));
     }
     Ok(())
@@ -183,8 +189,8 @@ pub struct McpClientBuilder {
     pub(crate) name: String,
     pub(crate) prefix: Option<String>,
     pub(crate) transport: Option<Transport>,
-    pub(crate) env: Vec<(String, Secret)>,
-    pub(crate) env_from_parent: Vec<String>,
+    pub(crate) env: Vec<(OsString, Secret<OsString>)>,
+    pub(crate) env_from_parent: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) bearer: Option<Secret>,
     pub(crate) call_timeout: Duration,
@@ -213,11 +219,16 @@ impl McpClientBuilder {
     /// The child gets an **empty environment** plus what [`env`](Self::env) and
     /// [`env_from_parent`](Self::env_from_parent) add. A bare program name is looked up in
     /// the `PATH` given to the child if there is one, else in this process's `PATH`.
+    ///
+    /// Like [`std::process::Command`], the program and arguments are OS strings, so paths
+    /// that are not valid UTF-8 work: pass a `&str`, `String`, `&Path`, `PathBuf`,
+    /// `&OsStr` or `OsString`. Error messages show them with invalid UTF-8 replaced
+    /// by `U+FFFD`.
     #[must_use]
-    pub fn stdio<I, S>(mut self, program: impl Into<String>, args: I) -> Self
+    pub fn stdio<I, S>(mut self, program: impl Into<OsString>, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Into<OsString>,
     {
         self.transport = Some(Transport::Stdio(StdioServer {
             program: program.into(),
@@ -259,9 +270,10 @@ impl McpClientBuilder {
         self
     }
 
-    /// Stdio only: sets the environment variable `key` of the child to `value`.
+    /// Stdio only: sets the environment variable `key` of the child to `value`. Both are
+    /// OS strings, as in [`std::process::Command::env`].
     #[must_use]
-    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.env.push((key.into(), Secret(value.into())));
         self
     }
@@ -270,7 +282,7 @@ impl McpClientBuilder {
     /// process's environment to the child's, when it is set. [`env`](Self::env) wins if
     /// both set the same variable.
     #[must_use]
-    pub fn env_from_parent(mut self, key: impl Into<String>) -> Self {
+    pub fn env_from_parent(mut self, key: impl Into<OsString>) -> Self {
         self.env_from_parent.push(key.into());
         self
     }
@@ -493,7 +505,7 @@ mod tests {
             builder().http("ftp://h/mcp"),
             builder().http("https://h/mcp").bearer("has space"),
             builder().http("https://h/mcp").bearer(""),
-            builder().stdio("", Vec::<String>::new()),
+            builder().stdio("", Vec::<OsString>::new()),
             builder().stdio("x", ["y"]).call_timeout(Duration::ZERO),
         ];
         for case in cases {
@@ -619,5 +631,39 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_settings_accept_non_utf8_os_strings() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let program = OsStr::from_bytes(b"/opt/caf\xe9/server");
+        let b = builder()
+            .stdio(program, [OsStr::from_bytes(b"--root=/data/\xff")])
+            .env(
+                OsStr::from_bytes(b"NAME_\xff"),
+                OsStr::from_bytes(b"value\xfe"),
+            )
+            .env_from_parent(OsStr::from_bytes(b"HOME_\xff"));
+        let config = b.validate().unwrap();
+        let Transport::Stdio(server) = config.transport else {
+            panic!("expected stdio");
+        };
+        assert_eq!(server.program, program);
+        assert_eq!(server.args, [OsStr::from_bytes(b"--root=/data/\xff")]);
+
+        // Errors show the name with invalid UTF-8 replaced, never the value.
+        let err = builder()
+            .stdio(program, Vec::<OsString>::new())
+            .env(
+                OsStr::from_bytes(b"BAD=\xff"),
+                OsStr::from_bytes(b"se\xffcret"),
+            )
+            .validate()
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert!(err.message().contains("BAD=\u{fffd}"), "{err}");
+        assert!(!err.message().contains("cret"), "{err}");
     }
 }
