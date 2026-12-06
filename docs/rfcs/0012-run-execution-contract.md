@@ -226,7 +226,10 @@ The engine side, in `krusta-agent` and the workflow crate:
 - **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, one worker lists the
   runs whose claim lapsed at least a grace period ago (default 30 s) while the run was
   active, with `list_lapsed_claims`, and restarts each with `claim_run`; a workflow opts
-  out with `auto_restart_active_runs: false`. A restart that takes a lapsed claim
+  out with `auto_restart_active_runs: false`, and a server with
+  `RecoveryConfig::disabled()`. `krusta-server` restarts runs started from a queue
+  (`start_stored`), from their queued-run record. Until the journal lands, a restarted
+  run starts over from its request, so its effects can run again. A restart that takes a lapsed claim
   (`takeovers > 0`) renews it with the TTL doubled per takeover, at most 8 times the
   base, and logs a warning: a run that keeps losing its workers gets more time instead
   of looping.

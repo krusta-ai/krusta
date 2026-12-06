@@ -99,6 +99,20 @@ impl Drop for HeldClaim {
     }
 }
 
+/// The most a run's TTL grows after takeovers: 8 times the base.
+const MAX_GROWTH: u32 = 8;
+
+/// The TTL of a claim taken from `takeovers` workers in a row: the base doubled per
+/// takeover, at most [`MAX_GROWTH`] times the base and [`ClaimTtl::MAX`].
+pub(crate) fn grown_ttl(base: ClaimTtl, takeovers: u32) -> ClaimTtl {
+    let factor = 1_u32
+        .checked_shl(takeovers)
+        .unwrap_or(MAX_GROWTH)
+        .min(MAX_GROWTH);
+    let grown = base.as_duration().saturating_mul(factor);
+    ClaimTtl::try_from(grown).unwrap_or(ClaimTtl::MAX)
+}
+
 /// How long after sending a claim or renewal this process still counts on it: the TTL less
 /// a fifth, so a run stops before the store would let another worker in.
 fn lifetime(ttl: ClaimTtl) -> Duration {
@@ -167,5 +181,21 @@ pub(crate) async fn claim(
         Ok(outcome) => Ok(Some(outcome)),
         Err(err) if err.code() == ErrorCode::Unsupported => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ttl_doubles_per_takeover_up_to_eight_times() {
+        let secs = |takeovers| {
+            grown_ttl(ClaimTtl::DEFAULT, takeovers)
+                .as_duration()
+                .as_secs()
+        };
+        assert_eq!([0, 1, 2, 3, 4, 40].map(secs), [15, 30, 60, 120, 120, 120]);
+        assert_eq!(grown_ttl(ClaimTtl::MAX, 3), ClaimTtl::MAX);
     }
 }

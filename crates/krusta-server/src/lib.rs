@@ -30,6 +30,7 @@ mod access;
 mod auth;
 mod claims;
 mod error;
+mod recovery;
 mod routes;
 mod runs;
 mod state;
@@ -58,6 +59,7 @@ use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 
 pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth};
 pub use error::ApiError;
+pub use recovery::RecoveryConfig;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
 pub use state::ServerState;
@@ -112,6 +114,7 @@ pub struct ServerBuilder {
     traces: Option<Arc<dyn TraceQuery>>,
     auth: Option<Arc<dyn Authenticator>>,
     streams: StreamConfig,
+    recovery: RecoveryConfig,
     cors: CorsConfig,
     routes: Vec<Router<ServerState>>,
     merged: Vec<Router>,
@@ -181,6 +184,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets how the server restarts runs whose worker died ([`RecoveryConfig`]).
+    pub fn recovery(mut self, config: RecoveryConfig) -> Self {
+        self.recovery = config;
+        self
+    }
+
     /// Cross-origin access for browsers.
     pub fn cors(mut self, cors: CorsConfig) -> Self {
         self.cors = cors;
@@ -235,6 +244,7 @@ impl ServerBuilder {
     /// [`require_store`](Self::require_store) was called without a store.
     pub fn build(self) -> Result<Server> {
         self.streams.validate()?;
+        self.recovery.validate()?;
         let store: Arc<dyn Store> = match self.store {
             StoreChoice::Given(store) => store,
             StoreChoice::InMemory => Arc::new(MemoryStore::default()),
@@ -291,6 +301,7 @@ impl ServerBuilder {
             state,
             router,
             has_auth,
+            recovery: self.recovery,
         })
     }
 }
@@ -339,6 +350,7 @@ pub struct Server {
     state: ServerState,
     router: Router,
     has_auth: bool,
+    recovery: RecoveryConfig,
 }
 
 impl std::fmt::Debug for Server {
@@ -359,6 +371,7 @@ impl Server {
             traces: None,
             auth: None,
             streams: StreamConfig::default(),
+            recovery: RecoveryConfig::default(),
             cors: CorsConfig::default(),
             routes: Vec::new(),
             merged: Vec::new(),
@@ -374,6 +387,17 @@ impl Server {
     /// Shared state (agents, store, runs).
     pub fn state(&self) -> &ServerState {
         &self.state
+    }
+
+    /// Runs one round of run recovery (RFC 0012): when this server holds the store's
+    /// `run_recovery` lease, restarts the runs whose claim lapsed while they were active and
+    /// whose agent it has, from their queued-run records. Returns how many it restarted.
+    ///
+    /// [`Server::serve`] runs a round at boot and then every [`RecoveryConfig::interval`]
+    /// unless recovery is disabled. An app that only embeds [`Server::router`] calls this
+    /// itself. Fails with `unsupported` when the store cannot recover runs.
+    pub async fn recover_lapsed_runs(&self) -> Result<usize> {
+        recovery::round(&self.state, &self.recovery).await
     }
 
     /// Serves on `addr` until SIGINT or SIGTERM.
@@ -420,6 +444,11 @@ impl Server {
             signal.await;
             stop_tx.send_replace(true);
         }));
+        // Aborted with the server, like the signal handler.
+        let _recovery_task = AbortOnDrop(tokio::spawn(recovery::run(
+            self.state.clone(),
+            self.recovery.clone(),
+        )));
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
             let _ = graceful.wait_for(|stop| *stop).await;

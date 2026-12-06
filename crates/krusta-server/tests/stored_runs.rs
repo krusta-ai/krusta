@@ -1503,3 +1503,122 @@ async fn a_server_that_loses_the_claim_stops_and_writes_nothing() {
     );
     drop(events);
 }
+
+/// A server on `store` with `agent`, claims of `ttl` and recovery with no grace.
+fn recovering_server(
+    store: Arc<dyn krusta_core::connector::Store>,
+    agent: &Arc<FakeAgent>,
+    ttl: Duration,
+) -> Server {
+    Server::builder()
+        .store(store)
+        .agent(as_runner(agent))
+        .streams(
+            StreamConfig::default().claim_ttl(krusta_core::claim::ClaimTtl::try_from(ttl).unwrap()),
+        )
+        .recovery(krusta_server::RecoveryConfig::default().grace(Duration::ZERO))
+        .build()
+        .unwrap()
+}
+
+/// A stored run that a worker started and then died with: `running`, with a claim of
+/// `ttl` held by a worker that will never renew it.
+async fn orphaned_run(
+    store: &MemoryStore,
+    runs: &RunManager,
+    agent: &Arc<FakeAgent>,
+    ttl: Duration,
+) -> RunId {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    let id = runs
+        .store_pending(&as_runner(agent), request(), caller())
+        .await
+        .unwrap();
+    let local = TenantId::local();
+    let outcome = store
+        .claim_run(
+            &local,
+            &id,
+            &WorkerId::generate(),
+            ClaimTtl::try_from(ttl).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)));
+    let mut run = store.get_run(&local, &id).await.unwrap().unwrap();
+    run.transition(RunStatus::Running).unwrap();
+    store.put_run(&run).await.unwrap();
+    id
+}
+
+/// A run whose worker died is restarted once its claim lapses: from its queued-run
+/// record, with the claim's TTL doubled for the takeover, and it then finishes normally.
+#[tokio::test]
+async fn a_run_whose_worker_died_is_restarted_with_a_longer_claim() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, events) = FakeAgent::channel();
+    let server = recovering_server(store.clone(), &agent, ttl);
+    let id = orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+
+    assert_eq!(
+        server.recover_lapsed_runs().await.unwrap(),
+        0,
+        "a live claim was restarted"
+    );
+    tokio::time::sleep(ttl * 2).await;
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.starts(), 1);
+    assert_eq!(agent.seen.lock().unwrap()[0].run_id, id);
+
+    let claim = held_claim(&store, &id).await;
+    assert_eq!((claim.generation, claim.takeovers), (2, 1));
+    let left = claim.expires_at.as_millis() - krusta_core::time::Timestamp::now().as_millis();
+    assert!(left > 250, "the claim was not doubled: {left} ms left");
+    assert_eq!(
+        server.recover_lapsed_runs().await.unwrap(),
+        0,
+        "a restarted run was restarted again"
+    );
+
+    events.send(finished()).unwrap();
+    let done = eventually(&server, &id, |run| run.status() == RunStatus::Completed).await;
+    assert_eq!(done.status(), RunStatus::Completed);
+}
+
+/// Of two servers on one store, only the one that holds the `run_recovery` lease restarts
+/// lapsed runs.
+#[tokio::test]
+async fn only_the_recovery_leader_restarts_runs() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let leader = recovering_server(store.clone(), &agent, ttl);
+    let other = recovering_server(store.clone(), &agent, ttl);
+    assert_eq!(leader.recover_lapsed_runs().await.unwrap(), 0);
+
+    orphaned_run(&store, leader.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+    assert_eq!(other.recover_lapsed_runs().await.unwrap(), 0);
+    assert_eq!(
+        agent.starts(),
+        0,
+        "a server without the lease restarted a run"
+    );
+    assert_eq!(leader.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.starts(), 1);
+}
+
+/// A store without run claims cannot recover runs.
+#[tokio::test]
+async fn recovery_needs_a_store_with_claims() {
+    let (agent, _events) = FakeAgent::channel();
+    let server = Server::builder()
+        .store(Arc::new(PlainStore(MemoryStore::new())))
+        .agent(as_runner(&agent))
+        .build()
+        .unwrap();
+    let err = server.recover_lapsed_runs().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+}
