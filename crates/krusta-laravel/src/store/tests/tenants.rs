@@ -449,7 +449,8 @@ impl Corrupt {
 
 /// MySQL and MariaDB commit each DDL statement, so a migration that failed half way runs
 /// again from where it stopped: after the columns of some tables, or after the moves, the
-/// dropped messages key and the new threads key.
+/// dropped messages key and the new threads key. In the second case it does not move rows
+/// again, even when a thread id now exists in two tenants.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mysql_migration_that_stopped_half_way_runs_again() {
     let threads_key = schema::MYSQL_NEW_KEYS[0].1;
@@ -471,6 +472,11 @@ async fn a_mysql_migration_that_stopped_half_way_runs_again() {
             schema::MYSQL_MOVE_ROWS[4],
             "ALTER TABLE krusta_messages DROP FOREIGN KEY krusta_messages_thread_fk",
             threads_key,
+            // Once threads are keyed by tenant, an id can name a thread in another tenant:
+            // moving rows again would follow it there.
+            "INSERT INTO krusta_threads \
+             (tenant_id, id, resource_id, metadata, created_at, next_message) \
+             VALUES ('globex', 't_acme', 'r', '{}', 9, 0)",
         ],
     ];
     for steps in partial {
