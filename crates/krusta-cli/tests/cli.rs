@@ -36,6 +36,7 @@ fn main() {
     let mode = std::env::var("KRUSTA_MODE").unwrap_or_default();
     let instructions = std::fs::read_to_string(format!("{dir}/agents/a.md")).unwrap_or_default();
     let body = format!("{VERSION}|{mode}|{}", instructions.trim());
+    std::fs::write(format!("{dir}/app.pid"), std::process::id().to_string()).unwrap();
     let listener = std::net::TcpListener::bind(&addr).unwrap();
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
@@ -229,10 +230,15 @@ fn wait_for_log(log: &Path, line: &str) {
 
 /// Stops `krusta dev` and the app it runs, and returns what the CLI printed.
 fn stop(mut dev: Child, addr: SocketAddr, log: &Path) -> String {
-    let _ = get(addr, "/quit");
-    std::thread::sleep(Duration::from_millis(400));
     let _ = dev.kill();
     let _ = dev.wait();
+    // `krusta dev` was killed, so it could not stop the app: ask it to quit, and on Unix
+    // also kill it by PID, so a failed run never leaves a process holding the port.
+    let _ = get(addr, "/quit");
+    #[cfg(unix)]
+    if let Ok(pid) = fs::read_to_string(log.with_file_name("app.pid")) {
+        let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+    }
     fs::read_to_string(log).unwrap_or_default()
 }
 
