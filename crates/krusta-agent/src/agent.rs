@@ -66,6 +66,9 @@ pub(crate) struct AgentConfig {
     pub(crate) model: Arc<dyn ModelProvider>,
     pub(crate) instructions: Instructions,
     pub(crate) tools: Vec<AgentTool>,
+    /// The specs of `tools`, in the same order, built once: each run copies them once
+    /// (not once per model call).
+    pub(crate) tool_specs: Vec<ToolSpec>,
     pub(crate) max_steps: u32,
     pub(crate) max_parallel_tools: usize,
     pub(crate) settings: ModelSettings,
@@ -145,7 +148,7 @@ impl Agent {
 
     /// Specs of the tools the agent can call, in registration order.
     pub fn tools(&self) -> Vec<ToolSpec> {
-        self.config.tools.iter().map(|t| t.spec.clone()).collect()
+        self.config.tool_specs.clone()
     }
 
     /// Maximum number of model calls per run.
@@ -175,9 +178,9 @@ impl Agent {
     pub async fn generate(
         &self,
         input: impl Into<AgentInput>,
-        options: GenerateOptions,
+        mut options: GenerateOptions,
     ) -> Result<AgentOutput> {
-        let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
+        let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
         let mut state = RunState::new(
             Arc::clone(&self.config),
             run_id,
@@ -241,8 +244,12 @@ impl Agent {
     /// # })?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn stream(&self, input: impl Into<AgentInput>, options: GenerateOptions) -> AgentStream {
-        let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
+    pub fn stream(
+        &self,
+        input: impl Into<AgentInput>,
+        mut options: GenerateOptions,
+    ) -> AgentStream {
+        let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
         let state = RunState::new(
             Arc::clone(&self.config),
             run_id.clone(),
@@ -311,12 +318,12 @@ impl Agent {
     pub async fn generate_as<T>(
         &self,
         input: impl Into<AgentInput>,
-        options: GenerateOptions,
+        mut options: GenerateOptions,
     ) -> Result<Structured<T>>
     where
         T: JsonSchema + DeserializeOwned,
     {
-        let run_id = options.run_id.clone().unwrap_or_else(RunId::generate);
+        let run_id = options.run_id.take().unwrap_or_else(RunId::generate);
         let mut retries = options.structured_retries;
         let mut state = RunState::new(
             Arc::clone(&self.config),
@@ -385,6 +392,7 @@ pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<Span
 /// assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
 /// ```
 #[must_use]
+#[derive(Clone)]
 pub struct AgentBuilder {
     id: String,
     description: Option<String>,
@@ -596,6 +604,7 @@ impl AgentBuilder {
             }
             tools.push(AgentTool { spec, tool });
         }
+        let tool_specs = tools.iter().map(|t| t.spec.clone()).collect();
         Ok(Agent {
             config: Arc::new(AgentConfig {
                 id,
@@ -603,6 +612,7 @@ impl AgentBuilder {
                 model,
                 instructions: self.instructions,
                 tools,
+                tool_specs,
                 max_steps: self.max_steps,
                 max_parallel_tools: self.max_parallel_tools,
                 settings: self.settings,

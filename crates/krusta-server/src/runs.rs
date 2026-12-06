@@ -358,13 +358,7 @@ impl RunManager {
         request: CreateRunRequest,
         context: RequestContext,
     ) -> Result<RunId> {
-        self.prune();
-        if self.runs().len() >= self.config.max_live_runs {
-            return Err(Error::new(
-                ErrorCode::RateLimited,
-                "too many live runs; retry later",
-            ));
-        }
+        // Validate first: invalid input is answered as such, never as `rate_limited`.
         if request.messages.is_empty() {
             return Err(Error::invalid_input("`messages` must not be empty"));
         }
@@ -373,6 +367,14 @@ impl RunManager {
             .into_iter()
             .map(krusta_core::api::InputMessage::into_message)
             .collect::<Result<Vec<_>>>()?;
+
+        self.prune();
+        if self.runs().len() >= self.config.max_live_runs {
+            return Err(Error::new(
+                ErrorCode::RateLimited,
+                "too many live runs; retry later",
+            ));
+        }
 
         let resource_id = self
             .resolve_thread(request.thread_id.as_ref(), request.resource_id)
@@ -584,7 +586,9 @@ impl RunManager {
     }
 
     /// Cancels a run, waits until the cancellation is recorded and stored, and returns the
-    /// cancelled run. A live run started by another caller is `not_found`.
+    /// cancelled run. A live run started by another caller is `not_found`. A stored run
+    /// whose target this server does not know ([`RunTarget::Unknown`]) is `unsupported`
+    /// and left unchanged.
     pub async fn cancel(self: &Arc<Self>, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
         // In its own task, so the stored run is updated even if the caller goes away.
         let manager = Arc::clone(self);
@@ -604,6 +608,13 @@ impl RunManager {
                 let Some(mut run) = self.stored_run(run_id, caller).await? else {
                     return Err(Error::not_found("run", run_id));
                 };
+                // A target this version does not know lost its fields when read: writing
+                // the run back would replace the real target with `unknown`.
+                if run.target == RunTarget::Unknown {
+                    return Err(Error::unsupported(format!(
+                        "run `{run_id}` has a target this server does not know and cannot be cancelled here"
+                    )));
+                }
                 run.transition(RunStatus::Cancelled)?;
                 self.store.put_run(&run).await?;
                 return Ok(run);

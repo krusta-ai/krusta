@@ -17,7 +17,7 @@ Usage:
   krusta new <name> [--template basic|mcp|daytona] [--krusta-path <dir>]
   krusta dev [--addr <host:port>] [--open] [--release]
   krusta build [--out <dir>] [--target <triple>]
-  krusta help | --help
+  krusta help | --help | -h      (also: krusta <command> --help)
   krusta version | --version
 
 Commands:
@@ -40,8 +40,10 @@ pub(crate) enum Command {
     Dev(DevArgs),
     /// `krusta build`.
     Build(BuildArgs),
-    /// `krusta help`.
+    /// `krusta help`, or `-h`/`--help` after any command.
     Help,
+    /// No command at all: a usage error.
+    Missing,
     /// `krusta version`.
     Version,
 }
@@ -133,8 +135,17 @@ pub(crate) struct BuildArgs {
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let mut args = args.into_iter();
     let Some(command) = args.next() else {
-        return Ok(Command::Help);
+        return Ok(Command::Missing);
     };
+    let args: Vec<String> = args.collect();
+    let known = matches!(
+        command.as_str(),
+        "new" | "dev" | "build" | "help" | "version"
+    );
+    if known && args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help);
+    }
+    let mut args = args.into_iter();
     if command == "new" {
         let name = args
             .next()
@@ -295,7 +306,7 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(parse_str("").unwrap(), Command::Help);
+        assert_eq!(parse_str("").unwrap(), Command::Missing);
         let Command::Dev(dev) = parse_str("dev").unwrap() else {
             panic!("not dev")
         };
@@ -350,6 +361,25 @@ mod tests {
         ] {
             assert!(parse_str(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn help_after_any_command() {
+        for line in [
+            "help",
+            "--help",
+            "-h",
+            "dev --help",
+            "dev -h",
+            "build --help",
+            "build --out dist -h",
+            "new --help",
+            "new demo --help",
+            "version --help",
+        ] {
+            assert_eq!(parse_str(line).unwrap(), Command::Help, "{line}");
+        }
+        assert!(parse_str("deploy --help").is_err());
     }
 
     #[test]

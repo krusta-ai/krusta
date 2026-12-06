@@ -36,7 +36,16 @@ pub(crate) fn build(project: &Project, profile: Profile, target: Option<&str>) -
     let mut executable = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
-            let line = line.map_err(crate::io_error("cannot read cargo output"))?;
+            let line = match line {
+                Ok(line) => line,
+                Err(err) => {
+                    // Do not leave Cargo running (or a zombie) behind; the read error is
+                    // what the caller needs to see, so these results are ignored.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(crate::io_error("cannot read cargo output")(err));
+                }
+            };
             if let Some(path) = executable_in(&line, project.bin_name()) {
                 executable = Some(path);
             }
@@ -49,10 +58,13 @@ pub(crate) fn build(project: &Project, profile: Profile, target: Option<&str>) -
         return Err(Error::new(ErrorCode::Backend, "`cargo build` failed"));
     }
     executable.ok_or_else(|| {
-        Error::invalid_input(format!(
-            "`cargo build` did not report a binary named {:?}",
-            project.bin_name()
-        ))
+        Error::new(
+            ErrorCode::Backend,
+            format!(
+                "`cargo build` did not report a binary named {:?}",
+                project.bin_name()
+            ),
+        )
     })
 }
 
@@ -98,7 +110,12 @@ pub(crate) fn host_triple() -> Result<String> {
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .map(str::to_owned)
-        .ok_or_else(|| Error::invalid_input("`rustc -vV` did not report a host triple"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Backend,
+                "`rustc -vV` did not report a host triple",
+            )
+        })
 }
 
 #[cfg(test)]

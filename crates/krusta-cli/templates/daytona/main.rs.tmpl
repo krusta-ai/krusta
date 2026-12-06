@@ -4,7 +4,6 @@
 //! Needs `DAYTONA_API_KEY`. Each conversation thread gets its own sandbox, so files and
 //! installed packages survive between turns.
 
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -15,9 +14,8 @@ use krusta::prelude::*;
 use krusta::sandbox::{Lifecycle, Workspace};
 use krusta::server::{Server, ServerBuilder, SimpleAuth};
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -26,30 +24,62 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> krusta::Result<()> {
+/// Reads the project, then serves it on a Tokio runtime.
+fn start() -> krusta::Result<()> {
+    // The project files are read first, while blocking is fine; the async code that
+    // follows does no blocking file I/O.
+    let project = load()?;
+    let runtime = tokio::runtime::Runtime::new().map_err(Error::backend)?;
+    runtime.block_on(run(project))
+}
+
+/// What the app reads from the project directory, read before the async runtime starts.
+struct Project {
+    /// The agents of krusta.json, each with its instructions.
+    agents: Vec<(AgentConfig, String)>,
+}
+
+/// Reads krusta.json and each agent's instructions: all the blocking file I/O the app
+/// does, done before the async runtime starts.
+fn load() -> krusta::Result<Project> {
     let dir = AppConfig::project_dir_from_env()?;
     let config = AppConfig::load(&dir)?;
-    // First, so a misconfigured production app stops before it starts anything.
+    let agents = config
+        .agents()
+        .iter()
+        .map(|agent| {
+            let instructions = agent.read_instructions(&dir)?.unwrap_or_default();
+            Ok((agent.clone(), instructions))
+        })
+        .collect::<krusta::Result<_>>()?;
+    Ok(Project { agents })
+}
+
+/// Builds the agents and serves them over HTTP until the server stops.
+async fn run(project: Project) -> krusta::Result<()> {
+    // First in `run`, so a misconfigured production app stops before it connects or serves.
     let mut server = secure(Server::builder())?;
 
     let workspace = Workspace::builder(Arc::new(DaytonaProvider::from_env()?))
         .lifecycle(Lifecycle::PerThread)
         .build()?;
 
-    for agent in config.agents() {
-        server = server.agent(Arc::new(build_agent(agent, &dir, workspace.tools())?));
+    for (agent, instructions) in project.agents {
+        let agent = build_agent(&agent, instructions, workspace.tools())?;
+        server = server.agent(Arc::new(agent));
     }
     let served = server.build()?.serve_from_env().await;
-    // Delete the sandboxes this process created.
-    workspace.shutdown().await?;
-    served
+    // Delete the sandboxes this process created. A failed shutdown must not hide why
+    // serving stopped: the serve error comes first.
+    let shutdown = workspace.shutdown().await;
+    served.and(shutdown)
 }
 
 /// One agent: model and instructions come from krusta.json, so changing them needs no
 /// recompilation; the tools run in the sandbox (`execute_code`, `read_file`, ...).
 fn build_agent(
     config: &AgentConfig,
-    dir: &Path,
+    instructions: String,
     tools: Vec<Arc<dyn Tool>>,
 ) -> krusta::Result<Agent> {
     let model = config.model.as_ref().ok_or_else(|| {
@@ -61,7 +91,7 @@ fn build_agent(
     }
     agent
         .model(providers::from_env(model)?)
-        .instructions(config.read_instructions(dir)?.unwrap_or_default())
+        .instructions(instructions)
         .tools(tools)
         .build()
 }

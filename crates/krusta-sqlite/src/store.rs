@@ -7,10 +7,10 @@ use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::error::BoxError;
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
@@ -267,39 +267,55 @@ fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
 }
 
 /// Serializes a value to the JSON text stored in a column.
+///
+/// A value that cannot be serialized is a bug, not bad input, so the error is
+/// [`ErrorCode::Internal`].
 fn to_json(value: &impl serde::Serialize) -> Result<String> {
-    Ok(serde_json::to_string(value)?)
+    serde_json::to_string(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("cannot serialize value for SQLite: {err}"),
+        )
+        .with_source(err)
+    })
 }
 
-/// Decodes the JSON text of column `what`.
+/// Decodes the JSON text of column `what`. Text that does not decode is corrupt stored
+/// data, so the error is [`ErrorCode::Backend`].
 fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T> {
-    serde_json::from_str(text)
-        .map_err(|err| Error::backend(format!("corrupt {what} in SQLite: {err}")))
+    serde_json::from_str(text).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in SQLite: {err}"),
+        )
+        .with_source(err)
+    })
 }
 
-/// Cursor of `list_threads`: the last thread's `created_at` and id.
-fn thread_cursor(thread: &Thread) -> String {
-    format!("{}:{}", thread.created_at.as_millis(), thread.id)
+/// Re-validates an id read back from column `what`. An id that the newtype rejects is
+/// corrupt stored data, so the error is [`ErrorCode::Backend`], not
+/// [`ErrorCode::InvalidInput`].
+fn stored_id<T: TryFrom<String, Error = Error>>(
+    row: &Row<'_>,
+    idx: usize,
+    what: &str,
+) -> Result<T> {
+    T::try_from(get::<String>(row, idx)?).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in SQLite: {}", err.message()),
+        )
+        .with_source(err)
+    })
 }
 
-fn parse_thread_cursor(cursor: &str) -> Result<(i64, String)> {
-    cursor
-        .split_once(':')
-        .and_then(|(millis, id)| Some((millis.parse().ok()?, id.to_owned())))
-        .ok_or_else(|| Error::invalid_input("invalid cursor"))
-}
+/// First page of `list_messages`: `?1` thread id, `?2` limit.
+const FIRST_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
+     WHERE thread_id = ?1 ORDER BY position LIMIT ?2";
 
-fn parse_message_cursor(cursor: &str) -> Result<i64> {
-    cursor
-        .parse()
-        .map_err(|_| Error::invalid_input("invalid cursor"))
-}
-
-/// Page size as a SQL `LIMIT`, plus one extra row to know whether a next page exists.
-fn limit_plus_one(page: &PageRequest) -> i64 {
-    // `effective_limit` is at most `MAX_PAGE_SIZE`, so this never saturates.
-    i64::try_from(page.effective_limit()).unwrap_or(i64::MAX) + 1
-}
+/// Following pages of `list_messages`: `?1` thread id, `?2` last position, `?3` limit.
+const NEXT_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
+     WHERE thread_id = ?1 AND position > ?2 ORDER BY position LIMIT ?3";
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
 const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
@@ -307,8 +323,8 @@ const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
 fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
     let metadata: Map<String, Value> = from_json(&get::<String>(row, 3)?, "thread metadata")?;
     Ok(Thread {
-        id: ThreadId::try_from(get::<String>(row, 0)?)?,
-        resource_id: ResourceId::try_from(get::<String>(row, 1)?)?,
+        id: stored_id::<ThreadId>(row, 0, "thread id")?,
+        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
         created_at: Timestamp(get(row, 4)?),
@@ -383,11 +399,11 @@ impl ThreadStore for SqliteStore {
         let after = page
             .cursor
             .as_deref()
-            .map(parse_thread_cursor)
+            .map(ThreadCursor::try_from)
             .transpose()?;
         let resource = resource.clone();
         let limit = page.effective_limit();
-        let fetch = limit_plus_one(page);
+        let fetch = page.limit_plus_one();
         let mut items = self
             .call(move |conn| {
                 // Newest first, the id breaks ties (same order as `MemoryStore`). The first
@@ -408,7 +424,12 @@ impl ThreadStore for SqliteStore {
                 .map_err(backend)?;
                 let mut rows = match after {
                     None => stmt.query(params![resource.as_str(), fetch]),
-                    Some((millis, id)) => stmt.query(params![resource.as_str(), millis, id, fetch]),
+                    Some(ThreadCursor { created_at, id }) => stmt.query(params![
+                        resource.as_str(),
+                        created_at.as_millis(),
+                        id,
+                        fetch
+                    ]),
                 }
                 .map_err(backend)?;
                 collect_rows(&mut rows, thread_from_row)
@@ -416,7 +437,9 @@ impl ThreadStore for SqliteStore {
             .await?;
         let next_cursor = if items.len() > limit {
             items.truncate(limit);
-            items.last().map(thread_cursor)
+            items
+                .last()
+                .map(|thread| ThreadCursor::after(thread).to_string())
         } else {
             None
         };
@@ -479,23 +502,28 @@ impl ThreadStore for SqliteStore {
         let after = page
             .cursor
             .as_deref()
-            .map(parse_message_cursor)
+            .map(MessageCursor::try_from)
             .transpose()?;
         let thread = thread.clone();
         let limit = page.effective_limit();
-        let fetch = limit_plus_one(page);
+        let fetch = page.limit_plus_one();
         let rows = self
             .call(move |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT position, body FROM krusta_messages \
-                         WHERE thread_id = ?1 AND (?2 IS NULL OR position > ?2) \
-                         ORDER BY position LIMIT ?3",
-                    )
-                    .map_err(backend)?;
-                let mut rows = stmt
-                    .query(params![thread.as_str(), after, fetch])
-                    .map_err(backend)?;
+                // Separate statements for the first page and the following ones, so the
+                // bound is a plain `position > ?` that seeks the primary key
+                // (thread_id, position) instead of scanning the thread from its start.
+                let mut stmt = match after {
+                    None => conn.prepare_cached(FIRST_MESSAGES),
+                    Some(_) => conn.prepare_cached(NEXT_MESSAGES),
+                }
+                .map_err(backend)?;
+                let mut rows = match after {
+                    None => stmt.query(params![thread.as_str(), fetch]),
+                    Some(MessageCursor(position)) => {
+                        stmt.query(params![thread.as_str(), position, fetch])
+                    }
+                }
+                .map_err(backend)?;
                 collect_rows(&mut rows, |row| {
                     Ok((get::<i64>(row, 0)?, get::<String>(row, 1)?))
                 })
@@ -503,7 +531,7 @@ impl ThreadStore for SqliteStore {
             .await?;
         let next_cursor = if rows.len() > limit {
             rows.get(limit - 1)
-                .map(|(position, _)| position.to_string())
+                .map(|(position, _)| MessageCursor(*position).to_string())
         } else {
             None
         };
@@ -618,7 +646,12 @@ mod tests {
     use std::thread::{self, ThreadId};
     use std::time::Duration;
 
-    use super::SqliteStore;
+    use krusta_core::ErrorCode;
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::ResourceId;
+    use rusqlite::params;
+
+    use super::{FIRST_MESSAGES, NEXT_MESSAGES, SqliteStore, backend};
 
     /// Installs the close hook on `store` and returns the receiving end.
     fn watch_close(store: &SqliteStore) -> mpsc::Receiver<ThreadId> {
@@ -658,5 +691,53 @@ mod tests {
         let closed = watch_close(&store);
         drop(store);
         assert_eq!(closed.try_recv().unwrap(), thread::current().id());
+    }
+
+    /// An id written to the database that the id newtype rejects is corrupt stored data:
+    /// `backend`, not `invalid_input`.
+    #[tokio::test]
+    async fn corrupt_stored_ids_are_backend_errors() {
+        let store = SqliteStore::in_memory().unwrap();
+        let thread = Thread::new(ResourceId::try_from("r").unwrap());
+        store.create_thread(&thread).await.unwrap();
+        store
+            .call(|conn| {
+                conn.execute("UPDATE krusta_threads SET resource_id = 'not an id'", [])
+                    .map_err(backend)
+            })
+            .await
+            .unwrap();
+
+        let err = store.get_thread(&thread.id).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.
+    fn query_plan(store: &SqliteStore, sql: &str, params: impl rusqlite::Params) -> String {
+        let mut guard = store.conn.lock().unwrap();
+        let conn = guard.get_mut().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let details = stmt
+            .query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        details.join("\n")
+    }
+
+    #[test]
+    fn list_messages_seeks_the_primary_key_index() {
+        let store = SqliteStore::in_memory().unwrap();
+        assert_eq!(
+            query_plan(&store, FIRST_MESSAGES, params!["thr_1", 51]),
+            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (thread_id=?)"
+        );
+        // The bound on `position` is part of the index seek, not a filter on a scan of
+        // the whole thread.
+        assert_eq!(
+            query_plan(&store, NEXT_MESSAGES, params!["thr_1", 10, 51]),
+            "SEARCH krusta_messages USING INDEX sqlite_autoindex_krusta_messages_1 (thread_id=? AND position>?)"
+        );
     }
 }

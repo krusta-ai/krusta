@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::{Error, ErrorCode, Result};
 use reqwest::Method;
@@ -263,17 +263,9 @@ fn to_json(value: &impl Serialize) -> Result<String> {
         .map_err(|err| Error::new(ErrorCode::Internal, format!("cannot serialize: {err}")))
 }
 
-/// Page size plus one, to detect whether another page follows.
+/// Page size plus one as a statement parameter, to detect whether another page follows.
 fn fetch_limit(page: &PageRequest) -> String {
-    (page.effective_limit() + 1).to_string()
-}
-
-/// Thread cursor: `<created_at>:<id>` of the last thread of the previous page.
-fn parse_thread_cursor(cursor: &str) -> Result<(i64, &str)> {
-    cursor
-        .split_once(':')
-        .and_then(|(millis, id)| Some((millis.parse().ok()?, id)))
-        .ok_or_else(|| Error::invalid_input("invalid cursor"))
+    page.limit_plus_one().to_string()
 }
 
 #[async_trait]
@@ -325,7 +317,7 @@ impl ThreadStore for D1Store {
                 .await?
             }
             Some(cursor) => {
-                let (millis, id) = parse_thread_cursor(cursor)?;
+                let ThreadCursor { created_at, id } = ThreadCursor::try_from(cursor)?;
                 self.bodies(
                     "SELECT body FROM krusta_threads WHERE resource_id = ?1
                        AND (created_at < CAST(?2 AS INTEGER)
@@ -333,8 +325,8 @@ impl ThreadStore for D1Store {
                      ORDER BY created_at DESC, id ASC LIMIT CAST(?4 AS INTEGER)",
                     vec![
                         resource.to_string(),
-                        millis.to_string(),
-                        id.to_owned(),
+                        created_at.as_millis().to_string(),
+                        id,
                         fetch_limit(page),
                     ],
                 )
@@ -345,7 +337,7 @@ impl ThreadStore for D1Store {
             threads.truncate(page.effective_limit());
             threads
                 .last()
-                .map(|t| format!("{}:{}", t.created_at.as_millis(), t.id))
+                .map(|thread| ThreadCursor::after(thread).to_string())
         } else {
             None
         };
@@ -389,11 +381,11 @@ impl ThreadStore for D1Store {
     }
 
     async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
-        let after = match page.cursor.as_deref() {
-            Some(cursor) => cursor
-                .parse::<i64>()
-                .map_err(|_| Error::invalid_input("invalid cursor"))?,
-            None => -1,
+        // Positions start at 0, so the first page is everything after -1: one statement
+        // whose plain `pos > ?2` bound seeks the primary key (thread_id, pos).
+        let MessageCursor(after) = match page.cursor.as_deref() {
+            Some(cursor) => MessageCursor::try_from(cursor)?,
+            None => MessageCursor(-1),
         };
         let result = self
             .query(
@@ -409,7 +401,7 @@ impl ThreadStore for D1Store {
             rows.last()
                 .map(|row| integer_column(row, "pos"))
                 .transpose()?
-                .map(|pos| pos.to_string())
+                .map(|pos| MessageCursor(pos).to_string())
         } else {
             None
         };
@@ -534,13 +526,6 @@ mod tests {
             d1_error(failure(429, "slow")).code(),
             ErrorCode::RateLimited
         );
-    }
-
-    #[test]
-    fn thread_cursor_round_trips_ids_with_colons() {
-        assert_eq!(parse_thread_cursor("-5:a:b").unwrap(), (-5, "a:b"));
-        assert!(parse_thread_cursor("nope").is_err());
-        assert!(parse_thread_cursor("x:id").is_err());
     }
 
     #[test]

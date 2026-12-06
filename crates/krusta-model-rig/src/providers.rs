@@ -38,11 +38,14 @@
 
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result};
+use rig_core::catalog::Transport;
 use rig_core::client::env::EnvError;
+use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::{Anthropic, AnthropicConfig};
 use rig_core::providers::gemini::{Gemini, GeminiConfig};
 use rig_core::providers::ollama::{Ollama, OllamaConfig};
 use rig_core::providers::openai::{OpenAI, OpenAIConfig};
+use rig_core::wire::Secret;
 
 use crate::RigModel;
 
@@ -101,10 +104,16 @@ pub fn anthropic(api_key: impl Into<String>, model: impl Into<String>) -> Result
 /// Anthropic's Messages API configured from the environment: `ANTHROPIC_API_KEY`
 /// (required) and `ANTHROPIC_BASE_URL` (optional, for a proxy or gateway).
 ///
-/// Fails with `invalid_input` when the key is missing or `model` is empty.
+/// Fails with `invalid_input` when the key is missing or blank, or `model` is empty.
 pub fn anthropic_from_env(model: impl Into<String>) -> Result<RigModel> {
     let config = AnthropicConfig::from_env().map_err(env_error)?;
-    anthropic_on(&config.client(), model.into())
+    anthropic_from_env_config(config, model.into())
+}
+
+/// [`anthropic_from_env`] once the environment is read.
+fn anthropic_from_env_config(mut config: AnthropicConfig, model: String) -> Result<RigModel> {
+    config.api_key = env_key("ANTHROPIC_API_KEY", &config.api_key)?;
+    anthropic_on(&config.client(), model)
 }
 
 pub(crate) fn anthropic_on(client: &Anthropic, model: String) -> Result<RigModel> {
@@ -127,10 +136,16 @@ pub fn openai(api_key: impl Into<String>, model: impl Into<String>) -> Result<Ri
 /// OpenAI configured from the environment: `OPENAI_API_KEY` (required) and
 /// `OPENAI_BASE_URL` (optional).
 ///
-/// Fails with `invalid_input` when the key is missing or `model` is empty.
+/// Fails with `invalid_input` when the key is missing or blank, or `model` is empty.
 pub fn openai_from_env(model: impl Into<String>) -> Result<RigModel> {
     let config = OpenAIConfig::from_env().map_err(env_error)?;
-    openai_on(&config.client(), model.into())
+    openai_from_env_config(config, model.into())
+}
+
+/// [`openai_from_env`] once the environment is read.
+fn openai_from_env_config(mut config: OpenAIConfig, model: String) -> Result<RigModel> {
+    config.api_key = env_key("OPENAI_API_KEY", &config.api_key)?;
+    openai_on(&config.client(), model)
 }
 
 pub(crate) fn openai_on(client: &OpenAI, model: String) -> Result<RigModel> {
@@ -149,10 +164,16 @@ pub fn gemini(api_key: impl Into<String>, model: impl Into<String>) -> Result<Ri
 
 /// Google's Gemini API configured from the environment: `GEMINI_API_KEY` (required).
 ///
-/// Fails with `invalid_input` when the key is missing or `model` is empty.
+/// Fails with `invalid_input` when the key is missing or blank, or `model` is empty.
 pub fn gemini_from_env(model: impl Into<String>) -> Result<RigModel> {
     let config = GeminiConfig::from_env().map_err(env_error)?;
-    gemini_on(&config.client(), model.into())
+    gemini_from_env_config(config, model.into())
+}
+
+/// [`gemini_from_env`] once the environment is read.
+fn gemini_from_env_config(mut config: GeminiConfig, model: String) -> Result<RigModel> {
+    config.api_key = env_key("GEMINI_API_KEY", &config.api_key)?;
+    gemini_on(&config.client(), model)
 }
 
 pub(crate) fn gemini_on(client: &Gemini, model: String) -> Result<RigModel> {
@@ -197,19 +218,42 @@ fn info(provider: &str, model: &str) -> ModelInfo {
     }
 }
 
-/// `value`, or `invalid_input` naming `what` when it is blank. The value itself is never
-/// put in the error, since it may be a secret.
+/// `value` without surrounding whitespace, or `invalid_input` naming `what` when it is
+/// blank. The value itself is never put in the error, since it may be a secret.
 pub(crate) fn non_empty(what: &str, value: String) -> Result<String> {
-    if value.trim().is_empty() {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
         Err(Error::invalid_input(format!("{what} must not be empty")))
-    } else {
+    } else if trimmed.len() == value.len() {
         Ok(value)
+    } else {
+        Ok(trimmed.to_owned())
     }
+}
+
+/// The credential Rig read from the environment variable `var`, checked like an
+/// explicit key: trimmed, and `invalid_input` naming `var` when blank. Rig's
+/// `env::required` accepts an empty value and leaves this check to its callers.
+pub(crate) fn env_key(var: &str, key: &Secret) -> Result<Secret> {
+    non_empty(
+        &format!("environment variable `{var}`"),
+        key.expose().to_owned(),
+    )
+    .map(Secret::from)
 }
 
 /// Rig's environment errors name the variable, never its value.
 pub(crate) fn env_error(err: EnvError) -> Error {
     Error::invalid_input(err.to_string()).with_source(err)
+}
+
+/// Rig's process-wide reqwest client, shared by the Foundry and Cloudflare providers.
+///
+/// Fails with `unsupported` when rig-core is built without its `reqwest` feature.
+pub(crate) fn shared_http() -> Result<DynHttpClient> {
+    Transport::default()
+        .shared()
+        .ok_or_else(|| Error::unsupported("no HTTP client: rig-core's `reqwest` feature is off"))
 }
 
 #[cfg(test)]
@@ -244,6 +288,37 @@ mod tests {
         ] {
             assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
         }
+    }
+
+    #[test]
+    fn blank_key_from_the_environment_is_invalid_input() {
+        for (result, var) in [
+            (
+                anthropic_from_env_config(AnthropicConfig::new(""), "m".into()),
+                "ANTHROPIC_API_KEY",
+            ),
+            (
+                openai_from_env_config(OpenAIConfig::new(" "), "m".into()),
+                "OPENAI_API_KEY",
+            ),
+            (
+                gemini_from_env_config(GeminiConfig::new("\t"), "m".into()),
+                "GEMINI_API_KEY",
+            ),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+            assert!(err.message().contains(var), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_empty_returns_the_trimmed_value() {
+        assert_eq!(non_empty("model id", " m\n".into()).unwrap(), "m");
+        assert_eq!(
+            env_key("ANTHROPIC_API_KEY", &Secret::from(" k ")).unwrap(),
+            Secret::from("k")
+        );
     }
 
     #[test]

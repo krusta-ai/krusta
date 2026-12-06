@@ -13,7 +13,7 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ORDER_DIGITS;
+use crate::{ORDER_DIGITS, corrupt, decode, encode};
 
 /// Default key prefix of [`RedisQueue`].
 const DEFAULT_PREFIX: &str = "krusta:";
@@ -189,7 +189,7 @@ fn lease_lost(lease: &Lease) -> Error {
 impl Queue for RedisQueue {
     async fn enqueue(&self, queue: &str, job: NewJob) -> Result<JobId> {
         let id = JobId::generate();
-        let stored = serde_json::to_string(&StoredJob {
+        let stored = encode(&StoredJob {
             payload: job.payload,
             enqueued_at: Timestamp::now(),
         })?;
@@ -227,10 +227,10 @@ impl Queue for RedisQueue {
         let Some((id, stored, attempts, token)) = reserved else {
             return Ok(None);
         };
-        let stored: StoredJob = serde_json::from_str(&stored)?;
+        let stored: StoredJob = decode(&stored)?;
         Ok(Some(Lease {
             job: Job {
-                id: JobId::try_from(id)?,
+                id: JobId::try_from(id).map_err(corrupt)?,
                 queue: queue.to_owned(),
                 payload: stored.payload,
                 attempts,
