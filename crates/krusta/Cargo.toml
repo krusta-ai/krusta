@@ -44,7 +44,7 @@ daytona = ["dep:krusta-daytona"]
 mcp = ["dep:krusta-mcp"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
-# Built-in tools: `http_fetch` (GET a public URL, with SSRF protection).
+# Built-in tools: `http_fetch` (GET a public URL, with SSRF protection) and `ask_user`.
 tools = ["dep:krusta-tools"]
 
 # Krusta inside a Laravel Rust app (RFC 0007). Needs Rust 1.99+. For the store on the
