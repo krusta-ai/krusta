@@ -453,18 +453,28 @@ for the SDK and the wire means the server forwards events unchanged.
 ### Structured output
 
 `generate_as::<T>` sends `output_schema = schema_for!(T)` (as JSON, without the
-`$schema` key) on every model request of the run; providers apply it to the text answer,
+`$schema` key; wrapped as below when its root is not an object) on every model request
+of the run; providers apply it to the text answer,
 tool calls are unaffected, so tools still work. The last assistant text is parsed as JSON;
 the first fenced code block (```` ```json ````, any other tag or none) is accepted when the bare text does not parse.
 
-When the schema's root is not an object (`Vec<T>`, a number, a string), the native
-`output_schema` is wrapped as `{ value }` exactly like the `final_answer` tool's input
-schema (below), because providers' strict structured output (OpenAI's, for one) requires
-an object root and rejects others with an error that is not `unsupported`. The answer of a
-request sent with a wrapped `output_schema` is unwrapped before parsing: when it is a JSON
-object whose only key is `value`, that value is parsed; any other answer is parsed as it
-is. Schemas in instructions (`System`, `LastUserMessage`, the `Auto` fallback) are never
-wrapped.
+When the schema's root `type` is not `"object"` (`Vec<T>`, a number, a string, an enum,
+an `Option`), the native `output_schema` is wrapped as `{ value }` exactly like the
+`final_answer` tool's input schema (below): `$defs` move to the new root and a `$ref` to
+`#` (a recursive root) is retargeted to `#/properties/value`. Providers' strict structured
+output (OpenAI's, for one) requires an object root and rejects others with an error that
+is not `unsupported`, so `Auto` could not fall back. This applies to a structuring
+model's calls too. The JSON found in the answer of a request sent with a wrapped
+`output_schema` (bare, or the first fenced block) is unwrapped before it is deserialized
+into `T`: a JSON object whose only key is `value` gives that value; any other answer (a
+model that answers the bare value anyway) is used as it is. `AgentOutput::text` and the
+stored messages keep the answer as the model wrote it. Schemas in instructions
+(`System`, `LastUserMessage`) are never wrapped, and after the `Auto` fallback requests
+carry no `output_schema`, so their answers are not unwrapped. (The `final_answer` tool
+takes `value` whatever other keys the arguments have, since the provider holds tool
+arguments to the tool's schema. A `T` whose own valid value is an object with the single
+key `value` would be unwrapped by mistake; that is rare enough to leave as an open
+question.)
 
 - **Retry.** When parsing fails (invalid JSON or a serde mismatch with `T`) and
   `structured_retries` (default 1) remain, the agent appends a user message with the serde
@@ -557,11 +567,12 @@ wrapped.
       /// The answer of the current model request so far, parsed leniently: open
       /// strings, arrays and objects are closed; a trailing partial number, key, literal
       /// or escape sequence is dropped. Sent only when it changed. Not validated
-      /// against `T`. With a wrapped `output_schema`, the `value` inside (none until
-      /// it starts).
+      /// against `T`. With a wrapped `output_schema`, the `value` of a root object
+      /// (none until `value` starts), otherwise the root as it is.
       Partial(Value),
       /// The parsed answer's root is an array (for `final_answer` or a wrapped
-      /// `output_schema`, after unwrapping `{ value }`), and element `index` is complete (another element or the closing
+      /// `output_schema`, after unwrapping `{ value }`; then the array's own closing
+      /// bracket counts, not the wrapper's), and element `index` is complete (another element or the closing
       /// bracket followed it). Once per element, in order, since the last `Reset`.
       Element { index: usize, value: Value },
       /// The `Partial` and `Element` values sent since the last `Reset` are not the
