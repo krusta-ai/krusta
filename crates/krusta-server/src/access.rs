@@ -5,7 +5,7 @@
 use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
@@ -55,14 +55,34 @@ fn trace_runs(trace: &TraceDetail) -> Vec<Option<RunId>> {
         .collect()
 }
 
-/// Whether `caller` may see `trace`: it owns every run the trace names (a run that cannot
-/// be read back counts as not owned). A trace that names no run is visible only to callers
-/// without a principal (authentication off).
+/// Whether every span of `trace` is in `tenant`: its `krusta.tenant.id` attribute, or
+/// `default` when it has none (spans recorded before the attribute existed). A value that
+/// is not a valid tenant id is in no tenant.
+fn trace_in_tenant(trace: &TraceDetail, tenant: &TenantId) -> bool {
+    trace
+        .spans
+        .iter()
+        .all(|span| match span.attributes.get(attr::KRUSTA_TENANT_ID) {
+            None => *tenant == TenantId::local(),
+            Some(value) => value
+                .as_str()
+                .and_then(|id| TenantId::try_from(id).ok())
+                .is_some_and(|id| id == *tenant),
+        })
+}
+
+/// Whether `caller` may see `trace`. First, before any other rule, every span is in the
+/// caller's tenant (RFC 0011). Then the caller owns every run the trace names (a run that
+/// cannot be read back counts as not owned). A trace that names no run is visible only to
+/// callers without a principal (authentication off).
 async fn may_see_trace(
     runs: &RunManager,
     trace: &TraceDetail,
     caller: &RequestContext,
 ) -> Result<bool> {
+    if !trace_in_tenant(trace, &caller.caller.scope.tenant_id) {
+        return Ok(false);
+    }
     let named = trace_runs(trace);
     if named.is_empty() {
         return Ok(caller.caller.principal.is_none());
