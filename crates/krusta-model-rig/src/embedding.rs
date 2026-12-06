@@ -178,11 +178,11 @@ impl RigEmbedding {
     /// # }
     /// ```
     pub fn ollama(
-        base_url: impl AsRef<str>,
+        base_url: impl Into<String>,
         model: impl Into<String>,
         dimensions: Option<usize>,
     ) -> Result<Self> {
-        let base_url = non_empty("Ollama base URL", base_url.as_ref().to_owned())?;
+        let base_url = non_empty("Ollama base URL", base_url.into())?;
         let config = OllamaConfig::new().with_base_url(base_url);
         Self::ollama_on(&config.client(), model, dimensions)
     }
