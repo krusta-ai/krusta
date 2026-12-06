@@ -1,4 +1,5 @@
-//! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`].
+//! Per-run options: [`GenerateOptions`], [`OnInvalidOutput`], [`StructuringModel`],
+//! [`StructuringInput`].
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -41,6 +42,100 @@ pub enum OnInvalidOutput {
     /// `invalid_input` at once). The result's
     /// [`invalid`](crate::Structured::invalid) says why the model's answer was not used.
     Fallback(Value),
+}
+
+/// A second model that turns the agent's final answer into the output type of
+/// [`Agent::generate_as`](crate::Agent::generate_as).
+///
+/// Useful when the agent's model is good at the task (tools, reasoning) but poor at
+/// following a JSON Schema, or cannot combine tools with structured output: the agent runs
+/// without an output schema and answers in prose, then the structuring model receives
+/// that answer (and, with [`StructuringInput::Conversation`], the run's conversation)
+/// with the schema. The structuring call has no tools and the provider's default
+/// [`ModelSettings`].
+///
+/// ```
+/// use krusta_agent::{GenerateOptions, StructuringInput, StructuringModel};
+/// # use krusta_core::connector::*;
+/// # struct Small;
+/// # #[krusta_core::async_trait]
+/// # impl ModelProvider for Small {
+/// #     fn info(&self) -> ModelInfo { ModelInfo { provider: "fake".into(), model: "small".into() } }
+/// #     async fn generate(&self, _: &ModelRequest) -> krusta_core::Result<ModelResponse> {
+/// #         Err(krusta_core::Error::unsupported("example"))
+/// #     }
+/// # }
+///
+/// let opts = GenerateOptions::default()
+///     .with_structuring_model(
+///         StructuringModel::new(Small).with_input(StructuringInput::Conversation),
+///     );
+/// assert_eq!(opts.structuring.unwrap().input, StructuringInput::Conversation);
+/// ```
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct StructuringModel {
+    /// The model that writes the JSON.
+    pub model: Arc<dyn ModelProvider>,
+    /// System instructions of the structuring call. `None` uses a built-in prompt that
+    /// asks for the answer's content as JSON, without adding information.
+    pub instructions: Option<String>,
+    /// What the structuring model sees besides the schema. Default
+    /// [`StructuringInput::Answer`].
+    pub input: StructuringInput,
+}
+
+/// What a [`StructuringModel`] receives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StructuringInput {
+    /// Only the agent's final answer. The default.
+    #[default]
+    Answer,
+    /// The final answer and, before it, the run's input and messages as a plain-text
+    /// transcript (tool calls and results included as text, reasoning left out), so the
+    /// request carries no tool parts. History recalled from memory is not included.
+    Conversation,
+}
+
+impl fmt::Debug for StructuringModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StructuringModel")
+            .field("model", &self.model.info())
+            .field("instructions", &self.instructions)
+            .field("input", &self.input)
+            .finish()
+    }
+}
+
+impl StructuringModel {
+    /// Structures with `model`, the built-in instructions and no history.
+    pub fn new(model: impl ModelProvider + 'static) -> Self {
+        Self::from_arc(Arc::new(model))
+    }
+
+    /// Like [`new`](Self::new), from a shared provider.
+    pub fn from_arc(model: Arc<dyn ModelProvider>) -> Self {
+        Self {
+            model,
+            instructions: None,
+            input: StructuringInput::Answer,
+        }
+    }
+
+    /// Replaces the built-in system instructions of the structuring call.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    /// Sets what the structuring model sees.
+    #[must_use]
+    pub fn with_input(mut self, input: StructuringInput) -> Self {
+        self.input = input;
+        self
+    }
 }
 
 /// Options of one run. Everything is optional: `GenerateOptions::default()` runs with the
@@ -86,6 +181,9 @@ pub struct GenerateOptions {
     /// What `generate_as` does once the retries are spent. Default
     /// [`OnInvalidOutput::Strict`].
     pub on_invalid_output: OnInvalidOutput,
+    /// A second model that turns the answer into the output type of `generate_as`. `None`
+    /// (the default): the agent's own model answers with the schema.
+    pub structuring: Option<StructuringModel>,
 }
 
 impl Default for GenerateOptions {
@@ -100,6 +198,7 @@ impl Default for GenerateOptions {
             model: None,
             structured_retries: 1,
             on_invalid_output: OnInvalidOutput::Strict,
+            structuring: None,
         }
     }
 }
@@ -116,6 +215,7 @@ impl fmt::Debug for GenerateOptions {
             .field("model", &self.model.as_ref().map(ModelProvider::info))
             .field("structured_retries", &self.structured_retries)
             .field("on_invalid_output", &self.on_invalid_output)
+            .field("structuring", &self.structuring)
             .finish()
     }
 }
@@ -187,6 +287,13 @@ impl GenerateOptions {
     #[must_use]
     pub fn with_on_invalid_output(mut self, strategy: OnInvalidOutput) -> Self {
         self.on_invalid_output = strategy;
+        self
+    }
+
+    /// Has `generate_as` structure the answer with a second model.
+    #[must_use]
+    pub fn with_structuring_model(mut self, structuring: StructuringModel) -> Self {
+        self.structuring = Some(structuring);
         self
     }
 }

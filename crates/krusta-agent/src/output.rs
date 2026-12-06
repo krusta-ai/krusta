@@ -81,15 +81,31 @@ pub struct Structured<T> {
     /// The answer, parsed; or the configured fallback when [`invalid`](Self::invalid) is
     /// `Some`.
     pub value: T,
-    /// The run. `output.text` is the model's last answer, also when it was not used.
+    /// The agent's run. `output.text` is the agent's last answer, also when it was not
+    /// used. With a [`StructuringModel`](crate::StructuringModel) it is the prose answer
+    /// that was structured; the structuring model's replies are not part of the output.
     pub output: AgentOutput,
-    /// `Some` when the model's last answer did not match the output type and
+    /// `Some` when the last answer to parse did not match the output type and
     /// [`value`](Self::value) is the [`OnInvalidOutput::Fallback`](crate::OnInvalidOutput::Fallback)
-    /// value; `None` when it is the model's answer.
+    /// value; `None` when it is the model's answer. That answer is the agent's last answer
+    /// (`output.text`) or, with a [`StructuringModel`](crate::StructuringModel), the
+    /// structuring model's last reply, which `output` does not hold.
     pub invalid: Option<InvalidAnswer>,
 }
 
-/// Why the model's last answer was not used as the value of a [`Structured`] result.
+impl<T> Structured<T> {
+    /// A result whose value is the model's answer.
+    pub(crate) fn parsed(value: T, output: AgentOutput) -> Self {
+        Self {
+            value,
+            output,
+            invalid: None,
+        }
+    }
+}
+
+/// Why the last answer to parse (the agent's, or the structuring model's when one is set)
+/// was not used as the value of a [`Structured`] result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InvalidAnswer {

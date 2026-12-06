@@ -1,13 +1,15 @@
 //! Compile-time checks: the agent handles are `Send + Sync` and the futures of their main
 //! `async fn`s are `Send` (AGENTS.md rules 12 and 35). This file only has to compile.
 
-use krusta_agent::{Agent, AgentBuilder, AgentStream, GenerateOptions};
+use krusta_agent::{Agent, AgentBuilder, AgentStream, GenerateOptions, StructuringModel};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Agent>();
     assert_send_sync::<AgentBuilder>();
     assert_send_sync::<AgentStream>();
+    assert_send_sync::<GenerateOptions>();
+    assert_send_sync::<StructuringModel>();
 };
 
 fn assert_send<T: Send>(_: &T) {}

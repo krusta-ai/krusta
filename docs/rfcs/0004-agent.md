@@ -116,10 +116,30 @@ pub struct GenerateOptions {
     pub model: Option<Arc<dyn ModelProvider>>,
     pub structured_retries: u32,                  // default 1
     pub on_invalid_output: OnInvalidOutput,       // default Strict
+    pub structuring: Option<StructuringModel>,    // default None
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
-// with_model, with_model_arc, with_structured_retries, with_on_invalid_output
+// with_model, with_model_arc, with_structured_retries, with_on_invalid_output,
+// with_structuring_model
 // (all #[must_use])
+
+/// A second model that turns the agent's answer into generate_as's output type.
+#[derive(Clone, Debug)]                 // Debug by hand: prints model.info()
+#[non_exhaustive]
+pub struct StructuringModel {
+    pub model: Arc<dyn ModelProvider>,
+    pub instructions: Option<String>,   // None: a built-in "convert this answer" prompt
+    pub input: StructuringInput,        // default Answer
+}
+// new, from_arc, with_instructions, with_input
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StructuringInput {
+    #[default]
+    Answer,         // only the final answer
+    Conversation,   // plus the run's input and messages, as a plain-text transcript
+}
 
 /// What generate_as does once the retries are spent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -438,6 +458,25 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   without a retry, since a correction message would only spend another budget on the
   same tool loop. A tool-call fallback (a synthetic
   `final_answer` tool) is an open question.
+- **Structuring model.** With `structuring` set, the agent's own requests carry no
+  `output_schema`: the agent answers in prose, with its tools, and its run completes as
+  with `generate` (saved to memory at that point). Then the `StructuringModel` gets one
+  request: its instructions (or the built-in prompt), one user message with the final
+  answer (preceded, with `StructuringInput::Conversation`, by a plain-text transcript of
+  the run's input and messages, without history recalled from memory and without the
+  final answer twice), no tools, default `ModelSettings`, and the schema as
+  `output_schema`. The transcript is text because providers reject tool-call and
+  tool-result parts in a request that defines no tools; tool calls and results appear as
+  `[call to tool ...]` / `[tool result: ...]`, reasoning is left out. Parsing, `structured_retries` (the invalid reply and the
+  correction are appended to the structuring request, the agent's run is not repeated),
+  the schema-in-instructions fallback on `unsupported` and `on_invalid_output` apply to
+  these calls. Their usage is added to `run.usage`; they are `chat` spans of the run's
+  trace but not part of `AgentOutput::messages`, so with a fallback `Structured::invalid`
+  describes the structuring model's last reply while `output.text` stays the agent's
+  answer. A structuring failure fails
+  `generate_as` after the agent's run was saved, since that run did complete. This is
+  also the way to combine tools with structured output on providers that cannot send
+  both in one request.
 - `generate_as` has no streaming variant yet.
 
 ### `AgentRunner`

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput};
+use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
 use krusta_core::connector::TraceExporter;
 use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ThreadId, ToolName};
@@ -566,5 +566,29 @@ async fn a_parsed_structured_answer_has_no_fallback_mark() {
         !root(&spans)
             .attributes
             .contains_key(attr::KRUSTA_OUTPUT_FALLBACK)
+    );
+}
+
+#[tokio::test]
+async fn structuring_calls_are_chat_spans_of_the_run() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([text("x is one")]);
+    let structurer = ScriptedModel::new([text(r#"{"x": 1}"#)]);
+    let agent = traced(model, &recorder).build().unwrap();
+    let options = GenerateOptions::default()
+        .with_structuring_model(StructuringModel::from_arc(structurer as _));
+
+    let result = agent.generate_as::<Point>("Point?", options).await.unwrap();
+
+    let spans = recorder.single();
+    assert_eq!(
+        named(&spans, "chat scripted").len(),
+        2,
+        "agent and structuring calls"
+    );
+    let root = root(&spans);
+    assert_eq!(
+        attr_of(root, attr::GEN_AI_USAGE_INPUT_TOKENS),
+        &json!(result.output.usage().input_tokens)
     );
 }
