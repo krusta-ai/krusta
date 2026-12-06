@@ -1,0 +1,135 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
+    "SpanStatus": {
+      "description": "Outcome of a span.",
+      "oneOf": [
+        {
+          "description": "Not set (the default in OpenTelemetry).",
+          "properties": {
+            "type": {
+              "const": "unset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Succeeded.",
+          "properties": {
+            "type": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Failed.",
+          "properties": {
+            "message": {
+              "description": "Error description.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UnixNanos": {
+      "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/TraceSummary.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One trace in `GET /v1/traces`, newest first.",
+  "properties": {
+    "agent_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Agent that produced the trace, when known."
+    },
+    "end_time_unix_nano": {
+      "$ref": "#/$defs/UnixNanos",
+      "description": "End of the root span."
+    },
+    "name": {
+      "description": "Name of the root span.",
+      "type": "string"
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Run that produced the trace, when known."
+    },
+    "span_count": {
+      "description": "Number of spans in the trace.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "start_time_unix_nano": {
+      "$ref": "#/$defs/UnixNanos",
+      "description": "Start of the root span."
+    },
+    "status": {
+      "$ref": "#/$defs/SpanStatus",
+      "description": "Status of the root span."
+    },
+    "trace_id": {
+      "description": "32 lowercase hex characters.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "trace_id",
+    "name",
+    "start_time_unix_nano",
+    "end_time_unix_nano",
+    "status",
+    "span_count"
+  ],
+  "title": "TraceSummary",
+  "type": "object"
+}

@@ -1,0 +1,33 @@
+{
+  "$defs": {
+    "HealthStatus": {
+      "description": "Value of [`HealthResponse::status`]. A closed set with one member today, so clients can\nmatch on it.",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "The server is up and answering.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/HealthResponse.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of `GET /v1/health`.",
+  "properties": {
+    "status": {
+      "$ref": "#/$defs/HealthStatus",
+      "description": "Always `ok` when the server answers."
+    },
+    "wire_version": {
+      "description": "Wire contract version the server speaks, [`WIRE_VERSION`](crate::WIRE_VERSION).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "status",
+    "wire_version"
+  ],
+  "title": "HealthResponse",
+  "type": "object"
+}

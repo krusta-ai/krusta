@@ -9,6 +9,7 @@ review checks the code against it.
 | [0001](0001-architecture-and-contracts.md) | Architecture, crate layout and language-neutral contracts | Proposed |
 | [0002](0002-rust-api-style.md) | Rust API style | Proposed |
 | [0003](0003-connectors.md) | Connector traits | Proposed |
+| [0006](0006-http-server.md) | HTTP server v1 (`krusta-server`) | Proposed |
 
 Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as
 `Accepted`. Changing an accepted RFC needs a new PR that says what changed and why.

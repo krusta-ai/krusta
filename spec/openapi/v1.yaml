@@ -1,5 +1,6 @@
-# Krusta HTTP API v1. Status: DRAFT (phase 0). Implemented by `krusta-server` in phase 1.
-# Schemas are referenced from ../schemas, which are generated from the Rust types.
+# Krusta HTTP API v1. Implemented by `krusta-server` (RFC 0006).
+# Schemas are referenced from ../schemas, which are generated from the Rust types in
+# krusta-core (`cargo xtask schema`). Never inline a wire type here.
 openapi: 3.1.0
 info:
   title: Krusta API
@@ -26,12 +27,7 @@ paths:
           description: Server is up.
           content:
             application/json:
-              schema:
-                type: object
-                required: [status, wire_version]
-                properties:
-                  status: { const: ok }
-                  wire_version: { const: v1 }
+              schema: { $ref: "../schemas/HealthResponse.schema.json" }
   /v1/agents:
     get:
       operationId: listAgents
@@ -46,7 +42,7 @@ paths:
                 properties:
                   items:
                     type: array
-                    items: { $ref: "#/components/schemas/AgentInfo" }
+                    items: { $ref: "../schemas/AgentInfo.schema.json" }
         default: { $ref: "#/components/responses/Error" }
   /v1/agents/{agent_id}/runs:
     parameters:
@@ -55,19 +51,22 @@ paths:
       operationId: createRun
       description: >
         Starts a run. With `Accept: text/event-stream` the response is an SSE stream of
-        EventEnvelope objects (SSE `id` = `seq`); otherwise the call waits for the run to
-        finish and returns the run with the new messages.
+        EventEnvelope objects (SSE `id` = `seq`, SSE `event` = the envelope `type`);
+        otherwise the call waits until the run finishes or suspends and returns the run
+        with the new messages. The run keeps going if the client disconnects: reconnect
+        with GET /v1/runs/{run_id}/events and `Last-Event-ID`. The run id is also sent in
+        the `Krusta-Run-Id` response header.
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/CreateRunRequest" }
+            schema: { $ref: "../schemas/CreateRunRequest.schema.json" }
       responses:
         "200":
           description: Finished run, or a stream of its events.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/RunResult" }
+              schema: { $ref: "../schemas/RunResult.schema.json" }
             text/event-stream:
               schema: { $ref: "../schemas/EventEnvelope.schema.json" }
         default: { $ref: "#/components/responses/Error" }
@@ -88,7 +87,10 @@ paths:
       - { $ref: "#/components/parameters/RunId" }
       - name: Last-Event-ID
         in: header
-        description: Resume after this `seq`. Omit to receive the stream from the start.
+        description: >
+          Resume after this `seq`: the stream starts at `seq + 1`, with no gaps or
+          duplicates. Omit to receive the stream from the start. Events older than the
+          server's retention answer 409 conflict.
         schema: { type: integer, minimum: 0 }
     get:
       operationId: streamRunEvents
@@ -109,10 +111,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              properties:
-                payload: { description: Data for the suspended step. }
+            schema: { $ref: "../schemas/ResumeRunRequest.schema.json" }
       responses:
         "202":
           description: Resumed. Follow progress on /events.
@@ -188,6 +187,40 @@ paths:
                   items: { type: array, items: { $ref: "../schemas/Message.schema.json" } }
                   next_cursor: { type: string }
         default: { $ref: "#/components/responses/Error" }
+  /v1/traces:
+    get:
+      operationId: listTraces
+      parameters:
+        - { name: agent_id, in: query, schema: { $ref: "#/components/schemas/Id" } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Recent traces, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/TraceSummary.schema.json" } }
+                  next_cursor: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/traces/{trace_id}:
+    parameters:
+      - name: trace_id
+        in: path
+        required: true
+        schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+    get:
+      operationId: getTrace
+      responses:
+        "200":
+          description: Every span of the trace, ordered by start time.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/TraceDetail.schema.json" }
+        default: { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }
@@ -214,41 +247,3 @@ components:
       minLength: 1
       maxLength: 128
       pattern: "^[A-Za-z0-9_.:-]+$"
-    InputMessage:
-      description: >
-        A message sent by a client. The server assigns `id` and `created_at` and stores it
-        as a Message. Parts of type `unknown` are rejected with invalid_input.
-      type: object
-      required: [role, content]
-      properties:
-        role: { $ref: "../schemas/Role.schema.json" }
-        content:
-          type: array
-          items: { $ref: "../schemas/ContentPart.schema.json" }
-        metadata: { type: object }
-    # Request/response wrappers. They move to krusta-server (and to generated schemas)
-    # in phase 1.
-    AgentInfo:
-      type: object
-      required: [id, tools]
-      properties:
-        id: { $ref: "#/components/schemas/Id" }
-        description: { type: string }
-        tools: { type: array, items: { $ref: "../schemas/ToolSpec.schema.json" } }
-    CreateRunRequest:
-      type: object
-      required: [messages]
-      properties:
-        messages:
-          type: array
-          items: { $ref: "#/components/schemas/InputMessage" }
-        thread_id: { $ref: "#/components/schemas/Id" }
-        resource_id: { $ref: "#/components/schemas/Id" }
-    RunResult:
-      type: object
-      required: [run, messages]
-      properties:
-        run: { $ref: "../schemas/Run.schema.json" }
-        messages:
-          type: array
-          items: { $ref: "../schemas/Message.schema.json" }

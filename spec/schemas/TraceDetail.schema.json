@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "SpanKind": {
+      "description": "What a span represents. Maps to the `krusta.span.kind` attribute.",
+      "oneOf": [
+        {
+          "const": "agent",
+          "description": "A whole agent run (`invoke_agent` in GenAI conventions).",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "One call to a model (`chat` / `generate_content`).",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "One tool execution (`execute_tool`).",
+          "type": "string"
+        },
+        {
+          "const": "workflow",
+          "description": "A whole workflow run.",
+          "type": "string"
+        },
+        {
+          "const": "step",
+          "description": "One workflow step.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Anything else the application records, and kinds added by newer versions.",
+          "type": "string"
+        }
+      ]
+    },
+    "SpanRecord": {
+      "description": "A finished span.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": true,
+          "description": "Attributes. Keys follow OpenTelemetry conventions; see [`attr`].",
+          "type": "object"
+        },
+        "end_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "End, nanoseconds since the Unix epoch."
+        },
+        "kind": {
+          "$ref": "#/$defs/SpanKind",
+          "description": "What the span represents."
+        },
+        "name": {
+          "description": "Span name, for example `chat claude-sonnet-5-5`.",
+          "type": "string"
+        },
+        "parent_span_id": {
+          "description": "Parent span, absent for the root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "span_id": {
+          "description": "16 lowercase hex characters (8 bytes).",
+          "type": "string"
+        },
+        "start_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "Start, nanoseconds since the Unix epoch."
+        },
+        "status": {
+          "$ref": "#/$defs/SpanStatus",
+          "description": "Outcome."
+        },
+        "trace_id": {
+          "description": "32 lowercase hex characters (16 bytes), as in OpenTelemetry.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trace_id",
+        "span_id",
+        "name",
+        "kind",
+        "start_time_unix_nano",
+        "end_time_unix_nano",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SpanStatus": {
+      "description": "Outcome of a span.",
+      "oneOf": [
+        {
+          "description": "Not set (the default in OpenTelemetry).",
+          "properties": {
+            "type": {
+              "const": "unset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Succeeded.",
+          "properties": {
+            "type": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Failed.",
+          "properties": {
+            "message": {
+              "description": "Error description.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UnixNanos": {
+      "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/TraceDetail.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of `GET /v1/traces/{trace_id}`: every span of one trace, ordered by start time.",
+  "properties": {
+    "spans": {
+      "description": "The spans.",
+      "items": {
+        "$ref": "#/$defs/SpanRecord"
+      },
+      "type": "array"
+    },
+    "trace_id": {
+      "description": "32 lowercase hex characters.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "trace_id",
+    "spans"
+  ],
+  "title": "TraceDetail",
+  "type": "object"
+}

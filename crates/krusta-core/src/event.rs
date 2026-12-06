@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::error::ErrorBody;
 use crate::id::{RunId, ToolCallId, ToolName};
+use crate::message::Message;
 use crate::run::{RunStatus, Usage};
 
 /// Something that happened during a run.
@@ -50,6 +51,14 @@ pub enum RunEvent {
         /// Whether the tool failed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+    },
+    /// A message is complete: an assistant turn, or the results of its tool calls.
+    ///
+    /// Sent after the deltas and tool events that built it, so clients that only want
+    /// final messages can ignore everything else.
+    Message {
+        /// The complete message.
+        message: Message,
     },
     /// The run paused and waits to be resumed.
     Suspended {

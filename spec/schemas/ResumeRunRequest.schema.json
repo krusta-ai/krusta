@@ -1,0 +1,12 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/ResumeRunRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of `POST /v1/runs/{run_id}/resume`.",
+  "properties": {
+    "payload": {
+      "description": "Data for the suspended step, for example `{\"approved\": true}` for a tool approval."
+    }
+  },
+  "title": "ResumeRunRequest",
+  "type": "object"
+}
