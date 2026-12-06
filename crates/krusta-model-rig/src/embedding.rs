@@ -10,7 +10,7 @@
 //! | [`RigEmbedding::ollama`], [`RigEmbedding::ollama_from_env`] | `ollama` | optional `OLLAMA_API_BASE_URL`, `OLLAMA_API_KEY` |
 //!
 //! Every constructor takes `dimensions: Option<usize>`. `None` uses the model's
-//! published width, and fails with [`ErrorCode::InvalidInput`] for a model whose width
+//! published width, and fails with [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) for a model whose width
 //! is not known. Known widths:
 //!
 //! | Model | Width |
@@ -28,6 +28,10 @@
 //! model. Ollama never sends a width: for Ollama, `dimensions` only states what the
 //! model returns.
 //!
+//! Errors keep the codes of [`RigModel`](crate::RigModel). A reply with the wrong number of
+//! vectors, or a vector of the wrong width, is [`ErrorCode::Model`](krusta_core::ErrorCode::Model): the provider returned
+//! something unusable, and sending the same request again would not fix it.
+//!
 //! # Open question: vector order
 //!
 //! [`EmbeddingModel::embed`] promises one vector per input, in input order. The vectors
@@ -38,7 +42,7 @@
 //! until Rig exposes the index.
 
 use krusta_core::connector::{EmbeddingModel, ModelInfo};
-use krusta_core::{Error, ErrorCode, Result, async_trait};
+use krusta_core::{Error, Result, async_trait};
 use rig_core::DynModel;
 use rig_core::operation::Embedding;
 use rig_core::providers::gemini::GeminiConfig;
@@ -248,8 +252,8 @@ impl RigEmbedding {
         Ok(Self::new(model, info, dimensions))
     }
 
-    /// Embeds one provider-sized batch. The count and width are checked; the order is the
-    /// reply's array order (see the module's open question on `data[].index`).
+    /// Embeds one provider-sized batch. The count and width are checked (`model` when
+    /// wrong); the order is the reply's array order (see the module's open question on `data[].index`).
     async fn embed_batch(&self, batch: &[String]) -> Result<Vec<Vec<f32>>> {
         let response = self
             .model
@@ -257,15 +261,12 @@ impl RigEmbedding {
             .await
             .map_err(convert::from_provider_error)?;
         if response.embeddings.len() != batch.len() {
-            return Err(Error::new(
-                ErrorCode::Backend,
-                format!(
-                    "{} returned {} embeddings for {} inputs",
-                    self.info.provider,
-                    response.embeddings.len(),
-                    batch.len()
-                ),
-            ));
+            return Err(Error::model(format!(
+                "{} returned {} embeddings for {} inputs",
+                self.info.provider,
+                response.embeddings.len(),
+                batch.len()
+            )));
         }
         response
             .embeddings
@@ -279,15 +280,12 @@ impl RigEmbedding {
                     )]
                     Ok(embedding.vec.into_iter().map(|x| x as f32).collect())
                 } else {
-                    Err(Error::new(
-                        ErrorCode::Backend,
-                        format!(
-                            "{} returned a vector of {} dimensions, expected {}",
-                            self.info.provider,
-                            embedding.vec.len(),
-                            self.dimensions
-                        ),
-                    ))
+                    Err(Error::model(format!(
+                        "{} returned a vector of {} dimensions, expected {}",
+                        self.info.provider,
+                        embedding.vec.len(),
+                        self.dimensions
+                    )))
                 }
             })
             .collect()

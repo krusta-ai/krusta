@@ -105,7 +105,7 @@ async fn wrong_width_is_an_error() {
 
     let err = model.embed(&texts(&["first"])).await.unwrap_err();
 
-    assert_eq!(err.code(), ErrorCode::Backend);
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
     assert!(err.message().contains("expected 1536"), "{err}");
 }
 
@@ -121,7 +121,7 @@ async fn wrong_width_from_any_rig_model_is_an_error() {
         8,
     );
     let err = model.embed(&texts(&["a"])).await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Backend);
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
 }
 
 #[tokio::test]
