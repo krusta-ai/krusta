@@ -698,21 +698,28 @@ async fn teams_keep_their_runs_and_threads_apart() {
         app.get(&path).acting_as(&in_a).await.assert_successful();
         app.get(&path).acting_as(&in_b).await.assert_status(404);
     }
-    let runs = app.get("/teams/v1/runs").acting_as(&in_b).await.json();
-    assert_eq!(runs["items"].as_array().map(Vec::len), Some(0), "{runs}");
-    // Team b gets a thread of the same id; team a's keeps only its own messages.
-    let messages = async |member: &Member| {
-        let body = app
-            .get("/teams/v1/threads/thread-1/messages")
-            .acting_as(member)
-            .await
-            .json();
-        body["items"].as_array().map(Vec::len)
-    };
-    let before = messages(&in_a).await;
+    for (member, count) in [(&in_a, 1), (&in_b, 0)] {
+        let runs = app.get("/teams/v1/runs").acting_as(member).await.json();
+        assert_eq!(
+            runs["items"].as_array().map(Vec::len),
+            Some(count),
+            "{runs}"
+        );
+    }
+    // Team b gets a thread of the same id; deleting it leaves team a's.
     start_team_run(&app, &in_b).await;
-    assert_eq!(messages(&in_a).await, before);
-    assert_eq!(messages(&in_b).await, before);
+    app.delete("/teams/v1/threads/thread-1")
+        .acting_as(&in_b)
+        .await
+        .assert_successful();
+    app.get("/teams/v1/threads/thread-1")
+        .acting_as(&in_b)
+        .await
+        .assert_status(404);
+    app.get("/teams/v1/threads/thread-1")
+        .acting_as(&in_a)
+        .await
+        .assert_successful();
 }
 
 #[tokio::test]
