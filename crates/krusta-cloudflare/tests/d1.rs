@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -319,11 +320,11 @@ async fn http_errors_map_to_error_codes() {
 
 #[tokio::test]
 async fn stalled_requests_fail_with_timeout() {
-    // Accepts connections and reads requests, but never answers.
+    // Accepts connections and reads requests, but answers only after 30 s.
     let app = Router::new().route(
         "/client/v4/accounts/{account}/d1/database/{database}/query",
         post(|| async {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             StatusCode::OK
         }),
     );
@@ -333,16 +334,16 @@ async fn stalled_requests_fail_with_timeout() {
 
     let stalled = D1Store::new(
         client(addr, TOKEN)
-            .with_request_timeout(std::time::Duration::from_millis(200))
+            .with_request_timeout(Duration::from_millis(200))
             .unwrap(),
         "db",
     );
-    let err = tokio::time::timeout(std::time::Duration::from_secs(5), stalled.migrate())
+    let err = tokio::time::timeout(Duration::from_secs(5), stalled.migrate())
         .await
         .expect("the client's own timeout fires first")
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Timeout);
 
-    let zero = client(addr, TOKEN).with_request_timeout(std::time::Duration::ZERO);
+    let zero = client(addr, TOKEN).with_request_timeout(Duration::ZERO);
     assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
 }

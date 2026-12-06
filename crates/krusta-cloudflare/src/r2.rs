@@ -1,6 +1,7 @@
 //! [`R2BlobStore`]: files in a Cloudflare R2 bucket, over R2's S3-compatible API.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::connector::{Blob, BlobMeta, BlobStore};
@@ -202,6 +203,16 @@ impl R2BlobStore {
             bucket,
             region,
         )
+    }
+
+    /// Replaces the limit for a whole request, body transfer included (default
+    /// [`DEFAULT_REQUEST_TIMEOUT`]). Raise it for large objects on slow links. A request
+    /// past it fails with `timeout`. Clones made before the call keep the old limit.
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.http = http_client(timeout)?;
+        Ok(self)
     }
 
     fn build(

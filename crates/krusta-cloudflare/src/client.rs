@@ -79,16 +79,11 @@ impl CloudflareClient {
     }
 
     /// Replaces the limit for a whole request (default [`DEFAULT_REQUEST_TIMEOUT`]). A
-    /// request past it fails with `timeout`. Call it before cloning: it starts a new
-    /// connection pool.
+    /// request past it fails with `timeout`. Clones, and stores built from this client
+    /// before the call, keep the old limit and connection pool.
     ///
     /// Fails with `invalid_input` when `timeout` is zero.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() {
-            return Err(Error::invalid_input(
-                "Cloudflare request timeout must not be zero",
-            ));
-        }
         self.http = http_client(timeout)?;
         Ok(self)
     }
@@ -164,7 +159,13 @@ impl CloudflareClient {
 
 /// Builds the shared `reqwest` client (rustls, native root certificates), with
 /// [`DEFAULT_CONNECT_TIMEOUT`] and a limit of `timeout` for each request.
+/// Fails with `invalid_input` when `timeout` is zero.
 pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+    if timeout.is_zero() {
+        return Err(Error::invalid_input(
+            "Cloudflare request timeout must not be zero",
+        ));
+    }
     reqwest::Client::builder()
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
         .timeout(timeout)
@@ -243,7 +244,8 @@ pub(crate) fn status_error(status: StatusCode, message: &str) -> Error {
     Error::new(code, format!("Cloudflare HTTP {status}: {message}"))
 }
 
-/// Transport errors (DNS, TLS, connection reset, timeout) are `backend`, which is retryable.
+/// Transport errors (DNS, TLS, connection reset) are `backend`, which is retryable;
+/// timeouts are `timeout`.
 pub(crate) fn network_error(err: reqwest::Error) -> Error {
     if err.is_timeout() {
         Error::new(
