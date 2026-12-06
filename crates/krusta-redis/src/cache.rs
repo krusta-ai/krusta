@@ -26,6 +26,13 @@ pub struct RedisCache {
     prefix: String,
 }
 
+impl std::fmt::Debug for RedisCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisCache")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
 impl RedisCache {
     /// A cache on an existing connection.
     pub fn new(conn: ConnectionManager) -> Self {

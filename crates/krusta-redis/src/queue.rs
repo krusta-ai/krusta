@@ -136,6 +136,13 @@ pub struct RedisQueue {
     prefix: String,
 }
 
+impl std::fmt::Debug for RedisQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisQueue")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
 impl RedisQueue {
     /// A queue on an existing connection.
     pub fn new(conn: ConnectionManager) -> Self {

@@ -6,6 +6,7 @@
 //! against: a new backend should behave exactly like them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,12 @@ pub struct MemoryStore {
     state: Mutex<StoreState>,
 }
 
+// Hand-written so that formatting never takes the lock.
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryStore").finish_non_exhaustive()
+    }
+}
 impl MemoryStore {
     /// An empty store.
     pub fn new() -> Self {
@@ -204,6 +211,12 @@ pub struct MemoryCache {
     entries: Mutex<HashMap<String, CacheEntry>>,
 }
 
+// Hand-written so that formatting never takes the lock.
+impl fmt::Debug for MemoryCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryCache").finish_non_exhaustive()
+    }
+}
 impl MemoryCache {
     /// An empty cache.
     pub fn new() -> Self {
@@ -250,6 +263,12 @@ pub struct MemoryVectorStore {
     indexes: Mutex<HashMap<String, VectorIndex>>,
 }
 
+// Hand-written so that formatting never takes the lock.
+impl fmt::Debug for MemoryVectorStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryVectorStore").finish_non_exhaustive()
+    }
+}
 impl MemoryVectorStore {
     /// An empty vector store.
     pub fn new() -> Self {
@@ -390,6 +409,12 @@ pub struct MemoryBlobStore {
     blobs: Mutex<BTreeMap<String, Blob>>,
 }
 
+// Hand-written so that formatting never takes the lock.
+impl fmt::Debug for MemoryBlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryBlobStore").finish_non_exhaustive()
+    }
+}
 impl MemoryBlobStore {
     /// An empty blob store.
     pub fn new() -> Self {
@@ -450,6 +475,12 @@ pub struct MemoryQueue {
     leases: std::sync::atomic::AtomicU64,
 }
 
+// Hand-written so that formatting never takes the lock.
+impl fmt::Debug for MemoryQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryQueue").finish_non_exhaustive()
+    }
+}
 impl MemoryQueue {
     /// An empty queue.
     pub fn new() -> Self {
@@ -534,5 +565,32 @@ impl Queue for MemoryQueue {
         held.token = None;
         held.visible_at = visible_at;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_names_the_type_without_contents() {
+        assert_eq!(format!("{:?}", MemoryStore::new()), "MemoryStore { .. }");
+        assert_eq!(format!("{:?}", MemoryCache::new()), "MemoryCache { .. }");
+        assert_eq!(
+            format!("{:?}", MemoryVectorStore::new()),
+            "MemoryVectorStore { .. }"
+        );
+        assert_eq!(
+            format!("{:?}", MemoryBlobStore::new()),
+            "MemoryBlobStore { .. }"
+        );
+        assert_eq!(format!("{:?}", MemoryQueue::new()), "MemoryQueue { .. }");
+    }
+
+    #[test]
+    fn debug_does_not_wait_for_the_lock() {
+        let store = MemoryStore::new();
+        let _held = store.state.lock().expect("lock");
+        assert_eq!(format!("{store:?}"), "MemoryStore { .. }");
     }
 }
