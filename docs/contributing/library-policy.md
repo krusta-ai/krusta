@@ -50,8 +50,8 @@ Krusta follows [Semantic Versioning](https://semver.org/) as Cargo applies it:
   Pre-releases may break anything. Cargo picks a pre-release only when the version
   requirement names one, and such a requirement also accepts later pre-releases and
   releases up to 0.2.0: pin one with `=0.1.0-alpha.N` to avoid a breaking update. For the
-  same reason, a pre-release publishes the dependencies between workspace crates with an
-  exact `=` requirement.
+  same reason, in a pre-release, workspace crates depend on each other with an exact `=`
+  requirement.
 - **From 0.1.0 until 1.0** (`0.y.z`), a breaking change bumps `y` and anything else bumps
   `z`.
 - **From 1.0**, breaking changes wait for the next major version.
