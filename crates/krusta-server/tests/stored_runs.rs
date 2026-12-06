@@ -833,3 +833,104 @@ async fn wait_reports_a_failed_final_write() {
     let err = guard.wait().await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 }
+
+/// A queued run still `pending` (no worker took it yet) is cancelled from any process; the
+/// job then skips it.
+#[tokio::test]
+async fn a_pending_queued_run_is_cancelled_and_then_skipped() {
+    let (server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let cancelled = runs.cancel(&id, &caller()).await.unwrap();
+    assert_eq!(cancelled.status(), RunStatus::Cancelled);
+    assert_eq!(
+        server.state().store().get_queued_run(&id).await.unwrap(),
+        None
+    );
+    assert!(
+        runs.start_stored(as_runner(&agent), &id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a cancelled run started"
+    );
+    assert_eq!(agent.starts(), 0);
+}
+
+/// A queued run `running` on a worker (not live in this process) cannot be cancelled here:
+/// writing `cancelled` would race the worker's own writes.
+#[tokio::test]
+async fn a_queued_run_running_elsewhere_answers_conflict() {
+    let (server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    // Another process (a worker) started it.
+    let store = server.state().store();
+    let mut running = store.get_run(&id).await.unwrap().unwrap();
+    running.transition(RunStatus::Running).unwrap();
+    assert!(
+        store
+            .transition_run(&id, RunStatus::Pending, &running)
+            .await
+            .unwrap()
+    );
+
+    let err = runs.cancel(&id, &caller()).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    assert_eq!(
+        store.get_run(&id).await.unwrap().unwrap().status(),
+        RunStatus::Running
+    );
+    assert!(store.get_queued_run(&id).await.unwrap().is_some());
+}
+
+/// A queued run that suspended (and left the worker's table) is cancelled and its record
+/// deleted.
+#[tokio::test]
+async fn a_suspended_queued_run_is_cancelled_and_its_record_deleted() {
+    let (server, runs) = manager();
+    let agent = suspending_agent();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        guard.wait().await.unwrap().run.status(),
+        RunStatus::Suspended
+    );
+    let cancelled = runs.cancel(&id, &caller()).await.unwrap();
+    assert_eq!(cancelled.status(), RunStatus::Cancelled);
+    let store = server.state().store();
+    assert_eq!(
+        store.get_run(&id).await.unwrap().unwrap().status(),
+        RunStatus::Cancelled
+    );
+    assert_eq!(store.get_queued_run(&id).await.unwrap(), None);
+}
+
+/// Another caller cannot cancel (or learn about) a queued run.
+#[tokio::test]
+async fn a_queued_run_of_another_caller_is_not_found() {
+    let (_server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let err = runs
+        .cancel(&id, &RequestContext::for_user("bia"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+}
