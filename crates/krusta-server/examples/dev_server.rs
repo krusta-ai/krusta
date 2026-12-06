@@ -10,7 +10,10 @@
 //! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`.
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
 //!   line, `listening on http://<addr>`, to stdout once bound.
-#![allow(clippy::print_stdout)]
+#![expect(
+    clippy::print_stdout,
+    reason = "prints the bound address for the caller"
+)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

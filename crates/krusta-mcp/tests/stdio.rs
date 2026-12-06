@@ -4,11 +4,11 @@
 //! serves [`common::TestServer`] on stdin/stdout. It has no libtest harness (libtest would
 //! write to stdout), so `main` runs the checks one after the other.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::print_stdout,
-    clippy::panic
+    clippy::panic,
+    reason = "tests fail loudly on errors; prints libtest-style result lines"
 )]
 
 mod common;

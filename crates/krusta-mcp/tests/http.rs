@@ -1,6 +1,6 @@
 //! Streamable HTTP transport against an in-process rmcp server on 127.0.0.1.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod common;
 

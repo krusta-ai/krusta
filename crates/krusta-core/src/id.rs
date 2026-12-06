@@ -243,7 +243,6 @@ impl ToolName {
     ///
     /// Panics if `name` is invalid. In a `const` item this panic becomes a compile error,
     /// which is the intended use.
-    #[allow(clippy::panic)]
     pub const fn from_static(name: &'static str) -> Self {
         assert!(
             is_valid_tool_name(name),

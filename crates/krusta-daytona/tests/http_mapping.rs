@@ -1,7 +1,7 @@
 //! Request/response mapping against a fake Daytona API (`wiremock`).
 
 // Test helpers outside `#[test]` functions panic on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::collections::BTreeMap;
 use std::time::Duration;

@@ -65,14 +65,14 @@ const MAX_TOOL_NAME_LEN: usize = 64;
 /// # What it generates
 ///
 /// The function is kept as written (you can still call it directly), with
-/// `#[allow(clippy::unused_async)]` added because `#[tool]` requires `async` even when the
+/// `#[allow(clippy::unused_async, reason = ..)]` added because `#[tool]` requires `async` even when the
 /// body awaits nothing. Next to it the macro
 /// adds a unit struct named after the function in `UpperCamelCase`, with the same
 /// visibility, and a `TypedTool` impl that calls the function. The example above expands to:
 ///
 /// ```ignore
 /// /// Current temperature in a city.
-/// #[allow(clippy::unused_async)]
+/// #[allow(clippy::unused_async, reason = "`#[tool]` requires `async`")]
 /// async fn get_weather(_ctx: &ToolContext, input: WeatherInput) -> Result<WeatherOutput> {
 ///     /* unchanged */
 /// }
@@ -233,8 +233,7 @@ fn expand(options: Options, function: &ItemFn) -> syn::Result<TokenStream2> {
     let span = sig.ident.span();
 
     Ok(quote_spanned! {span=>
-        // `async` is required by `#[tool]`, even when the body has nothing to await.
-        #[allow(clippy::unused_async)]
+        #[allow(clippy::unused_async, reason = "`#[tool]` requires `async`")]
         #function
 
         #[doc = #description]

@@ -193,7 +193,7 @@ pub struct Run {
 /// Convert with `Run::try_from(record)`, which checks the same invariants as
 /// deserialization.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[allow(missing_docs)]
+#[expect(missing_docs, reason = "the fields mirror `Run`, documented there")]
 pub struct RunRecord {
     pub id: RunId,
     pub target: RunTarget,

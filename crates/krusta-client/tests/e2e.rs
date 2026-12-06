@@ -1,5 +1,5 @@
 //! End-to-end tests of the client against a real `krusta_server::Server` on a local port.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
