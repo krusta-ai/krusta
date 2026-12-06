@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::{RunId, TenantId, WorkerId};
+use crate::id::{LeaseName, RunId, TenantId, WorkerId};
 use crate::time::Timestamp;
 
 /// How long a claim lasts unless renewed: whole milliseconds, from [`ClaimTtl::MIN`] to
@@ -254,6 +254,47 @@ pub enum ClaimOutcome {
     Finished,
 }
 
+/// A named lease held by one worker at a time, such as the leadership of the recovery loop
+/// (RFC 0012). Not tied to a tenant or a run: it coordinates the workers that share a
+/// store.
+///
+/// A store-only record, not a wire type of the HTTP API.
+///
+/// ```
+/// use krusta_core::claim::NamedLease;
+/// use krusta_core::id::{LeaseName, WorkerId};
+/// use krusta_core::time::Timestamp;
+///
+/// let lease = NamedLease::new(
+///     LeaseName::try_from("run_recovery")?,
+///     WorkerId::generate(),
+///     Timestamp(1_700_000_015_000),
+/// );
+/// assert_eq!(lease.name.as_str(), "run_recovery");
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct NamedLease {
+    /// The lease.
+    pub name: LeaseName,
+    /// The worker that holds it.
+    pub owner: WorkerId,
+    /// When it lapses unless held again, by the store's clock.
+    pub expires_at: Timestamp,
+}
+
+impl NamedLease {
+    /// A lease with every field given. Stores build it from what they wrote.
+    pub fn new(name: LeaseName, owner: WorkerId, expires_at: Timestamp) -> Self {
+        Self {
+            name,
+            owner,
+            expires_at,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +303,8 @@ mod tests {
     const _: () = assert_send_sync::<Fence>();
     const _: () = assert_send_sync::<RunClaim>();
     const _: () = assert_send_sync::<ClaimOutcome>();
+    const _: () = assert_send_sync::<NamedLease>();
+    const _: () = assert_send_sync::<ClaimTtl>();
 
     #[test]
     fn claim_ttls_are_whole_milliseconds_within_bounds() {
