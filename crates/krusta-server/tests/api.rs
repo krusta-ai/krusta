@@ -814,11 +814,11 @@ async fn custom_routes_reach_agents_and_require_auth() {
             .start(
                 agent,
                 serde_json::from_value(run_body("from custom route")).unwrap(),
-                caller,
+                caller.clone(),
             )
             .await
             .unwrap();
-        let result = state.runs().wait(&id).await.unwrap();
+        let result = state.runs().wait(&id, &caller).await.unwrap();
         result.messages[0].text()
     }
     let server = Server::builder()
@@ -979,7 +979,11 @@ async fn cancel_after_suspend_with_a_slow_store_is_consistent() {
         )
         .await
         .unwrap();
-    let suspended = state.runs().wait(&id).await.unwrap();
+    let suspended = state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(suspended.run.status(), RunStatus::Suspended);
     let run = state
         .runs()
@@ -1016,7 +1020,11 @@ async fn concurrent_resumes_call_the_agent_once() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let ok = json!({"approved": true});
     let (a, b) = tokio::join!(
         state
@@ -1028,7 +1036,11 @@ async fn concurrent_resumes_call_the_agent_once() {
     assert!(a.is_ok() != b.is_ok(), "exactly one resume wins");
     let err = a.err().or(b.err()).unwrap();
     assert_eq!(err.code(), ErrorCode::Conflict);
-    let done = state.runs().wait(&id).await.unwrap();
+    let done = state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(done.run.status(), RunStatus::Completed);
 }
 
@@ -1046,7 +1058,11 @@ async fn cancel_during_resume_wins_and_does_not_hang() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let resume = state
         .runs()
         .resume(&id, json!({"approved": true}), RequestContext::default());
@@ -1096,7 +1112,11 @@ async fn a_dropped_resume_does_not_wedge_the_run() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let dropped = tokio::time::timeout(
         Duration::from_millis(10),
         state
@@ -1107,7 +1127,11 @@ async fn a_dropped_resume_does_not_wedge_the_run() {
     assert!(dropped.is_err(), "the resume was dropped mid-way");
     let done = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let result = state.runs().wait(&id).await.unwrap();
+            let result = state
+                .runs()
+                .wait(&id, &RequestContext::default())
+                .await
+                .unwrap();
             if result.run.status().is_terminal() {
                 return result;
             }
@@ -1136,7 +1160,11 @@ async fn a_panicking_resume_without_a_caller_fails_the_run() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let dropped = tokio::time::timeout(
         Duration::from_millis(10),
         state
@@ -1178,7 +1206,11 @@ async fn cancel_does_not_wait_for_a_hanging_resume() {
         )
         .await
         .unwrap();
-    state.runs().wait(&id).await.unwrap();
+    state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     let resume = state
         .runs()
         .resume(&id, json!({"approved": true}), RequestContext::default());
@@ -1234,7 +1266,11 @@ async fn usage_events_are_summed_and_kept_on_cancel() {
         )
         .await
         .unwrap();
-    let result = state.runs().wait(&id).await.unwrap();
+    let result = state
+        .runs()
+        .wait(&id, &RequestContext::default())
+        .await
+        .unwrap();
     assert_eq!(result.run.usage, call + call);
 
     let agent = state

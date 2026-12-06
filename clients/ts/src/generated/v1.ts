@@ -62,7 +62,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Runs this server keeps in memory (running, suspended, and recently finished), newest first, that the caller started (other callers' runs are not listed). Suspended runs carry the reason and payload they wait on, so a client can show pending approvals. `next_cursor` names the last run listed, so runs that start or change between two pages do not shift the next page. */
+        /** @description Runs this server keeps in memory (running, suspended, and recently finished), newest first, that the caller started (other callers' runs are not listed). Suspended runs carry the reason and payload they wait on, so a client can show pending approvals; while a resume or cancel is in progress a run has no `suspension` and is left out of `status=suspended`. `next_cursor` names the last run listed, so runs that start or change between two pages do not shift the next page. */
         get: operations["listRuns"];
         put?: never;
         post?: never;

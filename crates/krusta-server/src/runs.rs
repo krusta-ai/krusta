@@ -687,10 +687,12 @@ impl RunManager {
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages
-    /// produced so far.
-    pub async fn wait(&self, run_id: &RunId) -> Result<RunResult> {
-        let Some(entry) = self.entry(run_id) else {
-            return Err(self.missing(run_id).await);
+    /// produced so far. A live run started by another caller is `not_found`.
+    pub async fn wait(&self, run_id: &RunId, caller: &RequestContext) -> Result<RunResult> {
+        let entry = match self.entry_for(run_id, caller) {
+            Lookup::Live(entry) => entry,
+            Lookup::Hidden => return Err(Error::not_found("run", run_id)),
+            Lookup::NotLive => return Err(self.missing(run_id).await),
         };
         let mut version = entry.version.subscribe();
         loop {

@@ -150,7 +150,7 @@ async fn create_run(
     } else {
         state
             .runs()
-            .wait(&run_id)
+            .wait(&run_id, &context)
             .await
             .map(|result| Json(result).into_response())
     };
