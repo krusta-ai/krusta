@@ -934,3 +934,112 @@ async fn a_queued_run_of_another_caller_is_not_found() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
 }
+
+/// A store where a queue worker finishes the run (and deletes its record) right when the
+/// web process looks for the record during a cancel.
+struct FinishingStore {
+    inner: MemoryStore,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ThreadStore for FinishingStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        self.inner.create_thread(thread).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        self.inner.list_threads(resource, page).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(id).await
+    }
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        self.inner.append_messages(thread, messages).await
+    }
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        self.inner.list_messages(thread, page).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RunStore for FinishingStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        self.inner.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(id).await
+    }
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(checkpoint).await
+    }
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(run).await
+    }
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        self.inner.transition_run(id, from, to).await
+    }
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        self.inner.put_queued_run(id, queued).await
+    }
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // The worker runs the whole run now and deletes the record.
+            let mut run = self.inner.get_run(id).await?.expect("the run is stored");
+            run.transition(RunStatus::Running)?;
+            run.transition(RunStatus::Completed)?;
+            self.inner.put_run(&run).await?;
+            self.inner.delete_queued_run(id).await?;
+        }
+        self.inner.get_queued_run(id).await
+    }
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        self.inner.delete_queued_run(id).await
+    }
+}
+
+/// A cancel that read a queued run as `pending` while a worker finished it never
+/// overwrites the finished run.
+#[tokio::test]
+async fn a_cancel_never_overwrites_a_run_that_finished_meanwhile() {
+    let store = Arc::new(FinishingStore {
+        inner: MemoryStore::new(),
+        finished: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (server, runs) = manager_on(Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>);
+    // Stored through the inner store, so the hook fires only in the cancel.
+    let run = {
+        let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
+        run.owner = krusta_core::owner::Owner::of(&caller());
+        run
+    };
+    store.inner.put_run(&run).await.unwrap();
+    store
+        .inner
+        .put_queued_run(&run.id, &QueuedRun::new(request(), caller()))
+        .await
+        .unwrap();
+
+    let err = runs.cancel(&run.id, &caller()).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict);
+    assert_eq!(
+        server
+            .state()
+            .store()
+            .get_run(&run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        RunStatus::Completed
+    );
+}

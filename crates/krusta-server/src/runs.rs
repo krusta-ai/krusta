@@ -284,6 +284,12 @@ impl EntryState {
     }
 }
 
+fn changed_during_cancel(run_id: &RunId) -> Error {
+    Error::conflict(format!(
+        "run `{run_id}` changed while it was being cancelled"
+    ))
+}
+
 fn log_store_error(run_id: &RunId, err: &Error, what: &str) {
     tracing::error!(run_id = %run_id, error = %err, "{what}");
 }
@@ -575,6 +581,15 @@ impl RunManager {
             return Ok(None);
         }
         let Some(queued) = self.store.get_queued_run(&run_id).await? else {
+            // Cancelled (which deletes the record) since the run was read: skip it.
+            let still_pending = self
+                .store
+                .get_run(&run_id)
+                .await?
+                .is_some_and(|run| run.status() == RunStatus::Pending);
+            if !still_pending {
+                return Ok(None);
+            }
             return Err(Error::not_found("queued run", &run_id));
         };
         let for_agent = match &run.target {
@@ -910,7 +925,9 @@ impl RunManager {
     /// so a queue worker starting it at the same moment never loses its `running` state:
     /// `pending` and `suspended` runs are cancelled and their record deleted; a `running`
     /// one answers `conflict`, because a worker owns it. A run without the record is one
-    /// left over by a previous process and is cancelled whatever its status.
+    /// left over by a previous process and is cancelled from any non-terminal status, with
+    /// a conditional write too where the store has one. A run whose status changes during
+    /// the cancel answers `conflict`.
     async fn cancel_stored(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
         let Some(run) = self.stored_run(run_id, caller).await? else {
             return Err(Error::not_found("run", run_id));
@@ -926,7 +943,19 @@ impl RunManager {
         let mut cancelled = run;
         if !self.is_queued(run_id).await? {
             cancelled.transition(RunStatus::Cancelled)?;
-            self.store.put_run(&cancelled).await?;
+            // Conditional where the store can: a queued run may have finished (and lost
+            // its record) since it was read, and must not be overwritten.
+            let written = match self.store.transition_run(run_id, from, &cancelled).await {
+                Ok(written) => written,
+                Err(err) if err.code() == ErrorCode::Unsupported => {
+                    self.store.put_run(&cancelled).await?;
+                    true
+                }
+                Err(err) => return Err(err),
+            };
+            if !written {
+                return Err(changed_during_cancel(run_id));
+            }
             return Ok(cancelled);
         }
         if from == RunStatus::Running {
@@ -937,9 +966,7 @@ impl RunManager {
         cancelled.transition(RunStatus::Cancelled)?;
         if !self.store.transition_run(run_id, from, &cancelled).await? {
             // A worker started (or another request cancelled) it meanwhile.
-            return Err(Error::conflict(format!(
-                "run `{run_id}` changed while it was being cancelled"
-            )));
+            return Err(changed_during_cancel(run_id));
         }
         self.delete_queued_run(run_id).await;
         Ok(cancelled)
