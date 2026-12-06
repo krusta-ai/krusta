@@ -310,6 +310,9 @@ pub mod attr {
     pub const KRUSTA_RUN_ID: &str = "krusta.run.id";
     /// Krusta span kind, see [`SpanKind`](super::SpanKind).
     pub const KRUSTA_SPAN_KIND: &str = "krusta.span.kind";
+    /// `true` on a structured-output run that completed with its configured fallback value
+    /// instead of the model's answer.
+    pub const KRUSTA_OUTPUT_FALLBACK: &str = "krusta.output.fallback";
 }
 
 /// Probability of keeping a trace, from 0 (none) to 1 (all). Built with `TryFrom<f64>`.

@@ -60,6 +60,8 @@ impl McpTool {
             output_schema: remote
                 .output_schema
                 .map(|schema| Value::Object((*schema).clone())),
+            // An agent asks for approval with `AgentBuilder::require_approval`.
+            requires_approval: false,
         };
         Ok(Self {
             shared,

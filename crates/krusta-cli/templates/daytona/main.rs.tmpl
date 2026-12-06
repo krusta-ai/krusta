@@ -12,7 +12,7 @@ use krusta::daytona::DaytonaProvider;
 use krusta::models::providers;
 use krusta::prelude::*;
 use krusta::sandbox::{Lifecycle, Workspace};
-use krusta::server::{Server, ServerBuilder, SimpleAuth};
+use krusta::server::{MemoryTraces, Server, ServerBuilder, SimpleAuth};
 
 fn main() -> ExitCode {
     match start() {
@@ -59,13 +59,17 @@ fn load() -> krusta::Result<Project> {
 async fn run(project: Project) -> krusta::Result<()> {
     // First in `run`, so a misconfigured production app stops before it connects or serves.
     let mut server = secure(Server::builder())?;
+    let traces = dev_traces();
+    if let Some(traces) = &traces {
+        server = server.traces(traces.clone());
+    }
 
     let workspace = Workspace::builder(Arc::new(DaytonaProvider::from_env()?))
         .lifecycle(Lifecycle::PerThread)
         .build()?;
 
     for (agent, instructions) in project.agents {
-        let agent = build_agent(&agent, instructions, workspace.tools())?;
+        let agent = build_agent(&agent, instructions, workspace.tools(), traces.clone())?;
         server = server.agent(Arc::new(agent));
     }
     let served = server.build()?.serve_from_env().await;
@@ -81,6 +85,7 @@ fn build_agent(
     config: &AgentConfig,
     instructions: String,
     tools: Vec<Arc<dyn Tool>>,
+    traces: Option<Arc<MemoryTraces>>,
 ) -> krusta::Result<Agent> {
     let model = config.model.as_ref().ok_or_else(|| {
         Error::invalid_input(format!("agent {} has no model in krusta.json", config.id))
@@ -88,6 +93,9 @@ fn build_agent(
     let mut agent = Agent::builder(config.id.clone());
     if let Some(description) = &config.description {
         agent = agent.description(description);
+    }
+    if let Some(traces) = traces {
+        agent = agent.traces(traces);
     }
     agent
         .model(providers::from_env(model)?)
@@ -113,4 +121,14 @@ fn secure(server: ServerBuilder) -> krusta::Result<ServerBuilder> {
         RunMode::Dev => server.merge(krusta::studio::router()),
         RunMode::Production => server,
     })
+}
+
+/// `krusta dev` keeps the latest 1000 traces in memory, so Studio lists every run and
+/// its spans. They are gone when the app restarts. Elsewhere no traces are kept: send
+/// them to your own exporter with `Agent::builder(..).traces(..)`.
+fn dev_traces() -> Option<Arc<MemoryTraces>> {
+    match RunMode::from_env() {
+        RunMode::Dev => Some(Arc::new(MemoryTraces::new(1000))),
+        RunMode::Production => None,
+    }
 }

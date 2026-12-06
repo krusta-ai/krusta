@@ -48,7 +48,7 @@ jobs:
           - name: msrv
             title: "Canary: MSRV check fails with the latest dependency versions"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: matrix.name == 'latest-deps'
@@ -60,7 +60,7 @@ jobs:
         with:
           toolchain: beta
       - if: matrix.name == 'msrv'
-        uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89
         with:
           toolchain: "1.89"
       - if: matrix.name == 'msrv'
@@ -116,7 +116,7 @@ jobs:
           if [[ $rc -eq 0 ]]; then echo ok > result/status; else echo found > result/status; fi
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canary-${{ matrix.name }}
           path: result/
@@ -141,11 +141,11 @@ jobs:
           - name: msrv
             title: "Canary: MSRV check fails with the latest dependency versions"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: canary-${{ matrix.name }}
           path: result

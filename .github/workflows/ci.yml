@@ -21,7 +21,7 @@ jobs:
     name: cargo xtask quality
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history and tags: the `semver` check compares against the latest vX.Y.Z tag.
           fetch-depth: 0
@@ -35,7 +35,7 @@ jobs:
           tool: cargo-deny,cargo-machete,cargo-hack,cargo-semver-checks,cargo-dylint,dylint-link
       # Node + pnpm for the Studio UI (`studio-deps`, `studio` and `openapi` checks). The pnpm version
       # comes from `packageManager` in the root package.json, through corepack.
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - run: corepack enable
@@ -45,7 +45,7 @@ jobs:
           cargo xtask quality --json --strict | tee quality.json
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quality-report
           path: quality.json
@@ -59,7 +59,7 @@ jobs:
       run:
         working-directory: lints
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: lints
@@ -81,7 +81,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history: hotspots count the commits that touched each file.
           fetch-depth: 0
@@ -100,7 +100,7 @@ jobs:
           cargo xtask metrics --json | tee target/metrics/metrics.json
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: metrics-report
           path: |
@@ -112,8 +112,8 @@ jobs:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89
         with:
           toolchain: "1.89"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -121,14 +121,14 @@ jobs:
       # krusta-model-rig (and the `rig` feature of `krusta`) need Rust 1.97.1 because of
       # rig-core, and krusta-laravel (the `laravel` feature) needs 1.99 because of
       # laravel-rust; the quality job on stable covers them. Everything else keeps 1.89.
-      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-sqlite -p krusta-memory -p krusta-sandbox -p krusta-cloudflare -p krusta-daytona -p krusta-studio -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/sqlite,krusta/sandbox,krusta/cloudflare,krusta/daytona,krusta/studio
+      - run: cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-sqlite -p krusta-memory -p krusta-sandbox -p krusta-tools -p krusta-cloudflare -p krusta-daytona -p krusta-studio -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/sqlite,krusta/sandbox,krusta/tools,krusta/cloudflare,krusta/daytona,krusta/studio
 
   templates:
     name: krusta new templates
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -180,7 +180,7 @@ jobs:
       KRUSTA_TEST_MARIADB_URL: mariadb://root:krusta@127.0.0.1:3307/krusta
       KRUSTA_TEST_DOCKER: "1"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -195,12 +195,12 @@ jobs:
       run:
         working-directory: clients/ts
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -221,12 +221,12 @@ jobs:
       run:
         working-directory: clients/chat
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -255,7 +255,7 @@ jobs:
       # the cache below keeps the build.
       CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/templates/laravel/target
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # laravel-rust needs Rust 1.99 or later.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -264,7 +264,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: templates/laravel -> target
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -287,7 +287,7 @@ jobs:
       - run: cargo test
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: laravel-starter-playwright-report

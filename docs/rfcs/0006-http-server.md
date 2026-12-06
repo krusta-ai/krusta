@@ -50,12 +50,20 @@ pub trait AgentRunner: Send + Sync {
 
 #[non_exhaustive]
 pub struct RequestContext { pub user_id: Option<String>, pub tenant_id: Option<String>,
-                            pub values: Map<String, Value> }
+                            pub values: Map<String, Value>,
+                            /// Typed values (one per type, shared in an `Arc`); not
+                            /// serialized, so a queued run read back from a store has none.
+                            #[serde(skip)] pub extensions: Extensions }
 #[non_exhaustive]
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
                       pub context: RequestContext }
 ```
+
+`Extensions` (#349) is `Debug + Clone + Default` and holds at most one value per type, in an
+`Arc`. Two maps are equal when they hold the same types with the same shared values (clones
+are equal). `RequestContext` is not a wire type, so the HTTP API, `spec/schemas/` and the
+wire format do not change.
 
 `RunEvent` gains an additive variant, `Message { message: Message }`, sent once per
 completed assistant or tool-results message. The non-streaming response (`RunResult`) is
@@ -204,7 +212,8 @@ A queue worker starts runs that a web process stored earlier:
 ```rust
 impl RunManager {
     /// Validates like `start`, stores the queued-run record (`QueuedRun`: the request and
-    /// the caller's full `RequestContext`), resolves or creates the thread (owner checks
+    /// the caller's `RequestContext` without its typed `extensions`, which are not
+    /// serialized: the worker rebuilds any it needs), resolves or creates the thread (owner checks
     /// included) and stores a `pending` run owned by the caller. Nothing runs.
     pub async fn store_pending(&self, agent: &Arc<dyn AgentRunner>, request: CreateRunRequest,
         caller: RequestContext) -> Result<RunId>;

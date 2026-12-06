@@ -33,6 +33,11 @@ pub struct ToolSpec {
     /// JSON Schema of the output, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+    /// Whether a person must approve each call before it runs. The agent then suspends
+    /// the run with a [`ToolApprovalRequest`] and continues when it is resumed with a
+    /// [`ToolApprovalResponse`]. Model providers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_approval: bool,
 }
 
 /// Information about the call, passed to every tool.
@@ -124,6 +129,10 @@ pub trait TypedTool: Send + Sync {
     /// When and how to use the tool.
     const DESCRIPTION: &'static str;
 
+    /// Whether a person must approve each call (see [`ToolSpec::requires_approval`]).
+    /// Default `false`.
+    const REQUIRES_APPROVAL: bool = false;
+
     /// Runs the tool.
     async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
 }
@@ -136,6 +145,7 @@ impl<T: TypedTool> Tool for T {
             description: T::DESCRIPTION.to_owned(),
             input_schema: schemars::schema_for!(T::Input).to_value(),
             output_schema: Some(schemars::schema_for!(T::Output).to_value()),
+            requires_approval: T::REQUIRES_APPROVAL,
         }
     }
 
@@ -149,6 +159,102 @@ impl<T: TypedTool> Tool for T {
             Error::tool(format!("`{}` returned unserializable output", T::NAME)).with_source(err)
         })
     }
+}
+
+/// The `reason` of a [`RunEvent::Suspended`](crate::event::RunEvent::Suspended) event
+/// whose payload is a [`ToolApprovalRequest`].
+pub const TOOL_APPROVAL_REASON: &str = "tool_approval";
+
+/// The payload of a run suspended because tool calls wait for a person's approval.
+///
+/// Sent as the `payload` of the `suspended` event (reason [`TOOL_APPROVAL_REASON`]) and of
+/// the run's [`Suspension`](crate::api::Suspension). The run continues when it is resumed
+/// with a [`ToolApprovalResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolApprovalRequest {
+    /// The calls that wait for a decision, in call order. Other calls of the same step
+    /// (tools that need no approval) run together with them after the resume.
+    pub calls: Vec<PendingToolCall>,
+}
+
+/// A tool call that waits for approval: exactly what will run if it is approved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingToolCall {
+    /// Id of the call.
+    pub call_id: ToolCallId,
+    /// Tool the model wants to call.
+    pub name: ToolName,
+    /// Arguments the model sent.
+    pub arguments: Value,
+}
+
+/// The resume payload that approves or declines the calls of a [`ToolApprovalRequest`].
+///
+/// `approved` (and `reason`) apply to every pending call not listed in `calls`; an entry
+/// of `calls` decides one call. A declined call does not run: the model receives an error
+/// result with the reason instead and can answer without it.
+///
+/// ```
+/// use krusta_core::tool::ToolApprovalResponse;
+/// use serde_json::json;
+///
+/// // Approve every pending call.
+/// let all: ToolApprovalResponse = serde_json::from_value(json!({"approved": true}))?;
+/// assert!(all.approved);
+///
+/// // Decline everything except one call.
+/// let one: ToolApprovalResponse = serde_json::from_value(json!({
+///     "approved": false,
+///     "reason": "too expensive",
+///     "calls": [{"call_id": "call_1", "approved": true}],
+/// }))?;
+/// assert_eq!(one.calls.len(), 1);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolApprovalResponse {
+    /// Decision for every pending call not listed in `calls`.
+    pub approved: bool,
+    /// Why the calls were declined, shown to the model. Ignored when approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Decisions for single calls. Each `call_id` must be a pending call and appear once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<ToolCallApproval>,
+}
+
+impl ToolApprovalResponse {
+    /// Approves every pending call.
+    #[must_use]
+    pub fn approve_all() -> Self {
+        Self {
+            approved: true,
+            reason: None,
+            calls: Vec::new(),
+        }
+    }
+
+    /// Declines every pending call, with an optional reason for the model.
+    #[must_use]
+    pub fn decline_all(reason: Option<String>) -> Self {
+        Self {
+            approved: false,
+            reason,
+            calls: Vec::new(),
+        }
+    }
+}
+
+/// The decision for one pending call, inside a [`ToolApprovalResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCallApproval {
+    /// The pending call.
+    pub call_id: ToolCallId,
+    /// Whether it may run.
+    pub approved: bool,
+    /// Why it was declined, shown to the model. Ignored when approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

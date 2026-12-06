@@ -115,9 +115,20 @@ pub struct GenerateOptions {
     pub settings: Option<ModelSettings>,
     pub model: Option<Arc<dyn ModelProvider>>,
     pub structured_retries: u32,                  // default 1
+    pub on_invalid_output: OnInvalidOutput,       // default Strict
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
-// with_model, with_model_arc, with_structured_retries (all #[must_use])
+// with_model, with_model_arc, with_structured_retries, with_on_invalid_output
+// (all #[must_use])
+
+/// What generate_as does once the retries are spent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OnInvalidOutput {
+    #[default]
+    Strict,                 // fail with ErrorCode::Model
+    Fallback(Value),        // complete the run with this value (deserialized into T up front)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -151,7 +162,15 @@ impl AgentOutput { pub fn usage(&self) -> Usage; }
 
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub struct Structured<T> { pub value: T, pub output: AgentOutput }
+pub struct Structured<T> {
+    pub value: T,                         // parsed, or the fallback when `invalid` is Some
+    pub output: AgentOutput,
+    pub invalid: Option<InvalidAnswer>,   // why the model's last answer was not used
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InvalidAnswer { pub message: String, pub line: usize, pub column: usize }
 
 /// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time),
 /// and a `FusedStream`: once it returned `None` it keeps returning `None`.
@@ -216,15 +235,79 @@ Every tool call passes through one private method before it runs:
 ```rust
 enum CallDecision {
     Allow(Arc<dyn Tool>),
-    Reject(Error),        // today: unknown tool
+    Reject(Error),                 // unknown tool, declined call
+    NeedsApproval(Arc<dyn Tool>),  // spec.requires_approval
 }
 fn check_call(&self, call: &Call) -> CallDecision;
 ```
 
-Tool approval (#19) adds `NeedsApproval`, which ends the stream with
-`RunEvent::Suspended` and continues through `AgentRunner::resume`; Dark Factory policies
-(RFC 0010, `ToolRisk`, protected actions) add `Deny`, which is fed back like `Reject`.
-Both change only this method and the code that acts on its result.
+Dark Factory policies (RFC 0010, `ToolRisk`, protected actions) will add `Deny`, which is
+fed back like `Reject`, changing only this method and the code that acts on its result.
+
+#### Tool approval (#19)
+
+A tool needs approval when its `ToolSpec::requires_approval` is set: by the tool
+(`TypedTool::REQUIRES_APPROVAL`, default `false`) or by the agent
+(`AgentBuilder::require_approval(name)`, for tools it does not own such as MCP tools;
+`build` fails with `invalid_input` for a name that is invalid or names no tool). The field is
+on the wire (`GET /v1/agents`), so clients can show which tools ask for approval.
+
+```rust
+// krusta_core::tool (wire types)
+pub const TOOL_APPROVAL_REASON: &str = "tool_approval";
+pub struct ToolApprovalRequest { pub calls: Vec<PendingToolCall> }
+pub struct PendingToolCall { pub call_id: ToolCallId, pub name: ToolName, pub arguments: Value }
+pub struct ToolApprovalResponse {
+    pub approved: bool,                 // for every call not listed in `calls`
+    pub reason: Option<String>,         // shown to the model when declined
+    pub calls: Vec<ToolCallApproval>,   // per-call decisions
+}
+pub struct ToolCallApproval { pub call_id: ToolCallId, pub approved: bool, pub reason: Option<String> }
+
+// krusta_agent
+pub enum StopReason { Finished, MaxSteps, Suspended }
+pub struct AgentOutput { /* ... */ pub approval: Option<ToolApprovalRequest> }
+impl Agent {
+    pub async fn resume(&self, run_id: &RunId, response: ToolApprovalResponse) -> Result<AgentOutput>;
+    pub fn resume_stream(&self, run_id: &RunId, response: ToolApprovalResponse) -> Result<AgentStream>;
+    pub fn pending_approval(&self, run_id: &RunId) -> Option<ToolApprovalRequest>;
+}
+impl AgentBuilder {
+    pub fn require_approval(self, name: impl TryInto<ToolName>) -> Self;
+    pub fn max_suspended_runs(self, max: NonZeroUsize) -> Self;   // default 1,000
+    pub fn suspended_run_ttl(self, ttl: Duration) -> Self;        // default 24 h, > 0
+}
+```
+
+1. **The whole step waits.** When any call of a step needs approval, the step's assistant
+   message is appended (and streamed), no call of the step runs, and the run becomes
+   `suspended`. Running the free calls first would split the step's results; waiting keeps
+   one `tool` message in call order.
+2. **Suspension.** `generate` returns `StopReason::Suspended` with the pending calls in
+   `AgentOutput::approval` and `run.status = suspended`; `stream` and `AgentRunner::start`
+   end with `RunEvent::Suspended { reason: "tool_approval", payload: ToolApprovalRequest }`
+   (no `RunFinished`). The trace of that segment ends (root span `ok`); a resume opens a new
+   trace with the same `krusta.run.id`. Nothing is saved to memory until the run completes.
+3. **Resume.** `Agent::resume` / `resume_stream` / `AgentRunner::resume` (payload parsed as a
+   `ToolApprovalResponse`, otherwise `invalid_input`) run the pending step: approved calls
+   run, declined ones become an error result with code `cancelled` and the message "a person
+   declined this call of `<tool>`: <reason>", then the loop continues with the remaining
+   `max_steps` budget (none left → `StopReason::MaxSteps`). The resumed stream starts with
+   the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
+4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
+   `not_found`; a response whose `calls` names a call that does not wait for approval, or
+   names one twice, is `invalid_input`. Both leave the run suspended.
+5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
+   `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
+   most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). They do
+   not survive a restart; durable suspension belongs with durable workflows. A run id the
+   agent already keeps suspended is `conflict` (never replaced). `Agent::discard_suspended`
+   drops one; the server's cancel does not call it yet (it needs a runner hook, a follow-up),
+   so a cancelled run's state stays until its TTL. Resuming takes the run out first:
+   dropping the resume future or stream cancels the run for good.
+6. `generate_as` cannot suspend yet: a call that needs approval fails it with `unsupported`.
+7. The resume's `RequestContext` is not used: the run keeps the instructions it resolved when
+   it started. Ownership of a run is checked by the server (RFC 0006), not by the agent.
 
 ### Memory
 
@@ -244,8 +327,9 @@ and `resource_id` are set:
    fails the run. `AgentOutput::messages` stays the new messages only.
 4. **A failed run saves nothing**, not even the input. The thread then holds only complete
    exchanges, and a caller retrying the request does not duplicate its input. (Recall
-   would drop a trailing unanswered user message anyway.) `generate_as` saves only when a
-   value was parsed; its correction messages are saved with the rest.
+   would drop a trailing unanswered user message anyway.) `generate_as` saves only when the
+   run completes (a parsed value or the fallback); its correction messages are saved with
+   the rest.
 5. A `thread_id` without a `resource_id` is `invalid_input` with memory (the thread's
    owner is unknown); a `resource_id` without a `thread_id` uses no memory. Without
    memory nothing is recalled or saved and the ids only reach tools and the `Run` record.
@@ -314,6 +398,16 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   the raw answer truncated to 2 KB (the serde error is the `source`). We use `model`
   rather than a new `invalid_output` code: the provider returned something unusable,
   which is exactly what `model` means, and a new `ErrorCode` is a wire change.
+- **Error strategy.** `on_invalid_output` decides what happens once the retries are spent:
+  `Strict` (default) fails as above; `Fallback(value)` completes the run with `value`
+  deserialized into `T`, and `Structured::invalid` holds the parse error (message, line,
+  column) as the flag that the value is not the model's. The fallback is deserialized
+  before the first model call, so one that does not fit `T` is `invalid_input` without
+  spending tokens (it is a `Value`, not a `T`, because `GenerateOptions` is not generic).
+  There is no separate "warn and return the raw text" strategy: a typed result has no
+  value to return. Its equivalent is `generate_as::<Option<T>>` with `Fallback(null)`: the
+  value is `None`, the raw answer is `output.text` and the problem is `invalid`. A run
+  that stops at `MaxSteps` still fails: there is no answer to fall back from.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
   the system prompt gets "Answer with only a JSON value that matches this JSON Schema …"
@@ -340,7 +434,9 @@ impl AgentRunner for Agent {
     /// resource; Err(not_found) when recall finds another resource's thread;
     /// otherwise an AgentStream.
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
-    // resume: default (unsupported) until tool approval lands.
+    /// Payload: a ToolApprovalResponse. See Tool approval.
+    async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
+        -> Result<BoxStream<'static, RunEvent>>;
 }
 ```
 
@@ -361,7 +457,7 @@ One trace per run (new random trace id), all children parented to the root:
 
 | Span | Kind | Attributes | Status |
 |------|------|------------|--------|
-| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind` | `ok`, or `error` `run failed: <code>` |
+| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind`, `krusta.output.fallback=true` (a `generate_as` run completed with its fallback value) | `ok`, or `error` `run failed: <code>` |
 | `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` `model call failed: <code>` |
 | `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` `tool failed: <code>` |
 
@@ -378,7 +474,8 @@ One trace per run (new random trace id), all children parented to the root:
   message (generic only for `internal` and `backend`), and the caller gets the full
   error. Two fixed messages complete the set: `generate_as`'s invalid-output error gives
   the root span `the model's answer does not match the output schema (line L, column C)`
-  (no answer, no serde message), and a dropped run gives `cancelled`.
+  (no answer, no serde message), and a dropped run gives `cancelled`. A run completed by
+  `OnInvalidOutput::Fallback` ends `ok`, marked only by `krusta.output.fallback=true`.
 - **Streaming timing.** With `stream`, a `chat` span lasts until the model's stream ends,
   and the stream is only pulled while the consumer polls the `AgentStream`: its duration
   includes the consumer's backpressure, not only the provider's latency.
@@ -417,6 +514,78 @@ pure function of the trace id (and the root span for `Custom`), so the spans of 
 are kept or dropped together, in any batch. Sampling happens at export: an unsampled run is
 still recorded, which keeps the agent's tracing path unchanged and costs a few allocations
 per span.
+
+### Built-in tools
+
+`krusta-tools` holds first-party tools (#23), behind the facade feature `tools`
+(`pub use krusta_tools as tools;`). It depends on `krusta-core`, `reqwest` and `url`, not
+on `krusta-agent`: a tool is an ordinary `TypedTool`.
+
+```rust
+pub const DEFAULT_MAX_CHARS: usize = 100_000;
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);         // whole call
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);  // per connection
+pub const MAX_REDIRECTS: usize = 5;
+pub const MAX_CHARS_LIMIT: usize = 10_000_000;                         // largest max_chars
+
+/// Which addresses `http_fetch` may connect to.
+#[non_exhaustive]
+pub enum NetworkAccess {
+    Public,        // default: globally routable unicast only, and never `localhost`
+    Unrestricted,  // private networks and this machine too (pair it with an allow-list)
+}
+
+/// `http_fetch`: GET a URL, return its text.
+pub struct HttpFetch { /* reqwest client, URL policy, limits */ }    // Clone, Send + Sync
+impl HttpFetch {
+    pub fn new() -> Result<Self>;              // every default
+    pub fn builder() -> HttpFetchBuilder;
+}
+impl TypedTool for HttpFetch { /* Input = HttpFetchInput, Output = HttpFetchOutput */ }
+
+pub struct HttpFetchBuilder { /* ... */ }
+impl HttpFetchBuilder {
+    pub fn allow_host(self, host: impl Into<String>) -> Self;  // narrows, never widens
+    pub fn allow_hosts<I: IntoIterator<Item = S>, S: Into<String>>(self, hosts: I) -> Self;
+    pub fn max_chars(self, max_chars: usize) -> Self;
+    pub fn timeout(self, timeout: Duration) -> Self;
+    pub fn connect_timeout(self, timeout: Duration) -> Self;
+    pub fn network_access(self, network: NetworkAccess) -> Self;
+    /// invalid_input: a zero limit, max_chars above MAX_CHARS_LIMIT, or an allow-list entry
+    /// that is not one exact host (no wildcard, port, path or userinfo) or that the
+    /// network access refuses (a private address or `localhost` under `Public`).
+    pub fn build(self) -> Result<HttpFetch>;
+}
+
+pub struct HttpFetchInput { pub url: String }
+pub struct HttpFetchOutput {
+    pub url: String,                   // final URL, after redirects
+    pub status: u16,                   // any status is a result, 404 included
+    pub content_type: Option<String>,
+    pub content: String,               // lossy UTF-8, at most max_chars characters
+    pub truncated: bool,
+}
+```
+
+Rules of `http_fetch`:
+
+- Only `http` and `https` URLs without credentials. With `Public`, IP literals in the URL
+  and every address of a DNS answer must be public (the IANA special-purpose ranges, cloud
+  metadata at `169.254.169.254` included, are refused, as are IPv6 forms that embed such an
+  IPv4 address). The check runs inside the client's DNS resolver, so the connection only
+  uses checked addresses and DNS rebinding cannot slip past it. System proxies are
+  ignored, since a proxy would resolve names itself.
+- At most `MAX_REDIRECTS` redirects, each checked like the first URL (scheme, network,
+  allow-list). A redirect to another scheme is not followed: the 3xx is the result.
+- The body is read up to `4 * max_chars` bytes and cut to `max_chars` characters, with
+  `truncated: true`.
+- Errors: a refused URL is `invalid_input`; running out of time is `timeout`; a refused
+  redirect or DNS answer, or a connection failure, is `tool` with the cause chain in the
+  message. None of these codes is masked by the tool loop, so the model sees why. A
+  refused DNS answer does not name the address, so a model cannot map a private network
+  through refused names.
+
+`ask_user` joins this crate once tool approval (#19) lands.
 
 ### Facade
 
@@ -458,8 +627,10 @@ per span.
   id for a ratio decision to carry over.
 - **Export of cancelled runs without Tokio**: spans of a run dropped outside a Tokio
   runtime are lost; a blocking fallback would stall the dropping thread.
-- **Tool approval** (#19): `CallDecision::NeedsApproval`, `RunEvent::Suspended` payload
-  and `AgentRunner::resume`; needs suspended state to outlive the stream.
+- **Tool approval, follow-ups**: approvals that survive a restart (a store for suspended
+  runs, listing them per agent and thread), conditional approval from the call's arguments
+  and `RequestContext`, suspension from inside a tool with typed resume data, a
+  `tool_call_resumed` event, `generate_as` suspension, and approvals of subagent tools.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
   drainable from a detached task, which it is.
 - **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the

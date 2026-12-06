@@ -33,6 +33,7 @@ fn weather_tool() -> ToolSpec {
             "required": ["city"]
         }),
         output_schema: None,
+        requires_approval: false,
     }
 }
 
@@ -565,6 +566,7 @@ fn schemars_tool() -> ToolSpec {
             "$defs": {"City": {"type": "string", "enum": ["Recife", "Olinda"]}}
         }),
         output_schema: None,
+        requires_approval: false,
     }
 }
 

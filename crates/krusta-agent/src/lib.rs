@@ -112,13 +112,15 @@ mod run_loop;
 mod runner;
 mod stream;
 mod structured;
+mod suspended;
 mod trace;
 
 pub use agent::{Agent, AgentBuilder, DEFAULT_MAX_PARALLEL_TOOLS, DEFAULT_MAX_STEPS};
 pub use input::AgentInput;
-pub use options::GenerateOptions;
-pub use output::{AgentOutput, Step, StopReason, Structured};
+pub use options::{GenerateOptions, OnInvalidOutput};
+pub use output::{AgentOutput, InvalidAnswer, Step, StopReason, Structured};
 pub use stream::AgentStream;
+pub use suspended::{DEFAULT_MAX_SUSPENDED_RUNS, DEFAULT_SUSPENDED_RUN_TTL};
 
 // Agents are shared between requests and streams are moved into server tasks: keep these
 // bounds (RFC 0004).

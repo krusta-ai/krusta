@@ -30,6 +30,10 @@
         },
         "output_schema": {
           "description": "JSON Schema of the output, when known."
+        },
+        "requires_approval": {
+          "description": "Whether a person must approve each call before it runs. The agent then suspends\nthe run with a [`ToolApprovalRequest`] and continues when it is resumed with a\n[`ToolApprovalResponse`]. Model providers ignore it.",
+          "type": "boolean"
         }
       },
       "required": [
