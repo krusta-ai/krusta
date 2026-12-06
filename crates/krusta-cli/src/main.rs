@@ -26,8 +26,9 @@ fn main() -> ExitCode {
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| {
-            arg.into_string()
-                .map_err(|arg| Error::invalid_input(format!("argument {arg:?} is not valid UTF-8")))
+            arg.into_string().map_err(|arg| {
+                Error::invalid_input(format!("argument {} is not valid UTF-8", arg.display()))
+            })
         })
         .collect::<Result<Vec<_>>>();
     match args.and_then(run) {
