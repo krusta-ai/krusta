@@ -5,8 +5,9 @@ use crate::trace::SpanRecord;
 
 /// Sends finished spans somewhere (Krusta Observe, any OTLP endpoint, Langfuse, ...).
 ///
-/// Called in batches from a background task; implementations should not retry forever,
-/// because a slow exporter must never slow down agents.
+/// The agent calls it once per run, awaited at the end of the run (or from a spawned task
+/// for a cancelled run, RFC 0004); implementations must not retry forever, because a slow
+/// exporter delays the end of every run.
 ///
 /// Contract (checked by `krusta_testkit::trace`):
 ///

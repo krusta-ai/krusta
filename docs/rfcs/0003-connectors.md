@@ -23,7 +23,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `Queue` | background jobs | at-least-once; leases with visibility timeout; handlers must be idempotent |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
-| `TraceExporter` | sending spans | batches, never blocks agents |
+| `TraceExporter` | sending spans | one batch per run, bounded time, no endless retries |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
 trait is normative.
@@ -93,7 +93,8 @@ JSON bodies, so any OpenTelemetry Collector or OTLP backend receives Krusta's sp
   `opentelemetry` crates would add a second span model and an SDK pipeline for what is one
   JSON request.
 
-Open: protobuf and gRPC transports, gzip, TLS client certificates
+Open: a 2xx response with `partialSuccess.rejectedSpans` counts as success today;
+protobuf and gRPC transports, gzip, TLS client certificates
 (`OTEL_EXPORTER_OTLP_CERTIFICATE` and friends) and vendor presets can be added to the
 builder without changing the trait.
 

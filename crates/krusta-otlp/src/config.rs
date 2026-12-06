@@ -208,7 +208,8 @@ impl OtlpExporterBuilder {
 
     /// Adds a string resource attribute, for example `deployment.environment.name`.
     /// `service.name` sets [`service_name`](Self::service_name), as in
-    /// `OTEL_RESOURCE_ATTRIBUTES`.
+    /// `OTEL_RESOURCE_ATTRIBUTES`. The `telemetry.sdk.*` keys are set by the exporter, so
+    /// [`build`](Self::build) rejects them here.
     pub fn resource_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let (key, value) = (key.into(), value.into());
         if key == "service.name" {
@@ -222,7 +223,8 @@ impl OtlpExporterBuilder {
     /// Checks the settings and builds the exporter.
     ///
     /// Fails with `invalid_input` for an endpoint that is not an `http` or `https` URL, a
-    /// header name or value HTTP does not allow, a zero timeout or an empty service name.
+    /// header name or value HTTP does not allow, a zero timeout, an empty service name or a
+    /// `telemetry.sdk.*` resource attribute.
     pub fn build(self) -> Result<OtlpExporter> {
         let endpoint = Url::parse(self.endpoint.trim()).map_err(|err| {
             Error::invalid_input("OTLP endpoint is not a valid URL").with_source(err)
@@ -254,6 +256,15 @@ impl OtlpExporterBuilder {
             headers.append(header, value);
         }
 
+        if let Some((key, _)) = self
+            .resource
+            .iter()
+            .find(|(key, _)| key.starts_with("telemetry.sdk."))
+        {
+            return Err(Error::invalid_input(format!(
+                "resource attribute {key:?} is set by the exporter"
+            )));
+        }
         let mut resource = vec![KeyValue::string("service.name", service_name)];
         resource.extend(
             self.resource
@@ -284,8 +295,8 @@ impl fmt::Debug for OtlpExporterBuilder {
         f.debug_struct("OtlpExporterBuilder")
             .field(
                 "endpoint",
-                &Url::parse(&self.endpoint)
-                    .map_or_else(|_| "<invalid>".to_owned(), |url| crate::without_query(&url)),
+                &Url::parse(self.endpoint.trim())
+                    .map_or_else(|_| "<invalid>".to_owned(), |url| crate::redacted_url(&url)),
             )
             .field("header_names", &header_names)
             .field("timeout", &self.timeout)
@@ -454,6 +465,14 @@ mod tests {
             let err = from(&[(name, value)]).unwrap_err();
             assert_eq!(err.code(), ErrorCode::Unsupported, "{name}={value}");
         }
+        // The traces-specific protocol wins over a general one set for other exporters.
+        from(&[
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json"),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
         from(&[
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
             ("OTEL_EXPORTER_OTLP_COMPRESSION", "none"),
@@ -473,6 +492,7 @@ mod tests {
             OtlpExporterBuilder::default().service_name(" "),
             OtlpExporterBuilder::default().header("bad header", "v"),
             OtlpExporterBuilder::default().header("x-key", "line\nbreak"),
+            OtlpExporterBuilder::default().resource_attribute("telemetry.sdk.name", "x"),
         ];
         for builder in invalid {
             let shown = format!("{builder:?}");

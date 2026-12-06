@@ -8,8 +8,9 @@
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends), the agent runtime (feature `agent`, on by default),
 //! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
-//! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history memory for agents ([`history`]), agent tools for code
-//! execution and workspace files on any sandbox behind `sandbox`, and the Studio web UI
+//! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history
+//! memory for agents ([`history`]), agent tools for code execution and workspace files on
+//! any sandbox behind `sandbox`, and the Studio web UI
 //! behind `studio`, the HTTP API v1 server behind `server` and its Rust client behind
 //! `client`. The CLI is the `krusta-cli` crate.
 //!

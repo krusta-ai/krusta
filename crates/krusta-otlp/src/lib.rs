@@ -96,7 +96,8 @@ impl OtlpExporter {
         }
     }
 
-    /// The traces endpoint spans are sent to.
+    /// The traces endpoint spans are sent to, in full: user info and query string included,
+    /// which may hold keys (`Debug` leaves them out).
     pub fn endpoint(&self) -> &str {
         self.endpoint.as_str()
     }
@@ -107,7 +108,7 @@ impl fmt::Debug for OtlpExporter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let resource: Vec<&str> = self.resource.iter().map(KeyValue::key).collect();
         f.debug_struct("OtlpExporter")
-            .field("endpoint", &without_query(&self.endpoint))
+            .field("endpoint", &redacted_url(&self.endpoint))
             .field("resource_keys", &resource)
             .finish_non_exhaustive()
     }
@@ -179,9 +180,12 @@ fn status_error(status: StatusCode) -> Error {
     }
 }
 
-/// `url` without its query string and fragment, which some vendors use for keys.
-pub(crate) fn without_query(url: &Url) -> String {
+/// `url` without user info, query string and fragment, the parts that can hold keys.
+pub(crate) fn redacted_url(url: &Url) -> String {
     let mut url = url.clone();
+    // Both only fail for URLs that cannot have user info, which then have none to remove.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
     url.set_query(None);
     url.set_fragment(None);
     url.into()
@@ -212,6 +216,11 @@ mod tests {
         assert!(!shown.contains("secret"), "{shown}");
         let exporter = OtlpExporter::builder()
             .endpoint("https://h/v1/traces?api_key=secret")
+            .build()
+            .unwrap();
+        assert!(!format!("{exporter:?}").contains("secret"));
+        let exporter = OtlpExporter::builder()
+            .endpoint("https://user:secret@h/v1/traces")
             .build()
             .unwrap();
         assert!(!format!("{exporter:?}").contains("secret"));
