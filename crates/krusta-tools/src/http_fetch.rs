@@ -120,6 +120,7 @@ pub struct HttpFetch {
     policy: Arc<UrlPolicy>,
     max_chars: usize,
     timeout: Duration,
+    connect_timeout: Duration,
 }
 
 impl HttpFetch {
@@ -212,8 +213,9 @@ impl HttpFetchBuilder {
         self
     }
 
-    /// Builds the tool. Fails with `invalid_input` when a limit is zero or a host in the
-    /// allow-list is not a valid host.
+    /// Builds the tool. Fails with `invalid_input` when a limit is zero, `max_chars` is
+    /// above [`MAX_CHARS_LIMIT`], or an allow-list entry is not a valid host or names one
+    /// the network access refuses.
     pub fn build(self) -> Result<HttpFetch> {
         self.build_with(PublicResolver::default())
     }
@@ -276,6 +278,7 @@ impl HttpFetchBuilder {
             policy,
             max_chars: self.max_chars,
             timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
         })
     }
 }
@@ -287,7 +290,7 @@ impl TypedTool for HttpFetch {
     const NAME: ToolName = ToolName::from_static("http_fetch");
     const DESCRIPTION: &'static str = "Fetches a public web page or file with an HTTP GET and \
         returns its final URL, HTTP status, content type and body text. Long bodies are cut \
-        (`truncated` is true). Only `http` and `https` URLs on public hosts.";
+        (`truncated` is true). Only `http` and `https` URLs on hosts the tool allows.";
 
     async fn run(&self, _ctx: &ToolContext, input: HttpFetchInput) -> Result<HttpFetchOutput> {
         let url = Url::parse(input.url.trim()).map_err(|err| {
@@ -361,7 +364,10 @@ impl HttpFetch {
         if err.is_timeout() {
             return Error::new(
                 ErrorCode::Timeout,
-                format!("fetching `{url}` took longer than {:?}", self.timeout),
+                format!(
+                    "fetching `{url}` timed out (limits: {:?} to connect, {:?} in all)",
+                    self.connect_timeout, self.timeout
+                ),
             )
             .with_source(err);
         }
@@ -640,9 +646,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_limits_fail_the_build() {
+    fn the_largest_max_chars_builds() {
+        HttpFetch::builder()
+            .max_chars(MAX_CHARS_LIMIT)
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn out_of_range_limits_fail_the_build() {
         for builder in [
             HttpFetch::builder().max_chars(0),
+            HttpFetch::builder().max_chars(MAX_CHARS_LIMIT + 1),
             HttpFetch::builder().timeout(Duration::ZERO),
             HttpFetch::builder().connect_timeout(Duration::ZERO),
         ] {
