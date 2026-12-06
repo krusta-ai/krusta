@@ -45,11 +45,27 @@ struct Check {
     program: &'static str,
     args: &'static [&'static str],
     env: &'static [(&'static str, &'static str)],
-    /// External cargo subcommand that must be installed (for example `cargo-deny`).
+    /// External tool that must be installed (for example `cargo-deny` or `pnpm`).
     requires: Option<&'static str>,
 }
 
+/// The checks, in order. The Studio checks come first: `vite build` writes
+/// `crates/krusta-studio/assets/`, which clippy, test and doc then embed.
 const CHECKS: &[Check] = &[
+    Check {
+        name: "studio-deps",
+        program: "pnpm",
+        args: &["install", "--frozen-lockfile"],
+        env: &[],
+        requires: Some("pnpm"),
+    },
+    Check {
+        name: "studio",
+        program: "pnpm",
+        args: &["--dir", "ui", "run", "check"],
+        env: &[],
+        requires: Some("pnpm"),
+    },
     Check {
         name: "fmt",
         program: "cargo",
@@ -157,7 +173,7 @@ fn run_check(check: &Check, root: &std::path::Path, strict: bool) -> CheckResult
     };
 
     if let Some(tool) = check.requires.filter(|tool| !is_installed(tool)) {
-        let message = format!("{tool} is not installed: cargo install {tool} --locked");
+        let message = format!("{tool} is not installed: {}", install_hint(tool));
         return result(
             if strict {
                 Status::Fail
@@ -183,6 +199,14 @@ fn run_check(check: &Check, root: &std::path::Path, strict: bool) -> CheckResult
     }
 }
 
+/// How to install a required tool.
+fn install_hint(tool: &str) -> String {
+    match tool {
+        "pnpm" => "install Node.js 22+ and run `corepack enable`".to_owned(),
+        _ => format!("cargo install {tool} --locked"),
+    }
+}
+
 fn is_installed(tool: &str) -> bool {
     Command::new(tool)
         .arg("--version")
@@ -204,7 +228,7 @@ fn print_human(report: &Report) {
             Status::Skipped => "skip",
         };
         println!(
-            "{status:>4}  {:<8} {:>7} ms  {}",
+            "{status:>4}  {:<11} {:>7} ms  {}",
             check.name, check.duration_ms, check.command
         );
         if check.status != Status::Pass && !check.output.is_empty() {

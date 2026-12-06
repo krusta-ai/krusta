@@ -1,0 +1,36 @@
+{
+  "name": "@krusta/ui",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Krusta Studio: the local playground and trace viewer, embedded in the binary by crates/krusta-studio.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint --max-warnings 0 .",
+    "knip": "knip",
+    "test": "vitest run",
+    "check": "pnpm typecheck && pnpm lint && pnpm knip && pnpm test && vite build"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.108.5",
+    "@tanstack/react-router": "^1.171.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "eslint": "^10.16.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
+    "knip": "^6.52.0",
+    "typescript": "~6.0.0",
+    "typescript-eslint": "^8.74.0",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

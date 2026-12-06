@@ -8,8 +8,9 @@
 //!   tools loaded from configuration).
 //!
 //! Every `TypedTool` is automatically a `Tool` (a *blanket implementation*), so the agent
-//! only ever deals with `Tool`. The `#[tool]` macro planned for phase 1 will only generate a
-//! `TypedTool` impl: anything it does can be written by hand.
+//! only ever deals with `Tool`. The `#[tool]` attribute (`krusta::tool`, feature `macros`)
+//! turns an `async fn` into a unit struct plus a `TypedTool` impl: anything it does can be
+//! written by hand.
 
 use async_trait::async_trait;
 use schemars::JsonSchema;

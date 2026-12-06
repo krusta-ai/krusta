@@ -2,6 +2,7 @@
 //!
 //! - `cargo xtask quality [--json] [--strict]`: every quality gate, one report.
 //! - `cargo xtask schema [--check]`: regenerate (or verify) `spec/schemas/`.
+//! - `cargo xtask studio`: build the Studio UI (`ui/`) into `crates/krusta-studio/assets/`.
 //!
 //! The "xtask" pattern keeps automation in Rust, in the repository, with no Makefile or
 //! shell scripts to keep portable. See <https://github.com/matklad/cargo-xtask>.
@@ -11,6 +12,7 @@
 
 mod quality;
 mod schema;
+mod studio;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +23,7 @@ usage: cargo xtask <command>
 commands:
   quality [--json] [--strict]   run every quality gate (--strict: missing tools fail)
   schema [--check]              regenerate spec/schemas (--check: fail if out of date)
+  studio                        build the Studio UI into crates/krusta-studio/assets (needs pnpm)
 ";
 
 fn main() -> ExitCode {
@@ -29,6 +32,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("quality") => quality::run(flag("--json"), flag("--strict")),
         Some("schema") => schema::run(flag("--check")),
+        Some("studio") => studio::run(),
         _ => {
             eprint!("{USAGE}");
             ExitCode::FAILURE

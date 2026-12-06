@@ -1,0 +1,11 @@
+error: `#[tool]` functions take exactly two parameters: `ctx: &ToolContext` and `input: YourInput`
+ --> tests/ui/fail/wrong_param_count.rs:7:14
+  |
+7 | async fn one(input: u32) -> Result<u32> {
+  |              ^^^^^
+
+error: `#[tool]` functions take exactly two parameters: `ctx: &ToolContext` and `input: YourInput`
+  --> tests/ui/fail/wrong_param_count.rs:13:16
+   |
+13 | async fn three(_ctx: &ToolContext, input: u32, _extra: u32) -> Result<u32> {
+   |                ^^^^
