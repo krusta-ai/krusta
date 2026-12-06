@@ -738,6 +738,9 @@ fn code_for_status(status: StatusCode) -> ErrorCode {
         401 | 403 => ErrorCode::Unauthorized,
         402 => ErrorCode::BudgetExceeded,
         404 => ErrorCode::NotFound,
+        // A method the path lacks: the server answers it as `route_not_found` (with a
+        // body); a body-less 405 comes from a proxy or an older server.
+        405 => ErrorCode::RouteNotFound,
         409 => ErrorCode::Conflict,
         429 => ErrorCode::RateLimited,
         499 => ErrorCode::Cancelled,
@@ -845,6 +848,10 @@ mod tests {
         assert_eq!(
             code_for_status(StatusCode::GATEWAY_TIMEOUT),
             ErrorCode::Timeout
+        );
+        assert_eq!(
+            code_for_status(StatusCode::METHOD_NOT_ALLOWED),
+            ErrorCode::RouteNotFound
         );
     }
 }
