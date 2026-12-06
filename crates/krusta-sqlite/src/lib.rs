@@ -16,6 +16,9 @@
 //! `PRAGMA user_version`: each one runs once, in a write transaction, so opening is
 //! idempotent and safe from several processes at once. Opening a database written by a
 //! newer version of this crate (a higher `user_version`) fails instead of guessing.
+//! Every key starts with the tenant (RFC 0011). Schema version 4 moved the rows of earlier
+//! releases to the tenant recorded in their owner (or a queued run's context), or
+//! `default`, and rewrote those owners and contexts in the current shape.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads
@@ -54,7 +57,7 @@
 //!
 //!     let thread = Thread::new(ResourceId::try_from("user_1")?);
 //!     store.create_thread(&thread).await?;
-//!     // Threads and runs are kept per tenant; this store keeps `default` only for now.
+//!     // Threads, runs and resources are kept per tenant (RFC 0011).
 //!     let tenant = TenantId::local();
 //!     let message = Message::user("Olá!");
 //!     store.append_messages(&tenant, &thread.id, &[message.clone()]).await?;

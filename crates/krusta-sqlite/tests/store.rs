@@ -476,10 +476,13 @@ async fn queued_runs_survive_reopening_and_upgrading_the_file() {
     );
     drop(store);
 
-    // A database at schema version 2 (before queued runs) gets the table on open.
+    // A database at schema version 2 (before queued runs) gets the table on open. The
+    // tables that later migrations add go too; the ones they rebuild are copied as they are.
     let conn = rusqlite::Connection::open(&db.path).unwrap();
-    conn.execute_batch("DROP TABLE krusta_queued_runs; PRAGMA user_version = 2;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE krusta_queued_runs; DROP TABLE krusta_resources; PRAGMA user_version = 2;",
+    )
+    .unwrap();
     drop(conn);
     let store = SqliteStore::open(&db.path).await.unwrap();
     assert_eq!(

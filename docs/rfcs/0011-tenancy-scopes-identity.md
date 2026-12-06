@@ -641,7 +641,10 @@ Order of PRs, each small and with a test that fails without it:
    4); `TenantCache` and `TenantQueue` add the `Cache`/`Queue` prefixes (`tenant/name`;
    `/` is not allowed in a tenant id).
 4. One PR per backend (SQLite, Postgres and pgvector, Redis, Cloudflare D1, Vectorize
-   and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their owner, or `default`.
+   and R2, Laravel) with its migration. Existing rows go to the tenant recorded in their
+   owner, or `default`; messages and checkpoints follow their thread and run, a queued
+   run follows its stored context, and earlier owners and contexts are rewritten in the
+   current shape (`Principal`, `caller`), so they read back.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
    resources, per-tenant limits.
 6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
