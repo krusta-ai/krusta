@@ -45,6 +45,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - Queued-run records are JSON documents in their own table, keyed by tenant and run
 ///   id, and independent of the run row (a record may exist without its run and the other
 ///   way round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
+/// - Resources are JSON documents keyed by `(tenant_id, owner key, id)`, the owner key
+///   empty for a resource with no owner.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -238,7 +240,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         // Dropping the transaction rolls it back: nothing was written.
         return Ok(());
     }
-    if current < TENANT_VERSION {
+    // A fresh database (version 0) has no rows to move.
+    if (1..TENANT_VERSION).contains(&current) {
         check_no_foreign_keys_into_krusta(&tx)?;
     }
     // Migration `i` (from 0) brings the schema to version `i + 1`.

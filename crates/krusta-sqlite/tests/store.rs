@@ -374,6 +374,66 @@ fn queued_run(user: &str) -> QueuedRun {
     )
 }
 
+/// The conformance checks for tenants and resources skip a store answering
+/// `unsupported`; this proves `SqliteStore` writes in any tenant and keeps resources, so
+/// the checks really run.
+#[tokio::test]
+async fn tenants_and_resources_are_supported() {
+    use krusta_core::connector::Resource;
+    use krusta_core::principal::Principal;
+
+    let store = SqliteStore::in_memory().unwrap();
+    let acme = TenantId::try_from("acme").unwrap();
+
+    let mut thread = Thread::new(ResourceId::try_from("r").unwrap());
+    thread.tenant_id = acme.clone();
+    store.create_thread(&thread).await.unwrap();
+    assert_eq!(
+        store.get_thread(&acme, &thread.id).await.unwrap(),
+        Some(thread.clone())
+    );
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let mut run = Run::for_agent(krusta_core::id::AgentId::try_from("agent").unwrap());
+    run.tenant_id = acme.clone();
+    store.put_run(&run).await.unwrap();
+    assert_eq!(
+        store.get_run(&acme, &run.id).await.unwrap(),
+        Some(run.clone())
+    );
+
+    let mut queued = queued_run("ana");
+    queued.context.caller.scope.tenant_id = acme.clone();
+    store.put_queued_run(&acme, &run.id, &queued).await.unwrap();
+    assert_eq!(
+        store.get_queued_run(&acme, &run.id).await.unwrap(),
+        Some(queued)
+    );
+
+    let ana = Principal::User {
+        user_id: "ana".try_into().unwrap(),
+    };
+    let resource = Resource::new(
+        acme.clone(),
+        ResourceId::try_from("notes").unwrap(),
+        Some(&ana),
+    );
+    store.put_resource(&resource).await.unwrap();
+    assert_eq!(
+        store
+            .get_resource(&acme, ana.key().as_ref(), &resource.id)
+            .await
+            .unwrap(),
+        Some(resource)
+    );
+}
+
 /// The conformance checks for queued runs skip a store answering `unsupported`; this
 /// proves `SqliteStore` implements them, so the checks really run.
 #[tokio::test]

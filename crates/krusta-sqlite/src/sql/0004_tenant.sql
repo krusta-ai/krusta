@@ -132,7 +132,7 @@ SELECT tenant, run_id,
                                THEN json_object('type', 'user', 'user_id',
                                                 json_extract(body, '$.context.user_id'))
                                END),
-                      'scope', json_object('tenant_id', tenant),
+                      'scope', json_object('tenant_id', CAST(tenant AS TEXT)),
                       'roles', json_array()))
          ELSE body END
 FROM (
