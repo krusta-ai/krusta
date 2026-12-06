@@ -244,3 +244,77 @@ async fn failed_creation_is_retried_by_the_next_call() {
     touch(&ws, &ctx(&run, None)).await.unwrap_err();
     assert_eq!((counters.created(), counters.destroyed()), (2, 2));
 }
+
+#[tokio::test]
+async fn cancelled_shutdown_still_destroys_every_sandbox() {
+    let root = TempDir::new();
+    let provider = LocalProvider {
+        destroy_delay: Duration::from_millis(100),
+        ..LocalProvider::default()
+    };
+    let counters = Arc::clone(&provider.counters);
+    let ws = Workspace::builder(Arc::new(provider))
+        .root(root.str())
+        .lifecycle(Lifecycle::PerRun)
+        .build()
+        .unwrap();
+    for _ in 0..4 {
+        touch(&ws, &ctx(&RunId::generate(), None)).await.unwrap();
+    }
+    let shutdown = {
+        let ws = ws.clone();
+        tokio::spawn(async move { ws.shutdown().await })
+    };
+    // Cancel while the first destroy is still running.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    shutdown.abort();
+    assert!(shutdown.await.unwrap_err().is_cancelled());
+    assert!(
+        counters.destroyed() < 4,
+        "the shutdown finished before the abort"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.destroyed() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sandboxes leaked by the cancelled shutdown");
+    ws.shutdown().await.unwrap();
+    assert_eq!((counters.created(), counters.destroyed()), (4, 4));
+}
+
+#[tokio::test]
+async fn failed_cleanup_after_failed_setup_is_retried() {
+    let root = TempDir::new();
+    let file = root.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    let provider = LocalProvider::default();
+    let counters = Arc::clone(&provider.counters);
+    let ws = Workspace::builder(Arc::new(provider))
+        .root(file.join("ws").to_str().unwrap())
+        .build()
+        .unwrap();
+    let run = RunId::generate();
+    counters.fail_next_destroys(1);
+    let err = touch(&ws, &ctx(&run, None)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(
+        err.to_string().contains("workspace root"),
+        "the setup error is returned: {err}"
+    );
+    assert_eq!((counters.created(), counters.destroyed()), (1, 0));
+    ws.destroy_run(&run).await.unwrap();
+    assert_eq!(counters.destroyed(), 1, "destroy_run retries it");
+
+    counters.fail_next_destroys(1);
+    touch(&ws, &ctx(&RunId::generate(), None))
+        .await
+        .unwrap_err();
+    ws.shutdown().await.unwrap();
+    assert_eq!(
+        (counters.created(), counters.destroyed()),
+        (2, 2),
+        "shutdown retries it"
+    );
+}

@@ -188,24 +188,33 @@ impl Workspace {
     /// `conflict`. Tries every sandbox and returns the first error. Sandboxes whose
     /// `destroy` failed stay known, so calling `shutdown` again retries them.
     pub async fn shutdown(&self) -> Result<()> {
-        let (slots, failed) = {
-            let mut registry = self.inner.registry.lock().await;
-            registry.shut_down = true;
-            let slots: Vec<_> = registry.slots.drain().collect();
-            (slots, std::mem::take(&mut registry.failed))
-        };
-        let mut first_error = None;
-        for (key, slot) in slots {
-            if let Err(err) = self.close(key, Some(slot), Vec::new()).await {
-                first_error.get_or_insert(err);
+        // One task for the whole drain: a caller cancelled halfway (dropped future,
+        // timeout) does not lose the sandboxes not yet destroyed.
+        let inner = Arc::clone(&self.inner);
+        let task = tokio::spawn(async move {
+            let (slots, failed) = {
+                let mut registry = inner.registry.lock().await;
+                registry.shut_down = true;
+                let slots: Vec<_> = registry.slots.drain().collect();
+                (slots, std::mem::take(&mut registry.failed))
+            };
+            let mut first_error = None;
+            let closes = slots
+                .into_iter()
+                .map(|(key, slot)| (key, Some(slot), Vec::new()))
+                .chain(
+                    failed
+                        .into_iter()
+                        .map(|(key, live)| (key, None, vec![live])),
+                );
+            for (key, slot, pending) in closes {
+                if let Err(err) = close(&inner, key, slot, pending).await {
+                    first_error.get_or_insert(err);
+                }
             }
-        }
-        for (key, live) in failed {
-            if let Err(err) = self.close(key, None, vec![live]).await {
-                first_error.get_or_insert(err);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+            first_error.map_or(Ok(()), Err)
+        });
+        task.await.map_err(Error::backend)?
     }
 
     async fn destroy(&self, key: &Key) -> Result<()> {
@@ -222,34 +231,16 @@ impl Workspace {
         self.close(key.clone(), slot, failed).await
     }
 
-    /// Marks `slot` closed and destroys its sandbox, and the already closed `pending` ones.
-    /// Waits for a creation in progress. Sandboxes that fail to destroy go to
-    /// [`Registry::failed`] for a later retry.
-    ///
-    /// Runs in its own task, so that a caller cancelled halfway does not lose a sandbox.
+    /// [`close`] in its own task, so that a caller cancelled halfway does not lose a
+    /// sandbox.
     async fn close(
         &self,
         key: Key,
         slot: Option<Arc<Mutex<Slot>>>,
-        mut pending: Vec<Arc<Live>>,
+        pending: Vec<Arc<Live>>,
     ) -> Result<()> {
         let inner = Arc::clone(&self.inner);
-        let task = tokio::spawn(async move {
-            if let Some(slot) = slot {
-                let previous = std::mem::replace(&mut *slot.lock().await, Slot::Closed);
-                if let Slot::Live(live) = previous {
-                    pending.push(live);
-                }
-            }
-            let mut first_error = None;
-            for live in pending {
-                if let Err(err) = live.sandbox.destroy().await {
-                    inner.registry.lock().await.failed.push((key.clone(), live));
-                    first_error.get_or_insert(err);
-                }
-            }
-            first_error.map_or(Ok(()), Err)
-        });
+        let task = tokio::spawn(async move { close(&inner, key, slot, pending).await });
         task.await.map_err(Error::backend)?
     }
 
@@ -329,7 +320,7 @@ impl Workspace {
         if !registered(&*self.inner.registry.lock().await) {
             return None;
         }
-        match self.create().await {
+        match self.create(&key).await {
             Ok(live) => {
                 let live = Arc::new(live);
                 *guard = Slot::Live(Arc::clone(&live));
@@ -345,8 +336,10 @@ impl Workspace {
         }
     }
 
-    /// Creates a sandbox and its root. Destroys it again when the root cannot be set up.
-    async fn create(&self) -> Result<Live> {
+    /// Creates a sandbox and its root. Destroys it again when the root cannot be set up;
+    /// when that fails too, the sandbox goes to [`Registry::failed`] under `key`, for
+    /// `destroy_*` and `shutdown` to retry.
+    async fn create(&self, key: &Key) -> Result<Live> {
         let sandbox = self.inner.provider.create(&self.inner.spec).await?;
         match self.prepare(sandbox.as_ref()).await {
             Ok((root, exec_dir)) => Ok(Live {
@@ -356,7 +349,15 @@ impl Workspace {
             }),
             Err(err) => {
                 // The setup error matters more than a failed cleanup.
-                let _ = sandbox.destroy().await;
+                if sandbox.destroy().await.is_err() {
+                    let live = Live {
+                        sandbox,
+                        root: String::new(),
+                        exec_dir: String::new(),
+                    };
+                    let mut registry = self.inner.registry.lock().await;
+                    registry.failed.push((key.clone(), Arc::new(live)));
+                }
                 Err(err)
             }
         }
@@ -365,7 +366,7 @@ impl Workspace {
     /// Creates the root and the script directory. Returns both, resolved.
     async fn prepare(&self, sandbox: &dyn Sandbox) -> Result<(String, String)> {
         let root = self.prepare_root(sandbox).await?;
-        let out = run(sandbox, &["mktemp", "-d"], None).await?;
+        let out = run(sandbox, &["mktemp", "-d"]).await?;
         check_success(&out, "create the script directory")?;
         let exec_dir = out.stdout.trim_end_matches('\n');
         if !exec_dir.starts_with('/') || path::normalize(exec_dir) != exec_dir {
@@ -379,9 +380,9 @@ impl Workspace {
 
     async fn prepare_root(&self, sandbox: &dyn Sandbox) -> Result<String> {
         let root = &self.inner.root;
-        let out = run(sandbox, &["mkdir", "-p", "--", root], None).await?;
+        let out = run(sandbox, &["mkdir", "-p", "--", root]).await?;
         check_success(&out, "create the workspace root")?;
-        let out = run(sandbox, &["realpath", "-e", "-z", "--", root], None).await?;
+        let out = run(sandbox, &["realpath", "-e", "-z", "--", root]).await?;
         check_success(&out, "resolve the workspace root")?;
         let resolved = out.stdout.trim_end_matches('\0');
         if !resolved.starts_with('/') || path::normalize(resolved) != resolved {
@@ -400,7 +401,6 @@ impl Workspace {
         let out = run(
             live.sandbox.as_ref(),
             &["realpath", "-m", "-z", "--", &candidate],
-            None,
         )
         .await?;
         check_success(&out, "resolve the path")?;
@@ -414,9 +414,10 @@ impl Workspace {
         }
     }
 
-    /// Runs a file-tool command in the sandbox of `live`.
+    /// Runs a file-tool command in the sandbox of `live`. Without a working directory:
+    /// every path is absolute, and the root may have been deleted by `execute_code`.
     pub(crate) async fn run_fs(&self, live: &Live, argv: &[&str]) -> Result<ExecOutput> {
-        let out = run(live.sandbox.as_ref(), argv, Some(&live.root)).await?;
+        let out = run(live.sandbox.as_ref(), argv).await?;
         if out.exit_code.is_none() {
             return Err(Error::new(
                 ErrorCode::Timeout,
@@ -440,11 +441,37 @@ impl Workspace {
     }
 }
 
-async fn run(sandbox: &dyn Sandbox, argv: &[&str], cwd: Option<&str>) -> Result<ExecOutput> {
+/// Marks `slot` closed and destroys its sandbox, and the already closed `pending` ones.
+/// Waits for a creation in progress. Sandboxes that fail to destroy go to
+/// [`Registry::failed`] for a later retry. Callers run it in a task of its own.
+async fn close(
+    inner: &Inner,
+    key: Key,
+    slot: Option<Arc<Mutex<Slot>>>,
+    mut pending: Vec<Arc<Live>>,
+) -> Result<()> {
+    if let Some(slot) = slot {
+        let previous = std::mem::replace(&mut *slot.lock().await, Slot::Closed);
+        if let Slot::Live(live) = previous {
+            pending.push(live);
+        }
+    }
+    let mut first_error = None;
+    for live in pending {
+        if let Err(err) = live.sandbox.destroy().await {
+            inner.registry.lock().await.failed.push((key.clone(), live));
+            first_error.get_or_insert(err);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Runs `argv` without a working directory: callers pass absolute paths.
+async fn run(sandbox: &dyn Sandbox, argv: &[&str]) -> Result<ExecOutput> {
     sandbox
         .exec(&ExecRequest {
             command: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            cwd: cwd.map(str::to_owned),
+            cwd: None,
             timeout: Some(FS_COMMAND_TIMEOUT),
         })
         .await

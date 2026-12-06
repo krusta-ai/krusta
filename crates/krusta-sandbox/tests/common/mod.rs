@@ -87,6 +87,8 @@ pub struct LocalProvider {
     pub create_delay: Duration,
     /// Slows every `exec` down, to widen race windows.
     pub exec_delay: Duration,
+    /// Slows every `destroy` down, to widen race windows.
+    pub destroy_delay: Duration,
     /// Replaces non-empty stderr with a message in another language, as a sandbox with a
     /// non-English locale would print.
     pub localized_stderr: bool,
@@ -103,6 +105,7 @@ impl SandboxProvider for LocalProvider {
             counters: Arc::clone(&self.counters),
             destroyed: AtomicBool::new(false),
             exec_delay: self.exec_delay,
+            destroy_delay: self.destroy_delay,
             localized_stderr: self.localized_stderr,
         }))
     }
@@ -115,6 +118,7 @@ pub struct LocalSandbox {
     counters: Arc<Counters>,
     destroyed: AtomicBool,
     exec_delay: Duration,
+    destroy_delay: Duration,
     localized_stderr: bool,
 }
 
@@ -228,6 +232,7 @@ impl Sandbox for LocalSandbox {
     }
 
     async fn destroy(&self) -> Result<()> {
+        tokio::time::sleep(self.destroy_delay).await;
         let failing = &self.counters.failing_destroys;
         if failing
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))

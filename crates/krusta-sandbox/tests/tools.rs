@@ -284,6 +284,41 @@ async fn scripts_live_outside_the_root_and_are_removed() {
 }
 
 #[tokio::test]
+async fn deleting_the_root_does_not_break_the_tools() {
+    let root = TempDir::new();
+    let (ws, _) = workspace(&root);
+    let run = RunId::generate();
+    let shell = |code: &str| {
+        call(
+            &ws,
+            &run,
+            "execute_code",
+            json!({ "language": "shell", "code": code }),
+        )
+    };
+    shell("rm -rf -- \"$PWD\"").await.unwrap();
+    assert!(!root.path().exists());
+    let out = shell("echo hi > f && cat f && pwd").await.unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["stdout"], format!("hi\n{}\n", root.str()), "{out}");
+    shell("rm -rf -- \"$PWD\"").await.unwrap();
+    let out = call(
+        &ws,
+        &run,
+        "write_file",
+        json!({ "path": "a/b.txt", "content": "x" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["path"], "a/b.txt");
+    let out = call(&ws, &run, "read_file", json!({ "path": "a/b.txt" }))
+        .await
+        .unwrap();
+    assert_eq!(out["content"], "x");
+    ws.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn output_is_capped_inside_the_sandbox() {
     let root = TempDir::new();
     let provider = LocalProvider::default();

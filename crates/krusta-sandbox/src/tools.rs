@@ -7,7 +7,12 @@
 //! present in Debian/Ubuntu-based images such as Daytona's default.
 //!
 //! Output is capped inside the sandbox (`head -c`, `head -n`, `cut -b`) before the provider
-//! reads it, so a huge output never reaches host memory.
+//! reads it, so a huge output normally never reaches host memory. That cap is not a
+//! security boundary against `execute_code`: a hostile program can bypass it by writing to
+//! the wrapper's own stdout (for example through `/proc/<pid>/fd/1` of its parent shell).
+//! The host-side bound is the provider's: use one that limits how much command output it
+//! reads (Daytona's `DaytonaConfig::max_response_bytes`). Whatever the provider returns is
+//! cut again to the limit before it reaches the model.
 
 use std::time::{Duration, Instant};
 
@@ -37,12 +42,14 @@ const EXIT_MISSING: i32 = 3;
 const EXIT_INVALID: i32 = 4;
 
 /// Runs an `execute_code` program. `$1`: bytes to return per stream, `$2`: time limit in
-/// seconds, `$3`/`$4`: files for stdout/stderr, `$5`: the script; the rest is the
-/// interpreter. Output goes to files, and only its first `$1` bytes are read back, so the
-/// provider never holds more. Exits with the program's exit code (`timeout` makes that 124
-/// or 137 when the limit is hit).
-const EXEC_SCRIPT: &str = r#"max=$1 secs=$2 out=$3 err=$4 script=$5
-shift 5
+/// seconds, `$3`/`$4`: files for stdout/stderr, `$5`: the script, `$6`: the workspace root,
+/// recreated if the model deleted it and used as working directory (exit 125 when that
+/// fails); the rest is the interpreter. Output goes to files, and only its first `$1`
+/// bytes are read back, so the provider normally never holds more. Exits with the
+/// program's exit code (`timeout` makes that 124 or 137 when the limit is hit).
+const EXEC_SCRIPT: &str = r#"max=$1 secs=$2 out=$3 err=$4 script=$5 root=$6
+shift 6
+if ! { mkdir -p -- "$root" && cd -- "$root"; }; then rm -f -- "$script"; exit 125; fi
 timeout -k 5 "$secs" "$@" "$script" </dev/null >"$out" 2>"$err"
 code=$?
 head -c "$max" "$out"
@@ -211,7 +218,12 @@ impl TypedTool for ExecuteCode {
         let secs = seconds(timeout);
         let mut command: Vec<String> = ["sh", "-c", EXEC_SCRIPT, "sh", &max, &secs]
             .into_iter()
-            .chain([out_file.as_str(), err_file.as_str(), script.as_str()])
+            .chain([
+                out_file.as_str(),
+                err_file.as_str(),
+                script.as_str(),
+                live.root.as_str(),
+            ])
             .map(str::to_owned)
             .collect();
         command.extend(self.workspace.interpreter(input.language));
@@ -220,7 +232,8 @@ impl TypedTool for ExecuteCode {
             .sandbox
             .exec(&krusta_core::connector::ExecRequest {
                 command,
-                cwd: Some(live.root.clone()),
+                // The script changes to the root itself, recreating it if needed.
+                cwd: None,
                 timeout: Some(timeout.saturating_add(EXEC_GRACE)),
             })
             .await;
@@ -449,9 +462,11 @@ pub struct DirEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ListDirOutput {
     /// Entries, sorted by path. When `truncated`, they are the first ones `find` met,
-    /// not the first ones by path.
+    /// not the first ones by path. Names that are not valid UTF-8 are decoded lossily
+    /// (invalid bytes become U+FFFD), so such a path may not round-trip to the real file.
     pub entries: Vec<DirEntry>,
-    /// Whether entries were left out because of the entry limit.
+    /// Whether entries were left out because of the entry limit. Decided on the output as
+    /// decoded (lossily, for non-UTF-8 names), so it is approximate near the byte cap.
     pub truncated: bool,
 }
 
@@ -562,7 +577,9 @@ pub struct SearchMatch {
 pub struct SearchOutput {
     /// Matching lines.
     pub matches: Vec<SearchMatch>,
-    /// Whether matches were left out because of the match limit.
+    /// Whether matches were left out because of the match limit. Decided on the output as
+    /// decoded (lossily, for non-UTF-8 names and lines), so it is approximate near the byte
+    /// cap. Paths and text that are not valid UTF-8 are decoded lossily.
     pub truncated: bool,
 }
 
