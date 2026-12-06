@@ -870,6 +870,24 @@ async fn input_is_validated() {
 }
 
 #[tokio::test]
+async fn a_method_a_path_lacks_answers_the_error_envelope() {
+    let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
+    for (method, uri, allow) in [
+        (Method::PUT, "/v1/agents", "GET,HEAD"),
+        (Method::POST, "/v1/health", "GET,HEAD"),
+    ] {
+        let res = send(&router, request(method.clone(), uri, None)).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(res.headers()[header::ALLOW], allow, "{method} {uri}");
+        assert_eq!(
+            json_body(res).await["error"]["code"],
+            "route_not_found",
+            "{method} {uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_input_is_not_answered_as_rate_limited() {
     let (agent, _tx) = FakeAgent::channel("support");
     let router = server_with(
@@ -1607,7 +1625,7 @@ fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::
 async fn traces_are_visible_to_the_owner_of_their_runs() {
     use krusta_core::connector::TraceExporter;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
     let auth = SimpleAuth::new()
         .token(TOKEN, "tester")
         .unwrap()

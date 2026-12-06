@@ -32,13 +32,19 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 /// No inputs, no vectors.
 pub async fn empty_in_empty_out(model: impl EmbeddingModel) {
-    assert_eq!(model.embed(&[]).await.unwrap(), Vec::<Vec<f32>>::new());
+    assert_eq!(
+        model.embed(&[]).await.expect("embed (no inputs)"),
+        Vec::<Vec<f32>>::new()
+    );
 }
 
 /// One vector per input, duplicates included, each `dimensions()` long.
 pub async fn one_vector_per_input(model: impl EmbeddingModel) {
     let inputs = texts(&["alpha", "beta", "alpha"]);
-    let vectors = model.embed(&inputs).await.unwrap();
+    let vectors = model
+        .embed(&inputs)
+        .await
+        .expect("embed (with a duplicate)");
     assert_eq!(vectors.len(), inputs.len(), "one vector per input");
     for vector in &vectors {
         assert_eq!(vector.len(), model.dimensions(), "vector width");
@@ -56,8 +62,8 @@ pub async fn output_follows_input_order(model: impl EmbeddingModel) {
     let n = inputs.len();
     let mut rotated = inputs.clone();
     rotated.rotate_left(1);
-    let forward = model.embed(&inputs).await.unwrap();
-    let other = model.embed(&rotated).await.unwrap();
+    let forward = model.embed(&inputs).await.expect("embed (in order)");
+    let other = model.embed(&rotated).await.expect("embed (rotated)");
     assert_eq!(forward.len(), n, "one vector per input");
     assert_eq!(other.len(), n, "one vector per input");
     for (i, vector) in forward.iter().enumerate() {
@@ -115,6 +121,30 @@ mod tests {
             }
             Ok(vectors)
         }
+    }
+
+    /// Fails every call.
+    struct Unavailable;
+
+    #[async_trait]
+    impl EmbeddingModel for Unavailable {
+        fn info(&self) -> ModelInfo {
+            Histogram { reverse: false }.info()
+        }
+
+        fn dimensions(&self) -> usize {
+            8
+        }
+
+        async fn embed(&self, _inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+            Err(krusta_core::Error::backend("unavailable"))
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "embed (no inputs): ")]
+    async fn a_failed_call_is_named() {
+        empty_in_empty_out(Unavailable).await;
     }
 
     #[tokio::test]

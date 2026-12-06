@@ -4,7 +4,7 @@
       "description": "Identifier of a agent.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "AgentVersion": {
@@ -231,7 +231,7 @@
       "description": "Identifier of a resource.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "Run": {
@@ -359,7 +359,7 @@
       "description": "Identifier of a run.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "RunPause": {
@@ -511,7 +511,7 @@
       "description": "Identifier of a service account.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "Suspension": {
@@ -534,14 +534,14 @@
       "description": "Identifier of a tenant.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "ThreadId": {
       "description": "Identifier of a thread.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "Timestamp": {
