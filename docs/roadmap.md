@@ -1,8 +1,8 @@
 # Roadmap
 
 Krusta is built in phases. Each phase ends at an exit gate: the next phase starts when the
-gate is met. Every GitHub issue carries a `phase:N` label and a milestone with the same name
-as a section below. Design decisions behind a phase live in [`docs/rfcs/`](rfcs); this page
+gate is met. Roadmap issues carry a `phase:N` label and the matching phase milestone (Phase 7
+is tracked outside this repository). Design decisions behind a phase live in [`docs/rfcs/`](rfcs); this page
 only says what each phase delivers.
 
 Plans can change. When a phase changes in a way that affects a public type or trait, the
@@ -13,8 +13,7 @@ change goes through an RFC first.
 Fix the decisions everything else depends on.
 
 - Cargo workspace, CI (fmt, clippy, tests, doctests), license, MSRV.
-- RFCs for the Rust API style, the serializable state model, connector traits, the HTTP API
-  `v1` (OpenAPI) and trace conventions.
+- RFCs for the architecture and contracts, the Rust API style and the connector traits.
 - The quality chain: `cargo xtask quality --json` (fmt, clippy, tests, rustdoc, schema drift,
   cargo-deny, cargo-machete), plus custom lints, semver checks, feature combinations and
   non-blocking metric reports.
@@ -32,11 +31,13 @@ A useful agent runs locally, with a playground, traces and a sandbox.
 - Model providers: Anthropic, OpenAI, Gemini and Ollama, plus OpenAI-compatible endpoints
   (Cloudflare AI Gateway, Workers AI, Microsoft Foundry) with key or Entra ID authentication.
 - MCP client: tools served over MCP are usable by agents.
+- Tool approval: a person approves or rejects a tool call before it runs.
 - Basic memory (history per thread) and `Store` backends: in-memory, SQLite and Postgres.
 - Daytona sandbox: a code-execution tool and filesystem access.
+- OpenAPI spec for the HTTP API `v1`.
 - Axum server with the HTTP API `v1`, Server-Sent Events, simple auth and custom routes.
 - CLI: `krusta new`, `krusta dev`, `krusta build`.
-- A minimal local studio (first version of Krusta Observe): playground and trace list.
+- A minimal local studio (Studio v0, the start of Krusta Observe): playground and trace list.
 - Rust and TypeScript clients generated from the OpenAPI spec.
 - One documentation page per feature.
 
@@ -46,12 +47,12 @@ MCP server, an agent that runs code in a Daytona sandbox).
 ## Phase 2: Laravel Rust integration
 
 Add agents to a Laravel Rust app (Axum + Tokio). The integration design is written as an RFC
-after studying the framework's extension model.
+first.
 
 - `krusta-laravel` crate: Krusta routes mounted inside the app, agents and workflows exposed
   as app services.
 - `Store` that reuses the app's database connection and migrations.
-- Background runs and durable workflows on the app's queues (database, Redis, SQS).
+- Background runs on the app's queues (database, Redis, SQS).
 - Streaming chat and tool approval in Inertia pages (React, Vue or Svelte).
 - Traces from both sides in Krusta Observe, over OpenTelemetry.
 - Skills for coding agents and an agent starter kit, with a deploy guide for Laravel Cloud.
@@ -78,7 +79,7 @@ Runs that pause, wait for a person and resume days later.
   `dountil`, `sleep`, `sleep_until`.
 - State, snapshots, suspend and resume, retry, cancel, restart, time travel and scheduled
   workflows.
-- Human-in-the-loop in workflows and in agent tools.
+- Human-in-the-loop in workflows, building on tool approval from Phase 1.
 - Durable agents and background tasks; a harness with goals, a verifier and limits on
   iterations, tokens, time and cost.
 - Connectors: Cloudflare D1, KV, R2 and Queues; Redis/Valkey; MySQL; Laravel Rust queues.
@@ -91,6 +92,8 @@ Cloudflare.
 
 ## Phase 5: Memory, RAG and Knowledge
 
+Agents that remember and answer from your own data.
+
 - Working memory, semantic recall, observational memory, memory processors and threads with
   several users.
 - RAG: chunking, embeddings, `VectorStore` backends (pgvector, Cloudflare Vectorize, Qdrant),
@@ -102,12 +105,14 @@ Exit gate: a knowledge-base assistant example on Vectorize and a published recal
 
 ## Phase 6: Multi-agent, connections and guardrails
 
+Agents that work together, reach people where they are, and stay within safe limits.
+
 - Subagents and a supervisor agent, including remote agents from Foundry Agent Service.
 - Built-in MCP server, A2A and ACP.
 - Skills, channels (Slack, Discord, Telegram, WhatsApp, GitHub), signals, pub/sub and a
   classifier.
-- Advanced sandboxes: computer, browser, LSP and code mode; Cloudflare Containers as a second
-  sandbox provider.
+- Advanced sandboxes: computer, browser, LSP and code mode; Docker and Cloudflare Containers as
+  more sandbox providers.
 - Processors and guardrails: PII, prompt injection, moderation, token limits.
 - Auth providers and fine-grained authorization.
 - AWS and Azure connectors: DynamoDB, Cosmos DB, S3, Azure Blob, SQS, Service Bus.
@@ -124,6 +129,8 @@ same contracts (`spec/`, the app manifest and the trace conventions).
 
 ## Phase 8: Voice and 1.0
 
-- Voice: text-to-speech, speech-to-text and realtime with two or three providers.
+Voice agents and a stable API.
+
+- Voice: text-to-speech, speech-to-text and realtime (OpenAI, ElevenLabs, Deepgram).
 - Long-tail integrations on demand.
 - A stable API and `krusta` 1.0.
