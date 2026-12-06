@@ -292,6 +292,7 @@ fn tools_schema_and_settings() {
         description: "Weather.".into(),
         input_schema: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
         output_schema: Some(json!({"type": "number"})),
+        requires_approval: false,
     }];
     req.output_schema = Some(json!({"type": "object"}));
     req.settings = ModelSettings {
@@ -335,6 +336,7 @@ fn schemas_are_sent_without_a_root_dollar_schema() {
         description: "Plan.".into(),
         input_schema: schema.clone(),
         output_schema: None,
+        requires_approval: false,
     }];
     req.output_schema = Some(schema);
     let out = to_rig_request(&req).unwrap();

@@ -46,6 +46,8 @@ mcp = ["dep:krusta-mcp"]
 otlp = ["dep:krusta-otlp"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
+# Built-in tools: `http_fetch` (GET a public URL, with SSRF protection).
+tools = ["dep:krusta-tools"]
 
 # Krusta inside a Laravel Rust app (RFC 0007). Needs Rust 1.99+. For the store on the
 # app's database, depend on `krusta-laravel` with its `postgres`, `mysql` or `sqlite`
@@ -73,6 +75,7 @@ krusta-sqlite = { workspace = true, optional = true }
 krusta-server = { workspace = true, optional = true }
 krusta-client = { workspace = true, optional = true }
 krusta-studio = { workspace = true, optional = true }
+krusta-tools = { workspace = true, optional = true }
 # Re-exported, so that typed tools need no direct dependency (already in the graph
 # through krusta-core).
 schemars.workspace = true

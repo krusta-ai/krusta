@@ -95,6 +95,7 @@ impl Tool for Echo {
                 "required": ["query"],
             }),
             output_schema: None,
+            requires_approval: false,
         }
     }
 

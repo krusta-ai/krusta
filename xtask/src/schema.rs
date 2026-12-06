@@ -17,7 +17,7 @@ use krusta_core::connector::{Checkpoint, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::run::{Run, RunStatus, Usage};
-use krusta_core::tool::ToolSpec;
+use krusta_core::tool::{ToolApprovalRequest, ToolApprovalResponse, ToolSpec};
 use krusta_core::trace::SpanRecord;
 use krusta_core::{ErrorBody, ErrorCode, WIRE_VERSION};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -56,6 +56,8 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         RunEvent,
         EventEnvelope,
         ToolSpec,
+        ToolApprovalRequest,
+        ToolApprovalResponse,
         Thread,
         Checkpoint,
         SpanRecord,

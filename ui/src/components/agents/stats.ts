@@ -14,7 +14,7 @@ export interface AgentStats {
   p50Ms: number | null;
   /**
    * Traces started on each of the last `days` days, oldest first (today last). `null` for
-   * days before the oldest trace of a full sample: the sample does not reach them, so
+   * days before the oldest trace of a cut-off sample: the sample does not reach them, so
    * their count is unknown.
    */
   perDay: (number | null)[];
@@ -22,15 +22,9 @@ export interface AgentStats {
 
 /**
  * Count, error rate, median duration and daily activity of `traces`, the agent's latest
- * traces. `sampleLimit` is how many the server was asked for: a sample that size may have
- * cut off older traces.
+ * traces. `cutOff` says the server has older traces than the sample holds.
  */
-export function agentStats(
-  traces: readonly TraceSummary[],
-  nowMs: number,
-  sampleLimit: number,
-  days = 7,
-): AgentStats {
+export function agentStats(traces: readonly TraceSummary[], nowMs: number, cutOff: boolean, days = 7): AgentStats {
   const perDay: (number | null)[] = Array.from({ length: days }, () => 0);
   const startOfToday = new Date(nowMs).setHours(0, 0, 0, 0);
   const dayIndex = (t: TraceSummary) =>
@@ -39,7 +33,7 @@ export function agentStats(
     const index = dayIndex(t);
     if (index >= 0 && index < days) perDay[index] = (perDay[index] ?? 0) + 1;
   }
-  if (traces.length >= sampleLimit) {
+  if (cutOff) {
     const oldest = Math.min(...traces.map(dayIndex));
     for (let i = 0; i < Math.min(oldest, days); i++) perDay[i] = null;
   }

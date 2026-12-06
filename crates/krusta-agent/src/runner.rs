@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_core::stream::BoxStream;
-use krusta_core::Result;
 use krusta_core::event::RunEvent;
-use krusta_core::id::AgentId;
-use krusta_core::runner::{AgentRunner, RunInput};
-use krusta_core::tool::ToolSpec;
+use krusta_core::id::{AgentId, RunId};
+use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::tool::{ToolApprovalResponse, ToolSpec};
+use krusta_core::{Error, Result};
+use serde_json::Value;
 
 use crate::agent::{Agent, end_trace};
 use crate::input::AgentInput;
@@ -29,6 +30,9 @@ use crate::trace::SpanError;
 /// messages and every [`RunEvent::Message`] to the thread, in order, when the run
 /// completes; a failed run persists nothing. Without memory nothing is persisted, and
 /// `thread_id` and `resource_id` only reach the tools.
+///
+/// **Tool approval.** A call that needs approval ends the stream with `suspended` (see
+/// [`AgentStream`]); `resume` continues it with a [`ToolApprovalResponse`] payload.
 #[async_trait]
 impl AgentRunner for Agent {
     fn id(&self) -> &AgentId {
@@ -66,6 +70,31 @@ impl AgentRunner for Agent {
             end_trace(state.tracer(), Some(SpanError::Run(&err))).await;
             return Err(err);
         }
-        Ok(Box::pin(AgentStream::new(run_id, Ok(state))))
+        Ok(Box::pin(AgentStream::new(
+            run_id,
+            Ok(state),
+            Arc::clone(self.suspended()),
+        )))
+    }
+
+    /// Resumes a run suspended for tool approval. `payload` is a
+    /// [`ToolApprovalResponse`], such as `{"approved": true}`; anything else is
+    /// `invalid_input`. Fails before streaming (and leaves the run suspended) like
+    /// [`Agent::resume_stream`]. `context` is not used: the run keeps the instructions it
+    /// resolved when it started.
+    async fn resume(
+        &self,
+        run_id: &RunId,
+        payload: Value,
+        context: RequestContext,
+    ) -> Result<BoxStream<'static, RunEvent>> {
+        let _ = context;
+        let response: ToolApprovalResponse = serde_json::from_value(payload).map_err(|err| {
+            Error::invalid_input(format!(
+                "run `{run_id}`: the resume payload is not a tool approval: {err}"
+            ))
+            .with_source(err)
+        })?;
+        Ok(Box::pin(self.resume_stream(run_id, response)?))
     }
 }

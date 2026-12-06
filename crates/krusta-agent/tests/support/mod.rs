@@ -137,6 +137,7 @@ fn spec(name: &str) -> ToolSpec {
         description: format!("Test tool `{name}`."),
         input_schema: json!({"type": "object"}),
         output_schema: None,
+        requires_approval: false,
     }
 }
 
