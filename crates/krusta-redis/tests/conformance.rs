@@ -5,7 +5,7 @@
 //! parallel and share the server with other users, and removes its keys when it passes.
 
 // Test helpers panic on failure like assertions do.
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,7 +25,7 @@ struct TestRedis {
 
 impl TestRedis {
     /// Connects, or returns `None` (skip) when `KRUSTA_TEST_REDIS_URL` is unset.
-    #[allow(clippy::print_stderr)]
+    #[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
     async fn connect(test: &str) -> Option<Self> {
         let Ok(url) = std::env::var("KRUSTA_TEST_REDIS_URL") else {
             eprintln!("skipping {test}: KRUSTA_TEST_REDIS_URL is not set");

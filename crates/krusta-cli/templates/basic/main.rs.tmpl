@@ -26,7 +26,7 @@ async fn run() -> krusta::Result<()> {
     // First, so a misconfigured production app stops before it starts anything.
     let mut server = secure(Server::builder())?;
 
-    for agent in &config.agents {
+    for agent in config.agents() {
         server = server.agent(Arc::new(build_agent(agent, &dir)?));
     }
     server.build()?.serve_from_env().await

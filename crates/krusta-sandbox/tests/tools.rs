@@ -1,7 +1,7 @@
 //! The tools against local processes confined to a temporary workspace root.
 
 // Test helpers outside `#[test]` functions panic on purpose.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 mod common;
 
@@ -29,7 +29,7 @@ async fn call(ws: &Workspace, run: &RunId, name: &str, input: Value) -> krusta_c
 }
 
 #[tokio::test]
-#[allow(clippy::print_stderr)]
+#[expect(clippy::print_stderr, reason = "tells why a test is skipped")]
 async fn conformance_suite_passes_locally() {
     let root = TempDir::new();
     let (ws, _) = workspace(&root);
