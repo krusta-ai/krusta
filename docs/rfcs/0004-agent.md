@@ -496,7 +496,7 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   tools and `output_schema` together or follow tool schemas better than instructions. A
   step whose assistant message calls `final_answer` ends the loop with `Finished`: its
   arguments are the answer to parse, and a `tool` message closes the step (`final_answer`
-  acknowledged, any other call of that message reported as not run with `cancelled`), so
+  received, any other call of that message reported as not run with `cancelled`), so
   the transcript stays valid for memory and follow-up runs. `AgentOutput::text` is then
   the text of that message, often empty. An answer in plain text is still parsed. A
   correction after invalid arguments comes after that `tool` message. An agent with its
@@ -766,6 +766,11 @@ Rules of `http_fetch`:
 - **Tool timeouts and cancellation of a single call**: none today; a tool that hangs hangs
   the run until the stream is dropped.
 - **A streaming `generate_as`.**
+- **`final_answer` calls in saved history.** A thread answered with `FinalAnswerTool`
+  keeps the `final_answer` call and its result. A later run on that thread that does not
+  offer the tool (for example an agent without tools) sends tool parts with no tools,
+  which some providers reject. Rendering such past calls as text on recall is possible if
+  it shows up.
 - **Live tests** for structured output against Anthropic and OpenAI through
   `krusta-model-rig` are not in this crate: `krusta-model-rig` needs Rust 1.97.1 while this
   crate keeps the workspace MSRV (1.89), so they belong in `krusta-model-rig`'s ignored

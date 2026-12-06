@@ -144,8 +144,13 @@ impl SchemaPrompt {
             return self.schema.clone();
         }
         let mut value = self.schema.clone();
-        // `$ref`s point at the root's `$defs`: keep them at the new root.
-        let defs = value.as_object_mut().and_then(|o| o.remove("$defs"));
+        // `$ref`s point at the root's `$defs`: keep them at the new root. A `$ref` to the
+        // root itself (`#`, a recursive type) now means `value`.
+        let mut defs = value.as_object_mut().and_then(|o| o.remove("$defs"));
+        retarget_root_refs(&mut value);
+        if let Some(defs) = defs.as_mut() {
+            retarget_root_refs(defs);
+        }
         let mut wrapper = json!({
             "type": "object",
             "properties": {"value": value},
@@ -185,9 +190,27 @@ impl SchemaPrompt {
     }
 }
 
+/// Rewrites every `{"$ref": "#"}` in `schema` to point at `#/properties/value`, where the
+/// wrapped root now lives.
+fn retarget_root_refs(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            for (key, value) in object.iter_mut() {
+                if key == "$ref" && value.as_str() == Some("#") {
+                    *value = Value::String("#/properties/value".to_owned());
+                } else {
+                    retarget_root_refs(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(retarget_root_refs),
+        _ => {}
+    }
+}
+
 /// The `tool` message that closes an assistant message which called `final_answer`, so the
-/// transcript stays valid: `final_answer` is acknowledged, any other call in the same
-/// message is reported as not run.
+/// transcript stays valid: `final_answer` is acknowledged as received (whether it parses
+/// is decided after), any other call in the same message is reported as not run.
 pub(crate) fn final_answer_results(message: &Message) -> Message {
     let results = message
         .content
@@ -196,7 +219,7 @@ pub(crate) fn final_answer_results(message: &Message) -> Message {
             ContentPart::ToolCall { call_id, name, .. } => Some(if *name == FINAL_ANSWER_TOOL {
                 ContentPart::ToolResult {
                     call_id: call_id.clone(),
-                    output: json!({"status": "accepted"}),
+                    output: json!({"status": "received"}),
                     is_error: false,
                 }
             } else {
@@ -591,6 +614,27 @@ mod tests {
                 ContentPart::ToolResult { is_error: true, .. }
             ]
         ));
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is used")]
+    enum Tree {
+        Leaf(i32),
+        Node(Vec<Tree>),
+    }
+
+    #[test]
+    fn a_wrapped_recursive_root_points_back_at_value() {
+        let schema = crate::structured::output_schema::<Tree>();
+        assert!(schema.to_string().contains(r##""$ref":"#""##), "{schema}");
+        let prompt =
+            SchemaPrompt::new(schema, SchemaInjection::FinalAnswerTool, SchemaFormat::Full);
+        let wrapped = prompt.tool_schema().to_string();
+        assert!(!wrapped.contains(r##""$ref":"#""##), "{wrapped}");
+        assert!(
+            wrapped.contains(r##""$ref":"#/properties/value""##),
+            "{wrapped}"
+        );
     }
 
     #[test]

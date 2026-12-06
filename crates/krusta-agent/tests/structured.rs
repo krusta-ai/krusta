@@ -710,3 +710,23 @@ async fn a_structuring_model_can_answer_with_the_final_answer_tool() {
     let roles: Vec<Role> = requests[1].messages.iter().map(|m| m.role).collect();
     assert_eq!(roles, [Role::User, Role::Assistant, Role::Tool, Role::User]);
 }
+
+#[tokio::test]
+async fn the_final_answer_on_the_last_allowed_step_finishes() {
+    let model = ScriptedModel::new([calls(&[(
+        "c1",
+        "final_answer",
+        json!({"city": "Recife", "celsius": 29}),
+    )])]);
+
+    let result = agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            final_answer_tool().with_max_steps(std::num::NonZeroU32::MIN),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.city, "Recife");
+    assert_eq!(result.output.stop, krusta_agent::StopReason::Finished);
+}
