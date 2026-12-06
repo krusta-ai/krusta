@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
@@ -21,11 +22,17 @@ use crate::stream::AgentStream;
 use crate::structured;
 use crate::trace::{RunTracer, SpanError};
 
-/// Default for [`AgentBuilder::max_steps`].
-pub const DEFAULT_MAX_STEPS: u32 = 10;
+/// Default for [`AgentBuilder::max_steps`]: 10.
+pub const DEFAULT_MAX_STEPS: NonZeroU32 = match NonZeroU32::new(10) {
+    Some(steps) => steps,
+    None => NonZeroU32::MIN,
+};
 
-/// Default for [`AgentBuilder::max_parallel_tools`].
-pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
+/// Default for [`AgentBuilder::max_parallel_tools`]: 8.
+pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = match NonZeroUsize::new(8) {
+    Some(max) => max,
+    None => NonZeroUsize::MIN,
+};
 
 /// Builds the system instructions of a run from its [`RequestContext`].
 type InstructionsFn = dyn Fn(&RequestContext) -> String + Send + Sync;
@@ -69,8 +76,8 @@ pub(crate) struct AgentConfig {
     /// The specs of `tools`, in the same order, built once: each run copies them once
     /// (not once per model call).
     pub(crate) tool_specs: Vec<ToolSpec>,
-    pub(crate) max_steps: u32,
-    pub(crate) max_parallel_tools: usize,
+    pub(crate) max_steps: NonZeroU32,
+    pub(crate) max_parallel_tools: NonZeroUsize,
     pub(crate) settings: ModelSettings,
     pub(crate) memory: Option<Memory>,
     pub(crate) traces: Option<Arc<dyn TraceExporter>>,
@@ -131,9 +138,29 @@ impl fmt::Debug for Agent {
 }
 
 impl Agent {
-    /// Starts building an agent with id `id` (validated by [`AgentBuilder::build`]).
-    pub fn builder(id: impl AsRef<str>) -> AgentBuilder {
-        AgentBuilder::new(id.as_ref().to_owned())
+    /// Starts building an agent with id `id`.
+    ///
+    /// Takes an [`AgentId`] as is, or a `&str` or `String` that is validated here; an
+    /// invalid id is reported by [`AgentBuilder::build`] (`invalid_input`), so the builder
+    /// chain stays free of `?`. The bound is `Error: Into<Error>` rather than
+    /// `Error = Error` because an `AgentId` converts into itself with
+    /// [`Infallible`](std::convert::Infallible) as the error.
+    ///
+    /// ```
+    /// use krusta_agent::Agent;
+    /// use krusta_core::id::AgentId;
+    ///
+    /// let id = AgentId::try_from("support")?;
+    /// let _ = Agent::builder(id);
+    /// let _ = Agent::builder("support");
+    /// let _ = Agent::builder(String::from("support"));
+    ///
+    /// let err = Agent::builder("not valid").build().unwrap_err();
+    /// assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn builder(id: impl TryInto<AgentId, Error: Into<Error>>) -> AgentBuilder {
+        AgentBuilder::new(id.try_into().map_err(Into::into))
     }
 
     /// The agent's id.
@@ -152,12 +179,12 @@ impl Agent {
     }
 
     /// Maximum number of model calls per run.
-    pub fn max_steps(&self) -> u32 {
+    pub fn max_steps(&self) -> NonZeroU32 {
         self.config.max_steps
     }
 
     /// Maximum number of tool calls of one step that run at the same time.
-    pub fn max_parallel_tools(&self) -> usize {
+    pub fn max_parallel_tools(&self) -> NonZeroUsize {
         self.config.max_parallel_tools
     }
 
@@ -168,8 +195,8 @@ impl Agent {
 
     /// Runs the agent to completion.
     ///
-    /// Fails with `invalid_input` for empty input, `max_steps` of 0 or (with memory) a
-    /// thread without a resource; with the memory's error (`not_found` for a thread of
+    /// Fails with `invalid_input` for empty input or (with memory) a thread without a
+    /// resource; with the memory's error (`not_found` for a thread of
     /// another resource) when recalling or saving the history fails; and with the model's
     /// error (usually `model`, `rate_limited` or `timeout`) when a model call fails.
     /// Reaching `max_steps` is not an error: see [`StopReason::MaxSteps`].
@@ -394,13 +421,15 @@ pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<Span
 #[must_use]
 #[derive(Clone)]
 pub struct AgentBuilder {
-    id: String,
+    /// The validated id, or why it is invalid (reported by `build`). The error is in an
+    /// `Arc` because `Error` is not `Clone` and the builder is.
+    id: std::result::Result<AgentId, Arc<Error>>,
     description: Option<String>,
     model: Option<Arc<dyn ModelProvider>>,
     instructions: Instructions,
     tools: Vec<Arc<dyn Tool>>,
-    max_steps: u32,
-    max_parallel_tools: usize,
+    max_steps: NonZeroU32,
+    max_parallel_tools: NonZeroUsize,
     settings: ModelSettings,
     memory: Option<Memory>,
     traces: Option<Arc<dyn TraceExporter>>,
@@ -421,9 +450,9 @@ impl fmt::Debug for AgentBuilder {
 }
 
 impl AgentBuilder {
-    fn new(id: String) -> Self {
+    fn new(id: Result<AgentId>) -> Self {
         Self {
-            id,
+            id: id.map_err(Arc::new),
             description: None,
             model: None,
             instructions: Instructions::None,
@@ -493,17 +522,17 @@ impl AgentBuilder {
         self
     }
 
-    /// Maximum number of model calls per run. Default 10; 0 is invalid.
-    pub fn max_steps(mut self, max_steps: u32) -> Self {
+    /// Maximum number of model calls per run. Default [`DEFAULT_MAX_STEPS`] (10).
+    pub fn max_steps(mut self, max_steps: NonZeroU32) -> Self {
         self.max_steps = max_steps;
         self
     }
 
     /// Maximum number of tool calls of one step that run at the same time. Default
-    /// [`DEFAULT_MAX_PARALLEL_TOOLS`]; 0 is invalid.
+    /// [`DEFAULT_MAX_PARALLEL_TOOLS`] (8).
     ///
     /// Calls beyond the cap wait for a running one to finish; results keep call order.
-    pub fn max_parallel_tools(mut self, max_parallel_tools: usize) -> Self {
+    pub fn max_parallel_tools(mut self, max_parallel_tools: NonZeroUsize) -> Self {
         self.max_parallel_tools = max_parallel_tools;
         self
     }
@@ -575,23 +604,18 @@ impl AgentBuilder {
 
     /// Checks the configuration and builds the agent.
     ///
-    /// Fails with `invalid_input` when the id is invalid, the model is missing,
-    /// `max_steps` or `max_parallel_tools` is 0, or two tools share a name.
+    /// Fails with `invalid_input` when the id given to [`Agent::builder`] is invalid, the
+    /// model is missing, or two tools share a name.
     pub fn build(self) -> Result<Agent> {
-        let id = AgentId::try_from(self.id)?;
+        // A builder cloned before `build` shares the error: that copy keeps its code and
+        // message but not its source.
+        let id = self.id.map_err(|err| {
+            Arc::try_unwrap(err)
+                .unwrap_or_else(|shared| Error::new(shared.code(), shared.message()))
+        })?;
         let model = self
             .model
             .ok_or_else(|| Error::invalid_input(format!("agent `{id}` needs a model")))?;
-        if self.max_steps == 0 {
-            return Err(Error::invalid_input(format!(
-                "agent `{id}`: max_steps must be at least 1"
-            )));
-        }
-        if self.max_parallel_tools == 0 {
-            return Err(Error::invalid_input(format!(
-                "agent `{id}`: max_parallel_tools must be at least 1"
-            )));
-        }
         let mut names = HashSet::new();
         let mut tools = Vec::with_capacity(self.tools.len());
         for tool in self.tools {

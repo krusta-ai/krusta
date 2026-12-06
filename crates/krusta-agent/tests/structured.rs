@@ -156,7 +156,7 @@ async fn max_steps_fails_without_a_retry() {
         .generate_as::<Weather>(
             "Weather?",
             GenerateOptions::default()
-                .with_max_steps(1)
+                .with_max_steps(std::num::NonZeroU32::MIN)
                 .with_structured_retries(3),
         )
         .await

@@ -115,7 +115,7 @@ fn agent() -> Agent {
         })
         .instructions("You are a helpful assistant.")
         .tools(tools)
-        .max_steps(u32::try_from(STEPS).unwrap())
+        .max_steps(std::num::NonZeroU32::new(u32::try_from(STEPS).unwrap()).unwrap())
         .build()
         .unwrap()
 }
