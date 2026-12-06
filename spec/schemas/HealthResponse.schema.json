@@ -1,7 +1,7 @@
 {
   "$defs": {
     "HealthStatus": {
-      "description": "Value of [`HealthResponse::status`]. An open enum: values may be added in `v1`.",
+      "description": "Value of the `status` field of `HealthResponse`. An open enum: values may be added in `v1`.",
       "oneOf": [
         {
           "const": "ok",

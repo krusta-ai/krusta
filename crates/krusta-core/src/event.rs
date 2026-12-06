@@ -70,7 +70,7 @@ pub enum RunEvent {
         payload: Value,
     },
     /// The run reached a terminal status. Always the last event of the run; a stream may
-    /// also end earlier at [`RunEvent::Suspended`] and continue after a resume.
+    /// also end earlier at `suspended` and continue after a resume.
     RunFinished {
         /// Final status: `completed`, `failed` or `cancelled`.
         status: RunStatus,
@@ -117,6 +117,19 @@ mod tests {
         );
         let back: EventEnvelope = serde_json::from_value(value).unwrap();
         assert_eq!(back, env);
+    }
+
+    #[test]
+    fn message_event_wire_format() {
+        let message = Message::assistant("Oi");
+        let event = RunEvent::Message {
+            message: message.clone(),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "message");
+        assert_eq!(value["message"]["role"], "assistant");
+        let back: RunEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(back, RunEvent::Message { message });
     }
 
     #[test]

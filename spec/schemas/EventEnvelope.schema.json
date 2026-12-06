@@ -557,7 +557,7 @@
       "type": "object"
     },
     {
-      "description": "The run reached a terminal status. Always the last event of the run; a stream may\nalso end earlier at [`RunEvent::Suspended`] and continue after a resume.",
+      "description": "The run reached a terminal status. Always the last event of the run; a stream may\nalso end earlier at `suspended` and continue after a resume.",
       "properties": {
         "error": {
           "anyOf": [

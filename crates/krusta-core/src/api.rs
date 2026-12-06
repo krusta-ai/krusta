@@ -17,7 +17,7 @@ use crate::run::Run;
 use crate::tool::ToolSpec;
 use crate::trace::{SpanRecord, SpanStatus, UnixNanos};
 
-/// Value of [`HealthResponse::status`]. An open enum: values may be added in `v1`.
+/// Value of the `status` field of `HealthResponse`. An open enum: values may be added in `v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
