@@ -77,7 +77,8 @@ pub enum SchemaInjection {
     /// providers that cannot combine tools with `output_schema`, or follow tool schemas
     /// better than instructions. A schema that is not an object is wrapped as
     /// `{ value: ... }`. A plain-text answer is still parsed; an agent with its own tool
-    /// named `final_answer` fails with `invalid_input`.
+    /// named `final_answer` fails with `invalid_input` (unless a structuring model
+    /// answers, which has none of the agent's tools).
     FinalAnswerTool,
 }
 
