@@ -175,10 +175,10 @@ impl Krusta {
 /// The caller of a Laravel request as Krusta sees it: a `RequestContext` whose `caller` is
 /// `Caller::new(Some(Principal::User { user_id }), scope)`, with the `UserId`
 /// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json` (without
-/// quotes for string ids), and `scope` the root of `KrustaUser::tenant`, or
-/// `Scope::local()` when it is `None` (what `RequestContext::for_user` builds). An id that
-/// fails `UserId`, or a tenant that fails `TenantId`, is `invalid_input`. `None` for a
-/// guest. [`forward`] uses it too, so a run
+/// quotes for string ids), and `scope` is `Scope::tenant(id)` (no project) for the id
+/// `KrustaUser::tenant` names, or `Scope::local()` when it is `None` (what
+/// `RequestContext::for_user` builds). An id that fails `UserId`, or a tenant that fails
+/// `TenantId`, is `invalid_input`, like an invalid `KIND`. `None` for a guest. [`forward`] uses it too, so a run
 /// started from a controller is visible to the same user through the API.
 pub async fn caller<U: KrustaUser>(
     auth: &laravel::auth::Auth<U>,
@@ -193,10 +193,12 @@ pub trait KrustaUser: Authenticatable {
     const KIND: &'static str;
 
     /// The tenant this user acts in (RFC 0011): the relation that is the tenant, such as
-    /// the current team, as a `TenantId` string. Provided: `None`, the `default` tenant,
-    /// so a single-tenant app writes nothing. Read from the loaded user, so it is a column
-    /// of the user (`current_team_id`), not a query; an app whose tenant needs a query
-    /// wraps `LaravelAuth` in its own `Authenticator`.
+    /// the current team, as a `TenantId` string, validated once by `caller` (a plain,
+    /// infallible read, so the app writes one line). Provided: `None`, the `default`
+    /// tenant, so a single-tenant app writes nothing. Read from the loaded user, so it is
+    /// a field of the user (`current_team_id`), not a query. Krusta trusts it as given: it
+    /// must name a tenant the user belongs to (the app checks membership when the user
+    /// switches teams or leaves one).
     fn tenant(&self) -> Option<String> {
         None
     }
@@ -301,8 +303,15 @@ impl krusta_laravel::KrustaUser for User {
 }
 ```
 
-A user switching teams sees the other team's threads and runs on the next request, since
-every key carries the tenant. One mount serves one user type; an app
+A tenant other than `default` also needs the server in multi-tenant mode: the app builds
+the server it passes to `Krusta::new` with `TenancyMode::Multi` (RFC 0006 and RFC 0011).
+In that mode a user whose `tenant()` is `None` is answered `401`, so a user without a team
+gets a personal one (as Jetstream does) or is kept out by the app. A user switching teams
+then sees the other team's threads and runs on the next request, since every key carries
+the tenant. An app whose tenant needs a query loads it into the user (its own
+`UserProvider` whose lookup joins the team), so `tenant()` stays a plain read and
+`caller`, `forward` and the API agree; wrapping `LaravelAuth` in another `Authenticator`
+would change the API only, not runs started from controllers or the queue. One mount serves one user type; an app
 with another user type (API clients) implements `KrustaUser` for it with another `KIND`
 and mounts the routes a second time, in the `api` group, with that type. In the `api`
 group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails the
