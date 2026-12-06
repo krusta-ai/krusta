@@ -1,0 +1,2 @@
+# Stops Clippy from reading the Krusta repository's settings above this app.
+msrv = "1.99"
