@@ -473,13 +473,12 @@ impl RunManager {
             // Created at the same moment by someone else: a taken id answers `404`, unless
             // the caller itself created it (then it is the thread just checked for).
             Err(err) if err.code() == ErrorCode::Conflict => {
-                if access::owned_thread(store, thread_id, caller)
-                    .await?
-                    .is_some()
-                {
-                    Ok(Some(resource))
-                } else {
-                    Err(Error::not_found("thread", thread_id))
+                match access::owned_thread(store, thread_id, caller).await? {
+                    Some(mine) if mine.resource_id != resource => Err(Error::conflict(format!(
+                        "thread `{thread_id}` belongs to another resource"
+                    ))),
+                    Some(_) => Ok(Some(resource)),
+                    None => Err(Error::not_found("thread", thread_id)),
                 }
             }
             Err(err) => Err(err),

@@ -1153,6 +1153,41 @@ async fn a_thread_id_taken_concurrently_is_not_found() {
     );
 }
 
+/// A resource whose newest thread belongs to another caller (two callers claimed it at
+/// the same moment) is not usable, even through the caller's own older thread.
+#[tokio::test]
+async fn a_resource_held_by_another_caller_is_not_found() {
+    use krusta_core::connector::ThreadStore;
+
+    let store = Arc::new(krusta_core::memory::MemoryStore::default());
+    let resource = krusta_core::id::ResourceId::try_from("r1").unwrap();
+    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "intruder", 2_000)] {
+        let mut thread = krusta_core::connector::Thread::new(resource.clone());
+        thread.id = ThreadId::try_from(id).unwrap();
+        thread.owner = Some(Owner {
+            user_id: Some(user.into()),
+            tenant_id: None,
+        });
+        thread.created_at = krusta_core::time::Timestamp(millis);
+        store.create_thread(&thread).await.unwrap();
+    }
+    let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
+    let router = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .store(store)
+        .auth(Arc::new(auth))
+        .build()
+        .unwrap()
+        .router();
+    for resource in [Some("r1"), None] {
+        assert_eq!(
+            run_in_thread(&router, TOKEN, Some("t1"), resource).await,
+            StatusCode::NOT_FOUND,
+            "{resource:?}"
+        );
+    }
+}
+
 /// A span of `trace` that names `run`.
 fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::SpanRecord {
     let mut attributes = serde_json::Map::new();
