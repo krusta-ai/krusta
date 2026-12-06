@@ -86,6 +86,15 @@ export function applyEvent(turn: AssistantTurn, event: StreamEvent): AssistantTu
             : part,
         ),
       };
+    case "usage":
+      // Per-call usage: keep a running total so cancelled runs still show what they used.
+      return {
+        ...next,
+        usage: {
+          input_tokens: (turn.usage?.input_tokens ?? 0) + (event.usage.input_tokens ?? 0),
+          output_tokens: (turn.usage?.output_tokens ?? 0) + (event.usage.output_tokens ?? 0),
+        },
+      };
     case "message":
       // The complete message, sent after the deltas that built it: already shown.
       return next;

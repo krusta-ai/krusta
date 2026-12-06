@@ -1,10 +1,19 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
-import { useEffect, useRef, useState, type SyntheticEvent, type KeyboardEvent } from "react";
-import { ApiError, cancelRun, streamRun } from "../api/client";
-import type { ErrorBody } from "../api/types";
-import { ErrorNotice, Json, RunBadge } from "../components/common";
-import { applyEvent, emptyAssistantTurn, type AssistantPart, type AssistantTurn, type ChatTurn } from "../lib/chat";
+import { Bot, Plus } from "lucide-react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { ApiError, cancelRun, listAgents, streamRun } from "@/api/client";
+import type { ErrorBody } from "@/api/types";
+import { ErrorNotice } from "@/components/common";
+import { CrumbSep, TopBar } from "@/components/page";
+import { Composer } from "@/components/playground/composer";
+import { useRunTrace } from "@/components/playground/hooks";
+import { AssistantMessage, UserMessage } from "@/components/playground/message";
+import { RunPanel, type PanelTab } from "@/components/playground/run-panel";
+import { Button } from "@/components/ui/button";
+import { applyEvent, emptyAssistantTurn, type AssistantTurn, type ChatTurn } from "@/lib/chat";
+import { setLastAgent } from "@/lib/last-agent";
+import { finishTimeline, recordEvent, startTimeline, type Timeline } from "@/lib/playground-timeline";
 
 function newThreadId(): string {
   return `studio-${crypto.randomUUID()}`;
@@ -18,16 +27,24 @@ function errorBody(err: unknown): ErrorBody {
 /** Chat with one agent, streaming its run events. */
 export function PlaygroundPage() {
   const { agentId } = useParams({ from: "/agents/$agentId" });
+  useEffect(() => {
+    setLastAgent(agentId);
+  }, [agentId]);
   // A new agent starts a new conversation.
   return <Chat key={agentId} agentId={agentId} />;
 }
 
 function Chat({ agentId }: { agentId: string }) {
   const queryClient = useQueryClient();
+  const agents = useQuery({ queryKey: ["agents"], queryFn: ({ signal }) => listAgents(signal) });
+  const agent = agents.data?.items.find((a) => a.id === agentId);
   const [threadId, setThreadId] = useState(newThreadId);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
+  // Browser-side timing of each assistant turn, in the same order as the assistant turns.
+  const [timelines, setTimelines] = useState<Timeline[]>([]);
   const [input, setInput] = useState("");
   const [abort, setAbort] = useState<AbortController | null>(null);
+  const [panelTab, setPanelTab] = useState<PanelTab>("run");
   const bottom = useRef<HTMLDivElement>(null);
   // Id of the run being streamed. Runs outlive the connection, so leaving the page or
   // starting a new chat must cancel it on the server, not just close the stream.
@@ -51,11 +68,18 @@ function Chat({ agentId }: { agentId: string }) {
       return last?.role === "assistant" ? [...prev.slice(0, -1), fn(last)] : prev;
     });
   };
+  const updateTimeline = (fn: (timeline: Timeline) => Timeline) => {
+    setTimelines((prev) => {
+      const last = prev.at(-1);
+      return last ? [...prev.slice(0, -1), fn(last)] : prev;
+    });
+  };
 
   const send = async (text: string) => {
     const controller = new AbortController();
     setAbort(controller);
     setTurns((prev) => [...prev, { role: "user", text }, emptyAssistantTurn()]);
+    setTimelines((prev) => [...prev, startTimeline(Date.now())]);
     try {
       await streamRun(
         agentId,
@@ -71,6 +95,8 @@ function Chat({ agentId }: { agentId: string }) {
             if (controller.signal.aborted) return;
             activeRun.current = event.type === "run_finished" ? undefined : (activeRun.current ?? event.run_id);
             updateLast((turn) => applyEvent(turn, event));
+            const now = Date.now();
+            updateTimeline((timeline) => recordEvent(timeline, event, now));
           },
         },
         controller.signal,
@@ -89,6 +115,8 @@ function Chat({ agentId }: { agentId: string }) {
     } finally {
       activeRun.current = undefined;
       setAbort(null);
+      const now = Date.now();
+      updateTimeline((timeline) => finishTimeline(timeline, now));
       void queryClient.invalidateQueries({ queryKey: ["traces"] });
     }
   };
@@ -99,10 +127,6 @@ function Chat({ agentId }: { agentId: string }) {
     if (text === "" || busy) return;
     setInput("");
     void send(text);
-  };
-
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
   };
 
   // The run outlives the connection, so Stop cancels it on the server; it waits until the
@@ -120,143 +144,117 @@ function Chat({ agentId }: { agentId: string }) {
   const reset = () => {
     stop();
     setTurns([]);
+    setTimelines([]);
     setThreadId(newThreadId());
   };
 
+  const latest = lastTurn?.role === "assistant" ? lastTurn : undefined;
+  const latestTrace = useRunTrace(agentId, latest?.run_id, latest !== undefined && !busy);
+  let assistantIndex = 0;
+
   return (
-    <section className="page chat-page">
-      <header className="page-header row between">
-        <div>
-          <p className="crumbs">
-            <Link to="/agents">Agents</Link> /
-          </p>
-          <h1>{agentId}</h1>
-        </div>
-        <div className="row">
-          <Link to="/traces" search={{ agent: agentId }} className="button">
+    <div className="flex h-full min-h-0 flex-col">
+      <TopBar
+        crumbs={
+          <>
+            <Link to="/agents" className="hover:text-foreground">
+              Agents
+            </Link>
+            <CrumbSep />
+            <span>{agentId}</span>
+          </>
+        }
+      >
+        <Button variant="ghost" asChild>
+          <Link to="/traces" search={{ agent: agentId }}>
             Traces
           </Link>
-          <button type="button" className="button" onClick={reset} disabled={turns.length === 0}>
-            New chat
-          </button>
-        </div>
-      </header>
+        </Button>
+        <Button onClick={reset} disabled={turns.length === 0}>
+          <Plus aria-hidden />
+          New chat
+        </Button>
+      </TopBar>
 
-      <div className="transcript" aria-live="polite">
-        {turns.length === 0 && (
-          <div className="empty">
-            <p>Send a message to start a run.</p>
-            <p className="muted">Text, reasoning and tool calls stream in as the agent works.</p>
-          </div>
-        )}
-        {turns.map((turn, i) =>
-          turn.role === "user" ? (
-            <div key={i} className="turn user">
-              <p>{turn.text}</p>
+      <div className="flex min-h-0 grow">
+        <section aria-label="Conversation" className="flex min-w-0 grow flex-col px-7 pt-6 pb-5">
+          <div className="mx-auto flex min-h-0 w-full max-w-[720px] grow flex-col gap-[18px]">
+            <div className="-mx-2 flex min-h-0 grow flex-col gap-[18px] overflow-y-auto px-2" aria-live="polite">
+              {agents.isError && <ErrorNotice error={agents.error} />}
+              {agents.isSuccess && !agent && (
+                <ErrorNotice error={new Error(`The server has no agent named "${agentId}".`)} />
+              )}
+              {turns.length === 0 && (
+                <div className="m-auto flex max-w-md flex-col items-center gap-2 text-center">
+                  <span className="grid size-10 place-items-center rounded-[10px] border border-[#26262b] bg-accent">
+                    <Bot className="size-5 text-ember" aria-hidden />
+                  </span>
+                  <p className="text-[15px] font-medium">Chat with {agentId}</p>
+                  {agent?.description && <p className="text-muted-foreground">{agent.description}</p>}
+                  <p className="text-subtle">Text, reasoning and tool calls stream in as the agent works.</p>
+                </div>
+              )}
+              {turns.map((turn, i) => {
+                if (turn.role === "user") return <UserMessage key={i} text={turn.text} />;
+                const timeline = timelines[assistantIndex++];
+                return (
+                  <AssistantTurnView
+                    key={i}
+                    agentId={agentId}
+                    turn={turn}
+                    timeline={timeline}
+                    finished={!(busy && i === turns.length - 1)}
+                  />
+                );
+              })}
+              <div ref={bottom} />
             </div>
-          ) : (
-            <AssistantView key={i} turn={turn} />
-          ),
-        )}
-        <div ref={bottom} />
-      </div>
 
-      <form className="composer" onSubmit={submit}>
-        <textarea
-          aria-label="Message"
-          placeholder={`Message ${agentId}…  (Enter to send, Shift+Enter for a new line)`}
-          value={input}
-          rows={2}
-          onChange={(e) => {
-            setInput(e.target.value);
-          }}
-          onKeyDown={onKeyDown}
+            <Composer
+              agentId={agentId}
+              value={input}
+              onChange={setInput}
+              onSubmit={submit}
+              busy={busy}
+              canStop={runningId !== undefined}
+              onStop={stop}
+              toolCount={agent?.tools.length}
+              onShowTools={() => {
+                setPanelTab("config");
+              }}
+            />
+          </div>
+        </section>
+
+        <RunPanel
+          tab={panelTab}
+          onTabChange={setPanelTab}
+          agentId={agentId}
+          agent={agent}
+          threadId={threadId}
+          turn={latest}
+          timeline={latest ? timelines.at(-1) : undefined}
+          trace={latestTrace}
         />
-        {busy ? (
-          <button type="button" className="button" onClick={stop} disabled={runningId === undefined}>
-            Stop
-          </button>
-        ) : (
-          <button type="submit" className="button primary" disabled={input.trim() === ""}>
-            Send
-          </button>
-        )}
-      </form>
-    </section>
-  );
-}
-
-function AssistantView({ turn }: { turn: AssistantTurn }) {
-  const usage = turn.usage;
-  return (
-    <div className="turn assistant">
-      {turn.parts.length === 0 && turn.status === "streaming" && <p className="muted typing">Thinking…</p>}
-      {turn.parts.map((part, i) => (
-        <PartView key={i} part={part} />
-      ))}
-      {turn.error && <ErrorNotice error={new ApiError(-1, turn.error, turn.error.message)} />}
-      <footer className="turn-meta">
-        <RunBadge status={turn.status} />
-        {turn.run_id && <code>{turn.run_id}</code>}
-        {usage && (
-          <span>
-            {usage.input_tokens ?? 0} in · {usage.output_tokens ?? 0} out tokens
-          </span>
-        )}
-      </footer>
+      </div>
     </div>
   );
 }
 
-function PartView({ part }: { part: AssistantPart }) {
-  switch (part.type) {
-    case "text":
-      return <p className="text">{part.text}</p>;
-    case "reasoning":
-      return (
-        <details className="block reasoning">
-          <summary>Reasoning</summary>
-          <p className="text">{part.text}</p>
-        </details>
-      );
-    case "tool": {
-      const state = part.result ? (part.result.is_error ? "error" : "ok") : "running";
-      return (
-        <details className={`block tool tool-${state}`}>
-          <summary>
-            <span className="tool-icon" aria-hidden>
-              ƒ
-            </span>
-            <code>{part.name}</code>
-            <span className="muted">{state === "running" ? "running…" : state === "error" ? "failed" : "done"}</span>
-          </summary>
-          <h3>Arguments</h3>
-          <Json value={part.arguments} />
-          {part.result && (
-            <>
-              <h3>{part.result.is_error ? "Error" : "Output"}</h3>
-              <Json value={part.result.output} />
-            </>
-          )}
-        </details>
-      );
-    }
-    case "suspended":
-      return (
-        <div className="notice notice-warn">
-          <strong>Run suspended: {part.reason}</strong>
-          <span>It waits to be resumed (for example after an approval).</span>
-          {part.payload !== null && <Json value={part.payload} />}
-        </div>
-      );
-    case "event":
-      return (
-        <details className="block">
-          <summary>
-            Event <code>{part.event_type}</code>
-          </summary>
-          <Json value={part.raw} />
-        </details>
-      );
-  }
+/** An assistant turn with the link to its trace once the run is over. */
+function AssistantTurnView({
+  agentId,
+  turn,
+  timeline,
+  finished,
+}: {
+  agentId: string;
+  turn: AssistantTurn;
+  timeline: Timeline | undefined;
+  finished: boolean;
+}) {
+  const trace = useRunTrace(agentId, turn.run_id, finished);
+  return (
+    <AssistantMessage turn={turn} timeline={timeline} traceId={trace.type === "found" ? trace.traceId : undefined} />
+  );
 }
