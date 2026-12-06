@@ -7,6 +7,7 @@ use crate::api::CreateRunRequest;
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::{ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use crate::journal::StepRecord;
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::principal::{Principal, PrincipalKey};
@@ -413,6 +414,33 @@ pub trait ThreadStore: Send + Sync {
 ///     `transition_fenced_run` checks `to.id` first, like `transition_run`.
 ///   - `put_run` and `transition_run` do not touch a run's claim. A worker that holds a
 ///     claim writes the run only through the fenced methods.
+/// - The run journal (RFC 0012, [`crate::journal`]) is optional too, and needs run claims:
+///   `begin_step`, `retry_step`, `finish_step`, `get_step` and `list_steps` come together
+///   or not at all. A run that needs the journal on a store without it fails before its
+///   first effect, never halfway. Records are keyed by `(tenant_id, run_id, seq)`.
+///   - The three writes check `fence` in the same atomic step as the write (the
+///     transaction of the write, where the backend has one) and fail with `conflict`,
+///     writing nothing, when it is not current. A `fence` of another run than the record's
+///     is a bug in the caller: `internal`, nothing written. So is a record (or `run` of
+///     `finish_step`) whose `tenant_id` differs from the `tenant` argument, or a `run` of
+///     `finish_step` that is not the record's run.
+///   - `begin_step` writes a `started` record. It fails with `conflict` when its `seq` is
+///     not the run's next number (0 for the first, then the highest `seq + 1`, without
+///     gaps), and with `invalid_input` when the record is not `started` or its `attempt`
+///     is not 1.
+///   - `retry_step` takes over the `started` record `seq` for another attempt: its
+///     `attempt` becomes `expected_attempt + 1`. `not_found` for a missing record;
+///     `conflict` when it is not `started` or its attempt is not `expected_attempt`, so
+///     only one of two workers retrying the same attempt succeeds.
+///   - `finish_step` replaces the `started` record of the same `seq` with `record`, whose
+///     state is no longer `started`, and replaces the run with `run` (usage,
+///     `usage_through_seq`, status, `updated_at`) in the same transaction where the
+///     backend has one. A backend without transactions writes the step first. `not_found`
+///     for a missing record; `conflict` when the stored record is not `started` or has
+///     another `attempt`; `invalid_input` when `record` is still `started`.
+///   - `get_step` returns `Ok(None)` for a missing record. `list_steps` returns the records
+///     with `seq` above `after` (all when `None`), in `seq` order.
+///   - Deleting a run deletes its journal.
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// Inserts or replaces a run in its `tenant_id`.
@@ -539,6 +567,79 @@ pub trait RunStore: Send + Sync {
         let _ = (tenant, id, from, to, fence);
         Err(Error::unsupported("this store cannot keep run claims"))
     }
+
+    /// Writes a `started` journal record with the run's next `seq`, only while `fence` is
+    /// current.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        let _ = (tenant, record, fence);
+        Err(Error::unsupported("this store cannot keep a run journal"))
+    }
+
+    /// Takes over the `started` record `seq` of run `run` for another attempt, if its
+    /// attempt is still `expected_attempt`.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        let _ = (tenant, run, seq, expected_attempt, fence);
+        Err(Error::unsupported("this store cannot keep a run journal"))
+    }
+
+    /// Writes the outcome of a `started` record and the run with its new usage, in one
+    /// transaction where the backend has one.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        let _ = (tenant, record, run, fence);
+        Err(Error::unsupported("this store cannot keep a run journal"))
+    }
+
+    /// Reads the journal record `seq` of run `run`.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        let _ = (tenant, run, seq);
+        Err(Error::unsupported("this store cannot keep a run journal"))
+    }
+
+    /// Lists the journal records of run `run` with `seq` above `after` (all when `None`),
+    /// in `seq` order.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        let _ = (tenant, run, after, page);
+        Err(Error::unsupported("this store cannot keep a run journal"))
+    }
 }
 
 /// Everything the agent runtime persists. Implemented automatically for any type that
@@ -646,6 +747,54 @@ mod claim_tests {
                 .code(),
             store
                 .put_fenced_checkpoint(&tenant, &checkpoint, &fence)
+                .await
+                .unwrap_err()
+                .code(),
+        ];
+        assert!(codes.iter().all(|code| *code == ErrorCode::Unsupported));
+    }
+
+    /// Without an implementation, every journal method answers `unsupported`, also through
+    /// an `Arc`.
+    #[tokio::test]
+    async fn journal_methods_are_unsupported_by_default() {
+        use crate::journal::StepKind;
+
+        let store: Arc<dyn RunStore> = Arc::new(Plain);
+        let tenant = TenantId::local();
+        let agent = crate::id::AgentId::try_from("support").unwrap();
+        let run = Run::for_agent(agent);
+        let fence = Fence::new(run.id.clone(), 1);
+        let record = StepRecord::started(
+            tenant.clone(),
+            run.id.clone(),
+            0,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp(0),
+        );
+        let codes = [
+            store
+                .begin_step(&tenant, &record, &fence)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .retry_step(&tenant, &run.id, 0, 1, &fence)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .finish_step(&tenant, &record, &run, &fence)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .get_step(&tenant, &run.id, 0)
+                .await
+                .unwrap_err()
+                .code(),
+            store
+                .list_steps(&tenant, &run.id, None, &PageRequest::default())
                 .await
                 .unwrap_err()
                 .code(),

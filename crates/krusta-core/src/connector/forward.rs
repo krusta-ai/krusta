@@ -19,6 +19,7 @@ use super::{
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
 use crate::error::Result;
 use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
+use crate::journal::StepRecord;
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -153,6 +154,50 @@ macro_rules! forward {
                 fence: &Fence,
             ) -> Result<bool> {
                 (**self).transition_fenced_run(tenant, id, from, to, fence).await
+            }
+            async fn begin_step(
+                &self,
+                tenant: &TenantId,
+                record: &StepRecord,
+                fence: &Fence,
+            ) -> Result<()> {
+                (**self).begin_step(tenant, record, fence).await
+            }
+            async fn retry_step(
+                &self,
+                tenant: &TenantId,
+                run: &RunId,
+                seq: u64,
+                expected_attempt: u32,
+                fence: &Fence,
+            ) -> Result<()> {
+                (**self).retry_step(tenant, run, seq, expected_attempt, fence).await
+            }
+            async fn finish_step(
+                &self,
+                tenant: &TenantId,
+                record: &StepRecord,
+                run: &Run,
+                fence: &Fence,
+            ) -> Result<()> {
+                (**self).finish_step(tenant, record, run, fence).await
+            }
+            async fn get_step(
+                &self,
+                tenant: &TenantId,
+                run: &RunId,
+                seq: u64,
+            ) -> Result<Option<StepRecord>> {
+                (**self).get_step(tenant, run, seq).await
+            }
+            async fn list_steps(
+                &self,
+                tenant: &TenantId,
+                run: &RunId,
+                after: Option<u64>,
+                page: &PageRequest,
+            ) -> Result<Page<StepRecord>> {
+                (**self).list_steps(tenant, run, after, page).await
             }
         }
 

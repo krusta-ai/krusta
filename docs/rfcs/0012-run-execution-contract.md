@@ -359,7 +359,14 @@ pub trait RunStore: Send + Sync {
 ```
 
 - A record whose `tenant_id` differs from the `tenant` argument fails with `internal` and
-  changes nothing (the RFC 0011 rule).
+  changes nothing (the RFC 0011 rule). So does a `fence` of another run, or a `run` of
+  `finish_step` that is not the record's run.
+- `begin_step` takes a record that is `started` with `attempt` 1, or fails with
+  `invalid_input`. `retry_step` and `finish_step` answer `not_found` for a missing record;
+  `finish_step` also fails with `conflict` when the stored record has another `attempt`
+  (a newer attempt took it over), and with `invalid_input` when `record` is still
+  `started`. The full contract is in the `RunStore` rustdoc.
+- The five methods come together or not at all, and need the run claims of #453.
 - A redispatched run whose previous worker still runs an effect cannot record it twice:
   the new worker first takes the lease (which makes the old fence stale), then calls
   `retry_step`, and only one `retry_step` per attempt succeeds.
