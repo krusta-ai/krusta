@@ -5,7 +5,7 @@ use krusta_core::connector::{Checkpoint, Store, Thread};
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
-use krusta_core::run::{Run, RunStatus};
+use krusta_core::run::{Run, RunOwner, RunStatus};
 use krusta_core::time::Timestamp;
 
 /// Runs every check against fresh stores from `make`.
@@ -145,9 +145,13 @@ pub async fn delete_thread_removes_messages_and_is_idempotent(store: impl Store)
     assert!(page.items.is_empty(), "messages survived delete_thread");
 }
 
-/// `put_run` inserts, then replaces.
+/// `put_run` inserts, then replaces; every field, the owner included, round-trips.
 pub async fn put_run_upserts(store: impl Store) {
     let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+    run.owner = Some(RunOwner {
+        user_id: Some("ana".into()),
+        tenant_id: Some("acme".into()),
+    });
     store.put_run(&run).await.unwrap();
     run.transition(RunStatus::Running).unwrap();
     store.put_run(&run).await.unwrap();
