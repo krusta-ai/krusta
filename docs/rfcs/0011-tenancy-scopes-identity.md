@@ -568,13 +568,12 @@ server, `TenancyMode::Multi` plus an authenticator that returns the tenant is al
 there is. Agent, tool and workflow code is the same in both modes; tools read the scope
 from `ToolContext` only if they need it.
 
-Moving up is a data change, not a schema change: in single-tenant mode every record is
-written with `tenant_id = 'default'`, and `Multi` rejects callers in `default`. An app
-that will be multi-tenant starts in `Multi`. Moving existing `default` data to a
-customer's tenant is an operator migration that this RFC does not design (see Open
-questions). Projects stay optional
-forever. The `/v1` routes are the same in both modes, because the tenant comes from the
-credential and not from the URL.
+Moving up needs no schema change: in single-tenant mode every record is written with
+`tenant_id = 'default'`, and the columns are the same in both modes. `Multi` rejects
+callers in `default`, so an app that will be multi-tenant starts in `Multi`; moving
+existing `default` data to a customer's tenant is an operator migration this RFC does not
+design (see Open questions). Projects stay optional forever. The `/v1` routes are the
+same in both modes, because the tenant comes from the credential and not from the URL.
 
 The cost when unused is one short column in every row and in front of every index, always
 with the same value.
