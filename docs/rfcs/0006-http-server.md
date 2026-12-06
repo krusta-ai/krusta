@@ -197,6 +197,46 @@ pages do not shift the next one.
 
 A run belongs to the caller that started it; see [Ownership](#ownership).
 
+#### Stored runs (RFC 0007)
+
+A queue worker starts runs that a web process stored earlier:
+
+```rust
+impl RunManager {
+    /// Validates like `start` (owner checks included), resolves or creates the thread,
+    /// stores the queued-run record (`QueuedRun`: the request and the caller's full
+    /// `RequestContext`) and then a `pending` run owned by the caller. Nothing runs.
+    pub async fn store_pending(&self, agent: &Arc<dyn AgentRunner>, request: CreateRunRequest,
+        caller: RequestContext) -> Result<RunId>;
+    /// `pending -> running` with `RunStore::transition_run`, then starts the agent with the
+    /// record's request and context. `Ok(None)` when the run is no longer `pending`.
+    pub async fn start_stored(self: &Arc<Self>, agent: Arc<dyn AgentRunner>, run_id: &RunId)
+        -> Result<Option<StoredRunGuard>>;
+}
+
+#[must_use]
+pub struct StoredRunGuard { /* ... */ }
+impl StoredRunGuard {
+    pub fn run_id(&self) -> RunId;
+    /// Waits for the segment to end and the run to be stored.
+    pub async fn wait(self) -> Result<RunResult>;
+}
+```
+
+- The record is written before the run, so a store without queued runs answers
+  `unsupported` before any run exists.
+- `start_stored` fails with `not_found` when the run or its record is missing,
+  `invalid_input` when the run is for another agent, and `rate_limited` (the run stays
+  `pending`) when `max_live_runs` is reached. An agent that fails to start leaves the run
+  `failed` (conditional write: a cancelled run stays cancelled) and its record deleted.
+- Dropping the guard before `wait` returns aborts the run's task and stores the run as
+  `failed` with a `timeout` error; the write runs on a spawned task, since `Drop` cannot
+  await.
+- A started stored run is live in the worker while its segment runs (cancel works there as
+  for any live run) and leaves the table when the segment ends, so suspended runs do not
+  hold `max_live_runs` slots. Its record is deleted when the run is stored with a terminal
+  status.
+
 ### Ownership
 
 Everything a caller creates through the API belongs to that caller. Reading another
