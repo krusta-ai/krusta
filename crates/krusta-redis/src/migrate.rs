@@ -14,7 +14,7 @@
 //! Each script reads and checks the type of every key it touches before its first write,
 //! and none of its writes can fail on the type of a key, so a corrupt key never leaves a
 //! record half moved nor blocks later migrations: a thread, run or queued-run key that is
-//! not a string moves to `default` as it is, an index entry that is not a hash counts as
+//! not a string moves to `default` as it is, an index entry that is not a hash with both fields counts as
 //! no entry, and a resource index that is not a sorted set is left alone. Reading such a
 //! key keeps failing with `backend`, as before.
 
@@ -101,7 +101,10 @@ end
 local index, member = '', ''
 if redis.call('TYPE', KEYS[3]).ok == 'hash' then
   local entry = redis.call('HMGET', KEYS[3], 'index', 'member')
-  index, member = entry[1] or '', entry[2] or ''
+  -- An entry missing either field counts as no entry, as on the Rust side.
+  if entry[1] and entry[2] then
+    index, member = entry[1], entry[2]
+  end
 end
 if index ~= ARGV[3] or member ~= ARGV[4] then
   return -2

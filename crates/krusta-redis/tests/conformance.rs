@@ -1005,6 +1005,15 @@ async fn earlier_keys_of_the_wrong_type_do_not_block_the_migration() {
             ("member", "0000000000000000:t_index".to_owned()),
         ],
     )
+    .set(
+        format!("{prefix}thread:t_half"),
+        earlier_record(&thread, "t_half", user_owner),
+    )
+    .hset(
+        format!("{prefix}thread_index:t_half"),
+        "index",
+        format!("{prefix}threads:s"),
+    )
     .set(format!("{prefix}threads:s"), "not a sorted set")
     .rpush(format!("{prefix}thread:t_list"), "not a string")
     .rpush(format!("{prefix}messages:t_list"), &message)
@@ -1025,7 +1034,7 @@ async fn earlier_keys_of_the_wrong_type_do_not_block_the_migration() {
     let local = TenantId::local();
     let thread = |id: &str| ThreadId::try_from(id).unwrap();
     let first = PageRequest::first(10);
-    for id in ["t_entry", "t_index"] {
+    for id in ["t_entry", "t_index", "t_half"] {
         let read = store.get_thread(&local, &thread(id)).await.unwrap();
         assert_eq!(read.unwrap().owner, Some(user("dan")), "{id}");
     }
