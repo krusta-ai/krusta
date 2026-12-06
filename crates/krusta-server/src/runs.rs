@@ -296,7 +296,7 @@ impl RunManager {
             .with_thread(request.thread_id)
             .with_resource(resource_id)
             .with_context(context);
-        let started = AssertUnwindSafe(agent.start(input))
+        let started = AssertUnwindSafe(async { agent.start(input).await })
             .catch_unwind()
             .await
             .unwrap_or_else(|_panic| Err(Error::new(ErrorCode::Internal, "the agent panicked")));
@@ -435,7 +435,7 @@ impl RunManager {
         let result = tokio::select! {
             biased;
             () = cancelled(&mut cancel) => Err(Error::new(ErrorCode::Cancelled, "run cancelled")),
-            result = AssertUnwindSafe(agent.resume(run_id, payload, context)).catch_unwind() => {
+            result = AssertUnwindSafe(async { agent.resume(run_id, payload, context).await }).catch_unwind() => {
                 result.unwrap_or_else(|_panic| {
                     Err(Error::new(ErrorCode::Internal, "the agent panicked while resuming"))
                 })
