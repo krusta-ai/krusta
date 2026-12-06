@@ -1188,6 +1188,18 @@ pub async fn resources_are_kept_per_tenant_and_owner(store: impl Store) {
         assert_eq!(read.as_ref(), expected, "in `{tenant}` for {key:?}");
     }
 
+    let mut replaced = written.mine.clone();
+    replaced.created_at = Timestamp(replaced.created_at.as_millis() + 1);
+    store
+        .put_resource(&replaced)
+        .await
+        .expect("put_resource again");
+    let read = store
+        .get_resource(&local(), user("ana").key().as_ref(), &written.id)
+        .await
+        .expect("get_resource");
+    assert_eq!(read, Some(replaced), "put_resource replaces the same key");
+
     let mut unknown = Resource::new(local(), ResourceId::generate(), None);
     unknown.owner = Some(Principal::Unknown);
     let err = store

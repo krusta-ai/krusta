@@ -326,6 +326,7 @@ pub trait ThreadStore: Send + Sync {
         -> Result<()>;
     async fn list_messages(&self, tenant: &TenantId, thread: &ThreadId, page: &PageRequest)
         -> Result<Page<Message>>;
+    // provided: answer `unsupported` until the backend stores resources (step 4)
     async fn put_resource(&self, resource: &Resource) -> Result<()>;
     async fn get_resource(&self, tenant: &TenantId, owner: Option<&PrincipalKey>, id: &ResourceId)
         -> Result<Option<Resource>>;

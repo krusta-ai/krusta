@@ -3,7 +3,9 @@
 //! A cache or a queue backend is shared by every tenant, so its keys and queue names carry
 //! the tenant. The prefix is added here, never by application code: wrap the backend in a
 //! [`TenantCache`] or a [`TenantQueue`] for the caller's tenant, and every key or queue
-//! name of one tenant stays apart from another's.
+//! name of one tenant stays apart from another's. A shared backend is then only used
+//! through the wrappers: a raw key `acme/k` is the same entry as tenant `acme`'s key `k`.
+//! The prefix adds up to 129 bytes to each key, which counts toward a backend's key limit.
 
 use std::fmt;
 use std::time::Duration;
