@@ -13,15 +13,16 @@
 # bucket, which must exist.
 #
 # The tests skip themselves when a variable is missing, which would pass silently, so the
-# first step fails instead. The last step deletes the `kt-*` Vectorize indexes the tests
-# create; D1 rows and R2 objects are left behind (every check uses its own ids and keys).
+# first step fails instead. The last step deletes every `kt-*` Vectorize index of the
+# account (the tests create them), so use an account where nobody else runs these tests
+# at the same time. D1 rows and R2 objects are left behind (every check uses its own ids
+# and keys). Secrets reach only the steps that need them, never the third-party actions.
 name: Live Cloudflare
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: live-cloudflare
@@ -36,27 +37,28 @@ jobs:
     name: D1, R2 and Vectorize
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      KRUSTA_TEST_D1_DATABASE_ID: ${{ secrets.KRUSTA_TEST_D1_DATABASE_ID }}
-      KRUSTA_TEST_S3_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
-      KRUSTA_TEST_S3_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
-      KRUSTA_TEST_S3_BUCKET: ${{ vars.KRUSTA_TEST_R2_BUCKET || 'krusta-ci-r2' }}
+    permissions:
+      contents: read
     steps:
       - name: Check secrets
+        id: secrets
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          KRUSTA_TEST_D1_DATABASE_ID: ${{ secrets.KRUSTA_TEST_D1_DATABASE_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
         run: |
           missing=0
           for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN KRUSTA_TEST_D1_DATABASE_ID \
-            KRUSTA_TEST_S3_ACCESS_KEY_ID KRUSTA_TEST_S3_SECRET_ACCESS_KEY; do
+            CLOUDFLARE_R2_ACCESS_KEY_ID CLOUDFLARE_R2_SECRET_ACCESS_KEY; do
             if [ -z "${!name}" ]; then
-              echo "::error::secret for $name is not set"
+              echo "::error::repository secret $name is not set"
               missing=1
             fi
           done
           exit "$missing"
-      - name: R2 endpoint
-        run: echo "KRUSTA_TEST_S3_ENDPOINT=https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -65,15 +67,35 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Live tests
-        run: cargo test -p krusta-cloudflare --test d1_live --test r2 --test vectorize -- --nocapture
-      - name: Delete test Vectorize indexes
-        if: always()
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          KRUSTA_TEST_D1_DATABASE_ID: ${{ secrets.KRUSTA_TEST_D1_DATABASE_ID }}
+          KRUSTA_TEST_S3_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          KRUSTA_TEST_S3_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          KRUSTA_TEST_S3_BUCKET: ${{ vars.KRUSTA_TEST_R2_BUCKET || 'krusta-ci-r2' }}
         run: |
+          export KRUSTA_TEST_S3_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          cargo test -p krusta-cloudflare --test d1_live --test r2 --test vectorize -- --nocapture
+      - name: Delete test Vectorize indexes
+        if: always() && steps.secrets.outcome == 'success'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
           api="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/vectorize/v2/indexes"
           auth="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
-          curl -fsS --connect-timeout 10 --max-time 60 -H "$auth" "$api" \
-            | jq -r '.result[].name | select(startswith("kt-"))' \
-            | while read -r index; do
-                echo "deleting $index"
-                curl -fsS --connect-timeout 10 --max-time 60 -X DELETE -H "$auth" "$api/$index" > /dev/null
-              done
+          indexes=$(curl -fsS --connect-timeout 10 --max-time 60 -H "$auth" "$api" \
+            | jq -r '.result[].name | select(startswith("kt-"))')
+          failed=0
+          for index in $indexes; do
+            echo "deleting $index"
+            if ! curl -fsS --connect-timeout 10 --max-time 60 -X DELETE -H "$auth" "$api/$index" > /dev/null; then
+              echo "::warning::could not delete Vectorize index $index"
+              failed=1
+            fi
+          done
+          exit "$failed"

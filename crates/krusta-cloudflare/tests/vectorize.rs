@@ -1,7 +1,8 @@
 //! `VectorizeStore` against the real Vectorize API.
 //!
 //! Skipped unless `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are set (the token
-//! needs Vectorize edit rights). Creates indexes named `kt-*` and does not delete them.
+//! needs Vectorize edit rights). Creates indexes named `kt-*` and does not delete them;
+//! the `Live Cloudflare` workflow deletes every `kt-*` index of its account afterwards.
 //! Request and response mapping is unit-tested offline in `src/vectorize.rs`.
 
 // Test helpers outside `#[test]` functions panic on failure on purpose.
