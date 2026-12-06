@@ -102,9 +102,10 @@ Rules:
    decided by its owner and the `Authorizer`. The resource only says which long-term
    memory the conversation feeds. A resource is a stored record keyed by
    `(tenant_id, owner, resource_id)`, so two owners may use the same resource id without
-   seeing each other's memory. Wherever a resource id appears without an owner
-   (`ThreadFilter`, `KnowledgeScope::Resource`), it means the resource of the caller's
-   subject. The owner in the key is the subject's canonical string,
+   seeing each other's memory. `KnowledgeScope::Resource` carries no owner: it means the
+   resource of the caller's subject, which the server puts in `AuthorizedScopes`. When a
+   `/v1` route filters threads by resource, the server sets `ThreadFilter.owner` to the
+   caller's key. The owner in the key is the subject's canonical string,
    `PrincipalKey` (`user:<id>` or `service_account:<id>`), never an agent.
 6. **No sub-tenants and no sharing across tenants** in 0.1. Branches of a customer use
    projects. If cross-tenant sharing comes later, it is an explicit, audited operation,
@@ -132,7 +133,8 @@ define_id!(
 
 /// A user, as the application's authenticator names it. Not a `define_id!` id: user ids
 /// come from identity providers (emails, `auth0|123`), so the rule is 1 to 256 characters
-/// with no control characters. Validated by `TryFrom<String>`.
+/// with no control characters. Validated by `TryFrom<String>`, also on the wire
+/// (`#[serde(try_from = "String", into = "String")]`, like `define_id!`).
 pub struct UserId(String);
 
 impl TenantId {
@@ -180,8 +182,9 @@ pub enum Principal {
 impl Principal {
     /// The user or service account at the end of the `on_behalf_of` chain.
     pub fn subject(&self) -> &Principal;
-    /// The canonical key of `subject()`, used in storage keys.
-    pub fn key(&self) -> PrincipalKey;
+    /// The canonical key of `subject()`, used in storage keys. `None` when the subject is
+    /// `Unknown`; `OwnerOnly` then denies.
+    pub fn key(&self) -> Option<PrincipalKey>;
 }
 
 /// `user:<id>` or `service_account:<id>`: the subject of a principal as one string, for
@@ -192,6 +195,7 @@ pub struct PrincipalKey(String);
 /// strings of `RequestContext`. Stored with queued runs, so a queued run keeps its caller.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Caller {
     /// `None` only when authentication is off.
     pub principal: Option<Principal>,
@@ -199,6 +203,12 @@ pub struct Caller {
     pub scope: Scope,
     /// Roles in `scope.project_id`, or in the tenant when there is no project.
     pub roles: Vec<ProjectRole>,
+}
+
+impl Caller {
+    /// A caller in `scope`, with no roles. Authenticators build callers with this.
+    pub fn new(principal: Option<Principal>, scope: Scope) -> Self;
+    pub fn with_roles(self, roles: Vec<ProjectRole>) -> Self;
 }
 
 /// Built-in roles (Phase 6). Open enum; `Unknown` grants nothing.
@@ -240,9 +250,7 @@ pub struct Thread {
     pub parent: Option<ThreadParent>,            // new
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Principal>,                // was Option<Owner>
-    pub title: Option<String>,
-    pub metadata: Map<String, Value>,
-    pub created_at: Timestamp,
+    /* title, metadata and created_at unchanged */
 }
 
 pub struct ThreadParent {
@@ -307,7 +315,8 @@ pub trait ThreadStore: Send + Sync {
 
 /// Filters for `list_threads`. All fields optional; none means every thread in scope.
 pub struct ThreadFilter {
-    /// With `owner`: that owner's resource (rule 5).
+    /// Matches `(owner, resource_id)`; without `owner`, the resource that has no owner
+    /// (as `get_resource(.., None, ..)`).
     pub resource_id: Option<ResourceId>,
     pub owner: Option<PrincipalKey>,
     /// The tree under this root, the root itself included.
@@ -321,6 +330,7 @@ pub trait RunStore: Send + Sync {
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()>;
     async fn latest_checkpoint(&self, tenant: &TenantId, run: &RunId)
         -> Result<Option<Checkpoint>>;
+    // These four stay provided methods that answer `unsupported` by default.
     async fn transition_run(&self, tenant: &TenantId, id: &RunId, from: RunStatus, to: &Run)
         -> Result<bool>;
     async fn put_queued_run(&self, tenant: &TenantId, id: &RunId, queued: &QueuedRun) -> Result<()>;
@@ -347,8 +357,10 @@ The `/v1` routes do not call the traits directly. They get a handle bound to the
 caller's tenant, so a route cannot name another tenant:
 
 ```rust
-/// A store handle bound to one tenant. `create_thread` and `put_run` through it fail with
-/// `invalid_input` when the record's `tenant_id` is not the handle's.
+/// A store handle bound to one tenant. `create_thread`, `put_run`, `put_resource` and
+/// `put_queued_run` through it fail with `internal` (a bug in server or route code) when
+/// the record's tenant is not the handle's; for a queued run that is
+/// `queued.context.caller.scope.tenant_id`.
 pub struct Scoped<'a, S: ?Sized> { store: &'a S, tenant: TenantId }
 
 impl ServerState {
@@ -392,7 +404,12 @@ pub struct Revision(String);
 /// A list of scopes that the `Authorizer` approved for one caller. Built only by the
 /// server, from what `Authorizer::knowledge_scopes` returned and in the caller's tenant;
 /// searches take `&AuthorizedScopes`, so they run only on approved scopes.
-pub struct AuthorizedScopes { tenant_id: TenantId, scopes: Vec<KnowledgeScope> }
+pub struct AuthorizedScopes {
+    tenant_id: TenantId,
+    /// The caller's `principal.key()`: whose `Resource` scopes are searched.
+    owner: Option<PrincipalKey>,
+    scopes: Vec<KnowledgeScope>,
+}
 ```
 
 | Scope | What it holds | Who writes |
@@ -495,8 +512,10 @@ pub enum TenancyMode {
     /// Every caller is in `TenantId::local()`. A caller whose authenticator set another
     /// tenant is rejected with `unauthorized`, so a misconfigured server fails loudly.
     Single,
-    /// The authenticator sets the tenant. A caller with no tenant is `unauthorized`,
-    /// unless authentication is off.
+    /// The authenticator sets the tenant. A caller left in `TenantId::local()` is
+    /// `unauthorized` (unless authentication is off), so an authenticator that forgets
+    /// the tenant fails loudly; an app that wants a real tenant named `default` picks
+    /// another name.
     Multi,
 }
 ```
@@ -553,7 +572,10 @@ All in unpublished v1 code:
 
 - `RequestContext::user_id` and `tenant_id` are removed; read `context.caller`.
 - `Owner` is removed; `owner` fields hold `Principal`.
-- `Thread::new(resource_id)` becomes `Thread::new(scope)`, with `resource_id` optional.
+- `Thread::new(resource_id)` becomes `Thread::new(scope)`, and `Thread.resource_id`
+  becomes optional.
+- `list_threads` lists by `Scope` and `ThreadFilter` instead of per resource.
+- `RunManager::start_stored` takes the tenant with the run id.
 - Every storage trait method takes the tenant; every backend changes.
 - `Thread`, `Run` and `RunRecord` gain `tenant_id` (read as `default` when absent).
 
