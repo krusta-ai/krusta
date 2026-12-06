@@ -9,8 +9,8 @@
 //! makes under the claim carries the claim's [`Fence`]; once another worker claimed the
 //! run, the store refuses the old fence with `conflict`.
 //!
-//! These are the types only. The memory store, the conformance suite and the backends
-//! implement them in their own changes.
+//! The in-memory store implements claims, and `krusta_testkit::store::claims` checks a
+//! store against this contract.
 
 use std::fmt;
 use std::time::Duration;

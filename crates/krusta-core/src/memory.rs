@@ -93,9 +93,7 @@ impl StoreState {
     fn ensure_current(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
         match self.claims.get(&key(tenant, fence.run_id())) {
             Some(stored) if stored.is_current(fence) => Ok(()),
-            _ => Err(Error::conflict(format!(
-                "the claim {fence} is no longer held"
-            ))),
+            _ => Err(stale(fence)),
         }
     }
 
@@ -137,6 +135,11 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
         )));
     }
     ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+/// The error for a fence that is no longer current.
+fn stale(fence: &Fence) -> Error {
+    Error::conflict(format!("the claim {fence} is no longer held"))
 }
 
 fn run_not_found(id: &RunId) -> Error {
@@ -408,11 +411,10 @@ impl RunStore for MemoryStore {
         if !state.runs.contains_key(&run_key) {
             return Err(run_not_found(fence.run_id()));
         }
-        state.ensure_current(tenant, fence)?;
-        let stored = state
-            .claims
-            .get_mut(&run_key)
-            .ok_or_else(|| Error::internal("a current claim disappeared"))?;
+        let stored = match state.claims.get_mut(&run_key) {
+            Some(stored) if stored.is_current(fence) => stored,
+            _ => return Err(stale(fence)),
+        };
         stored.claim.expires_at = ttl.expires_at(Timestamp::now());
         Ok(stored.claim.clone())
     }
