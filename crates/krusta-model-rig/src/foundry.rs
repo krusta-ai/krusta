@@ -111,6 +111,7 @@ use rig_core::providers::openai::wire::{Auth, OPENAI};
 use rig_core::providers::registry::ProviderId;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
+use crate::providers::shared_http;
 use crate::{RigEmbedding, RigModel};
 
 /// OpenTelemetry `gen_ai.provider.name` reported for Foundry models.
@@ -479,11 +480,7 @@ impl Foundry {
     fn client(&self) -> Result<rig_core::providers::openai::OpenAI> {
         let http = match &self.http {
             Some(http) => http.clone(),
-            None => rig_core::catalog::Transport::default()
-                .shared()
-                .ok_or_else(|| {
-                    Error::unsupported("no HTTP client: rig-core's `reqwest` feature is off")
-                })?,
+            None => shared_http()?,
         };
         let base = self.endpoint.as_str();
         Ok(match &self.auth {
