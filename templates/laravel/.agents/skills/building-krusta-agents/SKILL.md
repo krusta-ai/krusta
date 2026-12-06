@@ -49,7 +49,7 @@ Dispatch after a database transaction, never inside one: a rollback discards the
 leaves the run `pending`. `tests/queue.rs` shows how to test it
 with the `database` queue and `queue:work --stop-when-empty`. A queued run cannot be resumed,
 so dispatch only agents whose tools need no approval: a call that needs one leaves the run
-`suspended` until it expires.
+`suspended`, and it can never be resumed.
 
 ## Adding a tool
 
