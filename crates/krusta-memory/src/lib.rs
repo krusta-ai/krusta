@@ -26,7 +26,12 @@
 //!     // First run: nothing to recall yet (the thread does not exist until `save`).
 //!     assert_eq!(memory.recall(&tenant, &thread, &user).await?.len(), 0);
 //!     memory
-//!         .save(&tenant, &thread, &user, &[Message::user("My name is Ana."), Message::assistant("Hi Ana!")])
+//!         .save(
+//!             &tenant,
+//!             &thread,
+//!             &user,
+//!             &[Message::user("My name is Ana."), Message::assistant("Hi Ana!")],
+//!         )
 //!         .await?;
 //!
 //!     // Second run: the first exchange is back in the context.
@@ -141,6 +146,7 @@ impl Memory {
     }
 
     /// Loads the thread's recent history, oldest first, to put before the new user message.
+    /// The thread is read in `tenant` only: the same id in another tenant is another thread.
     ///
     /// Never writes: a thread that does not exist yields an empty history (only
     /// [`save`](Self::save) creates threads; see the crate docs on thread ids).
@@ -204,8 +210,8 @@ impl Memory {
         Ok(window.into())
     }
 
-    /// Appends `messages` to the thread, in the order given, creating the thread (owned by
-    /// `resource`) if it does not exist.
+    /// Appends `messages` to the thread of `tenant`, in the order given, creating the thread
+    /// (in `tenant`, owned by `resource`) if it does not exist.
     ///
     /// The append is atomic: all messages are stored or none. An empty slice only ensures
     /// the thread exists.

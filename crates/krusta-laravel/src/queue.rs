@@ -17,8 +17,9 @@ use crate::{Krusta, to_laravel_error};
 /// Queued job that runs one stored, `pending` run on a Laravel queue worker.
 ///
 /// Carries ids only (the tenant and the run id; run ids are unique per tenant, RFC 0011):
-/// the request and the caller's context are in the run's queued-run record, and the owner is on the run, so the payload stays small and no caller data lands
-/// in the jobs table. [`Krusta::dispatch`] queues it; apps do not build it themselves.
+/// the request and the caller's context are in the run's queued-run record, and the owner
+/// is on the run, so the payload stays small and no caller data lands in the jobs table.
+/// [`Krusta::dispatch`] queues it; apps do not build it themselves.
 ///
 /// The job is named `krusta.run_agent`, so payloads already queued keep resolving if the
 /// type moves. It is tried once (a model call is not idempotent) with a 10 minute timeout,
@@ -121,8 +122,8 @@ impl Stuck {
     }
 }
 
-/// Stores run `run_id` of `tenant` as failed with `error` if its status is `stuck`, and then deletes
-/// its queued-run record. A run that is not stuck, or that changed in between (another
+/// Stores run `run_id` of `tenant` as failed with `error` if its status is `stuck`, and
+/// then deletes its queued-run record. A run that is not stuck, or that changed in between (another
 /// worker moved it on), is left as it is with its record: a record is kept until its run
 /// ends. The record of a run that already ended, or is missing, is deleted. `error` is
 /// stored as is, so its owner reads it: give it a fixed message.

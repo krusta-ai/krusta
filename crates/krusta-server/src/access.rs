@@ -13,8 +13,8 @@ use krusta_core::trace::attr;
 use crate::runs::RunManager;
 use crate::traces::TraceQuery;
 
-/// The thread `id` of the caller's tenant if `caller` owns it; another caller's thread is `None`, like an unknown
-/// one.
+/// The thread `id` of the caller's tenant if `caller` owns it; another caller's thread is
+/// `None`, like an unknown one.
 pub(crate) async fn owned_thread(
     store: &dyn Store,
     id: &ThreadId,
@@ -26,9 +26,9 @@ pub(crate) async fn owned_thread(
         .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
-/// The threads of `resource` in the caller's tenant that `caller` owns. A resource id is scoped by its owner
-/// (RFC 0006, "Resources"): other callers' threads of the same id are left out, so a page
-/// can hold fewer than `page.limit` items while `next_cursor` is set.
+/// The threads of `resource` in the caller's tenant that `caller` owns. A resource id is
+/// scoped by its owner (RFC 0006, "Resources"): other callers' threads of the same id are
+/// left out, so a page can hold fewer than `page.limit` items while `next_cursor` is set.
 pub(crate) async fn list_owned_threads(
     store: &dyn Store,
     resource: &ResourceId,

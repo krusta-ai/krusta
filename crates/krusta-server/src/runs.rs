@@ -354,6 +354,9 @@ impl Entry {
 pub struct RunManager {
     store: Arc<dyn Store>,
     config: StreamConfig,
+    /// Live runs by id. Run ids are unique per tenant only, but generated, and each entry
+    /// keeps its tenant for the owner checks; keying the table by `(tenant, run id)` is an
+    /// open question for the tenancy mode (RFC 0011, order of work, step 5).
     runs: Mutex<HashMap<RunId, Arc<Entry>>>,
 }
 
@@ -554,16 +557,18 @@ impl RunManager {
         Ok(run.id)
     }
 
-    /// Starts a run stored by [`RunManager::store_pending`]: moves it from `pending` to
-    /// `running` with a conditional write ([`RunStore::transition_run`]) and starts
-    /// `agent` with the request and the [`RequestContext`] of its queued-run record.
+    /// Starts run `run_id` of `tenant`, stored by [`RunManager::store_pending`] (a job
+    /// carries the tenant with the run id, since run ids are unique per tenant): moves it
+    /// from `pending` to `running` with a conditional write ([`RunStore::transition_run`])
+    /// and starts `agent` with the request and the [`RequestContext`] of its queued-run
+    /// record.
     ///
     /// Returns `Ok(None)` when the run is no longer `pending` (already started or
     /// cancelled): at-least-once queues may deliver a job twice. Fails with `not_found`
-    /// when the run or its record is missing, `invalid_input` when the run is for another
-    /// agent, and `rate_limited` (the run stays `pending`) when the table is full. When the
-    /// agent fails to start, the run is stored as `failed`, its record deleted and the
-    /// error returned.
+    /// when the run or its record is missing in `tenant` (a run of another tenant
+    /// included), `invalid_input` when the run is for another agent, and `rate_limited`
+    /// (the run stays `pending`) when the table is full. When the agent fails to start,
+    /// the run is stored as `failed`, its record deleted and the error returned.
     ///
     /// The work runs in its own task, like [`RunManager::start`]: a caller that goes away
     /// never leaves the run `running` with nothing driving it.
