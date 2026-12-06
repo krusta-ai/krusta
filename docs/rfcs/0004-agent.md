@@ -117,10 +117,32 @@ pub struct GenerateOptions {
     pub structured_retries: u32,                  // default 1
     pub on_invalid_output: OnInvalidOutput,       // default Strict
     pub structuring: Option<StructuringModel>,    // default None
+    pub schema_injection: SchemaInjection,        // default Auto
+    pub schema_format: SchemaFormat,              // default Full
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
 // with_model, with_model_arc, with_structured_retries, with_on_invalid_output,
-// with_structuring_model
+// with_structuring_model, with_schema_injection, with_schema_format
+
+/// How generate_as gives the model the schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SchemaInjection {
+    #[default]
+    Auto,             // output_schema; after one `unsupported`, System for the rest of the run
+    Native,           // output_schema only; `unsupported` fails the run
+    System,           // instructions appended to the system prompt
+    LastUserMessage,  // instructions appended to the last user message of each request
+}
+
+/// How the schema is written in instructions (never in the native output_schema).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SchemaFormat {
+    #[default]
+    Full,             // the JSON Schema
+    Compact,          // a type sketch: `{ city: string, celsius?: number }`
+}
 // (all #[must_use])
 
 /// A second model that turns the agent's answer into generate_as's output type.
@@ -447,6 +469,19 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   value to return. Its equivalent is `generate_as::<Option<T>>` with `Fallback(null)`: the
   value is `None`, the raw answer is `output.text` and the problem is `invalid`. A run
   that stops at `MaxSteps` still fails: there is no answer to fall back from.
+- **Injection modes.** `schema_injection` picks how the schema reaches the model.
+  `Auto` (default) is the native `output_schema` with the fallback below: the provider's
+  own `unsupported` answer is the capability check, since `ModelInfo` carries no
+  capabilities. `Native` never falls back. `System` and `LastUserMessage` send no
+  `output_schema` and put instructions with the schema in the system prompt or in the
+  last user message of each request; the latter is added to the request only and taken
+  out before the conversation is kept, so memory and `AgentOutput::messages` never hold
+  it (after a correction, the correction is the last user message and carries it). A
+  request with no user message gets the instructions in the system prompt instead.
+  `schema_format: Compact` writes the instructions as a TypeScript-like sketch (fields
+  sorted by name, `?` for optional ones, `$ref`s resolved, recursion cut at depth 8 as
+  `any`) instead of the full JSON Schema, for small models and fewer tokens. The modes
+  apply to a structuring model's calls too.
 - **Fallback without native support (tool-less).** When a request with `output_schema`
   fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
   the system prompt gets "Answer with only a JSON value that matches this JSON Schema …"

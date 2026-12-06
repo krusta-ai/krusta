@@ -7,7 +7,10 @@ mod support;
 
 use std::sync::Arc;
 
-use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringInput, StructuringModel};
+use krusta_agent::{
+    Agent, GenerateOptions, OnInvalidOutput, SchemaFormat, SchemaInjection, StructuringInput,
+    StructuringModel,
+};
 use krusta_core::ErrorCode;
 use krusta_core::message::Role;
 use serde::Deserialize;
@@ -447,4 +450,106 @@ async fn an_invalid_structured_answer_uses_the_fallback_or_fails() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Model);
     assert!(err.message().contains("still no json"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn native_injection_does_not_fall_back() {
+    let model = ScriptedModel::rejecting_output_schema([text(r#"{"city": "X", "celsius": 1}"#)]);
+
+    let err = agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default().with_schema_injection(SchemaInjection::Native),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn system_injection_with_a_compact_schema() {
+    let model = ScriptedModel::new([text(r#"{"city": "Recife", "celsius": 29}"#)]);
+
+    agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default()
+                .with_schema_injection(SchemaInjection::System)
+                .with_schema_format(SchemaFormat::Compact),
+        )
+        .await
+        .unwrap();
+
+    let request = &model.requests()[0];
+    assert!(request.output_schema.is_none());
+    let system = request.system.as_deref().unwrap();
+    assert!(system.starts_with("Report the weather.\n\n"), "{system}");
+    assert!(
+        system.ends_with("{ celsius: number, city: string }"),
+        "{system}"
+    );
+    assert!(!system.contains("properties"), "no JSON Schema: {system}");
+}
+
+#[tokio::test]
+async fn last_user_message_injection_never_reaches_the_conversation() {
+    let model = ScriptedModel::new([
+        text("It is hot."),
+        text(r#"{"city": "Recife", "celsius": 30}"#),
+    ]);
+
+    let result = agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default().with_schema_injection(SchemaInjection::LastUserMessage),
+        )
+        .await
+        .unwrap();
+
+    let requests = model.requests();
+    assert_eq!(requests[0].system.as_deref(), Some("Report the weather."));
+    assert!(requests[0].output_schema.is_none());
+    assert!(
+        requests[0].messages[0]
+            .text()
+            .starts_with("Weather?\n\nAnswer with only")
+    );
+    // The retry: only the correction, now the last user message, carries the schema.
+    assert_eq!(requests[1].messages[0].text(), "Weather?");
+    assert!(requests[1].messages[2].text().contains("JSON Schema"));
+    assert!(
+        result
+            .output
+            .messages
+            .iter()
+            .all(|m| !m.text().contains("Answer with only")),
+        "{:?}",
+        result.output.messages
+    );
+}
+
+#[tokio::test]
+async fn a_structuring_model_follows_the_injection_mode() {
+    let main = ScriptedModel::new([text("29 degrees in Recife.")]);
+    let structurer = ScriptedModel::new([text(r#"{"city": "Recife", "celsius": 29}"#)]);
+
+    agent(&main)
+        .generate_as::<Weather>(
+            "Weather?",
+            GenerateOptions::default()
+                .with_schema_injection(SchemaInjection::LastUserMessage)
+                .with_structuring_model(structuring(&structurer)),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        main.requests()[0].messages[0].text() == "Weather?",
+        "the agent gets no schema"
+    );
+    let request = &structurer.requests()[0];
+    assert!(request.output_schema.is_none());
+    assert!(request.messages[0].text().contains("JSON Schema"));
 }
