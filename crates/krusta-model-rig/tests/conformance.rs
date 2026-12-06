@@ -184,6 +184,7 @@ async fn rig_embedding_conforms() {
             },
             WIDTH,
         )
+        .unwrap()
     })
     .await;
 }
