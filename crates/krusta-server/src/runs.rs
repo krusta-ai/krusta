@@ -456,7 +456,7 @@ impl RunManager {
         run.resource_id = resource_id.clone();
         run.tenant_id = context.caller.scope.tenant_id.clone();
         run.owner = context.caller.owner();
-        let store = self.store_in(&run.tenant_id);
+        let store = self.store_in(&context.caller.scope.tenant_id);
         store.put_run(&run).await?;
 
         let input = RunInput::new(run.id.clone(), messages)
@@ -541,7 +541,7 @@ impl RunManager {
         // The record first: a store that cannot keep it answers `unsupported` before
         // anything (thread or run) is written.
         let queued = QueuedRun::new(request.clone(), caller.clone());
-        let store = self.store_in(&run.tenant_id);
+        let store = self.store_in(&caller.caller.scope.tenant_id);
         store.put_queued_run(&run.id, &queued).await?;
         // Deletes the record if this future is dropped before the run is stored.
         let mut record = RecordGuard {
@@ -1232,12 +1232,14 @@ impl RunManager {
     /// is logged and returned.
     async fn write(&self, entry: &Entry) -> Result<()> {
         let run = entry.lock().run.clone();
-        if let Err(err) = self.store_in(&run.tenant_id).put_run(&run).await {
+        // Bound to the entry's copy of the tenant, not the snapshot's own field, so a
+        // snapshot whose tenant changed is refused instead of written.
+        if let Err(err) = self.store_in(&entry.tenant_id).put_run(&run).await {
             log_store_error(&run.id, &err, "could not store run");
             return Err(err);
         }
         if entry.origin == Origin::Queued && run.status().is_terminal() {
-            self.delete_queued_run(&run.tenant_id, &run.id).await;
+            self.delete_queued_run(&entry.tenant_id, &run.id).await;
         }
         Ok(())
     }
@@ -1424,6 +1426,7 @@ impl Drop for RecordGuard {
             tracing::error!(run_id = %run_id, "no runtime to delete the queued run on");
             return;
         };
+        // Not `Scoped`: the spawned cleanup is `'static`, and `Scoped` borrows the store.
         let store = Arc::clone(&self.store);
         let tenant = self.tenant_id.clone();
         drop(

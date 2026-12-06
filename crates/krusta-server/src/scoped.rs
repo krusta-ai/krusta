@@ -53,11 +53,6 @@ impl<'a, S: Store + ?Sized> Scoped<'a, S> {
         Self { store, tenant }
     }
 
-    /// The tenant this handle reads and writes.
-    pub fn tenant(&self) -> &TenantId {
-        &self.tenant
-    }
-
     /// Creates `thread`. Its `tenant_id` must be the handle's.
     pub async fn create_thread(&self, thread: &Thread) -> Result<()> {
         ensure_same_tenant(&self.tenant, &thread.tenant_id)?;
@@ -164,9 +159,11 @@ impl<'a, S: Store + ?Sized> Scoped<'a, S> {
 mod tests {
     use super::*;
     use krusta_core::ErrorCode;
+    use krusta_core::api::CreateRunRequest;
     use krusta_core::connector::{RunStore, ThreadStore};
     use krusta_core::id::AgentId;
     use krusta_core::memory::MemoryStore;
+    use krusta_core::runner::RequestContext;
 
     fn acme() -> TenantId {
         TenantId::try_from("acme").unwrap()
@@ -175,6 +172,7 @@ mod tests {
     #[tokio::test]
     async fn writes_of_another_tenant_fail_and_write_nothing() {
         let store = MemoryStore::default();
+        let local = TenantId::local();
         let scoped = Scoped::new(&store, acme());
 
         let thread = Thread::new(ResourceId::try_from("r").unwrap());
@@ -182,7 +180,14 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert!(
             store
-                .get_thread(&TenantId::local(), &thread.id)
+                .get_thread(&local, &thread.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_thread(&acme(), &thread.id)
                 .await
                 .unwrap()
                 .is_none()
@@ -191,18 +196,51 @@ mod tests {
         let run = Run::for_agent(AgentId::try_from("a").unwrap());
         let err = scoped.put_run(&run).await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::Internal);
-        assert!(
-            store
-                .get_run(&TenantId::local(), &run.id)
+        assert!(store.get_run(&local, &run.id).await.unwrap().is_none());
+        assert!(store.get_run(&acme(), &run.id).await.unwrap().is_none());
+
+        let resource = Resource::new(local.clone(), ResourceId::try_from("r").unwrap(), None);
+        let err = scoped.put_resource(&resource).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Internal);
+        for tenant in [&local, &acme()] {
+            let read = store
+                .get_resource(tenant, None, &resource.id)
                 .await
-                .unwrap()
-                .is_none()
-        );
+                .unwrap();
+            assert!(read.is_none(), "{tenant}");
+        }
+
+        // The tenant of a queued run is its caller's.
+        let request: CreateRunRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Oi"}]}]
+        }))
+        .unwrap();
+        let queued = QueuedRun::new(request, RequestContext::default());
+        let err = scoped.put_queued_run(&run.id, &queued).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Internal);
+        for tenant in [&local, &acme()] {
+            let read = store.get_queued_run(tenant, &run.id).await.unwrap();
+            assert!(read.is_none(), "{tenant}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transition_to_a_run_of_another_tenant_changes_nothing() {
+        let store = MemoryStore::default();
+        let scoped = Scoped::new(&store, acme());
+        let mut pending = Run::for_agent(AgentId::try_from("a").unwrap());
+        pending.tenant_id = acme();
+        scoped.put_run(&pending).await.unwrap();
+
+        let mut moved = pending.clone();
+        moved.transition(RunStatus::Running).unwrap();
+        moved.tenant_id = TenantId::local();
         let err = scoped
-            .transition_run(&run.id, RunStatus::Pending, &run)
+            .transition_run(&pending.id, RunStatus::Pending, &moved)
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Internal);
+        assert_eq!(scoped.get_run(&pending.id).await.unwrap(), Some(pending));
     }
 
     #[tokio::test]
@@ -216,6 +254,5 @@ mod tests {
         assert!(local.get_run(&run.id).await.unwrap().is_none());
         let scoped = Scoped::new(&store, acme());
         assert_eq!(scoped.get_run(&run.id).await.unwrap(), Some(run));
-        assert_eq!(scoped.tenant(), &acme());
     }
 }

@@ -14,7 +14,7 @@ use crate::runs::RunManager;
 use crate::scoped::Scoped;
 use crate::traces::TraceQuery;
 
-/// The thread `id` of `store`'s tenant (the caller's) if `caller` owns it; another caller's thread is
+/// The thread `id` in `store`'s tenant (the caller's) if `caller` owns it; another caller's thread is
 /// `None`, like an unknown one.
 pub(crate) async fn owned_thread(
     store: &Scoped<'_, dyn Store>,
@@ -27,7 +27,8 @@ pub(crate) async fn owned_thread(
         .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
-/// The threads of `resource` in `store`'s tenant (the caller's) that `caller` owns. A resource id is
+/// The threads of `resource` in `store`'s tenant (the caller's) that `caller`
+/// owns. A resource id is
 /// scoped by its owner (RFC 0006, "Resources"): other callers' threads of the same id are
 /// left out, so a page can hold fewer than `page.limit` items while `next_cursor` is set.
 pub(crate) async fn list_owned_threads(
