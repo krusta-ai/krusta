@@ -2,7 +2,7 @@
 //! `crates/krusta-studio/assets/`, where `krusta-studio` embeds it.
 //!
 //! Runs `pnpm install --frozen-lockfile`, then `pnpm --dir ui build`, from the workspace
-//! root. Needs Node.js 22+ and pnpm (`corepack enable` provides the pinned version).
+//! root. Needs Node.js 22.12+ and pnpm (`corepack enable` provides the pinned version).
 
 use std::process::{Command, ExitCode};
 
@@ -23,7 +23,7 @@ pub(crate) fn run() -> ExitCode {
             Err(err) => {
                 eprintln!(
                     "could not start `{command}`: {err}\n\
-                     install Node.js 22+ and run `corepack enable` to get pnpm"
+                     install Node.js 22.12+ and run `corepack enable` to get pnpm"
                 );
                 return ExitCode::FAILURE;
             }

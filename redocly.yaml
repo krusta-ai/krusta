@@ -1,0 +1,11 @@
+# OpenAPI lint rules for spec/openapi/v1.yaml, run by `cargo xtask quality` (check
+# `openapi`). Every rule of `recommended-strict` applies (warnings fail too); a rule is
+# turned off only with a reason. Single findings are ignored in .redocly.lint-ignore.yaml,
+# each with a reason.
+extends:
+  - recommended-strict
+# No usage data is sent to Redocly, however the linter is started.
+telemetry: off
+rules:
+  # The default server is the local `krusta dev` server; deployments set their own URL.
+  no-server-example.com: off

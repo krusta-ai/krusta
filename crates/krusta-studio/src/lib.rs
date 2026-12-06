@@ -115,12 +115,12 @@ where
 }
 
 /// `GET /studio/`: the app shell.
-async fn serve_index<E: RustEmbed>() -> Response {
-    index::<E>()
+async fn serve_index<E: RustEmbed + 'static>() -> Response {
+    index::<E>().await
 }
 
 /// `GET /studio/<path>`: an embedded file, or the app shell for client-side routes.
-async fn serve_path<E: RustEmbed>(Path(path): Path<String>) -> Response {
+async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Response {
     if !is_safe(&path) {
         return respond(
             StatusCode::BAD_REQUEST,
@@ -129,8 +129,9 @@ async fn serve_path<E: RustEmbed>(Path(path): Path<String>) -> Response {
             Body::from("invalid path"),
         );
     }
-    if let Some(file) = E::get(&path) {
-        let cache = if path.starts_with("assets/") {
+    let is_asset = path.starts_with("assets/");
+    if let Some(file) = load::<E>(path).await {
+        let cache = if is_asset {
             CACHE_IMMUTABLE
         } else {
             CACHE_REVALIDATE
@@ -142,7 +143,7 @@ async fn serve_path<E: RustEmbed>(Path(path): Path<String>) -> Response {
             Body::from(file.data),
         );
     }
-    if path.starts_with("assets/") {
+    if is_asset {
         return respond(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
@@ -150,12 +151,23 @@ async fn serve_path<E: RustEmbed>(Path(path): Path<String>) -> Response {
             Body::from("not found"),
         );
     }
-    index::<E>()
+    index::<E>().await
+}
+
+/// Reads an embedded file. In debug builds `rust-embed` reads it from disk, which is
+/// blocking I/O, so the lookup runs on Tokio's blocking pool, never on a runtime worker.
+/// Release builds pay the same small hop on purpose, so both builds share one code path.
+/// A blocking task that fails (it cannot in practice) counts as a missing file.
+async fn load<E: RustEmbed + 'static>(path: String) -> Option<rust_embed::EmbeddedFile> {
+    tokio::task::spawn_blocking(move || E::get(&path))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// `index.html`, or the "not built" page when the UI was not built.
-fn index<E: RustEmbed>() -> Response {
-    match E::get("index.html") {
+async fn index<E: RustEmbed + 'static>() -> Response {
+    match load::<E>("index.html".to_owned()).await {
         Some(file) => respond(
             StatusCode::OK,
             "text/html; charset=utf-8",
@@ -250,6 +262,34 @@ mod tests {
     async fn body(response: Response) -> String {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// `Fixture` whose lookups block like the disk reads `rust-embed` does in debug builds.
+    struct SlowFixture;
+
+    impl RustEmbed for SlowFixture {
+        fn get(file_path: &str) -> Option<rust_embed::EmbeddedFile> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Fixture::get(file_path)
+        }
+
+        fn iter() -> impl Iterator<Item = std::borrow::Cow<'static, str>> + 'static {
+            Fixture::iter()
+        }
+    }
+
+    /// On a single-threaded runtime a blocking read would stall every other task; with
+    /// the read on the blocking pool a timer task still fires while the request waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedded_reads_do_not_block_the_runtime() {
+        let request = get::<SlowFixture>("/studio/");
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            _ = &mut request => panic!("the request finished before the timer: it blocked"),
+        }
+        assert_eq!(request.await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
