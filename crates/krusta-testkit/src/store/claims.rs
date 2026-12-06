@@ -1,0 +1,540 @@
+//! Run claims (RFC 0012): `claim_run`, `renew_claim`, `release_claim`,
+//! `put_fenced_checkpoint` and `transition_fenced_run`.
+//!
+//! Each check passes without checking more when the store answers `unsupported`: claims
+//! are optional. Checks that wait for a claim to expire use a 100 ms TTL and wait 350 ms,
+//! through the `wait` the caller gives, so the suite does not depend on an async runtime.
+
+use std::future::Future;
+use std::time::Duration;
+
+use krusta_core::ErrorCode;
+use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
+use krusta_core::connector::{Checkpoint, Store};
+use krusta_core::id::{AgentId, RunId, TenantId, WorkerId};
+use krusta_core::run::{Run, RunStatus};
+use krusta_core::time::Timestamp;
+
+use super::{acme, local, unsupported};
+
+/// The claim TTL of checks that wait for expiry.
+const SHORT: Duration = Duration::from_millis(100);
+/// How long those checks wait: well past [`SHORT`].
+const PAST_SHORT: Duration = Duration::from_millis(350);
+
+/// Runs every claim check against stores from `make` (fresh or shared). `wait` must sleep
+/// for the given duration, for example `tokio::time::sleep`.
+pub async fn run_all<S, F, W, Fut>(make: F, wait: W)
+where
+    S: Store,
+    F: Fn() -> S,
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    claiming_a_missing_run_is_not_found(make()).await;
+    a_live_claim_is_held_for_everyone(make()).await;
+    finished_runs_are_never_claimed(make()).await;
+    renewing_extends_the_claim(make(), &wait).await;
+    a_release_frees_the_run_and_keeps_the_generation(make()).await;
+    an_expired_claim_is_taken_over_and_fences_the_old_worker(make(), &wait).await;
+    an_expired_claim_nobody_took_stays_current(make(), &wait).await;
+    fenced_transitions_follow_the_claim(make()).await;
+    fences_of_another_run_are_internal(make()).await;
+    concurrent_claims_have_one_winner(make()).await;
+    claims_stay_in_their_tenant(make()).await;
+}
+
+fn ttl(duration: Duration) -> ClaimTtl {
+    ClaimTtl::try_from(duration).expect("ClaimTtl::try_from")
+}
+
+fn pending_run() -> Run {
+    Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"))
+}
+
+fn running(run: &Run) -> Run {
+    let mut next = run.clone();
+    next.transition(RunStatus::Running)
+        .expect("Run::transition to running");
+    next
+}
+
+fn checkpoint(run: &RunId, seq: u64) -> Checkpoint {
+    Checkpoint {
+        run_id: run.clone(),
+        seq,
+        state: serde_json::json!({ "seq": seq }),
+        created_at: Timestamp::now(),
+    }
+}
+
+/// Stores `run` and claims it for `owner`, or `None` when the store has no claims.
+async fn claimed(
+    store: &impl Store,
+    run: &Run,
+    owner: &WorkerId,
+    ttl: ClaimTtl,
+) -> Option<RunClaim> {
+    store.put_run(run).await.expect("put_run");
+    let outcome = store.claim_run(&run.tenant_id, &run.id, owner, ttl).await;
+    if unsupported(&outcome) {
+        return None;
+    }
+    match outcome.expect("claim_run") {
+        ClaimOutcome::Claimed(claim) => Some(claim),
+        other => panic!("the first claim of a run was not taken: {other:?}"),
+    }
+}
+
+fn expect_held(outcome: ClaimOutcome) -> RunClaim {
+    match outcome {
+        ClaimOutcome::Held(claim) => claim,
+        other => panic!("expected the run to be held, got {other:?}"),
+    }
+}
+
+fn expect_claimed(outcome: ClaimOutcome) -> RunClaim {
+    match outcome {
+        ClaimOutcome::Claimed(claim) => claim,
+        other => panic!("expected the run to be claimed, got {other:?}"),
+    }
+}
+
+fn assert_code<T: std::fmt::Debug>(result: krusta_core::Result<T>, code: ErrorCode, what: &str) {
+    match result {
+        Err(err) => assert_eq!(err.code(), code, "{what}: {err}"),
+        Ok(value) => panic!("{what}: expected {code:?}, got Ok({value:?})"),
+    }
+}
+
+/// `claim_run` on a run that does not exist fails with `not_found`.
+pub async fn claiming_a_missing_run_is_not_found(store: impl Store) {
+    let result = store
+        .claim_run(
+            &local(),
+            &RunId::generate(),
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await;
+    if unsupported(&result) {
+        return;
+    }
+    assert_code(result, ErrorCode::NotFound, "claim_run (missing run)");
+}
+
+/// The first claim has generation 1 and no takeovers; while it is live, every other claim,
+/// its owner's included, gets `Held` with it and changes nothing.
+pub async fn a_live_claim_is_held_for_everyone(store: impl Store) {
+    let run = pending_run();
+    let (a, b) = (WorkerId::generate(), WorkerId::generate());
+    let Some(claim) = claimed(&store, &run, &a, ClaimTtl::DEFAULT).await else {
+        return;
+    };
+    assert_eq!(claim.tenant_id, local());
+    assert_eq!(claim.run_id, run.id);
+    assert_eq!(claim.owner, a);
+    assert_eq!(claim.generation, 1);
+    assert_eq!(claim.takeovers, 0);
+    let now = Timestamp::now().as_millis();
+    assert!(
+        claim.expires_at.as_millis() > now
+            && claim.expires_at.as_millis() <= now + ClaimTtl::DEFAULT.as_millis() + 1_000,
+        "expires_at {:?} is not about 15 s from now",
+        claim.expires_at
+    );
+    for owner in [&b, &a] {
+        let held = store
+            .claim_run(&local(), &run.id, owner, ClaimTtl::DEFAULT)
+            .await
+            .expect("claim_run (held)");
+        assert_eq!(expect_held(held), claim);
+    }
+}
+
+/// A run in a terminal status is never claimed.
+pub async fn finished_runs_are_never_claimed(store: impl Store) {
+    let mut run = running(&pending_run());
+    run.transition(RunStatus::Completed)
+        .expect("Run::transition to completed");
+    store.put_run(&run).await.expect("put_run");
+    let outcome = store
+        .claim_run(&local(), &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await;
+    if unsupported(&outcome) {
+        return;
+    }
+    assert_eq!(
+        outcome.expect("claim_run (completed)"),
+        ClaimOutcome::Finished
+    );
+}
+
+/// `renew_claim` moves `expires_at` and keeps the generation; a missing run is
+/// `not_found`.
+pub async fn renewing_extends_the_claim<W, Fut>(store: impl Store, wait: &W)
+where
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let run = pending_run();
+    let Some(claim) = claimed(&store, &run, &WorkerId::generate(), ttl(SHORT)).await else {
+        return;
+    };
+    let renewed = store
+        .renew_claim(&local(), &claim.fence(), ClaimTtl::DEFAULT)
+        .await
+        .expect("renew_claim");
+    assert_eq!(renewed.generation, claim.generation);
+    assert_eq!(renewed.owner, claim.owner);
+    assert!(
+        renewed.expires_at > claim.expires_at,
+        "renew_claim kept expires_at"
+    );
+    // Past the first TTL, the renewed claim is still live.
+    wait(PAST_SHORT).await;
+    let held = store
+        .claim_run(&local(), &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .expect("claim_run (renewed)");
+    assert_eq!(expect_held(held), renewed);
+
+    let missing = Fence::new(RunId::generate(), 1);
+    assert_code(
+        store
+            .renew_claim(&local(), &missing, ClaimTtl::DEFAULT)
+            .await,
+        ErrorCode::NotFound,
+        "renew_claim (missing run)",
+    );
+}
+
+/// A release frees the run at once: the next claim gets the next generation and no
+/// takeovers, the old fence can neither write nor renew, and releasing again (or with a
+/// stale fence, or for a missing run) does nothing.
+pub async fn a_release_frees_the_run_and_keeps_the_generation(store: impl Store) {
+    let run = pending_run();
+    let (a, b) = (WorkerId::generate(), WorkerId::generate());
+    let Some(first) = claimed(&store, &run, &a, ClaimTtl::DEFAULT).await else {
+        return;
+    };
+    store
+        .put_fenced_checkpoint(&local(), &checkpoint(&run.id, 0), &first.fence())
+        .await
+        .expect("put_fenced_checkpoint (current)");
+    store
+        .release_claim(&local(), &first.fence())
+        .await
+        .expect("release_claim");
+    store
+        .release_claim(&local(), &first.fence())
+        .await
+        .expect("release_claim (again)");
+    store
+        .release_claim(&local(), &Fence::new(RunId::generate(), 1))
+        .await
+        .expect("release_claim (missing run)");
+    assert_code(
+        store
+            .renew_claim(&local(), &first.fence(), ClaimTtl::DEFAULT)
+            .await,
+        ErrorCode::Conflict,
+        "renew_claim (released)",
+    );
+    assert_code(
+        store
+            .put_fenced_checkpoint(&local(), &checkpoint(&run.id, 1), &first.fence())
+            .await,
+        ErrorCode::Conflict,
+        "put_fenced_checkpoint (released)",
+    );
+
+    let second = expect_claimed(
+        store
+            .claim_run(&local(), &run.id, &b, ClaimTtl::DEFAULT)
+            .await
+            .expect("claim_run (after release)"),
+    );
+    assert_eq!(second.generation, 2);
+    assert_eq!(second.takeovers, 0);
+    assert_eq!(second.owner, b);
+    // A stale release leaves the new claim alone.
+    store
+        .release_claim(&local(), &first.fence())
+        .await
+        .expect("release_claim (stale)");
+    let held = store
+        .claim_run(&local(), &run.id, &a, ClaimTtl::DEFAULT)
+        .await
+        .expect("claim_run (held by b)");
+    assert_eq!(expect_held(held), second);
+}
+
+/// Two workers on one store: once worker A's claim expires, worker B takes the run with
+/// the next generation and one takeover, and A's fence can no longer renew, write a
+/// checkpoint or change the run. Takeovers keep counting until a release.
+pub async fn an_expired_claim_is_taken_over_and_fences_the_old_worker<W, Fut>(
+    store: impl Store,
+    wait: &W,
+) where
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let run = pending_run();
+    let (a, b) = (WorkerId::generate(), WorkerId::generate());
+    let Some(first) = claimed(&store, &run, &a, ttl(SHORT)).await else {
+        return;
+    };
+    wait(PAST_SHORT).await;
+    let second = expect_claimed(
+        store
+            .claim_run(&local(), &run.id, &b, ttl(SHORT))
+            .await
+            .expect("claim_run (expired)"),
+    );
+    assert_eq!((second.generation, second.takeovers), (2, 1));
+    assert_eq!(second.owner, b);
+
+    a_stale_fence_changes_nothing(&store, &run, &first.fence()).await;
+    store
+        .put_fenced_checkpoint(&local(), &checkpoint(&run.id, 0), &second.fence())
+        .await
+        .expect("put_fenced_checkpoint (new owner)");
+
+    wait(PAST_SHORT).await;
+    let third = expect_claimed(
+        store
+            .claim_run(&local(), &run.id, &a, ClaimTtl::DEFAULT)
+            .await
+            .expect("claim_run (expired again)"),
+    );
+    assert_eq!((third.generation, third.takeovers), (3, 2));
+}
+
+/// `old`, a fence of `run` (stored, pending, without checkpoints) that was taken over,
+/// can neither renew, write a checkpoint nor change the run.
+async fn a_stale_fence_changes_nothing(store: &impl Store, run: &Run, old: &Fence) {
+    assert_code(
+        store.renew_claim(&local(), old, ClaimTtl::DEFAULT).await,
+        ErrorCode::Conflict,
+        "renew_claim (taken over)",
+    );
+    assert_code(
+        store
+            .put_fenced_checkpoint(&local(), &checkpoint(&run.id, 0), old)
+            .await,
+        ErrorCode::Conflict,
+        "put_fenced_checkpoint (taken over)",
+    );
+    assert_eq!(
+        store
+            .latest_checkpoint(&local(), &run.id)
+            .await
+            .expect("latest_checkpoint"),
+        None,
+        "a stale fence wrote a checkpoint"
+    );
+    assert_code(
+        store
+            .transition_fenced_run(&local(), &run.id, RunStatus::Pending, &running(run), old)
+            .await,
+        ErrorCode::Conflict,
+        "transition_fenced_run (taken over)",
+    );
+    assert_eq!(
+        store.get_run(&local(), &run.id).await.expect("get_run"),
+        Some(run.clone()),
+        "a stale fence changed the run"
+    );
+}
+
+/// Expiry alone does not make a fence stale: while nobody claimed the run again, its
+/// worker still writes and renews.
+pub async fn an_expired_claim_nobody_took_stays_current<W, Fut>(store: impl Store, wait: &W)
+where
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let run = pending_run();
+    let Some(claim) = claimed(&store, &run, &WorkerId::generate(), ttl(SHORT)).await else {
+        return;
+    };
+    wait(PAST_SHORT).await;
+    store
+        .put_fenced_checkpoint(&local(), &checkpoint(&run.id, 0), &claim.fence())
+        .await
+        .expect("put_fenced_checkpoint (expired, not taken)");
+    let renewed = store
+        .renew_claim(&local(), &claim.fence(), ClaimTtl::DEFAULT)
+        .await
+        .expect("renew_claim (expired, not taken)");
+    assert_eq!(renewed.generation, claim.generation);
+}
+
+/// `transition_fenced_run` follows `transition_run` under a current fence.
+pub async fn fenced_transitions_follow_the_claim(store: impl Store) {
+    let run = pending_run();
+    let Some(claim) = claimed(&store, &run, &WorkerId::generate(), ClaimTtl::DEFAULT).await else {
+        return;
+    };
+    let next = running(&run);
+    let fence = claim.fence();
+    let wrong_from = store
+        .transition_fenced_run(&local(), &run.id, RunStatus::Running, &next, &fence)
+        .await
+        .expect("transition_fenced_run (wrong from)");
+    assert!(!wrong_from, "transition_fenced_run ignored `from`");
+    assert!(
+        store
+            .transition_fenced_run(&local(), &run.id, RunStatus::Pending, &next, &fence)
+            .await
+            .expect("transition_fenced_run")
+    );
+    assert_eq!(
+        store.get_run(&local(), &run.id).await.expect("get_run"),
+        Some(next.clone())
+    );
+    let other = pending_run();
+    assert_code(
+        store
+            .transition_fenced_run(&local(), &run.id, RunStatus::Running, &other, &fence)
+            .await,
+        ErrorCode::InvalidInput,
+        "transition_fenced_run (another run given)",
+    );
+}
+
+/// A fenced write whose fence is for another run is `internal` and writes nothing.
+pub async fn fences_of_another_run_are_internal(store: impl Store) {
+    let run = pending_run();
+    let other = pending_run();
+    let Some(claim) = claimed(&store, &run, &WorkerId::generate(), ClaimTtl::DEFAULT).await else {
+        return;
+    };
+    store.put_run(&other).await.expect("put_run (other)");
+    assert_code(
+        store
+            .put_fenced_checkpoint(&local(), &checkpoint(&other.id, 0), &claim.fence())
+            .await,
+        ErrorCode::Internal,
+        "put_fenced_checkpoint (fence of another run)",
+    );
+    assert_code(
+        store
+            .transition_fenced_run(
+                &local(),
+                &other.id,
+                RunStatus::Pending,
+                &running(&other),
+                &claim.fence(),
+            )
+            .await,
+        ErrorCode::Internal,
+        "transition_fenced_run (fence of another run)",
+    );
+    assert_eq!(
+        store
+            .latest_checkpoint(&local(), &other.id)
+            .await
+            .expect("latest_checkpoint"),
+        None
+    );
+    assert_eq!(
+        store.get_run(&local(), &other.id).await.expect("get_run"),
+        Some(other)
+    );
+}
+
+/// Workers racing for one free run: exactly one claims it.
+pub async fn concurrent_claims_have_one_winner(store: impl Store) {
+    let run = pending_run();
+    store.put_run(&run).await.expect("put_run");
+    let probe = store
+        .claim_run(
+            &local(),
+            &RunId::generate(),
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await;
+    if unsupported(&probe) {
+        return;
+    }
+    let attempts = (0..8).map(|_| {
+        let worker = WorkerId::generate();
+        let store = &store;
+        let id = run.id.clone();
+        async move {
+            store
+                .claim_run(&local(), &id, &worker, ClaimTtl::DEFAULT)
+                .await
+                .expect("claim_run (race)")
+        }
+    });
+    let outcomes = futures_util::future::join_all(attempts).await;
+    let winners = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, ClaimOutcome::Claimed(_)))
+        .count();
+    assert_eq!(winners, 1, "{outcomes:?}");
+}
+
+/// The same run id in two tenants has two independent claims. Skipped (passes) when the
+/// store answers `unsupported` for `acme`.
+pub async fn claims_stay_in_their_tenant(store: impl Store) {
+    let ours = pending_run();
+    let mut theirs = ours.clone();
+    theirs.tenant_id = acme();
+    let put = store.put_run(&theirs).await;
+    if unsupported(&put) {
+        return;
+    }
+    put.expect("put_run (acme)");
+    let Some(claim) = claimed(&store, &ours, &WorkerId::generate(), ClaimTtl::DEFAULT).await else {
+        return;
+    };
+    let acme_claim = expect_claimed(
+        store
+            .claim_run(
+                &acme(),
+                &theirs.id,
+                &WorkerId::generate(),
+                ClaimTtl::DEFAULT,
+            )
+            .await
+            .expect("claim_run (acme)"),
+    );
+    assert_eq!(
+        acme_claim.generation, 1,
+        "the acme run saw the default claim"
+    );
+    assert_eq!(acme_claim.tenant_id, acme());
+    // A fence is checked in its tenant: the default claim does not write in acme.
+    assert_code(
+        store
+            .put_fenced_checkpoint(
+                &acme(),
+                &checkpoint(&theirs.id, 0),
+                &Fence::new(theirs.id.clone(), 2),
+            )
+            .await,
+        ErrorCode::Conflict,
+        "put_fenced_checkpoint (unknown generation in acme)",
+    );
+    store
+        .release_claim(
+            &TenantId::try_from("other").expect("TenantId"),
+            &claim.fence(),
+        )
+        .await
+        .expect("release_claim (other tenant)");
+    let held = store
+        .claim_run(&local(), &ours.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .expect("claim_run (default)");
+    assert_eq!(
+        expect_held(held),
+        claim,
+        "a release in another tenant freed the run"
+    );
+}

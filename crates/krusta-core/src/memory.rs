@@ -14,13 +14,14 @@ use async_trait::async_trait;
 
 use serde_json::{Map, Value};
 
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim, ensure_fence_for};
 use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
     Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
     VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
 };
 use crate::error::{Error, Result};
-use crate::id::{JobId, ResourceId, RunId, TenantId, ThreadId};
+use crate::id::{JobId, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -70,6 +71,76 @@ struct StoreState {
     queued_runs: HashMap<Key<RunId>, QueuedRun>,
     /// Resources by `(tenant, owner key, id)`; the owner key is empty for no owner.
     resources: HashMap<(TenantId, String, ResourceId), Resource>,
+    /// The latest claim of each run; kept after a release so generations keep growing.
+    claims: HashMap<Key<RunId>, StoredClaim>,
+}
+
+/// A run's latest claim.
+struct StoredClaim {
+    claim: RunClaim,
+    released: bool,
+}
+
+impl StoredClaim {
+    /// Whether `fence` may write: the claim has its generation and was not released.
+    fn is_current(&self, fence: &Fence) -> bool {
+        !self.released && self.claim.generation == fence.generation()
+    }
+}
+
+impl StoreState {
+    /// `conflict` unless `fence` is current for its run in `tenant`.
+    fn ensure_current(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        match self.claims.get(&key(tenant, fence.run_id())) {
+            Some(stored) if stored.is_current(fence) => Ok(()),
+            _ => Err(Error::conflict(format!(
+                "the claim {fence} is no longer held"
+            ))),
+        }
+    }
+
+    /// The checkpoint rule of `put_checkpoint`: `seq` must be the next one.
+    fn put_checkpoint(&mut self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        let history = self
+            .checkpoints
+            .entry(key(tenant, &checkpoint.run_id))
+            .or_default();
+        let expected = history.last_key_value().map_or(0, |(seq, _)| seq + 1);
+        if checkpoint.seq != expected {
+            return Err(Error::conflict(format!(
+                "checkpoint seq {} for run `{}`, expected {expected}",
+                checkpoint.seq, checkpoint.run_id
+            )));
+        }
+        history.insert(checkpoint.seq, checkpoint.clone());
+        Ok(())
+    }
+
+    /// The rule of `transition_run`, after its checks.
+    fn transition(&mut self, tenant: &TenantId, id: &RunId, from: RunStatus, to: &Run) -> bool {
+        match self.runs.get_mut(&key(tenant, id)) {
+            Some(run) if run.status() == from => {
+                *run = to.clone();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
+fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
+    if to.id != *id {
+        return Err(Error::invalid_input(format!(
+            "transition_run: run `{}` given for id `{id}`",
+            to.id
+        )));
+    }
+    ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+fn run_not_found(id: &RunId) -> Error {
+    Error::not_found("run", id.as_str())
 }
 
 /// A [`Store`](crate::connector::Store) in process memory. Data is lost on exit. Every
@@ -231,20 +302,7 @@ impl RunStore for MemoryStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let mut state = lock(&self.state)?;
-        let history = state
-            .checkpoints
-            .entry(key(tenant, &checkpoint.run_id))
-            .or_default();
-        let expected = history.last_key_value().map_or(0, |(seq, _)| seq + 1);
-        if checkpoint.seq != expected {
-            return Err(Error::conflict(format!(
-                "checkpoint seq {} for run `{}`, expected {expected}",
-                checkpoint.seq, checkpoint.run_id
-            )));
-        }
-        history.insert(checkpoint.seq, checkpoint.clone());
-        Ok(())
+        lock(&self.state)?.put_checkpoint(tenant, checkpoint)
     }
 
     async fn latest_checkpoint(
@@ -267,21 +325,8 @@ impl RunStore for MemoryStore {
         from: RunStatus,
         to: &Run,
     ) -> Result<bool> {
-        if to.id != *id {
-            return Err(Error::invalid_input(format!(
-                "transition_run: run `{}` given for id `{id}`",
-                to.id
-            )));
-        }
-        ensure_same_tenant(tenant, &to.tenant_id)?;
-        let mut state = lock(&self.state)?;
-        match state.runs.get_mut(&key(tenant, id)) {
-            Some(run) if run.status() == from => {
-                *run = to.clone();
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        check_transition(tenant, id, to)?;
+        Ok(lock(&self.state)?.transition(tenant, id, from, to))
     }
 
     async fn put_queued_run(
@@ -307,6 +352,107 @@ impl RunStore for MemoryStore {
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
         lock(&self.state)?.queued_runs.remove(&key(tenant, id));
         Ok(())
+    }
+
+    async fn claim_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<ClaimOutcome> {
+        let mut state = lock(&self.state)?;
+        let run_key = key(tenant, id);
+        let run = state.runs.get(&run_key).ok_or_else(|| run_not_found(id))?;
+        if run.status().is_terminal() {
+            return Ok(ClaimOutcome::Finished);
+        }
+        let now = Timestamp::now();
+        let (generation, takeovers) = match state.claims.get(&run_key) {
+            None => (1, 0),
+            Some(stored) if stored.released => (stored.claim.generation + 1, 0),
+            Some(stored) if now < stored.claim.expires_at => {
+                return Ok(ClaimOutcome::Held(stored.claim.clone()));
+            }
+            Some(stored) => (
+                stored.claim.generation + 1,
+                stored.claim.takeovers.saturating_add(1),
+            ),
+        };
+        let claim = RunClaim::new(
+            tenant.clone(),
+            id.clone(),
+            owner.clone(),
+            generation,
+            ttl.expires_at(now),
+            takeovers,
+        );
+        state.claims.insert(
+            run_key,
+            StoredClaim {
+                claim: claim.clone(),
+                released: false,
+            },
+        );
+        Ok(ClaimOutcome::Claimed(claim))
+    }
+
+    async fn renew_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &Fence,
+        ttl: ClaimTtl,
+    ) -> Result<RunClaim> {
+        let mut state = lock(&self.state)?;
+        let run_key = key(tenant, fence.run_id());
+        if !state.runs.contains_key(&run_key) {
+            return Err(run_not_found(fence.run_id()));
+        }
+        state.ensure_current(tenant, fence)?;
+        let stored = state
+            .claims
+            .get_mut(&run_key)
+            .ok_or_else(|| Error::internal("a current claim disappeared"))?;
+        stored.claim.expires_at = ttl.expires_at(Timestamp::now());
+        Ok(stored.claim.clone())
+    }
+
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        let mut state = lock(&self.state)?;
+        if let Some(stored) = state.claims.get_mut(&key(tenant, fence.run_id()))
+            && stored.is_current(fence)
+        {
+            stored.released = true;
+            stored.claim.takeovers = 0;
+        }
+        Ok(())
+    }
+
+    async fn put_fenced_checkpoint(
+        &self,
+        tenant: &TenantId,
+        checkpoint: &Checkpoint,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, &checkpoint.run_id)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        state.put_checkpoint(tenant, checkpoint)
+    }
+
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &Fence,
+    ) -> Result<bool> {
+        check_transition(tenant, id, to)?;
+        ensure_fence_for(fence, id)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        Ok(state.transition(tenant, id, from, to))
     }
 }
 
