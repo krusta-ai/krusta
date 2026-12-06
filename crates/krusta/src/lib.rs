@@ -8,11 +8,11 @@
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends), the agent runtime (feature `agent`, on by default),
 //! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
-//! `daytona` and `mcp`, message history memory for agents ([`history`]), agent tools for code
-//! execution and workspace files on any sandbox behind `sandbox`, built-in tools
-//! (`http_fetch`) behind `tools`, and the Studio web UI
-//! behind `studio`, the HTTP API v1 server behind `server` and its Rust client behind
-//! `client`. The CLI is the `krusta-cli` crate.
+//! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history
+//! memory for agents ([`history`]), agent tools for code execution and workspace files on
+//! any sandbox behind `sandbox`, built-in tools (`http_fetch`) behind `tools`, and the
+//! Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its Rust
+//! client behind `client`. The CLI is the `krusta-cli` crate.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -211,6 +211,12 @@ pub use krusta_daytona as daytona;
 #[cfg(feature = "mcp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
 pub use krusta_mcp as mcp;
+
+/// OTLP trace exporter: sends agent spans to any OpenTelemetry backend over OTLP/HTTP.
+/// Feature `otlp`.
+#[cfg(feature = "otlp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "otlp")))]
+pub use krusta_otlp as otlp;
 
 /// Krusta inside a Laravel Rust app: service provider, callers from the app's auth and
 /// Laravel errors (RFC 0007). Feature `laravel` (Rust 1.99+).

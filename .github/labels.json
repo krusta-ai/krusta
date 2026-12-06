@@ -197,6 +197,14 @@
       ]
     },
     {
+      "name": "crate:otlp",
+      "color": "c5f015",
+      "description": "Crate krusta-otlp",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
       "name": "crate:postgres",
       "color": "c5f015",
       "description": "Crate krusta-postgres",
