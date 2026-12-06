@@ -134,7 +134,7 @@ export interface paths {
         put?: never;
         /**
          * Resume a suspended run
-         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason, and an approved call with an `output` sends the model that value without running the tool. A payload that does not match the pending calls is `invalid_input` and leaves the run suspended.
+         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason, and an approved call with an `output` sends the model that value without running the tool. A payload that does not match the pending calls is `invalid_input`, and an approval with edited `arguments` is `unsupported` (501) for now; both leave the run suspended.
          */
         post: operations["resumeRun"];
         delete?: never;
@@ -284,7 +284,7 @@ export interface components {
          *     Serialized in `snake_case` (for example `"not_found"`) and part of the wire contract:
          *     adding a variant is a minor change, renaming or removing one is breaking.
          */
-        ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
+        ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "policy_denied" | "budget_exceeded" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
         /**
          * ErrorBody
          * @description Error as it travels on the wire (HTTP response bodies, `error` events).

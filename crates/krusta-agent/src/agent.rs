@@ -326,8 +326,9 @@ impl Agent {
     ///
     /// Fails with `not_found` when this agent keeps no suspended run `run_id` (unknown,
     /// already resumed, or expired), and with `invalid_input` when `response` names a call
-    /// that does not wait for approval or names one twice; in both cases nothing changes and
-    /// the run can still be resumed. Otherwise fails like [`generate`](Self::generate).
+    /// that does not wait for approval or names one twice, and with `unsupported` when an
+    /// entry approves edited `arguments` (not supported until RFC 0012's engine); in each
+    /// case nothing changes and the run can still be resumed. Otherwise fails like [`generate`](Self::generate).
     ///
     /// The run leaves the agent's suspended runs as soon as the resume starts: dropping
     /// this future cancels the run (like dropping a [`generate`](Self::generate) future),

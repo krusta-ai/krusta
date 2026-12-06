@@ -40,6 +40,12 @@ pub enum ErrorCode {
     Cancelled,
     /// A rate limit or quota was hit. Retrying later may succeed.
     RateLimited,
+    /// A policy does not allow this action, and a person cannot approve it either
+    /// (RFC 0010). Unlike `unauthorized`, the caller is known and allowed in general.
+    PolicyDenied,
+    /// A run or task reached a budget limit (RFC 0010). Retrying does not help; raise the
+    /// budget.
+    BudgetExceeded,
     /// The model provider failed or returned something unusable.
     Model,
     /// A tool failed while running.
@@ -67,6 +73,8 @@ impl ErrorCode {
         match self {
             Self::InvalidInput => 400,
             Self::Unauthorized => 401,
+            Self::BudgetExceeded => 402,
+            Self::PolicyDenied => 403,
             Self::NotFound | Self::RouteNotFound => 404,
             Self::Conflict => 409,
             Self::RateLimited => 429,
@@ -89,6 +97,8 @@ impl ErrorCode {
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
             Self::RateLimited => "rate_limited",
+            Self::PolicyDenied => "policy_denied",
+            Self::BudgetExceeded => "budget_exceeded",
             Self::Model => "model",
             Self::Tool => "tool",
             Self::Backend => "backend",
@@ -240,6 +250,33 @@ impl Error {
         Self::new(ErrorCode::RateLimited, message)
     }
 
+    /// A policy does not allow this action.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::policy_denied("refunds above 500 need the finance team");
+    /// assert_eq!(err.code(), ErrorCode::PolicyDenied);
+    /// assert_eq!(err.code().http_status(), 403);
+    /// ```
+    pub fn policy_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PolicyDenied, message)
+    }
+
+    /// A run or task reached a budget limit.
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::budget_exceeded("the run used its 100,000 tokens");
+    /// assert_eq!(err.code(), ErrorCode::BudgetExceeded);
+    /// assert!(!err.code().is_retryable());
+    /// assert_eq!(err.code().http_status(), 402);
+    /// ```
+    pub fn budget_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::BudgetExceeded, message)
+    }
+
     /// The model provider failed or returned something unusable.
     ///
     /// ```
@@ -380,6 +417,8 @@ mod tests {
             Timeout,
             Cancelled,
             RateLimited,
+            PolicyDenied,
+            BudgetExceeded,
             Model,
             Tool,
             Backend,
@@ -408,6 +447,8 @@ mod tests {
             (Error::timeout("m"), ErrorCode::Timeout),
             (Error::cancelled("m"), ErrorCode::Cancelled),
             (Error::rate_limited("m"), ErrorCode::RateLimited),
+            (Error::policy_denied("m"), ErrorCode::PolicyDenied),
+            (Error::budget_exceeded("m"), ErrorCode::BudgetExceeded),
             (Error::model("m"), ErrorCode::Model),
             (Error::tool("m"), ErrorCode::Tool),
             (Error::unsupported("m"), ErrorCode::Unsupported),

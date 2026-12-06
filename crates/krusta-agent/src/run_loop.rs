@@ -454,6 +454,7 @@ impl RunState {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
                 arguments: call.arguments.clone(),
+                reason: None,
             })
             .collect();
         Some(ToolApprovalRequest { calls })
@@ -461,14 +462,16 @@ impl RunState {
 
     /// Checks that `response` decides the pending calls of this suspended run, without
     /// changing anything: `invalid_input` when an entry of `calls` names a call that does
-    /// not wait for approval, names a call twice or declines a call and gives its output,
-    /// `conflict` when the run is not
+    /// not wait for approval, names a call twice, declines a call and gives its output, or
+    /// gives edited arguments with an output or a decline; `unsupported` for edited
+    /// arguments (RFC 0012, Phase 4); `conflict` when the run is not
     /// suspended.
     pub(crate) fn check_approval(&self, response: &ToolApprovalResponse) -> Result<()> {
         let request = self.approval_request().ok_or_else(|| {
             Error::conflict(format!("run `{}` is not waiting for approval", self.run.id))
         })?;
         let mut seen = std::collections::HashSet::new();
+        let mut edited = None;
         for entry in &response.calls {
             if !request
                 .calls
@@ -492,6 +495,24 @@ impl RunState {
                     entry.call_id
                 )));
             }
+            if entry.arguments.is_some() {
+                if !entry.approved || entry.output.is_some() {
+                    return Err(Error::invalid_input(format!(
+                        "call `{}` has edited arguments, so it must be approved and have no \
+                         output",
+                        entry.call_id
+                    )));
+                }
+                edited.get_or_insert(&entry.call_id);
+            }
+        }
+        // Refused, never ignored: running the model's arguments after a person approved
+        // others would run what nobody approved (RFC 0004). Checked after every entry, so
+        // an invalid response is reported as such first.
+        if let Some(call_id) = edited {
+            return Err(Error::unsupported(format!(
+                "call `{call_id}`: approving with edited arguments is not supported yet"
+            )));
         }
         Ok(())
     }

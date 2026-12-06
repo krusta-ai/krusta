@@ -733,7 +733,10 @@ fn error_from_parts(status: StatusCode, body: Option<ErrorBody>) -> Error {
 fn code_for_status(status: StatusCode) -> ErrorCode {
     match status.as_u16() {
         400 | 422 => ErrorCode::InvalidInput,
+        // A body-less 403 comes from a proxy or gateway; the server's own `policy_denied`
+        // always has a body, whose code wins.
         401 | 403 => ErrorCode::Unauthorized,
+        402 => ErrorCode::BudgetExceeded,
         404 => ErrorCode::NotFound,
         409 => ErrorCode::Conflict,
         429 => ErrorCode::RateLimited,
@@ -835,6 +838,10 @@ mod tests {
             ErrorCode::Unauthorized
         );
         assert_eq!(code_for_status(StatusCode::BAD_GATEWAY), ErrorCode::Backend);
+        assert_eq!(
+            code_for_status(StatusCode::PAYMENT_REQUIRED),
+            ErrorCode::BudgetExceeded
+        );
         assert_eq!(
             code_for_status(StatusCode::GATEWAY_TIMEOUT),
             ErrorCode::Timeout
