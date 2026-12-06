@@ -27,7 +27,8 @@ fn store() -> Option<VectorizeStore> {
         return None;
     }
     let client = CloudflareClient::from_env().unwrap();
-    Some(VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(120)))
+    // Vectorize has taken over two minutes to apply a mutation on a new index.
+    Some(VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(300)))
 }
 
 /// The whole conformance suite. Its filter check accepts `unsupported` for `Or` and `Not`,

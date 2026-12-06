@@ -36,7 +36,7 @@ jobs:
   live:
     name: D1, R2 and Vectorize
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
