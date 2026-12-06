@@ -230,9 +230,13 @@ impl Client {
         self
     }
 
-    /// Uses `http` for requests, for example one with a proxy. The request, run and
-    /// stream idle limits of this client still apply; the connect limit is the one set on
-    /// `http` (none unless it sets one).
+    /// Uses `http` for requests, for example one with a proxy.
+    ///
+    /// The request, run and stream idle limits of this client still apply: on normal calls
+    /// and [`Client::create_run`] they replace any total `timeout` set on `http`. Event
+    /// streams set no total limit, so a total `timeout` on `http` still applies to them and
+    /// cuts them when it elapses (they then reconnect); leave it unset. The connect limit
+    /// is the one set on `http` (none unless it sets one).
     #[must_use]
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
@@ -314,8 +318,11 @@ impl Client {
         tokio::time::timeout(self.stream_idle_timeout, send(builder))
             .await
             .map_err(|elapsed| {
-                Error::timeout("the event stream sent no response headers in time")
-                    .with_source(elapsed)
+                Error::timeout(format!(
+                    "the event stream did not answer within {:?}",
+                    self.stream_idle_timeout
+                ))
+                .with_source(elapsed)
             })?
     }
 
@@ -337,6 +344,10 @@ impl Client {
 
     /// `POST /v1/agents/{agent_id}/runs`: starts a run and waits until it finishes or
     /// suspends.
+    ///
+    /// Past [`Client::with_run_timeout`] the call fails with `timeout`, but the run keeps
+    /// going on the server and its id is lost. For runs that may last long, use
+    /// [`Client::stream_run`], which has no total limit and reports the run id first.
     pub async fn create_run(
         &self,
         agent_id: &AgentId,
@@ -344,7 +355,7 @@ impl Client {
     ) -> Result<RunResult> {
         let path = format!("/v1/agents/{agent_id}/runs");
         let builder = self
-            .request(Method::POST, &path)
+            .untimed_request(Method::POST, &path)
             .timeout(self.run_timeout)
             .json(request);
         json(send(builder).await?).await
@@ -352,6 +363,10 @@ impl Client {
 
     /// `POST /v1/agents/{agent_id}/runs` with `Accept: text/event-stream`: starts a run
     /// and streams its events. The stream resumes by itself after a dropped connection.
+    ///
+    /// When the response headers do not come within the stream idle limit, the call fails
+    /// with `timeout` and is not retried (`POST` is not idempotent): the run may be going
+    /// on the server without its id.
     pub async fn stream_run(
         &self,
         agent_id: &AgentId,

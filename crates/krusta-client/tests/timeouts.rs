@@ -3,17 +3,21 @@
 
 use std::convert::Infallible;
 use std::error::Error as _;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use krusta_client::{Client, RUN_ID_HEADER, ReconnectPolicy};
 use krusta_core::api::{CreateRunRequest, InputMessage};
+use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, RunId};
+use krusta_core::run::{RunStatus, Usage};
 use krusta_core::{Error, ErrorCode};
 use krusta_server::axum;
+use krusta_server::axum::http::HeaderMap;
 use krusta_server::axum::response::IntoResponse;
 use krusta_server::axum::response::sse::{Event, KeepAlive, Sse};
-use krusta_server::axum::routing::post;
+use krusta_server::axum::routing::{get, post};
 
 /// Longest a test waits: without the client's own limits, the calls below never end.
 const GUARD: Duration = Duration::from_secs(5);
@@ -146,4 +150,67 @@ async fn keep_alives_hold_a_stream_open_past_the_request_timeout() {
     // Neither the request limit nor the idle limit ends the stream: it is still waiting.
     let waited = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
     assert!(waited.is_err(), "the stream ended: {waited:?}");
+}
+
+/// The SSE event of `seq` in run `run_1`: `run_finished` at 2, `run_started` before.
+fn sse_event(seq: u64) -> Result<Event, Infallible> {
+    let event = if seq == 2 {
+        RunEvent::RunFinished {
+            status: RunStatus::Completed,
+            usage: Usage::default(),
+            error: None,
+        }
+    } else {
+        RunEvent::RunStarted
+    };
+    let envelope = EventEnvelope {
+        run_id: RunId::try_from("run_1").unwrap(),
+        seq,
+        event,
+    };
+    Ok(Event::default()
+        .id(seq.to_string())
+        .data(serde_json::to_string(&envelope).unwrap()))
+}
+
+#[tokio::test]
+async fn an_idle_stream_reconnects_after_its_last_seq() {
+    // The run stream sends seq 0, then nothing, not even keep-alives.
+    let run = || async {
+        let events = futures_util::stream::iter([sse_event(0)])
+            .chain(futures_util::stream::pending());
+        ([(RUN_ID_HEADER, "run_1")], Sse::new(events))
+    };
+    // The events route replays the whole run and records `Last-Event-ID`.
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let recorded = Arc::clone(&seen);
+    let events = move |headers: HeaderMap| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            let last = headers
+                .get("last-event-id")
+                .map(|v| v.to_str().unwrap().to_owned());
+            recorded.lock().unwrap().push(last);
+            Sse::new(futures_util::stream::iter((0..3).map(sse_event)))
+        }
+    };
+    let router = axum::Router::new()
+        .route("/v1/agents/{id}/runs", post(run))
+        .route("/v1/runs/{id}/events", get(events));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let client = Client::new(&format!("http://{addr}"))
+        .unwrap()
+        .with_stream_idle_timeout(SHORT)
+        .unwrap()
+        .with_reconnect(ReconnectPolicy::default().initial_backoff(Duration::from_millis(10)));
+    let stream = client.stream_run(&agent(), &request()).await.unwrap();
+    let items: Vec<_> = tokio::time::timeout(GUARD, stream.collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let seqs: Vec<u64> = items.into_iter().map(|item| item.unwrap().seq).collect();
+    assert_eq!(seqs, [0, 1, 2], "no seq is yielded twice");
+    assert_eq!(*seen.lock().unwrap(), [Some("0".to_owned())]);
 }
