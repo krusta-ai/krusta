@@ -33,8 +33,8 @@ laravel dev
 Open http://127.0.0.1:8000 and log in as `test@example.com` with the password `password`
 (created by the seeder), or sign up.
 
-`KRUSTA_MODEL=echo` repeats your message and needs no API key. A message that starts with a
-tool's name, such as `/send_feedback {"message": "Nice app"}`, makes it call that tool. The
+`KRUSTA_MODEL=echo` repeats your message and needs no API key. A message that starts with `/` and
+a tool's name, such as `/send_feedback {"message": "Nice app"}`, makes it call that tool. The
 assistant's one tool, `send_feedback`, waits until you approve the call on the chat page. For
 real answers, set a model and its key in `.env`:
 

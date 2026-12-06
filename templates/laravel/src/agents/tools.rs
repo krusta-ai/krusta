@@ -2,29 +2,30 @@
 
 use krusta::prelude::*;
 
-/// What the model sends to [`send_feedback`].
+/// The feedback to send.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct Feedback {
     /// The feedback, in the user's words.
     pub message: String,
 }
 
-/// What [`send_feedback`] answers.
+/// The answer when the feedback was sent.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct Sent {
-    /// Always `true`: the feedback reached the team.
+    /// `true`: the team received the feedback.
     pub sent: bool,
 }
 
 /// The longest feedback the tool accepts, in bytes.
 const MAX_FEEDBACK: usize = 2_000;
 
+// The doc comment below is the tool's description for the model, so notes for developers go
+// here: this writes the feedback to the app's log (send it to your inbox or tracker instead),
+// tagged with the conversation's resource, `users.krusta_resource`. `assistant` asks the user
+// to approve every call, because the words leave the conversation.
+
 /// Sends the user's feedback about this app to the team that runs it. Use it only when the
 /// user asks to send feedback.
-///
-/// It writes the feedback to the app's log; send it to your own inbox or tracker instead.
-/// The assistant asks the user to approve every call (`require_approval` in
-/// `super::assistant`), because the words leave the conversation.
 #[tool]
 pub async fn send_feedback(ctx: &ToolContext, input: Feedback) -> krusta::Result<Sent> {
     let message = input.message.trim();
@@ -33,7 +34,8 @@ pub async fn send_feedback(ctx: &ToolContext, input: Feedback) -> krusta::Result
             "feedback must have between 1 and {MAX_FEEDBACK} bytes"
         )));
     }
-    tracing::info!(run_id = %ctx.run_id, feedback = message, "feedback from a user");
+    let resource = ctx.resource_id.as_ref().map(ToString::to_string);
+    tracing::info!(run_id = %ctx.run_id, resource, feedback = message, "feedback from a user");
     Ok(Sent { sent: true })
 }
 

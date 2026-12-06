@@ -47,7 +47,9 @@ logs users in and owns the database; Krusta runs the agents and keeps their conv
 for work nobody waits for; the chat page streams instead (a queued run cannot be streamed).
 Dispatch after a database transaction, never inside one: a rollback discards the job and
 leaves the run `pending`. `tests/queue.rs` shows how to test it
-with the `database` queue and `queue:work --stop-when-empty`.
+with the `database` queue and `queue:work --stop-when-empty`. A queued run cannot be resumed,
+so dispatch only agents whose tools need no approval: a call that needs one leaves the run
+`suspended` until it expires.
 
 ## Adding a tool
 

@@ -42,7 +42,7 @@ impl Echo {
     /// `/<tool> <JSON arguments>`, when the request offers that tool.
     fn tool_call(request: &ModelRequest, text: &str) -> Option<Reply> {
         let command = text.trim().strip_prefix('/')?;
-        let (name, arguments) = command.split_once(' ').unwrap_or((command, ""));
+        let (name, arguments) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
         let tool = request.tools.iter().find(|tool| tool.name.as_str() == name)?;
         let arguments = match arguments.trim() {
             "" => Value::Object(serde_json::Map::new()),
