@@ -180,7 +180,8 @@ impl SandboxProvider for DaytonaProvider {
 /// - Each call runs in a fresh toolbox *session* (`/process/session`), because the plain
 ///   `/process/execute` endpoint merges stdout and stderr. The command is started with
 ///   `runAsync` and polled until Daytona reports its exit code; stdout and stderr then come
-///   from the command's logs. The session is deleted afterwards.
+///   from the command's logs. The session is deleted afterwards, also when the `exec`
+///   future is dropped before it finishes (the delete then runs in a spawned task).
 /// - `cwd` becomes `cd '<cwd>' && ...`; stdin is `/dev/null`.
 /// - Daytona adds a newline to output that does not end with one. To return the bytes the
 ///   command printed, the command line ends by printing one newline on each stream, and
@@ -285,6 +286,12 @@ impl Sandbox for DaytonaSandbox {
     async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput> {
         let command = shell::command_line(&request.command, request.cwd.as_deref())?;
         let session = next_session_id();
+        // Armed before the session exists: if this future is dropped from here on (tool
+        // timeout, cancelled run), the guard still deletes the session and kills its command.
+        let guard = SessionGuard {
+            api: self.api.clone(),
+            url: Some(self.url(&format!("/process/session/{session}"))),
+        };
         self.api
             .send(
                 self.api
@@ -296,13 +303,7 @@ impl Sandbox for DaytonaSandbox {
             .run_in_session(&session, &command, request.timeout)
             .await;
         // Deleting the session also kills a command that is still running (timeout).
-        let deleted = self
-            .api
-            .send(self.api.request(
-                Method::DELETE,
-                &self.url(&format!("/process/session/{session}")),
-            ))
-            .await;
+        let deleted = guard.delete().await;
         match (result, deleted) {
             // A command past its timeout must not keep running unnoticed.
             (Ok(out), Err(e)) if out.exit_code.is_none() => Err(e),
@@ -363,6 +364,42 @@ impl Sandbox for DaytonaSandbox {
         self.api.delete_sandbox(self.id.as_str()).await?;
         self.destroyed.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+/// Deletes an exec session when dropped while `url` is still set.
+///
+/// `exec` calls [`delete`](Self::delete) to delete the session itself and see the result.
+/// If the `exec` future is dropped before that request completes, `Drop` cannot await, so
+/// it spawns the request on the current Tokio runtime instead (best effort: nobody is left
+/// to see an error).
+struct SessionGuard {
+    api: Api,
+    url: Option<String>,
+}
+
+impl SessionGuard {
+    /// Deletes the session and disarms the guard once the request has completed.
+    async fn delete(mut self) -> Result<()> {
+        let Some(url) = self.url.clone() else {
+            return Ok(());
+        };
+        let result = self.api.send(self.api.request(Method::DELETE, &url)).await;
+        self.url = None;
+        result.map(drop)
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(url) = self.url.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let api = self.api.clone();
+            runtime.spawn(async move {
+                let _ = api.send(api.request(Method::DELETE, &url)).await;
+            });
+        }
     }
 }
 
