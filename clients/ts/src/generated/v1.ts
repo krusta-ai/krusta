@@ -134,7 +134,7 @@ export interface paths {
         put?: never;
         /**
          * Resume a suspended run
-         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason. A payload that does not match the pending calls is `invalid_input` and leaves the run suspended.
+         * @description Resumes a suspended run. For a run suspended with reason `tool_approval` (payload `ToolApprovalRequest.schema.json`), `payload` is a `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run, declined ones send the model an error result with the reason, and an approved call with an `output` sends the model that value without running the tool. A payload that does not match the pending calls is `invalid_input` and leaves the run suspended.
          */
         post: operations["resumeRun"];
         delete?: never;
