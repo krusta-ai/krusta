@@ -141,7 +141,8 @@ impl ServerBuilder {
         self
     }
 
-    /// Limits of the run event logs.
+    /// Limits of the run event logs. Invalid limits make [`ServerBuilder::build`] fail
+    /// with `invalid_input` (see [`StreamConfig`]).
     pub fn streams(mut self, config: StreamConfig) -> Self {
         self.streams = config;
         self
@@ -197,8 +198,9 @@ impl ServerBuilder {
     }
 
     /// Builds the server. Fails with `conflict` on duplicate agent ids or overlapping
-    /// routes.
+    /// routes, and with `invalid_input` on an invalid [`StreamConfig`].
     pub fn build(self) -> Result<Server> {
+        self.streams.validate()?;
         let mut agents = BTreeMap::new();
         for agent in self.agents {
             match agents.entry(agent.id().clone()) {
@@ -423,5 +425,27 @@ mod tests {
             .build()
             .unwrap_err();
         assert_eq!(err.code(), krusta_core::ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn zero_stream_settings_are_rejected() {
+        let zero = [
+            StreamConfig::default().max_events_per_run(0),
+            StreamConfig::default().max_live_runs(0),
+            StreamConfig::default().keep_alive(std::time::Duration::ZERO),
+        ];
+        for config in zero {
+            let err = Server::builder()
+                .streams(config.clone())
+                .build()
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                krusta_core::ErrorCode::InvalidInput,
+                "{config:?}"
+            );
+        }
+        let zero_retention = StreamConfig::default().retain_finished_for(std::time::Duration::ZERO);
+        assert!(Server::builder().streams(zero_retention).build().is_ok());
     }
 }
