@@ -66,7 +66,7 @@ fn load() -> krusta::Result<Project> {
 
 /// Builds the agents and serves them over HTTP until the server stops.
 async fn run(project: Project) -> krusta::Result<()> {
-    // First, so a misconfigured production app stops before it starts anything.
+    // First in `run`, so a misconfigured production app stops before it connects or serves.
     let mut server = secure(Server::builder())?;
 
     // No shell is involved: the command and each argument are passed as they are. The

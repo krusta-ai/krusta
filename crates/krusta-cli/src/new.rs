@@ -295,18 +295,39 @@ mod tests {
     /// that async code calls; and a cleanup error after serving must not hide the serve
     /// error.
     ///
+    /// `load` is called once, from the sync `start`, before `block_on`.
+    ///
     /// A heuristic text scan, not a proof: it complements the ignored tests that compile
     /// the generated projects.
     #[test]
     fn templates_keep_blocking_calls_out_of_async_fn() {
         let body = |code: &'static str, signature: &str| {
-            let start = code.find(signature).unwrap();
-            let end = start + code[start..].find("\n}\n").unwrap();
+            let start = code
+                .find(signature)
+                .unwrap_or_else(|| panic!("no `{signature}`"));
+            let end = start
+                + code[start..]
+                    .find("\n}\n")
+                    .unwrap_or_else(|| panic!("`{signature}` has no end"));
             start..end
         };
         for template in Template::ALL {
             let name = template.name();
             let code = variant(template).main_rs;
+            assert!(
+                !code.contains("tokio::main"),
+                "{name}: the runtime starts after load"
+            );
+            let start = &code[body(code, "\nfn start(")];
+            let (Some(loaded), Some(runs)) = (start.find("load()?"), start.find("block_on")) else {
+                panic!("{name}: start must call load()? and then block_on");
+            };
+            assert!(loaded < runs, "{name}: load runs before the runtime");
+            assert_eq!(
+                code.matches("load()?").count(),
+                1,
+                "{name}: load is called only from start"
+            );
             let load = body(code, "\nfn load(");
             assert!(code[load.clone()].contains("AppConfig::load"), "{name}");
             let outside_load = format!("{}{}", &code[..load.start], &code[load.end..]);
