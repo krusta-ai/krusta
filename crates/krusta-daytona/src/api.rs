@@ -11,6 +11,7 @@
 //! | 429 | `rate_limited` |
 //! | other 4xx, 5xx, network errors | `backend` |
 //! | client-side request timeout | `timeout` |
+//! | response body over `DaytonaConfig::max_response_bytes` | `backend` |
 
 use std::collections::BTreeMap;
 
@@ -122,11 +123,16 @@ struct ErrorBody {
 #[derive(Debug, Clone)]
 pub(crate) struct Api {
     http: reqwest::Client,
-    api_url: String,
+    base_url: String,
+    /// Largest response body read; see [`DaytonaConfig::max_response_bytes`].
+    max_response_bytes: usize,
 }
 
 impl Api {
     pub(crate) fn new(config: &DaytonaConfig) -> Result<Self> {
+        if config.max_response_bytes == 0 {
+            return Err(Error::invalid_input("max_response_bytes must be positive"));
+        }
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", config.api_key))
             .map_err(|_| Error::invalid_input("DAYTONA_API_KEY contains invalid characters"))?;
         auth.set_sensitive(true);
@@ -140,31 +146,43 @@ impl Api {
             .map_err(Error::backend)?;
         Ok(Self {
             http,
-            api_url: config.api_url.trim_end_matches('/').to_owned(),
+            base_url: config.api_url.trim_end_matches('/').to_owned(),
+            max_response_bytes: config.max_response_bytes,
         })
     }
 
     fn api(&self, path: &str) -> String {
-        format!("{}{path}", self.api_url)
+        format!("{}{path}", self.base_url)
     }
 
     pub(crate) async fn create_sandbox(&self, body: &CreateSandbox) -> Result<SandboxDto> {
-        json(send(self.http.post(self.api("/sandbox")).json(body)).await?).await
+        self.json(
+            self.send(self.http.post(self.api("/sandbox")).json(body))
+                .await?,
+        )
+        .await
     }
 
     pub(crate) async fn get_sandbox(&self, id: &str) -> Result<SandboxDto> {
-        json(send(self.http.get(self.api(&format!("/sandbox/{id}")))).await?).await
+        self.json(
+            self.send(self.http.get(self.api(&format!("/sandbox/{id}"))))
+                .await?,
+        )
+        .await
     }
 
     pub(crate) async fn toolbox_proxy_url(&self, id: &str) -> Result<String> {
         let url = self.api(&format!("/sandbox/{id}/toolbox-proxy-url"));
-        let body: ProxyUrl = json(send(self.http.get(url)).await?).await?;
+        let body: ProxyUrl = self.json(self.send(self.http.get(url)).await?).await?;
         Ok(body.url)
     }
 
     /// Deletes a sandbox; a missing one is fine.
     pub(crate) async fn delete_sandbox(&self, id: &str) -> Result<()> {
-        match send(self.http.delete(self.api(&format!("/sandbox/{id}")))).await {
+        match self
+            .send(self.http.delete(self.api(&format!("/sandbox/{id}"))))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(e) if e.code() == ErrorCode::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -175,34 +193,85 @@ impl Api {
     pub(crate) fn request(&self, method: reqwest::Method, url: &str) -> RequestBuilder {
         self.http.request(method, url)
     }
-}
 
-/// Sends a request and maps transport errors and non-2xx statuses to Krusta errors.
-pub(crate) async fn send(request: RequestBuilder) -> Result<Response> {
-    let response = request.send().await.map_err(transport_error)?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
+    /// Sends a request and maps transport errors and non-2xx statuses to Krusta errors.
+    pub(crate) async fn send(&self, request: RequestBuilder) -> Result<Response> {
+        let response = request.send().await.map_err(transport_error)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        // Only the start of an error body is worth reading.
+        let limit = self.max_response_bytes.min(MAX_ERROR_BODY_BYTES);
+        let body = read_limited(response, limit, true)
+            .await
+            .unwrap_or_default();
+        Err(status_error(status, &String::from_utf8_lossy(&body)))
     }
-    let body = response.text().await.unwrap_or_default();
-    Err(status_error(status, &body))
+
+    /// Reads a whole response body. Fails with `backend` when it is larger than
+    /// `max_response_bytes`, without buffering more than that.
+    pub(crate) async fn body(&self, response: Response) -> Result<Vec<u8>> {
+        read_limited(response, self.max_response_bytes, false).await
+    }
+
+    /// Reads a JSON body.
+    pub(crate) async fn json<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
+        let bytes = self.body(response).await?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("unexpected response from Daytona: {e}"),
+            )
+            .with_source(e)
+        })
+    }
+
+    /// Sends a request expecting JSON back, with `Accept: application/json`.
+    pub(crate) async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T> {
+        self.json(
+            self.send(request.header(ACCEPT, "application/json"))
+                .await?,
+        )
+        .await
+    }
 }
 
-/// Reads a JSON body.
-pub(crate) async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
-    let bytes = response.bytes().await.map_err(transport_error)?;
-    serde_json::from_slice(&bytes).map_err(|e| {
+/// Longest error body read to build an error message.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Reads `response` chunk by chunk, keeping at most `limit` bytes. Past the limit, cuts the
+/// body when `truncate`, otherwise fails with `backend`.
+async fn read_limited(mut response: Response, limit: usize, truncate: bool) -> Result<Vec<u8>> {
+    let too_large = || {
         Error::new(
             ErrorCode::Backend,
-            format!("unexpected response from Daytona: {e}"),
+            format!("Daytona response is larger than the {limit} byte limit (max_response_bytes)"),
         )
-        .with_source(e)
-    })
-}
-
-/// Sends a request expecting JSON back, with `Accept: application/json`.
-pub(crate) async fn send_json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    json(send(request.header(ACCEPT, "application/json")).await?).await
+    };
+    if !truncate
+        && response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            if truncate {
+                body.extend_from_slice(&chunk[..room]);
+                return Ok(body);
+            }
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn transport_error(error: reqwest::Error) -> Error {

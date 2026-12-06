@@ -1,0 +1,263 @@
+//! Command-line arguments.
+//!
+//! Parsed by hand: three commands and a few flags do not justify a parser dependency
+//! (RFC 0005). Every flag takes its value as the next argument or after `=`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use krusta_core::app::DEFAULT_ADDR;
+use krusta_core::{Error, Result};
+
+/// Help text for `krusta help`.
+pub(crate) const USAGE: &str = "\
+krusta: create, run and build Krusta apps
+
+Usage:
+  krusta dev [--addr <host:port>] [--open] [--release]
+  krusta build [--out <dir>] [--target <triple>]
+  krusta help | --help
+  krusta version | --version
+
+Commands:
+  dev      Build and run the app; restart on change. Changes to krusta.json and
+           instructions files restart the binary without recompiling.
+  build    Build a release bundle: binary, krusta.json, instructions files and
+           krusta-manifest.json (default: target/krusta/bundle).
+
+Run inside a Krusta project (a directory with krusta.json and Cargo.toml).
+";
+
+/// A parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    /// `krusta dev`.
+    Dev(DevArgs),
+    /// `krusta build`.
+    Build(BuildArgs),
+    /// `krusta help`.
+    Help,
+    /// `krusta version`.
+    Version,
+}
+
+/// Options of `krusta dev`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DevArgs {
+    /// Address the app serves on.
+    pub(crate) addr: SocketAddr,
+    /// Open Studio in the browser once the app is ready.
+    pub(crate) open: Open,
+    /// Cargo profile used for the dev build.
+    pub(crate) profile: Profile,
+}
+
+/// Whether `krusta dev` opens the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Open {
+    /// Open Studio once the app answers.
+    Browser,
+    /// Only print the URL.
+    No,
+}
+
+/// Cargo profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Profile {
+    /// `cargo build`.
+    Dev,
+    /// `cargo build --release`.
+    Release,
+}
+
+/// Options of `krusta build`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BuildArgs {
+    /// Bundle directory; default `<target dir>/krusta/bundle`.
+    pub(crate) out: Option<PathBuf>,
+    /// Target triple passed to `cargo build --target`.
+    pub(crate) target: Option<String>,
+}
+
+/// Parses the arguments after the program name.
+pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
+    let mut args = args.into_iter();
+    let Some(command) = args.next() else {
+        return Ok(Command::Help);
+    };
+    let flags = Flags::split(args)?;
+    match command.as_str() {
+        "dev" => parse_dev(flags),
+        "build" => parse_build(flags),
+        "help" | "--help" | "-h" => flags.none_left().map(|()| Command::Help),
+        "version" | "--version" | "-V" => flags.none_left().map(|()| Command::Version),
+        "factory" => Err(Error::unsupported(
+            "`krusta factory` is reserved and not available yet",
+        )),
+        other => Err(Error::invalid_input(format!(
+            "unknown command {other:?}; run `krusta help`"
+        ))),
+    }
+}
+
+fn parse_dev(mut flags: Flags) -> Result<Command> {
+    let addr = flags
+        .value("--addr")
+        .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
+    let addr = addr
+        .parse()
+        .map_err(|_| Error::invalid_input(format!("--addr {addr:?} is not a host:port address")))?;
+    let open = if flags.switch("--open") {
+        Open::Browser
+    } else {
+        Open::No
+    };
+    let profile = if flags.switch("--release") {
+        Profile::Release
+    } else {
+        Profile::Dev
+    };
+    flags.none_left()?;
+    Ok(Command::Dev(DevArgs {
+        addr,
+        open,
+        profile,
+    }))
+}
+
+fn parse_build(mut flags: Flags) -> Result<Command> {
+    let out = flags.value("--out").map(PathBuf::from);
+    let target = flags.value("--target");
+    if let Some(target) = &target {
+        let valid = target.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !valid {
+            return Err(Error::invalid_input(format!(
+                "--target {target:?} is not a target triple"
+            )));
+        }
+    }
+    flags.none_left()?;
+    Ok(Command::Build(BuildArgs { out, target }))
+}
+
+/// Flags of one command, consumed as they are read so leftovers can be reported.
+struct Flags(Vec<(String, Option<String>)>);
+
+impl Flags {
+    /// Known flags that take a value.
+    const WITH_VALUE: [&'static str; 3] = ["--addr", "--out", "--target"];
+
+    fn split(args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut flags = Vec::new();
+        let mut args = args.peekable();
+        while let Some(arg) = args.next() {
+            if !arg.starts_with("--") {
+                return Err(Error::invalid_input(format!(
+                    "unexpected argument {arg:?}; run `krusta help`"
+                )));
+            }
+            match arg.split_once('=') {
+                Some((name, value)) => flags.push((name.to_owned(), Some(value.to_owned()))),
+                None if Self::WITH_VALUE.contains(&arg.as_str()) => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| Error::invalid_input(format!("{arg} needs a value")))?;
+                    flags.push((arg, Some(value)));
+                }
+                None => flags.push((arg, None)),
+            }
+        }
+        Ok(Self(flags))
+    }
+
+    fn value(&mut self, name: &str) -> Option<String> {
+        let index = self.0.iter().position(|(flag, _)| flag == name)?;
+        self.0.remove(index).1
+    }
+
+    fn switch(&mut self, name: &str) -> bool {
+        match self
+            .0
+            .iter()
+            .position(|(flag, value)| flag == name && value.is_none())
+        {
+            Some(index) => {
+                self.0.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn none_left(self) -> Result<()> {
+        match self.0.first() {
+            None => Ok(()),
+            Some((flag, _)) => Err(Error::invalid_input(format!(
+                "unexpected or repeated flag {flag}; run `krusta help`"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(line: &str) -> Result<Command> {
+        parse(line.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn defaults() {
+        assert_eq!(parse_str("").unwrap(), Command::Help);
+        let Command::Dev(dev) = parse_str("dev").unwrap() else {
+            panic!("not dev")
+        };
+        assert_eq!(dev.addr, DEFAULT_ADDR.parse().unwrap());
+        assert_eq!(dev.open, Open::No);
+        assert_eq!(dev.profile, Profile::Dev);
+        assert_eq!(
+            parse_str("build").unwrap(),
+            Command::Build(BuildArgs::default())
+        );
+    }
+
+    #[test]
+    fn flags_with_values() {
+        let Command::Dev(dev) = parse_str("dev --addr 0.0.0.0:8080 --open --release").unwrap()
+        else {
+            panic!("not dev")
+        };
+        assert_eq!(dev.addr, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(dev.open, Open::Browser);
+        assert_eq!(dev.profile, Profile::Release);
+        assert_eq!(
+            parse_str("build --out=dist --target x86_64-unknown-linux-musl").unwrap(),
+            Command::Build(BuildArgs {
+                out: Some(PathBuf::from("dist")),
+                target: Some("x86_64-unknown-linux-musl".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_mistakes() {
+        for bad in [
+            "deploy",
+            "dev --addr",
+            "dev --addr nope",
+            "dev --verbose",
+            "dev --open --open",
+            "dev extra",
+            "build --target a;b",
+            "build --target --release",
+            "factory",
+            "help --x",
+        ] {
+            assert!(parse_str(bad).is_err(), "{bad}");
+        }
+    }
+}
