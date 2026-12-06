@@ -84,17 +84,20 @@ async fn wrong_credentials_are_unauthorized() {
         return;
     };
     let bucket = var("KRUSTA_TEST_S3_BUCKET").unwrap_or_else(|| "krusta-test".into());
+    let region = var("KRUSTA_TEST_S3_REGION").unwrap_or_else(|| "auto".into());
     // Shaped like real R2 keys (32 and 64 hex digits): R2 answers a malformed key id with
     // `400 InvalidArgument` before it checks the signature.
     let unknown_id = "0".repeat(32);
     let wrong_secret = "0".repeat(64);
+    // Without a configured key id the first case repeats the second; the other live tests
+    // fail in that setup anyway.
     let real_id = var("KRUSTA_TEST_S3_ACCESS_KEY_ID").unwrap_or_else(|| unknown_id.clone());
     for (case, id) in [("wrong secret", real_id), ("unknown key id", unknown_id)] {
         let store = R2BlobStore::with_endpoint(
             &endpoint,
             R2Credentials::new(id, wrong_secret.clone()).unwrap(),
             bucket.clone(),
-            "auto",
+            region.clone(),
         )
         .unwrap();
         let err = store.get("anything").await.unwrap_err();
