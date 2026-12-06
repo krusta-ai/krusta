@@ -260,8 +260,7 @@ impl ServerBuilder {
         let runs = Arc::new(RunManager::new(Arc::clone(&store), self.streams));
         let state = ServerState::new(agents, store, runs, self.traces);
 
-        let auth_layer =
-            axum::middleware::from_fn_with_state(self.auth.clone(), auth::require_auth);
+        let auth_layer = axum::middleware::from_fn_with_state(self.auth, auth::require_auth);
         let api = routes::public()
             .merge(routes::protected().route_layer(auth_layer.clone()))
             .fallback(routes::not_found);

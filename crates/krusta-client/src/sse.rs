@@ -4,17 +4,9 @@
 //! of one event are joined with LF; lines starting with `:` are comments; a blank line
 //! dispatches the event. Chunk boundaries may fall anywhere, including inside a UTF-8
 //! character or between the CR and LF of one line ending.
-
-/// One dispatched event.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct SseEvent {
-    /// The `event` field, or `None` when absent (the SSE default type `message`).
-    pub(crate) event: Option<String>,
-    /// The `id` field of this event, when it had one.
-    pub(crate) id: Option<String>,
-    /// The `data` lines joined with LF.
-    pub(crate) data: String,
-}
+//!
+//! Only the `data` of each event is kept: every Krusta event carries its type and `seq`
+//! inside the JSON, so the `event`, `id` and `retry` fields are not needed.
 
 /// Incremental parser state.
 #[derive(Debug, Default)]
@@ -25,8 +17,6 @@ pub(crate) struct SseParser {
     after_cr: bool,
     /// No line was processed yet (a leading BOM is skipped).
     at_start: bool,
-    event: Option<String>,
-    id: Option<String>,
     data: String,
     has_data: bool,
 }
@@ -40,8 +30,8 @@ impl SseParser {
         }
     }
 
-    /// Feeds a chunk and returns the events it completed, in order.
-    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+    /// Feeds a chunk and returns the `data` of the events it completed, in order.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
         let mut out = Vec::new();
         for &byte in chunk {
             if self.after_cr {
@@ -62,7 +52,7 @@ impl SseParser {
         out
     }
 
-    fn end_line(&mut self, out: &mut Vec<SseEvent>) {
+    fn end_line(&mut self, out: &mut Vec<String>) {
         let raw = std::mem::take(&mut self.line);
         let mut text = String::from_utf8_lossy(&raw).into_owned();
         if self.at_start {
@@ -82,34 +72,23 @@ impl SseParser {
             Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
             None => (text.as_str(), ""),
         };
-        match field {
-            "data" => {
-                if self.has_data {
-                    self.data.push('\n');
-                }
-                self.data.push_str(value);
-                self.has_data = true;
+        // `event`, `id`, `retry` and unknown fields are ignored (see the module docs).
+        if field == "data" {
+            if self.has_data {
+                self.data.push('\n');
             }
-            "event" => self.event = Some(value.to_owned()),
-            "id" if !value.contains('\0') => self.id = Some(value.to_owned()),
-            // `retry` and unknown fields are ignored: the client has its own backoff.
-            _ => {}
+            self.data.push_str(value);
+            self.has_data = true;
         }
     }
 
-    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
-        let event = self.event.take();
-        let id = self.id.take();
+    fn dispatch(&mut self, out: &mut Vec<String>) {
         if !self.has_data {
             // An event without data is not dispatched (for example a lone `id:`).
             return;
         }
         self.has_data = false;
-        out.push(SseEvent {
-            event,
-            id,
-            data: std::mem::take(&mut self.data),
-        });
+        out.push(std::mem::take(&mut self.data));
     }
 }
 
@@ -117,40 +96,25 @@ impl SseParser {
 mod tests {
     use super::*;
 
-    fn ev(event: Option<&str>, id: Option<&str>, data: &str) -> SseEvent {
-        SseEvent {
-            event: event.map(str::to_owned),
-            id: id.map(str::to_owned),
-            data: data.to_owned(),
-        }
-    }
-
     #[test]
     fn parses_fields_and_multi_line_data() {
         let mut p = SseParser::new();
         let out = p.feed(b"id: 3\nevent: text_delta\ndata: {\"a\":\ndata:1}\n\n");
-        assert_eq!(out, vec![ev(Some("text_delta"), Some("3"), "{\"a\":\n1}")]);
+        assert_eq!(out, vec!["{\"a\":\n1}"]);
     }
 
     #[test]
     fn comments_and_unknown_fields_are_ignored() {
         let mut p = SseParser::new();
         let out = p.feed(b": keep-alive\n\nretry: 10\nfoo: bar\ndata: x\n\n");
-        assert_eq!(out, vec![ev(None, None, "x")]);
+        assert_eq!(out, vec!["x"]);
     }
 
     #[test]
     fn crlf_and_cr_line_endings() {
         let mut p = SseParser::new();
         let out = p.feed(b"data: a\r\n\r\ndata: b\r\rdata: c\n\n");
-        assert_eq!(
-            out,
-            vec![
-                ev(None, None, "a"),
-                ev(None, None, "b"),
-                ev(None, None, "c")
-            ]
-        );
+        assert_eq!(out, vec!["a", "b", "c"]);
     }
 
     #[test]
@@ -168,28 +132,28 @@ mod tests {
         let mut p = SseParser::new();
         let out: Vec<_> = input.iter().flat_map(|b| p.feed(&[*b])).collect();
         assert_eq!(out, whole);
-        assert_eq!(whole[0].data, "{\"text\":\"Olá\"}");
+        assert_eq!(whole[0], "{\"text\":\"Olá\"}");
     }
 
     #[test]
-    fn events_without_data_are_not_dispatched_and_fields_reset() {
+    fn events_without_data_are_not_dispatched() {
         let mut p = SseParser::new();
         let out = p.feed(b"id: 9\nevent: x\n\ndata: y\n\n");
-        assert_eq!(out, vec![ev(None, None, "y")]);
+        assert_eq!(out, vec!["y"]);
     }
 
     #[test]
     fn incomplete_events_wait_for_the_blank_line() {
         let mut p = SseParser::new();
-        assert_eq!(p.feed(b"data: a\n"), vec![]);
-        assert_eq!(p.feed(b"data: b"), vec![]);
-        assert_eq!(p.feed(b"\n\n"), vec![ev(None, None, "a\nb")]);
+        assert_eq!(p.feed(b"data: a\n"), Vec::<String>::new());
+        assert_eq!(p.feed(b"data: b"), Vec::<String>::new());
+        assert_eq!(p.feed(b"\n\n"), vec!["a\nb"]);
     }
 
     #[test]
     fn field_without_colon_and_value_without_space() {
         let mut p = SseParser::new();
         let out = p.feed(b"\xEF\xBB\xBFdata\ndata:x\n\n");
-        assert_eq!(out, vec![ev(None, None, "\nx")]);
+        assert_eq!(out, vec!["\nx"]);
     }
 }
