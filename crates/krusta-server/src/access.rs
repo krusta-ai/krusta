@@ -63,11 +63,10 @@ fn trace_in_tenant(trace: &TraceDetail, tenant: &TenantId) -> bool {
         .spans
         .iter()
         .all(|span| match span.attributes.get(attr::KRUSTA_TENANT_ID) {
-            None => *tenant == TenantId::local(),
-            Some(value) => value
-                .as_str()
-                .and_then(|id| TenantId::try_from(id).ok())
-                .is_some_and(|id| id == *tenant),
+            None => tenant.is_local(),
+            // Ids are not normalised, so comparing the text is comparing the ids; a value
+            // that is not a valid id matches no tenant.
+            Some(value) => value.as_str() == Some(tenant.as_str()),
         })
 }
 

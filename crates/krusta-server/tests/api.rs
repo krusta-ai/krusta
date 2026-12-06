@@ -1635,11 +1635,14 @@ async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
     let in_acme = "a".repeat(32);
     let in_globex = "b".repeat(32);
     let untagged = "c".repeat(32);
+    let mixed = "d".repeat(32);
     let mut spans = Vec::new();
     for (trace, span, tenant) in [
         (&in_acme, 1, Some("acme")),
         (&in_globex, 2, Some("globex")),
         (&untagged, 3, None),
+        (&mixed, 4, Some("acme")),
+        (&mixed, 5, Some("globex")),
     ] {
         let mut record = run_span(trace, span, Some(&run));
         if let Some(tenant) = tenant {
@@ -1663,6 +1666,7 @@ async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
         (&in_acme, StatusCode::OK),
         (&in_globex, StatusCode::NOT_FOUND),
         (&untagged, StatusCode::NOT_FOUND),
+        (&mixed, StatusCode::NOT_FOUND),
     ] {
         let uri = format!("/v1/traces/{trace}");
         let res = send(&router, as_tenant("acme", Method::GET, &uri, None)).await;
