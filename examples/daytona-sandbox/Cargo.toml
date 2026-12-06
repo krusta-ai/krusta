@@ -1,0 +1,21 @@
+[package]
+name = "krusta-example-daytona-sandbox"
+description = "Krusta example: an agent that writes and runs code in a Daytona sandbox."
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+krusta = { path = "../../crates/krusta", features = ["daytona", "sandbox"] }
+krusta-example-common = { path = "../common" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+# The tests' local stand-in for Daytona runs real processes.
+tokio = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true

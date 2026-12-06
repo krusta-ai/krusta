@@ -125,11 +125,12 @@ and call `chat.restore(runId)`.
 ## Tool approval
 
 When a run suspends, the chat shows an approval box with the suspension's `reason`. When the
-payload describes a tool call (`{call_id, name, arguments}`, or the same under `tool_call`),
-the tool name and arguments are shown too. Approve and Reject call
-`POST /v1/runs/{run_id}/resume` with `{"approved": true}` or `{"approved": false}` (plus
-`reason` when `reject(reason)` is given one), then stream the rest of the run. The payload shapes live in one module (`approvalPayload`,
-`toolCallFromPayload`) and will follow the core's tool approval contract when it lands.
+payload is a tool approval request (`{"calls": [{call_id, name, arguments}]}`, the
+`ToolApprovalRequest` schema in `spec/schemas/`), the name and arguments of every pending
+call are shown too, in call order. Approve and Reject call `POST /v1/runs/{run_id}/resume`
+with `{"approved": true}` or `{"approved": false}` (plus `reason` when `reject(reason)` is
+given one), which decides every pending call at once, then stream the rest of the run. The
+payload shapes live in one module (`approvalPayload`, `toolCallsFromPayload`).
 
 ## Styling
 

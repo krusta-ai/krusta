@@ -1,0 +1,18 @@
+[package]
+name = "krusta-example-common"
+description = "The model switch shared by Krusta's examples: `KRUSTA_MODEL=echo` or a real provider."
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+krusta = { path = "../../crates/krusta", features = ["rig"] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

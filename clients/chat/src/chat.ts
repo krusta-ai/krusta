@@ -33,8 +33,8 @@ export interface PendingApproval {
   reason: string;
   /** Data sent by the server with the suspension. */
   payload: unknown;
-  /** The tool call to approve, when the payload describes one. */
-  toolCall?: ToolCallRequest;
+  /** The tool calls to approve, in call order; empty when the payload describes none. */
+  toolCalls: ToolCallRequest[];
 }
 
 /** A snapshot of the chat. A new object is created on every change; never mutate it. */
@@ -252,8 +252,12 @@ export function createChat(options: ChatOptions): Chat {
         if (event.type === "suspended") {
           const turn = state.turns.find((t) => t.id === turnId);
           const part = turn?.role === "assistant" ? turn.parts.at(-1) : undefined;
-          suspended = { runId: event.run_id, reason: event.reason, payload: event.payload ?? null };
-          if (part?.type === "suspended" && part.toolCall) suspended.toolCall = part.toolCall;
+          suspended = {
+            runId: event.run_id,
+            reason: event.reason,
+            payload: event.payload ?? null,
+            toolCalls: part?.type === "suspended" ? part.toolCalls : [],
+          };
         } else if (event.type === "run_finished" && current === op) {
           remember(undefined);
         }

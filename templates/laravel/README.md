@@ -33,8 +33,10 @@ laravel dev
 Open http://127.0.0.1:8000 and log in as `test@example.com` with the password `password`
 (created by the seeder), or sign up.
 
-`KRUSTA_MODEL=echo` repeats your message and needs no API key. For real answers, set a model
-and its key in `.env`:
+`KRUSTA_MODEL=echo` repeats your message and needs no API key. A message that starts with `/` and
+a tool's name, such as `/send_feedback {"message": "Nice app"}`, makes it call that tool. The
+assistant's one tool, `send_feedback`, waits until you approve the call on the chat page. For
+real answers, set a model and its key in `.env`:
 
 ```sh
 KRUSTA_MODEL=anthropic/claude-sonnet-5-5
@@ -98,7 +100,7 @@ npm run build && npm run test:e2e # the browser tests, with Playwright
 ```
 
 The browser tests serve the app from `storage/app/e2e.sqlite` with the `echo` model, log in,
-chat and reload the page.
+chat, approve and reject a tool call, and reload the page.
 
 ## License
 

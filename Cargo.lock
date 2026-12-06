@@ -2163,6 +2163,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "krusta-example-common"
+version = "0.0.0"
+dependencies = [
+ "krusta",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-example-daytona-sandbox"
+version = "0.0.0"
+dependencies = [
+ "krusta",
+ "krusta-example-common",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-example-mcp-agent"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "krusta",
+ "krusta-example-common",
+ "rmcp",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-example-support-bot"
+version = "0.0.0"
+dependencies = [
+ "krusta",
+ "krusta-example-common",
+ "tokio",
+]
+
+[[package]]
 name = "krusta-laravel"
 version = "0.0.0"
 dependencies = [
