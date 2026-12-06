@@ -47,7 +47,9 @@ Krusta follows [Semantic Versioning](https://semver.org/) as Cargo applies it:
 - **Before 0.1.0**, roadmap phases 1 to 7 each end with a pre-release
   `0.1.0-alpha.N`, where `N` is the phase number (`0.1.0-alpha.1` closes Phase 1). A fix
   published between two phases adds a number (`0.1.0-alpha.1.1`). Pre-releases may break
-  anything, and Cargo installs one only when it is asked for by its exact version.
+  anything. Cargo picks a pre-release only when the version requirement names one, and such
+  a requirement also accepts later pre-releases of 0.1.0: pin one with `=0.1.0-alpha.N` to
+  avoid a breaking update.
   Phase 8 ends with `0.1.0`.
 - **From 0.1.0 until 1.0** (`0.y.z`), a breaking change bumps `y` and anything else bumps
   `z`.
@@ -65,7 +67,8 @@ their description. `cargo-semver-checks` runs in CI once crates are published.
 
 Before removing a public item, mark it `#[deprecated(since = "0.y.0", note = "use X instead")]`
 for at least one minor release, and point to the replacement. Pre-1.0 we may skip this for
-items that have never been published.
+items that have never been published, and pre-releases may remove items without a
+deprecation period.
 
 ## Wire contract
 

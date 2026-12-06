@@ -135,7 +135,7 @@ same contracts (`spec/`, the app manifest and the trace conventions).
 
 ## Phase 8: Voice and 0.1
 
-Voice agents and the first minor release.
+Voice agents and the first release that is not a pre-release.
 
 - Voice: text-to-speech, speech-to-text and realtime (OpenAI, ElevenLabs, Deepgram).
 - Business integrations: Microsoft Teams, email and calendar, documents, project management
