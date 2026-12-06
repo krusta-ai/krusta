@@ -63,8 +63,8 @@ The types are the [Conventional Commits](https://www.conventionalcommits.org/) t
 repository uses, and the type matches the issue's `type:*` label (`type:rfc` work uses
 `docs`, `type:security` uses `fix`). The rest of the rule:
 
-- The issue number is required: every pull request fixes an issue, so open one first, even
-  for a small change.
+- The issue number is required: every pull request from a branch of this repository fixes
+  an issue, so open one first, even for a small change.
 - The description is a few words in lowercase kebab-case (`a-z`, `0-9` and single hyphens).
 - The whole name is at most 60 characters.
 - No personal names, tool names (such as an editor or assistant prefix) or dates.
@@ -72,9 +72,9 @@ repository uses, and the type matches the issue's `type:*` label (`type:rfc` wor
 The `Branch name` workflow checks this on every pull request from a branch of this
 repository, with [`.github/scripts/check-branch-name.sh`](.github/scripts/check-branch-name.sh);
 run the script yourself to check a name before you push. Pull requests from forks are not
-checked, but please follow the rule there too. Dependabot branches are exempt. If the check
-fails, push the branch again under a valid name, open a new pull request and close the old
-one. Branches are deleted when their pull request merges.
+checked, since their branch names are outside this repository, but please follow the rule
+there too. Dependabot's pull requests are exempt. If the check fails, push the branch under a
+valid name, open a new pull request that links the old one, and close the old one. Branches are deleted when their pull request merges.
 
 ## Commits
 
