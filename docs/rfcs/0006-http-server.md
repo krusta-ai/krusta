@@ -292,19 +292,21 @@ breaking change.
   own threads. `ThreadStore` backends store and
   return `owner` unchanged (conformance suite); SQL backends add a nullable `owner` column
   in a new migration.
-- **Resources:** a resource belongs to the owner of its threads. Before creating a thread
-  in a resource, and before a run that names a resource, the server reads the resource's
-  newest thread (one `list_threads` with `limit` 1); under the invariant that all threads
-  of a resource share one owner, that thread's owner is the resource's. A resource of
-  another caller makes the run `404`, so an agent's resource-scoped memory never runs for
-  another caller, and `GET /v1/threads?resource_id=` lists nothing (an empty page) for it.
-  Listing and reading still check each thread's own `owner` (so a page can hold fewer than
-  `limit` items, as for traces), and a broken invariant never exposes another caller's
-  thread.
-- **Taken ids:** ids are global, so creating a thread or claiming a resource under an id
-  that another caller already uses answers `404`, which shows that the id is taken.
-  Applications should use generated thread ids (`ThreadId::generate`) and resource ids
-  scoped per user.
+- **Resources:** a resource id is scoped by its owner: two callers may use the same
+  resource id, and each one only ever sees and runs in its own threads of it. Nothing
+  claims a resource, so using a resource id never depends on what another caller did
+  with the same id. A run that names a resource, or creates a thread in one, needs no
+  check beyond the thread's own owner. `GET /v1/threads?resource_id=` lists only the
+  caller's threads of that resource; the listing filters each page, so a page can hold
+  fewer than `limit` items, as for traces, and clients keep paging while `next_cursor` is
+  set. Data kept per resource outside a thread (tool data, future working memory or
+  semantic recall) is keyed by the owner and the resource together; `ToolContext`
+  carries both (`resource_id` and the run's `RequestContext`). RFC 0011 moves this into
+  the storage keys: stored resources keyed by `(tenant, owner, resource)` and a thread
+  listing filtered by owner in the store.
+- **Taken ids:** thread ids are global, so creating a thread under an id that another
+  caller already uses answers `404`. Applications use generated thread ids
+  (`ThreadId::generate`). Resource ids are not taken this way (see Resources).
 - **Traces:** a trace is visible only to a caller that owns every run named by a
   `krusta.run.id` attribute in its spans; a run that cannot be read back counts as not
   owned. To find those runs, the listing reads each trace on the page (`get_trace`). A
@@ -320,10 +322,7 @@ breaking change.
   application code that use `ServerState::store()` must check `Owner::owns` with `Caller`
   and set `Thread.owner` themselves. A thread recreated without an owner (for example by
   memory after the thread was deleted mid-run) is hidden from callers with a user or
-  tenant. While such a thread is the newest of its resource, the resource has no owner,
-  so runs in it answer `404` to the owner of its other threads until an operator deletes
-  or backfills the
-  thread.
+  tenant.
 
 ### Authentication and middleware (issue #34)
 
@@ -439,15 +438,9 @@ PR that adds it (AGENTS.md rule 5):
 
 ## Open questions
 
-- Two callers that create the first thread of the same new resource at the same moment
-  can both pass the resource check. Each caller still sees only its own thread (see
-  Resources), and from then on the owner of the newer thread holds the resource; closing
-  the race needs a stored resource record, phase 6 (#138).
-- A resource is owned only while it has threads. A resource whose threads were all
-  deleted, or that never had one, is free to claim, along with anything else keyed by its
-  `resource_id` (tool data, future working memory or semantic recall, which record no
-  owner). Any feature that stores data per resource without a thread must record an
-  `Owner` or wait for a stored resource record.
+- A thread listing by resource filters by owner after reading from the store, so a
+  resource that many callers use costs more pages for each of them. RFC 0011 filters by
+  owner in the store (`ThreadFilter`).
 - Sharing between users of the same tenant.
 - Filtering a trace listing reads each trace (`get_trace`) and each run it names
   (`get_run`); a `TraceQuery` that returns run ids per trace would avoid this.
