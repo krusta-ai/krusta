@@ -89,8 +89,9 @@ Prefer an enum with data over a struct with optional fields that must be set tog
   body and wrong for data read back from storage: map stored data with `Error::backend`
   explicitly.
 
-- Always attach the cause. Only the message reaches HTTP clients (`ErrorBody`), so it
-  may include the cause's text, but the source must be the error itself, never a string
+- Always attach the cause. The source never reaches HTTP clients (and for `backend`,
+  `model`, `tool` and `internal` errors the server sends a generic message, RFC 0006), so
+  the message may include the cause's text, but the source must be the error itself, never a string
   made from it: reporters walk the source chain, and a formatted string loses the original
   type. With no underlying error, use `Error::new(ErrorCode::Backend, message)`.
 
@@ -197,8 +198,7 @@ variants when the default is computed, so it is only computed when needed.
 - No blocking I/O or long CPU work inside `async fn`: use `tokio::task::spawn_blocking`.
   Watch for the hidden cases: `std::fs` in a handler, crates that read files lazily in
   debug builds (`rust-embed` without `debug-embed`), and a `Drop` that does I/O (closing a
-  database) on a runtime thread. Keep the work done while holding a `std::sync::Mutex`
-  short, and never hold a `std::sync` lock across an `.await`.
+  database) on a runtime thread. Never run long work while holding a `std::sync::Mutex`, and never hold a `std::sync` lock across an `.await`.
 - Streams at trait boundaries are `BoxStream<'static, Result<T>>`, or a stream of events
   that carry their own errors (like `RunEvent`).
 - Make cancellation safe: a future can be dropped at any `.await` (a timeout, a cancelled
