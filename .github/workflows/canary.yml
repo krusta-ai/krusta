@@ -1,0 +1,188 @@
+# Weekly canary: does Krusta still build and pass its tests with what users will get next?
+#
+# - latest-deps: `cargo update` to the newest semver-compatible versions, ignoring their
+#   `rust-version`, then the full test suite on stable. Users of a library do not get our
+#   Cargo.lock and resolve with their own (usually current) toolchain, so this is what they
+#   build.
+# - beta: the full test suite on the next Rust release.
+# - msrv: the MSRV check from CI after `cargo update`. Cargo's resolver 3 prefers versions
+#   whose `rust-version` fits ours, so this catches a dependency for which no version
+#   compatible with 1.89 (and 1.97.1 for krusta-model-rig, which rig-core needs) remains.
+#
+# Two jobs: `check` runs the tool with a read-only token and uploads its result; `report`
+# holds the only `issues: write` token and never runs checked code. It keeps one open issue,
+# labelled `scheduled-check`, while the check finds problems, and closes it once they are
+# gone. The issue is the signal: the run itself stays green once the issue is up to date.
+name: Canary
+
+on:
+  schedule:
+    - cron: "0 9 * * 0" # Sundays 09:00 UTC (06:00 in Fortaleza)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: latest-deps
+            title: "Canary: tests fail with the latest dependency versions"
+          - name: beta
+            title: "Canary: tests fail on the Rust beta toolchain"
+          - name: msrv
+            title: "Canary: MSRV check fails with the latest dependency versions"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - if: matrix.name == 'latest-deps'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - if: matrix.name == 'beta'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: beta
+      - if: matrix.name == 'msrv'
+        uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89
+        with:
+          toolchain: "1.89"
+      - if: matrix.name == 'msrv'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: canary-${{ matrix.name }}
+          cache-on-failure: true
+          # latest-deps and msrv build crate versions that are not in the reviewed Cargo.lock:
+          # never let them write a cache that other workflows restore.
+          save-if: ${{ matrix.name == 'beta' }}
+      - name: Run
+        env:
+          JOB: ${{ matrix.name }}
+        run: |
+          mkdir -p result
+          # A failed `cargo update` (registry or network trouble) is a broken check, not a
+          # finding: it fails the run without filing an issue.
+          set +e
+          case "$JOB" in
+            latest-deps) CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow cargo update ;;
+            msrv) cargo +1.97.1 update ;;
+            *) true ;;
+          esac > result/log 2>&1
+          rc=$?
+          if [[ $rc -ne 0 ]]; then
+            cat result/log
+            echo "error-$rc" > result/status
+            exit 0
+          fi
+          case "$JOB" in
+            latest-deps)
+              cargo test --workspace --all-features
+              ;;
+            beta)
+              cargo +beta test --workspace --all-features
+              ;;
+            msrv)
+              cargo +1.89 check -p krusta-core -p krusta-testkit -p krusta -p krusta-postgres -p krusta-redis -p krusta-cloudflare -p krusta-daytona -p xtask --all-targets --features krusta-core/memory,krusta/memory,krusta/postgres,krusta/redis,krusta/cloudflare,krusta/daytona \
+                && cargo +1.97.1 check -p krusta-model-rig --all-targets
+              ;;
+          esac >> result/log 2>&1
+          rc=$?
+          set -e
+          cat result/log
+          if [[ $rc -eq 0 ]]; then echo ok > result/status; else echo found > result/status; fi
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: canary-${{ matrix.name }}
+          path: result/
+          retention-days: 7
+
+  report:
+    needs: check
+    if: always() && needs.check.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: latest-deps
+            title: "Canary: tests fail with the latest dependency versions"
+          - name: beta
+            title: "Canary: tests fail on the Rust beta toolchain"
+          - name: msrv
+            title: "Canary: MSRV check fails with the latest dependency versions"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: canary-${{ matrix.name }}
+          path: result
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: ${{ matrix.title }}
+          JOB: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          title="$TITLE"
+          status="$(cat result/status)"
+          # The artifact comes from a job that ran untrusted code: accept a plain word only.
+          [[ "$status" =~ ^[a-z0-9-]+$ ]] || status=invalid
+          case "$status" in
+            ok)
+              .github/scripts/report-issue.sh close "$title" scheduled-check
+              exit 0
+              ;;
+            found) ;;
+            *)
+              echo "The check itself failed (status: $status); see the check job's log." >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "The weekly canary job '$JOB' failed. Nothing on main changed the result: the"
+            echo "cause is a newer dependency or toolchain, so users will hit it soon."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo "## Suggested fix"
+            echo
+            echo "Reproduce locally with the commands of the '$JOB' job in .github/workflows/canary.yml,"
+            echo "then fix the code, pin the dependency to a working version range, or raise the"
+            echo "documented minimum Rust version in a separate PR."
+
+            echo
+            echo "## Output (last 150 lines)"
+            echo
+            .github/scripts/fence-log.sh result/log 150
+          } > body.md
+          .github/scripts/report-issue.sh open "$title" scheduled-check body.md

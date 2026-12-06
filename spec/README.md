@@ -7,7 +7,7 @@ SDK compatible. See [RFC 0001](../docs/rfcs/0001-architecture-and-contracts.md).
 | Path | What | Source of truth |
 |---|---|---|
 | `schemas/*.schema.json` | JSON Schema (2020-12) of every wire type | Generated from `krusta-core` by `cargo xtask schema` |
-| `openapi/v1.yaml` | HTTP API (OpenAPI 3.1), references the schemas | Hand-written, status: **draft** |
+| `openapi/v1.yaml` | HTTP API (OpenAPI 3.1), references the schemas | Hand-written, status: **draft** until RFC 0006 is accepted |
 
 Rules:
 
@@ -21,7 +21,7 @@ Rules:
   because they exceed 2^53 and a JSON number would lose precision in JavaScript. OTLP/JSON
   does the same.
 - Adding an optional field, or a variant to an *open* enum, is a minor change. Open enums
-  are `ErrorCode`, `FinishReason`, `SpanKind`, `ContentPart` and `RunEvent`: each has a
+  are `ErrorCode`, `FinishReason`, `SpanKind`, `ContentPart`, `RunEvent` and `HealthStatus`: each has a
   fallback (`unknown`, `other` or `custom`), and clients must map any value they do not
   know to it instead of failing. The schemas list the values known to this version.
   Other enums (`RunStatus`, `Role`, `MediaSource`, ...) are closed: a new value there,

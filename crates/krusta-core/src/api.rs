@@ -1,0 +1,258 @@
+//! Request and response bodies of the HTTP API v1 (`spec/openapi/v1.yaml`).
+//!
+//! The server (`krusta-server`), the Rust client (`krusta-client`) and the generated
+//! TypeScript client all use these shapes. Like every wire type they are exported to
+//! `spec/schemas/` by `cargo xtask schema`; the `OpenAPI` document references those files.
+//!
+//! Lists are returned as [`Page`](crate::page::Page): `{"items": [...], "next_cursor": "..."}`.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Result};
+use crate::id::{AgentId, ResourceId, RunId, ThreadId};
+use crate::message::{ContentPart, Message, Role};
+use crate::run::Run;
+use crate::tool::ToolSpec;
+use crate::trace::{SpanRecord, SpanStatus, UnixNanos};
+
+/// Value of the `status` field of `HealthResponse`. An open enum: values may be added in `v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HealthStatus {
+    /// The server is up and answering.
+    Ok,
+    /// A status added by a newer version of the protocol. Never sent by this version.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Body of `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HealthResponse {
+    /// Always `ok` when the server answers.
+    pub status: HealthStatus,
+    /// Wire contract version the server speaks, currently `v1`.
+    pub wire_version: String,
+}
+
+impl Default for HealthResponse {
+    fn default() -> Self {
+        Self {
+            status: HealthStatus::Ok,
+            wire_version: crate::WIRE_VERSION.to_owned(),
+        }
+    }
+}
+
+/// An agent registered in the app, as listed by `GET /v1/agents`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentInfo {
+    /// Agent id, used in `/v1/agents/{agent_id}/runs`.
+    pub id: AgentId,
+    /// What the agent does, for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Tools the agent can call.
+    pub tools: Vec<ToolSpec>,
+}
+
+/// A message sent by a client. The server assigns `id` and `created_at`.
+///
+/// Only the `user` role is accepted: letting callers send `system`, `assistant` or `tool`
+/// messages would let them inject instructions or fake tool results. For the same reason
+/// only `text` and `image` parts are accepted; `unknown` parts are rejected too, because
+/// their content was lost when an older reader parsed them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InputMessage {
+    /// Author. Must be `user`.
+    pub role: Role,
+    /// Ordered parts.
+    pub content: Vec<ContentPart>,
+    /// Free-form application data.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+impl InputMessage {
+    /// A user message with one text part.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: vec![ContentPart::text(text)],
+            metadata: Map::new(),
+        }
+    }
+
+    /// Turns the input into a stored [`Message`] with a new id and the current time.
+    ///
+    /// Fails with `invalid_input` when the role is not `user`, when there are no parts, or
+    /// when a part is not text or an image (tool calls, tool results, reasoning and parts of
+    /// unknown type are rejected).
+    ///
+    /// ```
+    /// use krusta_core::api::InputMessage;
+    ///
+    /// let msg = InputMessage::user("Olá").into_message().unwrap();
+    /// assert_eq!(msg.text(), "Olá");
+    /// ```
+    pub fn into_message(self) -> Result<Message> {
+        if self.role != Role::User {
+            return Err(Error::invalid_input("input messages must have role `user`"));
+        }
+        if self.content.is_empty() {
+            return Err(Error::invalid_input("input message has no content"));
+        }
+        // Only parts a person can author. Tool calls, tool results and reasoning come from
+        // the model or the runtime; accepting them would let callers forge tool output or
+        // skip an approval. `Unknown` parts lost their content and must never be stored.
+        if self
+            .content
+            .iter()
+            .any(|part| !matches!(part, ContentPart::Text { .. } | ContentPart::Image { .. }))
+        {
+            return Err(Error::invalid_input(
+                "input messages may only contain text and image parts",
+            ));
+        }
+        let mut message = Message::new(self.role, self.content);
+        message.metadata = self.metadata;
+        Ok(message)
+    }
+}
+
+/// Body of `POST /v1/agents/{agent_id}/runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateRunRequest {
+    /// New input for the agent, usually one user message. Must not be empty.
+    #[schemars(length(min = 1))]
+    pub messages: Vec<InputMessage>,
+    /// Conversation to continue. Created when it does not exist yet, which then needs
+    /// `resource_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// Owner of the thread and of the agent's memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<ResourceId>,
+}
+
+/// Response of `POST /v1/agents/{agent_id}/runs` without streaming: the finished (or
+/// suspended) run and the messages the agent produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunResult {
+    /// The run, in a terminal or `suspended` status.
+    pub run: Run,
+    /// Messages produced during the run (assistant and tool messages), in order.
+    pub messages: Vec<Message>,
+}
+
+/// Body of `POST /v1/runs/{run_id}/resume`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeRunRequest {
+    /// Data for the suspended step, for example `{"approved": true}` for a tool approval.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub payload: Value,
+}
+
+/// One trace in `GET /v1/traces`, newest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceSummary {
+    /// 32 lowercase hex characters.
+    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
+    pub trace_id: String,
+    /// Name of the root span.
+    pub name: String,
+    /// Start of the root span.
+    pub start_time_unix_nano: UnixNanos,
+    /// End of the root span.
+    pub end_time_unix_nano: UnixNanos,
+    /// Status of the root span.
+    pub status: SpanStatus,
+    /// Number of spans in the trace.
+    pub span_count: u32,
+    /// Agent that produced the trace, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// Run that produced the trace, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+}
+
+/// Body of `GET /v1/traces/{trace_id}`: every span of one trace, ordered by start time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceDetail {
+    /// 32 lowercase hex characters.
+    #[schemars(regex(pattern = r"^[0-9a-f]{32}$"))]
+    pub trace_id: String,
+    /// The spans.
+    pub spans: Vec<SpanRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn health_wire_format() {
+        assert_eq!(
+            serde_json::to_value(HealthResponse::default()).unwrap(),
+            json!({"status": "ok", "wire_version": "v1"})
+        );
+    }
+
+    #[test]
+    fn unknown_parts_are_rejected() {
+        let input: InputMessage = serde_json::from_value(
+            json!({"role": "user", "content": [{"type": "from_the_future"}]}),
+        )
+        .unwrap();
+        let err = input.into_message().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn only_user_messages_are_accepted() {
+        for role in [Role::System, Role::Assistant, Role::Tool] {
+            let input = InputMessage {
+                role,
+                ..InputMessage::user("x")
+            };
+            let err = input.into_message().unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{role:?}");
+        }
+        for part in [
+            json!({"type": "tool_result", "call_id": "c1", "output": "approved"}),
+            json!({"type": "tool_call", "call_id": "c1", "name": "pay", "arguments": {}}),
+            json!({"type": "reasoning", "text": "x"}),
+        ] {
+            let input: InputMessage =
+                serde_json::from_value(json!({"role": "user", "content": [part]})).unwrap();
+            assert!(input.into_message().is_err(), "{part}");
+        }
+        let empty = InputMessage {
+            content: vec![],
+            ..InputMessage::user("x")
+        };
+        assert!(empty.into_message().is_err());
+    }
+
+    #[test]
+    fn unknown_health_status_does_not_fail() {
+        let health: HealthResponse =
+            serde_json::from_value(json!({"status": "draining", "wire_version": "v1"})).unwrap();
+        assert_eq!(health.status, HealthStatus::Unknown);
+    }
+
+    #[test]
+    fn create_run_request_minimal() {
+        let req: CreateRunRequest = serde_json::from_value(
+            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Oi"}]}]}),
+        )
+        .unwrap();
+        assert_eq!(req.messages, vec![InputMessage::user("Oi")]);
+        assert!(req.thread_id.is_none());
+    }
+}
