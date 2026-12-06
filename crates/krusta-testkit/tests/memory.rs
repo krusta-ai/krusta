@@ -19,6 +19,24 @@ async fn memory_cache_conforms() {
     krusta_testkit::cache::run_all(MemoryCache::new, ttl, tokio::time::sleep).await;
 }
 
+/// The reference store implements the optional `RunStore` methods, also through
+/// `Arc<dyn Store>`, so the suite's checks for them run instead of being skipped.
+#[tokio::test]
+async fn memory_store_supports_queued_runs_and_transitions() {
+    use krusta_core::id::RunId;
+    use krusta_core::run::{Run, RunStatus};
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let id = RunId::generate();
+    assert_eq!(store.get_queued_run(&id).await.unwrap(), None);
+    let run = Run::for_agent("support".try_into().unwrap());
+    assert!(
+        !store
+            .transition_run(&run.id, RunStatus::Pending, &run)
+            .await
+            .unwrap()
+    );
+}
+
 /// `Arc<dyn Trait>` forwards to the inner backend, so it passes the same suites.
 #[tokio::test]
 async fn arc_dyn_backends_conform() {

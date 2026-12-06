@@ -40,7 +40,13 @@ use crate::tool::ToolSpec;
 ///
 /// Built by the server's authentication (`krusta-server`) and passed to agents and tools,
 /// for example to pick instructions per tenant.
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// Serializable so stores can keep it with a queued run ([`QueuedRun`]); it is not a wire
+/// type of the HTTP API.
+///
+/// [`QueuedRun`]: crate::connector::QueuedRun
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct RequestContext {
     /// Authenticated user, when known.
