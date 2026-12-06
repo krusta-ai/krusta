@@ -52,7 +52,8 @@ jobs:
 
   # Guidance metrics (AGENTS.md rules 24 and 25): coverage, complexity and hotspots. Never
   # blocks: `cargo xtask metrics` exits 0 even when a section fails, and the job is
-  # `continue-on-error` in case the tools cannot be installed.
+  # `continue-on-error` in case the tools cannot be installed. Do not make this check
+  # required in branch protection.
   metrics:
     name: cargo xtask metrics
     runs-on: ubuntu-latest

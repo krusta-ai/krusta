@@ -18,7 +18,7 @@ Run it before saying a change is done. `ok: false` means not done. CI runs it wi
 
 Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing a wire type),
 `cargo test -p <crate>` (fast loop), `cargo xtask metrics --json` (coverage, complexity,
-hotspots; guidance only, never fails).
+hotspots; guidance only, never fails; report shape in `xtask/src/metrics.rs`).
 
 ## Rules
 

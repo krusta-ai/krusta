@@ -12,6 +12,12 @@
 //!
 //! A section whose tool is missing or fails is reported as `skipped` or `fail` with the
 //! reason; the command still exits with success.
+//!
+//! `--json` report (version 1): `{"version":1,"coverage":{"status","output"?,"totals"?:
+//! {"lines","functions","regions"},"lcov"?},"complexity":{"status","output"?,"functions":
+//! [{"file","name","line","cognitive","cyclomatic"}]},"hotspots":{"status","output"?,
+//! "files":[{"file","changes","cognitive","score"}]}}`. Percentages go from 0 to 100; a
+//! function's complexity leaves out the functions and closures nested in it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -142,11 +148,8 @@ pub(crate) fn run(json: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let step = |name: &str| {
-        if !json {
-            eprintln!("==> {name}");
-        }
-    };
+    // Progress goes to stderr, so stdout holds only the report.
+    let step = |name: &str| eprintln!("==> {name}");
     step("coverage");
     let coverage = coverage(&root, &out_dir);
     step("complexity");
@@ -255,6 +258,8 @@ fn coverage(root: &Path, out_dir: &Path) -> Coverage {
             "llvm-cov",
             "--workspace",
             "--all-features",
+            // A failing test still leaves coverage to report; the quality gate catches it.
+            "--ignore-run-fail",
             "--lcov",
             "--output-path",
             lcov_arg,
@@ -423,8 +428,8 @@ fn add_file(analysis: &mut Analysis, unit: &Value) {
             && let (Some(name), Some(line), Some(cognitive), Some(cyclomatic)) = (
                 space.get("name").and_then(Value::as_str),
                 space.get("start_line").and_then(Value::as_u64),
-                metric(space, "cognitive"),
-                metric(space, "cyclomatic"),
+                own_metric(space, "cognitive"),
+                own_metric(space, "cyclomatic"),
             )
         {
             analysis.functions.push(FunctionComplexity {
@@ -439,6 +444,20 @@ fn add_file(analysis: &mut Analysis, unit: &Value) {
             pending.extend(children);
         }
     }
+}
+
+/// A function's own `<name>` complexity: rust-code-analysis adds the functions and closures
+/// nested in it to its sum, so theirs is taken out, or the list would count them twice.
+fn own_metric(function: &Value, name: &str) -> Option<f64> {
+    let nested: f64 = function
+        .get("spaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|child| child.get("kind").and_then(Value::as_str) == Some("function"))
+        .filter_map(|child| metric(child, name))
+        .sum();
+    metric(function, name).map(|sum| sum - nested)
 }
 
 /// `metrics.<name>.sum` of a space.
@@ -612,6 +631,32 @@ mod tests {
                 cyclomatic: 4.0,
             }]
         );
+    }
+
+    #[test]
+    fn nested_functions_count_once() {
+        let unit = serde_json::json!({
+            "name": "a.rs",
+            "kind": "unit",
+            "metrics": {"cognitive": {"sum": 12.0}, "cyclomatic": {"sum": 6.0}},
+            "spaces": [{
+                "name": "outer", "kind": "function", "start_line": 1,
+                "metrics": {"cognitive": {"sum": 12.0}, "cyclomatic": {"sum": 6.0}},
+                "spaces": [{
+                    "name": "inner", "kind": "function", "start_line": 2,
+                    "metrics": {"cognitive": {"sum": 10.0}, "cyclomatic": {"sum": 5.0}},
+                    "spaces": []
+                }]
+            }]
+        });
+        let mut analysis = Analysis::default();
+        add_file(&mut analysis, &unit);
+        let own: Vec<(&str, f64, f64)> = analysis
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.cognitive, f.cyclomatic))
+            .collect();
+        assert_eq!(own, vec![("outer", 2.0, 1.0), ("inner", 10.0, 5.0)]);
     }
 
     #[test]
