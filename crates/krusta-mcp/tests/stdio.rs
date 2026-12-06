@@ -8,7 +8,7 @@
     clippy::unwrap_used,
     clippy::print_stdout,
     clippy::panic,
-    reason = "tests fail loudly on errors; prints the address for the caller"
+    reason = "tests fail loudly on errors; prints libtest-style result lines"
 )]
 
 mod common;

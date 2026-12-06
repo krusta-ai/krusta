@@ -10,7 +10,7 @@
     clippy::unwrap_used,
     clippy::panic,
     clippy::print_stderr,
-    reason = "tests fail loudly on errors; tells why a test is skipped"
+    reason = "tests fail loudly on errors; prints timings and `krusta dev` output"
 )]
 
 use std::fs;

@@ -2,7 +2,7 @@
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "tests fail loudly on errors; test code"
+    reason = "tests fail loudly on errors"
 )]
 
 use std::sync::atomic::{AtomicUsize, Ordering};

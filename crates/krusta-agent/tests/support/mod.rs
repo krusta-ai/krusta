@@ -1,6 +1,6 @@
 //! A scripted fake `ModelProvider` and small tools for the agent tests.
 
-#![expect(
+#![allow(
     dead_code,
     unreachable_pub,
     reason = "shared helpers; each test uses a subset"

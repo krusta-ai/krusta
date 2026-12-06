@@ -4,7 +4,7 @@
 //! directory per test ([`TempDir`]). Counts creations and destructions so lifecycle tests
 //! can check them.
 
-#![expect(
+#![allow(
     dead_code,
     unreachable_pub,
     clippy::unwrap_used,

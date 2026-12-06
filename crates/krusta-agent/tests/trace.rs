@@ -166,7 +166,7 @@ async fn a_run_with_one_tool_call_produces_the_genai_span_tree() {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-#[expect(dead_code, reason = "shared helpers; each test uses a subset")]
+#[expect(dead_code, reason = "deserialization target; `x` is never read")]
 struct Point {
     x: i32,
 }
