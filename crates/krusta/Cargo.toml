@@ -31,6 +31,7 @@ daytona = ["dep:krusta-daytona"]
 krusta-core = { workspace = true, default-features = false }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
+krusta-memory.workspace = true
 krusta-model-rig = { workspace = true, optional = true }
 krusta-postgres = { workspace = true, optional = true }
 krusta-redis = { workspace = true, optional = true }

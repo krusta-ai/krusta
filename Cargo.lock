@@ -1172,6 +1172,7 @@ dependencies = [
  "krusta-cloudflare",
  "krusta-core",
  "krusta-daytona",
+ "krusta-memory",
  "krusta-model-rig",
  "krusta-postgres",
  "krusta-redis",
@@ -1222,6 +1223,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "wiremock",
+]
+
+[[package]]
+name = "krusta-memory"
+version = "0.0.0"
+dependencies = [
+ "krusta-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

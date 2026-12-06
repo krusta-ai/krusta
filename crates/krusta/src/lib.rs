@@ -7,7 +7,8 @@
 //!
 //! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
 //! traits, in-memory backends) plus pluggable backends behind features: `postgres`,
-//! `redis`, `sqlite`, `cloudflare` and `daytona`. Agents, the HTTP server and the CLI come next.
+//! `redis`, `sqlite`, `cloudflare` and `daytona`, and message history memory for agents
+//! ([`history`]). Agents, the HTTP server and the CLI come next.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -21,6 +22,10 @@ pub use krusta_core::{app, connector, event, id, message, page, run, time, tool,
 
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
+
+/// Message history memory: the last messages of a thread, recalled into an agent's
+/// context and saved after each run ([`history::Memory`]). Always available.
+pub use krusta_memory as history;
 
 /// Model providers over `rig-core` (feature `rig`): Anthropic, OpenAI, Gemini, Ollama,
 /// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
