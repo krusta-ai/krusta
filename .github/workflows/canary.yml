@@ -71,6 +71,9 @@ jobs:
         with:
           key: canary-${{ matrix.name }}
           cache-on-failure: true
+          # latest-deps and msrv build crate versions that are not in the reviewed Cargo.lock:
+          # never let them write a cache that other workflows restore.
+          save-if: ${{ matrix.name == 'beta' }}
       - name: Run
         env:
           JOB: ${{ matrix.name }}

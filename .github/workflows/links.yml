@@ -109,6 +109,6 @@ jobs:
             echo
             echo "Run: $RUN_URL"
             echo
-            .github/scripts/fence-log.sh result/log
+            .github/scripts/fence-log.sh result/log 300
           } > body.md
           .github/scripts/report-issue.sh open "$title" scheduled-check body.md
