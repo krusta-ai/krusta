@@ -147,10 +147,28 @@ describe.each(Object.entries(frameworks))("%s KrustaChat", (_name, mountChat) =>
     expect(root.textContent).toContain(evil);
   });
 
+  it("shows every call the run waits on", async () => {
+    const calls = [
+      { call_id: "c1", name: "refund", arguments: { amount: 10 } },
+      { call_id: "c2", name: "email", arguments: { to: "ana" } },
+    ];
+    const { root, settle } = setup([[env(0, "run_started"), suspended(1, { calls })]]);
+    type(root, "refund");
+    await settle();
+    click(root, ".krusta-chat__send");
+    await settle();
+    const approval = root.querySelector(".krusta-chat__approval");
+    const tools = [...(approval?.querySelectorAll(".krusta-chat__approval-tool") ?? [])].map((el) => el.textContent);
+    expect(tools).toEqual(["refund", "email"]);
+    const args = [...(approval?.querySelectorAll(".krusta-chat__arguments") ?? [])].map((el) => el.textContent);
+    expect(args[0]).toContain('"amount": 10');
+    expect(args[1]).toContain('"to": "ana"');
+  });
+
   it("renders the approval box as text, never as HTML", async () => {
     const evil = '<img src="x" onerror="alert(1)">';
     const { root, settle } = setup([
-      [env(0, "suspended", { reason: evil, payload: { call_id: "c", name: evil, arguments: evil } })],
+      [env(0, "suspended", { reason: evil, payload: { calls: [{ call_id: "c", name: evil, arguments: evil }] } })],
     ]);
     type(root, "hi");
     await settle();

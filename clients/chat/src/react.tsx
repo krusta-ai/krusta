@@ -16,7 +16,7 @@
  * @module
  */
 
-import { type FormEvent, type KeyboardEvent, useEffect, useState, useSyncExternalStore } from "react";
+import { type FormEvent, Fragment, type KeyboardEvent, useEffect, useState, useSyncExternalStore } from "react";
 import { type Chat, type ChatOptions, type ChatState, createChat } from "./chat.js";
 import type { ChatPart, ChatTurn } from "./turns.js";
 import { type ChatLabels, formatJson, resolveLabels, toolState } from "./view.js";
@@ -152,12 +152,12 @@ export function KrustaChat({ labels: labelOverrides, className, ...options }: Kr
         <section className="krusta-chat__approval" aria-label={labels.approvalTitle}>
           <p className="krusta-chat__approval-title">{labels.approvalTitle}</p>
           <p className="krusta-chat__approval-reason">{pendingApproval.reason}</p>
-          {pendingApproval.toolCall !== undefined && (
-            <>
-              <code className="krusta-chat__approval-tool">{pendingApproval.toolCall.name}</code>
-              <pre className="krusta-chat__arguments">{formatJson(pendingApproval.toolCall.arguments)}</pre>
-            </>
-          )}
+          {pendingApproval.toolCalls.map((call) => (
+            <Fragment key={call.callId}>
+              <code className="krusta-chat__approval-tool">{call.name}</code>
+              <pre className="krusta-chat__arguments">{formatJson(call.arguments)}</pre>
+            </Fragment>
+          ))}
           <button type="button" className="krusta-chat__approve" onClick={() => void approve()}>
             {labels.approve}
           </button>
