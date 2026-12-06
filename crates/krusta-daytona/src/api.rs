@@ -130,9 +130,7 @@ pub(crate) struct Api {
 
 impl Api {
     pub(crate) fn new(config: &DaytonaConfig) -> Result<Self> {
-        if config.max_response_bytes == 0 {
-            return Err(Error::invalid_input("max_response_bytes must be positive"));
-        }
+        config.validate()?;
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", config.api_key))
             // `InvalidHeaderValue` never quotes the value, so the key stays out.
             .map_err(|err| {
@@ -144,6 +142,7 @@ impl Api {
         headers.insert("X-Daytona-Source", HeaderValue::from_static("krusta"));
         let http = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(config.connect_timeout.min(config.request_timeout))
             .timeout(config.request_timeout)
             .build()
             .map_err(Error::backend)?;
