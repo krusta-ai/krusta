@@ -323,6 +323,37 @@ async fn call(
 mod tests {
     use super::*;
 
+    #[test]
+    fn transcript_renders_tool_parts_as_text() {
+        let call = Message::new(
+            krusta_core::message::Role::Assistant,
+            vec![
+                ContentPart::Reasoning {
+                    text: "hidden".into(),
+                },
+                ContentPart::ToolCall {
+                    call_id: krusta_core::id::ToolCallId::try_from("c1").unwrap(),
+                    name: krusta_core::id::ToolName::try_from("lookup").unwrap(),
+                    arguments: serde_json::json!({"city": "Recife"}),
+                },
+            ],
+        );
+        let failed = Message::new(
+            krusta_core::message::Role::Tool,
+            vec![ContentPart::ToolResult {
+                call_id: krusta_core::id::ToolCallId::try_from("c1").unwrap(),
+                output: serde_json::json!("down"),
+                is_error: true,
+            }],
+        );
+        let text = transcript(&[Message::user("Weather?"), call, failed]);
+        assert_eq!(
+            text,
+            "user: Weather?\n\nassistant: [call to tool `lookup` with {\"city\":\"Recife\"}]\n\n\
+             tool: [tool error: \"down\"]"
+        );
+    }
+
     #[derive(Debug, PartialEq, serde::Deserialize, JsonSchema)]
     struct Point {
         x: i32,

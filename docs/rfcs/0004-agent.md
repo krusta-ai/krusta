@@ -452,7 +452,9 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   correction are appended to the structuring request, the agent's run is not repeated),
   the schema-in-instructions fallback on `unsupported` and `on_invalid_output` apply to
   these calls. Their usage is added to `run.usage`; they are `chat` spans of the run's
-  trace but not part of `AgentOutput::messages`. A structuring failure fails
+  trace but not part of `AgentOutput::messages`, so with a fallback `Structured::invalid`
+  describes the structuring model's last reply while `output.text` stays the agent's
+  answer. A structuring failure fails
   `generate_as` after the agent's run was saved, since that run did complete. This is
   also the way to combine tools with structured output on providers that cannot send
   both in one request.
