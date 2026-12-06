@@ -17,7 +17,7 @@ use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::message::Message;
 use krusta_core::page::Page;
-use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::run::{Run, RunOwner, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{Error, ErrorCode, Result};
@@ -703,6 +703,65 @@ async fn stored_runs_are_hidden_from_other_users() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
+}
+
+/// A run left `running` in the store by a previous process, owned by `owner`.
+async fn stored_running_run(server: &Server, owner: Option<&str>) -> RunId {
+    let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
+    run.owner = owner.map(|user| RunOwner {
+        user_id: Some(user.into()),
+        tenant_id: None,
+    });
+    run.transition(RunStatus::Running).unwrap();
+    server.state().store().put_run(&run).await.unwrap();
+    run.id
+}
+
+/// Another user cannot cancel (or see) an unfinished run left by a previous process.
+#[tokio::test]
+async fn stored_unfinished_runs_are_hidden_from_other_users() {
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let server = Server::builder().auth(Arc::new(auth)).build().unwrap();
+    let router = server.router();
+    let id = stored_running_run(&server, Some("tester")).await;
+
+    assert_run_hidden_from_others(&router, &id).await;
+    let stored = server.state().store().get_run(&id).await.unwrap().unwrap();
+    assert_eq!(stored.status(), RunStatus::Running);
+
+    // The owner can still cancel it.
+    let res = send(
+        &router,
+        request(Method::POST, &format!("/v1/runs/{id}/cancel"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Without authentication, callers see only runs without an owner.
+#[tokio::test]
+async fn without_auth_only_ownerless_runs_are_visible() {
+    let server = Server::builder().build().unwrap();
+    let router = server.router();
+    let owned = stored_running_run(&server, Some("tester")).await;
+    let ownerless = stored_running_run(&server, None).await;
+    let get = |id: &RunId| {
+        Request::get(format!("/v1/runs/{id}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&router, get(&owned)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&router, get(&ownerless)).await.status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

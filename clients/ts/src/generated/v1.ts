@@ -435,8 +435,8 @@ export interface components {
         /** @description Identifier of a run. */
         RunId: string;
         /**
-         * @description Who started a run: the caller's user and tenant (from
-         *     [`RequestContext`](crate::runner::RequestContext)). Servers show a run only to its owner.
+         * @description Who started a run: the user and tenant of the request that created it. Servers show a
+         *     run only to its owner.
          */
         RunOwner: {
             /** @description The caller's tenant. */

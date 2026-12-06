@@ -195,7 +195,7 @@
       "type": "string"
     },
     "RunOwner": {
-      "description": "Who started a run: the caller's user and tenant (from\n[`RequestContext`](crate::runner::RequestContext)). Servers show a run only to its owner.",
+      "description": "Who started a run: the user and tenant of the request that created it. Servers show a\nrun only to its owner.",
       "properties": {
         "tenant_id": {
           "description": "The caller's tenant.",

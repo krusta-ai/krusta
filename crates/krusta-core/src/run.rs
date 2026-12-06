@@ -89,8 +89,8 @@ pub enum RunTarget {
     },
 }
 
-/// Who started a run: the caller's user and tenant (from
-/// [`RequestContext`](crate::runner::RequestContext)). Servers show a run only to its owner.
+/// Who started a run: the user and tenant of the request that created it. Servers show a
+/// run only to its owner.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct RunOwner {
     /// The caller's user.
