@@ -115,7 +115,8 @@ use rig_core::providers::openai::wire::{Auth, OPENAI};
 use rig_core::providers::registry::ProviderId;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
-use crate::providers::{header_secret, shared_http};
+use crate::providers::header_secret;
+use crate::transport::{self, HttpLimits};
 use crate::{RigEmbedding, RigModel};
 
 /// OpenTelemetry `gen_ai.provider.name` reported for Foundry models.
@@ -492,8 +493,11 @@ pub enum DeploymentKind {
 pub struct Foundry {
     endpoint: FoundryEndpoint,
     auth: Credentials,
-    /// The transport; `None` uses Rig's shared reqwest client.
+    /// A test's transport, used as is; `None` uses Rig's shared reqwest client bounded by
+    /// `limits`.
     http: Option<DynHttpClient>,
+    /// Bounds every call on Rig's shared client.
+    limits: HttpLimits,
 }
 
 /// [`FoundryAuth`] as the client uses it: the Entra ID cache is shared by every model.
@@ -514,7 +518,17 @@ impl Foundry {
             endpoint,
             auth,
             http: None,
+            limits: HttpLimits::default(),
         }
+    }
+
+    /// These models with `limits` on every HTTP call. Default: [`HttpLimits::default()`], a
+    /// unary call taking at most 10 minutes and reading at most 64 MiB; see
+    /// [`transport`].
+    #[must_use]
+    pub fn with_http_limits(mut self, limits: HttpLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// The resource's v1 base URL.
@@ -582,7 +596,7 @@ impl Foundry {
     fn client(&self) -> Result<rig_core::providers::openai::OpenAI> {
         let http = match &self.http {
             Some(http) => http.clone(),
-            None => shared_http()?,
+            None => transport::http_client(self.limits)?,
         };
         let base = self.endpoint.as_str();
         Ok(match &self.auth {
@@ -1434,5 +1448,17 @@ mod tests {
         let source = StaticToken::new(token.clone());
         assert_eq!(source.token(FOUNDRY_SCOPE).await.unwrap(), token);
         assert_eq!(token.expires_at(), SystemTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn http_limits_default_and_can_be_set() {
+        let foundry = Foundry::new(endpoint(), FoundryAuth::api_key(key("k")));
+        assert_eq!(foundry.limits, HttpLimits::default());
+        let limits = HttpLimits::new(
+            std::time::Duration::from_secs(5),
+            std::num::NonZeroUsize::MIN,
+        )
+        .unwrap();
+        assert_eq!(foundry.with_http_limits(limits).limits, limits);
     }
 }
