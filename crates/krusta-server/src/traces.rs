@@ -197,9 +197,10 @@ impl TraceQuery for MemoryTraces {
                 .then_with(|| a.trace_id.cmp(&b.trace_id))
         });
         let limit = page.effective_limit();
-        let items: Vec<_> = all.iter().skip(offset).take(limit).cloned().collect();
+        let total = all.len();
+        let items: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
         let end = offset.saturating_add(items.len());
-        let next_cursor = (end < all.len()).then(|| end.to_string());
+        let next_cursor = (end < total).then(|| end.to_string());
         Ok(Page { items, next_cursor })
     }
 
@@ -307,5 +308,20 @@ mod tests {
             Some(AgentId::try_from("support").unwrap())
         );
         assert_eq!(summary.run_id, Some(RunId::try_from("run_1").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_first_root_stays_on_a_start_time_tie() {
+        let traces = MemoryTraces::default();
+        let t = "e".repeat(32);
+        traces
+            .export(&[span(&t, "1", None, 3), span(&t, "2", None, 3)])
+            .await
+            .unwrap();
+        let page = traces
+            .list_traces(None, &PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].name, "span 1");
     }
 }
