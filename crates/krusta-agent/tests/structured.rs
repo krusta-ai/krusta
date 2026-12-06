@@ -81,7 +81,13 @@ async fn invalid_json_is_retried_with_the_error() {
         .await
         .unwrap();
 
-    assert_eq!(result.value.celsius, 30.0);
+    assert_eq!(
+        result.value,
+        Weather {
+            city: "Recife".into(),
+            celsius: 30.0
+        }
+    );
     let roles: Vec<Role> = result.output.messages.iter().map(|m| m.role).collect();
     assert_eq!(roles, [Role::Assistant, Role::User, Role::Assistant]);
     let retry = &model.requests()[1].messages;
