@@ -106,7 +106,8 @@ pub enum ModelEvent {
         /// Arguments.
         arguments: Value,
     },
-    /// The answer is complete. Always the last event.
+    /// The answer is complete. Always the last event of a successful stream (see
+    /// [`ModelProvider::stream`]).
     Finish {
         /// Why it stopped.
         finish_reason: FinishReason,
@@ -128,7 +129,10 @@ pub trait ModelProvider: Send + Sync {
     /// Generates a complete answer.
     async fn generate(&self, request: &ModelRequest) -> Result<ModelResponse>;
 
-    /// Streams the answer. The stream ends after exactly one [`ModelEvent::Finish`].
+    /// Streams the answer. A successful stream ends after exactly one
+    /// [`ModelEvent::Finish`], its last item. A stream that fails part-way ends instead with
+    /// exactly one `Err` item and no `Finish`; nothing follows the error. An error before
+    /// the first event may also be returned by this method itself.
     ///
     /// The default implementation calls [`generate`](Self::generate) and replays the result,
     /// so providers without streaming still work.

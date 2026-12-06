@@ -699,3 +699,55 @@ async fn max_parallel_tools_caps_concurrent_calls_and_keeps_order() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
+
+#[tokio::test]
+async fn stream_is_fused_after_run_finished() {
+    use futures_core::stream::FusedStream;
+
+    let model = ScriptedModel::new([text("Olá!")]);
+    let agent = agent(model).build().unwrap();
+    let mut stream = agent.stream("Oi", GenerateOptions::default());
+    assert!(!stream.is_terminated());
+
+    let mut last = None;
+    while let Some(event) = stream.next().await {
+        assert!(!stream.is_terminated());
+        last = Some(event);
+    }
+    assert!(matches!(last, Some(RunEvent::RunFinished { .. })));
+    assert!(stream.is_terminated());
+    assert!(stream.next().await.is_none());
+    assert!(stream.is_terminated());
+}
+
+#[tokio::test]
+async fn builder_clones_share_configuration() {
+    let model = ScriptedModel::new([text("a"), text("b")]);
+    let base = agent(Arc::clone(&model)).instructions("Be brief.");
+    let first = base.clone().build().unwrap();
+    let second = base.max_steps(3).build().unwrap();
+
+    assert_eq!(first.id(), second.id());
+    assert_eq!(first.max_steps(), krusta_agent::DEFAULT_MAX_STEPS);
+    assert_eq!(second.max_steps(), 3);
+    first
+        .generate("Oi", GenerateOptions::default())
+        .await
+        .unwrap();
+    second
+        .generate("Oi", GenerateOptions::default())
+        .await
+        .unwrap();
+    let requests = model.requests();
+    assert_eq!(requests[0].system.as_deref(), Some("Be brief."));
+    assert_eq!(requests[1].system.as_deref(), Some("Be brief."));
+}
+
+#[test]
+fn input_collects_messages_in_order() {
+    let input: krusta_agent::AgentInput = [Message::user("a"), Message::assistant("b")]
+        .into_iter()
+        .collect();
+    let roles: Vec<Role> = input.messages().iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant]);
+}

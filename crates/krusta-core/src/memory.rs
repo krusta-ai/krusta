@@ -18,7 +18,7 @@ use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
     Queue, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{Error, Result};
 use crate::id::{JobId, ResourceId, RunId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
@@ -28,9 +28,9 @@ use crate::time::Timestamp;
 /// Locks a mutex, turning a poisoned lock (a panic in another thread) into an error
 /// instead of propagating the panic.
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    mutex.lock().map_err(|_: PoisonError<_>| {
-        Error::new(ErrorCode::Internal, "memory backend lock poisoned")
-    })
+    mutex
+        .lock()
+        .map_err(|_: PoisonError<_>| Error::internal("memory backend lock poisoned"))
 }
 
 /// Offset-based cursor: good enough for memory, opaque to callers.
