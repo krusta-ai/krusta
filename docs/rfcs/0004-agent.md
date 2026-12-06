@@ -559,8 +559,9 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
   ```
 
   Partial values come from the agent's text deltas (a fenced ```` ```json ```` block is
-  followed once its opening line arrives), from the `final_answer` tool's arguments when
-  the provider streams them, and, with a structuring model, from the structuring call
+  followed once its opening line arrives), from the `final_answer` tool's arguments (one
+  `Partial` with the whole value, since `ModelEvent` carries a tool call only once it is
+  complete), and, with a structuring model, from the structuring call
   (the agent's own text then appears only as `Run(TextDelta)`). They are `Value`s, not
   `T`: a half-written object rarely deserializes into a type with required fields, and a
   lenient `T` would need every field optional. The lenient parser is a small private
