@@ -72,7 +72,7 @@ collector and checks the requests it received itself, and `krusta-server` runs i
 its in-memory `MemoryTraces`.
 `krusta_testkit::audit` checks `AuditSink` (append only, unknown values refused, tenants
 never cross on any page, record order over pages, broken cursors) against
-`MemoryAuditSink`; for a write-only sink it checks only `record`.
+`MemoryAuditSink`; for a write-only sink it checks `record`, and that `list` stays `unsupported`.
 
 ### OTLP exporter (`krusta-otlp`)
 

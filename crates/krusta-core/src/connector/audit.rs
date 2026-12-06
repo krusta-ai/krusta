@@ -25,7 +25,8 @@ use crate::page::{Page, PageRequest};
 ///   either order, and a cursor is not a change feed: a later page need not hold events
 ///   whose `record` had not returned when the earlier page was read.
 /// - The cursor is opaque. One that does not decode is `invalid_input`; any cursor, even
-///   one from another tenant, lists only `tenant`'s events.
+///   one from another tenant, lists only `tenant`'s events (or is refused with
+///   `invalid_input`).
 /// - A sink that cannot read its events back (one that forwards them to an external log)
 ///   answers every `list` with `unsupported`.
 ///

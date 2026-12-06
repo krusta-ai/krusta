@@ -1,7 +1,7 @@
 {
   "$defs": {
     "AccessDecision": {
-      "description": "Whether an action was allowed. The same type answers authorization checks\n(RFC 0011's `AccessDecision`), so an audited denial and the check that denied it agree.",
+      "description": "Whether an action was allowed. The same type answers authorization checks\n(RFC 0011's `AccessDecision`), so an audited denial and the check that denied it agree.\nA check that answers `Unknown` counts as `Deny` (fail closed).",
       "oneOf": [
         {
           "const": "allow",
@@ -10,7 +10,7 @@
         },
         {
           "const": "deny",
-          "description": "The action was refused: the principal may not do it.",
+          "description": "The action is refused: the principal may not do it.",
           "type": "string"
         },
         {

@@ -195,13 +195,14 @@ pub enum AuditTarget {
 
 /// Whether an action was allowed. The same type answers authorization checks
 /// (RFC 0011's `AccessDecision`), so an audited denial and the check that denied it agree.
+/// A check that answers `Unknown` counts as `Deny` (fail closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AccessDecision {
     /// The action is allowed.
     Allow,
-    /// The action was refused: the principal may not do it.
+    /// The action is refused: the principal may not do it.
     Deny,
     /// A decision this version does not know.
     #[serde(other)]
