@@ -309,10 +309,10 @@ impl ThreadStore for LaravelStore {
         let (tenant, resource) = (tenant.as_str(), resource.as_str());
         let limit = page.limit_plus_one();
         // Newest first, the id breaks ties, served by the index on
-        // (tenant_id, resource_id, created_at DESC, id). Ties follow the column's collation: bytes on
-        // SQLite and MySQL (`utf8mb4_bin`), the database's default on PostgreSQL (like
-        // `krusta-postgres`). The cursor compares with the same collation, so pages never
-        // skip or repeat a thread.
+        // (tenant_id, resource_id, created_at DESC, id). Ties follow the column's
+        // collation: bytes on SQLite and MySQL (`utf8mb4_bin`), the database's default on
+        // PostgreSQL (like `krusta-postgres`). The cursor compares with the same collation,
+        // so pages never skip or repeat a thread.
         let query = match &after {
             None => db::query!(
                 conn,

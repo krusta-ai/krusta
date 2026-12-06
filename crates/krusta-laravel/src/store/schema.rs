@@ -1,4 +1,5 @@
-//! Tables of `LaravelStore`: threads, messages, runs, checkpoints and queued-run records.
+//! Tables of `LaravelStore`: threads, messages, runs, checkpoints, queued-run records and
+//! resources.
 //!
 //! The package migrations in `database/migrations` call [`create_tables`],
 //! [`create_queued_runs_table`] and [`add_tenants`]; tests call them directly on a connection
@@ -192,6 +193,11 @@ pub(crate) async fn add_tenants(connection: &AnyConnection) -> laravel::Result<(
         Driver::Postgres => {
             connection
                 .transaction(async |tx| {
+                    // The lock `krusta-postgres` holds while it migrates (`0x6b72_7573_7461`),
+                    // so the two never migrate the same tables at once.
+                    tx.query("SELECT pg_advisory_xact_lock(118139340944481)")
+                        .statement()
+                        .await?;
                     if !has_tenants(tx).await? {
                         tx.query(POSTGRES_TENANT).unprepared().await?;
                         check_migrated_tenants(tx).await?;
@@ -334,7 +340,7 @@ const MYSQL_TENANTS: [(&str, &str); 3] = [
 
 /// MySQL and MariaDB: `tenant_id` for each table, `default` for the rows already there.
 /// The default goes at the end of the migration, so every later write names its tenant.
-const MYSQL_ADD_COLUMNS: [(&str, &str); 5] = [
+pub(super) const MYSQL_ADD_COLUMNS: [(&str, &str); 5] = [
     (
         "krusta_threads",
         "ALTER TABLE krusta_threads ADD COLUMN tenant_id \
@@ -364,9 +370,10 @@ const MYSQL_ADD_COLUMNS: [(&str, &str); 5] = [
 
 /// MySQL and MariaDB: moves rows to their tenant, with the rules of the PostgreSQL
 /// migration (`sql/postgres_tenant.sql`). Each update touches only rows that move or
-/// change, and a row it rewrote no longer matches it, so running them again changes
-/// nothing. No assignment reads a column that an earlier one of the same `SET` wrote.
-const MYSQL_MOVE_ROWS: [&str; 5] = [
+/// change and writes the same values when run again, so a migration that failed after
+/// them can run them again until the threads key changes. No assignment reads a column
+/// that an earlier one of the same `SET` wrote.
+pub(super) const MYSQL_MOVE_ROWS: [&str; 5] = [
     "UPDATE krusta_threads SET
         tenant_id = COALESCE(JSON_VALUE(owner, '$.tenant_id'), 'default'),
         owner = CASE WHEN JSON_VALUE(owner, '$.user_id') IS NOT NULL
@@ -399,7 +406,7 @@ const MYSQL_MOVE_ROWS: [&str; 5] = [
                       WHEN JSON_TYPE(r.body) = 'OBJECT'
                       THEN JSON_SET(r.body, '$.tenant_id', m.tenant)
                       ELSE r.body END
-    WHERE m.earlier OR m.tenant <> 'default'",
+    WHERE m.earlier OR CAST(m.tenant AS BINARY) <> 'default'",
     // Run ids are still unique: the runs key changes after this.
     "UPDATE krusta_checkpoints AS c JOIN krusta_runs AS r ON r.id = c.run_id
     SET c.tenant_id = r.tenant_id WHERE c.tenant_id <> r.tenant_id",
@@ -432,13 +439,13 @@ const MYSQL_MOVE_ROWS: [&str; 5] = [
                                    'scope', JSON_OBJECT('tenant_id', m.tenant),
                                    'roles', JSON_ARRAY()))
                       ELSE q.body END
-    WHERE m.earlier OR m.tenant <> 'default'",
+    WHERE m.earlier OR CAST(m.tenant AS BINARY) <> 'default'",
 ];
 
 /// MySQL and MariaDB: the new primary key of each table, with what changes alongside it in
 /// the same (atomic) statement. Messages lose their foreign key first
 /// ([`add_tenants_mysql`]), since the threads key it points at changes.
-const MYSQL_NEW_KEYS: [(&str, &str); 5] = [
+pub(super) const MYSQL_NEW_KEYS: [(&str, &str); 5] = [
     (
         "krusta_threads",
         "ALTER TABLE krusta_threads DROP PRIMARY KEY, ADD PRIMARY KEY (tenant_id, id), \
@@ -476,9 +483,10 @@ const MYSQL_DROP_DEFAULTS: [&str; 5] = [
 ];
 
 /// Resources (RFC 0011), keyed by tenant, owner key (empty for no owner) and id; the body
-/// is the JSON `Resource`. Ids and tenants are ASCII (at most 128 characters), and an owner
-/// key is at most 261 characters (`user:` and a user id): an `utf8mb4` key of three
-/// `VARCHAR(255)` columns would pass `InnoDB`'s 3072-byte limit.
+/// is the JSON `Resource`. An owner key is at most 261 characters (`user:` and a user id),
+/// and `utf8mb4` takes 4 bytes a character: with `VARCHAR(255)` tenants and ids the key
+/// would be 3084 bytes, over `InnoDB`'s 3072-byte limit. Ids and tenants are ASCII (at
+/// most 128 characters), so the key is 1300 bytes.
 const MYSQL_RESOURCES: &str = "CREATE TABLE IF NOT EXISTS krusta_resources (
         tenant_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         owner_key VARCHAR(261) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -500,8 +508,12 @@ async fn add_tenants_mysql(connection: &AnyConnection) -> laravel::Result<()> {
             connection.query(sql).statement().await?;
         }
     }
-    for sql in MYSQL_MOVE_ROWS {
-        connection.query(sql).statement().await?;
+    // Every move finishes before the first key changes, and ids are unique only until then:
+    // once threads are keyed by tenant, moving again could follow an id into another tenant.
+    if !mysql_keyed_by_tenant(connection, "krusta_threads").await? {
+        for sql in MYSQL_MOVE_ROWS {
+            connection.query(sql).statement().await?;
+        }
     }
     mysql_key_by_tenant(connection).await?;
     for sql in MYSQL_DROP_DEFAULTS {

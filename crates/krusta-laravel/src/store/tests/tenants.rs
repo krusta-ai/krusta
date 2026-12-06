@@ -374,26 +374,124 @@ async fn check_moved_queued_runs(db: &TestDb) {
     assert_eq!(queued.expect("q_tenant").context.caller.principal, None);
 }
 
-/// An earlier owner whose tenant `TenantId` rejects fails the migration before it changes
-/// anything, on every database: no record moves out of reach.
+/// An earlier owner or context whose tenant `TenantId` rejects fails the migration before
+/// it changes anything, on every database: no record moves out of reach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
-    for db in databases_with(Tables::BeforeTenants).await {
-        let conn = &db.store.connection;
-        insert_earlier_records(conn).await;
-        let owner = Value::json(json!({"user_id": "bia", "tenant_id": "a@b.com"}));
-        db::query!(
-            conn,
-            "UPDATE krusta_threads SET owner = {owner} WHERE id = 't_user'"
-        )
+    for corrupt in [
+        Corrupt::ThreadOwner,
+        Corrupt::RunOwner,
+        Corrupt::QueuedContext,
+    ] {
+        for db in databases_with(Tables::BeforeTenants).await {
+            let conn = &db.store.connection;
+            insert_earlier_records(conn).await;
+            corrupt.apply(conn).await;
+            let error = schema::add_tenants(conn).await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("a@b.com"), "{message}");
+            assert!(
+                !has_tenant_column(conn).await,
+                "{corrupt:?} on {:?}",
+                conn.driver()
+            );
+            db.drop().await;
+        }
+    }
+}
+
+/// Where [`an_earlier_tenant_that_is_not_valid_fails_the_migration`] stores a tenant that
+/// is not valid.
+#[derive(Debug, Clone, Copy)]
+enum Corrupt {
+    ThreadOwner,
+    RunOwner,
+    QueuedContext,
+}
+
+impl Corrupt {
+    async fn apply(self, conn: &AnyConnection) {
+        match self {
+            Self::ThreadOwner => {
+                let owner = Value::json(json!({"user_id": "bia", "tenant_id": "a@b.com"}));
+                db::query!(
+                    conn,
+                    "UPDATE krusta_threads SET owner = {owner} WHERE id = 't_user'"
+                )
+            }
+            Self::RunOwner => {
+                let mut body =
+                    serde_json::to_value(Run::for_agent(AgentId::try_from("a").unwrap())).unwrap();
+                body["id"] = "run_bad".into();
+                body["owner"] = json!({"user_id": "bia", "tenant_id": "a@b.com"});
+                let body = Value::json(body);
+                db::query!(
+                    conn,
+                    "INSERT INTO krusta_runs (id, body) VALUES ('run_bad', {body})"
+                )
+            }
+            Self::QueuedContext => {
+                let body = Value::json(json!({
+                    "request": {"messages": []},
+                    "context": {"user_id": "bia", "tenant_id": "a@b.com"},
+                }));
+                db::query!(
+                    conn,
+                    "INSERT INTO krusta_queued_runs (run_id, body) VALUES ('q_bad', {body})"
+                )
+            }
+        }
         .statement()
         .await
         .unwrap();
-        let error = schema::add_tenants(conn).await.unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("a@b.com"), "{message}");
-        assert!(!has_tenant_column(conn).await, "{:?}", conn.driver());
-        db.drop().await;
+    }
+}
+
+/// MySQL and MariaDB commit each DDL statement, so a migration that failed half way runs
+/// again from where it stopped: after the columns of some tables, or after the moves, the
+/// dropped messages key and the new threads key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mysql_migration_that_stopped_half_way_runs_again() {
+    let threads_key = schema::MYSQL_NEW_KEYS[0].1;
+    let partial: [&[&str]; 2] = [
+        &[
+            schema::MYSQL_ADD_COLUMNS[0].1,
+            schema::MYSQL_ADD_COLUMNS[2].1,
+        ],
+        &[
+            schema::MYSQL_ADD_COLUMNS[0].1,
+            schema::MYSQL_ADD_COLUMNS[1].1,
+            schema::MYSQL_ADD_COLUMNS[2].1,
+            schema::MYSQL_ADD_COLUMNS[3].1,
+            schema::MYSQL_ADD_COLUMNS[4].1,
+            schema::MYSQL_MOVE_ROWS[0],
+            schema::MYSQL_MOVE_ROWS[1],
+            schema::MYSQL_MOVE_ROWS[2],
+            schema::MYSQL_MOVE_ROWS[3],
+            schema::MYSQL_MOVE_ROWS[4],
+            "ALTER TABLE krusta_messages DROP FOREIGN KEY krusta_messages_thread_fk",
+            threads_key,
+        ],
+    ];
+    for steps in partial {
+        for db in databases_with(Tables::BeforeTenants).await {
+            if matches!(
+                db.store.connection.driver(),
+                Driver::MySql | Driver::MariaDb
+            ) {
+                let conn = &db.store.connection;
+                insert_earlier_records(conn).await;
+                for sql in steps {
+                    conn.query(*sql).statement().await.unwrap();
+                }
+                schema::add_tenants(conn).await.unwrap();
+                check_moved_threads(&db).await;
+                check_moved_messages(&db).await;
+                check_moved_runs(&db).await;
+                check_moved_queued_runs(&db).await;
+            }
+            db.drop().await;
+        }
     }
 }
 
