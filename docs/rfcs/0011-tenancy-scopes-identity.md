@@ -250,7 +250,7 @@ has moved its rows (order of work, step 4), `{user_id}` reads as `User` as it is
 owner or a stored `RequestContext` that names a tenant fails with `backend`, so nothing
 lands silently in `default`. A backend without a tenant column yet answers
 `create_thread` of any tenant but `default` with `unsupported`
-(`connector::ensure_local_tenant`), and the server, single-tenant until `TenancyMode`,
+(`connector::ensure_local_tenant`), and the server, single-tenant by default (`TenancyMode::Single`),
 answers a caller of another tenant with `unauthorized`.
 
 ### Threads, subthreads and runs (`krusta_core::connector::store`, `krusta_core::run`)

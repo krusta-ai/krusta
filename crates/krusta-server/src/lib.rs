@@ -177,8 +177,8 @@ impl ServerBuilder {
 
     /// How callers map to tenants. Default: [`TenancyMode::Single`], where every caller is
     /// in the tenant `default`. With [`TenancyMode::Multi`] the [`Authenticator`] names the
-    /// tenant of each caller, and every route reads and writes only that tenant's data;
-    /// the store must keep tenants (a store that keeps only `default` answers writes in
+    /// tenant of each caller, and the `/v1` routes read and write the store only in that
+    /// tenant (traces are filtered by the runs they name); the store must keep tenants (a store that keeps only `default` answers writes in
     /// another tenant with `unsupported`).
     pub fn tenancy(mut self, mode: TenancyMode) -> Self {
         self.tenancy = mode;
@@ -373,7 +373,7 @@ impl Server {
             store: StoreChoice::InMemory,
             traces: None,
             auth: None,
-            tenancy: TenancyMode::Single,
+            tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),
             cors: CorsConfig::default(),
             routes: Vec::new(),

@@ -354,9 +354,10 @@ impl Entry {
 pub struct RunManager {
     store: Arc<dyn Store>,
     config: StreamConfig,
-    /// Live runs by id. Run ids are unique per tenant only, but generated, and each entry
-    /// keeps its tenant for the owner checks; keying the table by `(tenant, run id)` is an
-    /// open question for the tenancy mode (RFC 0011, order of work, step 5).
+    /// Live runs by id. Run ids are unique per tenant only, but the server generates them,
+    /// and each entry keeps its tenant for the owner checks, so under `TenancyMode::Multi`
+    /// a collision across tenants would only hide a run, never show it to another tenant.
+    /// Keying the table by `(tenant, run id)` is a later step of #539.
     runs: Mutex<HashMap<RunId, Arc<Entry>>>,
 }
 
