@@ -447,12 +447,18 @@ export interface components {
          *     ```
          */
         RunStatus: "pending" | "running" | "suspended" | "completed" | "failed" | "cancelled";
-        /** @description What a run executes. */
+        /**
+         * @description What a run executes. An open enum: targets may be added in `v1` (a workflow target is
+         *     planned), and readers map any target they do not know to `unknown`.
+         */
         RunTarget: {
             /** @description The agent. */
             agent_id: components["schemas"]["AgentId"];
             /** @constant */
             type: "agent";
+        } | {
+            /** @constant */
+            type: "unknown";
         };
         /** @description Token usage, summed over every model call of a run. */
         Usage: {
