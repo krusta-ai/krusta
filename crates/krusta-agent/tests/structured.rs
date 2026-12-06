@@ -211,7 +211,7 @@ async fn fallback_completes_the_run_and_flags_the_value() {
 }
 
 #[tokio::test]
-async fn fallback_is_used_only_after_the_retries() {
+async fn a_successful_retry_wins_over_the_fallback() {
     let model = ScriptedModel::new([
         text("It is hot."),
         text(r#"{"city": "Recife", "celsius": 30}"#),
@@ -272,4 +272,25 @@ async fn max_steps_fails_even_with_a_fallback() {
         .unwrap_err();
 
     assert_eq!(err.code(), ErrorCode::Model);
+    assert!(err.message().contains("max_steps"), "{}", err.message());
+    assert_eq!(model.requests().len(), 1, "no retry, no fallback");
+}
+
+#[tokio::test]
+async fn fallback_is_used_once_the_retries_are_spent() {
+    let model = ScriptedModel::new([text("It is hot."), text(r#"{"city": "Recife"}"#)]);
+
+    let result = agent(&model)
+        .generate_as::<Weather>(
+            "Weather?",
+            fallback(json!({"city": "?", "celsius": 0})).with_structured_retries(1),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.value.city, "?");
+    assert!(result.invalid.unwrap().message.contains("celsius"));
+    assert_eq!(model.requests().len(), 2);
+    let roles: Vec<Role> = result.output.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::Assistant, Role::User, Role::Assistant]);
 }

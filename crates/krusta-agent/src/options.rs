@@ -29,7 +29,7 @@ use serde_json::Value;
 ///     .with_on_invalid_output(OnInvalidOutput::Fallback(serde_json::Value::Null));
 /// # let _ = (opts, warn);
 /// ```
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OnInvalidOutput {
     /// Fail with [`ErrorCode::Model`](krusta_core::ErrorCode::Model), the parse error and

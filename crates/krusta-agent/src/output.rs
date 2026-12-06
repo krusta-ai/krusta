@@ -88,8 +88,9 @@ pub struct InvalidAnswer {
     pub column: usize,
 }
 
-impl From<&serde_json::Error> for InvalidAnswer {
-    fn from(err: &serde_json::Error) -> Self {
+impl InvalidAnswer {
+    /// Builds an `InvalidAnswer` from a parse error.
+    pub(crate) fn from_parse_error(err: &serde_json::Error) -> Self {
         Self {
             message: err.to_string(),
             line: err.line(),

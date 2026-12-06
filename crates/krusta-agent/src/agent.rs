@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 
 use crate::input::AgentInput;
 use crate::options::{GenerateOptions, OnInvalidOutput};
-use crate::output::{AgentOutput, StopReason, Structured};
+use crate::output::{AgentOutput, InvalidAnswer, StopReason, Structured};
 use crate::run_loop::{RunState, Sink};
 use crate::stream::AgentStream;
 use crate::structured;
@@ -362,7 +362,7 @@ impl Agent {
             OnInvalidOutput::Fallback(value) => {
                 Some(serde_json::from_value::<T>(value.clone()).map_err(|err| {
                     Error::invalid_input(format!(
-                        "agent `{}`: the fallback value does not match the output type: {err}",
+                        "agent `{}`: the fallback value does not match the output type",
                         self.config.id
                     ))
                     .with_source(err)
@@ -407,11 +407,14 @@ impl Agent {
                     continue;
                 }
                 if let Some(value) = fallback.take() {
+                    if let Some(tracer) = &tracer {
+                        tracer.record_output_fallback();
+                    }
                     let output = state.finish(stop).await?;
                     return Ok(Structured {
                         value,
                         output,
-                        invalid: Some((&err).into()),
+                        invalid: Some(InvalidAnswer::from_parse_error(&err)),
                     });
                 }
                 trace_error = Some(SpanError::InvalidOutput {

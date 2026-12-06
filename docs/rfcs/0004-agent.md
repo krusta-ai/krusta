@@ -116,7 +116,7 @@ pub struct GenerateOptions {
 // with_model, with_model_arc, with_structured_retries, with_on_invalid_output
 
 /// What generate_as does once the retries are spent.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OnInvalidOutput {
     #[default]
@@ -379,7 +379,7 @@ One trace per run (new random trace id), all children parented to the root:
 
 | Span | Kind | Attributes | Status |
 |------|------|------------|--------|
-| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind` | `ok`, or `error` `run failed: <code>` |
+| `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind`, `krusta.output.fallback=true` (a `generate_as` run completed with its fallback value) | `ok`, or `error` `run failed: <code>` |
 | `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` `model call failed: <code>` |
 | `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` `tool failed: <code>` |
 
@@ -396,7 +396,8 @@ One trace per run (new random trace id), all children parented to the root:
   message (generic only for `internal` and `backend`), and the caller gets the full
   error. Two fixed messages complete the set: `generate_as`'s invalid-output error gives
   the root span `the model's answer does not match the output schema (line L, column C)`
-  (no answer, no serde message), and a dropped run gives `cancelled`.
+  (no answer, no serde message), and a dropped run gives `cancelled`. A run completed by
+  `OnInvalidOutput::Fallback` ends `ok`, marked only by `krusta.output.fallback=true`.
 - **Streaming timing.** With `stream`, a `chat` span lasts until the model's stream ends,
   and the stream is only pulled while the consumer polls the `AgentStream`: its duration
   includes the consumer's backpressure, not only the provider's latency.
