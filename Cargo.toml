@@ -23,6 +23,7 @@ krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
 krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
 krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
 krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
+krusta-laravel = { path = "crates/krusta-laravel", version = "0.0.0" }
 krusta-mcp = { path = "crates/krusta-mcp", version = "0.0.0" }
 krusta-sandbox = { path = "crates/krusta-sandbox", version = "0.0.0" }
 krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
