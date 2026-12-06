@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage};
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::memory::MemoryStore;
@@ -22,7 +22,7 @@ use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{Error, ErrorCode, Result};
-use krusta_server::{RunManager, Server};
+use krusta_server::{RunManager, Server, StreamConfig};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -500,11 +500,195 @@ impl RunStore for PlainStore {
 
 #[tokio::test]
 async fn a_store_without_queued_runs_answers_unsupported() {
-    let (_server, runs) = manager_on(Arc::new(PlainStore(MemoryStore::new())));
+    let (server, runs) = manager_on(Arc::new(PlainStore(MemoryStore::new())));
     let agent = FakeAgent::hello();
     let err = runs
         .store_pending(&as_runner(&agent), request(), caller())
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);
+    let thread = runs_store_thread(&server).await;
+    assert_eq!(
+        thread, None,
+        "an unsupported store_pending created a thread"
+    );
+}
+
+async fn runs_store_thread(server: &Server) -> Option<Thread> {
+    server
+        .state()
+        .store()
+        .get_thread(&ThreadId::try_from("t_queued").unwrap())
+        .await
+        .unwrap()
+}
+
+/// A store whose writes of finished runs are slow, to drop a guard while the run's task is
+/// storing the run.
+struct SlowStore(MemoryStore);
+
+#[async_trait::async_trait]
+impl ThreadStore for SlowStore {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        self.0.create_thread(thread).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
+        self.0.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        self.0.list_threads(resource, page).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.0.delete_thread(id).await
+    }
+    async fn append_messages(&self, thread: &ThreadId, messages: &[Message]) -> Result<()> {
+        self.0.append_messages(thread, messages).await
+    }
+    async fn list_messages(&self, thread: &ThreadId, page: &PageRequest) -> Result<Page<Message>> {
+        self.0.list_messages(thread, page).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RunStore for SlowStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        if run.status().is_terminal() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.0.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        self.0.get_run(id).await
+    }
+    async fn put_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        self.0.put_checkpoint(checkpoint).await
+    }
+    async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
+        self.0.latest_checkpoint(run).await
+    }
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        self.0.transition_run(id, from, to).await
+    }
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        self.0.put_queued_run(id, queued).await
+    }
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        self.0.get_queued_run(id).await
+    }
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        self.0.delete_queued_run(id).await
+    }
+}
+
+/// The guard dropped while the run's task is storing the finished run: the run is still
+/// stored as it ended, its record deleted, and it leaves the table.
+#[tokio::test]
+async fn dropping_the_guard_while_the_run_is_stored_still_stores_it() {
+    let (server, runs) = manager_on(Arc::new(SlowStore(MemoryStore::new())));
+    let (agent, events) = FakeAgent::channel();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    events.send(finished()).unwrap();
+    let timed_out = tokio::time::timeout(Duration::from_millis(30), guard.wait()).await;
+    assert!(
+        timed_out.is_err(),
+        "the slow store let the run be stored in time"
+    );
+
+    eventually(&server, &id, |run| run.status() == RunStatus::Completed).await;
+    for _ in 0..100 {
+        if server
+            .state()
+            .store()
+            .get_queued_run(&id)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        server.state().store().get_queued_run(&id).await.unwrap(),
+        None
+    );
+    let listed = runs
+        .list(&caller(), None, None, &PageRequest::default())
+        .unwrap();
+    assert!(listed.items.is_empty(), "the abandoned run is still live");
+}
+
+#[tokio::test]
+async fn a_full_table_leaves_the_run_pending() {
+    let server = Server::builder()
+        .streams(StreamConfig::default().max_live_runs(1))
+        .build()
+        .unwrap();
+    let runs = Arc::clone(server.state().runs());
+    let (busy, _busy_events) = FakeAgent::channel();
+    let first = runs
+        .store_pending(&as_runner(&busy), request(), caller())
+        .await
+        .unwrap();
+    let _guard = runs
+        .start_stored(as_runner(&busy), &first)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let agent = FakeAgent::hello();
+    let second = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let err = runs
+        .start_stored(as_runner(&agent), &second)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RateLimited);
+    let run = server
+        .state()
+        .store()
+        .get_run(&second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Pending);
+    assert_eq!(agent.starts(), 0);
+}
+
+#[tokio::test]
+async fn an_invalid_stored_record_is_a_backend_error() {
+    let (server, runs) = manager();
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let mut broken = request();
+    broken.messages.clear();
+    server
+        .state()
+        .store()
+        .put_queued_run(&id, &QueuedRun::new(broken, caller()))
+        .await
+        .unwrap();
+    let err = runs.start_stored(as_runner(&agent), &id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(
+        std::error::Error::source(&err).is_some(),
+        "the cause was dropped"
+    );
 }

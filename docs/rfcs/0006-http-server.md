@@ -223,18 +223,20 @@ impl StoredRunGuard {
 }
 ```
 
-- The record is written before the run, so a store without queued runs answers
-  `unsupported` before any run exists.
+- The record is written first, so a store without queued runs answers `unsupported`
+  before anything (thread or run) is written; if a later step fails, the record is
+  deleted again.
 - `start_stored` fails with `not_found` when the run or its record is missing,
   `invalid_input` when the run is for another agent, and `rate_limited` (the run stays
   `pending`) when `max_live_runs` is reached. An agent that fails to start leaves the run
   `failed` (conditional write: a cancelled run stays cancelled) and its record deleted.
-- Dropping the guard before `wait` returns aborts the run's task and stores the run as
-  `failed` with a `timeout` error; the write runs on a spawned task, since `Drop` cannot
-  await.
+- Dropping the guard before `wait` returns aborts the run's task, stores the run as
+  `failed` with a `timeout` error (or, if its segment had already ended, as it ended) and
+  removes it from the table; the write runs on a spawned task, since `Drop` cannot await.
 - A started stored run is live in the worker while its segment runs (cancel works there as
   for any live run) and leaves the table when the segment ends, so suspended runs do not
-  hold `max_live_runs` slots. Its record is deleted when the run is stored with a terminal
+  hold `max_live_runs` slots (resuming a suspended one there answers `conflict`, like any
+  run that is not live). Its record is deleted when the run is stored with a terminal
   status.
 
 ### Ownership

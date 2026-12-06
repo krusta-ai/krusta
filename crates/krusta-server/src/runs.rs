@@ -42,7 +42,8 @@ pub struct StreamConfig {
     pub keep_alive: Duration,
     /// Most runs whose logs are kept at once. Starting a run beyond it answers
     /// `rate_limited`. Approximate under concurrent starts. Suspended runs keep their slot
-    /// until they are resumed to completion or cancelled.
+    /// until they are resumed to completion or cancelled, except runs started with
+    /// [`RunManager::start_stored`], which leave when their segment ends.
     pub max_live_runs: usize,
 }
 
@@ -271,6 +272,10 @@ impl EntryState {
     }
 }
 
+fn log_store_error(run_id: &RunId, err: &Error, what: &str) {
+    tracing::error!(run_id = %run_id, error = %err, "{what}");
+}
+
 fn log_transition(run_id: &RunId, result: Result<()>) {
     if let Err(err) = result {
         tracing::error!(run_id = %run_id, error = %err, "illegal run transition");
@@ -480,13 +485,14 @@ impl RunManager {
     }
 
     /// Stores a run to be started later, for example by a queue worker, without running
-    /// it: validates `request` like [`RunManager::start`] (owner checks included), resolves
-    /// or creates the thread with `caller` as its owner, stores the queued-run record
-    /// ([`QueuedRun`]: the request and the caller's full context) and then a `pending` run
+    /// it: validates `request` like [`RunManager::start`], stores the queued-run record
+    /// ([`QueuedRun`]: the request and the caller's full context), resolves or creates the
+    /// thread with `caller` as its owner (owner checks included), stores a `pending` run
     /// owned by `caller`, and returns the run id.
     ///
     /// The record is written first, so a store that cannot keep queued runs answers
-    /// `unsupported` before any run exists. [`RunManager::start_stored`] starts the run.
+    /// `unsupported` before anything else is written; when a later step fails, the record
+    /// is deleted again. [`RunManager::start_stored`] starts the run.
     pub async fn store_pending(
         &self,
         agent: &Arc<dyn AgentRunner>,
@@ -494,21 +500,25 @@ impl RunManager {
         caller: RequestContext,
     ) -> Result<RunId> {
         into_messages(request.messages.clone())?;
-        let resource_id = self
-            .resolve_thread(
-                request.thread_id.as_ref(),
-                request.resource_id.clone(),
-                &caller,
-            )
-            .await?;
         let mut run = Run::for_agent(agent.id().clone());
         run.thread_id = request.thread_id.clone();
-        run.resource_id = resource_id;
         run.owner = Owner::of(&caller);
-        self.store
-            .put_queued_run(&run.id, &QueuedRun::new(request, caller))
-            .await?;
-        self.store.put_run(&run).await?;
+        // The record first: a store that cannot keep it answers `unsupported` before
+        // anything (thread or run) is written.
+        let queued = QueuedRun::new(request.clone(), caller.clone());
+        self.store.put_queued_run(&run.id, &queued).await?;
+        let stored = async {
+            run.resource_id = self
+                .resolve_thread(request.thread_id.as_ref(), request.resource_id, &caller)
+                .await?;
+            self.store.put_run(&run).await
+        }
+        .await;
+        if let Err(err) = stored {
+            // Nothing will start a run that was never stored: drop its record.
+            self.delete_queued_run(&run.id).await;
+            return Err(err);
+        }
         Ok(run.id)
     }
 
@@ -589,11 +599,16 @@ impl RunManager {
             Err(err) => {
                 let mut failed = running;
                 failed.fail(&Error::from(crate::error::public_body(&err)))?;
-                // Conditional: a run cancelled meanwhile stays cancelled.
-                self.store
+                // Conditional: a run cancelled meanwhile stays cancelled. A cleanup error is
+                // logged and never hides the agent's error.
+                if let Err(store_err) = self
+                    .store
                     .transition_run(&run_id, RunStatus::Running, &failed)
-                    .await?;
-                self.store.delete_queued_run(&run_id).await?;
+                    .await
+                {
+                    log_store_error(&run_id, &store_err, "could not store the failed run");
+                }
+                self.delete_queued_run(&run_id).await;
                 return Err(err);
             }
         };
@@ -607,27 +622,27 @@ impl RunManager {
         }))
     }
 
-    /// Fails a run whose guard was dropped before its segment ended: the drive task is
-    /// already aborted. The run is closed at once; storing it runs on a spawned task,
-    /// since `Drop` cannot await.
+    /// Cleans up after a guard dropped before `wait` returned: the drive task is already
+    /// aborted, maybe in the middle of storing the run. A segment still open is closed as
+    /// `failed` at once; in every case the run is stored again and leaves the table, on a
+    /// spawned task, since `Drop` cannot await.
+    ///
+    /// Until the abort lands, a drive task being polled on another thread may still append
+    /// an event after the `run_finished` one; its own close is skipped, since the segment
+    /// is already closed.
     fn abandon(self: &Arc<Self>, entry: &Arc<Entry>) {
         let max = self.config.max_events_per_run;
-        let closed_now = entry.update(|state| {
-            if state.phase.segment_closed() {
-                return false;
+        entry.update(|state| {
+            if !state.phase.segment_closed() {
+                let err = Error::new(
+                    ErrorCode::Timeout,
+                    "the run was stopped before it finished: its worker stopped waiting for it",
+                );
+                state.close(Outcome::Failed(err.to_body(), None), max);
             }
-            let err = Error::new(
-                ErrorCode::Timeout,
-                "the run was stopped before it finished: its worker stopped waiting for it",
-            );
-            state.close(Outcome::Failed(err.to_body(), None), max);
-            true
         });
-        if !closed_now {
-            return;
-        }
-        let run_id = entry.lock().run.id.clone();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            let run_id = entry.lock().run.id.clone();
             tracing::error!(run_id = %run_id, "no runtime to store the abandoned run on");
             return;
         };
@@ -1219,6 +1234,8 @@ impl StoredRunGuard {
             let ended = drive.await;
             self.drive = None;
             if ended.is_err() {
+                // The task died before storing the run: fail it and store it here.
+                self.manager.abandon(&self.entry);
                 return Err(Error::new(ErrorCode::Internal, "the run's task panicked"));
             }
         }
