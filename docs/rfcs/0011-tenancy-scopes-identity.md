@@ -603,8 +603,8 @@ All in unpublished v1 code:
 |---|---|---|
 | 0001 (Proposed) | New wire types; `Owner` becomes `Principal`, a tagged union instead of an untagged object (a wire shape change, allowed because v1 is unpublished); `tenant_id` on stored records | In the types PR |
 | 0003 (Proposed) | Storage traits take the tenant; `Cache`/`Queue` prefixes; isolation suite | In the storage traits PR |
+| 0005 (Proposed) | `krusta tenant move` (operator migration out of `default`) | In the CLI PR (step 6) |
 | 0006 (Accepted) | Ownership: tenant in the key, ids unique per tenant, stored resources, traces filtered by tenant, `Caller` from the `Authenticator`, `TenancyMode` | Its own PR before the server code |
-| 0005 (Proposed) | `krusta tenant move` (operator migration out of `default`) | In the CLI PR |
 | 0007 (Accepted) | `LaravelAuth` names the tenant relation | Additive, its own PR |
 | 0010 (Accepted) | Task in a project, repository as a `Source`, stages as subthreads, `approver` role together with the forge check, tenant budget ceiling | Its own PR when the factory code starts |
 
@@ -618,9 +618,11 @@ Order of PRs, each small and with a test that fails without it:
 4. One PR per backend (SQLite, Postgres, Redis, Cloudflare D1, Laravel) with its
    migration. Existing rows go to the tenant recorded in their owner, or `default`.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
-   resources, per-tenant limits; the `krusta tenant move` command in `krusta-cli`.
-6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
-7. Phase 4: audit sink. Phase 5: projects, sources and knowledge scopes. Phase 6:
+   resources, per-tenant limits.
+6. CLI: `krusta tenant move`, after every backend keys by tenant. It moves every record
+   the stores hold for the tenant (threads, messages, runs, resources, vectors, blobs).
+7. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
+8. Phase 4: audit sink. Phase 5: projects, sources and knowledge scopes. Phase 6:
    `Authorizer` and built-in roles.
 
 ## Alternatives considered
