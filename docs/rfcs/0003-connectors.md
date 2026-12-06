@@ -18,7 +18,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict` |
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
 | `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers |
-| `VectorStore` | embeddings | portable `Filter` subset; higher score = more similar for every metric |
+| `VectorStore` | embeddings | `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |
 | `BlobStore` | files | keys are `/` paths; `list` by prefix in key order |
 | `Queue` | background jobs | at-least-once; leases with visibility timeout; handlers must be idempotent |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
