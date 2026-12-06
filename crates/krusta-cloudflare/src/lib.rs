@@ -44,5 +44,8 @@ pub use client::{
     ENV_ACCOUNT_ID, ENV_API_TOKEN, MAX_RESPONSE_BYTES,
 };
 pub use d1::D1Store;
-pub use r2::{ENV_R2_ACCESS_KEY_ID, ENV_R2_SECRET_ACCESS_KEY, R2BlobStore, R2Credentials};
+pub use r2::{
+    DEFAULT_MAX_OBJECT_BYTES, ENV_R2_ACCESS_KEY_ID, ENV_R2_SECRET_ACCESS_KEY, R2BlobStore,
+    R2Credentials,
+};
 pub use vectorize::{MAX_METADATA_INDEXES, MAX_TOP_K, MetadataIndexType, VectorizeStore};

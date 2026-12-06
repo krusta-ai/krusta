@@ -20,7 +20,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Largest response body read from Cloudflare (API envelopes, R2 listings), in bytes.
 /// A larger body fails with `backend` without being buffered past this size. Object bodies
-/// returned by [`R2BlobStore::get`](krusta_core::connector::BlobStore::get) are not capped.
+/// returned by [`R2BlobStore::get`](krusta_core::connector::BlobStore::get) have their own
+/// limit: [`DEFAULT_MAX_OBJECT_BYTES`](crate::DEFAULT_MAX_OBJECT_BYTES), changed with
+/// [`R2BlobStore::with_max_object_bytes`](crate::R2BlobStore::with_max_object_bytes).
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Bytes of an error body read to build an error message; the rest is ignored.
@@ -187,6 +189,12 @@ pub(crate) fn check_account_id(account_id: &str) -> Result<()> {
 /// without buffering more than that.
 pub(crate) async fn read_body(response: Response) -> Result<Vec<u8>> {
     read_limited(response, MAX_RESPONSE_BYTES, false).await
+}
+
+/// Reads a whole response body, failing with `backend` past `limit` bytes without
+/// buffering more than that.
+pub(crate) async fn read_body_capped(response: Response, limit: usize) -> Result<Vec<u8>> {
+    read_limited(response, limit, false).await
 }
 
 /// Reads the first [`MAX_ERROR_BODY_BYTES`] of an error body; a body that cannot be read
