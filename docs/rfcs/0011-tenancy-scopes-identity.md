@@ -630,12 +630,12 @@ Order of PRs, each small and with a test that fails without it:
 2. Types in `krusta-core`: ids, `Scope`, `Principal`, `Caller`, `Resource`, docs and
    doctests, no logic.
 3. Storage traits with the tenant, the isolation suite in `krusta-testkit`, the in-memory
-   backend. `ThreadStore` and `RunStore` come first; until the backend PRs (step 4), SQL,
-   Redis and D1 stores answer writes in any tenant but `default` with `unsupported` and
-   read there as empty. `list_threads` takes `(tenant, resource, page)` until
-   `ThreadFilter` and stored resources arrive with the server (step 5). `VectorStore`,
-   `BlobStore`, the resource methods and the `Cache`/`Queue` prefixes follow in their own
-   PR.
+   backend. `ThreadStore` and `RunStore` come first; until the backend PRs (step 4), the
+   SQLite, Postgres, Redis, D1 and Laravel stores answer writes in any tenant but
+   `default` with `unsupported` and read there as empty. `list_threads` takes
+   `(tenant, resource, page)` until `ThreadFilter` and stored resources arrive with the
+   server (step 5). `VectorStore`, `BlobStore`, the resource methods and the
+   `Cache`/`Queue` prefixes follow in their own PR.
 4. One PR per backend (SQLite, Postgres, Redis, Cloudflare D1, Laravel) with its
    migration. Existing rows go to the tenant recorded in their owner, or `default`.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored

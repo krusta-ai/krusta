@@ -123,9 +123,9 @@ impl Stuck {
 }
 
 /// Stores run `run_id` of `tenant` as failed with `error` if its status is `stuck`, and
-/// then deletes its queued-run record. A run that is not stuck, or that changed in between (another
-/// worker moved it on), is left as it is with its record: a record is kept until its run
-/// ends. The record of a run that already ended, or is missing, is deleted. `error` is
+/// then deletes its queued-run record. A run that is not stuck, or that changed in between
+/// (another worker moved it on), is left as it is with its record: a record is kept until
+/// its run ends. The record of a run that already ended, or is missing, is deleted. `error` is
 /// stored as is, so its owner reads it: give it a fixed message.
 async fn fail_run(
     store: &Arc<dyn Store>,

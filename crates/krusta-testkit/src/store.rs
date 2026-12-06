@@ -984,7 +984,9 @@ impl DefaultRecords {
 /// A store that keeps the `default` tenant only (its writes in `acme` answer
 /// `unsupported`, [`ensure_local_tenant`](krusta_core::connector::ensure_local_tenant))
 /// reads nothing of `default` through `acme`, refuses every write there and leaves the
-/// `default` records unchanged. Skipped (passes) for a store that keeps every tenant.
+/// `default` records unchanged. Skipped (passes) for a store that keeps every tenant;
+/// a store whose `create_thread` alone forgets the tenant is caught by
+/// [`threads_keep_their_tenant`].
 pub async fn single_tenant_stores_fail_closed(store: impl Store) {
     let mut probe = Thread::new(ResourceId::generate());
     probe.tenant_id = acme();
