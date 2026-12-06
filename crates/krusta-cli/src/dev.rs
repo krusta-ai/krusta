@@ -1,5 +1,6 @@
 //! `krusta dev`: build, run, watch, restart.
 
+use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -44,8 +45,9 @@ impl Pending {
     }
 }
 
-/// Runs the dev loop until the process is interrupted.
-pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<()> {
+/// Runs the dev loop until the process is interrupted. It never returns `Ok`: the
+/// `Infallible` success type says so in the signature.
+pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
     let target = connect_addr(args.addr);
     let studio = format!("http://{target}/studio");
     let mut snapshot = Snapshot::take(&project);
@@ -232,7 +234,7 @@ fn wait_ready(target: SocketAddr, app: &mut App) -> Ready {
 }
 
 /// `GET /v1/health` answers `200`.
-pub(crate) fn health_ok(target: SocketAddr) -> bool {
+fn health_ok(target: SocketAddr) -> bool {
     let attempt = || -> std::io::Result<bool> {
         let timeout = Duration::from_millis(500);
         let mut stream = TcpStream::connect_timeout(&target, timeout)?;
@@ -252,7 +254,7 @@ pub(crate) fn health_ok(target: SocketAddr) -> bool {
 
 /// Where to connect to reach an app listening on `addr`: a wildcard address becomes
 /// loopback.
-pub(crate) fn connect_addr(addr: SocketAddr) -> SocketAddr {
+fn connect_addr(addr: SocketAddr) -> SocketAddr {
     let ip = match addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),

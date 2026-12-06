@@ -25,6 +25,8 @@ enum Status {
 struct CheckResult {
     name: &'static str,
     status: Status,
+    /// Whether a failure fails the run. Every check blocks today; the field stays because
+    /// version 1 of the report has it.
     blocking: bool,
     command: String,
     duration_ms: u128,
@@ -148,9 +150,9 @@ pub(crate) fn run(json: bool, strict: bool) -> ExitCode {
             run_check(check, &root, strict)
         })
         .collect();
-    let ok = checks
+    let ok = !checks
         .iter()
-        .all(|c| !(c.blocking && c.status == Status::Fail));
+        .any(|c| c.blocking && c.status == Status::Fail);
     let report = Report {
         version: REPORT_VERSION,
         ok,
@@ -158,10 +160,13 @@ pub(crate) fn run(json: bool, strict: bool) -> ExitCode {
     };
 
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).unwrap_or_default()
-        );
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("cannot serialize the quality report: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
         print_human(&report);
     }

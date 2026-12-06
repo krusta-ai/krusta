@@ -75,7 +75,8 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             ));
             Ok(())
         }
-        Command::Dev(dev_args) => dev::run(current_project()?, &dev_args),
+        // `dev::run` only returns on error: its `Ok` type is uninhabited.
+        Command::Dev(dev_args) => match dev::run(current_project()?, &dev_args)? {},
         Command::Build(build_args) => {
             let out = bundle::run(&current_project()?, &build_args)?;
             println!("{}", out.display());

@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -147,7 +146,13 @@ fn write_bundle(
         files,
     };
     manifest.validate()?;
-    let json = serde_json::to_string_pretty(&manifest).map_err(Error::backend)? + "\n";
+    let json = serde_json::to_string_pretty(&manifest).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("cannot serialize the manifest: {err}"),
+        )
+        .with_source(err)
+    })? + "\n";
     fs::write(staging.join(MANIFEST_FILE), json)
         .map_err(crate::io_error("cannot write the manifest"))?;
     Ok(manifest)
@@ -219,21 +224,11 @@ fn describe(staging: &Path, path: ProjectPath) -> Result<ManifestFile> {
 }
 
 /// SHA-256 and size of a file.
-pub(crate) fn digest(path: &Path) -> Result<(Sha256Hex, u64)> {
+fn digest(path: &Path) -> Result<(Sha256Hex, u64)> {
     let mut file = fs::File::open(path).map_err(crate::io_error("cannot read a bundle file"))?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(crate::io_error("cannot read a bundle file"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
+    let size = std::io::copy(&mut file, &mut hasher)
+        .map_err(crate::io_error("cannot read a bundle file"))?;
     let hex = hasher
         .finalize()
         .iter()
