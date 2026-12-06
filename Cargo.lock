@@ -1175,6 +1175,7 @@ dependencies = [
  "krusta-model-rig",
  "krusta-postgres",
  "krusta-redis",
+ "krusta-sqlite",
 ]
 
 [[package]]
@@ -1258,6 +1259,19 @@ dependencies = [
  "krusta-core",
  "krusta-testkit",
  "redis",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-sqlite"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "krusta-core",
+ "krusta-testkit",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
