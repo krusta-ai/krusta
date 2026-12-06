@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::Cache;
 use krusta_core::Result;
+use krusta_core::connector::Cache;
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 
