@@ -42,7 +42,7 @@ rustls-native-certs = "0.8"
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime", "with-serde_json-1"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
 # SQLite driver for krusta-sqlite (and the D1 test double), with SQLite compiled in.
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
