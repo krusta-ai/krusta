@@ -2,7 +2,7 @@
 
 - Status: Proposed
 - Phase: 1
-- Issues: #14, #15, #16, #17
+- Issues: #14, #15, #16, #17, #18, #19
 
 ## Summary
 
@@ -66,7 +66,10 @@ impl Agent {
     ) -> Result<Structured<T>>;
 }
 
+/// Clone (an invalid id is kept in an `Arc` until `build`), so one partly configured
+/// builder can start several agents. `Debug` shows the model's info, not the provider.
 #[must_use]
+#[derive(Clone)]
 pub struct AgentBuilder { /* … */ }
 impl AgentBuilder {
     pub fn description(self, description: impl Into<String>) -> Self;
@@ -89,7 +92,8 @@ impl AgentBuilder {
     pub fn build(self) -> Result<Agent>;
 }
 
-/// The new messages of a run. From &str / String (one user message), Message, Vec<Message>.
+/// The new messages of a run. From &str / String (one user message), Message, Vec<Message>;
+/// also FromIterator<Message>.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentInput { /* Vec<Message> */ }
 impl AgentInput {
@@ -98,8 +102,9 @@ impl AgentInput {
     pub fn into_messages(self) -> Vec<Message>;
 }
 
-/// Per-run options; `Default` uses the agent's own settings.
-#[derive(Clone, Debug)]
+/// Per-run options; `Default` uses the agent's own settings. `Debug` is written by hand
+/// and shows the override model's `ModelInfo`, not the provider.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct GenerateOptions {
     pub run_id: Option<RunId>,                    // generated when None
@@ -112,7 +117,7 @@ pub struct GenerateOptions {
     pub structured_retries: u32,                  // default 1
 }
 // with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
-// with_model, with_model_arc, with_structured_retries
+// with_model, with_model_arc, with_structured_retries (all #[must_use])
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -148,7 +153,9 @@ impl AgentOutput { pub fn usage(&self) -> Usage; }
 #[non_exhaustive]
 pub struct Structured<T> { pub value: T, pub output: AgentOutput }
 
-/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time).
+/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time),
+/// and a `FusedStream`: once it returned `None` it keeps returning `None`.
+#[must_use = "streams do nothing unless polled"]
 pub struct AgentStream { /* driver future + bounded receiver */ }
 impl AgentStream { pub fn run_id(&self) -> &RunId; }
 
@@ -192,11 +199,13 @@ calls `ModelProvider::stream`.
    reach the model, the transcript or the thread. A tool that wants the model to see a
    reason uses another code (`tool`, `invalid_input`, ...).
 7. **Model failures fail the run**: `generate` returns the error; the stream ends with
-   `RunFinished { status: failed, error }`.
+   `RunFinished { status: failed, error }`. A model stream that ends without a finish
+   event is a `model` error too.
 8. **`max_steps`** bounds model calls. When the last allowed call still asks for tools,
    those tools run (so every tool call in the transcript has a result and the thread can
    continue), then the loop stops with `StopReason::MaxSteps`. This is not an error: the
-   run is `completed`, `text` may be empty, `finish_reason` is `tool_calls`.
+   run is `completed`, `text` may be empty, `finish_reason` is that of the last
+   model call (normally `tool_calls`).
 
 `ToolContext` gets `run_id`, `call_id`, `thread_id` and `resource_id` of the run.
 
@@ -295,7 +304,7 @@ for the SDK and the wire means the server forwards events unchanged.
 `generate_as::<T>` sends `output_schema = schema_for!(T)` (as JSON, without the
 `$schema` key) on every model request of the run; providers apply it to the text answer,
 tool calls are unaffected, so tools still work. The last assistant text is parsed as JSON;
-a fenced ```` ```json ```` block is accepted when the bare text does not parse.
+the first fenced code block (```` ```json ````, any other tag or none) is accepted when the bare text does not parse.
 
 - **Retry.** When parsing fails (invalid JSON or a serde mismatch with `T`) and
   `structured_retries` (default 1) remain, the agent appends a user message with the serde
@@ -312,7 +321,7 @@ a fenced ```` ```json ```` block is accepted when the bare text does not parse.
   `unsupported` error of such a request (the error's message is not inspected), at most
   once per run; a later `unsupported` fails the run.
 - **`MaxSteps`.** A loop that stops with `StopReason::MaxSteps` has no final answer: the
-  run fails with `ErrorCode::Model` ("reached max_steps without a final answer") at once,
+  run fails with `ErrorCode::Model` ("the run reached max_steps without a final answer to parse") at once,
   without a retry, since a correction message would only spend another budget on the
   same tool loop. A tool-call fallback (a synthetic
   `final_answer` tool) is an open question.
@@ -327,7 +336,9 @@ impl AgentRunner for Agent {
     fn description(&self) -> Option<&str>;
     fn tools(&self) -> Vec<ToolSpec>;
     /// Options from RunInput: run_id, thread_id, resource_id, context.
-    /// Err(invalid_input) for empty messages; otherwise an AgentStream.
+    /// Err(invalid_input) for empty messages or, with memory, a thread without a
+    /// resource; Err(not_found) when recall finds another resource's thread;
+    /// otherwise an AgentStream.
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
     // resume: default (unsupported) until tool approval lands.
 }
