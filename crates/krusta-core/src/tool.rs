@@ -161,8 +161,9 @@ impl ToolEffect {
 /// call, different for every other call. Give it to an API that accepts an idempotency
 /// key, so a call that runs again after a crash changes nothing more (RFC 0012).
 ///
-/// It is `ek_` and the hex SHA-256 of the length-prefixed tenant id, run id and journal
-/// position, so it reveals none of them. It has no parser: only
+/// It is `ek_` and the hex SHA-256 of a fixed tag (`krusta/effect_key/v1` and a NUL byte),
+/// then the tenant id and the run id, each after its length as a big-endian `u64`, then
+/// the journal position as a big-endian `u64`, so it reveals none of them. It has no parser: only
 /// [`EffectKey::new`] builds one.
 ///
 /// ```
@@ -182,10 +183,14 @@ impl EffectKey {
     /// The key of the effect at position `seq` of `run` in `tenant`'s journal.
     #[must_use]
     pub fn new(tenant: &TenantId, run: &RunId, seq: u64) -> Self {
-        let mut bytes = Vec::with_capacity(16 + tenant.as_str().len() + run.as_str().len() + 8);
+        const TAG: &[u8] = b"krusta/effect_key/v1\0";
+        let mut bytes =
+            Vec::with_capacity(TAG.len() + 16 + tenant.as_str().len() + run.as_str().len() + 8);
+        bytes.extend_from_slice(TAG);
         for part in [tenant.as_str(), run.as_str()] {
             // Ids are at most 128 bytes, so the length always fits.
-            bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+            bytes.extend_from_slice(&len.to_be_bytes());
             bytes.extend_from_slice(part.as_bytes());
         }
         bytes.extend_from_slice(&seq.to_be_bytes());

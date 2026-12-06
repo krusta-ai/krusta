@@ -266,8 +266,9 @@ impl WaitPolicy {
     }
 }
 
-/// `sha256:<64 hex>` of a tool call's arguments in canonical JSON (RFC 8785), so the same
-/// arguments hash the same whatever the order of their keys. Compared on replay to check
+/// `sha256:<64 hex>` of a tool call's arguments in canonical JSON (RFC 8785, except that
+/// integers that fit a 64-bit integer are written exactly instead of rounded to a double),
+/// so the same arguments hash the same whatever the order of their keys. Compared on replay to check
 /// that a recorded call is the one the code makes again.
 ///
 /// Built from a value with [`ArgumentsHash::of`]. Parsing checks the format only; a store
@@ -344,7 +345,7 @@ impl JsonSchema for ArgumentsHash {
         schemars::json_schema!({
             "type": "string",
             "pattern": "^sha256:[0-9a-f]{64}$",
-            "description": "SHA-256 of the canonical JSON (RFC 8785) of a tool call's arguments."
+            "description": "SHA-256 of the canonical JSON (RFC 8785, with 64-bit integers written exactly) of a tool call's arguments."
         })
     }
 }
@@ -430,17 +431,26 @@ fn write_es_number(f: f64, out: &mut String) {
     if f < 0.0 {
         out.push('-');
     }
-    // Rust's `{:e}` writes the shortest digits that round-trip, as ECMAScript does:
-    // `d.ddde<exp>`.
-    let formatted = format!("{:e}", f.abs());
-    let (mantissa, exponent) = formatted.split_once('e').unwrap_or((&formatted, "0"));
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    // serde_json writes floats with ryu: the shortest digits that round-trip, with ties
+    // broken to even as ECMAScript does (Rust's `{:e}` breaks them upward). Only the
+    // digits and the exponent are taken from it; the layout below is ECMAScript's.
+    let formatted = serde_json::Number::from_f64(f.abs())
+        .map(|number| number.to_string())
+        .unwrap_or_default();
+    let (mantissa, exponent) = formatted
+        .split_once(['e', 'E'])
+        .unwrap_or((&formatted, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{int}{frac}");
+    let leading_zeros = all.len() - all.trim_start_matches('0').len();
+    let digits = all.trim_start_matches('0').trim_end_matches('0');
     let k = i32::try_from(digits.len()).unwrap_or(i32::MAX);
     // The value is 0.<digits> * 10^n.
-    let n = exponent + 1;
+    let n = exponent + i32::try_from(int.len()).unwrap_or(0)
+        - i32::try_from(leading_zeros).unwrap_or(0);
     if k <= n && n <= 21 {
-        out.push_str(&digits);
+        out.push_str(digits);
         out.extend(std::iter::repeat_n(
             '0',
             usize::try_from(n - k).unwrap_or(0),
@@ -453,7 +463,7 @@ fn write_es_number(f: f64, out: &mut String) {
     } else if -6 < n && n <= 0 {
         out.push_str("0.");
         out.extend(std::iter::repeat_n('0', usize::try_from(-n).unwrap_or(0)));
-        out.push_str(&digits);
+        out.push_str(digits);
     } else {
         let (first, rest) = digits.split_at(1);
         out.push_str(first);
@@ -512,11 +522,25 @@ mod tests {
             (333_333_333.333_333_3, "333333333.3333333"),
             (5e-324, "5e-324"),
             (1.797_693_134_862_315_7e308, "1.7976931348623157e+308"),
+            (100.0, "100"),
+            (0.1, "0.1"),
+            (1.5e-5, "0.000015"),
         ];
         for (number, expected) in cases {
             let mut out = String::new();
             write_es_number(number, &mut out);
             assert_eq!(out, expected, "{number:e}");
+        }
+        // Exact ties between two shortest forms go to the even digit, as in ECMAScript.
+        // Parsed from text: as literals, clippy would ask to shorten them.
+        for (number, expected) in [
+            ("1054958628518721.25", "1054958628518721.2"),
+            ("76644942851885.125", "76644942851885.12"),
+            ("2172000000000000.25", "2172000000000000.2"),
+        ] {
+            let mut out = String::new();
+            write_es_number(number.parse().unwrap(), &mut out);
+            assert_eq!(out, expected, "{number}");
         }
         assert_eq!(
             canonical(&json!(9_007_199_254_740_993_u64)),

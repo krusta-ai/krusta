@@ -69,8 +69,8 @@ pub const MAX_BLOB_KEY_LEN: usize = 1024;
 /// The key of a blob, relative to its tenant: the `BlobStore` adds the tenant's prefix
 /// itself (RFC 0011), so a key never names or reaches another tenant's blobs.
 ///
-/// 1 to 1,024 bytes, no control characters, no leading `/`, and no `.` or `..` segment
-/// between the `/` separators. Checked on construction and on deserialization; a store
+/// 1 to 1,024 bytes (UTF-8), no control characters, no `\\`, no leading `/`, and no `.`
+/// or `..` segment between the `/` separators. Checked on construction and on deserialization; a store
 /// that reads back a bad key reports it as `backend`.
 ///
 /// ```
@@ -79,6 +79,7 @@ pub const MAX_BLOB_KEY_LEN: usize = 1024;
 /// assert!(BlobKey::try_from("runs/run_1/steps/3").is_ok());
 /// assert!(BlobKey::try_from("/etc/passwd").is_err());
 /// assert!(BlobKey::try_from("runs/../other").is_err());
+/// assert!(BlobKey::try_from("runs\\..\\other").is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -105,6 +106,10 @@ impl TryFrom<String> for BlobKey {
             return Err(Error::invalid_input(
                 "a blob key must not contain control characters",
             ));
+        }
+        if value.contains('\\') {
+            // A local-disk store on Windows would read it as a separator.
+            return Err(Error::invalid_input("a blob key must not contain `\\`"));
         }
         if value.starts_with('/') {
             return Err(Error::invalid_input("a blob key must not start with `/`"));
@@ -150,7 +155,7 @@ impl JsonSchema for BlobKey {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_BLOB_KEY_LEN,
-            "description": "Key of a blob, relative to its tenant: no leading `/`, no `.` or `..` segment."
+            "description": "Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment."
         })
     }
 }

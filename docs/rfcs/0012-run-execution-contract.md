@@ -180,7 +180,9 @@ pub enum StepState {
     Unknown,
 }
 
-/// `sha256:<64 hex>` of the arguments in RFC 8785 canonical JSON. Built from a value with
+/// `sha256:<64 hex>` of the arguments in RFC 8785 canonical JSON, except that integers
+/// that fit a 64-bit integer are written exactly instead of rounded to a double, so two
+/// different integers never share a hash. Built from a value with
 /// `ArgumentsHash::of(&Value)`; deserialization checks the format, and a bad value read
 /// from storage is `backend`. `AgentVersion` follows the same rules.
 pub struct ArgumentsHash(String);
@@ -307,8 +309,9 @@ pub struct ToolSpec {
     pub effect: ToolEffect,
 }
 
-/// A stable, opaque key for one effect: `ek_` and the hex SHA-256 of the length-prefixed
-/// `(tenant_id, run_id, seq)`. The same on every attempt of a step, different for every
+/// A stable, opaque key for one effect: `ek_` and the hex SHA-256 of the tag
+/// `krusta/effect_key/v1` and a NUL byte, then `tenant_id` and `run_id`, each after its
+/// length as a big-endian `u64`, then `seq` as a big-endian `u64`. The same on every attempt of a step, different for every
 /// other step, and it reveals no id. Give it to an API that accepts an idempotency key.
 /// Built with `EffectKey::new(tenant, run, seq)`; it has `as_str()` and no parser.
 pub struct EffectKey(String);
@@ -791,8 +794,8 @@ pub struct BlobRef {
     pub content_type: Option<String>,
 }
 
-/// A key relative to the tenant: 1 to 1,024 characters, no control characters, no leading
-/// `/`, no `.` or `..` segment. Checked on construction and on deserialization; a bad key
+/// A key relative to the tenant: 1 to 1,024 UTF-8 bytes, no control characters, no `\`,
+/// no leading `/`, no `.` or `..` segment. Checked on construction and on deserialization; a bad key
 /// read from storage is `backend`.
 pub struct BlobKey(String);
 
