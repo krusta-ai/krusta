@@ -199,37 +199,94 @@ const CHECKS: &[Check] = &[
 /// "Releases" in `docs/contributing/library-policy.md`), or [`Plan::NotYet`] when there is no
 /// such tag yet. CI checks out the full history so the tags are there.
 fn semver_args(root: &Path) -> Result<Plan, String> {
-    let output = Command::new("git")
-        // `--merged HEAD`: only releases this tree descends from, so a branch cut before the
-        // newest release is not compared with items it never had.
-        .args([
+    // `--merged HEAD`: only releases this tree descends from, so a branch cut before the
+    // newest release is not compared with items it never had.
+    let tags = git(
+        root,
+        &[
             "tag",
             "--list",
             "v[0-9]*",
             "--merged",
             "HEAD",
             "--sort=-v:refname",
-        ])
+        ],
+    )?;
+    let Some(tag) = latest_release_tag(&tags) else {
+        return Ok(Plan::NotYet(
+            "no release tag (vX.Y.Z) yet: semver checks start with the first release".to_owned(),
+        ));
+    };
+    let mut args: Vec<String> = ["semver-checks", "--workspace", "--baseline-rev", tag]
+        .map(str::to_owned)
+        .to_vec();
+    // A crate added after the release has no baseline, and cargo-semver-checks stops the
+    // whole run on it: leave it out until it has been released.
+    for (name, manifest) in workspace_manifests(root)? {
+        if !git_has_file(root, tag, &manifest) {
+            args.extend(["--exclude".to_owned(), name]);
+        }
+    }
+    Ok(Plan::Run(args))
+}
+
+/// Runs `git` in `root` and returns its standard output.
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
         .current_dir(root)
         .output()
-        .map_err(|err| format!("could not run `git tag`: {err}"))?;
+        .map_err(|err| format!("could not run `git {}`: {err}", args.join(" ")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Whether `path` (relative to the repository root) exists at `rev`.
+fn git_has_file(root: &Path, rev: &str, path: &str) -> bool {
+    git(root, &["cat-file", "-e", &format!("{rev}:{path}")]).is_ok()
+}
+
+/// The workspace packages, as (name, manifest path relative to `root` with `/` separators).
+fn workspace_manifests(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("could not run `cargo metadata`: {err}"))?;
     if !output.status.success() {
         return Err(format!(
-            "`git tag` failed: {}",
+            "`cargo metadata` failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let tags = String::from_utf8_lossy(&output.stdout);
-    Ok(match latest_release_tag(&tags) {
-        Some(tag) => Plan::Run(
-            ["semver-checks", "--workspace", "--baseline-rev", tag]
-                .map(str::to_owned)
-                .to_vec(),
-        ),
-        None => Plan::NotYet(
-            "no release tag (vX.Y.Z) yet: semver checks start with the first release".to_owned(),
-        ),
-    })
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("cannot parse `cargo metadata`: {err}"))?;
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or("`cargo metadata` has no `packages` array")?;
+    packages
+        .iter()
+        .map(|package| {
+            let name = package["name"].as_str();
+            let manifest = package["manifest_path"]
+                .as_str()
+                .and_then(|path| Path::new(path).strip_prefix(root).ok());
+            match (name, manifest) {
+                (Some(name), Some(manifest)) => Ok((
+                    name.to_owned(),
+                    manifest.to_string_lossy().replace('\\', "/"),
+                )),
+                _ => Err(format!("unexpected package in `cargo metadata`: {package}")),
+            }
+        })
+        .collect()
 }
 
 /// The first `vX.Y.Z` tag in `git tag --sort=-v:refname` output (newest first).
@@ -450,6 +507,22 @@ mod tests {
         let check = computed(|_| Ok(Plan::Run(vec!["computed".to_owned()])));
         assert!(run_check(&check, Path::new("."), true).status == Status::Fail);
         assert!(run_check(&check, Path::new("."), false).status == Status::Skipped);
+    }
+
+    #[test]
+    fn lists_workspace_manifests_relative_to_the_root() {
+        let root = crate::workspace_root();
+        let manifests = workspace_manifests(&root).unwrap();
+        assert!(manifests.contains(&(
+            "krusta-core".to_owned(),
+            "crates/krusta-core/Cargo.toml".to_owned()
+        )));
+        assert!(git_has_file(&root, "HEAD", "crates/krusta-core/Cargo.toml"));
+        assert!(!git_has_file(
+            &root,
+            "HEAD",
+            "crates/krusta-does-not-exist/Cargo.toml"
+        ));
     }
 
     #[test]
