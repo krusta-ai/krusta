@@ -338,8 +338,9 @@ in flight. A person therefore never answers `NotHappened` while a worker may sti
 running the call. A request the remote side already received cannot be taken back, which
 is why the answer is a person's.
 
-A `cancelled` record belongs to a cancelled run, which is terminal and never resumes. A
-tool that runs out of time is `failed` with `timeout`, not `cancelled`.
+A `cancelled` record belongs to a run that was cancelled, or failed by `FailRun` (whose
+named record is `failed` with `tool`); such a run is terminal and never resumes. A tool
+that runs out of time is `failed` with `timeout`, not `cancelled`.
 
 The pause is on the run, not a journal record, so it takes no `seq` (a crash decides
 whether it happens, and a replay would not see it again). A person answers with an
@@ -731,8 +732,8 @@ pub struct Cost { pub requests: u32, pub tokens: u64 }
   calls recorded as `started` that did not run.
 - A concurrency slot is held by a run segment (from start or resume to suspension or end),
   so a suspended run holds none.
-- When a limit is reached the run waits up to `AgentBuilder::rate_limit_wait` (default 30
-  s) for a permit, then pauses until `retry_after`. A run never spins on a full bucket.
+- When a limit is reached the run waits up to `AgentBuilder::rate_limit_wait` (default
+  30 s) for a permit, then pauses until `retry_after`. A run never spins on a full bucket.
 - **Pauses are not journal records.** Whether a limit is reached, or whether a worker
   crashed mid-call, depends on load and luck, not on the run's code, so a pause must not
   take a `seq` that a replay would not see again. The run's status becomes `suspended`
@@ -834,8 +835,8 @@ Order of PRs, each small and with a test that fails without it:
    the journal types, `ArgumentsHash`, `Payload`, `BlobRef`, `WaitKind`, `WaitPolicy`,
    `ToolPolicy`, `PolicyContext`, `ToolDecision`, `AgentVersion`, `RateKey`, `SecretRef`,
    `FlowLimit`, `RunPause`, `UncertainEffectResolution`, `SignalName`, `BlobKey`, the new
-   fields and events, and the `policy_denied` and `budget_exceeded` error codes of RFC
-   0010. Run `cargo xtask schema`.
+   fields and events, and the `policy_denied` and `budget_exceeded` error codes of
+   RFC 0010. Run `cargo xtask schema`.
 4. Phase 4, after the run lease (#453): the journal in `RunStore` with the conformance
    suite (same `seq` twice, a stale fence, a record in another tenant, a worker killed
    between `begin_step` and `finish_step` and between the step and the run), the in-memory
