@@ -3,12 +3,12 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::owner::Owner;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
-use krusta_core::run::Run;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use laravel::db::{self, AnyConnection, AnyRow, Driver, Json, Value};
@@ -32,9 +32,9 @@ const MESSAGE_CHUNK: usize = 500;
 /// (PostgreSQL, MySQL, MariaDB or SQLite), sharing the app's pool.
 ///
 /// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
-/// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs` and
-/// `krusta_checkpoints`. On PostgreSQL they match the tables of `krusta-postgres`, so an app
-/// can switch between the two stores on one database.
+/// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs`,
+/// `krusta_checkpoints` and `krusta_queued_runs`. On PostgreSQL the first four match the
+/// tables of `krusta-postgres`, so an app can switch between the two stores on one database.
 ///
 /// - Messages are numbered per thread. `append_messages` runs in one transaction that
 ///   locks the thread row, so it writes all messages or none and concurrent appends never
@@ -43,6 +43,15 @@ const MESSAGE_CHUNK: usize = 500;
 ///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
 ///   other gets `conflict`. On MySQL and MariaDB such a race can deadlock; the store
 ///   retries the insert (3 attempts) so the loser sees the winner's row.
+/// - `transition_run` is one conditional `UPDATE ... WHERE id = ? AND <stored status> = ?`
+///   (the status read from the stored JSON), so the database compares and replaces in one
+///   atomic step; the affected-row count says whether it did. On MySQL and MariaDB the count
+///   is of matched rows, not changed ones (sqlx's `CLIENT_FOUND_ROWS`, on by default and
+///   kept by Laravel Rust), so a transition that writes the same run again still answers
+///   `true`. A connection built with `found_rows(false)` would answer `false` there.
+/// - Queued-run records (`put_queued_run`, ...) are one JSON document per run id in
+///   `krusta_queued_runs`, independent of `krusta_runs` (no foreign key): like checkpoints,
+///   they are never deleted with a run, only by `delete_queued_run`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 /// - Reads go to the connection's writer, so a read always sees the store's own writes,
 ///   even when the app sends its reads to replicas.
@@ -557,5 +566,90 @@ impl RunStore for LaravelStore {
             })
         })
         .transpose()
+    }
+
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        if to.id != *id {
+            return Err(Error::invalid_input(format!(
+                "transition_run: run `{}` given for id `{id}`",
+                to.id
+            )));
+        }
+        let conn = &self.connection;
+        let id = id.as_str();
+        let from = from.as_str();
+        let body = Value::json(to);
+        // One statement: the database compares the stored status and replaces the body
+        // atomically, under the row lock it takes for the update. The status is a top-level
+        // string of the stored run (`RunStatus::as_str`).
+        let updated = match self.dialect() {
+            Dialect::Postgres => db::query!(
+                conn,
+                "UPDATE krusta_runs SET body = {body} \
+                 WHERE id = {id} AND body ->> 'status' = {from}"
+            ),
+            // `JSON_UNQUOTE(JSON_EXTRACT(...))`: MariaDB has no `->>`.
+            Dialect::MySql => db::query!(
+                conn,
+                "UPDATE krusta_runs SET body = {body} \
+                 WHERE id = {id} AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
+            ),
+            Dialect::Sqlite => db::query!(
+                conn,
+                "UPDATE krusta_runs SET body = {body} \
+                 WHERE id = {id} AND json_extract(body, '$.status') = {from}"
+            ),
+        }
+        .update()
+        .await
+        .map_err(backend)?;
+        // The primary key matches at most one row. MySQL counts matched rows (see the type's
+        // docs), so writing an identical run is still `1`.
+        Ok(updated == 1)
+    }
+
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        let conn = &self.connection;
+        let id = id.as_str();
+        let body = Value::json(queued);
+        match self.dialect() {
+            Dialect::Postgres | Dialect::Sqlite => db::query!(
+                conn,
+                "INSERT INTO krusta_queued_runs (id, body) VALUES ({id}, {body}) \
+                 ON CONFLICT (id) DO UPDATE SET body = excluded.body"
+            ),
+            Dialect::MySql => db::query!(
+                conn,
+                "INSERT INTO krusta_queued_runs (id, body) VALUES ({id}, {body}) \
+                 ON DUPLICATE KEY UPDATE body = VALUES(body)"
+            ),
+        }
+        .statement()
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        let conn = &self.connection;
+        let id = id.as_str();
+        let row = db::query!(conn, "SELECT body FROM krusta_queued_runs WHERE id = {id}")
+            .use_write_connection()
+            .select_one()
+            .await
+            .map_err(backend)?;
+        // A body that is not a `QueuedRun` fails to decode: `backend`, with the cause.
+        row.map(|row| get::<Json<QueuedRun>>(&row, 0).map(|Json(queued)| queued))
+            .transpose()
+    }
+
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        let conn = &self.connection;
+        let id = id.as_str();
+        db::query!(conn, "DELETE FROM krusta_queued_runs WHERE id = {id}")
+            .delete()
+            .await
+            .map_err(backend)?;
+        Ok(())
     }
 }
