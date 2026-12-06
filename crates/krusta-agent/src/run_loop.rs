@@ -29,7 +29,7 @@ use crate::agent::AgentConfig;
 use crate::input::AgentInput;
 use crate::options::GenerateOptions;
 use crate::output::{AgentOutput, Step, StopReason};
-use crate::structured;
+use crate::schema::SchemaPrompt;
 use crate::trace::RunTracer;
 
 /// Where the loop sends its events.
@@ -58,14 +58,6 @@ impl Sink {
             let _ = tx.send(event()).await;
         }
     }
-}
-
-/// Structured output requested by `generate_as`.
-struct OutputSchema {
-    schema: Value,
-    /// `true` while the schema is sent as `ModelRequest::output_schema`; `false` after the
-    /// provider answered `unsupported`, when it goes into the instructions instead.
-    native: bool,
 }
 
 /// What the loop decided about one tool call before running it.
@@ -127,7 +119,8 @@ pub(crate) struct RunState {
     /// Whether [`load_history`](Self::load_history) already ran.
     history_loaded: bool,
     steps: Vec<Step>,
-    output: Option<OutputSchema>,
+    /// Structured output requested by `generate_as`.
+    output: Option<SchemaPrompt>,
     /// Records trace spans; `None` when the agent has no trace exporter.
     tracer: Option<Arc<RunTracer>>,
     /// Set while the run is suspended for tool approval.
@@ -145,7 +138,7 @@ impl RunState {
         run_id: RunId,
         input: AgentInput,
         options: GenerateOptions,
-        output_schema: Option<Value>,
+        output: Option<SchemaPrompt>,
     ) -> Result<Self> {
         let conversation = input.into_messages();
         if conversation.is_empty() {
@@ -193,10 +186,7 @@ impl RunState {
             max_steps,
             run,
             steps: Vec::new(),
-            output: output_schema.map(|schema| OutputSchema {
-                schema,
-                native: true,
-            }),
+            output,
             config,
             pending: None,
         })
@@ -506,51 +496,44 @@ impl RunState {
         })
     }
 
-    /// One model call. Falls back to schema-in-instructions once per run when a request with
-    /// `output_schema` fails with `unsupported` (any `unsupported` error, whatever its
-    /// message).
+    /// One model call. With structured output, the schema goes in as the run's
+    /// [`SchemaPrompt`] says; in `Auto` mode a request with `output_schema` that fails with
+    /// `unsupported` (any `unsupported` error, whatever its message) is sent again once with
+    /// the schema in the instructions, which the rest of the run keeps.
     ///
     /// The conversation, the tool specs and the settings are moved into the request and
     /// taken back once the call returns, so a step costs no copy of the history. If the
     /// call's future is dropped they are lost, but so is the run: nothing reads them after.
+    /// Schema instructions put into the last user message are taken out again before the
+    /// conversation is taken back.
     async fn call_model(&mut self, sink: &Sink) -> Result<ModelResponse> {
-        let (system, output_schema) = self.prompt();
         let mut request = ModelRequest {
-            system,
+            system: self.system.clone(),
             messages: std::mem::take(&mut self.conversation),
             tools: std::mem::take(&mut self.tools),
-            output_schema,
+            output_schema: None,
             settings: std::mem::take(&mut self.settings),
         };
+        let system = self.system.as_deref();
+        let mut inline = self
+            .output
+            .as_ref()
+            .and_then(|output| output.apply(system, &mut request));
         let mut result = self.send(&request, sink).await;
         if let Err(err) = &result
             && err.code() == ErrorCode::Unsupported
-            && let Some(output) = self.output.as_mut().filter(|o| o.native)
+            && let Some(output) = self.output.as_mut()
+            && output.fall_back()
         {
-            output.native = false;
-            (request.system, request.output_schema) = self.prompt();
+            SchemaPrompt::restore(&mut request, inline);
+            inline = output.apply(self.system.as_deref(), &mut request);
             result = self.send(&request, sink).await;
         }
+        SchemaPrompt::restore(&mut request, inline);
         self.conversation = request.messages;
         self.tools = request.tools;
         self.settings = request.settings;
         result
-    }
-
-    /// The system instructions and output schema of the next request.
-    fn prompt(&self) -> (Option<String>, Option<Value>) {
-        match &self.output {
-            None => (self.system.clone(), None),
-            Some(output) if output.native => (self.system.clone(), Some(output.schema.clone())),
-            Some(output) => {
-                let schema = structured::fallback_instructions(&output.schema);
-                let system = match &self.system {
-                    Some(system) => format!("{system}\n\n{schema}"),
-                    None => schema,
-                };
-                (Some(system), None)
-            }
-        }
     }
 
     /// One model request, in a `chat` span when tracing.
