@@ -161,7 +161,8 @@ triage. What each group means, in short (the full list is in
 
 - `type:*` (exactly one): what kind of change. It also gives the branch prefix: `type:feature`
   is `feat/`, `type:bug` is `fix/`, `type:docs` and `type:rfc` are `docs/`.
-- `priority:p0` to `priority:p3` (issues only): how urgent; `p2` is the default.
+- `priority:p0` to `priority:p3` (required on issues, optional on pull requests): how
+  urgent; `p2` is the default.
 - `crate:*` or `area:*`: where the change lives.
 - `good first issue` and `help wanted`: open to new contributors.
 - `status:*`: `needs-triage`, `needs-info` (waiting on the author) or `blocked`.
