@@ -1,0 +1,388 @@
+# RFC 0004: Agent, tool loop and streaming
+
+- Status: Proposed
+- Phase: 1
+- Issues: #14, #15, #16, #17
+
+## Summary
+
+`krusta-agent` holds the agent runtime: an `Agent` (a model with instructions and tools)
+built by a typed builder, a tool loop with a step limit, streaming as a
+`futures::Stream` of `RunEvent`s, structured output parsed into a user type, and an
+`AgentRunner` impl so `krusta-server` (RFC 0006) can serve agents, and message history
+through `krusta-memory`. It depends on `krusta-core` and `krusta-memory`; the facade re-exports it as `krusta::agent` behind the default feature
+`agent`.
+
+## Motivation
+
+Phase 1 needs one way to run a model with tools that the SDK user, the HTTP server and the
+CLI share. Everything it needs already exists as contracts in `krusta-core`
+(`ModelProvider`, `Tool`, `RunEvent`, `Run`, `AgentRunner`), so the runtime adds no wire
+types: what it produces is already in `spec/schemas/`.
+
+## Design (complete types)
+
+### Crate and dependencies
+
+`krusta-agent` depends on `krusta-core`, `krusta-memory` (message history, no third-party
+dependencies of its own), `async-trait`, `futures-core`, `futures-util`,
+`serde`, `serde_json`, `schemars` and `tokio` with only the `sync` feature (the bounded
+channel behind `AgentStream`). No new third-party crate. It never spawns a task, so it does
+not need a Tokio runtime feature; tests use the workspace `tokio`.
+
+### Public types
+
+```rust
+/// Default for `AgentBuilder::max_steps`.
+pub const DEFAULT_MAX_STEPS: u32 = 10;
+/// Default for `AgentBuilder::max_parallel_tools`.
+pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
+
+/// A model with instructions and tools, run in a loop until it answers.
+/// Cheap to clone (Arc inside), Send + Sync + Clone + 'static (asserted at compile time).
+#[derive(Clone)]
+pub struct Agent { /* Arc<config> */ }
+
+impl Agent {
+    /// The id is validated by `build()`; `&str`, `String` and `AgentId` all work.
+    pub fn builder(id: impl AsRef<str>) -> AgentBuilder;
+    pub fn id(&self) -> &AgentId;
+    pub fn description(&self) -> Option<&str>;
+    pub fn tools(&self) -> Vec<ToolSpec>;          // registration order
+    pub fn max_steps(&self) -> u32;
+    pub fn max_parallel_tools(&self) -> usize;
+    pub fn memory(&self) -> Option<&Memory>;
+
+    pub async fn generate(&self, input: impl Into<AgentInput>, options: GenerateOptions)
+        -> Result<AgentOutput>;
+    pub fn stream(&self, input: impl Into<AgentInput>, options: GenerateOptions)
+        -> AgentStream;
+    pub async fn generate_as<T: JsonSchema + DeserializeOwned>(
+        &self, input: impl Into<AgentInput>, options: GenerateOptions,
+    ) -> Result<Structured<T>>;
+}
+
+#[must_use]
+pub struct AgentBuilder { /* … */ }
+impl AgentBuilder {
+    pub fn description(self, description: impl Into<String>) -> Self;
+    pub fn model(self, model: impl ModelProvider + 'static) -> Self;      // required
+    pub fn model_arc(self, model: Arc<dyn ModelProvider>) -> Self;
+    pub fn instructions(self, instructions: impl Into<String>) -> Self;
+    /// Instructions built per run from the caller; replaces `instructions`.
+    pub fn instructions_fn(self,
+        build: impl Fn(&RequestContext) -> String + Send + Sync + 'static) -> Self;
+    pub fn tool(self, tool: impl Tool + 'static) -> Self;
+    pub fn tool_arc(self, tool: Arc<dyn Tool>) -> Self;
+    pub fn tools(self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self;
+    pub fn max_steps(self, max_steps: u32) -> Self;                       // default 10
+    pub fn max_parallel_tools(self, max: usize) -> Self;                  // default 8
+    pub fn memory(self, memory: krusta_memory::Memory) -> Self;           // default none
+    pub fn settings(self, settings: ModelSettings) -> Self;
+    /// invalid_input: invalid id, no model, max_steps 0, max_parallel_tools 0,
+    /// two tools with one name.
+    pub fn build(self) -> Result<Agent>;
+}
+
+/// The new messages of a run. From &str / String (one user message), Message, Vec<Message>.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentInput { /* Vec<Message> */ }
+impl AgentInput {
+    pub fn new(messages: Vec<Message>) -> Self;
+    pub fn messages(&self) -> &[Message];
+    pub fn into_messages(self) -> Vec<Message>;
+}
+
+/// Per-run options; `Default` uses the agent's own settings.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct GenerateOptions {
+    pub run_id: Option<RunId>,                    // generated when None
+    pub thread_id: Option<ThreadId>,
+    pub resource_id: Option<ResourceId>,
+    pub context: RequestContext,
+    pub max_steps: Option<u32>,                   // Some(0) is invalid_input
+    pub settings: Option<ModelSettings>,
+    pub model: Option<Arc<dyn ModelProvider>>,
+    pub structured_retries: u32,                  // default 1
+}
+// with_run_id, with_thread, with_resource, with_context, with_max_steps, with_settings,
+// with_model, with_model_arc, with_structured_retries
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// The model answered without asking for a tool.
+    Finished,
+    /// max_steps model calls were made and the last one still asked for tools.
+    MaxSteps,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Step {
+    pub message: Message,                 // the assistant message
+    pub tool_results: Option<Message>,    // the `tool` message, None without tool calls
+    pub usage: Usage,
+    pub finish_reason: FinishReason,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AgentOutput {
+    pub run: Run,                 // completed, usage summed over every model call
+    pub messages: Vec<Message>,   // new messages in order (input not included)
+    pub steps: Vec<Step>,
+    pub text: String,             // text of the last assistant message
+    pub finish_reason: FinishReason,  // of the last model call
+    pub stop: StopReason,
+}
+impl AgentOutput { pub fn usage(&self) -> Usage; }
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Structured<T> { pub value: T, pub output: AgentOutput }
+
+/// Stream<Item = RunEvent> + Send + Sync + Unpin + 'static (asserted at compile time).
+pub struct AgentStream { /* driver future + bounded receiver */ }
+impl AgentStream { pub fn run_id(&self) -> &RunId; }
+
+impl AgentRunner for Agent { /* see below */ }
+```
+
+No new error type: failures are `krusta_core::Error` with an existing `ErrorCode`
+(`invalid_input` for configuration and input, the provider's code for model failures,
+`model` for invalid structured output).
+
+### Tool loop
+
+One private implementation (`RunState::run_steps`) serves `generate`, `generate_as`,
+`stream` and `AgentRunner::start`. They differ only in the event sink: `generate` discards
+events and calls `ModelProvider::generate`; `stream` sends events to a bounded channel and
+calls `ModelProvider::stream`.
+
+1. **Validate first.** Empty input, `max_steps` 0, or (with memory) a `thread_id`
+   without a `resource_id` → `invalid_input`, before any model call. The run is `Run::for_agent(id)` with the chosen `run_id`, `thread_id` and
+   `resource_id`, moved to `running`.
+2. **Instructions** are resolved once per run: the static text, or `instructions_fn`
+   called with `GenerateOptions::context`. Empty text means no system prompt.
+3. **Each step** sends one `ModelRequest`: `system` = instructions, `messages` = the
+   recalled history (see Memory), then the input, then every message the run created, `tools` = the agent's tool specs, `settings`
+   = the options' settings or the agent's, `output_schema` only for `generate_as`. Its
+   usage is added to `run.usage`.
+4. **No tool calls** in the answer → the loop stops with `StopReason::Finished`,
+   whatever the `finish_reason` (`length` and `content_filter` are reported, not errors).
+5. **Tool calls** → every call is checked (below), the allowed ones run **concurrently**
+   in the same task, at most `max_parallel_tools` (default 8) at a time
+   (`futures_util::stream::iter(..).buffered(n)`, no spawn), and one `Role::Tool` message
+   with one `ToolResult` per call, **in call order**, is appended. The cap bounds the load
+   a model can put on tools and backends with one answer that asks for many calls.
+6. **Tool failures never fail the run.** A tool `Err` becomes a `ToolResult` with
+   `is_error: true` and output `{"error": {"code", "message"}}` (the `ErrorBody` shape the
+   HTTP API uses); an unknown tool becomes the same with code `not_found` and the list of
+   available tools. The model sees it and can recover.
+   **Security:** for `internal` and `backend` errors the message is replaced by a generic
+   one ("the tool failed (internal error)" / "(backend error)"), keeping the code. Their
+   messages often hold internals (connection strings, hosts, paths, queries) that must not
+   reach the model, the transcript or the thread. A tool that wants the model to see a
+   reason uses another code (`tool`, `invalid_input`, ...).
+7. **Model failures fail the run**: `generate` returns the error; the stream ends with
+   `RunFinished { status: failed, error }`.
+8. **`max_steps`** bounds model calls. When the last allowed call still asks for tools,
+   those tools run (so every tool call in the transcript has a result and the thread can
+   continue), then the loop stops with `StopReason::MaxSteps`. This is not an error: the
+   run is `completed`, `text` may be empty, `finish_reason` is `tool_calls`.
+
+`ToolContext` gets `run_id`, `call_id`, `thread_id` and `resource_id` of the run.
+
+#### The call check (future approval and policies)
+
+Every tool call passes through one private method before it runs:
+
+```rust
+enum CallDecision {
+    Allow(Arc<dyn Tool>),
+    Reject(Error),        // today: unknown tool
+}
+fn check_call(&self, call: &Call) -> CallDecision;
+```
+
+Tool approval (#19) adds `NeedsApproval`, which ends the stream with
+`RunEvent::Suspended` and continues through `AgentRunner::resume`; Dark Factory policies
+(RFC 0010, `ToolRisk`, protected actions) add `Deny`, which is fed back like `Reject`.
+Both change only this method and the code that acts on its result.
+
+### Memory
+
+`AgentBuilder::memory(Memory)` wires message history (`krusta-memory`, re-exported as
+`krusta::history`). A run uses it only when memory is configured **and** both `thread_id`
+and `resource_id` are set:
+
+1. **Recall** before any model call: `Memory::recall(thread, resource)` returns an
+   already-trimmed, model-valid window (empty for a missing thread). A thread of another
+   resource fails the run with `not_found` before the model is called (`generate`
+   returns it, `stream` ends with `RunFinished { failed }` right after `RunStarted`,
+   `AgentRunner::start` returns `Err`).
+2. Requests send **history + input + new messages**. Instructions are never part of the
+   history.
+3. **Save** when the run completes (`Finished` or `MaxSteps`): `Memory::save(thread,
+   resource, input + every new message in order)`, which creates the thread. A save error
+   fails the run. `AgentOutput::messages` stays the new messages only.
+4. **A failed run saves nothing**, not even the input. The thread then holds only complete
+   exchanges, and a caller retrying the request does not duplicate its input. (Recall
+   would drop a trailing unanswered user message anyway.) `generate_as` saves only when a
+   value was parsed; its correction messages are saved with the rest.
+5. A `thread_id` without a `resource_id` is `invalid_input` with memory (the thread's
+   owner is unknown); a `resource_id` without a `thread_id` uses no memory. Without
+   memory nothing is recalled or saved and the ids only reach tools and the `Run` record.
+
+### Streaming
+
+`Agent::stream` returns `AgentStream: Stream<Item = RunEvent> + Send + Sync + Unpin +
+'static`. The driver future is only `Send` (`async_trait` futures of providers and tools
+are not `Sync`), so it sits in a `std::sync::Mutex` that is never locked: `poll_next`
+reaches it through `Mutex::get_mut`. This makes the stream `Sync` without `unsafe` and
+without a lock on the hot path.
+Events, in order:
+
+```text
+run_started
+  per step:  text_delta / reasoning_delta / tool_call   (as the model streams them)
+             message (assistant)
+             tool_result × N (call order, after all calls of the step finished)
+             message (tool)                              (only when there were calls)
+run_finished { status, usage, error }                    (exactly once, always last)
+```
+
+This is the `AgentRunner` contract of RFC 0006: no sequence numbers (the server adds
+them), `Message` once per completed assistant and tool message, `RunFinished` exactly once.
+Invalid input from `Agent::stream` ends the stream with only `RunFinished { failed }`
+(`AgentRunner::start` returns `Err` instead, as the contract asks).
+
+**No spawn.** The run is a boxed future (the driver) that writes to a bounded
+`tokio::sync::mpsc` channel (32 events). `AgentStream::poll_next` polls the driver and then
+the receiver with the same waker. Consequences:
+
+- **Cancellation by drop.** Dropping the stream drops the driver, which drops the model
+  request and tool calls in flight. Nothing keeps running in the background.
+- **Backpressure.** When the consumer is slower than the model, the driver waits on the
+  full channel; memory is bounded by the channel size. There is no unbounded buffer.
+- **No runtime coupling.** Progress happens only while the stream is polled, on the
+  consumer's task. A consumer that wants the run to continue after disconnecting (the
+  server) drains the stream in its own task, as RFC 0006 does.
+
+Item type: the issue proposed `Stream<Item = Result<AgentEvent>>`. We use `RunEvent`
+without `Result` because the runner contract already turns errors into
+`RunFinished { failed }`, a second error channel would be ambiguous, and one event type
+for the SDK and the wire means the server forwards events unchanged.
+
+### Structured output
+
+`generate_as::<T>` sends `output_schema = schema_for!(T)` (as JSON, without the
+`$schema` key) on every model request of the run; providers apply it to the text answer,
+tool calls are unaffected, so tools still work. The last assistant text is parsed as JSON;
+a fenced ```` ```json ```` block is accepted when the bare text does not parse.
+
+- **Retry.** When parsing fails (invalid JSON or a serde mismatch with `T`) and
+  `structured_retries` (default 1) remain, the agent appends a user message with the serde
+  error and runs the loop again (each attempt has its own `max_steps` budget). These
+  correction messages are part of `AgentOutput::messages`.
+- **Exhausted.** `Error` with `ErrorCode::Model` whose message holds the serde error and
+  the raw answer truncated to 2 KB (the serde error is the `source`). We use `model`
+  rather than a new `invalid_output` code: the provider returned something unusable,
+  which is exactly what `model` means, and a new `ErrorCode` is a wire change.
+- **Fallback without native support (tool-less).** When a request with `output_schema`
+  fails with `unsupported`, the run switches (once) to a fallback: no `output_schema`, and
+  the system prompt gets "Answer with only a JSON value that matches this JSON Schema …"
+  plus the schema. Parsing and retries are the same. The fallback triggers on **any**
+  `unsupported` error of such a request (the error's message is not inspected), at most
+  once per run; a later `unsupported` fails the run.
+- **`MaxSteps`.** A loop that stops with `StopReason::MaxSteps` has no final answer: the
+  run fails with `ErrorCode::Model` ("reached max_steps without a final answer") at once,
+  without a retry, since a correction message would only spend another budget on the
+  same tool loop. A tool-call fallback (a synthetic
+  `final_answer` tool) is an open question.
+- `generate_as` has no streaming variant yet.
+
+### `AgentRunner`
+
+```rust
+#[async_trait]
+impl AgentRunner for Agent {
+    fn id(&self) -> &AgentId;
+    fn description(&self) -> Option<&str>;
+    fn tools(&self) -> Vec<ToolSpec>;
+    /// Options from RunInput: run_id, thread_id, resource_id, context.
+    /// Err(invalid_input) for empty messages; otherwise an AgentStream.
+    async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
+    // resume: default (unsupported) until tool approval lands.
+}
+```
+
+**Persistence.** RFC 0006 makes the runner responsible for appending the input and every
+`RunEvent::Message` to the thread. With memory configured, `start` recalls the history
+(failing with `not_found` for another resource's thread) and the run saves input and
+messages when it completes (see Memory). Without memory the agent persists nothing.
+
+### Facade
+
+`krusta` gets feature `agent` (in `default`) → `pub use krusta_agent as agent;` and
+`Agent`, `GenerateOptions` in the prelude.
+
+## Alternatives considered
+
+- **Spawn a task per stream** (`tokio::spawn` + channel). Rejected: needs a runtime
+  handle, keeps running after the consumer drops the stream unless we add abort plumbing,
+  and makes cancellation tests timing-dependent. The polled driver gets cancellation by
+  drop for free.
+- **`async-stream` / generators** to write the loop as a stream. Rejected: a new
+  dependency for what a bounded channel and one `poll_next` already do.
+- **`Stream<Item = Result<AgentEvent>>` with a separate event enum.** Rejected (see
+  Streaming): two error channels and a second event type to map.
+- **Generate through `stream` for `generate` too.** Rejected: providers' non-streaming
+  endpoints are simpler and cheaper, and `ModelProvider::stream`'s default already covers
+  providers without streaming.
+- **Run tool calls sequentially.** Rejected: independent calls (two lookups) would add
+  latency for no benefit. A tool that needs exclusivity can lock internally.
+- **Stop at `max_steps` without running the last tools, or fail.** Rejected: leaves tool
+  calls without results, which providers reject when the thread continues; and hitting a
+  budget is an expected outcome, not a failure.
+- **A new `ErrorCode::InvalidOutput`.** Rejected for now: `model` fits and keeps the wire
+  stable; can be added later as an additive variant if callers need to tell them apart.
+- **Validate the answer against the JSON Schema** (a validator crate). Rejected: a new
+  dependency; serde deserialization into `T` is the check that matters to the caller.
+
+## Open questions
+
+- **Trace spans** with the OpenTelemetry GenAI conventions (`invoke_agent`, `chat`,
+  `execute_tool`, `gen_ai.usage.*`): follow-up once the trace pipeline is wired into the
+  runtime.
+- **Tool approval** (#19): `CallDecision::NeedsApproval`, `RunEvent::Suspended` payload
+  and `AgentRunner::resume`; needs suspended state to outlive the stream.
+- **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
+  drainable from a detached task, which it is.
+- **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the
+  input and the complete steps of a failed run would keep more context but needs a rule
+  for unanswered tool calls and for retries; revisit if users ask.
+- **Saving per step**: messages are saved at the end of the run, so a long run that is
+  dropped (client disconnect) loses all of them. Saving after each step is possible but
+  turns one atomic append into many.
+- **Memory per run**: memory is per agent; a `GenerateOptions` override (or opting out
+  for one run) is additive if needed.
+- **Tool error redaction** is by code only. A tool returning `tool` or `invalid_input`
+  with secrets in the message still leaks them; tools own their messages.
+- **`RequestContext` in `ToolContext`**: tools may need the caller (tenant, user). Adding
+  a field to the `#[non_exhaustive]` `ToolContext` is additive but changes `krusta-core`.
+- **Tool result events** are sent in call order after all calls of a step finish, which
+  keeps the order deterministic but delays the result of a fast call behind a slow one.
+  Emitting on completion is possible if clients ask for it.
+- **Tool timeouts and cancellation of a single call**: none today; a tool that hangs hangs
+  the run until the stream is dropped.
+- **Tool-call fallback for structured output** for providers without `output_schema`
+  and with weak instruction following; and a streaming `generate_as`.
+- **Live tests** for structured output against Anthropic and OpenAI through
+  `krusta-model-rig` are not in this crate: `krusta-model-rig` needs Rust 1.97.1 while this
+  crate keeps the workspace MSRV (1.89), so they belong in `krusta-model-rig`'s ignored
+  live tests.
+- **Usage on failure**: `RunFinished { failed }` reports usage up to the failure; a failed
+  `generate` returns only the error. Returning partial output on error is open.

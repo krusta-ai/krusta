@@ -1204,6 +1204,7 @@ dependencies = [
 name = "krusta"
 version = "0.0.0"
 dependencies = [
+ "krusta-agent",
  "krusta-cloudflare",
  "krusta-core",
  "krusta-daytona",
@@ -1216,6 +1217,21 @@ dependencies = [
  "krusta-sandbox",
  "krusta-sqlite",
  "krusta-studio",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "krusta-agent"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures-core",
+ "futures-util",
+ "krusta-core",
+ "krusta-memory",
  "schemars",
  "serde",
  "serde_json",

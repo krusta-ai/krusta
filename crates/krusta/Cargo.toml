@@ -13,7 +13,9 @@ keywords = ["ai", "agents", "llm", "workflows", "framework"]
 categories = ["api-bindings", "asynchronous", "web-programming"]
 
 [features]
-default = ["memory", "macros"]
+default = ["memory", "macros", "agent"]
+# The agent runtime: `Agent`, the tool loop, streaming and structured output.
+agent = ["dep:krusta-agent"]
 # In-process backends, for `krusta dev` and tests.
 memory = ["krusta-core/memory"]
 # `#[tool]`: turns an `async fn` into a `TypedTool`.
@@ -38,6 +40,7 @@ studio = ["dep:krusta-studio"]
 
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
+krusta-agent = { workspace = true, optional = true }
 krusta-cloudflare = { workspace = true, optional = true }
 krusta-daytona = { workspace = true, optional = true }
 krusta-mcp = { workspace = true, optional = true }
