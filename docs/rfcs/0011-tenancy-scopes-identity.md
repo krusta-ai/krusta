@@ -540,11 +540,13 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
   }
   ```
 
-  `action` is a closed set (`tool_approval`, `knowledge_promotion`, `project_move`,
-  `policy_change`, `access`), `target` a tagged union (`tenant`, `project`, `thread`,
-  `run`, `tool_call`, `resource`) and `decision` is `allowed` or `denied`; each reads an
-  unknown value as `unknown`. A denied access is `access` with `denied`. Phase 4 adds
-  both, in `krusta_core::audit` and `krusta_core::connector`.
+  `action` is an open enum with the names of `Action` (below) plus `change_policy`, so a
+  denied access records the action that was tried (`delete` with `deny`); `target` is a
+  tagged union (`tenant`, `project`, `thread`, `run`, `tool_call`, `resource`, `source`);
+  `decision` is `allow` or `deny`, as in `AccessDecision`. Each reads an unknown value as
+  `unknown`, and a sink refuses to record an event with an `unknown` value
+  (`invalid_input`). `at` is the producer's clock; a sink lists in record order. Phase 4
+  adds both, in `krusta_core::audit` and `krusta_core::connector`.
 
 ### Tenancy mode (`krusta-server`)
 
@@ -686,6 +688,11 @@ Order of PRs, each small and with a test that fails without it:
   operators can come later.
 
 ## Open questions
+
+- **Audit details.** An `AuditEvent` names one target. A `move_project` does not yet say
+  which project the target left or joined, a `promote` which scope it reached, and events
+  carry no id, so a retried `record` cannot be told from a second decision. Each can be
+  an optional field (additive in `v1`) once the server records these actions.
 
 - **Leaving `default`.** Should there be an operator command that moves a single-tenant
   deployment's data into a named tenant? It must cover every store (checkpoints, queued

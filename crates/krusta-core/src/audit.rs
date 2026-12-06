@@ -8,7 +8,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::id::{ProjectId, ResourceId, RunId, TenantId, ThreadId, ToolCallId};
+use crate::error::{Error, Result};
+use crate::id::{ProjectId, ResourceId, RunId, SourceId, TenantId, ThreadId, ToolCallId};
 use crate::principal::Principal;
 use crate::time::Timestamp;
 
@@ -23,14 +24,17 @@ use crate::time::Timestamp;
 /// let event = AuditEvent::new(
 ///     TenantId::try_from("acme")?,
 ///     Principal::User { user_id: UserId::try_from("ana")? },
-///     AuditAction::ToolApproval,
-///     AuditTarget::ToolCall { run_id: RunId::generate(), tool_call_id: ToolCallId::try_from("call_1")? },
-///     AuditDecision::Allowed,
+///     AuditAction::Approve,
+///     AuditTarget::ToolCall {
+///         run_id: RunId::generate(),
+///         tool_call_id: ToolCallId::try_from("call_1")?,
+///     },
+///     AuditDecision::Allow,
 /// );
 /// let json = serde_json::to_value(&event)?;
-/// assert_eq!(json["action"], "tool_approval");
+/// assert_eq!(json["action"], "approve");
 /// assert_eq!(json["target"]["type"], "tool_call");
-/// assert_eq!(json["decision"], "allowed");
+/// assert_eq!(json["decision"], "allow");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -46,7 +50,8 @@ pub struct AuditEvent {
     pub target: AuditTarget,
     /// Whether it was allowed.
     pub decision: AuditDecision,
-    /// When it happened.
+    /// When it happened, by the clock of whoever built the event. Sinks list events in
+    /// the order they were recorded, not by `at`.
     pub at: Timestamp,
 }
 
@@ -69,6 +74,33 @@ impl AuditEvent {
         }
     }
 
+    /// Whether every closed value is one this version knows: `action`, `target`,
+    /// `decision` and the principal's subject are not `Unknown`. A sink records only known
+    /// events, because an `Unknown` value has already lost what it held.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` naming the first unknown value.
+    pub fn validate(&self) -> Result<()> {
+        let unknown = if self.action == AuditAction::Unknown {
+            Some("action")
+        } else if self.target == AuditTarget::Unknown {
+            Some("target")
+        } else if self.decision == AuditDecision::Unknown {
+            Some("decision")
+        } else if self.principal.subject() == &Principal::Unknown {
+            Some("principal")
+        } else {
+            None
+        };
+        match unknown {
+            Some(field) => Err(Error::invalid_input(format!(
+                "an audit event needs a known {field}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The same event, at another time (an event recorded after the fact, or a test).
     #[must_use]
     pub fn at(self, at: Timestamp) -> Self {
@@ -76,21 +108,36 @@ impl AuditEvent {
     }
 }
 
-/// An audited kind of action.
+/// An audited kind of action. The names are those of RFC 0011's authorization `Action`,
+/// plus `change_policy`, so a denied access records the action that was tried (`delete`
+/// with `deny`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AuditAction {
-    /// Approving or rejecting a tool call that needed approval (RFC 0010).
-    ToolApproval,
-    /// Promoting knowledge to a wider scope (RFC 0011, Phase 5).
-    KnowledgePromotion,
+    /// Reading the target.
+    Read,
+    /// Creating the target.
+    Create,
+    /// Changing the target.
+    Update,
+    /// Deleting the target.
+    Delete,
+    /// Starting a run.
+    Run,
+    /// Resuming a paused run.
+    Resume,
+    /// Cancelling a run.
+    Cancel,
+    /// Approving or rejecting a tool call that needed approval (RFC 0010): `allow` when
+    /// approved, `deny` when rejected.
+    Approve,
+    /// Promoting knowledge to a wider scope (Phase 5).
+    Promote,
     /// Moving a thread or resource to another project.
-    ProjectMove,
+    MoveProject,
     /// Changing a policy, a role, a limit or a key.
-    PolicyChange,
-    /// Reaching a target: audited when it is denied.
-    Access,
+    ChangePolicy,
     /// An action this version does not know.
     #[serde(other)]
     Unknown,
@@ -130,6 +177,11 @@ pub enum AuditTarget {
         /// The resource.
         resource_id: ResourceId,
     },
+    /// A knowledge source (Phase 5).
+    Source {
+        /// The source.
+        source_id: SourceId,
+    },
     /// A kind of target this version does not know.
     #[serde(other)]
     Unknown,
@@ -141,9 +193,9 @@ pub enum AuditTarget {
 #[non_exhaustive]
 pub enum AuditDecision {
     /// The action was allowed (an approval granted, a change made).
-    Allowed,
+    Allow,
     /// The action was denied (an approval rejected, an access refused).
-    Denied,
+    Deny,
     /// A decision this version does not know.
     #[serde(other)]
     Unknown,
@@ -161,11 +213,11 @@ mod tests {
             Principal::User {
                 user_id: UserId::try_from("ana").unwrap(),
             },
-            AuditAction::Access,
+            AuditAction::Read,
             AuditTarget::Thread {
                 thread_id: ThreadId::try_from("thr_1").unwrap(),
             },
-            AuditDecision::Denied,
+            AuditDecision::Deny,
         )
         .at(Timestamp(1_700_000_000_000))
     }
@@ -178,9 +230,9 @@ mod tests {
             json!({
                 "tenant_id": "acme",
                 "principal": { "type": "user", "user_id": "ana" },
-                "action": "access",
+                "action": "read",
                 "target": { "type": "thread", "thread_id": "thr_1" },
-                "decision": "denied",
+                "decision": "deny",
                 "at": 1_700_000_000_000_i64,
             })
         );
@@ -204,5 +256,24 @@ mod tests {
     fn the_tenant_target_has_only_its_type() {
         let json = serde_json::to_value(AuditTarget::Tenant).unwrap();
         assert_eq!(json, json!({ "type": "tenant" }));
+    }
+
+    #[test]
+    fn events_with_unknown_values_do_not_validate() {
+        assert!(event().validate().is_ok());
+        let mut bad = event();
+        bad.target = AuditTarget::Unknown;
+        let err = bad.validate().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(err.message().contains("target"), "{}", err.message());
+        let mut bad = event();
+        bad.principal = Principal::Unknown;
+        assert!(bad.validate().is_err());
+        let mut bad = event();
+        bad.decision = AuditDecision::Unknown;
+        assert!(bad.validate().is_err());
+        let mut bad = event();
+        bad.action = AuditAction::Unknown;
+        assert!(bad.validate().is_err());
     }
 }

@@ -21,7 +21,8 @@ Rules:
   because they exceed 2^53 and a JSON number would lose precision in JavaScript. OTLP/JSON
   does the same.
 - Adding an optional field, or a variant to an *open* enum, is a minor change. Open enums
-  are `ErrorCode`, `FinishReason`, `SpanKind`, `ContentPart`, `RunEvent`, `RunTarget`, `HealthStatus` and `Principal`: each has a
+  are `ErrorCode`, `FinishReason`, `SpanKind`, `ContentPart`, `RunEvent`, `RunTarget`, `HealthStatus`, `Principal`, `AuditAction`, `AuditTarget` and
+  `AuditDecision`: each has a
   fallback (`unknown`, `other` or `custom`), and clients must map any value they do not
   know to it instead of failing. The schemas list the values known to this version.
   Other enums (`RunStatus`, `Role`, `MediaSource`, ...) are closed: a new value there,

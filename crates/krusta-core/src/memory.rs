@@ -704,6 +704,7 @@ impl Queue for MemoryQueue {
 
 /// An [`AuditSink`] in process memory. Events are lost on exit, so it suits tests and
 /// `krusta dev`, not an audit trail that must outlive the process.
+///
 /// ```
 /// use krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};
 /// use krusta_core::connector::AuditSink;
@@ -719,9 +720,9 @@ impl Queue for MemoryQueue {
 /// let event = AuditEvent::new(
 ///     acme.clone(),
 ///     Principal::User { user_id: UserId::try_from("ana")? },
-///     AuditAction::PolicyChange,
+///     AuditAction::ChangePolicy,
 ///     AuditTarget::Tenant,
-///     AuditDecision::Allowed,
+///     AuditDecision::Allow,
 /// );
 /// sink.record(&event).await?;
 /// let page = sink.list(&acme, &PageRequest::first(10)).await?;
@@ -751,6 +752,7 @@ impl MemoryAuditSink {
 #[async_trait]
 impl AuditSink for MemoryAuditSink {
     async fn record(&self, event: &AuditEvent) -> Result<()> {
+        event.validate()?;
         lock(&self.events)?
             .entry(event.tenant_id.clone())
             .or_default()

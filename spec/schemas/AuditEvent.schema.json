@@ -8,31 +8,61 @@
       "type": "string"
     },
     "AuditAction": {
-      "description": "An audited kind of action.",
+      "description": "An audited kind of action. The names are those of RFC 0011's authorization `Action`,\nplus `change_policy`, so a denied access records the action that was tried (`delete`\nwith `deny`).",
       "oneOf": [
         {
-          "const": "tool_approval",
-          "description": "Approving or rejecting a tool call that needed approval (RFC 0010).",
+          "const": "read",
+          "description": "Reading the target.",
           "type": "string"
         },
         {
-          "const": "knowledge_promotion",
-          "description": "Promoting knowledge to a wider scope (RFC 0011, Phase 5).",
+          "const": "create",
+          "description": "Creating the target.",
           "type": "string"
         },
         {
-          "const": "project_move",
+          "const": "update",
+          "description": "Changing the target.",
+          "type": "string"
+        },
+        {
+          "const": "delete",
+          "description": "Deleting the target.",
+          "type": "string"
+        },
+        {
+          "const": "run",
+          "description": "Starting a run.",
+          "type": "string"
+        },
+        {
+          "const": "resume",
+          "description": "Resuming a paused run.",
+          "type": "string"
+        },
+        {
+          "const": "cancel",
+          "description": "Cancelling a run.",
+          "type": "string"
+        },
+        {
+          "const": "approve",
+          "description": "Approving or rejecting a tool call that needed approval (RFC 0010): `allow` when\napproved, `deny` when rejected.",
+          "type": "string"
+        },
+        {
+          "const": "promote",
+          "description": "Promoting knowledge to a wider scope (Phase 5).",
+          "type": "string"
+        },
+        {
+          "const": "move_project",
           "description": "Moving a thread or resource to another project.",
           "type": "string"
         },
         {
-          "const": "policy_change",
+          "const": "change_policy",
           "description": "Changing a policy, a role, a limit or a key.",
-          "type": "string"
-        },
-        {
-          "const": "access",
-          "description": "Reaching a target: audited when it is denied.",
           "type": "string"
         },
         {
@@ -46,12 +76,12 @@
       "description": "The outcome of an audited action.",
       "oneOf": [
         {
-          "const": "allowed",
+          "const": "allow",
           "description": "The action was allowed (an approval granted, a change made).",
           "type": "string"
         },
         {
-          "const": "denied",
+          "const": "deny",
           "description": "The action was denied (an approval rejected, an access refused).",
           "type": "string"
         },
@@ -170,6 +200,24 @@
           "required": [
             "type",
             "resource_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A knowledge source (Phase 5).",
+          "properties": {
+            "source_id": {
+              "$ref": "#/$defs/SourceId",
+              "description": "The source."
+            },
+            "type": {
+              "const": "source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "source_id"
           ],
           "type": "object"
         },
@@ -298,6 +346,13 @@
       "pattern": "^[A-Za-z0-9_.:-]+$",
       "type": "string"
     },
+    "SourceId": {
+      "description": "Identifier of a source.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "type": "string"
+    },
     "TenantId": {
       "description": "Identifier of a tenant.",
       "maxLength": 128,
@@ -334,7 +389,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/AuditEvent.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "One audited action: who did what to which target, in which tenant, with what outcome.\n\n```\nuse krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};\nuse krusta_core::id::{RunId, TenantId, ToolCallId, UserId};\nuse krusta_core::principal::Principal;\n\n// Ana approved a tool call that needed approval.\nlet event = AuditEvent::new(\n    TenantId::try_from(\"acme\")?,\n    Principal::User { user_id: UserId::try_from(\"ana\")? },\n    AuditAction::ToolApproval,\n    AuditTarget::ToolCall { run_id: RunId::generate(), tool_call_id: ToolCallId::try_from(\"call_1\")? },\n    AuditDecision::Allowed,\n);\nlet json = serde_json::to_value(&event)?;\nassert_eq!(json[\"action\"], \"tool_approval\");\nassert_eq!(json[\"target\"][\"type\"], \"tool_call\");\nassert_eq!(json[\"decision\"], \"allowed\");\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "description": "One audited action: who did what to which target, in which tenant, with what outcome.\n\n```\nuse krusta_core::audit::{AuditAction, AuditDecision, AuditEvent, AuditTarget};\nuse krusta_core::id::{RunId, TenantId, ToolCallId, UserId};\nuse krusta_core::principal::Principal;\n\n// Ana approved a tool call that needed approval.\nlet event = AuditEvent::new(\n    TenantId::try_from(\"acme\")?,\n    Principal::User { user_id: UserId::try_from(\"ana\")? },\n    AuditAction::Approve,\n    AuditTarget::ToolCall {\n        run_id: RunId::generate(),\n        tool_call_id: ToolCallId::try_from(\"call_1\")?,\n    },\n    AuditDecision::Allow,\n);\nlet json = serde_json::to_value(&event)?;\nassert_eq!(json[\"action\"], \"approve\");\nassert_eq!(json[\"target\"][\"type\"], \"tool_call\");\nassert_eq!(json[\"decision\"], \"allow\");\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
   "properties": {
     "action": {
       "$ref": "#/$defs/AuditAction",
@@ -342,7 +397,7 @@
     },
     "at": {
       "$ref": "#/$defs/Timestamp",
-      "description": "When it happened."
+      "description": "When it happened, by the clock of whoever built the event. Sinks list events in\nthe order they were recorded, not by `at`."
     },
     "decision": {
       "$ref": "#/$defs/AuditDecision",

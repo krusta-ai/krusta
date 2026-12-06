@@ -24,7 +24,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
 | `TraceExporter` | sending spans | one batch per run, bounded time, no endless retries |
-| `AuditSink` | the audit log (RFC 0011) | `record` only appends (recording twice keeps both); `list(tenant, page)` returns only that tenant's events, oldest first in record order; a write-only sink answers `list` with `unsupported` |
+| `AuditSink` | the audit log (RFC 0011) | `record` only appends (recording twice keeps both) and refuses events with an `unknown` value (`invalid_input`); `list(tenant, page)` returns only that tenant's events, oldest first in record order, a foreign cursor is `invalid_input`; a write-only sink answers `list` with `unsupported` |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
 trait is normative.
@@ -70,8 +70,9 @@ checks what every exporter must accept: empty batches, every span kind and statu
 trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
 collector and checks the requests it received itself, and `krusta-server` runs it against
 its in-memory `MemoryTraces`.
-`krusta_testkit::audit` checks `AuditSink` (append only, tenants never cross, record order
-over pages) against `MemoryAuditSink`.
+`krusta_testkit::audit` checks `AuditSink` (append only, unknown values refused, tenants
+never cross on any page, record order over pages, broken cursors) against
+`MemoryAuditSink`; for a write-only sink it checks only that events are recorded.
 
 ### OTLP exporter (`krusta-otlp`)
 

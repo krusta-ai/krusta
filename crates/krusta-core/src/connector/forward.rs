@@ -277,7 +277,11 @@ macro_rules! forward {
             async fn record(&self, event: &AuditEvent) -> Result<()> {
                 (**self).record(event).await
             }
-            async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>> {
+            async fn list(
+                &self,
+                tenant: &TenantId,
+                page: &PageRequest,
+            ) -> Result<Page<AuditEvent>> {
                 (**self).list(tenant, page).await
             }
         }

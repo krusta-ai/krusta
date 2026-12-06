@@ -76,6 +76,34 @@ async fn memory_audit_sink_conforms() {
     krusta_testkit::audit::run_all(MemoryAuditSink::new).await;
 }
 
+/// A write-only sink (its `list` answers `unsupported`) passes the audit suite too.
+#[tokio::test]
+async fn a_write_only_audit_sink_conforms() {
+    use krusta_core::audit::AuditEvent;
+    use krusta_core::connector::AuditSink;
+    use krusta_core::id::TenantId;
+    use krusta_core::page::{Page, PageRequest};
+
+    #[derive(Debug, Default)]
+    struct WriteOnly(MemoryAuditSink);
+
+    #[krusta_core::async_trait]
+    impl AuditSink for WriteOnly {
+        async fn record(&self, event: &AuditEvent) -> krusta_core::Result<()> {
+            self.0.record(event).await
+        }
+        async fn list(
+            &self,
+            _: &TenantId,
+            _: &PageRequest,
+        ) -> krusta_core::Result<Page<AuditEvent>> {
+            Err(krusta_core::Error::unsupported("write-only"))
+        }
+    }
+
+    krusta_testkit::audit::run_all(WriteOnly::default).await;
+}
+
 #[tokio::test]
 async fn memory_queue_conforms() {
     krusta_testkit::queue::run_all(MemoryQueue::new, tokio::time::sleep).await;
