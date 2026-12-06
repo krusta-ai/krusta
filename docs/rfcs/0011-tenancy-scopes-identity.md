@@ -1,7 +1,7 @@
 # RFC 0011: Tenancy, scopes and identity
 
 - Status: Proposed
-- Phase: 1 (types and storage keys), 4 (leases, audit), 5 (knowledge scopes), 6 (roles)
+- Phase: 1 (types and storage keys), 4 (audit), 5 (knowledge scopes), 6 (authorization and roles)
 - Issues: #138
 
 ## Summary
@@ -18,20 +18,26 @@ in a test to a server with thousands of customers:
 - Memory and knowledge live in exactly one **knowledge scope** (thread, resource, source,
   project or tenant) and are only read through a list of scopes the server authorised.
 - Nothing of this is required for a simple app. Every value has an implicit default (the
-  tenant `default`, no project), so an agent built today compiles and behaves the same.
+  tenant `default`, no project), so an agent built with `Agent::builder` and run with
+  `GenerateOptions::default()` keeps the same code and behaviour. Code that reads
+  `RequestContext::user_id`, uses `Owner` or `Thread::new(resource_id)`, or implements a
+  storage trait changes (see [Breaking changes](#breaking-changes)); v1 is unpublished, so
+  this is allowed.
 
-The types are the contract that later PRs must match. Changes to the Accepted RFCs this
-touches (0003 storage traits, 0006 ownership) are made first, in their own PRs
-(AGENTS.md rule 1), before the code that depends on them.
+The types are the contract that later PRs must match. Of the RFCs this touches, 0006 and
+0007 are Accepted: they change first, in their own PRs (AGENTS.md rule 1). 0001 and 0003
+are Proposed: they are updated in the same PRs as the code that changes them (rule 36).
+Derives (`Debug`, `Clone`, `Serialize`, `Deserialize`, `JsonSchema`) are left out of the
+sketches below unless they matter; every wire type has them (rules 17 and 35).
 
 ## Motivation
 
 - **Isolation belongs in the key, not in a filter.** Today `RequestContext` carries
   `user_id` and `tenant_id` as optional strings, `Owner` records them on runs and threads,
-  and the `/v1` routes hide what the caller does not own. Ids are unique across the whole
-  process, and no storage trait method receives a tenant. A route, a background job or a
-  custom handler that forgets the ownership check sees everything. When the tenant is part
-  of every key, a backend cannot even express a query that crosses tenants.
+  and the `/v1` routes hide what the caller does not own. Ids are unique across the store,
+  and no storage trait method receives a tenant, so isolation depends on every code path
+  calling the ownership check. When the tenant is part of every key, a backend cannot even
+  express a query that crosses tenants.
 - **Every later phase needs scopes.** Phase 5 lists "Knowledge: scopes"; Phase 6 lists
   fine-grained authorization (#138); RFC 0010 asks who may approve and whether an
   organisation-wide budget ceiling exists. Defining the scopes once avoids each phase
@@ -81,9 +87,9 @@ the `tenant` knowledge scope.
 Rules:
 
 1. **Everything carries the tenant.** Every stored record has a `tenant_id`, and every
-   primary key is `(tenant_id, id)`. Ids are unique within a tenant; the same id in two
-   tenants names two unrelated records, and one tenant never learns that an id exists in
-   another.
+   primary key starts with it: `(tenant_id, id)`, or `(tenant_id, owner, id)` for
+   resources (rule 5). Ids are unique within a tenant; the same id in two tenants names
+   two unrelated records, and ids in one tenant are independent of ids in another.
 2. **Nothing changes tenant.** A thread may move to another project of the same tenant
    (an explicit, audited operation); it never moves to another tenant. Knowledge already
    promoted to the old project stays there; the thread's messages move with it.
@@ -96,7 +102,10 @@ Rules:
    decided by its owner and the `Authorizer`. The resource only says which long-term
    memory the conversation feeds. A resource is a stored record keyed by
    `(tenant_id, owner, resource_id)`, so two owners may use the same resource id without
-   seeing each other's memory.
+   seeing each other's memory. Wherever a resource id appears without an owner
+   (`ThreadFilter`, `KnowledgeScope::Resource`), it means the resource of the caller's
+   subject. The owner in the key is the subject's canonical string,
+   `PrincipalKey` (`user:<id>` or `service_account:<id>`), never an agent.
 6. **No sub-tenants and no sharing across tenants** in 0.1. Branches of a customer use
    projects. If cross-tenant sharing comes later, it is an explicit, audited operation,
    never an ordinary read.
@@ -117,13 +126,14 @@ define_id!(
     SourceId, "source", "src"
 );
 define_id!(
-    /// Identifies a user, as the application's authenticator names it.
-    UserId, "user", "usr"
-);
-define_id!(
     /// Identifies a service account (an API key's identity) in a tenant.
     ServiceAccountId, "service account", "svc"
 );
+
+/// A user, as the application's authenticator names it. Not a `define_id!` id: user ids
+/// come from identity providers (emails, `auth0|123`), so the rule is 1 to 256 characters
+/// with no control characters. Validated by `TryFrom<String>`.
+pub struct UserId(String);
 
 impl TenantId {
     /// The implicit tenant of local use and single-tenant servers: `default`.
@@ -153,7 +163,8 @@ impl Default for Scope { /* Scope::local() */ }
 ### Principals and callers (`krusta_core::principal`)
 
 ```rust
-/// Who acts. Open enum.
+/// Who acts. Open enum. `Unknown` never matches an owner and is never allowed.
+/// `on_behalf_of` nests at most 8 levels; deeper chains are `invalid_input`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -169,36 +180,58 @@ pub enum Principal {
 impl Principal {
     /// The user or service account at the end of the `on_behalf_of` chain.
     pub fn subject(&self) -> &Principal;
+    /// The canonical key of `subject()`, used in storage keys.
+    pub fn key(&self) -> PrincipalKey;
 }
 
-/// What the server knows about the caller. Built by the `Authenticator`, never from
-/// request fields. Replaces the free `user_id` / `tenant_id` strings of `RequestContext`.
-#[derive(Debug, Clone, PartialEq)]
+/// `user:<id>` or `service_account:<id>`: the subject of a principal as one string, for
+/// storage keys and indexes.
+pub struct PrincipalKey(String);
+
+/// What the server knows about the caller. Replaces the free `user_id` / `tenant_id`
+/// strings of `RequestContext`. Stored with queued runs, so a queued run keeps its caller.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Caller {
     /// `None` only when authentication is off.
     pub principal: Option<Principal>,
+    /// Default: `Scope::local()`.
     pub scope: Scope,
-    pub roles: Vec<Role>,
+    /// Roles in `scope.project_id`, or in the tenant when there is no project.
+    pub roles: Vec<ProjectRole>,
 }
 
-/// Built-in project roles (Phase 6). Open enum.
+/// Built-in roles (Phase 6). Open enum; `Unknown` grants nothing.
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum Role { Owner, Member, Approver, Viewer, #[serde(other)] Unknown }
+pub enum ProjectRole { Owner, Member, Approver, Viewer, #[serde(other)] Unknown }
 ```
 
 `RequestContext` keeps its `values` map for application data and gains `caller: Caller`;
-`user_id` and `tenant_id` are removed (v1 is unpublished). `Owner` is replaced by
-`Principal`: `Run.owner` and `Thread.owner` become `Option<Principal>`, and both records
-gain `tenant_id`. The tenant comes from the credential (a token claim, an API key), never
-from a body field or a client-chosen header.
+`user_id` and `tenant_id` are removed. The `Authenticator` trait keeps its signature and
+returns a `RequestContext` whose `caller` it filled. Filling the caller from the
+credential (a token claim, an API key) and never from a body field or a client-chosen
+header is a rule for authenticators, documented on the trait; the server builds `Caller`
+values only there.
+
+`Owner` is replaced by `Principal`: `Run.owner` and `Thread.owner` become
+`Option<Principal>`, and both records gain `tenant_id`. This changes their wire shape
+(`Owner` was an untagged object; `Principal` is a tagged union), which rule 20 allows only
+because v1 is unpublished. `owner` always records `principal.subject()`: a record that an
+agent creates belongs to the user or service account the agent acted for. The full
+`on_behalf_of` chain is kept in traces and audit events. Stored `Owner` values convert
+as: `{user_id}` becomes `User` (an id that fails `UserId` is a migration error the
+operator sees, never silently dropped); `{tenant_id}` alone becomes `owner: None` in that
+tenant; `{user_id, tenant_id}` becomes `User` in that tenant.
 
 ### Threads, subthreads and runs (`krusta_core::connector::store`, `krusta_core::run`)
 
 ```rust
+#[non_exhaustive]
 pub struct Thread {
     pub id: ThreadId,
-    pub tenant_id: TenantId,                     // new
+    #[serde(default = "TenantId::local")]
+    pub tenant_id: TenantId,                     // new; old records read as `default`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,           // new
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,11 +259,17 @@ pub struct ThreadParent {
 #[non_exhaustive]
 pub enum SubthreadKind { Subagent, WorkflowStep, Fork, #[serde(other)] Unknown }
 
+// The same four fields go on `RunRecord`.
 pub struct Run {
     /* existing fields */
+    #[serde(default = "TenantId::local")]
     pub tenant_id: TenantId,                     // new
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,           // new
-    pub parent_run_id: Option<RunId>,            // new: the run that started this one
+    /// The run that started this one (a subagent, a workflow step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<RunId>,            // new
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Principal>,                // was Option<Owner>
 }
 
@@ -262,17 +301,37 @@ pub trait ThreadStore: Send + Sync {
     async fn list_messages(&self, tenant: &TenantId, thread: &ThreadId, page: &PageRequest)
         -> Result<Page<Message>>;
     async fn put_resource(&self, resource: &Resource) -> Result<()>;
-    async fn get_resource(&self, tenant: &TenantId, owner: Option<&Principal>, id: &ResourceId)
+    async fn get_resource(&self, tenant: &TenantId, owner: Option<&PrincipalKey>, id: &ResourceId)
         -> Result<Option<Resource>>;
 }
 
 /// Filters for `list_threads`. All fields optional; none means every thread in scope.
 pub struct ThreadFilter {
+    /// With `owner`: that owner's resource (rule 5).
     pub resource_id: Option<ResourceId>,
-    pub owner: Option<Principal>,
+    pub owner: Option<PrincipalKey>,
+    /// The tree under this root, the root itself included.
     pub root_id: Option<ThreadId>,
 }
+
+#[async_trait]
+pub trait RunStore: Send + Sync {
+    async fn put_run(&self, run: &Run) -> Result<()>;               // key from the record
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>>;
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()>;
+    async fn latest_checkpoint(&self, tenant: &TenantId, run: &RunId)
+        -> Result<Option<Checkpoint>>;
+    async fn transition_run(&self, tenant: &TenantId, id: &RunId, from: RunStatus, to: &Run)
+        -> Result<bool>;
+    async fn put_queued_run(&self, tenant: &TenantId, id: &RunId, queued: &QueuedRun) -> Result<()>;
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>>;
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()>;
+}
 ```
+
+`VectorStore` and `BlobStore` take the tenant the same way (`upsert(tenant, index, ...)`,
+`query(tenant, index, ...)`). Jobs that start a stored run carry `(tenant_id, run_id)`, so
+`RunManager::start_stored` reads the run in the right tenant.
 
 Contract additions (checked by `krusta_testkit`):
 
@@ -284,17 +343,22 @@ Contract additions (checked by `krusta_testkit`):
 - Trace spans carry `krusta.tenant.id` (and `krusta.project.id` when set); trace reads
   filter by it before any other rule.
 
-The server code that handles requests does not call the traits directly. It gets a
-handle bound to the caller's tenant, so a route cannot name another tenant:
+The `/v1` routes do not call the traits directly. They get a handle bound to the
+caller's tenant, so a route cannot name another tenant:
 
 ```rust
-/// A store handle bound to one tenant. Built only from an authenticated `Caller`.
+/// A store handle bound to one tenant. `create_thread` and `put_run` through it fail with
+/// `invalid_input` when the record's `tenant_id` is not the handle's.
 pub struct Scoped<'a, S: ?Sized> { store: &'a S, tenant: TenantId }
 
 impl ServerState {
+    /// The store, bound to `caller.scope.tenant_id`. What custom routes should use.
     pub fn scoped(&self, caller: &Caller) -> Scoped<'_, dyn Store>;
 }
 ```
+
+`ServerState::store()` stays public for operators and migrations; its docs say that it is
+not bound to a tenant and point custom routes to `scoped`.
 
 SQL backends make `tenant_id` the first column of every primary key and index (which
 also allows partitioning by tenant later). The Postgres backend additionally enables
@@ -310,15 +374,24 @@ pub enum KnowledgeScope {
     Thread { thread_id: ThreadId },
     Resource { resource_id: ResourceId },
     /// A source at a revision (for a repository, a commit).
-    Source { source_id: SourceId, revision: Option<String> },
+    Source {
+        source_id: SourceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<Revision>,
+    },
     Project { project_id: ProjectId },
     Tenant,
     #[serde(other)]
     Unknown,
 }
 
-/// A list of scopes that the `Authorizer` approved for one caller. Its constructor is
-/// private to the authorizing module, so a search can only run on approved scopes.
+/// A source revision: a commit id or a version label, 1 to 255 characters, no control
+/// characters.
+pub struct Revision(String);
+
+/// A list of scopes that the `Authorizer` approved for one caller. Built only by the
+/// server, from what `Authorizer::knowledge_scopes` returned and in the caller's tenant;
+/// searches take `&AuthorizedScopes`, so they run only on approved scopes.
 pub struct AuthorizedScopes { tenant_id: TenantId, scopes: Vec<KnowledgeScope> }
 ```
 
@@ -344,22 +417,47 @@ pub struct AuthorizedScopes { tenant_id: TenantId, scopes: Vec<KnowledgeScope> }
 pub trait Authorizer: Send + Sync {
     /// Whether `caller` may do `action` on `target`. Called by the server before every
     /// operation, after the tenant was fixed by the key.
-    async fn check(&self, caller: &Caller, action: Action, target: &Target) -> Result<Decision>;
-    /// The knowledge scopes `caller` may read in this request.
+    async fn check(&self, caller: &Caller, action: Action, target: &Target)
+        -> Result<AccessDecision>;
+    /// The subset of `wanted` that `caller` may read in this request. The server wraps
+    /// it in `AuthorizedScopes`.
     async fn knowledge_scopes(&self, caller: &Caller, wanted: &[KnowledgeScope])
-        -> Result<AuthorizedScopes>;
+        -> Result<Vec<KnowledgeScope>>;
 }
 
+/// What a principal wants to do. Open enum.
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum Decision { Allow, Deny, #[serde(other)] Unknown }
+pub enum Action {
+    Read, Create, Update, Delete, Run, Resume, Cancel, Approve, Promote, MoveProject,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What it acts on.
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Target {
+    Thread { thread_id: ThreadId, owner: Option<Principal>, project_id: Option<ProjectId> },
+    Run { run_id: RunId, owner: Option<Principal>, project_id: Option<ProjectId> },
+    Resource { resource_id: ResourceId },
+    Project { project_id: ProjectId },
+    Source { source_id: SourceId },
+    #[serde(other)]
+    Unknown,
+}
+
+/// `Unknown` is treated as `Deny` (fail closed).
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
 ```
 
 - Two questions, two places: "is this record in the caller's tenant?" is answered by the
   key; "may this principal do this action on it?" by the `Authorizer`.
 - The default is `OwnerOnly`: exactly the current RFC 0006 rules (only the owner reads;
-  others get the same answer as for an unknown id). Apps that configure nothing see no
-  change.
+  others get the same answer as for an unknown id), comparing `principal.key()` with the
+  stored owner's. Apps that configure nothing see no change.
 - Phase 6 ships `ProjectRoles` with the built-in roles `owner`, `member`, `approver` and
   `viewer`, and apps may plug their own implementation.
 - An `Agent` principal is allowed only what both the agent's policy and its
@@ -369,10 +467,12 @@ pub enum Decision { Allow, Deny, #[serde(other)] Unknown }
 
 ### Budgets, limits, keys and audit
 
-- **Budgets form a tree.** A `Budget` (tokens, cost, time, concurrent runs) may be set on
-  the tenant, the project and the run. A run never exceeds its project's remaining budget,
-  which never exceeds the tenant's; a subthread gets a share of its parent's. This is the
-  organisation-wide ceiling RFC 0010 leaves open.
+- **Budgets form a tree.** RFC 0010's run `Budget` gets ceilings above it: `Limits`
+  (tokens and cost per period, concurrent runs, queue depth) on the tenant and on the
+  project. A run never exceeds its project's remaining limits, which never exceed the
+  tenant's; a subthread's run gets a share of its parent's budget. This is the
+  organisation-wide ceiling RFC 0010 leaves open. The exact `Limits` fields are defined
+  with the code (Phase 4).
 - **Limits per tenant.** Request rate, concurrent runs and queue depth are limited per
   tenant, and work is taken from queues fairly across tenants. A full queue answers
   `rate_limited` with a retry hint right away instead of accepting work it cannot start.
@@ -382,8 +482,24 @@ pub enum Decision { Allow, Deny, #[serde(other)] Unknown }
   account with roles.
 - **Idempotency.** Idempotency keys for creating runs are unique per tenant.
 - **Audit.** An append-only `AuditEvent { tenant_id, principal, action, target, decision,
-  at }` records approvals, promotions, project moves, policy changes and denied accesses,
-  through an `AuditSink` trait (Phase 4).
+  at }` records approvals, promotions, project moves, policy changes and denied accesses.
+  It is written through `AuditSink { async fn record(&self, event: &AuditEvent) -> Result<()> }`,
+  whose contract is append-only (no update, no delete). Phase 4 adds both.
+
+### Tenancy mode (`krusta-server`)
+
+```rust
+/// How a server treats tenants. Default: `Single`.
+#[non_exhaustive]
+pub enum TenancyMode {
+    /// Every caller is in `TenantId::local()`. A caller whose authenticator set another
+    /// tenant is rejected with `unauthorized`, so a misconfigured server fails loudly.
+    Single,
+    /// The authenticator sets the tenant. A caller with no tenant is `unauthorized`,
+    /// unless authentication is off.
+    Multi,
+}
+```
 
 ### Each layer
 
@@ -410,11 +526,15 @@ let out = agent.generate("How do I reset my password?", GenerateOptions::default
 A multi-tenant app changes only who names the tenant:
 
 ```rust
-let scope = Scope::tenant(TenantId::try_from("acme")?).with_project(project_id);
-let out = agent.generate("How do I reset my password?", GenerateOptions::in_scope(scope)).await?;
+let scope = Scope::tenant(TenantId::try_from("acme")?)
+    .with_project(ProjectId::try_from("billing")?);
+let out = agent
+    .generate("How do I reset my password?", GenerateOptions::default().with_scope(scope))
+    .await?;
 ```
 
-On a server, `TenancyMode::Multi` plus an authenticator that returns the tenant is all
+`with_scope` sets `context.caller.scope`; there is no second copy of the scope. On a
+server, `TenancyMode::Multi` plus an authenticator that returns the tenant is all
 there is. Agent, tool and workflow code is the same in both modes; tools read the scope
 from `ToolContext` only if they need it.
 
@@ -427,19 +547,29 @@ credential and not from the URL.
 The cost when unused is one short column in every row and in front of every index, always
 with the same value.
 
+### Breaking changes
+
+All in unpublished v1 code:
+
+- `RequestContext::user_id` and `tenant_id` are removed; read `context.caller`.
+- `Owner` is removed; `owner` fields hold `Principal`.
+- `Thread::new(resource_id)` becomes `Thread::new(scope)`, with `resource_id` optional.
+- Every storage trait method takes the tenant; every backend changes.
+- `Thread`, `Run` and `RunRecord` gain `tenant_id` (read as `default` when absent).
+
 ### Impact on other RFCs and order of work
 
 | RFC | Change | When |
 |---|---|---|
-| 0001 | New wire types; `Owner` becomes `Principal`; `tenant_id` on stored records | With the types PR |
-| 0003 (Accepted) | Storage traits take the tenant; `Cache`/`Queue` prefixes; isolation suite | Its own PR before the storage code |
+| 0001 (Proposed) | New wire types; `Owner` becomes `Principal`, a tagged union instead of an untagged object (a wire shape change, allowed because v1 is unpublished); `tenant_id` on stored records | In the types PR |
+| 0003 (Proposed) | Storage traits take the tenant; `Cache`/`Queue` prefixes; isolation suite | In the storage traits PR |
 | 0006 (Accepted) | Ownership: tenant in the key, ids unique per tenant, stored resources, traces filtered by tenant, `Caller` from the `Authenticator`, `TenancyMode` | Its own PR before the server code |
 | 0007 (Accepted) | `LaravelAuth` names the tenant relation | Additive, its own PR |
 | 0010 (Accepted) | Task in a project, repository as a `Source`, stages as subthreads, `approver` role together with the forge check, tenant budget ceiling | Its own PR when the factory code starts |
 
 Order of PRs, each small and with a test that fails without it:
 
-1. This RFC, then the RFC 0003 and RFC 0006 changes.
+1. This RFC, then the RFC 0006 change (Accepted, its own PR).
 2. Types in `krusta-core`: ids, `Scope`, `Principal`, `Caller`, `Resource`, docs and
    doctests, no logic.
 3. Storage traits with the tenant, the isolation suite in `krusta-testkit`, the in-memory
@@ -465,7 +595,7 @@ Order of PRs, each small and with a test that fails without it:
 - **Nested tenants.** Rejected for now: they complicate isolation, quotas and billing.
   Projects cover branches of one customer.
 - **Scope as free vector metadata.** Rejected: a metadata filter is easy to forget and
-  easy to forge from input. Tenant and scope are fixed columns and searches take
+  easy to set from input. Tenant and scope are fixed columns and searches take
   `AuthorizedScopes`.
 - **Tenant in the URL (`/v1/tenants/{id}/...`).** Rejected: it lets a client choose the
   tenant and doubles every route. The credential decides; administration routes for
