@@ -105,6 +105,9 @@ export function recordEvent(t: Timeline, event: StreamEvent, now: number): Timel
       return { ...next, tools, steps: allDone ? [...t.steps, { start: now, last: undefined }] : t.steps };
     }
     case "suspended":
+    case "step_started":
+    case "step_retracted":
+    case "agent_version_changed":
     case "unknown":
       return { ...next, last_part: "other" };
     case "run_finished":

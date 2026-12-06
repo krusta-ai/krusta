@@ -151,6 +151,104 @@ pub enum RunPause {
     Unknown,
 }
 
+/// What defines an agent's behaviour, as one hash: `sha256:<hex>` of the canonical JSON
+/// (as [`ArgumentsHash`](crate::journal::ArgumentsHash)) of a description of the agent.
+///
+/// The engine builds the description from the agent's instructions (the static text, or a
+/// marker for instructions built per run), model id and settings, tool specs and policy
+/// names, plus the app's build id when the app sets one. A run records the version that
+/// started it, so a worker can tell when it resumes a run started by another version
+/// (RFC 0012, [`ResumeVersion`]). Parsing checks the format only.
+///
+/// ```
+/// use krusta_core::run::AgentVersion;
+/// use serde_json::json;
+///
+/// let v1 = AgentVersion::of(&json!({"instructions": "Be brief.", "model": "m1"}));
+/// let v2 = AgentVersion::of(&json!({"instructions": "Be brief.", "model": "m2"}));
+/// assert_ne!(v1, v2);
+/// assert_eq!(AgentVersion::try_from(v1.as_str())?, v1);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AgentVersion(String);
+
+impl AgentVersion {
+    /// The version of the agent that `description` describes.
+    #[must_use]
+    pub fn of(description: &serde_json::Value) -> Self {
+        Self(crate::journal::canonical_sha256(description))
+    }
+
+    /// The version as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AgentVersion {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self> {
+        if crate::journal::is_sha256_hash(&value) {
+            Ok(Self(value))
+        } else {
+            Err(Error::invalid_input(
+                "an agent version must be `sha256:` followed by 64 lowercase hex digits",
+            ))
+        }
+    }
+}
+
+impl TryFrom<&str> for AgentVersion {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl From<AgentVersion> for String {
+    fn from(version: AgentVersion) -> String {
+        version.0
+    }
+}
+
+impl fmt::Display for AgentVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl JsonSchema for AgentVersion {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AgentVersion".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Hash of what defines an agent's behaviour (instructions, model, tools, policies)."
+        })
+    }
+}
+
+/// What a worker does with a run that another agent version started. A setting of the
+/// agent, not a wire type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ResumeVersion {
+    /// Continue with this worker's version and emit
+    /// [`RunEvent::AgentVersionChanged`](crate::event::RunEvent::AgentVersionChanged).
+    /// Recorded effects are never repeated; the next model call uses the new
+    /// instructions, model and tools.
+    #[default]
+    Latest,
+    /// Leave the run for a worker with the same version, for apps that run two versions
+    /// side by side during a deploy.
+    Pinned,
+}
+
 /// Token usage, summed over every model call of a run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
@@ -409,6 +507,17 @@ mod tests {
         let newer: RunPause =
             serde_json::from_value(serde_json::json!({"type": "maintenance"})).unwrap();
         assert_eq!(newer, RunPause::Unknown);
+    }
+
+    #[test]
+    fn agent_version_ignores_key_order_and_checks_its_format() {
+        let a = AgentVersion::of(&serde_json::json!({"model": "m", "tools": ["a", "b"]}));
+        let b = AgentVersion::of(&serde_json::json!({"tools": ["a", "b"], "model": "m"}));
+        assert_eq!(a, b);
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(serde_json::from_value::<AgentVersion>(json).unwrap(), a);
+        assert!(serde_json::from_value::<AgentVersion>(serde_json::json!("v1")).is_err());
+        assert_eq!(ResumeVersion::default(), ResumeVersion::Latest);
     }
 
     const ALL: [RunStatus; 6] = [

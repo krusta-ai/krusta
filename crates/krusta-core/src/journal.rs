@@ -294,12 +294,7 @@ impl ArgumentsHash {
     /// The hash of `arguments`.
     #[must_use]
     pub fn of(arguments: &Value) -> Self {
-        let mut canonical = String::new();
-        write_canonical(arguments, &mut canonical);
-        Self(format!(
-            "{SHA256_PREFIX}{}",
-            sha256_hex(canonical.as_bytes())
-        ))
+        Self(canonical_sha256(arguments))
     }
 
     /// The hash as a string slice.
@@ -311,10 +306,7 @@ impl ArgumentsHash {
 impl TryFrom<String> for ArgumentsHash {
     type Error = Error;
     fn try_from(value: String) -> Result<Self> {
-        let valid = value.strip_prefix(SHA256_PREFIX).is_some_and(|hex| {
-            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
-        if valid {
+        if is_sha256_hash(&value) {
             Ok(Self(value))
         } else {
             Err(Error::invalid_input(
@@ -348,6 +340,20 @@ impl JsonSchema for ArgumentsHash {
             "description": "SHA-256 of the canonical JSON (RFC 8785, with 64-bit integers written exactly) of a tool call's arguments."
         })
     }
+}
+
+/// `sha256:` and the lowercase hex SHA-256 of `value` in canonical JSON.
+pub(crate) fn canonical_sha256(value: &Value) -> String {
+    let mut canonical = String::new();
+    write_canonical(value, &mut canonical);
+    format!("{SHA256_PREFIX}{}", sha256_hex(canonical.as_bytes()))
+}
+
+/// Whether `value` is `sha256:` followed by 64 lowercase hex digits.
+pub(crate) fn is_sha256_hash(value: &str) -> bool {
+    value.strip_prefix(SHA256_PREFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Lowercase hex of the SHA-256 of `bytes`.
