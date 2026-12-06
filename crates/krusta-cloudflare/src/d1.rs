@@ -1,12 +1,12 @@
-//! [`D1Store`]: threads, messages, runs and checkpoints in a Cloudflare D1 database, over
-//! the D1 REST API.
+//! [`D1Store`]: threads, messages, runs, checkpoints and queued-run records in a
+//! Cloudflare D1 database, over the D1 REST API.
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
-use krusta_core::run::Run;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::{Error, ErrorCode, Result};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -15,7 +15,8 @@ use serde_json::{Map, Value};
 
 use crate::client::{ApiFailure, CloudflareClient};
 
-/// Statements run by [`D1Store::migrate`]. Every one is idempotent.
+/// Statements run by [`D1Store::migrate`], in order. Every one is idempotent; new ones are
+/// appended, released ones never change.
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS krusta_threads (
         id TEXT PRIMARY KEY,
@@ -41,6 +42,10 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL,
         PRIMARY KEY (run_id, seq)
     )",
+    "CREATE TABLE IF NOT EXISTS krusta_queued_runs (
+        run_id TEXT PRIMARY KEY,
+        body TEXT NOT NULL
+    )",
 ];
 
 /// Appends all messages in one statement, so the append is atomic on its own (see the
@@ -61,6 +66,12 @@ const PUT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints (run_id, seq, body)
     WHERE (SELECT COALESCE(MAX(seq), -1) + 1 FROM krusta_checkpoints WHERE run_id = ?1)
           = CAST(?2 AS INTEGER)
     ON CONFLICT DO NOTHING";
+
+/// Replaces run `?1` with body `?3` only if the status stored in its body is `?2`. One
+/// statement, so the comparison and the write are atomic; zero rows changed means the
+/// run is missing or has another status.
+const TRANSITION_RUN: &str = "UPDATE krusta_runs SET body = ?3
+    WHERE id = ?1 AND json_extract(body, '$.status') = ?2";
 
 /// A [`Store`](krusta_core::connector::Store) in a Cloudflare D1 database, for apps
 /// running outside Workers (servers, CLIs, sandboxes).
@@ -84,6 +95,13 @@ const PUT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints (run_id, seq, body)
 /// - **Deletes**: messages reference their thread with `ON DELETE CASCADE` (D1 enforces
 ///   foreign keys by default), and the same request also deletes the messages explicitly,
 ///   so a database with foreign keys disabled is cleaned up too.
+/// - **Conditional run writes**: `transition_run` is a single
+///   `UPDATE ... WHERE id = ? AND json_extract(body, '$.status') = ?`, atomic like any
+///   single `SQLite` statement; the `changes` count in the response's `meta` says whether
+///   it wrote. A run row whose body is not JSON fails the statement (`backend`).
+/// - **Queued runs**: records live in their own `krusta_queued_runs` table (body = the
+///   record as JSON), with no foreign key to the run, like checkpoints: deleting one never
+///   touches the run, and nothing but `delete_queued_run` removes one.
 ///
 /// Parameters are always sent as strings, as the REST API documents them; the SQL casts
 /// them to integers where needed.
@@ -481,6 +499,51 @@ impl RunStore for D1Store {
             )
             .await?;
         Ok(checkpoints.into_iter().next())
+    }
+
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        if to.id != *id {
+            return Err(Error::invalid_input(format!(
+                "transition_run: run `{}` given for id `{id}`",
+                to.id
+            )));
+        }
+        let result = self
+            .query(
+                TRANSITION_RUN,
+                vec![id.to_string(), from.as_str().to_owned(), to_json(to)?],
+            )
+            .await?;
+        Ok(result.meta.changes > 0)
+    }
+
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        self.query(
+            "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, ?2)
+             ON CONFLICT (run_id) DO UPDATE SET body = excluded.body",
+            vec![id.to_string(), to_json(queued)?],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        let records = self
+            .bodies(
+                "SELECT body FROM krusta_queued_runs WHERE run_id = ?1",
+                vec![id.to_string()],
+            )
+            .await?;
+        Ok(records.into_iter().next())
+    }
+
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        self.query(
+            "DELETE FROM krusta_queued_runs WHERE run_id = ?1",
+            vec![id.to_string()],
+        )
+        .await
+        .map(drop)
     }
 }
 

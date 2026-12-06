@@ -17,9 +17,10 @@ use axum::{Json, Router};
 use krusta_cloudflare::{CloudflareClient, D1Store};
 use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{ResourceId, RunId};
+use krusta_core::id::{AgentId, ResourceId, RunId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
@@ -239,6 +240,51 @@ async fn racing_checkpoint_writers_get_one_conflict() {
     );
     let err = store.put_checkpoint(&checkpoint(5)).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict, "gaps are conflicts");
+}
+
+/// The conformance checks of the optional `RunStore` methods pass silently on
+/// `unsupported`; this proves they run against D1.
+#[tokio::test]
+async fn queued_runs_and_conditional_writes_are_supported() {
+    let (fake, addr) = start_fake().await;
+    let store = fresh_store(&fake, addr, "queued").await;
+    assert_eq!(
+        store.get_queued_run(&RunId::generate()).await.unwrap(),
+        None
+    );
+    store.delete_queued_run(&RunId::generate()).await.unwrap();
+
+    let pending = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&pending).await.unwrap();
+    let mut running = pending.clone();
+    running.transition(RunStatus::Running).unwrap();
+    let mut cancelled = pending.clone();
+    cancelled.transition(RunStatus::Cancelled).unwrap();
+    // Two writers race from `pending`: exactly one wins.
+    let (a, b) = tokio::join!(
+        store.transition_run(&pending.id, RunStatus::Pending, &running),
+        store.transition_run(&pending.id, RunStatus::Pending, &cancelled),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a != b, "exactly one transition wins: {a} {b}");
+    let winner = if a { running } else { cancelled };
+    assert_eq!(store.get_run(&pending.id).await.unwrap(), Some(winner));
+}
+
+#[tokio::test]
+async fn corrupt_queued_runs_are_backend_errors() {
+    let (fake, addr) = start_fake().await;
+    let store = fresh_store(&fake, addr, "corrupt").await;
+    let id = RunId::generate();
+    fake.databases.lock().unwrap()["corrupt"]
+        .execute(
+            "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, 'not json')",
+            [id.to_string()],
+        )
+        .unwrap();
+    let err = store.get_queued_run(&id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some(), "{err:?}");
 }
 
 #[tokio::test]
