@@ -7,6 +7,7 @@ export type RunStatus = "pending" | "running" | "suspended" | "completed" | "fai
 type ErrorCode =
   | "invalid_input"
   | "not_found"
+  | "route_not_found"
   | "conflict"
   | "unauthorized"
   | "timeout"

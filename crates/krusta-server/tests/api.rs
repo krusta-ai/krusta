@@ -848,7 +848,7 @@ async fn input_is_validated() {
     }
     let res = send(&router, request(Method::GET, "/v1/nope", None)).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert_eq!(json_body(res).await["error"]["code"], "not_found");
+    assert_eq!(json_body(res).await["error"]["code"], "route_not_found");
 }
 
 #[tokio::test]

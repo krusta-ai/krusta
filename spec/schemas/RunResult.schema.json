@@ -169,6 +169,11 @@
           "type": "string"
         },
         {
+          "const": "route_not_found",
+          "description": "The request path matches no route of the HTTP API. Unlike `not_found`, it says nothing\nabout whether a resource exists: the URL is wrong. Only sent by the HTTP API.",
+          "type": "string"
+        },
+        {
           "const": "conflict",
           "description": "The operation conflicts with the current state (for example an invalid run transition).",
           "type": "string"
