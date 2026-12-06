@@ -474,9 +474,10 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 
 ```rust
 impl RunManager {
-    /// Validates `request` like `start` (owner checks included), resolves or creates the
-    /// thread with `caller` as its owner, stores the queued-run record and then a `pending`
-    /// run owned by `caller`, and returns the run id. Nothing runs yet.
+    /// Validates `request` like `start`, stores the queued-run record, resolves or creates
+    /// the thread with `caller` as its owner (owner checks included), stores a `pending`
+    /// run owned by `caller`, and returns the run id. Nothing runs yet. If a step after the
+    /// record fails, the record is deleted.
     pub async fn store_pending(
         &self,
         agent: &Arc<dyn AgentRunner>,
@@ -503,7 +504,8 @@ impl RunManager {
 pub struct StoredRunGuard { /* run id, manager, abort handle */ }
 
 impl StoredRunGuard {
-    /// Waits for the segment to end and returns the run and its new messages.
+    /// Waits for the segment to end and the run to be stored, and returns the run and its
+    /// new messages; fails with the store's error when the run could not be stored.
     pub async fn wait(self) -> Result<RunResult>;
 }
 ```
