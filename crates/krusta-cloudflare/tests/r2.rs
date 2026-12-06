@@ -21,6 +21,7 @@ use krusta_cloudflare::{MAX_RESPONSE_BYTES, R2BlobStore, R2Credentials};
 use krusta_core::ErrorCode;
 use krusta_core::connector::BlobStore;
 use krusta_core::id::TenantId;
+use krusta_core::message::BlobKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn var(name: &str) -> Option<String> {
@@ -61,7 +62,7 @@ async fn r2_blob_store_conforms() {
 async fn keys_with_special_characters_round_trip() {
     let Some(store) = store().await else { return };
     let root = krusta_testkit::blob::folder("special");
-    let key = format!("{root}a b/ü+%&=?#~.txt");
+    let key = BlobKey::try_from(format!("{root}a b/ü+%&=?#~.txt")).unwrap();
     store
         .put(&TenantId::local(), &key, b"x".to_vec(), Some("text/plain"))
         .await
@@ -105,7 +106,10 @@ async fn wrong_credentials_are_unauthorized() {
             region.clone(),
         )
         .unwrap();
-        let err = store.get(&TenantId::local(), "anything").await.unwrap_err();
+        let err = store
+            .get(&TenantId::local(), &BlobKey::try_from("anything").unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unauthorized, "{case}: {err}");
     }
 }
@@ -128,7 +132,7 @@ async fn stalled_requests_fail_with_timeout() {
         .unwrap();
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        store.get(&TenantId::local(), "k"),
+        store.get(&TenantId::local(), &BlobKey::try_from("k").unwrap()),
     )
     .await
     .expect("the store's own timeout fires first")
@@ -206,7 +210,10 @@ async fn oversized_listings_fail_with_backend() {
 async fn huge_error_bodies_keep_the_status_error() {
     let head = String::from("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n");
     let store = offline_store(&answering_server(head, 40).await);
-    let err = store.get(&TenantId::local(), "k").await.unwrap_err();
+    let err = store
+        .get(&TenantId::local(), &BlobKey::try_from("k").unwrap())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unauthorized, "{err}");
 }
 
@@ -218,13 +225,22 @@ async fn another_tenant_fails_closed_without_a_request() {
     let store = R2BlobStore::with_endpoint("http://127.0.0.1:1", credentials, "b", "auto").unwrap();
     let acme = TenantId::try_from("acme").unwrap();
     let put = store
-        .put(&acme, "k", b"x".to_vec(), None)
+        .put(&acme, &BlobKey::try_from("k").unwrap(), b"x".to_vec(), None)
         .await
         .unwrap_err();
     assert_eq!(put.code(), ErrorCode::Unsupported);
-    let deleted = store.delete(&acme, "k").await.unwrap_err();
+    let deleted = store
+        .delete(&acme, &BlobKey::try_from("k").unwrap())
+        .await
+        .unwrap_err();
     assert_eq!(deleted.code(), ErrorCode::Unsupported);
-    assert_eq!(store.get(&acme, "k").await.unwrap(), None);
+    assert_eq!(
+        store
+            .get(&acme, &BlobKey::try_from("k").unwrap())
+            .await
+            .unwrap(),
+        None
+    );
     let page = store
         .list(&acme, "", &krusta_core::page::PageRequest::first(10))
         .await

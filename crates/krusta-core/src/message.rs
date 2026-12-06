@@ -147,6 +147,19 @@ impl TryFrom<&str> for BlobKey {
     }
 }
 
+impl std::str::FromStr for BlobKey {
+    type Err = crate::error::Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
+impl AsRef<str> for BlobKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<BlobKey> for String {
     fn from(key: BlobKey) -> String {
         key.0
