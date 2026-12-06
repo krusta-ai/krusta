@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Phase: 1
-- Issues: #14, #15, #16, #17, #18, #19
+- Issues: #14, #15, #16, #17, #18, #19, #547, #552
 
 ## Summary
 
@@ -87,7 +87,17 @@ impl AgentBuilder {
     pub fn memory(self, memory: krusta_memory::Memory) -> Self;           // default none
     pub fn traces(self, exporter: Arc<dyn TraceExporter>) -> Self;        // default none
     pub fn settings(self, settings: ModelSettings) -> Self;
-    /// invalid_input: invalid id, no model, two tools with one name. (Zero limits
+    // Run execution (RFC 0012), added with the engine in Phase 4; see "Run execution":
+    /// Appended to the `ToolPolicy` chain.
+    pub fn tool_policy(self, policy: Arc<dyn ToolPolicy>) -> Self;
+    /// The effect of a tool the agent does not own (MCP tools).
+    pub fn tool_effect(self, name: impl TryInto<ToolName, Error: Into<Error>>,
+        effect: ToolEffect) -> Self;
+    pub fn max_invalid_tool_calls(self, max: NonZeroU32) -> Self;         // default 3
+    pub fn approval_wait(self, policy: WaitPolicy) -> Self;               // default 24 h, decline
+    pub fn resume_version(self, version: ResumeVersion) -> Self;          // Latest
+    /// invalid_input: invalid id, no model, two tools with one name, a `require_approval`
+    /// or `tool_effect` name that is invalid or names no tool. (Zero limits
     /// cannot be expressed: the types are `NonZero*`.)
     pub fn build(self) -> Result<Agent>;
 }
@@ -299,8 +309,12 @@ enum CallDecision {
 fn check_call(&self, call: &Call) -> CallDecision;
 ```
 
-Dark Factory policies (RFC 0010, `ToolRisk`, protected actions) will add `Deny`, which is
-fed back like `Reject`, changing only this method and the code that acts on its result.
+RFC 0012 runs this method inside the tool call pipeline (parse, validate, the
+`ToolPolicy` chain, approval, before hooks, journal and run, after hooks; see "Run
+execution" below), right after the policy chain, whose decision becomes its input instead
+of `requires_approval` alone; unknown tools are then rejected earlier, at the parse
+step. A `Deny` is fed back like `Reject`, with code
+`policy_denied` (RFC 0010). `CallDecision` stays private.
 
 #### Tool approval (#19)
 
@@ -314,7 +328,12 @@ on the wire (`GET /v1/agents`), so clients can show which tools ask for approval
 // krusta_core::tool (wire types)
 pub const TOOL_APPROVAL_REASON: &str = "tool_approval";
 pub struct ToolApprovalRequest { pub calls: Vec<PendingToolCall> }
-pub struct PendingToolCall { pub call_id: ToolCallId, pub name: ToolName, pub arguments: Value }
+pub struct PendingToolCall {
+    pub call_id: ToolCallId,
+    pub name: ToolName,
+    pub arguments: Value,
+    pub reason: Option<String>,         // from the policy's Ask (RFC 0012)
+}
 pub struct ToolApprovalResponse {
     pub approved: bool,                 // for every call not listed in `calls`
     pub reason: Option<String>,         // shown to the model when declined
@@ -325,6 +344,7 @@ pub struct ToolCallApproval {
     pub approved: bool,
     pub reason: Option<String>,
     pub output: Option<Value>,          // result provided by the client (#516)
+    pub arguments: Option<Value>,       // run with these arguments instead (RFC 0012)
 }
 
 // krusta_agent
@@ -361,18 +381,68 @@ impl AgentBuilder {
    the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
-   names one twice, or declines a call and gives it an `output`, is `invalid_input`. Both leave the run suspended.
+   names one twice, or declines a call and gives it an `output`, is `invalid_input`. So is
+   an entry with `arguments` that also has an `output` or declines the call. Both leave the
+   run suspended. Edited `arguments` are accepted here and then go through the pipeline's
+   validation and policy chain like the model's: a schema failure is an `invalid_input`
+   result the model sees, a `Deny` is a `policy_denied` result, and a policy that rewrites
+   them sends the call back for approval, so a person approves what actually runs (RFC
+   0012, "Approval with edited arguments"). Until the engine of Phase 4, an entry with
+   `arguments` is `unsupported` (never ignored) and leaves the run suspended.
 5. **Storage.** Suspended runs live in memory in the agent (shared by its clones), at most
    `max_suspended_runs` (a run that would suspend beyond it fails with `rate_limited`) for at
-   most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). They do
-   not survive a restart; durable suspension belongs with durable workflows. A run id the
+   most `suspended_run_ttl` (expired runs are dropped lazily and answer `not_found`). Without
+   a durable `RunStore` they do not survive a restart (see below). A run id the
    agent already keeps suspended is `conflict` (never replaced). `Agent::discard_suspended`
    drops one; the server's cancel does not call it yet (it needs a runner hook, a follow-up),
    so a cancelled run's state stays until its TTL. Resuming takes the run out first:
    dropping the resume future or stream cancels the run for good.
+   In Phase 4 this storage is replaced by RFC 0012's durable waits: a suspended run is its
+   checkpoint and journal in `RunStore`, resumes on any worker, and holds no slot of
+   `max_suspended_runs`. An approval that is not answered in time is then declined (the
+   model sees the reason) as set by `approval_wait` (default 24 hours, `decline`), instead
+   of the run answering `not_found` after `suspended_run_ttl`. `max_suspended_runs` and
+   `suspended_run_ttl` keep their meaning for an agent without a `RunStore`.
 6. `generate_as` cannot suspend yet: a call that needs approval fails it with `unsupported`.
 7. The resume's `RequestContext` is not used: the run keeps the instructions it resolved when
    it started. Ownership of a run is checked by the server (RFC 0006), not by the agent.
+
+### Run execution (RFC 0012)
+
+RFC 0012 defines what the tool loop guarantees when a run stops in the middle (a crash, a
+deploy, a lost lease) and resumes. The types land in `krusta-core` in Phase 1; the engine
+in this crate uses them in Phase 4. What changes here:
+
+- **Tool effects.** `ToolSpec` becomes `#[non_exhaustive]` with a constructor (a
+  breaking change to a type `Agent::tools` returns), then gains `effect`.
+  `ToolSpec::effect` (`ToolEffect`: `read_only`, `idempotent`, `non_idempotent`, the
+  default) says whether a call may run again with the same arguments.
+  `TypedTool::EFFECT` and `#[tool]` set it for a tool; `AgentBuilder::tool_effect` sets
+  it for tools the agent does not own (MCP tools are `non_idempotent` unless the app
+  trusts the server's hints). `build` fails with `invalid_input` for a name that is
+  invalid or names no tool.
+- **Effect key.** `ToolContext::effect_key` (`EffectKey`) is the same on every attempt of
+  one call and different for every other call. An `idempotent` tool passes it to an API
+  that deduplicates. The field arrives with the journal.
+- **Journal.** Every model call and tool call is a journal step: a call that finished is
+  never run again on resume; its stored outcome is used. A `non_idempotent` call that was
+  started but not finished is not run again: the run pauses, with no timeout, until a
+  person with the permission to approve tool calls says whether it happened.
+- **Pipeline.** Every tool call is parsed, validated, checked by the `ToolPolicy` chain,
+  approved when a policy asks, passed through before hooks, journaled and run, then passed
+  through after hooks. Arguments that are not valid JSON, or that fail the input schema,
+  give the model an `invalid_input` result instead of failing the run; more than
+  `max_invalid_tool_calls` of them (default 3 per run) fail the run with `model`. The
+  default chain reproduces today's behaviour: `requires_approval` asks, everything else
+  is allowed. `tool_policy` appends a policy to the chain.
+- **Agent version.** A run records the `AgentVersion` that started it; `resume_version`
+  decides whether a worker with another version continues it (`Latest`, the default,
+  emitting `RunEvent::AgentVersionChanged`) or leaves it (`Pinned`).
+
+Until Phase 4 the loop behaves as described in the rest of this RFC. Effects are declared
+from Phase 1 and acted on from Phase 4. The builder methods above do not exist yet, and an
+approval with edited `arguments` is `unsupported`: no setting or field is ever accepted
+and ignored.
 
 ### Memory
 
@@ -847,10 +917,10 @@ Rules of `http_fetch`:
   id for a ratio decision to carry over.
 - **Export of cancelled runs without Tokio**: spans of a run dropped outside a Tokio
   runtime are lost; a blocking fallback would stall the dropping thread.
-- **Tool approval, follow-ups**: approvals that survive a restart (a store for suspended
-  runs, listing them per agent and thread), conditional approval from the call's arguments
-  and `RequestContext`, suspension from inside a tool with typed resume data, a
-  `tool_call_resumed` event, `generate_as` suspension, and approvals of subagent tools.
+- **Tool approval, follow-ups**: listing suspended runs per agent and thread (approvals
+  that survive a restart, and conditional approval through a `ToolPolicy`, are RFC
+  0012), suspension from inside a tool with typed resume data, a `tool_call_resumed`
+  event, `generate_as` suspension, and approvals of subagent tools.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
   drainable from a detached task, which it is.
 - **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the
