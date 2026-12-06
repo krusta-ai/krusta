@@ -870,6 +870,24 @@ async fn input_is_validated() {
 }
 
 #[tokio::test]
+async fn a_method_a_path_lacks_answers_the_error_envelope() {
+    let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
+    for (method, uri, allow) in [
+        (Method::PUT, "/v1/agents", "GET,HEAD"),
+        (Method::POST, "/v1/health", "GET,HEAD"),
+    ] {
+        let res = send(&router, request(method.clone(), uri, None)).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(res.headers()[header::ALLOW], allow, "{method} {uri}");
+        assert_eq!(
+            json_body(res).await["error"]["code"],
+            "route_not_found",
+            "{method} {uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_input_is_not_answered_as_rate_limited() {
     let (agent, _tx) = FakeAgent::channel("support");
     let router = server_with(
@@ -1602,12 +1620,84 @@ fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::
     }
 }
 
+/// Issue #539: trace reads filter by the span's tenant before any other rule. A trace that
+/// names the caller's own run is still hidden when it was recorded in another tenant (or
+/// in `default`, for a span without `krusta.tenant.id`).
+#[tokio::test]
+async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
+    use krusta_core::connector::TraceExporter;
+    use krusta_core::trace::attr::KRUSTA_TENANT_ID;
+
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let router = Server::builder()
+        .auth(Arc::new(TenantAuth))
+        .tenancy(krusta_server::TenancyMode::Multi)
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .traces(traces.clone())
+        .build()
+        .unwrap()
+        .router();
+    let res = send(
+        &router,
+        as_tenant(
+            "acme",
+            Method::POST,
+            "/v1/agents/hello/runs",
+            Some(run_body("Oi")),
+        ),
+    )
+    .await;
+    let run: RunResult = serde_json::from_value(json_body(res).await).unwrap();
+    let run = run.run.id;
+
+    let in_acme = "a".repeat(32);
+    let in_globex = "b".repeat(32);
+    let untagged = "c".repeat(32);
+    let mixed = "d".repeat(32);
+    let mut spans = Vec::new();
+    for (trace, span, tenant) in [
+        (&in_acme, 1, Some("acme")),
+        (&in_globex, 2, Some("globex")),
+        (&untagged, 3, None),
+        (&mixed, 4, Some("acme")),
+        (&mixed, 5, Some("globex")),
+    ] {
+        let mut record = run_span(trace, span, Some(&run));
+        if let Some(tenant) = tenant {
+            record
+                .attributes
+                .insert(KRUSTA_TENANT_ID.into(), tenant.into());
+        }
+        spans.push(record);
+    }
+    traces.export(&spans).await.unwrap();
+
+    let res = send(&router, as_tenant("acme", Method::GET, "/v1/traces", None)).await;
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    let ids: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|t| t["trace_id"].as_str())
+        .collect();
+    assert_eq!(ids, [in_acme.as_str()]);
+    for (trace, status) in [
+        (&in_acme, StatusCode::OK),
+        (&in_globex, StatusCode::NOT_FOUND),
+        (&untagged, StatusCode::NOT_FOUND),
+        (&mixed, StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("/v1/traces/{trace}");
+        let res = send(&router, as_tenant("acme", Method::GET, &uri, None)).await;
+        assert_eq!(res.status(), status, "{trace}");
+    }
+}
+
 /// Issue #290: a trace is visible only to the owner of every run it names.
 #[tokio::test]
 async fn traces_are_visible_to_the_owner_of_their_runs() {
     use krusta_core::connector::TraceExporter;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
     let auth = SimpleAuth::new()
         .token(TOKEN, "tester")
         .unwrap()

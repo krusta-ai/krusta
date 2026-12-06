@@ -381,7 +381,7 @@ export interface components {
             /** @description Tools the agent can call. */
             tools: components["schemas"]["ToolSpec"][];
         };
-        /** @description Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment. */
+        /** @description Key of a blob, relative to its tenant: 1 to 1,024 UTF-8 bytes (`maxLength` counts characters, so a key with multi-byte characters can pass it and still be rejected), no control character, no backslash, no leading `/`, no `.` or `..` segment. */
         BlobKey: string;
         /**
          * @description A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal
