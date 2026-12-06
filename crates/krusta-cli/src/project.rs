@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use krusta_core::app::{AppConfig, CONFIG_FILE};
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use serde::Deserialize;
 
 /// A Krusta project on disk.
@@ -105,14 +105,16 @@ struct Package {
     targets: Vec<Target>,
 }
 
+/// A Cargo build target, as `cargo metadata` and `cargo build --message-format=json` report it.
 #[derive(Deserialize)]
-struct Target {
+pub(crate) struct Target {
     name: String,
     kind: Vec<String>,
 }
 
 impl Target {
-    fn is_bin(&self, name: &str) -> bool {
+    /// Whether this is the binary called `name`.
+    pub(crate) fn is_bin(&self, name: &str) -> bool {
         self.name == name && self.kind.iter().any(|kind| kind == "bin")
     }
 }
@@ -136,7 +138,13 @@ fn cargo_metadata(root: &Path) -> Result<Metadata> {
             root.display()
         )));
     }
-    serde_json::from_slice(&output.stdout).map_err(Error::backend)
+    serde_json::from_slice(&output.stdout).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("cannot parse the output of `cargo metadata`: {err}"),
+        )
+        .with_source(err)
+    })
 }
 
 /// The Cargo program: `$CARGO` when set (as under `cargo run`), else `cargo`.

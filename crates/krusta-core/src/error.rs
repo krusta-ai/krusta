@@ -299,6 +299,33 @@ impl From<std::env::VarError> for Error {
     }
 }
 
+/// A conversion that cannot fail never produces an [`Error`].
+///
+/// Lets an API take `impl TryInto<T, Error: Into<Error>>` and accept both raw values
+/// (whose `TryFrom` fails with [`Error`]) and values that are already validated: the
+/// standard library's blanket `TryFrom<T> for T` fails with [`Infallible`].
+///
+/// ```
+/// use krusta_core::Error;
+/// use krusta_core::id::AgentId;
+///
+/// fn id(value: impl TryInto<AgentId, Error: Into<Error>>) -> krusta_core::Result<AgentId> {
+///     value.try_into().map_err(Into::into)
+/// }
+///
+/// let validated = AgentId::try_from("support")?;
+/// assert_eq!(id(validated.clone())?, validated);
+/// assert_eq!(id("support")?, validated);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// [`Infallible`]: std::convert::Infallible
+impl From<std::convert::Infallible> for Error {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
 /// Error as it travels on the wire (HTTP response bodies, `error` events).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorBody {
