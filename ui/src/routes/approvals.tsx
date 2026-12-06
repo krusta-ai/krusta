@@ -1,11 +1,11 @@
 import { useState } from "react";
-import type { RunInfo } from "@/api/types";
 import { isNotFound } from "@/api/client";
 import { useSuspendedRuns } from "@/api/queries";
 import { RunDetail, RunGone, RunListItem } from "@/components/approvals/run-views";
 import { ErrorNotice } from "@/components/common";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { selectRun, shownRun } from "@/lib/approvals";
+import type { SentDecision } from "@/lib/approvals";
 import { useNow } from "@/lib/use-now";
 
 /** Runs paused until a person approves or rejects the next step. */
@@ -19,11 +19,16 @@ export function ApprovalsPage() {
   const selection = selectRun(items, pinnedId);
   if (pinnedId === null && selection.type === "run") setPinnedId(selection.info.run.id);
   const selectedId = selection.type === "run" ? selection.info.run.id : pinnedId;
-  // The run whose decision was sent from here. The server drops a run from the waiting
-  // list while it handles a resume or cancel, so a poll can land before the answer: keep
-  // showing this run (and any error) instead of saying it was decided elsewhere.
-  const [sending, setSending] = useState<RunInfo | null>(null);
-  const shown = shownRun(selection, sending, pinnedId);
+  // The last decision sent from here. The server drops a run from the waiting list while
+  // it handles a resume or cancel, so a poll can land before the answer: keep showing the
+  // run while the request is pending, and its error if it fails.
+  const [sent, setSent] = useState<SentDecision | null>(null);
+  const shown = shownRun(selection, sent);
+  // Callbacks for one run can fire after the person picked another: only clear state that
+  // still belongs to that run.
+  const clearSent = (runId: string) => {
+    setSent((s) => (s?.info.run.id === runId ? null : s));
+  };
 
   return (
     <>
@@ -58,43 +63,52 @@ export function ApprovalsPage() {
         )}
         {(selection.type !== "none" || shown !== null) && (
           <div className="flex flex-wrap items-start gap-4">
-            <ul className="flex min-w-0 flex-[1_1_320px] flex-col gap-2.5" aria-label="Waiting runs">
-              {items.map((info) => (
-                <li key={info.run.id}>
-                  <RunListItem
-                    info={info}
-                    now={now}
-                    selected={info.run.id === selectedId}
-                    onSelect={() => {
-                      setSending(null);
-                      setPinnedId(info.run.id);
-                    }}
-                  />
-                </li>
-              ))}
-            </ul>
+            {items.length > 0 && (
+              <ul className="flex min-w-0 flex-[1_1_320px] flex-col gap-2.5" aria-label="Waiting runs">
+                {items.map((info) => (
+                  <li key={info.run.id}>
+                    <RunListItem
+                      info={info}
+                      now={now}
+                      selected={info.run.id === selectedId}
+                      onSelect={() => {
+                        setPinnedId(info.run.id);
+                      }}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )}
             {shown !== null ? (
               <RunDetail
                 key={shown.run.id}
                 info={shown}
                 now={now}
-                onSending={() => {
-                  setSending(shown);
+                onSending={(info) => {
+                  setSent({ type: "pending", info });
                 }}
-                onDecided={() => {
-                  // The decided run left the list: move on to the run now at the top.
-                  setSending(null);
-                  setPinnedId(null);
+                onFailed={(runId, error) => {
+                  setSent((s) => (s?.info.run.id === runId ? { type: "failed", info: s.info, error } : s));
+                }}
+                onDecided={(runId) => {
+                  // The decided run left the list: move on to the run now at the top,
+                  // unless the person already picked another one.
+                  clearSent(runId);
+                  setPinnedId((p) => (p === runId ? null : p));
                 }}
               />
             ) : (
-              <RunGone
-                runId={pinnedId ?? ""}
-                hasOthers={items.length > 0}
-                onNext={() => {
-                  setPinnedId(null);
-                }}
-              />
+              selection.type === "gone" && (
+                <RunGone
+                  runId={selection.runId}
+                  failure={sent?.type === "failed" && sent.info.run.id === selection.runId ? sent.error : null}
+                  hasOthers={items.length > 0}
+                  onNext={() => {
+                    clearSent(selection.runId);
+                    setPinnedId(null);
+                  }}
+                />
+              )
             )}
           </div>
         )}

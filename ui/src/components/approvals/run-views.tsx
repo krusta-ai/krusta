@@ -149,17 +149,38 @@ function ToolCallBox({ call }: { call: PendingToolCall }) {
 }
 
 /** Shown in place of the detail pane when the run the person was looking at left the list. */
-export function RunGone({ runId, hasOthers, onNext }: { runId: string; hasOthers: boolean; onNext: () => void }) {
+export function RunGone({
+  runId,
+  failure,
+  hasOthers,
+  onNext,
+}: {
+  runId: string;
+  /** The error of the decision sent from here for this run, when it failed. */
+  failure: Error | null;
+  hasOthers: boolean;
+  onNext: () => void;
+}) {
   return (
     <section
       aria-label="Run no longer waiting"
       className="flex min-w-0 flex-[999_1_540px] flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
     >
       <h2 className="text-[17px] font-semibold">This run is no longer waiting.</h2>
-      <p className="text-muted-foreground">
-        Run <span className="font-mono text-xs text-soft">{runId}</span> was decided, cancelled or finished elsewhere.
-        Nothing was sent from here.
-      </p>
+      {failure ? (
+        <>
+          <p className="text-muted-foreground">
+            Your decision for run <span className="font-mono text-xs text-soft">{runId}</span> was not accepted, and
+            the run has left the waiting list.
+          </p>
+          <ErrorNotice error={failure} />
+        </>
+      ) : (
+        <p className="text-muted-foreground">
+          Run <span className="font-mono text-xs text-soft">{runId}</span> was decided, cancelled or finished
+          elsewhere. Nothing was sent from here.
+        </p>
+      )}
       {hasOthers && (
         <Button variant="secondary" onClick={onNext}>
           Show the next waiting run
@@ -180,38 +201,49 @@ interface Decision {
 /**
  * The selected run: what it waits on and the decision buttons. `onSending` runs when a
  * decision or cancel is sent (the server drops the run from the waiting list while it
- * handles it, so the page must keep this pane until the answer comes back); `onDecided`
- * runs once the decision is accepted and the list is refreshed.
+ * handles it, so the page must keep this pane until the answer comes back), `onFailed`
+ * when it is refused, and `onDecided` once it is accepted and the list is refreshed. Each
+ * gets the run's id: they can fire after the person moved on to another run.
  */
 export function RunDetail({
   info,
   now,
   onSending,
+  onFailed,
   onDecided,
 }: {
   info: RunInfo;
   now: number;
-  onSending: () => void;
-  onDecided: () => void;
+  onSending: (info: RunInfo) => void;
+  onFailed: (runId: string, error: Error) => void;
+  onDecided: (runId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [note, setNote] = useState("");
   const calls = pendingToolCalls(info);
   const runId = info.run.id;
+  const sending = () => {
+    onSending(info);
+  };
+  const failed = (error: Error) => {
+    onFailed(runId, error);
+  };
   const done = async () => {
     setNote("");
     await queryClient.invalidateQueries({ queryKey: ["runs"] });
-    onDecided();
+    onDecided(runId);
   };
 
   const decide = useMutation({
     mutationFn: (d: Decision) => resumeRun(d.runId, decideAll(d.calls, d.approved, d.note)),
-    onMutate: onSending,
+    onMutate: sending,
+    onError: failed,
     onSuccess: done,
   });
   const cancel = useMutation({
     mutationFn: (id: string) => cancelRun(id),
-    onMutate: onSending,
+    onMutate: sending,
+    onError: failed,
     onSuccess: done,
   });
   const busy = decide.isPending || cancel.isPending;

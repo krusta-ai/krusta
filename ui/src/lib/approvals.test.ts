@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RunInfo } from "../api/types";
 import { decideAll, formatWaiting, pendingToolCalls, selectRun, shownRun } from "./approvals";
+import type { SentDecision } from "./approvals";
 
 function info(suspension: RunInfo["suspension"]): RunInfo {
   return {
@@ -88,19 +89,24 @@ describe("selectRun", () => {
 });
 
 describe("shownRun", () => {
-  const sent = info({ reason: "tool_approval" });
+  const sentInfo = info({ reason: "tool_approval" });
+  const pending: SentDecision = { type: "pending", info: sentInfo };
 
   it("keeps showing a run whose decision is being sent after it left the list", () => {
-    expect(shownRun(selectRun([], "r1"), sent, "r1")).toBe(sent);
+    expect(shownRun(selectRun([], "r1"), pending)).toBe(sentInfo);
+  });
+
+  it("stops showing a gone run once its request failed", () => {
+    expect(shownRun(selectRun([], "r1"), { type: "failed", info: sentInfo, error: new Error("409") })).toBeNull();
   });
 
   it("reports a run that left the list for another reason as gone", () => {
-    expect(shownRun(selectRun([], "r1"), null, "r1")).toBeNull();
-    expect(shownRun(selectRun([], "r2"), sent, "r2")).toBeNull();
+    expect(shownRun(selectRun([], "r1"), null)).toBeNull();
+    expect(shownRun(selectRun([], "r2"), pending)).toBeNull();
   });
 
   it("prefers the fresh row while the run is still listed", () => {
     const fresh = info({ reason: "tool_approval", payload: { type: "tool_approval", calls: [] } });
-    expect(shownRun(selectRun([fresh], "r1"), sent, "r1")).toBe(fresh);
+    expect(shownRun(selectRun([fresh], "r1"), pending)).toBe(fresh);
   });
 });

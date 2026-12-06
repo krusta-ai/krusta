@@ -63,13 +63,20 @@ export function selectRun(items: readonly RunInfo[], pinnedId: string | null): R
   return info ? { type: "run", info } : { type: "gone", runId: pinnedId };
 }
 
+/** A decision or cancel sent from the Studio for one run, and where it stands. */
+export type SentDecision = { type: "pending"; info: RunInfo } | { type: "failed"; info: RunInfo; error: Error };
+
 /**
- * The run to show in the detail pane. A run whose decision was sent from here (`sending`)
- * stays shown while it is pinned, even after it left the waiting list: the server drops a
- * run from the list while it handles a resume or cancel, so a poll can land before the
- * answer does. `null` means the pinned run left the list for another reason.
+ * The run to show in the detail pane. A run whose decision is being sent from here stays
+ * shown while it is pinned, even after it left the waiting list: the server drops a run
+ * from the list while it handles a resume or cancel, so a poll can land before the answer
+ * does. Once the request failed, a run that left the list is no longer shown as one that
+ * can be decided. `null` means the pinned run left the list.
  */
-export function shownRun(selection: RunSelection, sending: RunInfo | null, pinnedId: string | null): RunInfo | null {
+export function shownRun(selection: RunSelection, sent: SentDecision | null): RunInfo | null {
   if (selection.type === "run") return selection.info;
-  return sending !== null && sending.run.id === pinnedId ? sending : null;
+  if (selection.type === "gone" && sent?.type === "pending" && sent.info.run.id === selection.runId) {
+    return sent.info;
+  }
+  return null;
 }
