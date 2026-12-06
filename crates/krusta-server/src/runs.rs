@@ -358,13 +358,7 @@ impl RunManager {
         request: CreateRunRequest,
         context: RequestContext,
     ) -> Result<RunId> {
-        self.prune();
-        if self.runs().len() >= self.config.max_live_runs {
-            return Err(Error::new(
-                ErrorCode::RateLimited,
-                "too many live runs; retry later",
-            ));
-        }
+        // Validate first: invalid input is answered as such, never as `rate_limited`.
         if request.messages.is_empty() {
             return Err(Error::invalid_input("`messages` must not be empty"));
         }
@@ -373,6 +367,14 @@ impl RunManager {
             .into_iter()
             .map(krusta_core::api::InputMessage::into_message)
             .collect::<Result<Vec<_>>>()?;
+
+        self.prune();
+        if self.runs().len() >= self.config.max_live_runs {
+            return Err(Error::new(
+                ErrorCode::RateLimited,
+                "too many live runs; retry later",
+            ));
+        }
 
         let resource_id = self
             .resolve_thread(request.thread_id.as_ref(), request.resource_id)

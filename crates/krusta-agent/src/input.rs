@@ -63,3 +63,18 @@ impl From<Vec<Message>> for AgentInput {
         Self::new(messages)
     }
 }
+
+/// Collects messages, in order, into an input.
+///
+/// ```
+/// use krusta_agent::AgentInput;
+/// use krusta_core::message::Message;
+///
+/// let input: AgentInput = ["a", "b"].into_iter().map(Message::user).collect();
+/// assert_eq!(input.messages().len(), 2);
+/// ```
+impl FromIterator<Message> for AgentInput {
+    fn from_iter<I: IntoIterator<Item = Message>>(iter: I) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
