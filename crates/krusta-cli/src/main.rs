@@ -55,6 +55,10 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             print!("{}", args::USAGE);
             Ok(())
         }
+        Command::Missing => {
+            eprint!("{}", args::USAGE);
+            Err(Error::invalid_input("no command given; run `krusta help`"))
+        }
         Command::Version => {
             println!("krusta {}", env!("CARGO_PKG_VERSION"));
             Ok(())
