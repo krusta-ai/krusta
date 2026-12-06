@@ -576,7 +576,8 @@ async fn store_before_tenants(db: &TestDb) {
             INSERT INTO krusta_queued_runs (run_id, body) VALUES
                 ('q_acme', '{"request": {"messages": []},
                              "context": {"user_id": "ana", "tenant_id": "acme"}}'),
-                ('q_user', '{"request": {"messages": []}, "context": {"user_id": "bia"}}');
+                ('q_user', '{"request": {"messages": []}, "context": {"user_id": "bia"}}'),
+                ('q_tenant', '{"request": {"messages": []}, "context": {"tenant_id": "globex"}}');
             "#,
         )
         .await
@@ -598,10 +599,12 @@ async fn store_before_tenants(db: &TestDb) {
     };
     let acme = run("run_acme", r#"{"user_id": "ana", "tenant_id": "acme"}"#);
     let user = run("run_user", r#"{"user_id": "bia"}"#);
+    let only_tenant = run("run_tenant", r#"{"tenant_id": "globex"}"#);
     client
         .execute(
-            "INSERT INTO krusta_runs (id, body) VALUES ('run_acme', $1), ('run_user', $2)",
-            &[&acme, &user],
+            "INSERT INTO krusta_runs (id, body) \
+             VALUES ('run_acme', $1), ('run_user', $2), ('run_tenant', $3)",
+            &[&acme, &user, &only_tenant],
         )
         .await
         .unwrap();
@@ -674,12 +677,22 @@ async fn the_tenant_migration_moves_records_to_their_owners_tenant() {
     );
     let read = store.get_run(&local, &run_id("run_user")).await.unwrap();
     assert_eq!(read.expect("run_user").owner, Some(user("bia")));
-    for (tenant, run) in [(tenant("acme"), "run_acme"), (local.clone(), "run_gone")] {
+    let read = store
+        .get_run(&tenant("globex"), &run_id("run_tenant"))
+        .await
+        .unwrap();
+    let read = read.expect("run moved to globex");
+    assert_eq!((read.tenant_id, read.owner), (tenant("globex"), None));
+    for (tenant, run, seq) in [
+        (tenant("acme"), "run_acme", Some(0)),
+        (local.clone(), "run_acme", None),
+        (local.clone(), "run_gone", Some(0)),
+    ] {
         let checkpoint = store
             .latest_checkpoint(&tenant, &run_id(run))
             .await
             .unwrap();
-        assert_eq!(checkpoint.map(|c| c.seq), Some(0), "{run}");
+        assert_eq!(checkpoint.map(|c| c.seq), seq, "{run} in {tenant}");
     }
 
     db.drop().await;
@@ -717,6 +730,11 @@ async fn the_tenant_migration_moves_queued_runs_to_their_contexts_tenant() {
         queued.expect("q_user").context.caller.principal,
         Some(user("bia"))
     );
+    let queued = store
+        .get_queued_run(&tenant("globex"), &run_id("q_tenant"))
+        .await
+        .unwrap();
+    assert_eq!(queued.expect("q_tenant").context.caller.principal, None);
     db.drop().await;
 }
 
@@ -761,5 +779,36 @@ async fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
         .unwrap()
         .get(0);
     assert_eq!(tenant_columns, 0, "the migration rolled back");
+    db.drop().await;
+}
+
+/// A foreign key from an application table into the store stops the tenant migration,
+/// which rolls back, so no application row is deleted.
+#[tokio::test]
+async fn a_foreign_key_into_store_tables_stops_the_tenant_migration() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    store_before_tenants(&db).await;
+    let client = db.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE app_notes (thread_id TEXT REFERENCES krusta_threads (id) \
+             ON DELETE CASCADE); INSERT INTO app_notes VALUES ('t_user');",
+        )
+        .await
+        .unwrap();
+    let err = PostgresStore::from_pool(db.pool.clone())
+        .migrate()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    let notes: i64 = client
+        .query_one("SELECT COUNT(*) FROM app_notes", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(notes, 1);
+    drop(client);
     db.drop().await;
 }

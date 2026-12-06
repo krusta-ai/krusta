@@ -23,14 +23,15 @@ use crate::{PgPool, execute, get, query, query_opt, stored_id, to_i64};
 /// - Messages are numbered per thread; appending locks the thread row, so concurrent
 ///   appends never interleave and `append_messages` writes all messages or none.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
-///   `(tenant_id, run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
-///   other gets `conflict`.
+///   `(tenant_id, run_id, seq)`: of two writers racing on the same `seq`, exactly one
+///   wins and the other gets `conflict`.
 /// - `transition_run` is one conditional `UPDATE ... WHERE body->>'status' = $from`: the
 ///   row lock makes a concurrent writer wait and re-check the status against the row it
 ///   committed, so of two transitions from the same status exactly one wins.
-/// - Queued-run records live in their own table, keyed by tenant and run id, with no foreign key to
-///   the run: `delete_queued_run` never touches the run, and nothing deletes a record but
-///   `delete_queued_run` (the store has no run deletion; checkpoints are kept the same way).
+/// - Queued-run records live in their own table, keyed by tenant and run id, with no
+///   foreign key to the run: `delete_queued_run` never touches the run, and nothing
+///   deletes a record but `delete_queued_run` (the store has no run deletion; checkpoints
+///   are kept the same way).
 /// - Resources are JSON documents keyed by `(tenant_id, owner key, id)`, the owner key
 ///   empty for a resource with no owner.
 /// - Pagination uses keyset cursors (stable while rows are added).

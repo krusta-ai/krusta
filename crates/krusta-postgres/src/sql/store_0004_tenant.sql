@@ -13,25 +13,23 @@
 --   instead of `caller`) gets a `caller` with that user and tenant.
 -- A tenant id that is not valid fails the migration after this script (`migrate` checks
 -- every tenant written here), so nothing lands in `default` or out of reach. Ids were
--- unique before, so no new key can collide. Constraints have Postgres's default names
+-- unique before, so no new key can collide. `ADD COLUMN ... DEFAULT 'default'` writes no
+-- row (Postgres 11+), and only the rows that move or change are updated, so a store whose
+-- rows all stay in `default` is not rewritten; the defaults are dropped at the end, so
+-- every later write names its tenant. Constraints have Postgres's default names
 -- (`<table>_pkey`, `<table>_<column>_fkey`), as `store.sql` created them.
 
-ALTER TABLE krusta_threads ADD COLUMN tenant_id TEXT;
+ALTER TABLE krusta_threads ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
 UPDATE krusta_threads SET
-    tenant_id = CASE WHEN jsonb_typeof(owner) = 'object' AND NOT owner ? 'type'
-                     THEN COALESCE(owner ->> 'tenant_id', 'default')
-                     ELSE 'default' END,
-    owner = CASE WHEN jsonb_typeof(owner) = 'object' AND NOT owner ? 'type'
-                 THEN CASE WHEN owner ->> 'user_id' IS NOT NULL
-                           THEN jsonb_build_object('type', 'user', 'user_id', owner -> 'user_id')
-                           END
-                 ELSE owner END;
-ALTER TABLE krusta_threads ALTER COLUMN tenant_id SET NOT NULL;
+    tenant_id = COALESCE(owner ->> 'tenant_id', 'default'),
+    owner = CASE WHEN owner ->> 'user_id' IS NOT NULL
+                 THEN jsonb_build_object('type', 'user', 'user_id', owner -> 'user_id')
+                 END
+WHERE jsonb_typeof(owner) = 'object' AND NOT owner ? 'type';
 
-ALTER TABLE krusta_messages ADD COLUMN tenant_id TEXT;
+ALTER TABLE krusta_messages ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
 UPDATE krusta_messages AS m SET tenant_id = t.tenant_id
-FROM krusta_threads AS t WHERE t.id = m.thread_id;
-ALTER TABLE krusta_messages ALTER COLUMN tenant_id SET NOT NULL;
+FROM krusta_threads AS t WHERE t.id = m.thread_id AND t.tenant_id <> 'default';
 
 ALTER TABLE krusta_messages DROP CONSTRAINT krusta_messages_thread_id_fkey;
 ALTER TABLE krusta_messages DROP CONSTRAINT krusta_messages_pkey;
@@ -46,7 +44,7 @@ DROP INDEX krusta_threads_resource_idx;
 CREATE INDEX krusta_threads_resource_idx
     ON krusta_threads (tenant_id, resource_id, created_at DESC, id);
 
-ALTER TABLE krusta_runs ADD COLUMN tenant_id TEXT;
+ALTER TABLE krusta_runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
 UPDATE krusta_runs AS r SET
     tenant_id = m.tenant,
     body = CASE WHEN m.earlier
@@ -74,19 +72,20 @@ FROM (
         FROM krusta_runs
     ) AS runs
 ) AS m
-WHERE m.id = r.id;
-ALTER TABLE krusta_runs ALTER COLUMN tenant_id SET NOT NULL;
+WHERE m.id = r.id AND (m.earlier OR m.tenant <> 'default');
+
+-- Before the runs key changes, while `id` alone is still indexed: a checkpoint whose run
+-- is gone stays in `default`.
+ALTER TABLE krusta_checkpoints ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
+UPDATE krusta_checkpoints AS c SET tenant_id = r.tenant_id
+FROM krusta_runs AS r WHERE r.id = c.run_id AND r.tenant_id <> 'default';
+
 ALTER TABLE krusta_runs DROP CONSTRAINT krusta_runs_pkey;
 ALTER TABLE krusta_runs ADD PRIMARY KEY (tenant_id, id);
-
-ALTER TABLE krusta_checkpoints ADD COLUMN tenant_id TEXT;
-UPDATE krusta_checkpoints AS c SET tenant_id = COALESCE(
-    (SELECT r.tenant_id FROM krusta_runs AS r WHERE r.id = c.run_id), 'default');
-ALTER TABLE krusta_checkpoints ALTER COLUMN tenant_id SET NOT NULL;
 ALTER TABLE krusta_checkpoints DROP CONSTRAINT krusta_checkpoints_pkey;
 ALTER TABLE krusta_checkpoints ADD PRIMARY KEY (tenant_id, run_id, seq);
 
-ALTER TABLE krusta_queued_runs ADD COLUMN tenant_id TEXT;
+ALTER TABLE krusta_queued_runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';
 UPDATE krusta_queued_runs AS q SET
     tenant_id = m.tenant,
     body = CASE WHEN m.earlier
@@ -116,10 +115,15 @@ FROM (
         FROM krusta_queued_runs
     ) AS queued
 ) AS m
-WHERE m.run_id = q.run_id;
-ALTER TABLE krusta_queued_runs ALTER COLUMN tenant_id SET NOT NULL;
+WHERE m.run_id = q.run_id AND (m.earlier OR m.tenant <> 'default');
 ALTER TABLE krusta_queued_runs DROP CONSTRAINT krusta_queued_runs_pkey;
 ALTER TABLE krusta_queued_runs ADD PRIMARY KEY (tenant_id, run_id);
+
+ALTER TABLE krusta_threads ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE krusta_messages ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE krusta_runs ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE krusta_checkpoints ALTER COLUMN tenant_id DROP DEFAULT;
+ALTER TABLE krusta_queued_runs ALTER COLUMN tenant_id DROP DEFAULT;
 
 -- Resources (RFC 0011): keyed by tenant, owner key (empty for no owner) and id. The body
 -- is the JSON `Resource`.

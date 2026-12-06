@@ -251,9 +251,7 @@ impl Component {
             Self::Queue => &[schema::QUEUE],
         }
     }
-}
 
-impl Component {
     /// For each migration that moved rows to tenants, the version it brings the component
     /// to and the tables whose `tenant_id` it computed.
     fn tenant_tables(self) -> &'static [(i64, &'static [&'static str])] {
@@ -293,7 +291,7 @@ async fn check_migrated_tenants(
                     ErrorCode::Backend,
                     format!(
                         "cannot migrate {table} to tenants: `{tenant}`, recorded in an \
-                         earlier owner or context, is not a valid tenant id; fix it and \
+                         earlier owner, context or run body, is not a valid tenant id; fix it and \
                          migrate again"
                     ),
                 )
