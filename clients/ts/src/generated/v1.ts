@@ -645,6 +645,10 @@ export interface components {
             /** @description The run, in a terminal or `suspended` status. */
             run: components["schemas"]["Run"];
         };
+        /** @description What a journal step is, in a [`RunEvent::StepStarted`] event. */
+        StepEventKind: "model_call" | "tool_call" | "wait" | "unknown";
+        /** @description Hash of what defines an agent's behaviour (instructions, model, tools, policies). */
+        AgentVersion: string;
         /**
          * EventEnvelope
          * @description A [`RunEvent`] with its position in the run's stream.
@@ -714,6 +718,32 @@ export interface components {
             type: "run_finished";
             /** @description Total usage. */
             usage: components["schemas"]["Usage"];
+        } | {
+            /** @description What the step is. */
+            kind: components["schemas"]["StepEventKind"];
+            /**
+             * Format: uint64
+             * @description The step's position in the run's journal. Not the envelope's `seq`, which
+             *     numbers events.
+             */
+            step_seq: number;
+            /** @constant */
+            type: "step_started";
+        } | {
+            /**
+             * Format: uint64
+             * @description The step's position in the run's journal.
+             */
+            step_seq: number;
+            /** @constant */
+            type: "step_retracted";
+        } | {
+            /** @description The version that ran before. */
+            from: components["schemas"]["AgentVersion"];
+            /** @description The version that runs now. */
+            to: components["schemas"]["AgentVersion"];
+            /** @constant */
+            type: "agent_version_changed";
         } | {
             /** @constant */
             type: "unknown";

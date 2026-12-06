@@ -10,6 +10,17 @@ function run(events: object[]) {
 }
 
 describe("applyEvent", () => {
+  it("does not show journal step and version events as raw events", () => {
+    const turn = run([
+      { type: "run_started" },
+      { type: "step_started", step_seq: 0, kind: "model_call" },
+      { type: "text_delta", text: "Oi" },
+      { type: "step_retracted", step_seq: 0 },
+      { type: "agent_version_changed", from: "sha256:a", to: "sha256:b" },
+    ]);
+    expect(turn.parts).toEqual([{ type: "text", text: "Oi" }]);
+  });
+
   it("merges text deltas and attaches tool results to their call", () => {
     const turn = run([
       { type: "run_started" },
