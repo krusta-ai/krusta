@@ -149,7 +149,9 @@ fn render(text: &str, vars: &[(&str, &str)]) -> Result<String> {
         let value = vars
             .iter()
             .find_map(|(name, value)| (*name == key).then_some(*value))
-            .ok_or_else(|| template_bug(&format!("unknown placeholder {key:?} in a template")))?;
+            .ok_or_else(|| {
+                template_bug(format_args!("unknown placeholder {key:?} in a template"))
+            })?;
         out.push_str(value);
         rest = &after[end + 2..];
     }
@@ -157,8 +159,8 @@ fn render(text: &str, vars: &[(&str, &str)]) -> Result<String> {
     Ok(out)
 }
 
-fn template_bug(message: &str) -> Error {
-    Error::new(krusta_core::ErrorCode::Internal, message)
+fn template_bug(message: impl std::fmt::Display) -> Error {
+    Error::new(krusta_core::ErrorCode::Internal, message.to_string())
 }
 
 /// The `krusta` dependency, as TOML key-value pairs inside an inline table.

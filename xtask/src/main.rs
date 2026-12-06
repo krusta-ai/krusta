@@ -30,17 +30,47 @@ commands:
   studio                        build the Studio UI into crates/krusta-studio/assets (needs pnpm)
 ";
 
+/// A parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Quality { json: bool, strict: bool },
+    Schema { check: bool },
+    Studio,
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |name: &str| args.iter().any(|a| a == name);
-    match args.first().map(String::as_str) {
-        Some("quality") => quality::run(flag("--json"), flag("--strict")),
-        Some("schema") => schema::run(flag("--check")),
-        Some("studio") => studio::run(),
-        _ => {
-            eprint!("{USAGE}");
+    match parse(std::env::args().skip(1)) {
+        Ok(Command::Quality { json, strict }) => quality::run(json, strict),
+        Ok(Command::Schema { check }) => schema::run(check),
+        Ok(Command::Studio) => studio::run(),
+        Err(message) => {
+            eprint!("{message}\n\n{USAGE}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Parses the arguments after `cargo xtask`. Unknown commands and flags are errors, so a
+/// typo such as `--chek` never silently runs something else.
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let command = args.next().ok_or("no command given")?;
+    let flags: Vec<String> = args.collect();
+    let flag = |name: &str| flags.iter().any(|f| f == name);
+    let only = |allowed: &[&str]| match flags.iter().find(|f| !allowed.contains(&f.as_str())) {
+        Some(unknown) => Err(format!("unknown flag {unknown:?} for `{command}`")),
+        None => Ok(()),
+    };
+    match command.as_str() {
+        "quality" => only(&["--json", "--strict"]).map(|()| Command::Quality {
+            json: flag("--json"),
+            strict: flag("--strict"),
+        }),
+        "schema" => only(&["--check"]).map(|()| Command::Schema {
+            check: flag("--check"),
+        }),
+        "studio" => only(&[]).map(|()| Command::Studio),
+        _ => Err(format!("unknown command {command:?}")),
     }
 }
 
@@ -50,4 +80,47 @@ fn workspace_root() -> PathBuf {
     manifest_dir
         .parent()
         .map_or(manifest_dir.clone(), PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_strs(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn parses_known_commands_and_flags() {
+        assert_eq!(
+            parse_strs(&["quality", "--strict", "--json"]),
+            Ok(Command::Quality {
+                json: true,
+                strict: true
+            })
+        );
+        assert_eq!(
+            parse_strs(&["schema"]),
+            Ok(Command::Schema { check: false })
+        );
+        assert_eq!(
+            parse_strs(&["schema", "--check"]),
+            Ok(Command::Schema { check: true })
+        );
+        assert_eq!(parse_strs(&["studio"]), Ok(Command::Studio));
+    }
+
+    #[test]
+    fn rejects_unknown_flags_and_commands() {
+        for args in [
+            &["schema", "--chek"][..],
+            &["quality", "--json", "--fast"],
+            &["quality", "--check"],
+            &["studio", "--json"],
+            &["lint"],
+            &[],
+        ] {
+            assert!(parse_strs(args).is_err(), "{args:?}");
+        }
+    }
 }
