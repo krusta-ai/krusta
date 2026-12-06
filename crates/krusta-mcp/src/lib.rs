@@ -72,10 +72,15 @@
 //! - A bearer token is only accepted with `https://`, or with `http://` to a loopback
 //!   host (`localhost`, `127.0.0.0/8`, `::1`); anything else is
 //!   [`InvalidInput`](krusta_core::ErrorCode::InvalidInput), so the token never crosses
-//!   the network in clear text.
-//! - The user name, password, query and fragment of the server URL are redacted in
-//!   `Debug` output and error messages; when the URL has any of them, transport errors
-//!   are reported without their source chain, which quotes the full URL.
+//!   the network in clear text. That rule covers only the token: a secret in the query
+//!   of a plain `http://` URL is sent in clear text, at the caller's choice.
+//! - A server URL with a user name or password is
+//!   [`InvalidInput`](krusta_core::ErrorCode::InvalidInput): it would be sent as HTTP
+//!   Basic auth, in clear text over `http://`. Use the bearer token instead.
+//! - The query and fragment of the server URL are redacted in `Debug` output and error
+//!   messages; when the URL has either, transport errors are reported without their
+//!   source chain, which quotes the full URL. After a same-origin redirect, errors may
+//!   quote the URL chosen by the server, which is not redacted.
 //! - The stdio child's stderr is inherited: whatever the server logs there shows up in
 //!   this process's stderr.
 //! - `rmcp` logs through `tracing`; at `trace` level it may log full protocol messages

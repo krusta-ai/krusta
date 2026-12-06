@@ -100,11 +100,19 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 /// Parses the server URL: `https://`, or `http://` when there is no bearer token or the
-/// host is loopback. Errors never quote the user name, password, query or fragment.
+/// host is loopback, never with a user name or password. Errors never quote the user
+/// name, password, query or fragment.
 fn check_http_url(raw: &str, has_bearer: bool) -> Result<Url> {
     // The parse error never quotes the input.
     let url = Url::parse(raw)
         .map_err(|err| Error::invalid_input(format!("MCP server URL is not a valid URL: {err}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        // They would be sent as HTTP Basic auth, in clear text over `http://`. Never echo
+        // the URL.
+        return Err(Error::invalid_input(
+            "MCP server URL must not hold a user name or password: use `bearer` for credentials",
+        ));
+    }
     match url.scheme() {
         "https" => Ok(url),
         "http" if !has_bearer || is_loopback(&url) => Ok(url),
@@ -157,7 +165,9 @@ fn check_env_key(key: &str) -> Result<()> {
 /// - [`bearer`](Self::bearer) is used with stdio, or [`env`](Self::env),
 ///   [`env_from_parent`](Self::env_from_parent) or [`current_dir`](Self::current_dir)
 ///   with HTTP;
-/// - the URL does not parse, or is not `http://` or `https://`;
+/// - the URL does not parse, is not `http://` or `https://`, or holds a user name or
+///   password (`https://user:pass@host/`): the supported credential is
+///   [`bearer`](Self::bearer);
 /// - the token is empty or not visible ASCII, or is used with a plain `http://` URL whose
 ///   host is not loopback (`localhost`, `127.0.0.0/8`, `::1`): it would cross the network
 ///   in clear text;
@@ -223,9 +233,15 @@ impl McpClientBuilder {
     /// `https://example.com/mcp`). Plain `http://` is meant for servers on this machine:
     /// with [`bearer`](Self::bearer) it is only accepted for a loopback host.
     ///
+    /// The URL must not hold a user name or password; use [`bearer`](Self::bearer). Only
+    /// the bearer token gets the `https://`-or-loopback requirement: a secret put in the
+    /// query of a plain `http://` URL crosses the network in clear text, and that is the
+    /// caller's choice.
+    ///
     /// Same-origin `307`/`308` redirects are followed; any other redirect, and every
     /// redirect to another origin, fails the request, so the bearer token is never sent
-    /// to another host.
+    /// to another host. After a redirect, error messages may quote the URL chosen by the
+    /// server, which is not redacted.
     #[must_use]
     pub fn http(mut self, url: impl Into<String>) -> Self {
         self.transport = Some(Transport::Http(HttpServer {
@@ -538,7 +554,10 @@ mod tests {
     #[test]
     fn url_secrets_are_redacted_in_errors_and_debug() {
         let url = "ftp://alice:pa55word@h/mcp?api_key=k3y#frag";
-        let err = builder().http(url).validate().unwrap_err();
+        let err = builder()
+            .http("ftp://h/mcp?api_key=k3y#frag")
+            .validate()
+            .unwrap_err();
         let debug = format!("{:?}", builder().http(url));
         for text in [err.to_string(), debug] {
             for secret in ["alice", "pa55word", "k3y", "frag"] {
@@ -547,16 +566,31 @@ mod tests {
             assert!(text.contains("redacted"), "{text}");
         }
         let err = builder()
-            .http("http://alice:pa55word@example.com/mcp?api_key=k3y")
+            .http("http://example.com/mcp?api_key=k3y#frag")
             .bearer("t")
             .validate()
             .unwrap_err();
         let text = err.to_string();
-        assert!(
-            !text.contains("pa55word") && !text.contains("k3y"),
-            "{text}"
-        );
+        assert!(!text.contains("k3y") && !text.contains("frag"), "{text}");
         assert!(text.contains("example.com"), "{text}");
+    }
+
+    #[test]
+    fn url_user_name_or_password_is_invalid_input_without_echo() {
+        for url in [
+            "https://alice:pa55word@example.com/mcp?api_key=k3y",
+            "http://alice@127.0.0.1/mcp",
+            "https://:pa55word@example.com/mcp",
+        ] {
+            for b in [builder().http(url), builder().http(url).bearer("t")] {
+                let err = b.validate().unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidInput, "{url}");
+                let text = format!("{err} {err:?}");
+                for secret in ["alice", "pa55word", "k3y", "example.com"] {
+                    assert!(!text.contains(secret), "{secret} in {text}");
+                }
+            }
+        }
     }
 
     #[test]

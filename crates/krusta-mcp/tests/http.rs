@@ -304,5 +304,7 @@ async fn unreachable_server_is_backend() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend, "{err}");
     // Transport errors quote the URL: its query is redacted.
-    assert!(!format!("{err:?}").contains("s3cret"), "{err:?}");
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains("s3cret"), "{text}");
+    }
 }

@@ -191,11 +191,12 @@ impl McpClient {
             return Ok(());
         };
         service.close().await.map_err(|err| {
-            Error::new(
+            build_error(
                 ErrorCode::Backend,
                 format!("closing MCP server `{}`: {err}", self.shared.server),
+                self.shared.redaction.as_ref(),
+                err,
             )
-            .with_source(err)
         })?;
         Ok(())
     }
@@ -353,12 +354,16 @@ fn credentials_rejected(error: &DynamicTransportError) -> bool {
     )
 }
 
-/// Replaces the server URL in messages by its [redacted](redact_url) form, for URLs that
-/// carry a user name, password, query or fragment.
+/// Hides the secrets of the server URL in messages, for URLs that carry a query or
+/// fragment (or a user name or password, which validation rejects).
+///
+/// Transport errors do not always quote the URL as given (reqwest drops the user name
+/// and password), so several forms are replaced: the full URL, the URL without user
+/// name and password, then the bare `?<query>` and `#<fragment>`.
 #[derive(Debug, Clone)]
 pub(crate) struct UrlRedaction {
-    full: String,
-    shown: String,
+    /// `(secret form, shown form)`, longest forms first.
+    replacements: Vec<(String, String)>,
 }
 
 impl UrlRedaction {
@@ -366,12 +371,33 @@ impl UrlRedaction {
     fn of(url: &str) -> Option<Self> {
         let url = Url::parse(url).ok()?;
         let shown = redact_url(&url);
-        let full: String = url.into();
-        (shown != full).then_some(Self { full, shown })
+        if shown == url.as_str() {
+            return None;
+        }
+        let mut replacements = vec![(url.as_str().to_owned(), shown)];
+        let mut bare = url.clone();
+        // Fails only for URLs without a host, which `http(s)` URLs always have.
+        let _ = bare.set_username("");
+        let _ = bare.set_password(None);
+        if bare != url {
+            let shown = redact_url(&bare);
+            replacements.push((bare.into(), shown));
+        }
+        if let Some(query) = url.query().filter(|query| !query.is_empty()) {
+            replacements.push((format!("?{query}"), "?redacted".to_owned()));
+        }
+        if let Some(fragment) = url.fragment().filter(|fragment| !fragment.is_empty()) {
+            replacements.push((format!("#{fragment}"), "#redacted".to_owned()));
+        }
+        Some(Self { replacements })
     }
 
     fn scrub(&self, message: &str) -> String {
-        message.replace(&self.full, &self.shown)
+        self.replacements
+            .iter()
+            .fold(message.to_owned(), |message, (secret, shown)| {
+                message.replace(secret, shown)
+            })
     }
 }
 
@@ -396,4 +422,27 @@ fn build_tools(shared: &Arc<Shared>, prefix: Option<&str>, listed: Vec<RemoteToo
         }
     }
     set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UrlRedaction;
+
+    #[test]
+    fn scrub_hides_every_form_of_the_url_secrets() {
+        let redaction =
+            UrlRedaction::of("http://alice:pw@example.com:8080/mcp?api_key=k3y#fr4g").unwrap();
+        for message in [
+            "error sending request for url (http://alice:pw@example.com:8080/mcp?api_key=k3y#fr4g)",
+            "error sending request for url (http://example.com:8080/mcp?api_key=k3y#fr4g)",
+            "error sending request for url (http://example.com:8080/mcp?api_key=k3y)",
+            "redirected to /other?api_key=k3y#fr4g",
+        ] {
+            let scrubbed = redaction.scrub(message);
+            for secret in ["alice", "pw@", "k3y", "fr4g"] {
+                assert!(!scrubbed.contains(secret), "{secret} in {scrubbed}");
+            }
+        }
+        assert!(UrlRedaction::of("http://example.com/mcp").is_none());
+    }
 }
