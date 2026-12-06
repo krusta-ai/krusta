@@ -9,7 +9,7 @@ use krusta_core::{Error, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::types::{Json, ToSql};
 
-use crate::{Param, PgPool, backend, execute, get, query_opt, schema};
+use crate::{Param, PgPool, backend, execute, get, query_opt};
 
 /// Largest dimension pgvector stores in a `vector` column.
 const MAX_DIMENSIONS: usize = 16_000;
@@ -34,7 +34,7 @@ pub struct PostgresVectorStore {
 impl PostgresVectorStore {
     /// Connects to `url` and runs [`migrate`](Self::migrate).
     pub async fn connect(url: &str) -> Result<Self> {
-        let store = Self::from_pool(crate::connect(url).await?);
+        let store = Self::from_pool(crate::connect_pool(url).await?);
         store.migrate().await?;
         Ok(store)
     }
@@ -44,9 +44,10 @@ impl PostgresVectorStore {
         Self { pool }
     }
 
-    /// Creates the pgvector extension and the tables if they do not exist. Idempotent.
+    /// Creates the pgvector extension and applies the pending schema migrations, recording
+    /// the schema version. Idempotent.
     pub async fn migrate(&self) -> Result<()> {
-        crate::migrate(&self.pool, schema::VECTOR).await
+        crate::migrate(&self.pool, crate::Component::Vector).await
     }
 
     /// The underlying pool.
@@ -120,17 +121,8 @@ fn encode_vector(index: &str, expected: usize, vector: &[f32]) -> Result<String>
             "vectors must not contain NaN or infinity",
         ));
     }
-    let mut text = String::with_capacity(vector.len() * 8 + 2);
-    text.push('[');
-    for (i, x) in vector.iter().enumerate() {
-        if i > 0 {
-            text.push(',');
-        }
-        // Writing to a `String` cannot fail.
-        let _ = write!(text, "{x}");
-    }
-    text.push(']');
-    Ok(text)
+    let items: Vec<String> = vector.iter().map(f32::to_string).collect();
+    Ok(format!("[{}]", items.join(",")))
 }
 
 /// Builds the SQL of a query: text with `$n` placeholders and the bound arguments.
@@ -335,5 +327,21 @@ impl VectorStore for PostgresVectorStore {
         )
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vectors_encode_as_pgvector_literals() {
+        assert_eq!(encode_vector("i", 0, &[]).unwrap(), "[]");
+        assert_eq!(
+            encode_vector("i", 3, &[1.0, -2.5, 0.1]).unwrap(),
+            "[1,-2.5,0.1]"
+        );
+        assert!(encode_vector("i", 2, &[1.0]).is_err());
+        assert!(encode_vector("i", 1, &[f32::NAN]).is_err());
     }
 }
