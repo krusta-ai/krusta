@@ -195,7 +195,7 @@ fn client(addr: SocketAddr, token: &str) -> CloudflareClient {
 /// A migrated store over a fresh database.
 async fn fresh_store(fake: &FakeD1, addr: SocketAddr, id: &str) -> D1Store {
     fake.create_database(id);
-    let store = D1Store::new(client(addr, TOKEN), id);
+    let store = D1Store::new(client(addr, TOKEN), id).unwrap();
     store.migrate().await.unwrap();
     store.migrate().await.unwrap(); // idempotent
     store
@@ -294,16 +294,16 @@ async fn thread_pages_with_equal_timestamps_walk_every_thread_once() {
 async fn http_errors_map_to_error_codes() {
     let (fake, addr) = start_fake().await;
     fake.create_database("db");
-    let bad_token = D1Store::new(client(addr, "wrong"), "db");
+    let bad_token = D1Store::new(client(addr, "wrong"), "db").unwrap();
     let err = bad_token.migrate().await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unauthorized);
 
-    let missing_db = D1Store::new(client(addr, TOKEN), "nope");
+    let missing_db = D1Store::new(client(addr, TOKEN), "nope").unwrap();
     let err = missing_db.migrate().await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
 
     // Not migrated: SQL errors are backend errors, not invalid input.
-    let unmigrated = D1Store::new(client(addr, TOKEN), "db");
+    let unmigrated = D1Store::new(client(addr, TOKEN), "db").unwrap();
     let err = unmigrated.get_run(&RunId::generate()).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 
@@ -313,7 +313,8 @@ async fn http_errors_map_to_error_codes() {
             .unwrap()
             .with_api_base("http://127.0.0.1:9/client/v4"),
         "db",
-    );
+    )
+    .unwrap();
     let err = down.migrate().await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
 }
@@ -337,7 +338,8 @@ async fn stalled_requests_fail_with_timeout() {
             .with_request_timeout(Duration::from_millis(200))
             .unwrap(),
         "db",
-    );
+    )
+    .unwrap();
     let err = tokio::time::timeout(Duration::from_secs(5), stalled.migrate())
         .await
         .expect("the client's own timeout fires first")
