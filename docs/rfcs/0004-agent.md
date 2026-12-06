@@ -177,6 +177,8 @@ pub struct AgentOutput {
     pub text: String,             // text of the last assistant message
     pub finish_reason: FinishReason,  // of the last model call
     pub stop: StopReason,
+    pub approval: Option<ToolApprovalRequest>,  // calls waiting when stop is Suspended
+    pub trace_id: Option<TraceId>,  // the run's trace; None without an exporter
 }
 impl AgentOutput { pub fn usage(&self) -> Usage; }
 
@@ -542,6 +544,12 @@ One trace per run (new random trace id), all children parented to the root:
   source as `krusta-core` ids (the standard library's randomly seeded `RandomState`, a
   process-wide counter and the clock): unique enough for tracing, not secrets, no `rand`.
   Timestamps are `SystemTime` nanoseconds (`UnixNanos`).
+
+**Trace id in the output.** `AgentOutput::trace_id` (`Option<TraceId>`) is the id of the
+run's trace, so callers can link to it; `None` without an exporter. A run resumed after
+approval opens a new trace for the resumed segment (same `krusta.run.id`), and the output of
+`resume` carries that segment's id. Streams do not carry it yet: a `RunEvent` field is
+additive.
 
 **Export.** Finished spans are buffered per run (a `Mutex<Vec<_>>`, never held across an
 `.await`) and exported in **one batch when the run ends**: awaited inline at the end of

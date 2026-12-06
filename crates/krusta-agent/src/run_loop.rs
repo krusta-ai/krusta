@@ -20,6 +20,7 @@ use krusta_core::runner::RequestContext;
 use krusta_core::tool::{
     PendingToolCall, Tool, ToolApprovalRequest, ToolApprovalResponse, ToolContext, ToolSpec,
 };
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -204,6 +205,11 @@ impl RunState {
     /// The run record as it is now.
     pub(crate) fn run(&self) -> &Run {
         &self.run
+    }
+
+    /// The id of the run's current trace, `None` without tracing.
+    fn trace_id(&self) -> Option<TraceId> {
+        self.tracer.as_ref().map(|tracer| tracer.trace_id().clone())
     }
 
     /// The run's tracer, to [`end`](RunTracer::end) it once the run's outcome is known
@@ -472,6 +478,7 @@ impl RunState {
                 .map_or(FinishReason::ToolCalls, |p| p.finish_reason),
             stop: StopReason::Suspended,
             approval: self.approval_request(),
+            trace_id: self.trace_id(),
         }
     }
 
@@ -486,6 +493,7 @@ impl RunState {
             .last()
             .map_or(FinishReason::Other, |step| step.finish_reason);
         let messages = self.conversation.split_off(self.new_start);
+        let trace_id = self.trace_id();
         Ok(AgentOutput {
             run: self.run,
             messages,
@@ -494,6 +502,7 @@ impl RunState {
             finish_reason,
             stop,
             approval: None,
+            trace_id,
         })
     }
 

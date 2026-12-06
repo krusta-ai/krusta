@@ -132,6 +132,11 @@ impl RunTracer {
         }
     }
 
+    /// The trace's id.
+    pub(crate) fn trace_id(&self) -> &TraceId {
+        &self.trace_id
+    }
+
     fn lock(&self) -> MutexGuard<'_, Spans> {
         self.spans.lock().unwrap_or_else(PoisonError::into_inner)
     }
