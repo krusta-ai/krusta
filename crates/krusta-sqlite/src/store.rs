@@ -16,7 +16,10 @@ use serde_json::{Map, Value};
 
 /// Embedded migrations, in order. Migration `i` brings the schema from `user_version = i`
 /// to `i + 1`. Never edit one that has shipped: add a new file instead.
-const MIGRATIONS: &[&str] = &[include_str!("sql/0001_store.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("sql/0001_store.sql"),
+    include_str!("sql/0002_thread_owner.sql"),
+];
 
 /// How long a write waits for another connection to release the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -318,15 +321,19 @@ const NEXT_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
      WHERE thread_id = ?1 AND position > ?2 ORDER BY position LIMIT ?3";
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
-const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
+const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owner";
 
 fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
     let metadata: Map<String, Value> = from_json(&get::<String>(row, 3)?, "thread metadata")?;
+    let owner = get::<Option<String>>(row, 5)?
+        .map(|text| from_json(&text, "thread owner"))
+        .transpose()?;
     Ok(Thread {
         id: stored_id::<ThreadId>(row, 0, "thread id")?,
         resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
+        owner,
         created_at: Timestamp(get(row, 4)?),
     })
 }
@@ -347,12 +354,14 @@ fn collect_rows<T>(
 impl ThreadStore for SqliteStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         let metadata = to_json(&thread.metadata)?;
+        let owner = thread.owner.as_ref().map(to_json).transpose()?;
         let thread = thread.clone();
         self.write(move |tx| {
             let inserted = tx
                 .prepare_cached(
-                    "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO NOTHING",
+                    "INSERT INTO krusta_threads \
+                     (id, resource_id, title, metadata, created_at, owner) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING",
                 )
                 .and_then(|mut stmt| {
                     stmt.execute(params![
@@ -361,6 +370,7 @@ impl ThreadStore for SqliteStore {
                         thread.title,
                         metadata,
                         thread.created_at.as_millis(),
+                        owner,
                     ])
                 })
                 .map_err(backend)?;

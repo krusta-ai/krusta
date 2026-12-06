@@ -18,10 +18,11 @@ use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
 use krusta_core::api::{AgentInfo, RunInfo, RunResult};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, RunId};
+use krusta_core::id::{AgentId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::owner::Owner;
 use krusta_core::page::Page;
-use krusta_core::run::{Run, RunOwner, RunStatus, Usage};
+use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::{Error, ErrorCode, Result};
@@ -712,7 +713,7 @@ async fn stored_runs_are_hidden_from_other_users() {
 /// A run left `running` in the store by a previous process, owned by `owner`.
 async fn stored_running_run(server: &Server, owner: Option<&str>) -> RunId {
     let mut run = Run::for_agent(AgentId::try_from("hello").unwrap());
-    run.owner = owner.map(|user| RunOwner {
+    run.owner = owner.map(|user| Owner {
         user_id: Some(user.into()),
         tenant_id: None,
     });
@@ -1064,6 +1065,356 @@ async fn overlapping_custom_routes_are_a_conflict() {
         .build()
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
+}
+
+/// Runs `agent` with a thread and resource as `token`'s user; returns the status code.
+async fn run_in_thread(
+    router: &Router,
+    token: &str,
+    thread: Option<&str>,
+    resource: Option<&str>,
+) -> StatusCode {
+    let mut body = run_body("Oi");
+    if let Some(thread) = thread {
+        body["thread_id"] = json!(thread);
+    }
+    if let Some(resource) = resource {
+        body["resource_id"] = json!(resource);
+    }
+    let mut req = request(Method::POST, "/v1/agents/hello/runs", Some(body));
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    send(router, req).await.status()
+}
+
+/// Issue #290: threads, their messages and resources belong to the caller that created
+/// them; other callers get the answers of an unknown id.
+#[tokio::test]
+async fn threads_of_other_users_are_hidden() {
+    let router = server(vec![Arc::new(FakeAgent::new("hello", hello_script()))]);
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t1"), Some("r1")).await,
+        StatusCode::OK
+    );
+
+    let res = send(
+        &router,
+        as_other(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(page.items.len(), 0);
+    for uri in ["/v1/threads/t1", "/v1/threads/t1/messages"] {
+        let res = send(&router, as_other(Method::GET, uri, None)).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+    let res = send(&router, as_other(Method::DELETE, "/v1/threads/t1", None)).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    // Another caller cannot run in the thread or the resource, even with a mismatched
+    // resource (which would be a `conflict` for the owner).
+    for (thread, resource) in [
+        (Some("t1"), None),
+        (Some("t1"), Some("r2")),
+        (Some("t2"), Some("r1")),
+        (None, Some("r1")),
+    ] {
+        assert_eq!(
+            run_in_thread(&router, OTHER_TOKEN, thread, resource).await,
+            StatusCode::NOT_FOUND,
+            "{thread:?} {resource:?}"
+        );
+    }
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t1"), Some("r2")).await,
+        StatusCode::CONFLICT
+    );
+
+    // The owner's thread is untouched and still listed.
+    let res = send(&router, request(Method::GET, "/v1/threads/t1", None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let thread: Value = json_body(res).await;
+    assert_eq!(thread["owner"]["user_id"], "tester");
+    let res = send(
+        &router,
+        request(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(page.items.len(), 1);
+}
+
+/// A store whose first `get_thread` misses a thread that another caller already created,
+/// as when both create the same new thread id at the same moment.
+struct RacingStore {
+    inner: krusta_core::memory::MemoryStore,
+    missed: std::sync::atomic::AtomicBool,
+    /// Makes `list_threads` fail, like a backend outage.
+    fail_list: bool,
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::ThreadStore for RacingStore {
+    async fn create_thread(&self, t: &krusta_core::connector::Thread) -> Result<()> {
+        self.inner.create_thread(t).await
+    }
+    async fn get_thread(&self, id: &ThreadId) -> Result<Option<krusta_core::connector::Thread>> {
+        if !self.missed.swap(true, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.get_thread(id).await
+    }
+    async fn list_threads(
+        &self,
+        r: &krusta_core::id::ResourceId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::connector::Thread>> {
+        if self.fail_list {
+            return Err(Error::backend("database unavailable"));
+        }
+        self.inner.list_threads(r, p).await
+    }
+    async fn delete_thread(&self, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(id).await
+    }
+    async fn append_messages(&self, t: &ThreadId, m: &[Message]) -> Result<()> {
+        self.inner.append_messages(t, m).await
+    }
+    async fn list_messages(
+        &self,
+        t: &ThreadId,
+        p: &krusta_core::page::PageRequest,
+    ) -> Result<Page<Message>> {
+        self.inner.list_messages(t, p).await
+    }
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::RunStore for RacingStore {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        self.inner.put_run(run).await
+    }
+    async fn get_run(&self, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(id).await
+    }
+    async fn put_checkpoint(&self, c: &krusta_core::connector::Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(c).await
+    }
+    async fn latest_checkpoint(
+        &self,
+        id: &RunId,
+    ) -> Result<Option<krusta_core::connector::Checkpoint>> {
+        self.inner.latest_checkpoint(id).await
+    }
+}
+
+/// A server whose store misses thread `t9` (resource `r9`, owned by `owner`) on the first
+/// lookup, as if it was created at the same moment by `owner`.
+async fn racing_server(owner: &str) -> Router {
+    let store = Arc::new(RacingStore {
+        inner: krusta_core::memory::MemoryStore::default(),
+        missed: std::sync::atomic::AtomicBool::new(false),
+        fail_list: false,
+    });
+    let mut theirs =
+        krusta_core::connector::Thread::new(krusta_core::id::ResourceId::try_from("r9").unwrap());
+    theirs.id = ThreadId::try_from("t9").unwrap();
+    theirs.owner = Some(Owner {
+        user_id: Some(owner.into()),
+        tenant_id: None,
+    });
+    krusta_core::connector::ThreadStore::create_thread(&store.inner, &theirs)
+        .await
+        .unwrap();
+    let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
+    Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .store(store)
+        .auth(Arc::new(auth))
+        .build()
+        .unwrap()
+        .router()
+}
+
+/// A store failure while checking a resource is an error, not an empty listing.
+#[tokio::test]
+async fn a_failing_store_is_not_an_empty_thread_listing() {
+    let store = Arc::new(RacingStore {
+        inner: krusta_core::memory::MemoryStore::default(),
+        missed: std::sync::atomic::AtomicBool::new(true),
+        fail_list: true,
+    });
+    let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
+    let router = Server::builder()
+        .store(store)
+        .auth(Arc::new(auth))
+        .build()
+        .unwrap()
+        .router();
+    let res = send(
+        &router,
+        request(Method::GET, "/v1/threads?resource_id=r1", None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+}
+
+/// A thread id taken by another caller at the same moment answers `404`, like any taken
+/// id, not `409`.
+#[tokio::test]
+async fn a_thread_id_taken_concurrently_is_not_found() {
+    // A fresh resource passes the resource check; creating the thread then conflicts.
+    let router = racing_server("intruder").await;
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// When the caller itself created the thread at the same moment, the run uses it, and a
+/// different resource is still a `conflict`.
+#[tokio::test]
+async fn a_thread_created_concurrently_by_the_caller_is_used() {
+    let router = racing_server("tester").await;
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t9"), Some("r1")).await,
+        StatusCode::CONFLICT
+    );
+    let router = racing_server("tester").await;
+    assert_eq!(
+        run_in_thread(&router, TOKEN, Some("t9"), Some("r9")).await,
+        StatusCode::OK
+    );
+}
+
+/// A resource whose newest thread belongs to another caller (two callers claimed it at
+/// the same moment) is not usable, even through the caller's own older thread.
+#[tokio::test]
+async fn a_resource_held_by_another_caller_is_not_found() {
+    use krusta_core::connector::ThreadStore;
+
+    let store = Arc::new(krusta_core::memory::MemoryStore::default());
+    let resource = krusta_core::id::ResourceId::try_from("r1").unwrap();
+    for (id, user, millis) in [("t1", "tester", 1_000), ("t2", "intruder", 2_000)] {
+        let mut thread = krusta_core::connector::Thread::new(resource.clone());
+        thread.id = ThreadId::try_from(id).unwrap();
+        thread.owner = Some(Owner {
+            user_id: Some(user.into()),
+            tenant_id: None,
+        });
+        thread.created_at = krusta_core::time::Timestamp(millis);
+        store.create_thread(&thread).await.unwrap();
+    }
+    let auth = SimpleAuth::new().token(TOKEN, "tester").unwrap();
+    let router = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .store(store)
+        .auth(Arc::new(auth))
+        .build()
+        .unwrap()
+        .router();
+    for resource in [Some("r1"), None] {
+        assert_eq!(
+            run_in_thread(&router, TOKEN, Some("t1"), resource).await,
+            StatusCode::NOT_FOUND,
+            "{resource:?}"
+        );
+    }
+}
+
+/// A span of `trace` that names `run`.
+fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::SpanRecord {
+    let mut attributes = serde_json::Map::new();
+    if let Some(run) = run {
+        attributes.insert(
+            krusta_core::trace::attr::KRUSTA_RUN_ID.into(),
+            run.as_str().into(),
+        );
+    }
+    krusta_core::trace::SpanRecord {
+        trace_id: krusta_core::trace::TraceId::try_from(trace).unwrap(),
+        span_id: krusta_core::trace::SpanId::try_from(format!("{span:016x}")).unwrap(),
+        parent_span_id: None,
+        name: format!("span {span}"),
+        kind: krusta_core::trace::SpanKind::Agent,
+        start_time_unix_nano: krusta_core::trace::UnixNanos(1),
+        end_time_unix_nano: krusta_core::trace::UnixNanos(2),
+        status: krusta_core::trace::SpanStatus::Ok,
+        attributes,
+    }
+}
+
+/// Issue #290: a trace is visible only to the owner of every run it names.
+#[tokio::test]
+async fn traces_are_visible_to_the_owner_of_their_runs() {
+    use krusta_core::connector::TraceExporter;
+
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let server = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .auth(Arc::new(auth))
+        .traces(traces.clone())
+        .build()
+        .unwrap();
+    let router = server.router();
+    let mine = start_runs(&router, &["hello"]).await.remove(0);
+    let mut req = request(Method::POST, "/v1/agents/hello/runs", Some(run_body("Oi")));
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {OTHER_TOKEN}").parse().unwrap(),
+    );
+    let theirs: RunResult =
+        serde_json::from_value(json_body(send(&router, req).await).await).unwrap();
+    let theirs = theirs.run.id;
+
+    let own = "a".repeat(32);
+    let mixed = "b".repeat(32);
+    let orphan = "c".repeat(32);
+    traces
+        .export(&[
+            run_span(&own, 1, Some(&mine)),
+            run_span(&mixed, 2, Some(&mine)),
+            run_span(&mixed, 3, Some(&theirs)),
+            run_span(&orphan, 4, None),
+        ])
+        .await
+        .unwrap();
+
+    let res = send(&router, request(Method::GET, "/v1/traces", None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    let ids: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|t| t["trace_id"].as_str())
+        .collect();
+    assert_eq!(ids, [own.as_str()]);
+    for (trace, status) in [
+        (&own, StatusCode::OK),
+        (&mixed, StatusCode::NOT_FOUND),
+        (&orphan, StatusCode::NOT_FOUND),
+    ] {
+        let res = send(
+            &router,
+            request(Method::GET, &format!("/v1/traces/{trace}"), None),
+        )
+        .await;
+        assert_eq!(res.status(), status, "{trace}");
+    }
+    let res = send(
+        &router,
+        as_other(Method::GET, &format!("/v1/traces/{own}"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

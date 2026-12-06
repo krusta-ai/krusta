@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::owner::Owner;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
@@ -52,15 +53,17 @@ impl PostgresStore {
 }
 
 /// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
-const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
+const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at, owner";
 
 fn thread_from_row(row: &Row) -> Result<Thread> {
     let Json(metadata): Json<Map<String, Value>> = get(row, 3)?;
+    let owner: Option<Json<Owner>> = get(row, 5)?;
     Ok(Thread {
         id: stored_id::<ThreadId>(row, 0, "thread id")?,
         resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
+        owner: owner.map(|Json(owner)| owner),
         created_at: Timestamp(get(row, 4)?),
     })
 }
@@ -70,8 +73,8 @@ impl ThreadStore for PostgresStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         let inserted = execute(
             &self.pool,
-            "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at) \
-             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT) \
+            "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
+             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT, $6::JSONB) \
              ON CONFLICT (id) DO NOTHING",
             &[
                 &thread.id.as_str(),
@@ -79,6 +82,7 @@ impl ThreadStore for PostgresStore {
                 &thread.title.as_deref(),
                 &Json(&thread.metadata),
                 &thread.created_at.as_millis(),
+                &thread.owner.as_ref().map(Json),
             ],
         )
         .await?;

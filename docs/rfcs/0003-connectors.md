@@ -14,7 +14,7 @@ features and code (not config files), and must pass the trait's conformance suit
 
 | Trait | Holds or does | Key rules |
 |---|---|---|
-| `ThreadStore` | threads and messages | `get` returns `Option`; `list_threads` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
+| `ThreadStore` | threads and messages | `get` returns `Option`; every field, `owner` included, reads back unchanged; `list_threads` newest first per resource; `append_messages` atomic, `not_found` for missing thread; `delete_thread` idempotent and cascades |
 | `RunStore` | runs and checkpoints | `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict` |
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
 | `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers |

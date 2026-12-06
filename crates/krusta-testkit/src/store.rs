@@ -7,8 +7,9 @@ use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, Store, Thread};
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::owner::Owner;
 use krusta_core::page::PageRequest;
-use krusta_core::run::{Run, RunOwner, RunStatus};
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 
 /// Runs every check against stores from `make` (fresh or shared).
@@ -32,13 +33,35 @@ fn thread_at(resource_id: &ResourceId, millis: i64) -> Thread {
     thread
 }
 
-/// A created thread reads back unchanged.
+/// A created thread reads back unchanged, with and without an owner, from `get_thread`
+/// and `list_threads`.
 pub async fn create_and_get_thread(store: impl Store) {
-    let thread = Thread::new(ResourceId::generate());
-    store.create_thread(&thread).await.expect("create_thread");
+    let resource = ResourceId::generate();
+    let plain = Thread::new(resource.clone());
+    let mut owned = thread_at(&resource, 1);
+    owned.owner = Some(Owner {
+        user_id: Some("ana".into()),
+        tenant_id: Some("acme".into()),
+    });
+    for thread in [&plain, &owned] {
+        store.create_thread(thread).await.expect("create_thread");
+        assert_eq!(
+            store
+                .get_thread(&thread.id)
+                .await
+                .expect("get_thread")
+                .as_ref(),
+            Some(thread)
+        );
+    }
+    let page = store
+        .list_threads(&resource, &PageRequest::first(10))
+        .await
+        .expect("list_threads");
     assert_eq!(
-        store.get_thread(&thread.id).await.expect("get_thread"),
-        Some(thread)
+        page.items,
+        [plain, owned],
+        "list_threads returns every field"
     );
 }
 
@@ -178,7 +201,7 @@ pub async fn delete_thread_removes_messages_and_is_idempotent(store: impl Store)
 /// `put_run` inserts, then replaces; every field, the owner included, round-trips.
 pub async fn put_run_upserts(store: impl Store) {
     let mut run = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
-    run.owner = Some(RunOwner {
+    run.owner = Some(Owner {
         user_id: Some("ana".into()),
         tenant_id: Some("acme".into()),
     });

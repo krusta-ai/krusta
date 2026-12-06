@@ -26,6 +26,7 @@
 //! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
 //!   and the authenticated [`Caller`]; and any Tower middleware ([`ServerBuilder::layer`]).
 
+mod access;
 mod auth;
 mod error;
 mod routes;

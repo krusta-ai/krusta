@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use crate::error::Result;
 use crate::id::{ResourceId, RunId, ThreadId};
 use crate::message::Message;
+use crate::owner::Owner;
 use crate::page::{Page, PageRequest};
 use crate::run::Run;
 use crate::time::Timestamp;
@@ -15,7 +16,8 @@ use crate::time::Timestamp;
 pub struct Thread {
     /// Unique id.
     pub id: ThreadId,
-    /// Owner (a user, a tenant). Threads are always listed per resource.
+    /// Resource the thread belongs to (for example a user's memory scope). Threads are
+    /// always listed per resource.
     pub resource_id: ResourceId,
     /// Optional display title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -23,6 +25,10 @@ pub struct Thread {
     /// Free-form application data.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
+    /// Who created the thread, if a caller with a user or tenant did. Stored and returned
+    /// as is; servers show a thread only to its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
     /// Creation time.
     pub created_at: Timestamp,
 }
@@ -35,6 +41,7 @@ impl Thread {
             resource_id,
             title: None,
             metadata: Map::new(),
+            owner: None,
             created_at: Timestamp::now(),
         }
     }
@@ -57,7 +64,8 @@ pub struct Checkpoint {
 ///
 /// # Contract (checked by `krusta_testkit::store`)
 ///
-/// - `create_thread` fails with `conflict` if the id exists.
+/// - `create_thread` fails with `conflict` if the id exists; `get_thread` and
+///   `list_threads` return every field as created, `owner` included.
 /// - `get_thread` returns `Ok(None)` for unknown ids; absence is not an error.
 /// - `list_threads` returns only the resource's threads, newest first.
 /// - `append_messages` fails with `not_found` if the thread does not exist, and appends
