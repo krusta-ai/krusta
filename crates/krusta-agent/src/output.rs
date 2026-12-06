@@ -4,6 +4,7 @@ use krusta_core::connector::FinishReason;
 use krusta_core::message::Message;
 use krusta_core::run::{Run, Usage};
 use krusta_core::tool::ToolApprovalRequest;
+use krusta_core::trace::TraceId;
 
 /// Why the tool loop stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +64,14 @@ pub struct AgentOutput {
     /// The calls that wait for approval when [`stop`](Self::stop) is
     /// [`StopReason::Suspended`]; `None` otherwise.
     pub approval: Option<ToolApprovalRequest>,
+    /// Trace of the run, to link to it in a tracing backend. `None` when the agent has no
+    /// trace exporter ([`AgentBuilder::traces`](crate::AgentBuilder::traces)). Set even when
+    /// a sampling exporter drops the trace.
+    ///
+    /// A run that resumes after approval ([`Agent::resume`](crate::Agent::resume)) opens a
+    /// new trace for the resumed segment, with the same `krusta.run.id` attribute: the
+    /// output of `resume` carries that segment's trace id.
+    pub trace_id: Option<TraceId>,
 }
 
 impl AgentOutput {
