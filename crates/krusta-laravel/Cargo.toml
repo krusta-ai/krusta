@@ -18,7 +18,6 @@ features = ["sqlite"]
 [features]
 default = ["queue"]
 # The `RunAgent` job and `Krusta::dispatch` (RFC 0007). Needs no database driver.
-# Empty until the job lands.
 queue = []
 # `LaravelStore` and the package migrations, on the app's database driver. Turn on the one
 # that matches the app's own `laravel-rust` driver feature.
