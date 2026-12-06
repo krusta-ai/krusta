@@ -457,6 +457,15 @@ for the SDK and the wire means the server forwards events unchanged.
 tool calls are unaffected, so tools still work. The last assistant text is parsed as JSON;
 the first fenced code block (```` ```json ````, any other tag or none) is accepted when the bare text does not parse.
 
+When the schema's root is not an object (`Vec<T>`, a number, a string), the native
+`output_schema` is wrapped as `{ value }` exactly like the `final_answer` tool's input
+schema (below), because providers' strict structured output (OpenAI's, for one) requires
+an object root and rejects others with an error that is not `unsupported`. The answer of a
+request sent with a wrapped `output_schema` is unwrapped before parsing: when it is a JSON
+object whose only key is `value`, that value is parsed; any other answer is parsed as it
+is. Schemas in instructions (`System`, `LastUserMessage`, the `Auto` fallback) are never
+wrapped.
+
 - **Retry.** When parsing fails (invalid JSON or a serde mismatch with `T`) and
   `structured_retries` (default 1) remain, the agent appends a user message with the serde
   error and runs the loop again (each attempt has its own `max_steps` budget). These
@@ -548,10 +557,11 @@ the first fenced code block (```` ```json ````, any other tag or none) is accept
       /// The answer of the current model request so far, parsed leniently: open
       /// strings, arrays and objects are closed; a trailing partial number, key, literal
       /// or escape sequence is dropped. Sent only when it changed. Not validated
-      /// against `T`.
+      /// against `T`. With a wrapped `output_schema`, the `value` inside (none until
+      /// it starts).
       Partial(Value),
-      /// The parsed answer's root is an array (for `final_answer`, after unwrapping
-      /// `{ value }`), and element `index` is complete (another element or the closing
+      /// The parsed answer's root is an array (for `final_answer` or a wrapped
+      /// `output_schema`, after unwrapping `{ value }`), and element `index` is complete (another element or the closing
       /// bracket followed it). Once per element, in order, since the last `Reset`.
       Element { index: usize, value: Value },
       /// The `Partial` and `Element` values sent since the last `Reset` are not the
