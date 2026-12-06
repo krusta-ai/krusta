@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -63,6 +63,31 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
 
 fn query_rejection(rejection: &QueryRejection) -> ApiError {
     ApiError(Error::invalid_input(rejection.body_text()))
+}
+
+/// Path extractor that answers `invalid_input` in the API's error format.
+pub(crate) struct ApiPath<T>(pub T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) => Err(path_rejection(&rejection)),
+        }
+    }
+}
+
+/// A segment that does not decode (for example invalid UTF-8) is the caller's fault; a
+/// missing parameter is a routing bug and stays `internal`.
+fn path_rejection(rejection: &PathRejection) -> ApiError {
+    match rejection {
+        PathRejection::FailedToDeserializePathParams(_) => {
+            ApiError(Error::invalid_input(rejection.body_text()))
+        }
+        _ => ApiError(Error::new(ErrorCode::Internal, rejection.body_text())),
+    }
 }
 
 /// Parses a path segment into an id newtype, answering `invalid_input`.
@@ -129,7 +154,7 @@ fn wants_sse(headers: &HeaderMap) -> bool {
 
 async fn create_run(
     State(state): State<ServerState>,
-    Path(agent_id): Path<String>,
+    ApiPath(agent_id): ApiPath<String>,
     Caller(context): Caller,
     headers: HeaderMap,
     ApiJson(request): ApiJson<CreateRunRequest>,
@@ -180,7 +205,7 @@ fn sse(events: BoxStream<'static, EventEnvelope>, state: &ServerState) -> Respon
 
 async fn get_run(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
@@ -194,7 +219,7 @@ async fn get_run(
 
 async fn stream_events(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -217,7 +242,7 @@ async fn stream_events(
 
 async fn resume_run(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
     ApiJson(request): ApiJson<ResumeRunRequest>,
 ) -> ApiResult<Response> {
@@ -231,7 +256,7 @@ async fn resume_run(
 
 async fn cancel_run(
     State(state): State<ServerState>,
-    Path(run_id): Path<String>,
+    ApiPath(run_id): ApiPath<String>,
     Caller(context): Caller,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
@@ -310,7 +335,7 @@ async fn list_threads(
 
 async fn get_thread(
     State(state): State<ServerState>,
-    Path(thread_id): Path<String>,
+    ApiPath(thread_id): ApiPath<String>,
 ) -> ApiResult<Response> {
     let thread_id: ThreadId = id(thread_id)?;
     let thread = state
@@ -323,7 +348,7 @@ async fn get_thread(
 
 async fn delete_thread(
     State(state): State<ServerState>,
-    Path(thread_id): Path<String>,
+    ApiPath(thread_id): ApiPath<String>,
 ) -> ApiResult<StatusCode> {
     let thread_id: ThreadId = id(thread_id)?;
     state.store().delete_thread(&thread_id).await?;
@@ -332,7 +357,7 @@ async fn delete_thread(
 
 async fn list_messages(
     State(state): State<ServerState>,
-    Path(thread_id): Path<String>,
+    ApiPath(thread_id): ApiPath<String>,
     ApiQuery(query): ApiQuery<PageQuery>,
 ) -> ApiResult<Response> {
     let thread_id: ThreadId = id(thread_id)?;
@@ -362,7 +387,7 @@ async fn list_traces(
 
 async fn get_trace(
     State(state): State<ServerState>,
-    Path(trace_id): Path<String>,
+    ApiPath(trace_id): ApiPath<String>,
 ) -> ApiResult<Response> {
     let valid = trace_id.len() == 32
         && trace_id

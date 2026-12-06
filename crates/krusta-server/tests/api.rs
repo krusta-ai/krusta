@@ -747,6 +747,28 @@ async fn input_is_validated() {
 }
 
 #[tokio::test]
+async fn undecodable_path_ids_answer_the_error_envelope() {
+    let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
+    let cases = [
+        (Method::POST, "/v1/agents/%FF/runs", Some(run_body("x"))),
+        (Method::GET, "/v1/runs/%FF", None),
+        (Method::GET, "/v1/runs/%FF/events", None),
+        (Method::POST, "/v1/runs/%FF/cancel", None),
+        (Method::POST, "/v1/runs/%FF/resume", Some(json!({}))),
+        (Method::GET, "/v1/threads/%FF", None),
+        (Method::DELETE, "/v1/threads/%FF", None),
+        (Method::GET, "/v1/threads/%FF/messages", None),
+        (Method::GET, "/v1/traces/%FF", None),
+    ];
+    for (method, uri, body) in cases {
+        let res = send(&router, request(method.clone(), uri, body)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let value = json_body(res).await;
+        assert_eq!(value["error"]["code"], "invalid_input", "{method} {uri}");
+    }
+}
+
+#[tokio::test]
 async fn threads_are_created_listed_and_deleted() {
     let router = server(vec![Arc::new(FakeAgent::new("support", hello_script()))]);
     let mut body = run_body("Oi");
