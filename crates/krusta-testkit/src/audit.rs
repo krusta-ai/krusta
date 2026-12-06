@@ -181,12 +181,16 @@ pub async fn unknown_values_are_invalid(sink: impl AuditSink) {
             2 => e.decision = AccessDecision::Unknown,
             3 => e.principal = Principal::Unknown,
             _ => {
-                e.principal = Principal::agent(
-                    AgentId::try_from("support").expect("valid agent id"),
-                    RunId::generate(),
-                    Principal::Unknown,
-                )
-                .expect("valid agent");
+                // Two agents deep, so a sink must check the whole chain.
+                let agent = |on_behalf_of| {
+                    Principal::agent(
+                        AgentId::try_from("support").expect("valid agent id"),
+                        RunId::generate(),
+                        on_behalf_of,
+                    )
+                    .expect("valid agent")
+                };
+                e.principal = agent(agent(Principal::Unknown));
             }
         }
         bad.push(e);
@@ -218,6 +222,32 @@ pub async fn tenants_never_cross(sink: impl AuditSink) {
     }
     check_list(&sink, readable, &acme, 1, &mine, "acme, pages of 1").await;
     check_list(&sink, readable, &globex, 1, &theirs, "globex, pages of 1").await;
+    if !readable {
+        return;
+    }
+    // A cursor from globex, given for acme, lists only acme's events (or is refused).
+    let globex_page = sink
+        .list(&globex, &PageRequest::first(1))
+        .await
+        .expect("list globex");
+    let cursor = globex_page
+        .next_cursor
+        .expect("globex has more than one page");
+    let page = PageRequest {
+        limit: 10,
+        cursor: Some(cursor),
+    };
+    match sink.list(&acme, &page).await {
+        Ok(got) => assert!(
+            got.items.iter().all(|e| e.tenant_id == acme),
+            "another tenant's cursor listed its events"
+        ),
+        Err(err) => assert_eq!(
+            err.code(),
+            ErrorCode::InvalidInput,
+            "another tenant's cursor"
+        ),
+    }
 }
 
 /// Events list oldest first, in the order they were recorded (not by `at`), over pages,

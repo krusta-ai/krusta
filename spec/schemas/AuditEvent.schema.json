@@ -5,7 +5,7 @@
       "oneOf": [
         {
           "const": "allow",
-          "description": "The action was allowed and done.",
+          "description": "The action is allowed.",
           "type": "string"
         },
         {
@@ -28,7 +28,7 @@
       "type": "string"
     },
     "AuditAction": {
-      "description": "An audited kind of action. The names are those of RFC 0011's authorization `Action`,\nplus `change_policy`, so a denied access records the action that was tried (`delete`\nwith `deny`).",
+      "description": "An audited kind of action. The names are those of RFC 0011's authorization `Action`,\nplus `reject` and `change_policy`, so a denied access records the action that was tried\n(`delete` with `deny`).",
       "oneOf": [
         {
           "const": "read",
@@ -77,7 +77,7 @@
         },
         {
           "const": "promote",
-          "description": "Promoting knowledge to a wider scope.",
+          "description": "Promoting knowledge to a wider scope. The target is where the knowledge came from\n(its thread, run or source).",
           "type": "string"
         },
         {
@@ -406,7 +406,7 @@
     },
     "decision": {
       "$ref": "#/$defs/AccessDecision",
-      "description": "Whether it was allowed."
+      "description": "Whether it was allowed. An event is recorded when the decision is made, whatever\nhappens to the action afterwards."
     },
     "principal": {
       "$ref": "#/$defs/Principal",

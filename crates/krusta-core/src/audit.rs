@@ -48,7 +48,8 @@ pub struct AuditEvent {
     pub action: AuditAction,
     /// What it was done to.
     pub target: AuditTarget,
-    /// Whether it was allowed.
+    /// Whether it was allowed. An event is recorded when the decision is made, whatever
+    /// happens to the action afterwards.
     pub decision: AccessDecision,
     /// When it happened, by the clock of whoever built the event. Sinks list events in
     /// the order they were recorded, not by `at`.
@@ -82,23 +83,24 @@ impl AuditEvent {
     ///
     /// `invalid_input` naming the first unknown value.
     pub fn validate(&self) -> Result<()> {
-        let unknown = if self.action == AuditAction::Unknown {
-            Some("action")
-        } else if self.target == AuditTarget::Unknown {
-            Some("target")
-        } else if self.decision == AccessDecision::Unknown {
-            Some("decision")
-        } else if self.principal.subject() == &Principal::Unknown {
-            Some("principal")
-        } else {
-            None
-        };
-        match unknown {
-            Some(field) => Err(Error::invalid_input(format!(
+        let unknown = |field: &str| {
+            Err(Error::invalid_input(format!(
                 "an audit event needs a known {field}"
-            ))),
-            None => Ok(()),
+            )))
+        };
+        if self.action == AuditAction::Unknown {
+            return unknown("action");
         }
+        if self.target == AuditTarget::Unknown {
+            return unknown("target");
+        }
+        if self.decision == AccessDecision::Unknown {
+            return unknown("decision");
+        }
+        if self.principal.subject() == &Principal::Unknown {
+            return unknown("principal");
+        }
+        Ok(())
     }
 
     /// The same event, at another time (an event recorded after the fact, or a test).
@@ -109,8 +111,8 @@ impl AuditEvent {
 }
 
 /// An audited kind of action. The names are those of RFC 0011's authorization `Action`,
-/// plus `change_policy`, so a denied access records the action that was tried (`delete`
-/// with `deny`).
+/// plus `reject` and `change_policy`, so a denied access records the action that was tried
+/// (`delete` with `deny`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -135,7 +137,8 @@ pub enum AuditAction {
     /// Rejecting a tool call that needed approval (RFC 0010). With `deny`, the principal
     /// was not allowed to reject it.
     Reject,
-    /// Promoting knowledge to a wider scope.
+    /// Promoting knowledge to a wider scope. The target is where the knowledge came from
+    /// (its thread, run or source).
     Promote,
     /// Moving a thread or resource to another project.
     MoveProject,
@@ -196,7 +199,7 @@ pub enum AuditTarget {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AccessDecision {
-    /// The action was allowed and done.
+    /// The action is allowed.
     Allow,
     /// The action was refused: the principal may not do it.
     Deny,
