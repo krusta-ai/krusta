@@ -66,7 +66,7 @@ function Chat({ agentId }: { agentId: string }) {
             updateLast((turn) => ({ ...turn, run_id: runId }));
           },
           onEvent: (event) => {
-            activeRun.current ??= event.run_id;
+            activeRun.current = event.type === "run_finished" ? undefined : (activeRun.current ?? event.run_id);
             updateLast((turn) => applyEvent(turn, event));
           },
         },
@@ -107,7 +107,10 @@ function Chat({ agentId }: { agentId: string }) {
   const lastTurn = turns.at(-1);
   const runningId = lastTurn?.role === "assistant" ? lastTurn.run_id : undefined;
   const stop = () => {
-    if (runningId) void cancelRun(runningId).catch(() => undefined);
+    // The ref, not the turn: it is cleared once the run ends, so a finished run is never
+    // cancelled and a stopped one is not cancelled twice.
+    if (activeRun.current) void cancelRun(activeRun.current).catch(() => undefined);
+    activeRun.current = undefined;
     abort?.abort();
   };
 
