@@ -84,7 +84,9 @@ async fn wrong_credentials_are_unauthorized() {
     };
     let store = R2BlobStore::with_endpoint(
         &endpoint,
-        R2Credentials::new("wrong", "wrong-secret").unwrap(),
+        // Shaped like real R2 keys (32 and 64 hex digits): R2 answers a malformed key id
+        // with `400 InvalidArgument` before it checks the signature.
+        R2Credentials::new("0".repeat(32), "0".repeat(64)).unwrap(),
         "krusta-test",
         "auto",
     )
