@@ -98,6 +98,8 @@ pub struct VectorMatch {
 ///
 /// - `create_index` with the same settings twice succeeds; with other dimensions or
 ///   metric it fails with `conflict`.
+/// - `create_index` may fail with `unsupported` for a dimension count the backend cannot
+///   store (Cloudflare Vectorize: 32 to 1536).
 /// - Every operation on an unknown index fails with `not_found`.
 /// - `upsert` and `query` fail with `invalid_input` when a vector does not have the
 ///   index's dimensions, and `upsert` writes nothing in that case.

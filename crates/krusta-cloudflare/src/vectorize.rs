@@ -21,7 +21,7 @@ pub const MAX_TOP_K: u32 = 50;
 /// Most metadata indexes per Vectorize index (Vectorize limit).
 pub const MAX_METADATA_INDEXES: usize = 10;
 /// Dimension counts an index may have (Vectorize limit).
-const DIMENSIONS: std::ops::RangeInclusive<usize> = 32..=1536;
+const DIMENSION_RANGE: std::ops::RangeInclusive<usize> = 32..=1536;
 /// Longest vector id, in bytes (Vectorize limit).
 const MAX_ID_BYTES: usize = 64;
 /// Vectorize filters only see the first 64 bytes of an indexed string.
@@ -96,9 +96,9 @@ struct IndexInfo {
 ///   `euclidean` and the negated dot product for `dot-product`. The latter two are negated
 ///   so that higher is more similar, as the trait requires.
 /// - **Limits**: `top_k` above [`MAX_TOP_K`] fails with `unsupported` (Vectorize caps
-///   queries that return metadata at 50); ids are 1 to 64 bytes; an index has 32 to 1536 dimensions
-///   (`create_index` fails with `unsupported` outside that range);
-///   an upsert of more than 5000 records is sent in several requests and is not atomic.
+///   queries that return metadata at 50); ids are 1 to 64 bytes; an index has 32 to 1536
+///   dimensions (`create_index` fails with `unsupported` outside that range); an upsert of
+///   more than 5000 records is sent in several requests and is not atomic.
 ///
 /// ```no_run
 /// use std::time::Duration;
@@ -574,11 +574,11 @@ impl VectorStore for VectorizeStore {
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
-        if !DIMENSIONS.contains(&dimensions) {
+        if !DIMENSION_RANGE.contains(&dimensions) {
             return Err(Error::unsupported(format!(
                 "Vectorize indexes have {} to {} dimensions, asked for {dimensions}",
-                DIMENSIONS.start(),
-                DIMENSIONS.end()
+                DIMENSION_RANGE.start(),
+                DIMENSION_RANGE.end()
             )));
         }
         let compare = |info: IndexInfo| {

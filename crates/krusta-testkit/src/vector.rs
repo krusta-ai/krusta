@@ -23,8 +23,9 @@ pub async fn run_all<V: VectorStore, F: Fn() -> V>(make: F) {
 /// (Cloudflare Vectorize takes 32 to 1536).
 pub const DIMENSIONS: usize = 32;
 
-/// `head` padded with zeros to [`DIMENSIONS`] components. Trailing zeros change no
-/// cosine, Euclidean or dot-product ranking, so checks can reason in three dimensions.
+/// `head` padded with zeros to [`DIMENSIONS`] components (a longer `head` is returned
+/// unchanged). Trailing zeros change no cosine, Euclidean or dot-product score, so checks
+/// can reason in three dimensions.
 ///
 /// ```
 /// let v = krusta_testkit::vector::padded(&[1.0, 2.0]);
