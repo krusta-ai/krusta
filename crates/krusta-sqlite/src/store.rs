@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
+use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
-use krusta_core::run::Run;
+use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_store.sql"),
     include_str!("sql/0002_thread_owner.sql"),
+    include_str!("sql/0003_queued_runs.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -30,6 +31,13 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
 ///   `(run_id, seq)`, in a write transaction: of several writers racing on the same `seq`,
 ///   exactly one wins and the others get `conflict`.
+/// - `transition_run` reads the stored run, compares its status with `from` and replaces
+///   it inside one `BEGIN IMMEDIATE` transaction, which holds the database write lock
+///   from the read to the commit: of several writers racing from the same status, exactly
+///   one sees it and wins.
+/// - Queued-run records are JSON documents in their own table, keyed by run id and
+///   independent of the run row (a record may exist without its run and the other way
+///   round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -645,6 +653,84 @@ impl RunStore for SqliteStore {
         })
         .transpose()
     }
+
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        if to.id != *id {
+            return Err(Error::invalid_input(format!(
+                "transition_run: run `{}` given for id `{id}`",
+                to.id
+            )));
+        }
+        let id = id.clone();
+        let body = to_json(to)?;
+        self.write(move |tx| {
+            // The immediate transaction holds the write lock from this read to the commit,
+            // so no other writer can change the run in between.
+            let stored = tx
+                .prepare_cached("SELECT body FROM krusta_runs WHERE id = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
+                        .optional()
+                })
+                .map_err(Error::backend)?;
+            let Some(stored) = stored else {
+                return Ok(false);
+            };
+            // Decoded like `get_run`, so the status compared is the one it would return.
+            let current: Run = from_json(&stored, "run")?;
+            if current.status() != from {
+                return Ok(false);
+            }
+            tx.prepare_cached("UPDATE krusta_runs SET body = ?2 WHERE id = ?1")
+                .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
+                .map_err(Error::backend)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        let id = id.clone();
+        let body = to_json(queued)?;
+        self.write(move |tx| {
+            tx.prepare_cached(
+                "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, ?2) \
+                 ON CONFLICT (run_id) DO UPDATE SET body = excluded.body",
+            )
+            .and_then(|mut stmt| stmt.execute(params![id.as_str(), body]))
+            .map_err(Error::backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        let id = id.clone();
+        let body = self
+            .call(move |conn| {
+                conn.prepare_cached("SELECT body FROM krusta_queued_runs WHERE run_id = ?1")
+                    .and_then(|mut stmt| {
+                        stmt.query_row([id.as_str()], |row| row.get::<_, String>(0))
+                            .optional()
+                    })
+                    .map_err(Error::backend)
+            })
+            .await?;
+        body.map(|body| from_json(&body, "queued run")).transpose()
+    }
+
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        let id = id.clone();
+        self.write(move |tx| {
+            tx.execute(
+                "DELETE FROM krusta_queued_runs WHERE run_id = ?1",
+                [id.as_str()],
+            )
+            .map_err(Error::backend)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -653,8 +739,9 @@ mod tests {
     use std::thread::{self, ThreadId};
     use std::time::Duration;
 
-    use krusta_core::connector::{Thread, ThreadStore};
-    use krusta_core::id::ResourceId;
+    use krusta_core::connector::{RunStore, Thread, ThreadStore};
+    use krusta_core::id::{AgentId, ResourceId, RunId};
+    use krusta_core::run::{Run, RunStatus};
     use krusta_core::{Error, ErrorCode};
     use rusqlite::params;
 
@@ -740,6 +827,39 @@ mod tests {
             source.downcast_ref::<std::num::TryFromIntError>().is_some(),
             "{source:?}"
         );
+    }
+
+    /// Stored run and queued-run JSON that does not decode is corrupt stored data:
+    /// `backend` with the cause attached, from `get_queued_run` and `transition_run`.
+    #[tokio::test]
+    async fn corrupt_stored_queued_runs_and_runs_are_backend_errors() {
+        let store = SqliteStore::in_memory().unwrap();
+        let run = Run::for_agent(AgentId::try_from("agent").unwrap());
+        store.put_run(&run).await.unwrap();
+        store
+            .call(|conn| {
+                conn.execute_batch(
+                    "UPDATE krusta_runs SET body = 'not json'; \
+                     INSERT INTO krusta_queued_runs (run_id, body) VALUES ('x', '{');",
+                )
+                .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+
+        let err = store
+            .get_queued_run(&RunId::try_from("x").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
+
+        let err = store
+            .transition_run(&run.id, RunStatus::Pending, &run)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
     }
 
     /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.

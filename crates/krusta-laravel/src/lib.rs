@@ -5,12 +5,16 @@
 //! authentication ([`KrustaUser`], [`caller`]), and Krusta errors turned into Laravel errors
 //! with the right HTTP status ([`to_laravel_error`]).
 //!
+//! The app builds a [`Krusta`] service from its agents and a store, and mounts the HTTP API
+//! v1 in its own route file with [`routes`]. Laravel authenticates each request and
+//! [`LaravelAuth`] makes its user the Krusta caller, so each user sees only their own runs,
+//! threads and traces.
+//!
 //! With a database driver feature, [`LaravelStore`] keeps threads, messages, runs and
 //! checkpoints on the app's own database connection, in tables that the package migrations
 //! create when the app runs `laravel migrate`.
 //!
-//! The routes that mount the HTTP API v1 inside the app, the `Krusta` service and queued
-//! runs follow in later releases, as described in RFC 0007.
+//! Queued runs follow in a later release, as described in RFC 0007.
 //!
 //! # Features
 //!
@@ -19,15 +23,21 @@
 //!   one that matches the app's own `laravel-rust` database driver feature (MariaDB uses
 //!   `mysql`).
 
+mod auth;
 mod caller;
 mod error;
+mod krusta;
 mod provider;
+mod routes;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 mod store;
 
+pub use auth::{LaravelAuth, LaravelCaller};
 pub use caller::{KrustaUser, caller};
 pub use error::to_laravel_error;
+pub use krusta::Krusta;
 pub use provider::KrustaServiceProvider;
+pub use routes::{forward, routes};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
 pub use store::LaravelStore;
 

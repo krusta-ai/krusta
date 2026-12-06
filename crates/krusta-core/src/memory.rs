@@ -16,13 +16,14 @@ use serde_json::{Map, Value};
 
 use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
-    Queue, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    Queue, QueuedRun, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery, VectorRecord,
+    VectorStore,
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, ResourceId, RunId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
-use crate::run::Run;
+use crate::run::{Run, RunStatus};
 use crate::time::Timestamp;
 
 /// Locks a mutex, turning a poisoned lock (a panic in another thread) into an error
@@ -58,6 +59,7 @@ struct StoreState {
     messages: HashMap<ThreadId, Vec<Message>>,
     runs: HashMap<RunId, Run>,
     checkpoints: HashMap<RunId, BTreeMap<u64, Checkpoint>>,
+    queued_runs: HashMap<RunId, QueuedRun>,
 }
 
 /// A [`Store`](crate::connector::Store) in process memory. Data is lost on exit.
@@ -201,6 +203,38 @@ impl RunStore for MemoryStore {
             .get(run)
             .and_then(|history| history.last_key_value())
             .map(|(_, checkpoint)| checkpoint.clone()))
+    }
+    async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+        if to.id != *id {
+            return Err(Error::invalid_input(format!(
+                "transition_run: run `{}` given for id `{id}`",
+                to.id
+            )));
+        }
+        let mut state = lock(&self.state)?;
+        match state.runs.get_mut(id) {
+            Some(run) if run.status() == from => {
+                *run = to.clone();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+        lock(&self.state)?
+            .queued_runs
+            .insert(id.clone(), queued.clone());
+        Ok(())
+    }
+
+    async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+        Ok(lock(&self.state)?.queued_runs.get(id).cloned())
+    }
+
+    async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+        lock(&self.state)?.queued_runs.remove(id);
+        Ok(())
     }
 }
 

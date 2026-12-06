@@ -13,14 +13,14 @@ use futures_core::stream::BoxStream;
 use super::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
     ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
-    Queue, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore, TraceExporter,
-    VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    Queue, QueuedRun, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread, ThreadStore,
+    TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
 use crate::error::Result;
 use crate::id::{JobId, ResourceId, RunId, SandboxId, ThreadId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
-use crate::run::Run;
+use crate::run::{Run, RunStatus};
 use crate::trace::SpanRecord;
 
 macro_rules! forward {
@@ -68,6 +68,18 @@ macro_rules! forward {
             }
             async fn latest_checkpoint(&self, run: &RunId) -> Result<Option<Checkpoint>> {
                 (**self).latest_checkpoint(run).await
+            }
+            async fn transition_run(&self, id: &RunId, from: RunStatus, to: &Run) -> Result<bool> {
+                (**self).transition_run(id, from, to).await
+            }
+            async fn put_queued_run(&self, id: &RunId, queued: &QueuedRun) -> Result<()> {
+                (**self).put_queued_run(id, queued).await
+            }
+            async fn get_queued_run(&self, id: &RunId) -> Result<Option<QueuedRun>> {
+                (**self).get_queued_run(id).await
+            }
+            async fn delete_queued_run(&self, id: &RunId) -> Result<()> {
+                (**self).delete_queued_run(id).await
             }
         }
 
