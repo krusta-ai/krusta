@@ -97,7 +97,7 @@ pub(crate) fn public() -> Router<ServerState> {
 
 /// Answer for unknown paths under `/v1`.
 pub(crate) async fn not_found() -> ApiError {
-    ApiError(Error::new(ErrorCode::NotFound, "no such route"))
+    ApiError(Error::new(ErrorCode::RouteNotFound, "no such route"))
 }
 
 async fn health() -> Json<HealthResponse> {

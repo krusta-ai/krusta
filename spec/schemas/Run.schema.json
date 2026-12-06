@@ -39,6 +39,11 @@
           "type": "string"
         },
         {
+          "const": "route_not_found",
+          "description": "The request path matches no route of the HTTP API. Unlike [`NotFound`](Self::NotFound),\nit says nothing about whether a resource exists: the URL is wrong. Only sent by the\nHTTP API.",
+          "type": "string"
+        },
+        {
           "const": "conflict",
           "description": "The operation conflicts with the current state (for example an invalid run transition).",
           "type": "string"

@@ -27,6 +27,10 @@ pub enum ErrorCode {
     InvalidInput,
     /// The referenced entity does not exist.
     NotFound,
+    /// The request path matches no route of the HTTP API. Unlike [`NotFound`](Self::NotFound),
+    /// it says nothing about whether a resource exists: the URL is wrong. Only sent by the
+    /// HTTP API.
+    RouteNotFound,
     /// The operation conflicts with the current state (for example an invalid run transition).
     Conflict,
     /// The caller is not authenticated or not allowed to do this.
@@ -64,7 +68,7 @@ impl ErrorCode {
         match self {
             Self::InvalidInput => 400,
             Self::Unauthorized => 401,
-            Self::NotFound => 404,
+            Self::NotFound | Self::RouteNotFound => 404,
             Self::Conflict => 409,
             Self::RateLimited => 429,
             Self::Cancelled => 499,
@@ -80,6 +84,7 @@ impl ErrorCode {
         match self {
             Self::InvalidInput => "invalid_input",
             Self::NotFound => "not_found",
+            Self::RouteNotFound => "route_not_found",
             Self::Conflict => "conflict",
             Self::Unauthorized => "unauthorized",
             Self::Timeout => "timeout",
@@ -226,6 +231,7 @@ mod tests {
         for code in [
             InvalidInput,
             NotFound,
+            RouteNotFound,
             Conflict,
             Unauthorized,
             Timeout,

@@ -537,3 +537,19 @@ async fn a_wrong_base_url_is_an_error_not_absence() {
     let thread = ThreadId::try_from("t_nope").unwrap();
     assert!(client.get_thread(&thread).await.is_err());
 }
+
+#[tokio::test]
+async fn a_base_url_ending_in_v1_is_an_error_not_absence() {
+    // Requests go to `/v1/v1/...`, which the server answers with its own envelope, but
+    // with `route_not_found` instead of `not_found`.
+    let server = start_server(no_cut()).await;
+    let client = Client::new(&format!("{}/v1", server.url))
+        .unwrap()
+        .with_token(TOKEN);
+    let run = RunId::try_from("run_nope").unwrap();
+    let err = client.get_run(&run).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RouteNotFound);
+    let thread = ThreadId::try_from("t_nope").unwrap();
+    let err = client.get_thread(&thread).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::RouteNotFound);
+}
