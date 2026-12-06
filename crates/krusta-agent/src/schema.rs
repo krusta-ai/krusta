@@ -209,8 +209,12 @@ impl<'a> Sketcher<'a> {
                     .and_then(Value::as_array)
                     .map(|r| r.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
+                // Sorted by name, whether or not `serde_json` keeps insertion order (its
+                // `preserve_order` feature may be on in the build).
+                let mut properties: Vec<(&String, &Value)> = properties.iter().collect();
+                properties.sort_unstable_by_key(|(name, _)| *name);
                 let fields: Vec<String> = properties
-                    .iter()
+                    .into_iter()
                     .map(|(name, field)| {
                         let optional = if required.contains(&name.as_str()) {
                             ""
@@ -312,7 +316,7 @@ mod tests {
         let schema = crate::structured::output_schema::<Weather>();
         assert_eq!(
             sketch(&schema),
-            // Fields come in the order of `serde_json::Map`: sorted by name.
+            // Fields are sorted by name.
             r#"{ celsius?: number | null, city: string, days: { max: integer }[], sky: "Clear" | "Cloudy", tags: string[] }"#
         );
     }
