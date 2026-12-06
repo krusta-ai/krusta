@@ -109,6 +109,7 @@ fn answer_text(text: &str) -> Option<(&str, bool)> {
 /// waiting for its low half). `None` when no value has started. A root number or literal
 /// counts only once `complete` says the text is whole: until then it may still grow.
 pub(crate) fn parse_partial(text: &str, complete: bool) -> Option<Value> {
+    // Only a shortcut: when the whole text does not parse, the scan below still runs.
     let closed = text.trim_end().ends_with(['}', ']', '"']);
     if (complete || closed)
         && let Ok(value) = serde_json::from_str(text)

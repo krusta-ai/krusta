@@ -37,7 +37,9 @@ pub enum StructuredEvent<T> {
     Run(RunEvent),
     /// The answer of the current model request so far, parsed leniently: open strings,
     /// arrays and objects are closed; a trailing partial number, key, literal or escape
-    /// sequence is dropped. Sent only when it changed. Not validated against `T`.
+    /// sequence is dropped. Sent only when it changed. Not validated against `T`. A root
+    /// number or literal in a fenced block appears only once its fence is closed, since
+    /// until then it may still grow.
     Partial(Value),
     /// The parsed answer's root is an array (for `final_answer`, after unwrapping
     /// `{ value }`), and element `index` is complete (another element or the closing
