@@ -5,12 +5,12 @@ use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, backend, execute, get, query, query_opt, to_i64};
+use crate::{PgPool, backend, execute, get, query, query_opt, stored_id, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -57,8 +57,8 @@ const THREAD_COLUMNS: &str = "id, resource_id, title, metadata, created_at";
 fn thread_from_row(row: &Row) -> Result<Thread> {
     let Json(metadata): Json<Map<String, Value>> = get(row, 3)?;
     Ok(Thread {
-        id: ThreadId::try_from(get::<String>(row, 0)?)?,
-        resource_id: ResourceId::try_from(get::<String>(row, 1)?)?,
+        id: stored_id::<ThreadId>(row, 0, "thread id")?,
+        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
         title: get(row, 2)?,
         metadata,
         created_at: Timestamp(get(row, 4)?),
@@ -180,7 +180,15 @@ impl ThreadStore for PostgresStore {
         let bodies = messages
             .iter()
             .map(serde_json::to_value)
-            .collect::<Result<Vec<Value>, _>>()?;
+            .collect::<Result<Vec<Value>, _>>()
+            .map_err(|err| {
+                // A message that cannot be serialized is a bug, not bad input.
+                Error::new(
+                    ErrorCode::Internal,
+                    format!("cannot serialize message: {err}"),
+                )
+                .with_source(err)
+            })?;
         let count = i64::try_from(bodies.len()).map_err(|_| {
             Error::invalid_input(format!("message count {} is too large", bodies.len()))
         })?;
