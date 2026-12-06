@@ -25,6 +25,7 @@
 //! application table into them fails the migration before it changes anything.
 //! Stop processes running an earlier release before opening the file with this one: their
 //! reads are not bound to a tenant.
+//! Schema version 5 adds `krusta_run_claims`, the run claims of RFC 0012.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads
