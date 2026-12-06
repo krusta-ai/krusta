@@ -42,7 +42,8 @@ Other commands: `cargo xtask schema` (regenerate `spec/schemas/` after changing 
     `Error::not_found`, `Error::conflict`, `Error::backend`, ... Never `unwrap`, `expect`
     or `panic!` outside tests.
 11. Storage reads return `Result<Option<T>>`; absence is not an error.
-12. Public types are `Send + Sync` and public futures `Send`; async traits meant for `dyn` use `#[async_trait]`.
+12. Public types are `Send + Sync` (a builder that is moved, never shared, may be only
+    `Send`) and public futures `Send`; async traits meant for `dyn` use `#[async_trait]`.
 13. No blocking I/O inside `async fn`; use `tokio::task::spawn_blocking`. That includes
     `std::fs`, `rust-embed` in debug builds without `debug-embed`, and a `Drop` that does
     I/O (closing a database) on a runtime thread. Long CPU work also moves off the runtime,

@@ -37,7 +37,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::connector::ModelInfo;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::id::AgentId;
 use crate::time::Timestamp;
 
@@ -574,7 +574,7 @@ impl AppConfig {
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(self)
             .map(|json| json + "\n")
-            .map_err(Error::backend)
+            .map_err(|err| Error::new(ErrorCode::Internal, err.to_string()).with_source(err))
     }
 }
 
@@ -684,7 +684,7 @@ pub fn read_small_file(path: &Path) -> Result<String> {
         ) {
             Error::invalid_input(message)
         } else {
-            Error::new(crate::error::ErrorCode::Backend, message).with_source(err)
+            Error::new(ErrorCode::Backend, message).with_source(err)
         }
     };
     // Refuse FIFOs, devices and directories before opening: reading them could block.
