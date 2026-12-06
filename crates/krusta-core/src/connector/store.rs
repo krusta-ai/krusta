@@ -426,8 +426,9 @@ pub trait ThreadStore: Send + Sync {
 ///     whose `tenant_id` differs from the `tenant` argument. A `run` of `finish_step` that
 ///     is not the record's run is `invalid_input`, like `to.id` of `transition_run`.
 ///   - Errors come in this order, and each writes nothing: first the checks of the
-///     arguments alone (`internal` for a tenant or fence mismatch, then `invalid_input`
-///     for a run mismatch or a record's state or attempt), then `unsupported` for a tenant
+///     arguments alone (`invalid_input` for a run mismatch of `finish_step`, checked
+///     first like `to.id` of `transition_fenced_run`, then `internal` for a tenant or fence
+///     mismatch, then `invalid_input` for a record's state or attempt), then `unsupported` for a tenant
 ///     the backend cannot keep ([`ensure_local_tenant`]), then the checks against storage
 ///     (`conflict` for a stale fence, then `not_found`, then the state, `seq` or attempt
 ///     `conflict`).
