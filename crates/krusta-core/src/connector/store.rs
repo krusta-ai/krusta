@@ -1,12 +1,14 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::CreateRunRequest;
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::{ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use crate::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
 use crate::principal::{Principal, PrincipalKey};
@@ -413,6 +415,22 @@ pub trait ThreadStore: Send + Sync {
 ///     `transition_fenced_run` checks `to.id` first, like `transition_run`.
 ///   - `put_run` and `transition_run` do not touch a run's claim. A worker that holds a
 ///     claim writes the run only through the fenced methods.
+/// - Recovery (RFC 0012) is optional too: `list_lapsed_claims`, `hold_lease` and
+///   `release_lease` come together or not at all, and only with run claims. They are the
+///   only methods that span tenants: the worker that restarts lapsed runs serves every
+///   tenant of the store.
+///   - `list_lapsed_claims` returns up to `limit` claims, of any tenant, that were not
+///     released and expired at least `grace` ago by the store's clock, and whose run
+///     exists and is not terminal; oldest `expires_at` first. A claim taken again since
+///     is no longer lapsed, so a recovery worker that claims what it read never reads it
+///     twice. `limit` 0 returns nothing; `grace` beyond [`ClaimTtl::MAX`] is
+///     `invalid_input`.
+///   - `hold_lease` takes lease `name` for `owner`, expiring `ttl` from now, when it is
+///     free (never held, released, or expired) or already held by `owner`, and returns
+///     it; while another owner holds it live, it returns `Ok(None)` and changes nothing.
+///     Calling it again before expiry keeps the lease.
+///   - `release_lease` frees lease `name` when `owner` holds it, and does nothing
+///     otherwise.
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// Inserts or replaces a run in its `tenant_id`.
@@ -538,6 +556,37 @@ pub trait RunStore: Send + Sync {
     ) -> Result<bool> {
         let _ = (tenant, id, from, to, fence);
         Err(Error::unsupported("this store cannot keep run claims"))
+    }
+
+    /// Up to `limit` claims of any tenant that lapsed at least `grace` ago while their run
+    /// was active, oldest first: the runs a recovery worker restarts.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let _ = (grace, limit);
+        Err(Error::unsupported("this store cannot recover runs"))
+    }
+
+    /// Takes or keeps lease `name` for `owner` until `ttl` from now. `Ok(None)` while
+    /// another owner holds it.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let _ = (name, owner, ttl);
+        Err(Error::unsupported("this store cannot recover runs"))
+    }
+
+    /// Frees lease `name` if `owner` holds it.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let _ = (name, owner);
+        Err(Error::unsupported("this store cannot recover runs"))
     }
 }
 
