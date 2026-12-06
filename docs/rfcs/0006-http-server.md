@@ -213,8 +213,9 @@ breaking change.
 - **Threads:** the server records the owner in `Thread.owner` when it creates the thread
   (on the first run that names it). `GET`/`DELETE /v1/threads/{id}` and
   `GET /v1/threads/{id}/messages` answer as for an unknown thread to anyone else (`DELETE`
-  stays `204` and deletes nothing). The owner check comes before the resource-mismatch
-  `conflict`, which is only for the caller's own threads. `ThreadStore` backends store and
+  stays `204` and deletes nothing). A run that names another caller's thread is `404`;
+  this check comes before the resource-mismatch `conflict`, which is only for the caller's
+  own threads. `ThreadStore` backends store and
   return `owner` unchanged (conformance suite); SQL backends add a nullable `owner` column
   in a new migration.
 - **Resources:** a resource belongs to the owner of its threads. Before creating a thread
@@ -223,15 +224,17 @@ breaking change.
   of a resource share one owner, that thread's owner is the resource's. A resource of
   another caller makes the run `404`, so an agent's resource-scoped memory never runs for
   another caller, and `GET /v1/threads?resource_id=` lists nothing (an empty page) for it.
-  Listing and reading still check each thread's own `owner`, so a broken invariant never
-  exposes another caller's thread.
+  Listing and reading still check each thread's own `owner` (so a page can hold fewer than
+  `limit` items, as for traces), and a broken invariant never exposes another caller's
+  thread.
 - **Taken ids:** ids are global, so creating a thread or claiming a resource under an id
   that another caller already uses answers `404`, which shows that the id is taken.
   Applications should use generated thread ids (`ThreadId::generate`) and resource ids
   scoped per user.
 - **Traces:** a trace is visible only to a caller that owns every run named by a
   `krusta.run.id` attribute in its spans; a run that cannot be read back counts as not
-  owned. A trace that names no run is visible only to callers without user and tenant.
+  owned. To find those runs, the listing reads each trace on the page (`get_trace`). A
+  trace that names no run is visible only to callers without user and tenant.
   `TraceSummary.run_id` stays the root span's run. The listing filters each page, so a
   page can hold fewer than `limit` items, even none while `next_cursor` is set: clients
   keep paging.
@@ -243,7 +246,9 @@ breaking change.
   application code that use `ServerState::store()` must check `Owner::owns` with `Caller`
   and set `Thread.owner` themselves. A thread recreated without an owner (for example by
   memory after the thread was deleted mid-run) is hidden from callers with a user or
-  tenant.
+  tenant. While such a thread is the newest of its resource, the resource has no owner,
+  so runs in it answer `404` to its owner until an operator deletes or backfills the
+  thread.
 
 ### Authentication and middleware (issue #34)
 
@@ -350,15 +355,17 @@ PR that adds it (AGENTS.md rule 5):
 ## Open questions
 
 - Two callers that create the first thread of the same new resource at the same moment
-  can both pass the resource check. The loser's thread is still filtered by its own owner
-  (see Resources); a stored resource record is phase 6 (#138).
+  can both pass the resource check. Each caller still sees only its own thread (see
+  Resources), and from then on the owner of the newer thread holds the resource; closing
+  the race needs a stored resource record, phase 6 (#138).
 - A resource is owned only while it has threads. A resource whose threads were all
   deleted, or that never had one, is free to claim, along with anything else keyed by its
   `resource_id` (tool data, future working memory or semantic recall, which record no
   owner). Any feature that stores data per resource without a thread must record an
   `Owner` or wait for a stored resource record.
 - Sharing between users of the same tenant.
-- Filtering a trace listing reads each named run (one `get_run` per run).
+- Filtering a trace listing reads each trace (`get_trace`) and each run it names
+  (`get_run`); a `TraceQuery` that returns run ids per trace would avoid this.
 - Durable, multi-instance event logs (Redis Streams / Postgres) for resume across
   instances: phase 6 with the `PubSub` trait.
 - `GET /v1/runs` lists only the runs in memory. Listing older runs from storage needs a
