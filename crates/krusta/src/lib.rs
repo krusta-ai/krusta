@@ -17,7 +17,9 @@
 //! ```
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
-pub use krusta_core::{app, connector, event, id, message, page, run, time, tool, trace};
+pub use krusta_core::{
+    api, app, connector, event, id, message, page, run, runner, time, tool, trace,
+};
 
 #[cfg(feature = "memory")]
 pub use krusta_core::memory;
@@ -26,6 +28,10 @@ pub use krusta_core::memory;
 /// Microsoft Foundry, Cloudflare AI Gateway and Workers AI.
 #[cfg(feature = "rig")]
 pub use krusta_model_rig as models;
+
+/// HTTP API v1 server (`krusta-server`). Feature `server`.
+#[cfg(feature = "server")]
+pub use krusta_server as server;
 
 /// `PostgreSQL` backends: `Store`, `VectorStore` (pgvector) and `Queue`. Feature `postgres`.
 #[cfg(feature = "postgres")]

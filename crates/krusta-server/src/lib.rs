@@ -1,0 +1,423 @@
+//! HTTP API v1 of [Krusta](https://krusta.ai): serve agents over HTTP with Axum.
+//!
+//! The routes, bodies and errors follow `spec/openapi/v1.yaml`; the design is RFC 0006.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use krusta_server::{Server, SimpleAuth};
+//! # async fn run(agent: Arc<dyn krusta_core::runner::AgentRunner>) -> krusta_core::Result<()> {
+//! Server::builder()
+//!     .agent(agent)
+//!     .auth(Arc::new(SimpleAuth::new().token("change-me", "admin")?))
+//!     .build()?
+//!     .serve("127.0.0.1:4111")
+//!     .await
+//! # }
+//! ```
+//!
+//! What it gives you:
+//!
+//! - JSON routes for agents, runs, threads and traces under `/v1`.
+//! - Runs that outlive the request, streamed as Server-Sent Events. A client that loses
+//!   the connection reconnects to `/v1/runs/{id}/events` with `Last-Event-ID` and gets
+//!   exactly the events it missed ([`StreamConfig`] bounds what is kept).
+//! - Bearer-token auth ([`SimpleAuth`], or your own [`Authenticator`]); `/v1/health` and
+//!   routes added with [`ServerBuilder::merge`] stay public.
+//! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
+//!   and the authenticated [`Caller`]; and any Tower middleware ([`ServerBuilder::layer`]).
+
+mod auth;
+mod error;
+mod routes;
+mod runs;
+mod state;
+mod traces;
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::HeaderValue;
+use axum::response::IntoResponse;
+use axum::routing::Route;
+use krusta_core::connector::Store;
+use krusta_core::memory::MemoryStore;
+use krusta_core::runner::AgentRunner;
+use krusta_core::{Error, Result};
+use tower::{Layer, Service};
+use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
+
+pub use auth::{API_KEY_ENV, Authenticator, Caller, SimpleAuth};
+pub use error::ApiError;
+pub use routes::RUN_ID_HEADER;
+pub use runs::{RunManager, StreamConfig};
+pub use state::ServerState;
+pub use traces::{MemoryTraces, TraceQuery};
+
+/// Environment variable read by [`Server::serve_from_env`].
+pub const ADDR_ENV: &str = "KRUSTA_ADDR";
+/// Address used when [`ADDR_ENV`] is not set.
+pub const DEFAULT_ADDR: &str = "127.0.0.1:4111";
+/// How long shutdown waits for open requests (such as SSE streams) before closing them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Origins allowed to call the API from a browser on another origin.
+///
+/// The default allows none: browsers can only call the API from the same origin (for
+/// example the Studio served by the same server).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CorsConfig {
+    /// Exact origins, for example `https://app.example.com`.
+    pub allowed_origins: Vec<HeaderValue>,
+}
+
+impl CorsConfig {
+    /// Allows `origin`. Fails with `invalid_input` when it is not a valid header value.
+    pub fn allow_origin(mut self, origin: &str) -> Result<Self> {
+        let value = HeaderValue::from_str(origin)
+            .map_err(|_| Error::invalid_input(format!("invalid origin `{origin}`")))?;
+        self.allowed_origins.push(value);
+        Ok(self)
+    }
+}
+
+type RouterFn = Box<dyn FnOnce(Router) -> Router + Send>;
+
+/// Configures a [`Server`]. Start with [`Server::builder`].
+#[must_use]
+pub struct ServerBuilder {
+    agents: Vec<Arc<dyn AgentRunner>>,
+    store: Option<Arc<dyn Store>>,
+    traces: Option<Arc<dyn TraceQuery>>,
+    auth: Option<Arc<dyn Authenticator>>,
+    streams: StreamConfig,
+    cors: CorsConfig,
+    routes: Vec<Router<ServerState>>,
+    merged: Vec<Router>,
+    layers: Vec<RouterFn>,
+}
+
+impl std::fmt::Debug for ServerBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerBuilder")
+            .field("agents", &self.agents.len())
+            .field("auth", &self.auth.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerBuilder {
+    /// Registers an agent. Two agents with the same id make [`ServerBuilder::build`] fail
+    /// with `conflict`.
+    pub fn agent(mut self, agent: Arc<dyn AgentRunner>) -> Self {
+        self.agents.push(agent);
+        self
+    }
+
+    /// Where threads, messages and runs live. Default: an in-memory store.
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Serves `/v1/traces` from `traces`. Without it those routes answer `unsupported`.
+    pub fn traces(mut self, traces: Arc<dyn TraceQuery>) -> Self {
+        self.traces = Some(traces);
+        self
+    }
+
+    /// Requires authentication on the API (except `/v1/health`) and on custom routes.
+    /// Without it the API is open.
+    pub fn auth(mut self, auth: Arc<dyn Authenticator>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// Limits of the run event logs.
+    pub fn streams(mut self, config: StreamConfig) -> Self {
+        self.streams = config;
+        self
+    }
+
+    /// Cross-origin access for browsers.
+    pub fn cors(mut self, cors: CorsConfig) -> Self {
+        self.cors = cors;
+        self
+    }
+
+    /// Adds custom routes that receive the [`ServerState`] and require the same
+    /// authentication as the API. Paths must not overlap the API's (`/v1/...`).
+    ///
+    /// ```
+    /// use axum::{Router, extract::State, routing::get};
+    /// use krusta_server::{Caller, Server, ServerState};
+    ///
+    /// async fn count(State(state): State<ServerState>, Caller(who): Caller) -> String {
+    ///     format!("{:?} sees {} agents", who.user_id, state.agents().count())
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .routes(Router::new().route("/custom/count", get(count)))
+    ///     .build()?;
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn routes(mut self, router: Router<ServerState>) -> Self {
+        self.routes.push(router);
+        self
+    }
+
+    /// Merges a router as-is, without authentication: for example the Studio's static
+    /// assets (`krusta_studio::router()`). It may set a fallback.
+    pub fn merge(mut self, router: Router) -> Self {
+        self.merged.push(router);
+        self
+    }
+
+    /// Applies a Tower layer to every route (API, custom and merged). Layers added later
+    /// wrap the earlier ones.
+    pub fn layer<L>(mut self, layer: L) -> Self
+    where
+        L: Layer<Route> + Clone + Send + Sync + 'static,
+        L::Service: Service<Request> + Clone + Send + Sync + 'static,
+        <L::Service as Service<Request>>::Response: IntoResponse + 'static,
+        <L::Service as Service<Request>>::Error: Into<Infallible> + 'static,
+        <L::Service as Service<Request>>::Future: Send + 'static,
+    {
+        self.layers
+            .push(Box::new(move |router| router.layer(layer)));
+        self
+    }
+
+    /// Builds the server. Fails with `conflict` on duplicate agent ids or overlapping
+    /// routes.
+    pub fn build(self) -> Result<Server> {
+        let mut agents = BTreeMap::new();
+        for agent in self.agents {
+            match agents.entry(agent.id().clone()) {
+                Entry::Occupied(e) => {
+                    return Err(Error::conflict(format!(
+                        "two agents have the id `{}`",
+                        e.key()
+                    )));
+                }
+                Entry::Vacant(e) => {
+                    e.insert(agent);
+                }
+            }
+        }
+        let has_auth = self.auth.is_some();
+        let store = self
+            .store
+            .unwrap_or_else(|| Arc::new(MemoryStore::default()));
+        let runs = Arc::new(RunManager::new(Arc::clone(&store), self.streams));
+        let state = ServerState::new(agents, store, runs, self.traces);
+
+        let auth_layer =
+            axum::middleware::from_fn_with_state(self.auth.clone(), auth::require_auth);
+        let api = routes::public()
+            .merge(routes::protected().route_layer(auth_layer.clone()))
+            .fallback(routes::not_found);
+        let mut app: Router<ServerState> = Router::new().nest("/v1", api);
+        for custom in self.routes {
+            app = try_merge(app, custom.route_layer(auth_layer.clone()))?;
+        }
+        let mut router: Router = app.with_state(state.clone());
+        for merged in self.merged {
+            router = try_merge(router, merged)?;
+        }
+        if !self.cors.allowed_origins.is_empty() {
+            router = router.layer(
+                CorsLayer::new()
+                    .allow_origin(self.cors.allowed_origins)
+                    .allow_methods(AllowMethods::mirror_request())
+                    .allow_headers(AllowHeaders::mirror_request())
+                    .expose_headers([axum::http::HeaderName::from_static(RUN_ID_HEADER)]),
+            );
+        }
+        for layer in self.layers {
+            router = layer(router);
+        }
+        Ok(Server {
+            state,
+            router,
+            has_auth,
+        })
+    }
+}
+
+/// Axum panics when merged routers overlap; turn that into a `conflict` error.
+fn try_merge<S: Clone + Send + Sync + 'static>(a: Router<S>, b: Router<S>) -> Result<Router<S>> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| a.merge(b)))
+        .map_err(|_| Error::conflict("custom routes overlap existing routes"))
+}
+
+/// A configured Krusta HTTP server. Cheap to clone.
+#[derive(Clone)]
+pub struct Server {
+    state: ServerState,
+    router: Router,
+    has_auth: bool,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("state", &self.state)
+            .field("has_auth", &self.has_auth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// Starts configuring a server.
+    pub fn builder() -> ServerBuilder {
+        ServerBuilder {
+            agents: Vec::new(),
+            store: None,
+            traces: None,
+            auth: None,
+            streams: StreamConfig::default(),
+            cors: CorsConfig::default(),
+            routes: Vec::new(),
+            merged: Vec::new(),
+            layers: Vec::new(),
+        }
+    }
+
+    /// The complete Axum router, to embed in another app or test with `tower::ServiceExt`.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// Shared state (agents, store, runs).
+    pub fn state(&self) -> &ServerState {
+        &self.state
+    }
+
+    /// Serves on `addr` until SIGINT or SIGTERM.
+    pub async fn serve(self, addr: impl tokio::net::ToSocketAddrs) -> Result<()> {
+        self.serve_with_shutdown(addr, shutdown_signal()).await
+    }
+
+    /// Serves on [`ADDR_ENV`] (`KRUSTA_ADDR`), or [`DEFAULT_ADDR`] when unset.
+    pub async fn serve_from_env(self) -> Result<()> {
+        let addr = match std::env::var(ADDR_ENV) {
+            Ok(addr) => addr,
+            Err(std::env::VarError::NotPresent) => DEFAULT_ADDR.to_owned(),
+            Err(err) => return Err(err.into()),
+        };
+        self.serve(addr).await
+    }
+
+    /// Serves on `addr` until `signal` completes, then stops accepting connections and
+    /// waits up to 10 seconds for open requests.
+    pub async fn serve_with_shutdown(
+        self,
+        addr: impl tokio::net::ToSocketAddrs,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| Error::invalid_input(format!("cannot bind: {e}")).with_source(e))?;
+        let local = listener.local_addr().map_err(Error::backend)?;
+        self.warn_if_open(local);
+        tracing::info!(addr = %local, "krusta server listening");
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            signal.await;
+            stop_tx.send_replace(true);
+        });
+        let mut graceful = stop_rx.clone();
+        let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
+            let _ = graceful.wait_for(|stop| *stop).await;
+        });
+        let mut deadline = stop_rx;
+        tokio::select! {
+            result = serve => result.map_err(Error::backend),
+            () = async move {
+                let _ = deadline.wait_for(|stop| *stop).await;
+                tokio::time::sleep(SHUTDOWN_GRACE).await;
+            } => {
+                tracing::warn!("closing requests still open after the shutdown grace period");
+                Ok(())
+            }
+        }
+    }
+
+    fn warn_if_open(&self, addr: SocketAddr) {
+        if !self.has_auth && !addr.ip().is_loopback() {
+            tracing::warn!(
+                addr = %addr,
+                "serving the API without authentication on a non-loopback address"
+            );
+        }
+    }
+}
+
+/// Completes on Ctrl-C or, on Unix, SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+/// Re-exported for custom routes and middleware.
+pub use axum;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::id::AgentId;
+
+    #[test]
+    fn duplicate_agents_are_rejected() {
+        struct A(AgentId);
+        #[async_trait::async_trait]
+        impl AgentRunner for A {
+            fn id(&self) -> &AgentId {
+                &self.0
+            }
+            fn tools(&self) -> Vec<krusta_core::tool::ToolSpec> {
+                vec![]
+            }
+            async fn start(
+                &self,
+                _input: krusta_core::runner::RunInput,
+            ) -> Result<futures_util::stream::BoxStream<'static, krusta_core::event::RunEvent>>
+            {
+                Err(Error::unsupported("test"))
+            }
+        }
+        let id = AgentId::try_from("a").unwrap();
+        let err = Server::builder()
+            .agent(Arc::new(A(id.clone())))
+            .agent(Arc::new(A(id)))
+            .build()
+            .unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::Conflict);
+    }
+}

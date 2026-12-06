@@ -20,6 +20,7 @@ krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
 krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
 krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
 krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
+krusta-server = { path = "crates/krusta-server", version = "0.0.0" }
 
 async-trait = "0.1"
 futures-core = "0.3"
@@ -45,8 +46,14 @@ quick-xml = { version = "0.41", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "multipart"] }
 sha2 = "0.10"
 
-# Test-only.
+# HTTP server (krusta-server; axum is also used by backend tests as a fake server).
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tower = { version = "0.5", default-features = false }
+tower-http = { version = "0.6", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+# Test-only.
+http-body-util = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 wiremock = "0.6"
 

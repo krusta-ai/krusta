@@ -1,0 +1,79 @@
+//! State shared by every handler.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use krusta_core::connector::Store;
+use krusta_core::id::AgentId;
+use krusta_core::runner::AgentRunner;
+
+use crate::runs::RunManager;
+use crate::traces::TraceQuery;
+
+/// What handlers (including custom routes) can reach: agents, the store, live runs and
+/// traces. Cheap to clone.
+///
+/// Custom routes added with [`ServerBuilder::routes`](crate::ServerBuilder::routes) receive
+/// it through `axum::extract::State<ServerState>`.
+#[derive(Clone)]
+pub struct ServerState {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
+    store: Arc<dyn Store>,
+    runs: Arc<RunManager>,
+    traces: Option<Arc<dyn TraceQuery>>,
+}
+
+impl std::fmt::Debug for ServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerState")
+            .field("agents", &self.inner.agents.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerState {
+    pub(crate) fn new(
+        agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
+        store: Arc<dyn Store>,
+        runs: Arc<RunManager>,
+        traces: Option<Arc<dyn TraceQuery>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                agents,
+                store,
+                runs,
+                traces,
+            }),
+        }
+    }
+
+    /// The agent with `id`, if registered.
+    pub fn agent(&self, id: &AgentId) -> Option<Arc<dyn AgentRunner>> {
+        self.inner.agents.get(id).cloned()
+    }
+
+    /// Every registered agent, ordered by id.
+    pub fn agents(&self) -> impl Iterator<Item = &Arc<dyn AgentRunner>> {
+        self.inner.agents.values()
+    }
+
+    /// Threads, messages and runs.
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.inner.store
+    }
+
+    /// Live runs: start, resume, cancel, subscribe to events.
+    pub fn runs(&self) -> &Arc<RunManager> {
+        &self.inner.runs
+    }
+
+    /// Trace reader, when configured.
+    pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>> {
+        self.inner.traces.as_ref()
+    }
+}
