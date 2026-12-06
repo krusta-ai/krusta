@@ -59,6 +59,9 @@ pub struct Lease {
 ///   again with `attempts` increased by one.
 /// - `ack` and `nack` fail with `conflict` when the lease is no longer held (the job was
 ///   acked, or its visibility ended and another worker reserved it).
+/// - `ack` and `nack` match a lease on its queue too: a lease whose `job.queue` is not the
+///   queue its job was reserved from fails with `conflict` and changes nothing (so
+///   [`TenantQueue`](super::TenantQueue) keeps tenants apart on every backend).
 #[async_trait]
 pub trait Queue: Send + Sync {
     /// Adds a job.
