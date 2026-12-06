@@ -454,6 +454,7 @@ impl Sampler {
     }
 
     /// [`Sampler::Custom`] from a closure or any [`ShouldSample`].
+    #[must_use]
     pub fn custom(sampler: impl ShouldSample + 'static) -> Self {
         Self::Custom(std::sync::Arc::new(sampler))
     }

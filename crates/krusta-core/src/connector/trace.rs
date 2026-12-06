@@ -98,9 +98,15 @@ impl<E: TraceExporter> SampledExporter<E> {
 #[async_trait]
 impl<E: TraceExporter> TraceExporter for SampledExporter<E> {
     async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.sampler, Sampler::AlwaysOn) {
+            return self.inner.export(spans).await;
+        }
         let decisions = self.decide(spans);
         if decisions.values().all(|keep| *keep) {
-            // Nothing dropped (an empty batch included): forward without copying.
+            // Nothing dropped: forward without copying.
             return self.inner.export(spans).await;
         }
         let kept: Vec<SpanRecord> = spans
@@ -172,7 +178,10 @@ mod tests {
     #[tokio::test]
     async fn custom_sampler_keeps_whole_traces_by_their_root() {
         let recorder = Arc::new(Recorder::default());
-        let sampler = Sampler::custom(|ctx: &SamplingContext<'_>| {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let sampler = Sampler::custom(move |ctx: &SamplingContext<'_>| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             ctx.root
                 .and_then(|root| root.attributes.get("gen_ai.agent.name"))
                 .and_then(serde_json::Value::as_str)
@@ -190,6 +199,11 @@ mod tests {
         let sent = batches(&recorder);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0], [spans[0].clone(), spans[2].clone()]);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "decided once per trace"
+        );
     }
 
     #[tokio::test]
