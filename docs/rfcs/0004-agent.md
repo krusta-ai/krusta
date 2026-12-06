@@ -146,6 +146,8 @@ pub struct AgentOutput {
     pub text: String,             // text of the last assistant message
     pub finish_reason: FinishReason,  // of the last model call
     pub stop: StopReason,
+    pub approval: Option<ToolApprovalRequest>,  // calls waiting when stop is Suspended
+    pub trace_id: Option<TraceId>,  // the run's trace; None without an exporter
 }
 impl AgentOutput { pub fn usage(&self) -> Usage; }
 
