@@ -13,6 +13,8 @@ type ErrorCode =
   | "timeout"
   | "cancelled"
   | "rate_limited"
+  | "policy_denied"
+  | "budget_exceeded"
   | "model"
   | "tool"
   | "backend"

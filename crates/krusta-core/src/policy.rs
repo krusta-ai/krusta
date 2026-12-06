@@ -98,7 +98,7 @@ pub struct PolicyContext {
     pub thread_id: Option<ThreadId>,
     /// The caller's context (user, tenant, values), shared by every call of the run.
     pub request: Arc<RequestContext>,
-    /// True on the pass after a person approved the call with edited arguments. `Ask`
+    /// True on the pass after a person approved or edited the call. `Ask`
     /// then allows the call, since a person just approved these arguments; `Deny` still
     /// wins.
     pub approved: bool,

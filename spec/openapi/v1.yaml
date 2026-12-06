@@ -161,7 +161,8 @@ paths:
         `ToolApprovalResponse.schema.json`, such as `{"approved": true}`: approved calls run,
         declined ones send the model an error result with the reason, and an approved call
         with an `output` sends the model that value without running the tool. A payload that
-        does not match the pending calls is `invalid_input` and leaves the run suspended.
+        does not match the pending calls is `invalid_input`, and an approval with edited
+        `arguments` is `unsupported` (501) for now; both leave the run suspended.
       requestBody:
         required: true
         content:

@@ -434,7 +434,8 @@ pub struct ToolCallApproval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
     /// Run the call with these arguments instead of the model's: a person edited them
-    /// before approving. Not allowed with `output` or with `approved: false`. They are
+    /// before approving. Not allowed with `output` or with `approved: false`; JSON `null`
+    /// counts as absent. They are
     /// validated and checked by the policies again, like the model's (RFC 0012).
     ///
     /// Not supported yet: an entry with `arguments` is refused with `unsupported` and the

@@ -650,6 +650,18 @@ async fn edited_arguments_are_refused_until_supported_and_change_nothing() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
 
+    // An invalid entry after a valid edited one is still reported as invalid.
+    let mut mixed = edited(true, None);
+    mixed.calls.push(ToolCallApproval {
+        call_id: call_id("nope"),
+        approved: true,
+        reason: None,
+        output: None,
+        arguments: None,
+    });
+    let err = agent.resume(&run_id, mixed).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+
     assert!(refund.contexts.lock().unwrap().is_empty());
     assert!(agent.pending_approval(&run_id).is_some());
 }
