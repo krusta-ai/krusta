@@ -1,0 +1,17 @@
+[package]
+name = "krusta-example-support-bot"
+description = "Krusta example: a support bot with FAQ search, tickets and conversation memory."
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+krusta = { path = "../../crates/krusta" }
+krusta-example-common = { path = "../common" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -131,6 +131,7 @@ hotspots; guidance only, never fails; report shape in `xtask/src/metrics.rs`).
 - `crates/krusta-core`: contracts (wire types, errors, connector traits, memory backends).
 - `crates/krusta-testkit`: conformance suites.
 - `crates/krusta-cli`: the `krusta` command (`new`, `dev`, `build`; RFC 0005). Templates in `templates/`.
+- `examples/`: runnable examples on the public API, tested in CI (`examples/README.md`).
 - `spec/`: language-neutral contract (JSON Schema, OpenAPI).
 - `xtask/`: repository automation.
 - `docs/rfcs/`: design decisions.
