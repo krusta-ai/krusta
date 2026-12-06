@@ -57,7 +57,6 @@ use std::time::Duration;
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result};
 use rig_core::DynModel;
-use rig_core::catalog::Transport;
 use rig_core::http_client::{
     self, DynHttpClient, Exchange, HeaderMap, HeaderValue, HttpClientExt, HttpMiddleware,
 };
@@ -67,6 +66,7 @@ use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::serde_json;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
+use crate::providers::shared_http;
 use crate::{RigEmbedding, RigModel};
 
 /// [`ModelInfo::provider`](krusta_core::connector::ModelInfo::provider) for Workers AI models
@@ -459,13 +459,6 @@ impl HttpMiddleware for CloudflareHeaders {
         }
         Box::pin(async { Ok(()) })
     }
-}
-
-/// The shared reqwest client.
-fn shared_http() -> Result<DynHttpClient> {
-    Transport::default()
-        .shared()
-        .ok_or_else(|| Error::unsupported("an HTTP client (rig-core's `reqwest` feature)"))
 }
 
 /// `config` on `http`, with `headers` added to every request.

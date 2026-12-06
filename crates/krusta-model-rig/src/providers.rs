@@ -38,7 +38,9 @@
 
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result};
+use rig_core::catalog::Transport;
 use rig_core::client::env::EnvError;
+use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::{Anthropic, AnthropicConfig};
 use rig_core::providers::gemini::{Gemini, GeminiConfig};
 use rig_core::providers::ollama::{Ollama, OllamaConfig};
@@ -210,6 +212,15 @@ pub(crate) fn non_empty(what: &str, value: String) -> Result<String> {
 /// Rig's environment errors name the variable, never its value.
 pub(crate) fn env_error(err: EnvError) -> Error {
     Error::invalid_input(err.to_string()).with_source(err)
+}
+
+/// Rig's process-wide reqwest client, shared by the Foundry and Cloudflare providers.
+///
+/// Fails with `unsupported` when rig-core is built without its `reqwest` feature.
+pub(crate) fn shared_http() -> Result<DynHttpClient> {
+    Transport::default()
+        .shared()
+        .ok_or_else(|| Error::unsupported("no HTTP client: rig-core's `reqwest` feature is off"))
 }
 
 #[cfg(test)]
