@@ -293,8 +293,8 @@ makes sure each Laravel user is a distinct, non-empty owner (`LaravelAuth` with
 - Threads and messages: only the user whose run created the thread sees them.
 - Resources: ids are global (RFC 0006, "Taken ids"), so apps use one resource id per user
   that other callers cannot guess, for example a random UUID generated once and stored on
-  the user's row, and generated thread ids. Ids derived from the user id (`user:5`) are
-  predictable, so another caller could claim one first.
+  the user's row. Ids derived from the user id (`user:5`) are predictable, so another
+  caller could claim one first. Apps also use generated thread ids.
 - Runs: owner-checked live and when read back from the store, so queued runs are too.
 - Traces: visible only to a caller that owns every run they name (a trace naming no run is
   visible to no Laravel user).
