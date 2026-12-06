@@ -458,8 +458,8 @@ of the run; providers apply it to the text answer,
 tool calls are unaffected, so tools still work. The last assistant text is parsed as JSON;
 the first fenced code block (```` ```json ````, any other tag or none) is accepted when the bare text does not parse.
 
-When the schema's root `type` is not `"object"` (`Vec<T>`, a number, a string, an enum,
-an `Option`), the native `output_schema` is wrapped as `{ value }` exactly like the
+When the schema's root `type` is absent or not the string `"object"` (`Vec<T>`, a
+number, a string, an enum, an `Option`), the native `output_schema` is wrapped as `{ value }` exactly like the
 `final_answer` tool's input schema (below): `$defs` move to the new root and a `$ref` to
 `#` (a recursive root) is retargeted to `#/properties/value`. Providers' strict structured
 output (OpenAI's, for one) requires an object root and rejects others with an error that
@@ -472,9 +472,9 @@ stored messages keep the answer as the model wrote it. Schemas in instructions
 (`System`, `LastUserMessage`) are never wrapped, and after the `Auto` fallback requests
 carry no `output_schema`, so their answers are not unwrapped. (The `final_answer` tool
 takes `value` whatever other keys the arguments have, since the provider holds tool
-arguments to the tool's schema. A `T` whose own valid value is an object with the single
-key `value` would be unwrapped by mistake; that is rare enough to leave as an open
-question.)
+arguments to the tool's schema; a missing `value` gives `null`. A `T` whose own valid
+value is an object with the single key `value` would be unwrapped by mistake: see the
+open questions.)
 
 - **Retry.** When parsing fails (invalid JSON or a serde mismatch with `T`) and
   `structured_retries` (default 1) remain, the agent appends a user message with the serde
@@ -568,7 +568,8 @@ question.)
       /// strings, arrays and objects are closed; a trailing partial number, key, literal
       /// or escape sequence is dropped. Sent only when it changed. Not validated
       /// against `T`. With a wrapped `output_schema`, the `value` of a root object
-      /// (none until `value` starts), otherwise the root as it is.
+      /// whose keys so far are only `value` (none until `value` starts), otherwise the
+      /// root as it is, matching the final unwrapping.
       Partial(Value),
       /// The parsed answer's root is an array (for `final_answer` or a wrapped
       /// `output_schema`, after unwrapping `{ value }`; then the array's own closing
@@ -832,6 +833,10 @@ Rules of `http_fetch`:
 
 ## Open questions
 
+- **Unwrapping a wrapped `output_schema`**: an answer that is an object with the single key
+  `value` is unwrapped, so a `T` whose own valid value has that shape (an enum variant
+  renamed to `value`, say) is misread. Rare; a marker key could replace `value` if it
+  happens.
 - **Trace content**: spans carry no prompts, answers, tool arguments or results
   (`gen_ai.input.messages` and friends). Opt-in content capture needs a redaction story.
 - **Trace context propagation**: a run always starts a new trace. Joining a caller's trace
