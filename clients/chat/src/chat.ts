@@ -77,7 +77,9 @@ export interface ChatOptions {
   initialMessages?: readonly Message[];
   /**
    * Remembers the run in progress under `storageKey`, so that {@link Chat.restore} (called
-   * by the framework adapters when they mount) reattaches after a page reload.
+   * by the framework adapters when they mount) reattaches after a page reload. Used only
+   * with a `threadId` or a `storageKey`: otherwise the key would not survive a reload or
+   * would be shared by unrelated chats.
    */
   storage?: RunStorage;
   /** Key used in `storage`; defaults to `krusta-chat:<agentId>:<threadId>`. */
@@ -170,10 +172,13 @@ function isAbort(error: unknown): boolean {
  * ```
  */
 export function createChat(options: ChatOptions): Chat {
-  const { client, agentId, storage } = options;
+  const { client, agentId } = options;
   // Without a thread every message would start over: give the chat one when it has an owner.
   const threadId = options.threadId ?? (options.resourceId === undefined ? undefined : newThreadId());
   const storageKey = options.storageKey ?? `krusta-chat:${agentId}:${threadId ?? ""}`;
+  // A generated thread id changes on every load, and without a thread the key would be
+  // shared by unrelated chats: remember runs only under a key the app controls.
+  const storage = options.threadId !== undefined || options.storageKey !== undefined ? options.storage : undefined;
   const listeners = new Set<() => void>();
   let state: ChatState = { status: "ready", turns: turnsFromMessages(options.initialMessages ?? []), threadId };
   let current: Operation | undefined;
@@ -199,12 +204,12 @@ export function createChat(options: ChatOptions): Chat {
     }
   };
 
-  /** Cancels a run on the server, reporting a failure in the state. */
-  const cancel = async (runId: string) => {
+  /** Cancels a run on the server, reporting a failure in the state unless `quiet`. */
+  const cancel = async (runId: string, quiet = false) => {
     try {
       await client.cancelRun(runId);
     } catch (error) {
-      setState({ error: toKrustaError(error) });
+      if (!quiet) setState({ error: toKrustaError(error) });
     }
   };
 
@@ -234,12 +239,13 @@ export function createChat(options: ChatOptions): Chat {
         if (op.cancelOnStart) {
           // Stopped before the run id was known: cancel the run now that it is.
           op.abort.abort();
-          void cancel(event.run_id);
+          // Another operation may own the state by now: do not report there.
+          void cancel(event.run_id, true);
           break;
         }
         if (op.abort.signal.aborted) break;
         updateTurn(turnId, (turn) => applyEvent(turn, event));
-        if (remembered !== event.run_id) {
+        if (remembered !== event.run_id && current === op) {
           remembered = event.run_id;
           remember(event.run_id);
         }
@@ -248,7 +254,7 @@ export function createChat(options: ChatOptions): Chat {
           const part = turn?.role === "assistant" ? turn.parts.at(-1) : undefined;
           suspended = { runId: event.run_id, reason: event.reason, payload: event.payload ?? null };
           if (part?.type === "suspended" && part.toolCall) suspended.toolCall = part.toolCall;
-        } else if (event.type === "run_finished") {
+        } else if (event.type === "run_finished" && current === op) {
           remember(undefined);
         }
       }
@@ -260,7 +266,7 @@ export function createChat(options: ChatOptions): Chat {
         );
         // The run may still be going (for example the reconnect budget ran out): forget it
         // only when the server no longer has it, so a reload can still reattach.
-        if (isGone(failure)) remember(undefined);
+        if (isGone(failure) && current === op) remember(undefined);
       }
     }
     if (current !== op) return failure; // Stopped, detached, or a newer operation took over.
@@ -374,7 +380,7 @@ export function createChat(options: ChatOptions): Chat {
         if (current !== op) return;
         current = undefined;
         const failure = toKrustaError(error);
-        if (isGone(failure)) remember(undefined);
+        if (isGone(failure) && current === op) remember(undefined);
         else setState({ error: failure });
         return;
       }

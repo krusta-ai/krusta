@@ -162,18 +162,18 @@ describe("createChat", () => {
 
   it("restores a suspended run as a pending approval", async () => {
     const storage = memoryStorage();
-    storage.setItem("krusta-chat:a:", "run-1");
+    storage.setItem("krusta-chat:a:t", "run-1");
     const { client } = fakeClient([[env(0, "run_started"), suspended(1)]]);
-    const chat = createChat({ client, agentId: "a", storage });
+    const chat = createChat({ client, agentId: "a", threadId: "t", storage });
     await chat.restore();
     expect(chat.getState()).toMatchObject({ status: "awaiting_approval", pendingApproval: { runId: "run-1" } });
   });
 
   it("forgets a remembered run the server no longer knows", async () => {
     const storage = memoryStorage();
-    storage.setItem("krusta-chat:a:", "run-1");
+    storage.setItem("krusta-chat:a:t", "run-1");
     const { client } = fakeClient([[notFound()]]);
-    const chat = createChat({ client, agentId: "a", storage });
+    const chat = createChat({ client, agentId: "a", threadId: "t", storage });
     await chat.restore();
     expect(chat.getState()).toMatchObject({ status: "ready", turns: [], error: undefined });
     expect(storage.items.size).toBe(0);
@@ -199,7 +199,7 @@ describe("createChat", () => {
       },
     };
     const { client } = fakeClient([[env(0, "run_started"), finished(1)]]);
-    const chat = createChat({ client, agentId: "a", storage });
+    const chat = createChat({ client, agentId: "a", threadId: "t", storage });
     await chat.restore();
     await chat.send("hi");
     expect(lastTurn(chat)).toMatchObject({ status: "completed" });
@@ -281,5 +281,15 @@ describe("createChat", () => {
     expect(threads[0]).toMatch(/^[A-Za-z0-9_.:-]+$/);
     expect(threads[1]).toBe(threads[0]);
     expect(chat.getState().threadId).toBe(threads[0]);
+  });
+
+  it("does not use storage without a thread id or key", async () => {
+    const storage = memoryStorage();
+    const { client } = fakeClient([[env(0, "run_started"), finished(1)]]);
+    const chat = createChat({ client, agentId: "a", resourceId: "u1", storage });
+    const writes: string[] = [];
+    storage.setItem = (key: string) => void writes.push(key);
+    await chat.send("hi");
+    expect(writes).toEqual([]);
   });
 });

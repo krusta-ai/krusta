@@ -57,7 +57,7 @@ export function xsrfFetch(options: XsrfFetchOptions = {}): typeof globalThis.fet
   const headerName = options.headerName ?? "X-XSRF-TOKEN";
   const cookies = options.cookies ?? (() => globalThis.document?.cookie ?? "");
   const inner = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
-  return (input, init) => {
+  return async (input, init) => {
     const origin = options.origin ?? globalThis.location?.origin;
     // Relative URLs are resolved against the origin, as the browser would.
     const resolved = typeof input === "string" && origin !== undefined ? new URL(input, origin) : input;

@@ -166,13 +166,13 @@ describe("react useChat", () => {
     const { StrictMode } = await import("react");
     const { memoryStorage } = await import("./helpers.js");
     const storage = memoryStorage();
-    storage.setItem("krusta-chat:support:", "run-1");
+    storage.setItem("krusta-chat:support:t", "run-1");
     // StrictMode mounts, unmounts (detach) and mounts again: only the second mount streams.
     const { client, calls } = fakeClient([[env(0, "run_started"), env(1, "text_delta", { text: "back" }), finished(2)]]);
     const root = document.createElement("div");
     document.body.append(root);
     const reactRoot = createRoot(root);
-    act(() => reactRoot.render(createElement(StrictMode, null, createElement(ReactChat, { client, agentId: "support", storage }))));
+    act(() => reactRoot.render(createElement(StrictMode, null, createElement(ReactChat, { client, agentId: "support", threadId: "t", storage }))));
     cleanup = () => act(() => reactRoot.unmount());
     await act(flush);
     expect(calls.filter((c) => c.method === "streamRunEvents")).toHaveLength(1);
