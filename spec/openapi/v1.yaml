@@ -13,6 +13,8 @@ info:
     HTTP status follows the error code
     (invalid_input 400, unauthorized 401, budget_exceeded 402, policy_denied 403,
     not_found and route_not_found 404, conflict 409, rate_limited 429, cancelled 499, internal 500, unsupported 501, model/tool/backend 502, timeout 504).
+    An unknown path under /v1, or a known path with a method it does not have, answers
+    route_not_found (404); for a wrong method the `Allow` header lists the methods the path has.
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
