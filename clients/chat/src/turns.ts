@@ -8,7 +8,7 @@
  */
 
 import type { ErrorBody, EventEnvelope, Message, RunStatus } from "@krusta/client";
-import { type ToolCallRequest, toolCallFromPayload } from "./approval.js";
+import { type ToolCallRequest, toolCallsFromPayload } from "./approval.js";
 
 export type { ToolCallRequest } from "./approval.js";
 
@@ -35,8 +35,8 @@ export interface SuspendedPart {
   reason: string;
   /** Data sent by the server with the suspension. */
   payload: unknown;
-  /** The tool call to approve, when the payload describes one. */
-  toolCall?: ToolCallRequest;
+  /** The tool calls to approve, in call order; empty when the payload describes none. */
+  toolCalls: ToolCallRequest[];
   /** What the user answered, once they did. */
   decision?: "approved" | "rejected";
 }
@@ -125,9 +125,9 @@ export function applyEvent(turn: AssistantTurn, event: EventEnvelope): Assistant
     case "tool_result":
       return { ...next, parts: attachResult(turn.parts, event.call_id, event.output, event.is_error ?? false) };
     case "suspended": {
-      const toolCall = toolCallFromPayload(event.payload);
-      const part: SuspendedPart = { type: "suspended", reason: event.reason, payload: event.payload ?? null };
-      return { ...next, status: "suspended", parts: [...turn.parts, toolCall ? { ...part, toolCall } : part] };
+      const payload = event.payload ?? null;
+      const part: SuspendedPart = { type: "suspended", reason: event.reason, payload, toolCalls: toolCallsFromPayload(payload) };
+      return { ...next, status: "suspended", parts: [...turn.parts, part] };
     }
     case "run_finished":
       return { ...next, status: event.status, usage: event.usage, error: event.error ?? undefined };

@@ -26,7 +26,7 @@
 
 export { createChat } from "./chat.js";
 export type { Chat, ChatOptions, ChatState, ChatStatus, PendingApproval, RunStorage } from "./chat.js";
-export { approvalPayload, toolCallFromPayload } from "./approval.js";
+export { approvalPayload, toolCallsFromPayload } from "./approval.js";
 export { applyEvent, decide, emptyAssistantTurn, turnsFromMessages } from "./turns.js";
 export { xsrfFetch } from "./xsrf.js";
 export type { XsrfFetchOptions } from "./xsrf.js";
