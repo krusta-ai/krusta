@@ -16,8 +16,8 @@ use krusta_core::app::{AppConfig, AppManifest};
 use krusta_core::audit::AuditEvent;
 use krusta_core::connector::{Checkpoint, Thread};
 use krusta_core::dataset::{
-    Dataset, DatasetItem, DatasetPatch, ItemFilter, ItemRevision, ItemWrite, NewDataset, NewItem,
-    SnapshotHeader, VersionInfo,
+    Dataset, DatasetItem, DatasetPatch, ItemFilter, ItemRevision, ItemWrite, ItemWriteResult,
+    NewDataset, NewItem, SnapshotHeader, VersionInfo,
 };
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
@@ -107,6 +107,7 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         NewItem,
         ItemRevision,
         ItemWrite,
+        ItemWriteResult,
         ItemFilter,
         VersionInfo,
         SnapshotHeader,

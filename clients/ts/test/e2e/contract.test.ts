@@ -233,6 +233,15 @@ async function rejects(promise: Promise<unknown>, status: number, code: string):
   expect((error as KrustaError).code).toBe(code);
 }
 
+/** The body of a successful `raw` call, or throws the mapped {@link KrustaError}. */
+async function ok<T>(call: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
+  const { data, error, response } = await call;
+  if (!response.ok || error !== undefined) {
+    throw KrustaError.fromResponse(response.status, response.statusText, error);
+  }
+  return data as T;
+}
+
 async function drain<T>(events: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
   for await (const event of events) out.push(event);
@@ -312,6 +321,47 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(detail.spans.length).toBeGreaterThan(0);
   });
 
+  it("datasets: create, update, write items, read at a version, history, delete", async () => {
+    const raw = krusta.raw;
+    const dataset = await ok(raw.POST("/v1/datasets", { body: { name: `contract-${unique}` } }));
+    const path = { dataset_id: dataset.id };
+    expect((await ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } }))).name).toBe(dataset.name);
+    const listed = await ok(raw.GET("/v1/datasets", { params: { query: { limit: 100 } } }));
+    expect(listed.items.map((d) => d.id)).toContain(dataset.id);
+    const renamed = await ok(
+      raw.PATCH("/v1/datasets/{dataset_id}", { params: { path }, body: { description: "Contract test." } }),
+    );
+    expect(renamed.description).toBe("Contract test.");
+
+    const first = await ok(
+      raw.POST("/v1/datasets/{dataset_id}/items", {
+        params: { path },
+        body: { expected_version: 0, upsert: [{ input: "What is the refund window?", ground_truth: "30 days", source: { type: "manual" } }] },
+      }),
+    );
+    expect(first.version).toBe(1);
+    const items = await ok(raw.GET("/v1/datasets/{dataset_id}/items", { params: { path, query: { q: "refund" } } }));
+    const itemId = items.items[0]!.id;
+    await ok(
+      raw.POST("/v1/datasets/{dataset_id}/items", {
+        params: { path },
+        body: { expected_version: 1, upsert: [{ id: itemId, input: "What is the refund window now?", source: { type: "manual" } }] },
+      }),
+    );
+    const itemPath = { ...path, item_id: itemId };
+    const old = await ok(
+      raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", { params: { path: itemPath, query: { version: 1 } } }),
+    );
+    expect(old.input).toBe("What is the refund window?");
+    const history = await ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", { params: { path: itemPath } }));
+    expect(history.items.map((r) => r.version)).toEqual([1, 2]);
+    const versions = await ok(raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } }));
+    expect(versions.items.map((v) => v.version)).toEqual([2, 1]);
+
+    await ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path } }));
+    await rejects(ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })), 404, "not_found");
+  });
+
   it("errors use the Error response of each route family", async () => {
     await rejects(krusta.createRun("no-such-agent", input("x")), 404, "not_found");
     await rejects(krusta.getRun("no-such-run"), 404, "not_found");
@@ -338,6 +388,21 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => anonymous.listRuns(),
       () => anonymous.getTrace("0".repeat(32)),
     ];
+    const raw = anonymous.raw;
+    const path = { dataset_id: "no-such-dataset" };
+    const itemPath = { ...path, item_id: "no-such-item" };
+    calls.push(
+      () => ok(raw.GET("/v1/datasets")),
+      () => ok(raw.POST("/v1/datasets", { body: { name: "x" } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })),
+      () => ok(raw.PATCH("/v1/datasets/{dataset_id}", { params: { path }, body: {} })),
+      () => ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/items", { params: { path } })),
+      () => ok(raw.POST("/v1/datasets/{dataset_id}/items", { params: { path }, body: { delete: ["x"] } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", { params: { path: itemPath } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", { params: { path: itemPath } })),
+    );
     for (const call of calls) await rejects(call(), 401, "unauthorized");
   });
 

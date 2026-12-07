@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use krusta_core::connector::{AuditSink, Store};
+use krusta_core::connector::{AuditSink, DatasetStore, Store};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
@@ -28,6 +28,7 @@ struct Inner {
     runs: Arc<RunManager>,
     traces: Option<Arc<dyn TraceQuery>>,
     audit: Option<Arc<dyn AuditSink>>,
+    datasets: Option<Arc<dyn DatasetStore>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -45,6 +46,7 @@ impl ServerState {
         runs: Arc<RunManager>,
         traces: Option<Arc<dyn TraceQuery>>,
         audit: Option<Arc<dyn AuditSink>>,
+        datasets: Option<Arc<dyn DatasetStore>>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -53,6 +55,7 @@ impl ServerState {
                 runs,
                 traces,
                 audit,
+                datasets,
             }),
         }
     }
@@ -93,5 +96,12 @@ impl ServerState {
     /// configured: custom routes record the actions they audit (policy changes, ...) here.
     pub fn audit(&self) -> Option<&Arc<dyn AuditSink>> {
         self.inner.audit.as_ref()
+    }
+
+    /// The dataset store given to [`ServerBuilder::datasets`](crate::ServerBuilder::datasets),
+    /// when configured. Not bound to a tenant: pass the caller's
+    /// (`caller.scope.tenant_id`) to every call.
+    pub fn datasets(&self) -> Option<&Arc<dyn DatasetStore>> {
+        self.inner.datasets.as_ref()
     }
 }
