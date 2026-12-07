@@ -906,26 +906,29 @@ where
     W: Fn(Duration) -> Fut,
     Fut: Future<Output = ()>,
 {
+    /// The TTL of the run claimed first.
+    const FIRST_TTL: Duration = Duration::from_secs(1);
     if unsupported(&store.list_lapsed_claims(Duration::ZERO, None, 1).await) {
         return;
     }
     // The run created and claimed first expires last, and its tenant (`acme`) sorts before
     // the other's: only the expiry's order lists `second` first, not the run id's, the
-    // insertion's or the tenant's.
+    // insertion's or the tenant's. `first`'s TTL is long enough that `second` still expires
+    // first when claiming it takes a slow database most of a second.
     let worker = WorkerId::generate();
     let mut first = pending_run();
     first.tenant_id = acme();
     if unsupported(&store.put_run(&first).await) {
         first.tenant_id = local();
     }
-    claimed(&store, &first, &worker, ttl(SHORT * 3))
+    claimed(&store, &first, &worker, ttl(FIRST_TTL))
         .await
         .expect("claim_run (first)");
     let second = pending_run();
     claimed(&store, &second, &worker, ttl(SHORT))
         .await
         .expect("claim_run (second)");
-    wait(SHORT * 3 + Duration::from_millis(150)).await;
+    wait(FIRST_TTL + Duration::from_millis(150)).await;
     let ours = [&first.id, &second.id];
     assert_eq!(
         lapsed_among(&store, Duration::ZERO, &ours).await,
