@@ -1,5 +1,5 @@
 //! Dataset routes (RFC 0017, "HTTP routes"): datasets, their items, versions and item
-//! history, in the caller's tenant. Datasets are a tenant-wide tool, so with
+//! history, snapshots, in the caller's tenant. Datasets are a tenant-wide tool, so with
 //! authentication on every route needs a tenant-level owner
 //! ([`require_tenant_owner`](crate::access::require_tenant_owner)).
 
@@ -29,6 +29,11 @@ use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
 use crate::state::ServerState;
 
+mod snapshot;
+
+use krusta_core::dataset::MAX_SNAPSHOT_BYTES;
+use snapshot::{export_snapshot, import_snapshot};
+
 /// Largest body of a batch write (`POST /v1/datasets/{id}/items`): 64 MiB (RFC 0017).
 /// Other dataset routes keep Axum's default limit (2 MiB).
 const MAX_WRITE_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -53,6 +58,11 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route(
             "/datasets/{dataset_id}/items/{item_id}/history",
             get(item_history),
+        )
+        .route(
+            "/datasets/{dataset_id}/snapshot",
+            get(export_snapshot)
+                .merge(post(import_snapshot).layer(DefaultBodyLimit::max(MAX_SNAPSHOT_BYTES))),
         )
         // Runs before any extractor, so a caller without the role is refused before its
         // body or query is read, and learns nothing, not even whether the server keeps
@@ -257,20 +267,29 @@ async fn parse_write(body: Result<Bytes, BytesRejection>) -> ApiResult<ItemWrite
 /// `text/plain` POST without a preflight, so accepting it would let another site write
 /// through a caller's cookies. `invalid_input` otherwise.
 fn require_json(headers: &HeaderMap) -> ApiResult<()> {
-    let is_json = headers
+    require_media_type(headers, "application/json", |mime| {
+        mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+    })
+}
+
+/// `Ok` when the request's `Content-Type` (without parameters, lowercased) passes
+/// `accepts`; `invalid_input` naming `expected` otherwise, or when there is none.
+fn require_media_type(
+    headers: &HeaderMap,
+    expected: &str,
+    accepts: impl Fn(&str) -> bool,
+) -> ApiResult<()> {
+    let accepted = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .map(|mime| mime.trim().to_ascii_lowercase())
-        .is_some_and(|mime| {
-            mime == "application/json"
-                || (mime.starts_with("application/") && mime.ends_with("+json"))
-        });
-    if is_json {
+        .is_some_and(|mime| accepts(&mime));
+    if accepted {
         Ok(())
     } else {
-        Err(ApiError(Error::invalid_input(
-            "expected request with `Content-Type: application/json`",
-        )))
+        Err(ApiError(Error::invalid_input(format!(
+            "expected request with `Content-Type: {expected}`"
+        ))))
     }
 }

@@ -1585,7 +1585,7 @@ pub struct ItemWriteResult {
 | `GET /datasets/{id}/items/{item}/history` | item history |
 | `POST /datasets/{id}/items/{item}/purge` | purge (delete goes through the batch write) |
 | `POST /datasets/{id}/items/from-trace` | add an item from a trace |
-| `GET /datasets/{id}/snapshot?version=N`, `POST /datasets/{id}/snapshot` | export, import (JSON Lines) |
+| `GET /datasets/{id}/snapshot?version=N`, `POST /datasets/{id}/snapshot` | export (streamed), import into an empty dataset (answers `ItemWriteResult`); JSON Lines as `application/x-ndjson` (import also takes `application/jsonl`), body at most `MAX_SNAPSHOT_BYTES` |
 | `GET, POST /experiments` | list (`dataset_id`), start one on the server (an agent of the app) |
 | `GET, DELETE /experiments/{id}` | read, delete |
 | `POST /experiments/{id}/cancel` | cancel |
