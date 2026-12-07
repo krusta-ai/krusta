@@ -216,7 +216,7 @@ impl ThreadStore for PostgresStore {
         })?;
 
         let mut client = self.pool.get().await.map_err(Error::backend)?;
-        let tx = client.transaction().await.map_err(Error::backend)?;
+        let tx = client.transaction().await.map_err(crate::db_error)?;
         // Reserves `count` positions and locks the thread row until commit, so appends to
         // one thread are serialized and positions follow commit order.
         let reserve = tx
@@ -226,11 +226,11 @@ impl ThreadStore for PostgresStore {
                  RETURNING next_message - $3::BIGINT",
             )
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::db_error)?;
         let first = tx
             .query_opt(&reserve, &[&tenant.as_str(), &thread.as_str(), &count])
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::db_error)?;
         let Some(first) = first else {
             return Err(Error::not_found("thread", thread));
         };
@@ -243,15 +243,15 @@ impl ThreadStore for PostgresStore {
                      FROM UNNEST($4::JSONB[]) WITH ORDINALITY AS t(body, ord)",
                 )
                 .await
-                .map_err(Error::backend)?;
+                .map_err(crate::db_error)?;
             tx.execute(
                 &insert,
                 &[&tenant.as_str(), &thread.as_str(), &first, &bodies],
             )
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::db_error)?;
         }
-        tx.commit().await.map_err(Error::backend)
+        tx.commit().await.map_err(crate::db_error)
     }
 
     async fn list_messages(

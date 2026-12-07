@@ -320,7 +320,19 @@ pub trait Tool: Send + Sync {
     /// Name, description and schemas.
     fn spec(&self) -> ToolSpec;
 
-    /// Runs the tool. `input` has not been validated against the schema yet.
+    /// Checks `input` without running the tool, with the same error `call` would return
+    /// (normally `invalid_input`). The agent calls it before it asks a person to approve a
+    /// call, so a call the tool would refuse is sent back to the model instead (RFC 0004).
+    ///
+    /// Must be pure and cheap: the same input always gives the same answer, with no I/O
+    /// and no state. The default accepts everything, for tools whose input is only known
+    /// at runtime; a tool that wraps another forwards it.
+    fn check_input(&self, _input: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Runs the tool. `input` comes from the model: `check_input` may not have run on it,
+    /// so `call` checks it again.
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value>;
 }
 
@@ -385,8 +397,25 @@ pub trait TypedTool: Send + Sync {
     /// Default [`ToolEffect::NonIdempotent`].
     const EFFECT: ToolEffect = ToolEffect::NonIdempotent;
 
+    /// Checks parsed arguments beyond their type (an empty question, a duplicate label),
+    /// with `invalid_input`. Runs in [`Tool::check_input`] and in [`Tool::call`], before
+    /// [`run`](Self::run), so it must be pure: no I/O, no state. Default `Ok(())`.
+    fn validate(&self, _input: &Self::Input) -> Result<()> {
+        Ok(())
+    }
+
     /// Runs the tool.
     async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
+}
+
+/// Parses and validates the arguments of a typed tool: the shared part of `check_input`
+/// and `call`.
+fn parse_input<T: TypedTool>(tool: &T, input: &Value) -> Result<T::Input> {
+    let input = T::Input::deserialize(input).map_err(|err| {
+        Error::invalid_input(format!("invalid arguments for `{}`: {err}", T::NAME)).with_source(err)
+    })?;
+    tool.validate(&input)?;
+    Ok(input)
 }
 
 #[async_trait]
@@ -402,11 +431,12 @@ impl<T: TypedTool> Tool for T {
         .with_effect(T::EFFECT)
     }
 
+    fn check_input(&self, input: &Value) -> Result<()> {
+        parse_input(self, input).map(drop)
+    }
+
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value> {
-        let input: T::Input = serde_json::from_value(input).map_err(|err| {
-            Error::invalid_input(format!("invalid arguments for `{}`: {err}", T::NAME))
-                .with_source(err)
-        })?;
+        let input = parse_input(self, &input)?;
         let output = self.run(ctx, input).await?;
         serde_json::to_value(output).map_err(|err| {
             Error::tool(format!("`{}` returned unserializable output", T::NAME)).with_source(err)
@@ -560,6 +590,40 @@ mod tests {
 
     fn ctx() -> ToolContext {
         ToolContext::new(RunId::generate(), ToolCallId::generate())
+    }
+
+    /// Refuses `a == b`, to test `validate`.
+    struct Distinct;
+
+    #[async_trait]
+    impl TypedTool for Distinct {
+        type Input = AddInput;
+        type Output = i64;
+        const NAME: ToolName = ToolName::from_static("distinct");
+        const DESCRIPTION: &'static str = "Adds two different integers.";
+
+        fn validate(&self, input: &AddInput) -> Result<()> {
+            if input.a == input.b {
+                return Err(Error::invalid_input("`a` and `b` must differ"));
+            }
+            Ok(())
+        }
+
+        async fn run(&self, _ctx: &ToolContext, input: AddInput) -> Result<i64> {
+            Ok(input.a + input.b)
+        }
+    }
+
+    #[tokio::test]
+    async fn check_input_parses_and_validates_like_call() {
+        let tool: std::sync::Arc<dyn Tool> = std::sync::Arc::new(Distinct);
+        assert!(tool.check_input(&json!({"a": 1, "b": 2})).is_ok());
+        for bad in [json!({"a": "x"}), json!(null), json!({"a": 1, "b": 1})] {
+            let checked = tool.check_input(&bad).unwrap_err();
+            let called = tool.call(&ctx(), bad.clone()).await.unwrap_err();
+            assert_eq!(checked.code(), ErrorCode::InvalidInput, "{bad}");
+            assert_eq!(checked.message(), called.message(), "{bad}");
+        }
     }
 
     #[tokio::test]

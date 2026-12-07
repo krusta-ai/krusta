@@ -111,9 +111,15 @@ impl InputMessage {
         if self.content.is_empty() {
             return Err(Error::invalid_input("input message has no content"));
         }
+        // Parts and image sources of unknown type lost their content when they were parsed.
+        if self.content.iter().any(ContentPart::is_lost) {
+            return Err(Error::invalid_input(
+                "input message has a content part or image source of unknown type",
+            ));
+        }
         // Only parts a person can author. Tool calls, tool results and reasoning come from
         // the model or the runtime; accepting them would let callers forge tool output or
-        // skip an approval. `Unknown` parts lost their content and must never be stored.
+        // skip an approval.
         if self
             .content
             .iter()
@@ -124,12 +130,12 @@ impl InputMessage {
             ));
         }
         // Only the server writes blob references, so a caller can never point a run at a
-        // blob it does not own; an unknown source lost its content when it was parsed.
+        // blob it does not own.
         if self.content.iter().any(|part| {
             matches!(
                 part,
                 ContentPart::Image {
-                    source: MediaSource::Blob { .. } | MediaSource::Unknown,
+                    source: MediaSource::Blob { .. },
                     ..
                 }
             )

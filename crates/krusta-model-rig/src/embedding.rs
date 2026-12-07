@@ -46,7 +46,7 @@ use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
 
 use crate::convert;
-use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, env_key, non_empty};
+use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, env_key, non_empty, shared_http};
 
 /// Any Rig embedding model, used as a Krusta
 /// [`EmbeddingModel`].
@@ -59,12 +59,45 @@ pub struct RigEmbedding {
 
 impl RigEmbedding {
     /// Wraps a Rig embedding model that returns vectors of length `dimensions`.
-    pub fn new(model: impl Into<DynModel<Embedding>>, info: ModelInfo, dimensions: usize) -> Self {
-        Self {
+    ///
+    /// Every constructor of this crate ends here, so the width is checked once, here.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` when `dimensions` is zero.
+    ///
+    /// ```
+    /// use krusta_core::ErrorCode;
+    /// use krusta_core::connector::{EmbeddingModel, ModelInfo};
+    /// use krusta_model_rig::RigEmbedding;
+    /// use rig_core::providers::openai::OpenAIConfig;
+    ///
+    /// let client = OpenAIConfig::new("api-key").client();
+    /// let info = ModelInfo { provider: "openai".into(), model: "text-embedding-3-small".into() };
+    /// let model = RigEmbedding::new(client.embedding("text-embedding-3-small", Some(256)), info.clone(), 256)?;
+    /// assert_eq!(model.dimensions(), 256);
+    ///
+    /// let zero = RigEmbedding::new(client.embedding("text-embedding-3-small", None), info, 0);
+    /// assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn new(
+        model: impl Into<DynModel<Embedding>>,
+        info: ModelInfo,
+        dimensions: usize,
+    ) -> Result<Self> {
+        if dimensions == 0 {
+            return Err(Error::invalid_input(format!(
+                "the width of embedding model `{}` must be at least 1: pass `dimensions` when \
+                 the model's width is not known",
+                info.model
+            )));
+        }
+        Ok(Self {
             model: model.into(),
             info,
             dimensions,
-        }
+        })
     }
 
     /// An OpenAI embedding model with `api_key`, at the public API.
@@ -89,7 +122,11 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         let api_key = non_empty("OpenAI API key", api_key.into())?;
-        Self::openai_on(&OpenAIConfig::new(api_key).client(), model, dimensions)
+        Self::openai_on(
+            &OpenAIConfig::new(api_key).connect(shared_http()?),
+            model,
+            dimensions,
+        )
     }
 
     /// An OpenAI embedding model from `OPENAI_API_KEY` and the optional
@@ -116,7 +153,7 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         config.api_key = env_key("OPENAI_API_KEY", &config.api_key)?;
-        Self::openai_on(&config.client(), model, dimensions)
+        Self::openai_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     /// A Gemini API embedding model with `api_key`.
@@ -136,7 +173,11 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         let api_key = non_empty("Gemini API key", api_key.into())?;
-        Self::gemini_on(&GeminiConfig::new(api_key).client(), model, dimensions)
+        Self::gemini_on(
+            &GeminiConfig::new(api_key).connect(shared_http()?),
+            model,
+            dimensions,
+        )
     }
 
     /// A Gemini API embedding model from `GEMINI_API_KEY`.
@@ -162,7 +203,7 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         config.api_key = env_key("GEMINI_API_KEY", &config.api_key)?;
-        Self::gemini_on(&config.client(), model, dimensions)
+        Self::gemini_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     /// An Ollama embedding model served at `base_url` (for example
@@ -184,7 +225,7 @@ impl RigEmbedding {
     ) -> Result<Self> {
         let base_url = non_empty("Ollama base URL", base_url.into())?;
         let config = OllamaConfig::new().with_base_url(base_url);
-        Self::ollama_on(&config.client(), model, dimensions)
+        Self::ollama_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     /// An Ollama embedding model at `OLLAMA_API_BASE_URL` (default: the local daemon),
@@ -202,7 +243,7 @@ impl RigEmbedding {
     /// ```
     pub fn ollama_from_env(model: impl Into<String>, dimensions: Option<usize>) -> Result<Self> {
         let config = OllamaConfig::from_env().map_err(env_error)?;
-        Self::ollama_on(&config.client(), model, dimensions)
+        Self::ollama_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     fn openai_on(
@@ -232,20 +273,16 @@ impl RigEmbedding {
         Self::known(OLLAMA, client.embedding(&model, dimensions), model)
     }
 
-    /// Wraps a provider model whose width Rig resolved from the caller or its tables.
+    /// Wraps a provider model whose width Rig resolved from the caller or its tables (zero
+    /// when unknown, which [`Self::new`] refuses).
     fn known(provider: &str, model: impl Into<DynModel<Embedding>>, id: String) -> Result<Self> {
         let model = model.into();
         let dimensions = model.capabilities().ndims;
-        if dimensions == 0 {
-            return Err(Error::invalid_input(format!(
-                "the width of embedding model `{id}` is unknown: pass `dimensions`"
-            )));
-        }
         let info = ModelInfo {
             provider: provider.to_owned(),
             model: id,
         };
-        Ok(Self::new(model, info, dimensions))
+        Self::new(model, info, dimensions)
     }
 
     /// Embeds one provider-sized batch. The count and width are checked; the order is the

@@ -21,6 +21,7 @@ use krusta_cloudflare::{MAX_RESPONSE_BYTES, R2BlobStore, R2Credentials};
 use krusta_core::ErrorCode;
 use krusta_core::connector::BlobStore;
 use krusta_core::id::TenantId;
+use std::num::NonZeroUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn var(name: &str) -> Option<String> {
@@ -198,6 +199,37 @@ async fn oversized_listings_fail_with_backend() {
     let err = store.list(&TenantId::local(), "", &page).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend, "{err}");
     assert!(err.to_string().contains("larger than"), "{err}");
+}
+
+/// Runs without an S3 service: `get` refuses an object one byte over the configured limit,
+/// whether or not the server announces its size, and reads one at the limit.
+#[tokio::test]
+async fn objects_over_the_limit_fail_with_backend() {
+    const MIB: usize = 1024 * 1024;
+    let tenant = TenantId::local();
+    let one_byte_under = NonZeroUsize::new(MIB - 1).unwrap();
+
+    let announced = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {MIB}\r\n\r\n"
+    );
+    let store =
+        offline_store(&answering_server(announced, 0).await).with_max_object_bytes(one_byte_under);
+    let err = store.get(&tenant, "k").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("larger than"), "{err}");
+
+    let chunked = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    let endpoint = answering_server(chunked, 1).await;
+    let store = offline_store(&endpoint).with_max_object_bytes(one_byte_under);
+    let err = store.get(&tenant, "k").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("larger than"), "{err}");
+
+    let store = offline_store(&endpoint).with_max_object_bytes(NonZeroUsize::new(MIB).unwrap());
+    let blob = store.get(&tenant, "k").await.unwrap().unwrap();
+    assert_eq!(blob.bytes.len(), MIB);
 }
 
 /// Runs without an S3 service: a huge error body still gives the HTTP status's error. (Only
