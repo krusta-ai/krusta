@@ -208,7 +208,7 @@ impl Queue for RedisQueue {
             .arg(run_at)
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         Ok(id)
     }
 
@@ -223,7 +223,7 @@ impl Queue for RedisQueue {
             .arg(millis(visibility))
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         let Some((id, stored, attempts, token)) = reserved else {
             return Ok(None);
         };
@@ -253,7 +253,7 @@ impl Queue for RedisQueue {
             .arg(&lease.token)
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         if acked == 1 {
             Ok(())
         } else {
@@ -273,7 +273,7 @@ impl Queue for RedisQueue {
             .arg(millis(delay))
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         if released == 1 {
             Ok(())
         } else {

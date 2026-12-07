@@ -113,7 +113,9 @@ pub use tokio_postgres;
 
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime, Timeouts};
+use deadpool_postgres::{
+    Manager, ManagerConfig, PoolError, RecyclingMethod, Runtime, TimeoutType, Timeouts,
+};
 use krusta_core::{Error, ErrorCode, Result};
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
@@ -185,7 +187,7 @@ type Param<'a> = &'a (dyn ToSql + Sync);
 /// `key=value` string) and checks that one connection succeeds. TLS follows the URL's
 /// `sslmode` (see the [crate docs](crate#tls)).
 ///
-/// Getting a connection from the pool fails with a `backend` error instead of waiting
+/// Getting a connection from the pool fails with a `timeout` error instead of waiting
 /// forever: after 30 seconds when all 10 connections are in use, and after 10 seconds when
 /// opening a new connection hangs.
 ///
@@ -216,7 +218,7 @@ pub async fn connect_pool(url: &str) -> Result<PgPool> {
         .map_err(Error::backend)??;
     bound_statements(&mut config);
     let pool = build_pool(config, tls, pool_timeouts())?;
-    drop(pool.get().await.map_err(Error::backend)?);
+    drop(pool.get().await.map_err(pool_error)?);
     Ok(pool)
 }
 
@@ -378,7 +380,7 @@ CREATE TABLE IF NOT EXISTS krusta_schema_versions (
 async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
     let migrations = component.migrations();
     let latest = i64::try_from(migrations.len()).map_err(Error::backend)?;
-    let mut client = pool.get().await.map_err(Error::backend)?;
+    let mut client = pool.get().await.map_err(pool_error)?;
     let tx = client.transaction().await.map_err(db_error)?;
     tx.batch_execute(&format!(
         "SET LOCAL statement_timeout = {}",
@@ -438,21 +440,21 @@ async fn migrate(pool: &PgPool, component: Component) -> Result<()> {
 
 /// Runs a statement (prepared once per connection) and returns the number of rows changed.
 async fn execute(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<u64> {
-    let client = pool.get().await.map_err(Error::backend)?;
+    let client = pool.get().await.map_err(pool_error)?;
     let statement = client.prepare_cached(sql).await.map_err(db_error)?;
     client.execute(&statement, params).await.map_err(db_error)
 }
 
 /// Runs a query (prepared once per connection) and returns all rows.
 async fn query(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>> {
-    let client = pool.get().await.map_err(Error::backend)?;
+    let client = pool.get().await.map_err(pool_error)?;
     let statement = client.prepare_cached(sql).await.map_err(db_error)?;
     client.query(&statement, params).await.map_err(db_error)
 }
 
 /// Runs a query (prepared once per connection) that returns at most one row.
 async fn query_opt(pool: &PgPool, sql: &str, params: &[Param<'_>]) -> Result<Option<Row>> {
-    let client = pool.get().await.map_err(Error::backend)?;
+    let client = pool.get().await.map_err(pool_error)?;
     let statement = client.prepare_cached(sql).await.map_err(db_error)?;
     client.query_opt(&statement, params).await.map_err(db_error)
 }
@@ -465,6 +467,23 @@ fn db_error(err: tokio_postgres::Error) -> Error {
         Error::new(ErrorCode::Timeout, "Postgres cancelled the statement").with_source(err)
     } else {
         Error::backend(err)
+    }
+}
+
+/// Maps an error getting a connection from the pool: running out of time waiting for a
+/// free connection or opening a new one is [`ErrorCode::Timeout`], anything else (the
+/// server refused the connection, for example) is [`ErrorCode::Backend`].
+fn pool_error(err: PoolError) -> Error {
+    match err {
+        PoolError::Timeout(kind) => {
+            let what = match kind {
+                TimeoutType::Wait => "waiting for a free Postgres connection",
+                TimeoutType::Create => "opening a Postgres connection",
+                TimeoutType::Recycle => "recycling a Postgres connection",
+            };
+            Error::new(ErrorCode::Timeout, format!("timed out {what}")).with_source(err)
+        }
+        _ => Error::backend(err),
     }
 }
 
@@ -497,7 +516,6 @@ fn to_i64(value: u64, what: &str) -> Result<i64> {
 mod tests {
     use std::time::Instant;
 
-    use deadpool_postgres::{PoolError, TimeoutType};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -529,11 +547,21 @@ mod tests {
         let (_server, url) = silent_server().await;
         let start = Instant::now();
         let result = tokio::time::timeout(CREATE_TIMEOUT * 2, connect_pool(&url)).await;
-        assert!(
-            matches!(result, Ok(Err(_))),
-            "connect_pool did not time out"
-        );
+        let Ok(Err(err)) = result else {
+            panic!("connect_pool did not time out");
+        };
+        assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
         assert!(start.elapsed() >= CREATE_TIMEOUT);
+    }
+
+    #[test]
+    fn pool_timeouts_are_timeout_errors() {
+        for kind in [TimeoutType::Wait, TimeoutType::Create, TimeoutType::Recycle] {
+            let err = pool_error(PoolError::Timeout(kind));
+            assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+            assert!(std::error::Error::source(&err).is_some());
+        }
+        assert_eq!(pool_error(PoolError::Closed).code(), ErrorCode::Backend);
     }
 
     #[tokio::test]

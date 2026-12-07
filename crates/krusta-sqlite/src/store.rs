@@ -181,7 +181,8 @@ impl SqliteStore {
     }
 
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
-    /// back otherwise.
+    /// back otherwise. Waiting longer than [`BUSY_TIMEOUT`] for another connection's write
+    /// lock fails with [`ErrorCode::Timeout`].
     async fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -190,12 +191,27 @@ impl SqliteStore {
         self.call(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(Error::backend)?;
+                .map_err(busy_error)?;
             let value = f(&tx)?;
-            tx.commit().map_err(Error::backend)?;
+            tx.commit().map_err(busy_error)?;
             Ok(value)
         })
         .await
+    }
+}
+
+/// Maps an error from `SQLite`: a database still locked by another connection after
+/// [`BUSY_TIMEOUT`] (`SQLITE_BUSY`) is [`ErrorCode::Timeout`], anything else
+/// [`ErrorCode::Backend`].
+fn busy_error(err: rusqlite::Error) -> Error {
+    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+        Error::new(
+            ErrorCode::Timeout,
+            "timed out waiting for another SQLite connection to release the database",
+        )
+        .with_source(err)
+    } else {
+        Error::backend(err)
     }
 }
 
