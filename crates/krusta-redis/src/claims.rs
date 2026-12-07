@@ -170,7 +170,9 @@ return 1
 });
 
 /// Lists lapsed claims, oldest expiry first: unreleased claims (the members of the lapsed
-/// index) that expired `grace` ago or more, of runs that exist and are not terminal.
+/// index) that expired `grace` ago or more, of runs that exist and are not terminal. A
+/// member whose run is gone or terminal leaves the index on the way, so the scan does not
+/// grow with finished runs whose worker died before releasing.
 ///
 /// KEYS: lapsed index. ARGV: grace (ms), limit, store prefix, then the terminal statuses.
 /// Returns `{member, owner, generation, expires_at, takeovers}` for each, where a member
@@ -178,7 +180,7 @@ return 1
 pub(crate) static LIST_LAPSED_CLAIMS: LazyLock<Script> = LazyLock::new(|| {
     script(
         r"
-local cutoff = now - tonumber(ARGV[1])
+local cutoff = int(now - tonumber(ARGV[1]))
 local limit = tonumber(ARGV[2])
 local out = {}
 local offset = 0
@@ -187,6 +189,7 @@ while #out < limit do
   if #batch == 0 then
     break
   end
+  local removed = 0
   for _, member in ipairs(batch) do
     local slash = string.find(member, '/', 1, true)
     if slash then
@@ -204,7 +207,11 @@ while #out < limit do
           end
         end
       end
-      if active then
+      if not active then
+        -- A claim never released of a run gone or finished: nobody recovers it.
+        redis.call('ZREM', KEYS[1], member)
+        removed = removed + 1
+      else
         local c = redis.call('HMGET', base .. 'run_claim:' .. id,
           'owner', 'generation', 'expires_at', 'takeovers', 'released')
         if c[2] and c[5] == '0' then
@@ -216,7 +223,7 @@ while #out < limit do
       end
     end
   end
-  offset = offset + #batch
+  offset = offset + #batch - removed
 end
 return out
 ",

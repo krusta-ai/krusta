@@ -120,6 +120,7 @@ async fn redis_store_claims_conform() {
     let Some(redis) = TestRedis::connect("claims").await else {
         return;
     };
+    // The suite passes on a store that answers `unsupported`: check that this one claims.
     let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
     let run = Run::for_agent(AgentId::try_from("support").unwrap());
     store.put_run(&run).await.unwrap();
@@ -138,6 +139,48 @@ async fn redis_store_claims_conform() {
         tokio::time::sleep,
     )
     .await;
+    redis.cleanup().await;
+}
+
+/// A claim never released whose run finished leaves the recovery index the first time a
+/// listing meets it, so later listings do not scan it again.
+#[tokio::test]
+async fn finished_runs_leave_the_claim_index() {
+    use krusta_core::claim::ClaimTtl;
+    use krusta_core::connector::RunStore;
+    use krusta_core::id::{AgentId, TenantId, WorkerId};
+    use krusta_core::run::{Run, RunStatus};
+    use redis::AsyncCommands;
+
+    let Some(redis) = TestRedis::connect("claim_index").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let ttl = ClaimTtl::try_from(std::time::Duration::from_millis(50)).unwrap();
+    store
+        .claim_run(&TenantId::local(), &run.id, &WorkerId::generate(), ttl)
+        .await
+        .unwrap();
+    let mut done = run.clone();
+    done.transition(RunStatus::Running).unwrap();
+    done.transition(RunStatus::Completed).unwrap();
+    store.put_run(&done).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let index = format!("{prefix}run_claims");
+    let mut conn = redis.conn.clone();
+    let before: i64 = conn.zcard(&index).await.unwrap();
+    assert_eq!(before, 1);
+    let lapsed = store
+        .list_lapsed_claims(std::time::Duration::ZERO, 10)
+        .await
+        .unwrap();
+    assert!(lapsed.is_empty(), "{lapsed:?}");
+    let after: i64 = conn.zcard(&index).await.unwrap();
+    assert_eq!(after, 0);
     redis.cleanup().await;
 }
 

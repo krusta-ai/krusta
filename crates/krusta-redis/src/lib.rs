@@ -4,7 +4,8 @@
 //!
 //! - [`RedisCache`]: a [`Cache`](krusta_core::connector::Cache) on `GET` / `SET PX` / `DEL`.
 //! - [`RedisStore`]: a [`Store`](krusta_core::connector::Store) (threads, messages, runs,
-//!   checkpoints and queued-run records), used as the agent memory store.
+//!   checkpoints, queued-run records, and the run claims and leases of RFC 0012), used as
+//!   the agent memory store.
 //! - [`RedisQueue`]: an at-least-once [`Queue`](krusta_core::connector::Queue) with leases.
 //!
 //! Each one is built from a URL with `connect` or from an existing
