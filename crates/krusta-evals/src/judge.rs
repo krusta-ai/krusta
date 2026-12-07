@@ -3,6 +3,22 @@
 //! A [`JudgeConfig`] says which model judges and how (instructions, retries, timeout). A
 //! [`Step`] is one stage of a [pipeline scorer](crate::pipeline): a Rust function, or a
 //! [`JudgePrompt`] whose answer must be JSON matching the step's output type.
+//!
+//! # Retries
+//!
+//! A judge step makes up to [`JudgeConfig::max_attempts`] attempts, each limited to
+//! [`JudgeConfig::timeout`]:
+//!
+//! - An attempt that runs out of time, or that the provider fails with `timeout` or
+//!   `rate_limited`, is retried after the backoff, which starts at
+//!   [`JudgeConfig::backoff`] and doubles per retry. There is no wait after the last one.
+//! - An answer that is not JSON, does not match the step's output type or fails the
+//!   step's validation is retried at once.
+//! - A provider `invalid_input` fails at once with `model` (the request was built from
+//!   the graded run, not from the caller's input), with the provider's error as source.
+//!   Any other provider error fails at once with its own code.
+//! - When every attempt failed, the step fails with the last attempt's error: `timeout`,
+//!   `rate_limited`, or `model` for an unusable answer.
 
 use std::fmt;
 use std::sync::Arc;
@@ -92,7 +108,17 @@ impl JudgeConfig {
         self.timeout
     }
 
-    /// Asks the judge, retrying as the module docs say.
+    /// First wait before a retry; it doubles per retry.
+    pub const fn backoff(&self) -> Duration {
+        self.backoff
+    }
+
+    /// Model settings of every judge request.
+    pub fn settings(&self) -> &ModelSettings {
+        &self.settings
+    }
+
+    /// Asks the judge, retrying as the [module docs](self) say.
     pub(crate) async fn ask<I, O>(
         &self,
         scorer_instructions: Option<&str>,
@@ -121,11 +147,14 @@ impl JudgeConfig {
             let retry_later = attempt < self.max_attempts;
             let answer = tokio::time::timeout(self.timeout, self.model.generate(&request)).await;
             let response = match answer {
-                Err(_) => {
-                    last = Some(Error::timeout(format!(
-                        "the judge did not answer within {:?}",
-                        self.timeout
-                    )));
+                Err(elapsed) => {
+                    last = Some(
+                        Error::timeout(format!(
+                            "the judge did not answer within {:?}",
+                            self.timeout
+                        ))
+                        .with_source(elapsed),
+                    );
                     if retry_later {
                         tokio::time::sleep(backoff).await;
                         backoff = backoff.saturating_mul(2);
@@ -177,9 +206,12 @@ impl fmt::Debug for JudgeConfigBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JudgeConfigBuilder")
             .field("model", &self.model.info())
+            .field("instructions", &self.instructions)
+            .field("settings", &self.settings)
             .field("max_attempts", &self.max_attempts)
             .field("timeout", &self.timeout)
-            .finish_non_exhaustive()
+            .field("backoff", &self.backoff)
+            .finish()
     }
 }
 
@@ -536,7 +568,10 @@ pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    /// A model that answers from a script, one entry per call.
+    /// A script entry that never answers.
+    pub(crate) const HANG: &str = "<hang>";
+
+    /// A model that answers from a script, one entry per call; [`HANG`] never answers.
     pub(crate) struct Scripted {
         answers: Mutex<VecDeque<Result<String>>>,
         pub(crate) requests: Mutex<Vec<ModelRequest>>,
@@ -572,6 +607,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| Err(Error::internal("script exhausted")))?;
+            if answer == HANG {
+                std::future::pending::<()>().await;
+            }
             Ok(ModelResponse {
                 message: Message::assistant(answer),
                 finish_reason: FinishReason::Stop,
@@ -649,6 +687,30 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unauthorized);
         assert_eq!(model.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_attempts_back_off_then_fail_with_timeout() {
+        let model = Scripted::new([
+            Ok(HANG.to_owned()),
+            Ok(HANG.to_owned()),
+            Ok(HANG.to_owned()),
+        ]);
+        let config = JudgeConfig::builder(Arc::clone(&model) as Arc<dyn ModelProvider>)
+            .max_attempts(3)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let err = config
+            .ask(None, &prompt(), &"x".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Timeout);
+        assert!(std::error::Error::source(&err).is_some());
+        assert_eq!(model.calls(), 3);
+        // Three 10 s timeouts, then 1 s and 2 s of backoff, and no wait after the last.
+        assert_eq!(started.elapsed(), Duration::from_secs(33));
     }
 
     #[tokio::test]

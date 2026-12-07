@@ -164,7 +164,11 @@ impl<P, A> fmt::Debug for PipelineBuilder<P, A> {
     }
 }
 
-impl<P, A> PipelineBuilder<P, A> {
+impl<P, A> PipelineBuilder<P, A>
+where
+    P: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+{
     /// The judge. Required when a step is a judge step.
     #[must_use]
     pub fn judge(mut self, config: JudgeConfig) -> Self {
@@ -208,7 +212,13 @@ impl<P, A> PipelineBuilder<P, A> {
 
 impl PipelineBuilder<(), ()> {
     /// Optional, first: turns the run into `P` (statements, claims, tool calls).
-    pub fn preprocess<P>(self, step: Step<ScoreInput, P>) -> PipelineBuilder<P, ()> {
+    ///
+    /// Call it before [`analyze`](PipelineBuilder::analyze): an `analyze` step whose
+    /// output is `()`, added before it, is replaced by a no-op.
+    pub fn preprocess<P>(self, step: Step<ScoreInput, P>) -> PipelineBuilder<P, ()>
+    where
+        P: Send + Sync + 'static,
+    {
         PipelineBuilder {
             info: self.info,
             judge: self.judge,
@@ -220,9 +230,15 @@ impl PipelineBuilder<(), ()> {
     }
 }
 
-impl<P> PipelineBuilder<P, ()> {
+impl<P> PipelineBuilder<P, ()>
+where
+    P: Send + Sync + 'static,
+{
     /// Optional, after `preprocess`: grades the preprocessed data into `A` (verdicts).
-    pub fn analyze<A>(self, step: Step<AnalyzeInput<P>, A>) -> PipelineBuilder<P, A> {
+    pub fn analyze<A>(self, step: Step<AnalyzeInput<P>, A>) -> PipelineBuilder<P, A>
+    where
+        A: Send + Sync + 'static,
+    {
         PipelineBuilder {
             info: self.info,
             judge: self.judge,
@@ -250,7 +266,11 @@ impl<P, A> fmt::Debug for PipelineReady<P, A> {
     }
 }
 
-impl<P, A> PipelineReady<P, A> {
+impl<P, A> PipelineReady<P, A>
+where
+    P: Send + Sync + 'static,
+    A: Send + Sync + 'static,
+{
     /// Optional: explains the score. Not run when `generate_score` returned
     /// [`Graded::NotScorable`].
     #[must_use]

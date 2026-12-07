@@ -68,8 +68,10 @@ type Custom = Arc<dyn Fn(ScoreInput) -> Result<ScoreInput> + Send + Sync>;
 /// ```
 #[derive(Clone, Default)]
 pub struct Prepare {
-    keep_parts: Vec<PartType>,
-    keep_tools: Vec<ToolName>,
+    /// `None` keeps every part type; `Some` keeps only those listed, possibly none.
+    keep_parts: Option<Vec<PartType>>,
+    /// `None` keeps every tool; `Some` keeps only those listed, possibly none.
+    keep_tools: Option<Vec<ToolName>>,
     last_turns: Option<NonZeroUsize>,
     drop_metadata: bool,
     custom: Option<Custom>,
@@ -93,18 +95,19 @@ impl Prepare {
         Self::default()
     }
 
-    /// Keep only these content part types (default: all). Messages left without content
-    /// are dropped.
+    /// Keep only these content part types (default: all). An empty list keeps none.
+    /// Messages left without content are dropped.
     #[must_use]
     pub fn keep_parts(mut self, parts: impl IntoIterator<Item = PartType>) -> Self {
-        self.keep_parts = parts.into_iter().collect();
+        self.keep_parts = Some(parts.into_iter().collect());
         self
     }
 
-    /// Keep only calls to (and results of) these tools (default: all).
+    /// Keep only calls to (and results of) these tools (default: all). An empty list
+    /// drops every tool call and result.
     #[must_use]
     pub fn keep_tools(mut self, tools: impl IntoIterator<Item = ToolName>) -> Self {
-        self.keep_tools = tools.into_iter().collect();
+        self.keep_tools = Some(tools.into_iter().collect());
         self
     }
 
@@ -134,22 +137,28 @@ impl Prepare {
 
     /// Whether it changes nothing, so the run can be used as it is.
     pub(crate) fn is_noop(&self) -> bool {
-        self.keep_parts.is_empty()
-            && self.keep_tools.is_empty()
+        self.keep_parts.is_none()
+            && self.keep_tools.is_none()
             && self.last_turns.is_none()
             && !self.drop_metadata
             && self.custom.is_none()
     }
 
-    /// Applies the settings in the order they are documented.
+    /// Applies the settings in this order: `last_turns`, `keep_tools`, `keep_parts`,
+    /// `drop_metadata`, then `custom`. Tool calls are matched to their tool across the
+    /// whole run, so `keep_tools` also drops a result whose call `last_turns` cut off.
     pub fn apply(&self, mut input: ScoreInput) -> Result<ScoreInput> {
-        let mut turns = input.turns().to_vec();
+        let dropped = self
+            .keep_tools
+            .as_deref()
+            .map(|keep| dropped_calls(input.turns(), keep));
+        // Take the turns out instead of cloning them; a placeholder keeps `input` valid.
+        let mut turns = input.set_turns(vec![ScoreTurn::new(Vec::new(), Vec::new())])?;
         if let Some(n) = self.last_turns {
             let skip = turns.len().saturating_sub(n.get());
             turns.drain(..skip);
         }
-        if !self.keep_tools.is_empty() {
-            let dropped = dropped_calls(&turns, &self.keep_tools);
+        if let Some(dropped) = dropped {
             retain_parts(&mut turns, |part| match part {
                 ContentPart::ToolCall { call_id, .. } | ContentPart::ToolResult { call_id, .. } => {
                     !dropped.contains(call_id.as_str())
@@ -157,9 +166,9 @@ impl Prepare {
                 _ => true,
             });
         }
-        if !self.keep_parts.is_empty() {
+        if let Some(keep) = &self.keep_parts {
             retain_parts(&mut turns, |part| {
-                PartType::of(part).is_some_and(|kind| self.keep_parts.contains(&kind))
+                PartType::of(part).is_some_and(|kind| keep.contains(&kind))
             });
         }
         if self.drop_metadata {
@@ -263,6 +272,29 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].output, Some(json!("found")));
         assert_eq!(prepared.output().count(), 4);
+    }
+
+    #[test]
+    fn empty_lists_keep_nothing() {
+        let no_tools = Prepare::new().keep_tools([]);
+        assert!(!no_tools.is_noop());
+        let prepared = no_tools.apply(run()).unwrap();
+        assert_eq!(prepared.tool_calls().len(), 0);
+        assert_eq!(prepared.output_text(), "two");
+
+        let only_text = Prepare::new().keep_parts([PartType::Text]).keep_tools([]);
+        assert_eq!(only_text.apply(run()).unwrap().tool_calls().len(), 0);
+    }
+
+    #[test]
+    fn keep_parts_with_no_types_drops_every_message() {
+        let prepared = Prepare::new().keep_parts([]).apply(run()).unwrap();
+        assert!(
+            prepared
+                .turns()
+                .iter()
+                .all(|turn| turn.input.is_empty() && turn.output.is_empty())
+        );
     }
 
     #[test]

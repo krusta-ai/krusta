@@ -250,7 +250,7 @@ impl ScoreInput {
     pub fn turns(&self) -> &[ScoreTurn];
     /// Replaces the turns, keeping the rest (`Prepare` narrows runs with it);
     /// `invalid_input` when `turns` is empty.
-    pub fn set_turns(&mut self, turns: Vec<ScoreTurn>) -> Result<()>;
+    pub fn set_turns(&mut self, turns: Vec<ScoreTurn>) -> Result<Vec<ScoreTurn>>; // returns the old turns
     /// The input of the first turn: what most single-answer scorers grade against.
     pub fn input(&self) -> &[Message];
     /// Every output message of every turn, in order (the accumulated output).
