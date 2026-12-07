@@ -108,6 +108,39 @@ async fn redis_store_conforms() {
     redis.cleanup().await;
 }
 
+/// Run claims and recovery leases (RFC 0012), on fresh prefixes: every check sees only its
+/// own keys, the cross-tenant lapsed index included.
+#[tokio::test]
+async fn redis_store_claims_conform() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::connector::RunStore;
+    use krusta_core::id::{AgentId, TenantId, WorkerId};
+    use krusta_core::run::Run;
+
+    let Some(redis) = TestRedis::connect("claims").await else {
+        return;
+    };
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let outcome = store
+        .claim_run(
+            &TenantId::local(),
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)), "{outcome:?}");
+    krusta_testkit::store::claims::run_all(
+        || RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix()),
+        tokio::time::sleep,
+    )
+    .await;
+    redis.cleanup().await;
+}
+
 #[tokio::test]
 async fn redis_queue_conforms() {
     let Some(redis) = TestRedis::connect("queue").await else {

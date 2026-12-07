@@ -73,13 +73,15 @@
 //!   `krusta:`) keep them apart. [`RedisQueue`] keys always add `queue:` after the prefix,
 //!   so the queue may share the store prefix.
 //! - Redis Cluster is not supported: scripts touch keys of several entities (a thread, its
-//!   messages and its resource index) that would live in different slots.
+//!   messages and its resource index; a run, its claim and the index of claims) that would
+//!   live in different slots.
 //! - Lua scripts are atomic with respect to other clients, but Redis does not roll back a
 //!   script that fails half way (for example when the server runs out of memory).
 //! - Durability is whatever the server is configured with (RDB snapshots, AOF). Use AOF
 //!   with `appendfsync everysec` or stricter when Redis holds runs and checkpoints.
 
 mod cache;
+mod claims;
 mod migrate;
 mod queue;
 mod store;
