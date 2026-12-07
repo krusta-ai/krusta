@@ -437,6 +437,38 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     await rejects(ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })), 404, "not_found");
   });
 
+  it("experiments: list, read, items, compare, cancel, delete", async () => {
+    const raw = krusta.raw;
+    // The dev server preloads three experiments on `ds_preloaded`.
+    const listed = await ok(raw.GET("/v1/experiments", { params: { query: { dataset_id: "ds_preloaded" } } }));
+    expect(listed.items.map((e) => e.id)).toEqual(
+      expect.arrayContaining(["exp_preloaded_baseline", "exp_preloaded_candidate", "exp_preloaded_running"]),
+    );
+    const path = { experiment_id: "exp_preloaded_baseline" };
+    const baseline = await ok(raw.GET("/v1/experiments/{experiment_id}", { params: { path } }));
+    expect(baseline.status).toBe("completed");
+    const items = await ok(raw.GET("/v1/experiments/{experiment_id}/items", { params: { path } }));
+    expect(items.items.map((r) => r.item_id)).toEqual(["dsi_1"]);
+    const comparison = await ok(
+      raw.POST("/v1/experiments/compare", {
+        body: { baseline: "exp_preloaded_baseline", experiments: ["exp_preloaded_candidate"] },
+      }),
+    );
+    expect(comparison.baseline).toBe("exp_preloaded_baseline");
+    // Nothing runs it, so it stays running with the flag set, and the test can run again.
+    const running = { experiment_id: "exp_preloaded_running" };
+    const cancelled = await ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path: running } }));
+    expect(cancelled.cancel_requested).toBe(true);
+    await rejects(ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path } })), 409, "conflict");
+    // A delete is idempotent: an unknown experiment answers 204.
+    await ok(raw.DELETE("/v1/experiments/{experiment_id}", { params: { path: { experiment_id: "no-such-experiment" } } }));
+    await rejects(
+      ok(raw.GET("/v1/experiments/{experiment_id}", { params: { path: { experiment_id: "no-such-experiment" } } })),
+      404,
+      "not_found",
+    );
+  });
+
   it("errors use the Error response of each route family", async () => {
     await rejects(krusta.createRun("no-such-agent", input("x")), 404, "not_found");
     await rejects(krusta.getRun("no-such-run"), 404, "not_found");
@@ -503,6 +535,15 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.GET("/v1/scores")),
       () => ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
       () => ok(raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } })),
+    );
+    const experimentPath = { experiment_id: "no-such-experiment" };
+    calls.push(
+      () => ok(raw.GET("/v1/experiments")),
+      () => ok(raw.POST("/v1/experiments/compare", { body: { baseline: "a", experiments: ["b"] } })),
+      () => ok(raw.GET("/v1/experiments/{experiment_id}", { params: { path: experimentPath } })),
+      () => ok(raw.DELETE("/v1/experiments/{experiment_id}", { params: { path: experimentPath } })),
+      () => ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path: experimentPath } })),
+      () => ok(raw.GET("/v1/experiments/{experiment_id}/items", { params: { path: experimentPath } })),
     );
     for (const call of calls) await rejects(call(), 401, "unauthorized");
   });

@@ -9,6 +9,10 @@
 //! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`). Its user is the tenant's
 //!   owner, so the dataset and score routes, which need that role, answer too.
 //! - Datasets and scores in memory, empty at start.
+//! - Experiments in memory, with three preloaded on dataset `ds_preloaded` (see
+//!   [`preload_experiments`]): `exp_preloaded_baseline` and `exp_preloaded_candidate`,
+//!   completed with one scored item each, and `exp_preloaded_running`, running with no
+//!   server behind it (a cancel sets its flag and leaves it running).
 //! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`, for a
 //!   finished run owned by the token's user (traces are visible to their run's owner).
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
@@ -23,15 +27,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::connector::{Store, StoreExporter, TraceExporter};
+use krusta_core::connector::{ExperimentStore, Store, StoreExporter, TraceExporter};
+use krusta_core::dataset::DatasetVersion;
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
-use krusta_core::memory::{MemoryDatasetStore, MemoryScoreStore, MemoryStore, MemoryTraceStore};
+use krusta_core::experiment::{
+    CreateExperimentRequest, Experiment, ExperimentStatus, ExperimentTarget, ItemResult, ItemStatus,
+};
+use krusta_core::id::{
+    AgentId, DatasetId, DatasetItemId, ExperimentId, RunId, ScorerName, TenantId, ThreadId, UserId,
+};
+use krusta_core::memory::{
+    MemoryDatasetStore, MemoryExperimentStore, MemoryScoreStore, MemoryStore, MemoryTraceStore,
+};
 use krusta_core::message::{Message, Role};
 use krusta_core::principal::Principal;
 use krusta_core::principal::ProjectRole;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::score::{Score, ScoreDirection, ScoreResult, ScoreValue, ScorerKind};
 use krusta_core::tool::ToolSpec;
 use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_core::{Error, Result};
@@ -195,6 +208,68 @@ fn preloaded_trace(run: &RunId) -> SpanRecord {
     }
 }
 
+/// Creates experiment `id` of the local tenant on `ds_preloaded`, moved to `status`
+/// (`running` or `completed`). A completed one has one scored result, for item `dsi_1`.
+async fn preload_experiment(
+    store: &MemoryExperimentStore,
+    id: &str,
+    status: ExperimentStatus,
+    value: f64,
+) -> Result<()> {
+    let tenant = TenantId::local();
+    let scorer = ScorerName::try_from("exact_match")?;
+    let request = CreateExperimentRequest::new(
+        id,
+        DatasetId::try_from("ds_preloaded")?,
+        ExperimentTarget::agent(AgentId::try_from("echo")?),
+        vec![scorer.clone()],
+    );
+    let id = ExperimentId::try_from(id)?;
+    let experiment =
+        Experiment::from_request(tenant.clone(), id.clone(), request, DatasetVersion::FIRST);
+    store.create_experiment(&experiment).await?;
+    let (pending, running) = (ExperimentStatus::Pending, ExperimentStatus::Running);
+    store
+        .transition_experiment(&tenant, &id, pending, running, None)
+        .await?;
+    if status == running {
+        return Ok(());
+    }
+    let mut result = ItemResult::new(
+        id.clone(),
+        DatasetItemId::try_from("dsi_1")?,
+        DatasetVersion::FIRST,
+        ItemStatus::Completed,
+    );
+    result.output = Some(json!("Hello!"));
+    let graded = Score::new(
+        scorer,
+        ScoreValue::try_from(value)?,
+        ScoreDirection::HigherIsBetter,
+        ScorerKind::Code,
+    );
+    result.scores = vec![ScoreResult::Scored(graded)];
+    store.put_item_result(&tenant, &result).await?;
+    store
+        .transition_experiment(&tenant, &id, running, status, None)
+        .await?;
+    Ok(())
+}
+
+/// The preloaded experiments (see the module docs).
+async fn preload_experiments(store: &MemoryExperimentStore) -> Result<()> {
+    let completed = ExperimentStatus::Completed;
+    preload_experiment(store, "exp_preloaded_baseline", completed, 0.0).await?;
+    preload_experiment(store, "exp_preloaded_candidate", completed, 1.0).await?;
+    preload_experiment(
+        store,
+        "exp_preloaded_running",
+        ExperimentStatus::Running,
+        0.0,
+    )
+    .await
+}
+
 fn env_or(name: &str, default: &str) -> Result<String> {
     match std::env::var(name) {
         Ok(value) => Ok(value),
@@ -227,12 +302,16 @@ async fn main() -> Result<()> {
         suspended: Mutex::new(HashMap::new()),
     };
 
+    let experiments = Arc::new(MemoryExperimentStore::new());
+    preload_experiments(&experiments).await?;
+
     let server = Server::builder()
         .agent(Arc::new(echo))
         .store(store)
         .trace_store(traces)
         .datasets(Arc::new(MemoryDatasetStore::default()))
         .scores(Arc::new(MemoryScoreStore::default()))
+        .experiments(experiments)
         .auth(Arc::new(OwnerAuth(SimpleAuth::new().token(token, USER)?)))
         .build()?;
 
