@@ -24,7 +24,8 @@
 //!   `index.html` is rewritten on the way out: its links point at the asset base, and two
 //!   `<meta>` tags carry the base path and the API URLs to the UI.
 //! - When the UI was not built, `<base>/` returns `503 Service Unavailable` with a short
-//!   page that says how to build it.
+//!   page that says how to build it. [`ui_built`] tells a program so up front, for example
+//!   to print a warning at startup.
 //!
 //! Every response carries `X-Content-Type-Options: nosniff`, a strict
 //! `Content-Security-Policy` (the Studio's own origin, plus the configured servers and asset
@@ -109,6 +110,37 @@ code { background: rgba(127, 127, 127, 0.15); padding: 0.1rem 0.3rem; border-rad
 </body>
 </html>
 "#;
+
+/// Whether the Studio UI was built into this binary.
+///
+/// `false` means every page of the Studio answers `503` with the "not built" page: the
+/// binary was compiled before `cargo xtask studio` ran, for example by
+/// `cargo install --git`. Programs that serve the Studio call it at startup to say so in
+/// the terminal, instead of letting the user find out in the browser.
+///
+/// In debug builds `rust-embed` reads `assets/` from disk, so this is blocking I/O: call
+/// it before starting the async runtime, or through `tokio::task::spawn_blocking`.
+///
+/// ```
+/// if !krusta_studio::ui_built() {
+///     eprintln!("{}", krusta_studio::NOT_BUILT_HINT);
+/// }
+/// ```
+#[must_use]
+pub fn ui_built() -> bool {
+    ui_built_in::<Assets>()
+}
+
+/// One line, for a terminal, that says the Studio UI is missing and how to get it.
+pub const NOT_BUILT_HINT: &str = "Krusta Studio is not built into this binary, so its \
+pages answer 503. `cargo install --git` and Git dependencies cannot build the UI: run \
+`cargo xtask studio` in a checkout of the krusta repository and build from that checkout \
+(`cargo install --path crates/krusta-cli`, or `krusta new --krusta-path <checkout>`).";
+
+/// [`ui_built`] over any embedded folder `E`, so tests can use fixture folders.
+fn ui_built_in<E: RustEmbed>() -> bool {
+    E::get("index.html").is_some()
+}
 
 /// The Studio router with the default settings ([`Studio::default`]): serves the embedded
 /// UI under `/studio` and calls the API of its own origin under `/v1`.
@@ -528,6 +560,18 @@ mod tests {
             );
             assert!(body(response).await.contains("cargo xtask studio"));
         }
+    }
+
+    #[test]
+    fn ui_built_reports_whether_index_is_embedded() {
+        assert!(ui_built_in::<Fixture>());
+        assert!(!ui_built_in::<NotBuilt>());
+    }
+
+    #[test]
+    fn not_built_hint_says_how_to_build() {
+        assert!(NOT_BUILT_HINT.contains("cargo xtask studio"));
+        assert!(!NOT_BUILT_HINT.contains('\n'), "one line for a terminal");
     }
 
     #[tokio::test]

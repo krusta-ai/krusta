@@ -14,7 +14,7 @@
 )]
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -472,24 +472,29 @@ impl Drop for Studio {
 /// Starts `krusta studio` on a free port with `args` and returns it with the address it
 /// prints, waiting at most 30 s for that line.
 fn start_studio(args: &[&str]) -> (Studio, SocketAddr) {
+    let (studio, addr, _) = start_studio_with_lines(args);
+    (studio, addr)
+}
+
+/// [`start_studio`], also returning the stderr lines printed after the URL line.
+fn start_studio_with_lines(
+    args: &[&str],
+) -> (Studio, SocketAddr, std::sync::mpsc::Receiver<String>) {
     let mut child = Command::new(KRUSTA)
         .args(["studio", "--addr", "127.0.0.1:0"])
         .args(args)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let studio = Studio(child);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        while !line.ends_with(b"\n") && stderr.read(&mut byte).unwrap_or(0) == 1 {
-            line.push(byte[0]);
+        // Reads every line, so later lines never block the process on a full pipe.
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let _ = tx.send(line);
         }
-        let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
-        // Keep draining, so later lines never block the process on a full pipe.
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
     });
     let line = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let url = line
@@ -503,7 +508,7 @@ fn start_studio(args: &[&str]) -> (Studio, SocketAddr) {
         .unwrap()
         .parse()
         .unwrap();
-    (studio, addr)
+    (studio, addr, rx)
 }
 
 /// The whole response (status line, headers and body) to `GET path`.
@@ -541,6 +546,25 @@ fn studio_serves_the_ui_for_remote_servers() {
     }
     let missing = get_raw(addr, "/v1/agents");
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+}
+
+#[test]
+fn studio_warns_in_the_terminal_when_the_ui_is_not_built() {
+    let (_studio, addr, lines) = start_studio_with_lines(&[]);
+    let index = get_raw(addr, "/");
+    // The lines printed at startup: the warning comes right after the URL line.
+    let mut printed = Vec::new();
+    while let Ok(line) = lines.recv_timeout(Duration::from_secs(1)) {
+        printed.push(line);
+    }
+    let warning = printed.iter().find(|line| line.contains("not built"));
+    if index.starts_with("HTTP/1.1 503") {
+        let warning = warning.unwrap_or_else(|| panic!("no warning in {printed:?}"));
+        assert!(warning.contains("cargo xtask studio"), "{warning}");
+    } else {
+        assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+        assert_eq!(warning, None, "a warning although the UI is built");
+    }
 }
 
 #[test]

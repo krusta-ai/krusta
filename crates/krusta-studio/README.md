@@ -32,7 +32,13 @@ cargo xtask studio        # pnpm install --frozen-lockfile && pnpm --dir ui buil
 ```
 
 Without a build the crate still compiles, and `/studio/` answers `503` with a page that
-explains how to build the UI.
+explains how to build the UI. `krusta_studio::ui_built()` tells a program so at startup
+(`krusta studio` and `krusta dev` print `NOT_BUILT_HINT`), and `KRUSTA_STUDIO_REQUIRE_UI=1`
+turns a missing UI into a build error, for release builds.
+
+`cargo install --git` and Git dependencies on krusta build without the UI, because the
+built files are not in the repository. Build from a checkout after `cargo xtask studio`
+instead. The crate published on crates.io ships the built UI.
 
 In debug builds `rust-embed` reads `assets/` from disk at request time, so a rebuilt UI
 shows up without recompiling Rust. Release builds embed the files in the binary.

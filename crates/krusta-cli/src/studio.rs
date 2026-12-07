@@ -2,7 +2,9 @@
 //!
 //! One of the two commands with an async runtime (with `krusta traces`): it serves
 //! `krusta_studio::Studio::router` with axum until Ctrl-C or `SIGTERM`. The settings
-//! were validated while parsing the arguments.
+//! were validated while parsing the arguments. A binary built without the UI (for
+//! example by `cargo install --git`) says so right after the URL, instead of leaving the
+//! user to find a `503` page in the browser.
 
 use std::time::Duration;
 
@@ -22,17 +24,19 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Serves Studio until Ctrl-C or `SIGTERM` (or a failed listener).
 pub(crate) fn run(args: &StudioArgs) -> Result<()> {
     // Static files need no worker pool; `spawn_blocking` still has its own threads.
+    // Before the runtime starts: in debug builds the check reads the disk.
+    let ui_built = krusta_studio::ui_built();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(io_error("cannot start the async runtime"))?;
-    let result = runtime.block_on(serve(args));
+    let result = runtime.block_on(serve(args, ui_built));
     // Do not wait long for a file read still on the blocking pool.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }
 
-async fn serve(args: &StudioArgs) -> Result<()> {
+async fn serve(args: &StudioArgs, ui_built: bool) -> Result<()> {
     // Before anything is printed: a signal sent once the URL shows up must be handled.
     let mut signals = Signals::install()?;
     let listener = TcpListener::bind(args.addr)
@@ -44,6 +48,9 @@ async fn serve(args: &StudioArgs) -> Result<()> {
     let base = args.studio.base_path().trim_end_matches('/');
     let url = format!("http://{}{base}/", dev::connect_addr(addr));
     say(&format!("Studio: {url}  (Ctrl-C to stop)"));
+    if !ui_built {
+        say(krusta_studio::NOT_BUILT_HINT);
+    }
     for api in args.studio.api_urls() {
         say(&format!("server: {api}"));
     }

@@ -63,6 +63,8 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
     if let Some(exe) = &executable {
         app = start(&project, exe, args, target, "started");
     }
+    let mut ui_checked = false;
+    check_studio_ui(app.as_ref(), target, &mut ui_checked);
     let mut opened = false;
     if app.is_some() && args.open == Open::Browser {
         open_browser(&studio);
@@ -119,6 +121,7 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
             // Stop first: the new process needs the port.
             drop(app.take());
             app = start(&project, exe, args, target, "restarted");
+            check_studio_ui(app.as_ref(), target, &mut ui_checked);
             if app.is_some() && args.open == Open::Browser && !opened {
                 open_browser(&studio);
                 opened = true;
@@ -267,21 +270,39 @@ fn wait_ready(target: SocketAddr, app: &mut App) -> Ready {
     Ready::TimedOut
 }
 
+/// Once per `krusta dev`, after the first start that answers: if the app's Studio
+/// answers `503`, it was built without the UI (a Git dependency on krusta), so say how to
+/// get it instead of leaving the user to find the "not built" page in the browser.
+fn check_studio_ui(app: Option<&App>, target: SocketAddr, checked: &mut bool) {
+    if *checked || app.is_none() || !health_ok(target) {
+        return;
+    }
+    *checked = true;
+    if answers(target, "/studio/", 503) {
+        crate::say(krusta_studio::NOT_BUILT_HINT);
+    }
+}
+
 /// `GET /v1/health` answers `200`.
 fn health_ok(target: SocketAddr) -> bool {
+    answers(target, "/v1/health", 200)
+}
+
+/// `GET path` answers with `status`.
+fn answers(target: SocketAddr, path: &str, status: u16) -> bool {
     let attempt = || -> std::io::Result<bool> {
         let timeout = Duration::from_millis(500);
         let mut stream = TcpStream::connect_timeout(&target, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        let request =
-            format!("GET /v1/health HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes())?;
         // `HTTP/1.1 200` is 12 bytes; a read may return fewer, so read until we have them.
         let mut head = Vec::with_capacity(16);
         stream.take(12).read_to_end(&mut head)?;
         let status_line = String::from_utf8_lossy(&head);
-        Ok(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200"))
+        Ok(status_line.starts_with(&format!("HTTP/1.1 {status}"))
+            || status_line.starts_with(&format!("HTTP/1.0 {status}")))
     };
     attempt().unwrap_or(false)
 }
@@ -369,5 +390,30 @@ mod tests {
         assert!(!health_ok(addr));
         server.join().unwrap();
         assert!(!health_ok(addr), "nothing listens any more");
+    }
+
+    #[test]
+    fn status_check_matches_the_expected_code() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for status in ["503 Service Unavailable", "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET /studio/ "));
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        assert!(answers(addr, "/studio/", 503));
+        assert!(!answers(addr, "/studio/", 503));
+        server.join().unwrap();
+        assert!(!answers(addr, "/studio/", 503), "nothing listens any more");
     }
 }

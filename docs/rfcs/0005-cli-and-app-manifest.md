@@ -198,6 +198,8 @@ behaviour (`/studio`, the API of its own origin):
 ```rust
 pub const DEFAULT_BASE_PATH: &str = "/studio";
 pub const DEFAULT_API_PREFIX: &str = "/v1";
+pub const NOT_BUILT_HINT: &str = "...";       // one terminal line: the UI is missing, how to get it
+pub fn ui_built() -> bool;                    // index.html is embedded (reads disk in debug builds)
 
 pub struct Studio { /* private */ }          // Debug, Clone, PartialEq, Eq, Default
 impl Studio {
@@ -243,6 +245,14 @@ Ctrl-C or `SIGTERM`, and prints its URL and the API URLs. After a stop signal, o
 connections get 5 seconds (a second signal stops at once). `--open` opens the browser. A bad flag value
 is a usage error (exit code 2). It is the one command that needs an async runtime, so the
 CLI depends on `krusta-studio`, `tokio` and `axum` (all already in the workspace) for it.
+
+The built UI is gitignored, so `cargo install --git` and Git dependencies on krusta compile
+without it, and every Studio page answers `503` (issue #744). The terminal says so instead
+of the browser: `krusta studio` prints `NOT_BUILT_HINT` after its URL when `ui_built()` is
+false, and `krusta dev` prints it once when the app's `GET /studio/` answers `503`. Release
+builds (the Docker image, `cargo publish`) set `KRUSTA_STUDIO_REQUIRE_UI=1`, which makes the
+`krusta-studio` build script fail when `assets/index.html` is missing. The crate published
+on crates.io ships the built UI.
 
 ### Dev-loop budget
 
