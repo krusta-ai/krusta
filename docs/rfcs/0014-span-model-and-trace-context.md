@@ -1062,10 +1062,10 @@ span, the server's spans point at a missing parent, as for nested runs above.
 `krusta_otlp::bridge::current_trace_parent() -> Option<TraceParent>`, read from the current
 `tracing` span's OpenTelemetry context through `tracing-opentelemetry`, and
 `bridge::provider()`, a `TraceParentProvider`. The provider runs when the run starts,
-inside the run's own `krusta.agent.generate` `tracing` span (see #492): with
+inside the run's own `krusta.agent.run` `tracing` span (see "Correlation for logs"): with
 `tracing-opentelemetry` installed that span is itself an OpenTelemetry span, child of the
 application's request span, so the application's backend shows request →
-`krusta.agent.generate` → the run's Krusta spans. The bridge returns `None` when the
+`krusta.agent.run` → the run's Krusta spans. The bridge returns `None` when the
 application uses another `0.x` release line of `opentelemetry` than Krusta (the context
 types differ); the rustdoc says which one it needs. Its test uses the in-memory exporter
 of `opentelemetry_sdk`. This needs new dependencies, which this RFC asks to approve
@@ -1075,34 +1075,44 @@ of `opentelemetry_sdk`. This needs new dependencies, which this RFC asks to appr
 lock file. Nothing else can read the OpenTelemetry context of a
 `tracing` span.
 
-**Correlation for logs.** The current-span bridge adds no spans of its own. The agent's
-`tracing` spans of #492 that wrap Krusta spans (`krusta.agent.generate`,
-`krusta.agent.stream`, `krusta.model.chat`, `krusta.tool.call`) declare the fields `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`
-and `krusta.run.id`, and the agent records them (`Span::record`) when it opens the Krusta
-span. The work runs inside them with `.instrument(..)`, never an entered guard held
-across `.await`. RFC 0015's log layer (#438) reads the four fields in `on_new_span` and
-`on_record`, stores them as a `CurrentSpan` extension (a type of `krusta-observe`), and
-uses the nearest one for each event; `krusta-core` gets no task-local. A log inside a custom
+**Correlation for logs.** The agent creates three `tracing` spans of its own, with
+`.instrument(..)` (never an entered guard held across `.await`). They are not #492 spans
+(which wrap public functions, and for models and tools live in the callee, where the
+agent cannot record into them); they are an explicit addition under the `agent` area:
+
+| Span | Level | Wraps |
+|---|---|---|
+| `krusta.agent.run` | `info` | one run segment, from every entry point: `generate`, `generate_as`, `resume(_with)`, and for `stream`, `stream_as`, `resume_stream(_with)` and `AgentRunner::start` / `resume` the stream's driver future, created at the call (see "Trace context") |
+| `krusta.agent.model_call` | `info` | one model call, inside the run span |
+| `krusta.agent.tool_call` | `info` | one tool call (the private `run_tool` future), inside the run span |
+
+Each declares the fields `tenant_id` and `run_id` (the #492 names, set at creation) and
+`trace_id` and `span_id` (empty, recorded with `Span::record` when the matching Krusta
+span opens; they stay empty when the run has no `TraceExporter`). RFC 0015's log layer
+(#438) reads them in `on_new_span` and `on_record` and stores them as a `CurrentSpan`
+extension (a type of `krusta-observe`). For each event it uses the nearest enclosing span
+whose `tenant_id` and `run_id` are both set, with its trace and span ids when they are;
+spans without them (never recorded) are skipped, so they cannot hide a parent's ids or
+send a log to the default tenant. `krusta-core` gets no task-local. A log inside a custom
 `ActiveSpan` (which is not async and opens no `tracing` span) correlates to its tool
-call's span; a log inside a model call correlates to the run's root when `debug` spans
-are filtered out.
+call. A test covers a nested span that was never recorded.
 
 - **Trust.** The layer reads these fields only on spans whose target starts with
   `krusta` (the crates' own module paths); it ignores the same field names on any other
   span, so an application span whose field value comes from user input cannot move logs
   to another tenant. Code that sets a `krusta*` target on purpose is the application
   choosing its own logs' tenant, which the layer's configuration already allows.
-- **Filters.** These spans exist only where the subscriber enables them (`info` for runs
-  and tool calls, `debug` for model calls, per #492). A filter that disables Krusta's
+- **Filters.** These spans exist only where the subscriber enables them (`info`). A filter that disables Krusta's
   targets loses log correlation, and under `RunsOnly::Yes` drops logs inside runs. The
   rustdoc of `KrustaLogLayer` and `Server::log_layer()` says to enable `krusta=info` (or
   the per-crate targets), and a test shows a log inside a run carrying its trace and span
   ids under such a filter, run with a scoped subscriber. Warning automatically about a
   filtered-out bridge is an open question: a layer cannot reliably ask the filter from
   inside its callbacks under a scoped dispatcher.
-- **No side spans.** Because the bridge reuses the #492 spans, which already exist for
-  diagnostics, it adds nothing to `fmt` output or to spans exported by
-  `tracing-opentelemetry` beyond the four id fields on those spans.
+- **Side effects.** These three spans appear in `fmt` output and in spans exported by
+  `tracing-opentelemetry` like any `info` span; they carry ids only (rule of #492), and
+  a per-layer filter on the `krusta_agent` target removes them from those layers
+  without affecting the log layer.
 - The agent needs only `tracing`, no `tracing-subscriber`.
 
 ### `tracing` spans on public async operations (#492)
@@ -1259,9 +1269,9 @@ Pull requests, one concern each:
 4. OTLP mapping, with tests that tags and metadata survive the local exporter
    (`MemoryTraces`) and OTLP encoding (#434).
 5. Agent: outcome and stop reason on every path, model step and memory spans, and the
-   current-span bridge (the agent's `tracing` spans around runs, model calls and tool
-   calls, with `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`,
-   `krusta.run.id`), which RFC 0015's log layer waits for (#436, #437). It adds
+   current-span bridge (`krusta.agent.run`, `krusta.agent.model_call`,
+   `krusta.agent.tool_call` with `tenant_id`, `run_id`, `trace_id`, `span_id`), which RFC
+   0015's log layer waits for (#436, #437). It adds
    `tracing` to `krusta-agent`, so it comes after the dependency approval of the #492
    section; PR 12 then covers the remaining public async operations and the lint.
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
