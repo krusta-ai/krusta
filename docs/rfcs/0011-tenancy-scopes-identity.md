@@ -704,7 +704,7 @@ Order of PRs, each small and with a test that fails without it:
 ## Open questions
 
 - **Audit coverage.** `krusta-server` does not yet record denied reads and deletes of
-  threads, messages and traces, and has no routes for promotions, project moves or policy
+  threads, messages and traces (#720), and has no routes for promotions, project moves or policy
   changes; each records through the same sink when it is added.
 - **Audit details.** An `AuditEvent` names one target. A `move_project` does not yet say
   which project the target left or joined, a `promote` which scope it reached, and events
