@@ -27,7 +27,7 @@ use std::process::{Command, ExitCode};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::quality::{is_installed, tail};
+use crate::quality::{failure_output, is_installed};
 
 /// Version of the JSON report format. Bump on breaking changes.
 const REPORT_VERSION: u32 = 1;
@@ -219,13 +219,13 @@ fn run_tool(root: &Path, program: &str, args: &[&str]) -> Result<Vec<u8>, Outcom
     let command = format!("{program} {}", args.join(" "));
     match Command::new(program).args(args).current_dir(root).output() {
         Ok(out) if out.status.success() => Ok(out.stdout),
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-            Err(Outcome::new(
-                Status::Fail,
-                format!("`{command}` failed:\n{}", tail(&text, OUTPUT_TAIL_LINES)),
-            ))
-        }
+        Ok(out) => Err(Outcome::new(
+            Status::Fail,
+            format!(
+                "`{command}` failed:\n{}",
+                failure_output(&out.stdout, &out.stderr, OUTPUT_TAIL_LINES)
+            ),
+        )),
         Err(err) => Err(Outcome::new(
             if err.kind() == std::io::ErrorKind::NotFound {
                 Status::Skipped

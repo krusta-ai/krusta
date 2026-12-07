@@ -159,6 +159,18 @@ impl fmt::Display for BlobKey {
     }
 }
 
+/// Pattern of one non-empty [`BlobKey`] segment in the JSON Schema: no `/`, `\` or control
+/// character, and not `.` or `..` (either a character other than `.`, or three dots or
+/// more). No look-around, so it works in ECMAScript and in Go (RE2).
+const BLOB_KEY_SEGMENT: &str =
+    r"([^/\\\x00-\x1f\x7f-\x9f]*[^/\\.\x00-\x1f\x7f-\x9f][^/\\\x00-\x1f\x7f-\x9f]*|\.\.\.+)";
+
+/// The JSON Schema pattern of a [`BlobKey`]: a non-empty first segment (so no leading `/`),
+/// then segments that may be empty.
+fn blob_key_pattern() -> String {
+    format!("^{BLOB_KEY_SEGMENT}(/{BLOB_KEY_SEGMENT}?)*$")
+}
+
 impl JsonSchema for BlobKey {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "BlobKey".into()
@@ -169,7 +181,8 @@ impl JsonSchema for BlobKey {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_BLOB_KEY_LEN,
-            "description": "Key of a blob, relative to its tenant: at most 1,024 UTF-8 bytes, no backslash, no leading `/`, no `.` or `..` segment."
+            "pattern": blob_key_pattern(),
+            "description": "Key of a blob, relative to its tenant: 1 to 1,024 UTF-8 bytes (`maxLength` counts characters, so a key with multi-byte characters can pass it and still be rejected), no control character, no backslash, no leading `/`, no `.` or `..` segment."
         })
     }
 }
@@ -383,6 +396,23 @@ impl Message {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blob_key_schema_has_a_segment_pattern() {
+        let schema = schemars::schema_for!(super::BlobKey);
+        let pattern = schema.get("pattern").unwrap().as_str().unwrap();
+        assert_eq!(pattern, super::blob_key_pattern());
+        // No look-around or other group syntax that Go's RE2 lacks.
+        assert!(!pattern.contains("(?"), "{pattern}");
+        // A non-empty first segment: no leading `/`.
+        assert!(pattern.starts_with("^([^/"), "{pattern}");
+        // A segment needs a character other than `.` (or three dots), so `.` and `..` fail.
+        assert!(
+            super::BLOB_KEY_SEGMENT.contains(r"[^/\\.\x00-\x1f\x7f-\x9f]"),
+            "{pattern}"
+        );
+        assert!(super::BLOB_KEY_SEGMENT.ends_with(r"|\.\.\.+)"), "{pattern}");
+    }
+
     use super::*;
     use serde_json::json;
 

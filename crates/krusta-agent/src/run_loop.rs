@@ -762,6 +762,10 @@ impl RunState {
             ));
         };
         if tool.spec.requires_approval {
+            // Never ask a person about a call the tool would refuse (RFC 0004, #521).
+            if let Err(err) = tool.tool.check_input(&call.arguments) {
+                return CallDecision::Reject(err);
+            }
             CallDecision::NeedsApproval(Arc::clone(&tool.tool))
         } else {
             CallDecision::Allow(Arc::clone(&tool.tool))
