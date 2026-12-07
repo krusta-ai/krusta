@@ -37,7 +37,8 @@ local function int(n)
 end
 ";
 
-fn script(body: &str) -> Script {
+/// A script with the claim helpers of [`PRELUDE`] before `body`.
+pub(crate) fn script(body: &str) -> Script {
     Script::new(&format!("{PRELUDE}{body}"))
 }
 

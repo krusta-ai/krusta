@@ -21,10 +21,13 @@ use krusta_core::connector::TraceStore;
 use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
-use krusta_core::observe::{SpanFilter, StatusFilter, TimeRange, TraceFilter};
+use krusta_core::observe::{
+    AggregateQuery, AggregateResult, SpanFilter, SpanQueryRequest, StatusFilter, TimeRange,
+    TraceFilter, TraceQueryRequest,
+};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
-use krusta_core::trace::{TraceId, UnixNanos};
+use krusta_core::trace::{SpanRecord, TraceId, UnixNanos};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -125,6 +128,17 @@ pub(crate) fn protected() -> Router<ServerState> {
         .route("/threads/{thread_id}/messages", get(list_messages))
         .route("/traces", get(list_traces))
         .route("/traces/{trace_id}", get(get_trace))
+        .merge(
+            // Trace and span queries and aggregations look inside traces the caller may
+            // not own (RFC 0013, "HTTP routes"): a `has_span` or attribute condition
+            // matches on any span. The layer refuses other callers before the body is
+            // read.
+            Router::new()
+                .route("/traces/query", post(query_traces))
+                .route("/spans/query", post(query_spans))
+                .route("/traces/aggregate", post(aggregate_traces))
+                .route_layer(axum::middleware::from_fn(access::tenant_owner_only)),
+        )
         .merge(crate::datasets::routes())
 }
 
@@ -356,7 +370,7 @@ impl TracesQuery {
 }
 
 pub(crate) const fn default_limit() -> u32 {
-    50
+    krusta_core::observe::DEFAULT_QUERY_LIMIT
 }
 
 pub(crate) fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
@@ -448,6 +462,46 @@ async fn list_traces(
     let list = timed(timeout, store.query_traces(tenant, &filter, &page)).await?;
     let list = access::filter_traces(state.runs(), store.as_ref(), timeout, list, &context).await?;
     Ok(Json(list))
+}
+
+async fn query_traces(
+    State(state): State<ServerState>,
+    CallerContext(context): CallerContext,
+    ApiJson(body): ApiJson<TraceQueryRequest>,
+) -> ApiResult<Json<Page<TraceSummary>>> {
+    access::require_tenant_owner(&context)?;
+    let page = page(body.limit, body.cursor)?;
+    body.filter.check()?;
+    let store = traces(&state)?;
+    let tenant = &context.caller.scope.tenant_id;
+    let timeout = state.trace_timeout();
+    let list = timed(timeout, store.query_traces(tenant, &body.filter, &page)).await?;
+    let list = access::filter_traces(state.runs(), store.as_ref(), timeout, list, &context).await?;
+    Ok(Json(list))
+}
+
+async fn query_spans(
+    State(state): State<ServerState>,
+    CallerContext(context): CallerContext,
+    ApiJson(body): ApiJson<SpanQueryRequest>,
+) -> ApiResult<Json<Page<SpanRecord>>> {
+    access::require_tenant_owner(&context)?;
+    let page = page(body.limit, body.cursor)?;
+    body.filter.check()?;
+    let tenant = &context.caller.scope.tenant_id;
+    let query = traces(&state)?.query_spans(tenant, &body.filter, &page);
+    Ok(Json(timed(state.trace_timeout(), query).await?))
+}
+
+async fn aggregate_traces(
+    State(state): State<ServerState>,
+    CallerContext(context): CallerContext,
+    ApiJson(query): ApiJson<AggregateQuery>,
+) -> ApiResult<Json<AggregateResult>> {
+    access::require_tenant_owner(&context)?;
+    let tenant = &context.caller.scope.tenant_id;
+    let answer = traces(&state)?.aggregate(tenant, &query);
+    Ok(Json(timed(state.trace_timeout(), answer).await?))
 }
 
 async fn get_trace(

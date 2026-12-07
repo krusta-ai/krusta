@@ -13,6 +13,12 @@ use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
 use krusta_core::{Error, Result};
 
+use axum::extract::Request;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::auth::CallerContext;
+use crate::error::ApiError;
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
 use crate::traces::timed;
@@ -32,6 +38,20 @@ pub(crate) fn require_tenant_owner(caller: &RequestContext) -> Result<()> {
     Err(Error::policy_denied(
         "this route needs the `owner` role at the tenant level",
     ))
+}
+
+/// Middleware: refuses callers who may not use the tenant-wide tools
+/// ([`require_tenant_owner`]) before any extractor reads the request. The authentication
+/// layer, outside it, has already stored the [`CallerContext`].
+pub(crate) async fn tenant_owner_only(
+    CallerContext(context): CallerContext,
+    request: Request,
+    next: Next,
+) -> Response {
+    match require_tenant_owner(&context) {
+        Ok(()) => next.run(request).await,
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 /// The thread `id` in `store`'s tenant (the caller's) if `caller` owns it; another

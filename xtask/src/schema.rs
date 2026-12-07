@@ -22,7 +22,8 @@ use krusta_core::dataset::{
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::observe::{
-    AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, TraceFilter,
+    AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, SpanQueryRequest, TraceFilter,
+    TraceQueryRequest,
 };
 use krusta_core::run::{Run, RunPause, RunStatus, Usage};
 use krusta_core::score::{
@@ -98,6 +99,8 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         EvalVerdict,
         TraceFilter,
         SpanFilter,
+        TraceQueryRequest,
+        SpanQueryRequest,
         AggregateQuery,
         AggregateResult,
         Dataset,

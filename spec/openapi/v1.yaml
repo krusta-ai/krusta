@@ -292,6 +292,61 @@ paths:
                   next_cursor: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/traces/query:
+    post:
+      operationId: queryTraces
+      summary: Query traces
+      description: >
+        Traces whose root matches `filter.root` and, when set, with some span matching
+        `filter.has_span`, newest first by root span start. The filter looks inside
+        traces the caller may not own, so with authentication on it needs the `owner`
+        role at the tenant level (403 policy_denied otherwise). Only traces whose runs
+        the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than
+        `limit` items, even none while `next_cursor` is set; keep paging. Answers 501
+        unsupported when the server keeps no trace store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/TraceQueryRequest.schema.json" }
+      responses:
+        "200":
+          description: A page of traces, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/TraceSummary.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/traces/aggregate:
+    post:
+      operationId: aggregateTraces
+      summary: Aggregate spans
+      description: >
+        Measures the spans in `time` that match `filter`, grouped by `group_by` and
+        optionally split into buckets of `bucket_ms`. Looks inside traces the caller may
+        not own, so with authentication on it needs the `owner` role at the tenant level
+        (403 policy_denied otherwise). A store that cannot aggregate answers 501
+        unsupported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/AggregateQuery.schema.json" }
+      responses:
+        "200":
+          description: One row per group and bucket.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/AggregateResult.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/traces/{trace_id}:
     parameters:
       - name: trace_id
@@ -569,6 +624,34 @@ paths:
           content:
             application/json:
               schema: { $ref: "../schemas/ItemWriteResult.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/spans/query:
+    post:
+      operationId: querySpans
+      summary: Query spans
+      description: >
+        Spans that match `filter`, across traces, newest first by start time. Looks
+        inside traces the caller may not own, so with authentication on it needs the
+        `owner` role at the tenant level (403 policy_denied otherwise). Answers 501
+        unsupported when the server keeps no trace store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/SpanQueryRequest.schema.json" }
+      responses:
+        "200":
+          description: A page of spans, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/SpanRecord.schema.json" } }
+                  next_cursor: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/PolicyDenied" }
         default: { $ref: "#/components/responses/Error" }

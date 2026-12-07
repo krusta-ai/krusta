@@ -2670,3 +2670,69 @@ async fn require_store_fails_without_an_explicit_store() {
         .unwrap();
     assert!(Arc::ptr_eq(after.state().store(), &store));
 }
+
+/// [`SimpleAuth`] whose callers are owners at the tenant level, as trace queries need.
+struct OwnerAuth(SimpleAuth);
+
+#[async_trait::async_trait]
+impl krusta_server::Authenticator for OwnerAuth {
+    async fn authenticate(&self, headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+        let mut context = self.0.authenticate(headers).await?;
+        context.caller = context
+            .caller
+            .with_roles(vec![krusta_core::principal::ProjectRole::Owner]);
+        Ok(context)
+    }
+}
+
+/// RFC 0013: `POST /v1/traces/query` needs a tenant owner, and lists only the traces
+/// whose runs the caller owns, as `GET /v1/traces` does.
+#[tokio::test]
+async fn trace_queries_list_only_owned_traces() {
+    use krusta_core::connector::{StoreExporter, TraceExporter};
+
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(100).unwrap());
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let router = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .auth(Arc::new(OwnerAuth(auth)))
+        .trace_store(traces.clone())
+        .build()
+        .unwrap()
+        .router();
+    let mine = start_runs(&router, &["hello"]).await.remove(0);
+    let (owned, orphan) = ("a".repeat(32), "b".repeat(32));
+    StoreExporter::new(traces)
+        .export(&[run_span(&owned, 1, Some(&mine)), run_span(&orphan, 1, None)])
+        .await
+        .unwrap();
+
+    let query = |token: &str| {
+        let mut req = request(Method::POST, "/v1/traces/query", Some(json!({})));
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    };
+    for (token, expected) in [(TOKEN, vec![owned.clone()]), (OTHER_TOKEN, vec![])] {
+        let res = send(&router, query(token)).await;
+        assert_eq!(res.status(), StatusCode::OK, "{token}");
+        let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+        let ids: Vec<String> = page
+            .items
+            .iter()
+            .filter_map(|t| t["trace_id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ids, expected, "{token}");
+    }
+
+    // A caller who is not a tenant owner is refused.
+    let (plain, _) = traced_server();
+    let res = send(&plain, query(TOKEN)).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}

@@ -1130,6 +1130,88 @@ pub struct AggregateResult {
     pub truncated: bool,
 }
 
+/// Items per page when a query body names no `limit`.
+pub const DEFAULT_QUERY_LIMIT: u32 = 50;
+
+const fn default_query_limit() -> u32 {
+    DEFAULT_QUERY_LIMIT
+}
+
+/// The body of `POST /v1/traces/query` (RFC 0013, "HTTP routes"): the traces whose root
+/// matches `filter`, a page at a time. `limit` is 1 to
+/// [`MAX_PAGE_SIZE`](crate::page::MAX_PAGE_SIZE), [`DEFAULT_QUERY_LIMIT`] when absent;
+/// the server answers `invalid_input` outside that range.
+///
+/// ```
+/// use krusta_core::observe::{StatusFilter, TraceQueryRequest};
+///
+/// let body: TraceQueryRequest =
+///     serde_json::from_str(r#"{"filter":{"root":{"status":"error"}},"limit":10}"#)?;
+/// assert_eq!(body.filter.root.status, Some(StatusFilter::Error));
+/// assert_eq!(body.cursor, None);
+/// assert_eq!(serde_json::from_str::<TraceQueryRequest>("{}")?.limit, 50);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceQueryRequest {
+    /// Conditions on the traces; empty matches every trace.
+    #[serde(default)]
+    pub filter: TraceFilter,
+    /// Items per page.
+    #[serde(default = "default_query_limit")]
+    #[schemars(range(min = 1, max = crate::page::MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// `next_cursor` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl Default for TraceQueryRequest {
+    fn default() -> Self {
+        Self {
+            filter: TraceFilter::default(),
+            limit: DEFAULT_QUERY_LIMIT,
+            cursor: None,
+        }
+    }
+}
+
+/// The body of `POST /v1/spans/query` (RFC 0013, "HTTP routes"): the spans that match
+/// `filter`, across traces, a page at a time. `limit` is as in [`TraceQueryRequest`].
+///
+/// ```
+/// use krusta_core::observe::SpanQueryRequest;
+/// use krusta_core::trace::SpanKind;
+///
+/// let body: SpanQueryRequest = serde_json::from_str(r#"{"filter":{"kinds":["tool"]}}"#)?;
+/// assert_eq!(body.filter.kinds, vec![SpanKind::Tool]);
+/// assert_eq!(body.limit, 50);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpanQueryRequest {
+    /// Conditions on the spans; empty matches every span.
+    #[serde(default)]
+    pub filter: SpanFilter,
+    /// Items per page.
+    #[serde(default = "default_query_limit")]
+    #[schemars(range(min = 1, max = crate::page::MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// `next_cursor` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl Default for SpanQueryRequest {
+    fn default() -> Self {
+        Self {
+            filter: SpanFilter::default(),
+            limit: DEFAULT_QUERY_LIMIT,
+            cursor: None,
+        }
+    }
+}
+
 /// One group in one bucket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AggregateRow {
