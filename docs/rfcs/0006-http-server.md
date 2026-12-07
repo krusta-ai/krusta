@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Phase: 1
-- Issues: #31, #32, #33, #34, #35, #36, #18, #531, #547, #552
+- Issues: #31, #32, #33, #34, #35, #36, #18, #531, #547, #552, #447
 
 ## Summary
 
@@ -46,6 +46,16 @@ pub trait AgentRunner: Send + Sync {
     /// Default: unsupported.
     async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
         -> Result<BoxStream<'static, RunEvent>>;
+    // Studio API (RFC 0018), all provided (defaults in the comments):
+    /// Model, tool sources, processors, context schema, allowed settings. Default: empty.
+    fn details(&self) -> RunnerDetails { RunnerDetails::default() }
+    /// A run that calls one tool through the agent's call check. Default: unsupported.
+    async fn start_tool(&self, input: RunInput, tool: ToolName, arguments: Value)
+        -> Result<BoxStream<'static, RunEvent>>;
+    /// Default: `invalid_input` for a non-empty map.
+    fn accept_context(&self, values: &Map<String, Value>) -> Result<()>;
+    /// Default: `invalid_input` for non-empty settings.
+    fn accept_settings(&self, settings: &RunSettings) -> Result<()>;
 }
 
 #[non_exhaustive]
@@ -53,6 +63,9 @@ pub struct RequestContext { /// Who calls, in which tenant and project, with whi
                             /// (RFC 0011). Filled by the `Authenticator`.
                             pub caller: Caller,
                             pub values: Map<String, Value>,
+                            /// Values the client sent and the agent accepted (RFC 0018);
+                            /// never mixed into `values`. Serialized with queued runs.
+                            pub client_values: Map<String, Value>,   // client_values_as::<T>()
                             /// Typed values (one per type, shared in an `Arc`); not
                             /// serialized, so a queued run read back from a store has none.
                             #[serde(skip)] pub extensions: Extensions }
@@ -64,7 +77,10 @@ impl RequestContext {
 #[non_exhaustive]
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
-                      pub context: RequestContext }
+                      pub context: RequestContext,
+                      /// Model and sampling the client chose, accepted by the agent (RFC 0018);
+                      /// set with `RunInput::with_settings`.
+                      pub settings: RunSettings }
 ```
 
 `Extensions` (#349) is `Debug + Clone + Default` and holds at most one value per type, in an
@@ -105,8 +121,10 @@ panics, the `RunManager` appends `RunFinished { status: failed, error: internal 
 Request and response bodies are wire types in `krusta-core` (AGENTS.md rule 17), exported
 to `spec/schemas/` and referenced by the OpenAPI document instead of inline schemas:
 `HealthResponse`, `AgentInfo`, `InputMessage`, `CreateRunRequest`, `RunResult`,
-`ResumeRunRequest`, `RunInfo`, `Suspension`, `TraceSummary`, `TraceDetail`. Lists use the
-existing `Page<T>` shape.
+`ResumeRunRequest`, `RunInfo`, `Suspension`, `TraceSummary`, `TraceDetail`, and for the
+Studio API (RFC 0018) `ToolRunRequest`, `ToolSource`, `McpTransport`, `ProcessorInfo`,
+`ProcessorKind`, `SettingsInfo`, `SamplingAccess` and `RunSettings`. Lists use the existing
+`Page<T>` shape.
 
 ### Public API of `krusta-server`
 
@@ -147,6 +165,12 @@ impl ServerBuilder {
     pub fn tenancy(self, mode: TenancyMode) -> Self;
     pub fn streams(self, config: StreamConfig) -> Self;
     pub fn cors(self, cors: CorsConfig) -> Self;
+    /// Whether `GET /v1/agents` adds model, tool sources and settings (RFC 0018).
+    /// Default: `AgentDetails::Hidden`.
+    pub fn agent_details(self, mode: AgentDetails) -> Self;
+    /// Whether `POST /v1/agents/{agent_id}/tools/{tool_name}/runs` is served (RFC 0018).
+    /// Default: `ToolRuns::Disabled`.
+    pub fn tool_runs(self, mode: ToolRuns) -> Self;
     /// Custom routes with access to ServerState; behind auth, outside /v1.
     pub fn routes(self, router: axum::Router<ServerState>) -> Self;
     /// Routes merged as-is, public (no auth), for example the Studio's static assets.
@@ -511,6 +535,30 @@ Trace storage and queries are specified in RFC 0013: the `TraceStore` trait,
 `GET /v1/traces` (with filters), `POST /v1/traces/query`, `GET /v1/traces/{trace_id}`,
 `POST /v1/spans/query` and `POST /v1/traces/aggregate`. The earlier `TraceQuery` trait,
 which took no tenant, is removed.
+
+### Studio API (issue #447)
+
+RFC 0018 (Proposed, PR #729) extends this RFC, additively on the wire; the details are
+there:
+
+- `AgentRunner` gains four provided methods (see Layering), so existing runners compile
+  unchanged.
+- `CreateRunRequest` gains optional `context` (client values) and `settings` (model and
+  sampling). The server caps `context` at 64 KiB and calls `accept_context` and
+  `accept_settings` when it stores the pending run and again when the run starts; a
+  failure when a stored run starts fails the run, as an agent that fails to start does.
+- `POST /v1/agents/{agent_id}/tools/{tool_name}/runs` (body `ToolRunRequest`) is a run
+  route like `POST /v1/agents/{agent_id}/runs`: same response shapes, stream, ownership,
+  slots and cancel, with `RunTarget::Tool { agent_id, tool_name }`. Before storing
+  anything it answers `not_found` for a tool not in `AgentRunner::tools()` and
+  `invalid_input` for an input that is not an object or `null`. `RunManager::start_tool`
+  starts it directly; tool runs are never queued (`QueuedRun` still holds a
+  `CreateRunRequest`), so a dying process fails them. The run emits one `tool` message, so
+  `RunResult.messages` holds the output; no message is saved to the thread. Served only
+  after `ServerBuilder::tool_runs(ToolRuns::Enabled)`; otherwise `route_not_found`.
+- The `agent_id` filter of `GET /v1/runs` matches tool runs of that agent too.
+- `GET /v1/agents` adds the runner's details only with
+  `ServerBuilder::agent_details(AgentDetails::Shown)`.
 
 ### Studio and custom routes (issue #35)
 
