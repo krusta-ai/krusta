@@ -508,11 +508,16 @@ Behaviour:
   the first event of a trace without either, and the choice is kept in a bounded map keyed by
   `(TenantId, TraceId)` (at most 10 000 traces, oldest evicted, evictions counted) for 5 minutes after the root
   `SpanEnded`, so late spans of a cancelled run follow their trace. A trace evicted or
-  first seen without its root is decided with `root: None`. Logs and metrics with a trace id use their trace's decision when there is one, and the
-  default set (kept, for sampling) otherwise; they never record a decision, so a log
-  emitted during a run cannot decide the run's set before its root is seen. The rest go
-  to the
-  default set. Multiple configurations per request (#441) are sets chosen by tenant,
+  first seen without its root is decided with `root: None`.
+- **Logs and metrics** use their trace's recorded decision when there is one. Otherwise
+  (no trace id, a trace not decided yet or evicted, `ObservePipeline::metrics`, ingested
+  logs) the selector is called with `SetContext { tenant_id, root: None }` and the
+  result is used for that event only, never recorded, so a log emitted during a run
+  cannot decide the run's set before its root is seen, and every event is still routed
+  by its tenant. The tenant of a log is its `krusta.tenant.id` attribute and of a metric
+  its `krusta.tenant.id` label (`default` when absent). The default set is only what the
+  selector returns `None` for; a multi-tenant app with per-tenant sets should make its
+  selector cover every tenant, as the docs show. Multiple configurations per request (#441) are sets chosen by tenant,
   agent or a root attribute such as a request header copied onto the root span by
   RFC 0014.
 - **Sampling** happens at the same point and is decided once per trace, with the same
@@ -609,8 +614,10 @@ pub trait TraceStore: Send + Sync {
     // ... RFC 0013's methods ...
 
     /// Appends span events (`SpanStarted`, `SpanUpdated`, `SpanEnded`) of one tenant, to
-    /// be folded into spans when read. Other events are rejected with `internal`. Stores
-    /// that keep only whole spans keep the default.
+    /// be folded into spans when read. Other events, and span events of another tenant
+    /// (`SpanStart.tenant_id`, `SpanUpdate.tenant_id`, or `krusta.tenant.id` on
+    /// `SpanEnded`), fail with `internal` and nothing is written. Stores that keep only
+    /// whole spans keep the default.
     async fn append_span_events(&self, tenant: &TenantId, events: &[ObserveEvent])
         -> Result<()> {
         let _ = (tenant, events);
@@ -644,8 +651,10 @@ queries) show such a span as running. This keeps `SpanRecord` unchanged; if RFC 
 makes the end time optional, the provisional record uses that instead and the attribute
 is dropped. A process that dies leaves provisional records behind; retention removes
 them with their trace, and Studio shows them as running with their start time.
-RFC 0013's trace summaries and aggregations skip spans with `krusta.span.in_progress`, so
-running spans do not count as zero-length spans; Studio's trace view still shows them.
+RFC 0013's aggregations skip spans with `krusta.span.in_progress`, so running spans do not
+count as zero-length spans. Trace summaries count them (so a trace whose spans are all
+still running is listed) but leave them out of durations and mark the trace as running;
+Studio's trace view shows them.
 
 The storage exporter also writes logs (`LogStore`) and metrics (`MetricStore`) when
 built with them (`with_logs(Arc<dyn LogStore>)`, `with_metrics(Arc<dyn MetricStore>)`),
@@ -734,6 +743,8 @@ impl KrustaLogLayer {
     /// Whether only events inside runs (with a current Krusta span) are kept. Default
     /// `RunsOnly::No`.
     pub fn runs_only(self, runs_only: RunsOnly) -> Self;
+    /// The tenant of logs emitted outside any Krusta span. Default `default`.
+    pub fn tenant(self, tenant: TenantId) -> Self;
 }
 
 /// Whether the layer keeps only events inside runs.
@@ -1047,10 +1058,12 @@ series). Histograms are explicit-bucket; exponential
 histograms, which Azure Monitor prefers, are an open question.
 
 `flush` closes windows early instead of sending them twice: a window ends at the flush
-and the next starts there, so every measurement is in exactly one window. Cumulative and
-delta sums therefore never count a window twice; stores accept windows shorter than
-`window` (their key is the start). The cumulative state keeps one running total per open
-series, bounded like the aggregation. A test flushes mid-window under both temporalities
+and the next starts there and ends on the original aligned boundary, so every
+measurement is in exactly one window and windows line up on the minute again. Cumulative
+and delta sums therefore never count a window twice; stores accept windows shorter than
+`window` (their key is the start). The cumulative state keeps one running total per
+series for the life of the process (series that skip a window keep their total), bounded
+by `OtlpExporterBuilder::max_series` as above. A test flushes mid-window under both temporalities
 and checks the totals.
 
 `MetricStore` stores aggregates keyed by `(tenant, name, labels, window_start, writer)`,
@@ -1066,7 +1079,7 @@ across writers:
 /// - `write_metrics` fails with `internal` and writes nothing when an aggregate's
 ///   `krusta.tenant.id` label differs from `tenant`.
 /// - Writing an aggregate whose `(tenant, name, labels, start, writer)` exists replaces
-///   it (a retried write, or a full window replacing the partial one `flush` sent).
+///   it (a retried write).
 /// - `query_metrics` combines the windows of every writer: `sum` and `count` add, `min`
 ///   and `max` take the extreme, `avg` is total sum over total count, `last` adds each
 ///   writer's latest window, `approx_percentile` merges bucket counts (windows without
@@ -1307,7 +1320,13 @@ exit gate) sets `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
   ingestion requests of one tenant run at once, and at most `max_concurrent` (default 16)
   across tenants, bounding decode memory; more answer `429` with `retry-after: 1`. This
   limits, but does not fully prevent, one busy tenant from using most of the ingest
-  share; per-tenant quotas wait for RFC 0011's limits.
+  share, the 10 000-entry decision and open-span maps or `max_total_series` (a crowded
+  tenant's decisions are evicted and its new series overflow; nothing leaks); per-tenant
+  quotas wait for RFC 0011's limits.
+- **Size settings agree.** `ServerBuilder::build` answers `invalid_input` when the decode
+  budget (4 times `max_body_bytes`) exceeds the `max_ingest_bytes` of an exporter that
+  takes ingested events, and a request whose decoded size exceeds it answers `413`, so a
+  request never gets `429` forever.
 - **Minimum level.** Ingested logs below `IngestConfig::min_severity` (default `Severity::Trace`,
   everything) are counted and dropped, like the layer's `min_level`.
 - **Log ids.** OTLP logs have no id, so an ingested log's `LogId` is the first 128 bits
