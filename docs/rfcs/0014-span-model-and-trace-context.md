@@ -728,7 +728,9 @@ Dropping:
   method `EventExporter::holds_provisional_records()` returns `true` (RFC 0015's
   storage exporter with the `Realtime`, `Batched` or `EventSourced` strategy); the
   default is `false`, so OTLP, `TraceExporterAdapter`, `InsertOnly` stores and users' own
-  exporters never see it, and `krusta_testkit::observe` checks the rule. RFC 0013 hides
+  exporters never see it. A pipeline test in `krusta-observe` checks the routing, and
+`krusta_testkit::observe` checks, for an exporter that returns `true`, that the dropped
+record replaces its provisional record. RFC 0013 hides
   such spans (see "Impact"). A drop at end cannot take back a `SpanStarted` already sent
   to start consumers (with its tags, metadata and input): to keep a span away from them,
   a processor drops it in `on_start`. The same holds for every span of a run dropped
@@ -785,8 +787,8 @@ Where the chain runs:
   `SpanProcessors::default()`). `Server::log_layer()` returns a layer with that chain,
   and RFC 0015's OTLP ingestion route runs `process` and `process_log` over each request
   in `spawn_blocking` before emitting to the pipeline (a request can hold 1000 logs).
-- `krusta_otlp::ProcessedExporter::export` always runs the chain in `spawn_blocking`: it cannot know
-  how large ingested spans are.
+- `krusta_otlp::ProcessedExporter::export` always runs the chain in `spawn_blocking`: spans from arbitrary
+  `TraceExporter` sources can be of any size.
 - Each processor call runs under `std::panic::catch_unwind`. A panic drops the whole
   batch (or start event) and logs an `error` without span content: exporting a batch
   that a redaction step did not finish could leak what it was meant to hide. A panic
@@ -1084,8 +1086,13 @@ only for that target, stores them as a `CurrentSpan` extension (a type of
 that merely has a `krusta.tenant.id` field, or one whose field value comes from user
 input, cannot move logs to another tenant; writing the target on purpose is application
 code choosing its own logs' tenant, which the layer's configuration already allows. The
-agent needs only `tracing`, no `tracing-subscriber`. With a subscriber that is not built
-on a registry, the layer cannot run at all, so there is no silent half-state.
+agent needs only `tracing`, no `tracing-subscriber`. The bridge spans are at level
+`ERROR`, so the usual filters (`RUST_LOG=my_app=debug`, a global `warn`) keep them; a
+filter that disables the target `krusta::current_span` loses log correlation, and under
+`RunsOnly::Yes` drops logs inside runs. The rustdoc of `KrustaLogLayer` and
+`Server::log_layer()` says the filter must enable that target, and a test shows a log
+inside a run carrying its trace and span ids with an `EnvFilter` that names only the
+application's target. (A span's level only gates whether it exists; it emits nothing.)
 
 ### `tracing` spans on public async operations (#492)
 
@@ -1243,7 +1250,8 @@ Pull requests, one concern each:
 5. Agent: outcome and stop reason on every path, model step and memory spans, and the
    current-span bridge (the `tracing` span around each Krusta span with
    `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`, `krusta.run.id`), which RFC
-   0015's log layer waits for (#436, #437).
+   0015's log layer waits for (#436, #437). It adds `tracing` to `krusta-agent`, so it
+   comes after the dependency approval of the #492 section.
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
 7. `ActiveSpan`, `SpanSink`, `ToolContext::start_span` (#434).
 8. `SpanProcessor`, built-ins, `ProcessedExporter`, content capture and hide flags (#435).
