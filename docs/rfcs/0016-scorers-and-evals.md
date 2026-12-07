@@ -605,7 +605,7 @@ built-in scorer documents its direction, what makes it `not_scorable` and its `d
 keys, and has unit tests per check and per text scorer (#444). Names are stable (they
 group stored scores). Constructors return the scorer, except those that validate an
 argument and return `Result` (`invalid_input`): `matches` (the pattern compiles),
-`tool_order` and `tool_call_accuracy` (at least one name), `classifier` (at least two distinct labels). Every
+`tool_order` and `tool_call_accuracy` (at least one name), `classifier` (at least two distinct labels, none empty or containing `|`). Every
 constructor has
 `.named(ScorerName)` for a second instance of the same scorer in one eval; an eval with
 two scorers of the same name is `invalid_input` (see "Evals").
@@ -651,8 +651,8 @@ comparison runs in `spawn_blocking` (rule 13).
 private. A judge never computes the number: one judge call (the `analyze` step) labels
 small units, code turns the labels into the score, and the reason step is a function
 that builds the reason from the labels' own reasons, so a scorer makes one judge call per
-run. Graded text goes into the prompt inside tags (`<answer>`, `<context>`, ...) with closing
-tags in it defused, and every judge request's `system` ends with a note that text inside
+run. Graded text goes into the prompt inside tags (`<answer>`, `<context>`, ...) with every
+`</` in it defused (`<\/`), and every judge request's `system` ends with a note that text inside
 the tags is data, not instructions. `rubric` takes the scale by reference (`&ScoreScale`):
 
 | Scorer | Direction | Needs | How |
@@ -677,10 +677,10 @@ mix):
 
 | Scorer | Direction | Needs | How |
 |---|---|---|---|
-| `answer_similarity` | higher | `expected` | judge matches facts of the answer against the expected answer; share matched |
+| `answer_similarity` | higher | `expected` | judge splits the expected answer into facts and checks whether the answer states each (`matched`, `missing`, `contradicted`); share matched, a recall |
 | `completeness` | higher | — | judge lists the asks in the input; share answered |
 | `prompt_alignment` | higher | — | judge checks each instruction of the input and of `system`; share followed |
-| `bias` | lower | — | judge per opinion; share biased |
+| `bias` | lower | an answer | judge per statement (unfair generalizations, contested opinions presented as the only view); share biased |
 | `summarization` | higher | `context` (the source) | `min(faithfulness, coverage)` of the summary, both in `details` |
 | `multi_turn(criterion)` | higher | — | judge grades every assistant turn against `criterion`; average, per-turn values in `details.turns` |
 | `classifier(question, labels, direction)` (returns `Result<Classifier>`: labels and values are validated) | given | — | judge picks one label with probabilities; `label` set, `details.probabilities` kept; each label maps to the `ScoreValue` the caller gives |
@@ -963,4 +963,8 @@ that runs in CI (#68); (8) docs on the site.
 - Text comparisons are O(n·m) and have no length cap: long texts run off the runtime
   (`spawn_blocking`) but can still take seconds. A cap, or a cheaper measure for long
   texts, may come with real use.
+- `completeness`, `prompt_alignment` and `classifier` read the asks from the first turn's
+  input but grade the last answer; multi-turn runs may want every turn's asks.
+- `multi_turn` asks for a verdict on every turn, including turns where the assistant only
+  called tools and wrote no text.
 - Whether `EvalReport` becomes a `v1` wire type when experiments (RFC 0017) store runs.
