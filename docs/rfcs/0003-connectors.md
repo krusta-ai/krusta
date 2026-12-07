@@ -68,8 +68,8 @@ work, step 4).
 `krusta_testkit::trace` checks `TraceExporter` (an exporter is write-only, so the suite
 checks what every exporter must accept: empty batches, every span kind and status, one
 trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
-collector and checks the requests it received itself, and `krusta-server` runs it against
-its in-memory `MemoryTraces`.
+collector and checks the requests it received itself, and `krusta-core` runs it against
+`StoreExporter` over `MemoryTraceStore` (RFC 0013).
 `krusta_testkit::audit` checks `AuditSink` (append only, unknown values refused, tenants
 never cross on any page, record order over pages, broken cursors) against
 `MemoryAuditSink`; for a write-only sink it checks `record`, and that `list` stays `unsupported`.

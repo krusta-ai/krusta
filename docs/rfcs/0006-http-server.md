@@ -140,6 +140,8 @@ impl ServerBuilder {
     pub fn trace_store(self, traces: Arc<dyn TraceStore>) -> Self;
     /// Deletes traces older than the policy in a background task (RFC 0013, Retention).
     pub fn trace_retention(self, policy: RetentionPolicy) -> Self;
+    /// Timeout of each trace store call made by a route. Default: 10 seconds.
+    pub fn trace_query_timeout(self, timeout: Duration) -> Self;
     pub fn auth(self, auth: Arc<dyn Authenticator>) -> Self;    // default: none (open API)
     /// How callers map to tenants (see Ownership). Default: `TenancyMode::Single`.
     pub fn tenancy(self, mode: TenancyMode) -> Self;
@@ -167,8 +169,9 @@ impl ServerState {
     pub fn scoped(&self, caller: &Caller) -> Scoped<'_, dyn Store>;
     /// An `Arc`, so a handler can move a clone into a spawned task.
     pub fn runs(&self) -> &Arc<RunManager>;
-    /// The trace store given to `ServerBuilder::trace_store`, if any. Every call takes
-    /// the caller's tenant (`caller.scope.tenant_id`).
+    /// The trace store given to `ServerBuilder::trace_store`, if any. Every read takes
+    /// the caller's tenant (`caller.scope.tenant_id`); `prune` crosses tenants and is for
+    /// the retention task only, never for a route.
     pub fn trace_store(&self) -> Option<&Arc<dyn TraceStore>>;
 }
 
@@ -416,13 +419,18 @@ then such an owner fails to read with `backend`, never silently in `default`.
   another caller of the same tenant already uses answers `404`; ids in other tenants
   never collide. Applications use generated thread ids
   (`ThreadId::generate`). Resource ids are not taken this way (see Resources).
-- **Traces:** every trace read goes through `TraceStore` (RFC 0013) with the caller's
+- **Traces:** spans carry `krusta.tenant.id` (and `krusta.project.id` when set; the
+  store keeps it as a column for a later project filter). Every trace read goes through
+  `TraceStore` (RFC 0013) with the caller's
   tenant, so a trace of another tenant answers as unknown (`404`, or left out of a
   listing) without being read. Inside the tenant, a trace is visible only to a caller
   that owns every run named by a `krusta.run.id` attribute in its spans; a run that
   cannot be read back counts as not owned. The listing takes those runs from
   `TraceSummary.run_ids` when `run_ids_complete` is `true`, and otherwise reads the trace
-  (`get_trace`), refusing it when the read is `truncated`. A trace that names no run is
+  (`get_trace`), refusing it when the read is `truncated`. `GET /v1/traces/{trace_id}`
+  follows the same rule: when the detail is `truncated` and the summary's
+  `run_ids_complete` is not `true`, the trace answers as unknown (`404`), so runs beyond
+  the 10 000th span are never left unchecked. A trace that names no run is
   visible only to callers without a principal. `TraceSummary.run_id` stays the root
   span's run. The listing filters each page, so a page can hold fewer than `limit` items,
   even none while `next_cursor` is set: clients keep paging. Span queries and
