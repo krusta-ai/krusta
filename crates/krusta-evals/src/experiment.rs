@@ -28,6 +28,10 @@ use krusta_core::trace::TraceId;
 use krusta_core::{Result, async_trait};
 use serde_json::Value;
 
+mod runner;
+
+pub use runner::{ExperimentRunner, ExperimentRunnerBuilder, MAX_RUN_ITEMS};
+
 /// What an experiment runs on each item.
 ///
 /// Implemented by wrappers rather than a blanket impl for closures, which would conflict
@@ -170,7 +174,8 @@ impl TargetOutput {
 ///   `after_each` still runs. `after_each` gets the item's result once its attempts and
 ///   scorers are done, cancelled items included, before it is stored; when it fails, the
 ///   stored result is that result turned `failed` with kind `hook`. A hook failure is
-///   never retried.
+///   never retried. An item that had not started when the experiment was cancelled ends
+///   `cancelled` with no hook run.
 /// - `after_all` runs on every exit path, after a failed `before_all` and when the future
 ///   of the run is dropped too. Its error turns a `completed` experiment `failed`; it
 ///   never replaces an earlier error.

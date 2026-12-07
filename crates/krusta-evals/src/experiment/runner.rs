@@ -1,0 +1,800 @@
+//! [`ExperimentRunner`]: runs an [`EvalTarget`] on every item, scores the outputs and
+//! reports the experiment (RFC 0017, "The runner").
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::future::{Either, join_all, select};
+use futures_util::stream::{self, StreamExt};
+use krusta_core::cancel::CancellationToken;
+use krusta_core::dataset::{DatasetItem, DatasetVersion, MockSet, UnmockedToolPolicy};
+use krusta_core::experiment::{
+    CreateExperimentRequest, Experiment, ExperimentConfig, ExperimentError, ExperimentEvent,
+    ExperimentStatus, ExperimentSummary, ItemFailure, ItemFailureKind, ItemResult, ItemStatus,
+    ScoreAggregate,
+};
+use krusta_core::id::{DatasetId, ExperimentId, ScorerName};
+use krusta_core::runner::RequestContext;
+use krusta_core::score::{ScoreInput, ScoreResult, Scorer};
+use krusta_core::time::Timestamp;
+use krusta_core::{Error, ErrorCode, Result};
+use serde_json::{Map, Value};
+use tokio::sync::Notify;
+
+use super::{EvalTarget, ExperimentHooks, ExperimentObserver, ExperimentReport, TargetContext};
+
+/// Most items [`ExperimentRunner::run_items`] takes.
+pub const MAX_RUN_ITEMS: usize = 10_000;
+
+/// Most events waiting for an observer; past it the oldest are dropped.
+const OBSERVER_BUFFER: usize = 1024;
+
+/// Runs an experiment: a target on every item of a dataset version, each output scored.
+///
+/// Items run in item id order, at most `concurrency` at once. Each attempt runs the target
+/// under `item_timeout_ms`, then the item's scorers concurrently, each under
+/// `scorer_timeout_ms` (past it, or on an error, the scorer's result is `not_scorable`).
+/// Cancelling stops scheduling items and cancels the running ones, which end `cancelled`,
+/// and the experiment ends `cancelled`. The [hook rules](ExperimentHooks) and the
+/// [retry rules](EvalTarget::run) are on the traits. The work runs in a spawned task, so
+/// dropping the future of a run cancels it and still runs `after_all`.
+///
+/// ```
+/// use krusta_core::cancel::CancellationToken;
+/// use krusta_core::dataset::{DatasetItem, DatasetVersion, NewItem};
+/// use krusta_core::experiment::{ExperimentStatus, ExperimentTarget};
+/// use krusta_core::id::{DatasetId, DatasetItemId};
+/// use krusta_core::message::Message;
+/// use krusta_core::score::ScoreInput;
+/// use krusta_core::time::Timestamp;
+/// use krusta_evals::checks::includes;
+/// use krusta_evals::experiment::{ExperimentRunner, FnTarget, TargetOutput};
+/// use serde_json::json;
+/// use std::sync::Arc;
+///
+/// #[tokio::main(flavor = "current_thread")]
+/// async fn main() -> krusta_core::Result<()> {
+///     let target = FnTarget::new(
+///         ExperimentTarget::Custom { name: "echo".to_owned() },
+///         |item: DatasetItem, _ctx| async move {
+///             let text = item.input.as_str().unwrap_or_default().to_owned();
+///             let input = ScoreInput::new(
+///                 vec![Message::user(text.clone())],
+///                 vec![Message::assistant(text.clone())],
+///             );
+///             Ok(TargetOutput::new(json!(text), input))
+///         },
+///     );
+///     let dataset = DatasetId::try_from("ds_1")?;
+///     let runner = ExperimentRunner::builder(Arc::new(target))
+///         .name("echo")
+///         .dataset(dataset.clone(), DatasetVersion::FIRST)
+///         .scorers(vec![Arc::new(includes("hello"))])
+///         .build()?;
+///     let item = DatasetItem::from_new(
+///         NewItem::new(json!("hello there")),
+///         DatasetItemId::try_from("dsi_1")?,
+///         dataset,
+///         DatasetVersion::FIRST,
+///         Timestamp::now(),
+///     )?;
+///     let report = runner.run_items(vec![item], CancellationToken::new()).await?;
+///     assert_eq!(report.experiment.status, ExperimentStatus::Completed);
+///     assert_eq!(report.experiment.summary.completed, 1);
+///     Ok(())
+/// }
+/// ```
+#[derive(Clone)]
+pub struct ExperimentRunner {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    target: Arc<dyn EvalTarget>,
+    name: String,
+    dataset_id: DatasetId,
+    dataset_version: DatasetVersion,
+    scorers: Vec<Arc<dyn Scorer>>,
+    config: ExperimentConfig,
+    hooks: Option<Arc<dyn ExperimentHooks>>,
+    observer: Option<Arc<dyn ExperimentObserver>>,
+    request: RequestContext,
+    metadata: Map<String, Value>,
+}
+
+impl fmt::Debug for ExperimentRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = &self.inner;
+        f.debug_struct("ExperimentRunner")
+            .field("target", &inner.target.describe())
+            .field("name", &inner.name)
+            .field("dataset_id", &inner.dataset_id)
+            .field("dataset_version", &inner.dataset_version)
+            .field("scorers", &scorer_names(&inner.scorers))
+            .field("config", &inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds an [`ExperimentRunner`]; see [`ExperimentRunner::builder`].
+pub struct ExperimentRunnerBuilder {
+    target: Arc<dyn EvalTarget>,
+    name: Option<String>,
+    dataset: Option<(DatasetId, DatasetVersion)>,
+    scorers: Vec<Arc<dyn Scorer>>,
+    config: ExperimentConfig,
+    hooks: Option<Arc<dyn ExperimentHooks>>,
+    observer: Option<Arc<dyn ExperimentObserver>>,
+    request: RequestContext,
+    metadata: Map<String, Value>,
+}
+
+impl fmt::Debug for ExperimentRunnerBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExperimentRunnerBuilder")
+            .field("target", &self.target.describe())
+            .field("name", &self.name)
+            .field("dataset", &self.dataset)
+            .field("scorers", &scorer_names(&self.scorers))
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn scorer_names(scorers: &[Arc<dyn Scorer>]) -> Vec<ScorerName> {
+    scorers
+        .iter()
+        .map(|scorer| scorer.info().name.clone())
+        .collect()
+}
+
+impl ExperimentRunner {
+    /// A builder for an experiment that runs `target`.
+    pub fn builder(target: Arc<dyn EvalTarget>) -> ExperimentRunnerBuilder {
+        ExperimentRunnerBuilder {
+            target,
+            name: None,
+            dataset: None,
+            scorers: Vec::new(),
+            config: ExperimentConfig::default(),
+            hooks: None,
+            observer: None,
+            request: RequestContext::default(),
+            metadata: Map::new(),
+        }
+    }
+
+    /// Runs `items`, passed in memory, with no store (`cargo test`). Every item must be of
+    /// the builder's dataset at a version no later than the builder's, with distinct ids,
+    /// and there may be at most [`MAX_RUN_ITEMS`]; `invalid_input` otherwise. The report
+    /// holds every item result, by item id.
+    ///
+    /// Errors only on that input: a failing target, scorer or hook shows in the report.
+    pub async fn run_items(
+        &self,
+        mut items: Vec<DatasetItem>,
+        cancel: CancellationToken,
+    ) -> Result<ExperimentReport> {
+        self.check_items(&items)?;
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        let inner = Arc::clone(&self.inner);
+        // The spawned task owns the run: dropping this future cancels it (the guard) but
+        // never aborts it, so `after_all` still runs (AGENTS.md rule 33).
+        let token = CancellationToken::new();
+        let guard = CancelOnDrop(token.clone());
+        let task = tokio::spawn(run_experiment(inner, items, cancel, token));
+        let report = task.await;
+        drop(guard);
+        report.map_err(|err| Error::internal("the experiment task failed").with_source(err))?
+    }
+
+    fn check_items(&self, items: &[DatasetItem]) -> Result<()> {
+        if items.len() > MAX_RUN_ITEMS {
+            return Err(Error::invalid_input(format!(
+                "an experiment runs at most {MAX_RUN_ITEMS} items in memory"
+            )));
+        }
+        let inner = &self.inner;
+        let mut ids = BTreeSet::new();
+        for item in items {
+            if item.dataset_id != inner.dataset_id {
+                return Err(Error::invalid_input(format!(
+                    "item `{}` is of dataset `{}`, the experiment runs `{}`",
+                    item.id, item.dataset_id, inner.dataset_id
+                )));
+            }
+            if item.version > inner.dataset_version {
+                return Err(Error::invalid_input(format!(
+                    "item `{}` was written at version {}, after the experiment's version {}",
+                    item.id, item.version, inner.dataset_version
+                )));
+            }
+            if !ids.insert(&item.id) {
+                return Err(Error::invalid_input(format!(
+                    "item `{}` is listed twice",
+                    item.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ExperimentRunnerBuilder {
+    /// The experiment's name, 1 to 200 characters. Required.
+    #[must_use]
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The dataset version the experiment runs. Required.
+    #[must_use]
+    pub fn dataset(mut self, dataset_id: DatasetId, version: DatasetVersion) -> Self {
+        self.dataset = Some((dataset_id, version));
+        self
+    }
+
+    /// The scorers: 1 to 20, with distinct names. An item that names scorers is scored
+    /// by those of them only.
+    #[must_use]
+    pub fn scorers(mut self, scorers: Vec<Arc<dyn Scorer>>) -> Self {
+        self.scorers = scorers;
+        self
+    }
+
+    /// Concurrency, timeouts, retries, the unmocked-tool policy and what is kept.
+    /// Default: [`ExperimentConfig::default`].
+    #[must_use]
+    pub fn config(mut self, config: ExperimentConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Hooks around the experiment and each item.
+    #[must_use]
+    pub fn hooks(mut self, hooks: Arc<dyn ExperimentHooks>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// Receives the lifecycle events.
+    #[must_use]
+    pub fn observer(mut self, observer: Arc<dyn ExperimentObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Who runs the experiment: its tenant owns the experiment, and targets pass it on to
+    /// the runs they start. Default: the local tenant, no principal.
+    #[must_use]
+    pub fn request_context(mut self, request: RequestContext) -> Self {
+        self.request = request;
+        self
+    }
+
+    /// Free-form data stored with the experiment.
+    #[must_use]
+    pub fn metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// The runner. `invalid_input` without a name or dataset, or when the experiment would
+    /// not be a valid request: a name over 200 characters, an invalid target, 0 or more
+    /// than 20 scorers or two with one name, or a config value out of range.
+    pub fn build(self) -> Result<ExperimentRunner> {
+        let name = self
+            .name
+            .ok_or_else(|| Error::invalid_input("an experiment needs a name"))?;
+        let (dataset_id, dataset_version) = self
+            .dataset
+            .ok_or_else(|| Error::invalid_input("an experiment needs a dataset version"))?;
+        // The same checks as a stored experiment's request (rule 32).
+        let mut request = CreateExperimentRequest::new(
+            name.clone(),
+            dataset_id.clone(),
+            self.target.describe(),
+            scorer_names(&self.scorers),
+        );
+        request.dataset_version = Some(dataset_version);
+        request.config = Some(self.config);
+        request.metadata.clone_from(&self.metadata);
+        request.validate()?;
+        Ok(ExperimentRunner {
+            inner: Arc::new(Inner {
+                target: self.target,
+                name,
+                dataset_id,
+                dataset_version,
+                scorers: self.scorers,
+                config: self.config,
+                hooks: self.hooks,
+                observer: self.observer,
+                request: self.request,
+                metadata: self.metadata,
+            }),
+        })
+    }
+}
+
+/// Cancels the run's own token when the caller's future is dropped.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Converts a duration in milliseconds from the config.
+fn millis(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// Runs `work` under `limit`; `None` when it ran past it (its future is dropped).
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(limit, work).await.ok()
+}
+
+/// Runs a hook under the hook timeout; running past it is a failure of the hook.
+async fn hook(limit: Duration, what: &str, work: impl Future<Output = Result<()>>) -> Result<()> {
+    within(limit, work).await.unwrap_or_else(|| {
+        Err(Error::timeout(format!(
+            "the `{what}` hook ran past its timeout"
+        )))
+    })
+}
+
+/// The whole run, in its own task.
+async fn run_experiment(
+    inner: Arc<Inner>,
+    items: Vec<DatasetItem>,
+    caller_cancel: CancellationToken,
+    token: CancellationToken,
+) -> Result<ExperimentReport> {
+    let started = Instant::now();
+    let events = Events::start(inner.observer.clone());
+    // The caller's token cancels the run's own token; the drop guard cancels it too.
+    let forward = {
+        let token = token.clone();
+        tokio::spawn(async move {
+            match select(pin!(caller_cancel.cancelled()), pin!(token.cancelled())).await {
+                Either::Left(_) => token.cancel(),
+                Either::Right(_) => {}
+            }
+        })
+    };
+
+    let mut experiment = new_experiment(&inner);
+    let hook_limit = millis(inner.config.hook_timeout_ms);
+    let before_all = match &inner.hooks {
+        Some(hooks) => hook(hook_limit, "before_all", hooks.before_all(&experiment)).await,
+        None => Ok(()),
+    };
+    let mut results = Vec::new();
+    if let Err(err) = before_all {
+        experiment.apply_transition(
+            ExperimentStatus::Failed,
+            Some(ExperimentError::new(
+                err.code(),
+                format!("before_all: {}", err.message()),
+            )),
+            Timestamp::now(),
+        );
+    } else {
+        experiment.apply_transition(ExperimentStatus::Running, None, Timestamp::now());
+        events.send(ExperimentEvent::ExperimentStarted {
+            experiment: Box::new(experiment.clone()),
+        });
+        let concurrency = usize::try_from(inner.config.concurrency)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        results = stream::iter(items)
+            .map(|item| run_item(&inner, &experiment.id, item, &token, &events))
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+        results.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+        experiment.summary = summarize(&inner, &results, started.elapsed());
+        let end = if token.is_cancelled() {
+            ExperimentStatus::Cancelled
+        } else {
+            ExperimentStatus::Completed
+        };
+        experiment.apply_transition(end, None, Timestamp::now());
+    }
+
+    if let Some(hooks) = &inner.hooks
+        && let Err(err) = hook(hook_limit, "after_all", hooks.after_all(&experiment)).await
+        && experiment.status == ExperimentStatus::Completed
+    {
+        // Only a completed experiment turns failed: never replace an earlier outcome.
+        experiment.status = ExperimentStatus::Failed;
+        experiment.error = Some(ExperimentError::new(
+            err.code(),
+            format!("after_all: {}", err.message()),
+        ));
+    }
+    experiment.summary.duration_ms = elapsed_ms(started.elapsed());
+    events.send(ExperimentEvent::ExperimentFinished {
+        experiment: Box::new(experiment.clone()),
+    });
+    events.finish().await;
+    forward.abort();
+    Ok(ExperimentReport::new(experiment, results))
+}
+
+fn new_experiment(inner: &Inner) -> Experiment {
+    let mut request = CreateExperimentRequest::new(
+        inner.name.clone(),
+        inner.dataset_id.clone(),
+        inner.target.describe(),
+        scorer_names(&inner.scorers),
+    );
+    request.config = Some(inner.config);
+    request.metadata.clone_from(&inner.metadata);
+    Experiment::from_request(
+        inner.request.caller.scope.tenant_id.clone(),
+        ExperimentId::generate(),
+        request,
+        inner.dataset_version,
+    )
+}
+
+fn elapsed_ms(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn summarize(inner: &Inner, results: &[ItemResult], elapsed: Duration) -> ExperimentSummary {
+    let mut summary = ExperimentSummary::default();
+    summary.total = u64::try_from(results.len()).unwrap_or(u64::MAX);
+    for result in results {
+        match result.status {
+            ItemStatus::Completed => summary.completed += 1,
+            ItemStatus::Cancelled => summary.cancelled += 1,
+            // `failed`, and any status a newer version adds.
+            _ => summary.failed += 1,
+        }
+        summary.usage += result.usage;
+    }
+    summary.scores = inner
+        .scorers
+        .iter()
+        .map(|scorer| {
+            let name = &scorer.info().name;
+            let aggregate = ScoreAggregate::of(
+                results
+                    .iter()
+                    .flat_map(|result| &result.scores)
+                    .filter(|score| score.scorer() == Some(name)),
+            );
+            (name.clone(), aggregate)
+        })
+        .collect::<BTreeMap<_, _>>();
+    summary.duration_ms = elapsed_ms(elapsed);
+    summary
+}
+
+/// How one attempt ended.
+enum Attempt {
+    Done(Box<ItemResult>),
+    Retry,
+}
+
+/// Runs one item: `before_each`, its attempts, `after_each`.
+async fn run_item(
+    inner: &Inner,
+    experiment_id: &ExperimentId,
+    item: DatasetItem,
+    token: &CancellationToken,
+    events: &Events,
+) -> ItemResult {
+    if token.is_cancelled() {
+        // Never started, so no hook runs: the experiment was cancelled first.
+        let result = ItemResult::new(
+            experiment_id.clone(),
+            item.id.clone(),
+            item.version,
+            ItemStatus::Cancelled,
+        );
+        events.send(ExperimentEvent::ItemCompleted {
+            result: Box::new(result.clone()),
+        });
+        return result;
+    }
+    let started = Instant::now();
+    let hook_limit = millis(inner.config.hook_timeout_ms);
+    let before = match &inner.hooks {
+        Some(hooks) => hook(hook_limit, "before_each", hooks.before_each(&item)).await,
+        None => Ok(()),
+    };
+    let mut result = match before {
+        Err(err) => failed(experiment_id, &item, hook_failure("before_each", &err)),
+        Ok(()) => attempts(inner, experiment_id, &item, token, events).await,
+    };
+    result.duration_ms = elapsed_ms(started.elapsed());
+    if let Some(hooks) = &inner.hooks
+        && let Err(err) = hook(hook_limit, "after_each", hooks.after_each(&item, &result)).await
+    {
+        result.status = ItemStatus::Failed;
+        result.failure = Some(hook_failure("after_each", &err));
+    }
+    events.send(ExperimentEvent::ItemCompleted {
+        result: Box::new(result.clone()),
+    });
+    result
+}
+
+fn hook_failure(what: &str, err: &Error) -> ItemFailure {
+    ItemFailure::new(ItemFailureKind::Hook, format!("{what}: {}", err.message()))
+}
+
+fn failed(experiment_id: &ExperimentId, item: &DatasetItem, failure: ItemFailure) -> ItemResult {
+    let mut result = ItemResult::new(
+        experiment_id.clone(),
+        item.id.clone(),
+        item.version,
+        ItemStatus::Failed,
+    );
+    result.failure = Some(failure);
+    result
+}
+
+/// Runs the attempts of an item until one is final.
+async fn attempts(
+    inner: &Inner,
+    experiment_id: &ExperimentId,
+    item: &DatasetItem,
+    token: &CancellationToken,
+    events: &Events,
+) -> ItemResult {
+    let policy = item
+        .unmocked_tool_policy
+        .unwrap_or(inner.config.unmocked_tool_policy);
+    let target = &inner.target;
+    if target.calls_tools()
+        && !target.supports_tool_mocks()
+        && (!item.tool_mocks.is_empty() || !policy.allows_live_calls())
+    {
+        return failed(
+            experiment_id,
+            item,
+            ItemFailure::new(
+                ItemFailureKind::MocksUnsupported,
+                "the target calls tools but cannot serve mocks, and the item needs them",
+            ),
+        );
+    }
+    let mut attempt = 1;
+    loop {
+        events.send(ExperimentEvent::ItemStarted {
+            item_id: item.id.clone(),
+            attempt,
+        });
+        match run_attempt(inner, experiment_id, item, token, attempt, policy).await {
+            Attempt::Done(result) => return *result,
+            Attempt::Retry => attempt += 1,
+        }
+    }
+}
+
+/// Runs one attempt: the target under the item timeout, then the scorers.
+async fn run_attempt(
+    inner: &Inner,
+    experiment_id: &ExperimentId,
+    item: &DatasetItem,
+    token: &CancellationToken,
+    attempt: u32,
+    policy: UnmockedToolPolicy,
+) -> Attempt {
+    let mocks = Arc::new(MockSet::new(item.tool_mocks.clone(), policy));
+    let mut result = ItemResult::new(
+        experiment_id.clone(),
+        item.id.clone(),
+        item.version,
+        ItemStatus::Completed,
+    );
+    result.attempts = attempt;
+    if let Some(failure) = mocks.failure() {
+        result.status = ItemStatus::Failed;
+        result.failure = Some(failure);
+        return Attempt::Done(Box::new(result));
+    }
+    let attempt_token = CancellationToken::new();
+    let ctx = TargetContext::new(
+        experiment_id.clone(),
+        inner.request.clone(),
+        Arc::clone(&mocks),
+        attempt_token.clone(),
+    );
+    let target_run = pin!(inner.target.run(item, ctx));
+    let cancelled = pin!(token.cancelled());
+    let run = within(
+        millis(inner.config.item_timeout_ms),
+        select(target_run, cancelled),
+    )
+    .await;
+    // Whatever ended the attempt, tell anything the target left running.
+    attempt_token.cancel();
+    if inner.target.supports_tool_mocks() {
+        result.tool_mocks = Some(mocks.report());
+    }
+    let output = match run {
+        None => {
+            result.status = ItemStatus::Failed;
+            result.failure = Some(ItemFailure::new(
+                ItemFailureKind::Timeout,
+                "the attempt ran past the item timeout",
+            ));
+            return Attempt::Done(Box::new(result));
+        }
+        Some(Either::Right(_)) => {
+            result.status = ItemStatus::Cancelled;
+            return Attempt::Done(Box::new(result));
+        }
+        Some(Either::Left((Err(err), _))) => {
+            return target_failed(inner, result, &mocks, token, attempt, &err);
+        }
+        Some(Either::Left((Ok(output), _))) => output,
+    };
+    let mut score_input = output.score_input;
+    if score_input.expected.is_none() {
+        score_input.expected.clone_from(&item.ground_truth);
+    }
+    result.scores = score(inner, item, &score_input).await;
+    if inner.config.persistence.keeps_output() {
+        result.output = Some(output.output);
+    }
+    result.run_id = output.run_id;
+    result.trace_id = output.trace_id;
+    result.usage = output.usage;
+    Attempt::Done(Box::new(result))
+}
+
+/// An attempt whose target returned `err`: a retry when the retry rules allow one.
+fn target_failed(
+    inner: &Inner,
+    mut result: ItemResult,
+    mocks: &MockSet,
+    token: &CancellationToken,
+    attempt: u32,
+    err: &Error,
+) -> Attempt {
+    if let Some(failure) = mocks.failure() {
+        // A mock failure explains the error better, and is never retried.
+        result.status = ItemStatus::Failed;
+        result.failure = Some(failure);
+    } else if token.is_cancelled() {
+        result.status = ItemStatus::Cancelled;
+    } else {
+        let ran_live = !mocks.report().live_calls.is_empty();
+        if err.is_retryable()
+            && err.code() != ErrorCode::Cancelled
+            && !ran_live
+            && attempt <= inner.config.max_retries
+        {
+            return Attempt::Retry;
+        }
+        result.status = ItemStatus::Failed;
+        result.failure = Some(ItemFailure::new(
+            ItemFailureKind::Target { code: err.code() },
+            err.message().to_owned(),
+        ));
+    }
+    Attempt::Done(Box::new(result))
+}
+
+/// Runs the item's scorers concurrently, each under the scorer timeout.
+async fn score(inner: &Inner, item: &DatasetItem, input: &ScoreInput) -> Vec<ScoreResult> {
+    let limit = millis(inner.config.scorer_timeout_ms);
+    let chosen = inner
+        .scorers
+        .iter()
+        .filter(|scorer| item.scorers.is_empty() || item.scorers.contains(&scorer.info().name));
+    join_all(chosen.map(|scorer| async move {
+        let name = scorer.info().name.clone();
+        match within(limit, scorer.score(input)).await {
+            Some(Ok(result)) => result,
+            Some(Err(err)) => ScoreResult::not_scorable(name, err.message().to_owned()),
+            None => ScoreResult::not_scorable(name, "the scorer ran past its timeout"),
+        }
+    }))
+    .await
+}
+
+/// Events on their way to the observer: a bounded queue that drops the oldest, drained by
+/// a task of its own so a slow observer delays nothing.
+struct Events {
+    queue: Option<Arc<Queue>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct QueueState {
+    events: VecDeque<ExperimentEvent>,
+    dropped: u64,
+    closed: bool,
+}
+
+impl Events {
+    fn start(observer: Option<Arc<dyn ExperimentObserver>>) -> Self {
+        let Some(observer) = observer else {
+            return Self {
+                queue: None,
+                task: None,
+            };
+        };
+        let queue = Arc::new(Queue::default());
+        let task = tokio::spawn(deliver(Arc::clone(&queue), observer));
+        Self {
+            queue: Some(queue),
+            task: Some(task),
+        }
+    }
+
+    fn send(&self, event: ExperimentEvent) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        if let Ok(mut state) = queue.state.lock() {
+            if state.events.len() == OBSERVER_BUFFER {
+                state.events.pop_front();
+                state.dropped += 1;
+            }
+            state.events.push_back(event);
+        }
+        queue.notify.notify_one();
+    }
+
+    /// Delivers what is queued, then stops the delivery task.
+    async fn finish(self) {
+        if let Some(queue) = &self.queue {
+            if let Ok(mut state) = queue.state.lock() {
+                state.closed = true;
+            }
+            queue.notify.notify_one();
+        }
+        if let Some(task) = self.task {
+            // An observer that panicked loses its remaining events, nothing else.
+            let _ = task.await;
+        }
+    }
+}
+
+async fn deliver(queue: Arc<Queue>, observer: Arc<dyn ExperimentObserver>) {
+    loop {
+        let (events, dropped, closed) = match queue.state.lock() {
+            Ok(mut state) => (
+                std::mem::take(&mut state.events),
+                std::mem::take(&mut state.dropped),
+                state.closed,
+            ),
+            Err(_) => return,
+        };
+        if dropped > 0 {
+            observer.on_event(&ExperimentEvent::Dropped { count: dropped });
+        }
+        for event in &events {
+            observer.on_event(event);
+        }
+        if closed {
+            return;
+        }
+        if events.is_empty() && dropped == 0 {
+            queue.notify.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
