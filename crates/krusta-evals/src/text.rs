@@ -32,7 +32,7 @@ use krusta_core::id::ScorerName;
 use krusta_core::score::{
     ScoreDirection, ScoreInput, ScoreResult, ScoreValue, Scorer, ScorerInfo, ScorerKind,
 };
-use krusta_core::{Result, async_trait};
+use krusta_core::{Error, Result, async_trait};
 use serde_json::json;
 
 use crate::distance::{compare_async, normalize, words};
@@ -78,7 +78,7 @@ impl Scorer for ContentSimilarity {
         };
         let comparison =
             compare_async(normalize(expected), normalize(&input.output_text())).await?;
-        let value = ScoreValue::try_from(comparison.similarity)?;
+        let value = score_value(comparison.similarity)?;
         let reason = format!(
             "the answer is {:.0}% similar to the expected answer",
             comparison.similarity * 100.0
@@ -128,7 +128,7 @@ impl Scorer for TextualDifference {
             return Ok(self.info.not_scorable("no expected text"));
         };
         let comparison = compare_async(expected.to_owned(), input.output_text()).await?;
-        let value = ScoreValue::try_from(1.0 - comparison.similarity)?;
+        let value = score_value(1.0 - comparison.similarity)?;
         let reason = format!(
             "{} character(s) inserted and {} deleted against the expected answer",
             comparison.inserted, comparison.deleted
@@ -170,7 +170,8 @@ pub fn keyword_coverage<K: Into<String>>(keywords: impl IntoIterator<Item = K>) 
         ),
         keywords: keywords
             .into_iter()
-            .map(|keyword| normalize(&keyword.into()))
+            // Split like the answer is, so `node.js` looks for the words `node js`.
+            .map(|keyword| words(&keyword.into()).collect::<Vec<_>>().join(" "))
             .filter(|keyword| !keyword.is_empty())
             .collect(),
     }
@@ -227,7 +228,7 @@ impl Scorer for KeywordCoverage {
         let reason = format!("{} of {} keyword(s) found", found.len(), keywords.len());
         Ok(self
             .info
-            .score(ScoreValue::try_from(share)?)
+            .score(score_value(share)?)
             .with_reason(reason)
             .with_detail("missing", json!(missing))
             .into())
@@ -396,7 +397,7 @@ impl Scorer for ToneConsistency {
         }
         let max = sentiments.iter().copied().fold(f64::MIN, f64::max);
         let min = sentiments.iter().copied().fold(f64::MAX, f64::min);
-        let value = ScoreValue::try_from(1.0 - (max - min) / 2.0)?;
+        let value = score_value(1.0 - (max - min) / 2.0)?;
         let reason = format!("sentiment ranges from {min:.2} to {max:.2}");
         Ok(self
             .info
@@ -406,6 +407,21 @@ impl Scorer for ToneConsistency {
             .into())
     }
 }
+
+/// A computed value as a score; out of range is our own bug, so `internal`.
+fn score_value(value: f64) -> Result<ScoreValue> {
+    ScoreValue::try_from(value).map_err(|err| {
+        Error::internal(format!("a text scorer computed {value}, outside 0..=1")).with_source(err)
+    })
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ContentSimilarity>();
+    assert_send_sync::<TextualDifference>();
+    assert_send_sync::<KeywordCoverage>();
+    assert_send_sync::<ToneConsistency>();
+};
 
 #[cfg(test)]
 mod tests {
@@ -461,6 +477,14 @@ mod tests {
         let score = result.score().unwrap();
         assert!((score.value.get() - 2.0 / 3.0).abs() < 1e-9);
         assert_eq!(score.details["missing"], json!(["cat"]));
+    }
+
+    #[tokio::test]
+    async fn keywords_with_punctuation_match() {
+        let input = run("Which runtime?", "We use Node.js and $42 plans.");
+        let scorer = keyword_coverage(["node.js", "$42", "  "]);
+        let result = scorer.score(&input).await.unwrap();
+        assert_eq!(result.score().unwrap().value.get(), 1.0);
     }
 
     #[tokio::test]

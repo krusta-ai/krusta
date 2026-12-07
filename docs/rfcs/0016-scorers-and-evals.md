@@ -951,5 +951,9 @@ that runs in CI (#68); (8) docs on the site.
   answering approvals from the case (approve all, deny all) may come later.
 - Retrying a rate-limited turn with `.with_thread()` appends the turn's input to the
   thread twice; the retry should reuse the stored input once runs are journaled (RFC 0012).
-- `tone_consistency` uses a small built-in word list (English only).
+- `tone_consistency` uses a small built-in word list (English only), splits sentences at
+  every period and ignores negation.
+- Text comparisons are O(n·m) and have no length cap: long texts run off the runtime
+  (`spawn_blocking`) but can still take seconds. A cap, or a cheaper measure for long
+  texts, may come with real use.
 - Whether `EvalReport` becomes a `v1` wire type when experiments (RFC 0017) store runs.

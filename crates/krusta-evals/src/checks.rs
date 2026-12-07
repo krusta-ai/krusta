@@ -43,9 +43,16 @@ enum Rule {
     Includes(String),
     Excludes(String),
     Equals(String),
-    Matches(regex::Regex),
+    /// The pattern as written, and compiled case-insensitively for `case_insensitive`.
+    Matches {
+        exact: regex::Regex,
+        folded: regex::Regex,
+    },
     EqualsExpected,
-    Similarity { text: String, min: ScoreValue },
+    Similarity {
+        text: String,
+        min: ScoreValue,
+    },
     CalledTool(ToolName),
     DidNotCall(ToolName),
     ToolOrder(Vec<ToolName>),
@@ -88,14 +95,6 @@ impl Check {
     #[must_use]
     pub fn case_insensitive(mut self) -> Self {
         self.case_insensitive = true;
-        if let Rule::Matches(pattern) = &self.rule
-            && let Ok(folded) = regex::RegexBuilder::new(pattern.as_str())
-                .case_insensitive(true)
-                .build()
-        {
-            // The pattern already compiled once, so it compiles again.
-            self.rule = Rule::Matches(folded);
-        }
         self
     }
 
@@ -138,7 +137,7 @@ impl Check {
                 let similarity = compare_async(a, b).await?.similarity;
                 let passed = similarity >= min.get();
                 let reason = format!(
-                    "the answer is {:.0}% similar to the text (at least {:.0}% needed)",
+                    "the answer is {:.1}% similar to the text (at least {:.1}% needed)",
                     similarity * 100.0,
                     min.get() * 100.0
                 );
@@ -186,7 +185,8 @@ impl Check {
                 };
                 (equal, reason, json!(text))
             }
-            Rule::Matches(pattern) => {
+            Rule::Matches { exact, folded } => {
+                let pattern = if self.case_insensitive { folded } else { exact };
                 let found = pattern.is_match(answer);
                 let reason = if found {
                     format!("the answer matches /{pattern}/")
@@ -282,11 +282,14 @@ impl Scorer for Check {
         if !configured.is_null() {
             score = score.with_detail("configured", configured);
         }
+        if self.case_insensitive {
+            score = score.with_detail("case_insensitive", true);
+        }
         Ok(score.into())
     }
 }
 
-/// Passes when the answer contains `text`.
+/// Passes when the answer contains `text`. An empty `text` is in every answer.
 pub fn includes(text: impl Into<String>) -> Check {
     Check::new(
         "includes",
@@ -295,7 +298,8 @@ pub fn includes(text: impl Into<String>) -> Check {
     )
 }
 
-/// Passes when the answer does not contain `text`.
+/// Passes when the answer does not contain `text`. An empty `text` is in every answer,
+/// so it never passes.
 pub fn excludes(text: impl Into<String>) -> Check {
     Check::new(
         "excludes",
@@ -316,22 +320,35 @@ pub fn equals(text: impl Into<String>) -> Check {
 /// Passes when the answer matches the regular expression `pattern` ([`regex`] syntax;
 /// matching takes linear time). Use `(?i)` in the pattern for a case-insensitive match;
 /// [`Check::case_insensitive`] does the same. Fails with `invalid_input` when the pattern
-/// does not compile.
+/// does not compile, in either case mode, or needs more than [`MATCHES_SIZE_LIMIT`].
 ///
 /// [`regex`]: https://docs.rs/regex
 pub fn matches(pattern: &str) -> Result<Check> {
-    let compiled = regex::Regex::new(pattern).map_err(|err| {
-        Error::invalid_input(format!(
-            "invalid pattern for the matches check: {pattern:?}"
-        ))
-        .with_source(err)
-    })?;
+    let compile = |case_insensitive: bool| {
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(case_insensitive)
+            .size_limit(MATCHES_SIZE_LIMIT)
+            .build()
+            .map_err(|err| {
+                Error::invalid_input(format!(
+                    "invalid pattern for the matches check: {pattern:?}"
+                ))
+                .with_source(err)
+            })
+    };
     Ok(Check::new(
         "matches",
         "The answer matches a regular expression.",
-        Rule::Matches(compiled),
+        Rule::Matches {
+            exact: compile(false)?,
+            folded: compile(true)?,
+        },
     ))
 }
+
+/// Most memory a compiled `matches` pattern may use, in bytes (1 MiB). A larger pattern
+/// is `invalid_input`.
+pub const MATCHES_SIZE_LIMIT: usize = 1 << 20;
 
 /// Passes when the answer equals the expected answer: the same string (trimmed), or JSON
 /// equal to a non-string `expected`. Not scorable without `expected`.
@@ -408,6 +425,11 @@ pub fn no_tool_errors() -> Check {
     Check::new("no_tool_errors", "No tool failed.", Rule::NoToolErrors)
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Check>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +487,10 @@ mod tests {
         assert_eq!(value(&matches(r"order \d+").unwrap(), &run).await, 0.0);
         let folded = matches(r"order \d+").unwrap().case_insensitive();
         assert_eq!(value(&folded, &run).await, 1.0);
+        let result = folded.score(&run).await.unwrap();
+        assert_eq!(result.score().unwrap().details["case_insensitive"], true);
+        let huge = matches(r"\w{50000}").unwrap_err();
+        assert_eq!(huge.code(), krusta_core::ErrorCode::InvalidInput);
         let err = matches("(unclosed").unwrap_err();
         assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
     }
