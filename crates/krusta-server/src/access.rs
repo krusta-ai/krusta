@@ -4,17 +4,35 @@
 
 use std::time::Duration;
 
-use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread, TraceStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
+use krusta_core::principal::ProjectRole;
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
+use krusta_core::{Error, Result};
 
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
 use crate::traces::timed;
+
+/// Checks that `caller` may use the tenant-wide tools (datasets, and later experiments,
+/// scores and annotation queues; RFC 0017, "Who may do what"): with authentication on it
+/// needs [`ProjectRole::Owner`] at the tenant level (`scope.project_id` is `None`, so the
+/// role covers every project of the tenant), as RFC 0013's span queries do. Any other
+/// caller is `policy_denied`. Without a principal (authentication off) every caller may.
+pub(crate) fn require_tenant_owner(caller: &RequestContext) -> Result<()> {
+    let caller = &caller.caller;
+    if caller.principal.is_none()
+        || (caller.scope.project_id.is_none() && caller.roles.contains(&ProjectRole::Owner))
+    {
+        return Ok(());
+    }
+    Err(Error::policy_denied(
+        "this route needs the `owner` role at the tenant level",
+    ))
+}
 
 /// The thread `id` in `store`'s tenant (the caller's) if `caller` owns it; another
 /// caller's thread is `None`, like an unknown one.

@@ -12,6 +12,7 @@ use krusta_core::connector::{
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::journal::{StepRecord, check_begin_step, check_finish_step};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -20,6 +21,8 @@ use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
+
+mod journal;
 
 /// Embedded migrations, in order. Migration `i` brings the schema from `user_version = i`
 /// to `i + 1`. Never edit one that has shipped: add a new file instead.
@@ -32,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0006_traces.sql"),
     include_str!("sql/0007_checkpoint_journal.sql"),
     include_str!("sql/0008_datasets.sql"),
+    include_str!("sql/0009_run_journal.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -62,6 +66,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   measured by the process clock: processes that share the file should keep their
 ///   clocks in sync (NTP). `list_lapsed_claims` reads `krusta_run_claims` through an index
 ///   on unreleased claims by expiry, and named leases are rows of `krusta_leases`.
+/// - The run journal (RFC 0012) is `krusta_steps`, keyed by `(tenant_id, run_id, seq)`
+///   and deleted with its run. Each journal write checks the fence and writes in one
+///   `BEGIN IMMEDIATE` transaction, and `finish_step` writes the step and the run
+///   together. `retry_step` starts the new attempt at the process clock.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -1045,6 +1053,76 @@ impl RunStore for SqliteStore {
         .await
     }
 
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_begin_step(tenant, record, fence)?;
+        let row = journal::StartedRow::new(record)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| journal::begin(tx, &tenant, &fence, &row))
+            .await
+    }
+
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, run)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| journal::retry(tx, &tenant, &fence, seq, expected_attempt))
+            .await
+    }
+
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_finish_step(tenant, record, run, fence)?;
+        let row = journal::OutcomeRow::new(record, run)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| journal::finish(tx, &tenant, &fence, &row))
+            .await
+    }
+
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        let tenant = tenant.clone();
+        let run = run.clone();
+        self.call(move |conn| journal::get_step(conn, &tenant, &run, seq))
+            .await
+    }
+
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        let tenant = tenant.clone();
+        let run = run.clone();
+        let page = page.clone();
+        self.call(move |conn| journal::list_steps(conn, &tenant, &run, after, &page))
+            .await
+    }
+
     async fn list_lapsed_claims(
         &self,
         grace: Duration,
@@ -1890,6 +1968,80 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), ErrorCode::Backend, "{corruption}");
             assert!(std::error::Error::source(&err).is_some(), "{corruption}");
+        }
+    }
+
+    /// A stored step that no longer decodes is corrupt stored data: `backend` with the
+    /// cause attached, from `get_step` and `list_steps`. A write that only needs to know
+    /// the step is no longer `started` still answers `conflict`.
+    #[tokio::test]
+    async fn corrupt_stored_steps_are_backend_errors() {
+        use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+        use krusta_core::id::WorkerId;
+        use krusta_core::journal::{StepKind, StepRecord};
+        use krusta_core::page::PageRequest;
+        use krusta_core::time::Timestamp;
+
+        let store = SqliteStore::in_memory().unwrap();
+        let run = Run::for_agent(AgentId::try_from("a").unwrap());
+        store.put_run(&run).await.unwrap();
+        let tenant = TenantId::local();
+        let ClaimOutcome::Claimed(claim) = store
+            .claim_run(&tenant, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("the first claim was not taken");
+        };
+        let step = StepRecord::started(
+            tenant.clone(),
+            run.id.clone(),
+            0,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp::now(),
+        );
+        store
+            .begin_step(&tenant, &step, &claim.fence())
+            .await
+            .unwrap();
+        for corruption in [
+            "UPDATE krusta_steps SET kind = 'not json'",
+            "UPDATE krusta_steps SET kind = '{\"type\":\"model_call\",\"model\":\"m\"}', \
+             state = '{\"type\":\"completed\"}'",
+            "UPDATE krusta_steps SET state = '{\"type\":\"started\"}', usage = '[]'",
+        ] {
+            store
+                .call(move |conn| conn.execute(corruption, []).map_err(Error::backend))
+                .await
+                .unwrap();
+            let read = store.get_step(&tenant, &run.id, 0).await.map(|_| ());
+            let listed = store
+                .list_steps(&tenant, &run.id, None, &PageRequest::default())
+                .await
+                .map(|_| ());
+            for result in [read, listed] {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), ErrorCode::Backend, "{corruption}: {err}");
+                assert!(std::error::Error::source(&err).is_some(), "{corruption}");
+            }
+        }
+        store
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE krusta_steps SET state = '{\"type\":\"completed\"}', usage = NULL",
+                    [],
+                )
+                .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+        let fence = claim.fence();
+        let retried = store.retry_step(&tenant, &run.id, 0, 1, &fence).await;
+        let mut outcome = step;
+        outcome.state = krusta_core::journal::StepState::Cancelled;
+        let finished = store.finish_step(&tenant, &outcome, &run, &fence).await;
+        for result in [retried, finished] {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Conflict);
         }
     }
 

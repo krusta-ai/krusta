@@ -92,6 +92,13 @@ async fn run_claims_conform() {
     krusta_testkit::store::claims::run_all(|| file.clone(), tokio::time::sleep).await;
 }
 
+/// The store keeps a run journal, so the journal checks of `store::run_all` run on it
+/// instead of being skipped.
+#[tokio::test]
+async fn store_keeps_a_journal() {
+    krusta_testkit::store::journal::keeps_a_journal(SqliteStore::in_memory().unwrap()).await;
+}
+
 #[tokio::test]
 async fn file_store_conforms() {
     let db = TempDb::new();

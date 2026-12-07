@@ -7,8 +7,9 @@
 //! of every finished effect instead of running it again, so a finished model call is not
 //! paid twice and a finished tool call does not change the world twice.
 //!
-//! These are the types only. Stores gain the journal methods, and the engine uses them,
-//! in Phase 4.
+//! Stores keep the journal through the journal methods of
+//! [`RunStore`](crate::connector::RunStore); [`check_begin_step`] and
+//! [`check_finish_step`] are the argument checks every backend runs first.
 
 use std::fmt;
 use std::time::Duration;
@@ -18,10 +19,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::claim::{Fence, ensure_fence_for};
+use crate::connector::ensure_same_tenant;
 use crate::error::{Error, ErrorBody, Result};
 use crate::id::{RunId, SignalName, TenantId, ToolCallId, ToolName};
 use crate::message::BlobRef;
-use crate::run::Usage;
+use crate::run::{Run, Usage};
 use crate::time::Timestamp;
 use crate::tool::ToolEffect;
 
@@ -481,6 +484,81 @@ fn write_es_number(f: f64, out: &mut String) {
         out.push(if n - 1 < 0 { '-' } else { '+' });
         let _ = write!(out, "{}", (n - 1).abs());
     }
+}
+
+/// The argument checks of [`RunStore::begin_step`](crate::connector::RunStore::begin_step),
+/// before anything is read: `internal` when `record` is of another tenant than `tenant` or
+/// `fence` of another run, then `invalid_input` unless `record` is `started` at attempt 1.
+///
+/// # Errors
+///
+/// As above.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::claim::Fence;
+/// use krusta_core::id::{RunId, TenantId};
+/// use krusta_core::journal::{StepKind, StepRecord, check_begin_step};
+/// use krusta_core::time::Timestamp;
+///
+/// let run = RunId::generate();
+/// let fence = Fence::new(run.clone(), 1);
+/// let mut record = StepRecord::started(
+///     TenantId::local(),
+///     run,
+///     0,
+///     StepKind::ModelCall { model: "m".into() },
+///     Timestamp::now(),
+/// );
+/// check_begin_step(&TenantId::local(), &record, &fence)?;
+/// record.attempt = 2;
+/// let err = check_begin_step(&TenantId::local(), &record, &fence).unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::InvalidInput);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn check_begin_step(tenant: &TenantId, record: &StepRecord, fence: &Fence) -> Result<()> {
+    ensure_same_tenant(tenant, &record.tenant_id)?;
+    ensure_fence_for(fence, &record.run_id)?;
+    if record.state != StepState::Started || record.attempt != 1 {
+        return Err(Error::invalid_input(format!(
+            "begin_step: step {} of run `{}` must be started, attempt 1",
+            record.seq, record.run_id
+        )));
+    }
+    Ok(())
+}
+
+/// The argument checks of
+/// [`RunStore::finish_step`](crate::connector::RunStore::finish_step), before anything is
+/// read: `invalid_input` when `run` is not the record's run, then `internal` when `record`
+/// or `run` is of another tenant than `tenant` or `fence` of another run, then
+/// `invalid_input` when `record` is still `started`.
+///
+/// # Errors
+///
+/// As above.
+pub fn check_finish_step(
+    tenant: &TenantId,
+    record: &StepRecord,
+    run: &Run,
+    fence: &Fence,
+) -> Result<()> {
+    if run.id != record.run_id {
+        return Err(Error::invalid_input(format!(
+            "finish_step: run `{}` given for a step of run `{}`",
+            run.id, record.run_id
+        )));
+    }
+    ensure_same_tenant(tenant, &record.tenant_id)?;
+    ensure_same_tenant(tenant, &run.tenant_id)?;
+    ensure_fence_for(fence, &record.run_id)?;
+    if record.state == StepState::Started {
+        return Err(Error::invalid_input(format!(
+            "finish_step: step {} of run `{}` has no outcome",
+            record.seq, record.run_id
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

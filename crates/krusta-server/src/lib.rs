@@ -17,7 +17,7 @@
 //!
 //! What it gives you:
 //!
-//! - JSON routes for agents, runs, threads and traces under `/v1`.
+//! - JSON routes for agents, runs, threads, traces and datasets under `/v1`.
 //! - Runs that outlive the request, streamed as Server-Sent Events. A client that loses
 //!   the connection reconnects to `/v1/runs/{id}/events` with `Last-Event-ID` and gets
 //!   exactly the events it missed ([`StreamConfig`] bounds what is kept).
@@ -31,6 +31,7 @@
 mod access;
 mod auth;
 mod claims;
+mod datasets;
 mod error;
 mod recovery;
 mod routes;
@@ -53,7 +54,7 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::{AuditSink, Store, TraceStore};
+use krusta_core::connector::{AuditSink, DatasetStore, Store, TraceStore};
 use krusta_core::memory::MemoryStore;
 use krusta_core::observe::RetentionPolicy;
 use krusta_core::runner::AgentRunner;
@@ -121,6 +122,7 @@ pub struct ServerBuilder {
     trace_retention: Option<RetentionPolicy>,
     trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
+    datasets: Option<Arc<dyn DatasetStore>>,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
@@ -218,6 +220,17 @@ impl ServerBuilder {
     /// `invalid_input`.
     pub fn trace_query_timeout(mut self, timeout: Duration) -> Self {
         self.trace_timeout = timeout;
+        self
+    }
+
+    /// Serves `/v1/datasets` from `datasets` (RFC 0017). Without it those routes answer
+    /// `unsupported`. With authentication on, the routes need a caller with the `owner`
+    /// role at the tenant level and answer `policy_denied` to anyone else: datasets are a
+    /// tenant-wide tool, and the role is checked before the request body is read. A batch
+    /// write body is at most 64 MiB, parsed off the runtime; other bodies keep Axum's
+    /// default limit (2 MiB).
+    pub fn datasets(mut self, datasets: Arc<dyn DatasetStore>) -> Self {
+        self.datasets = Some(datasets);
         self
     }
 
@@ -380,9 +393,12 @@ impl ServerBuilder {
             agents,
             store,
             runs,
-            self.traces,
-            self.trace_timeout,
+            state::TraceConfig {
+                store: self.traces,
+                timeout: self.trace_timeout,
+            },
             self.audit,
+            self.datasets,
         );
 
         let auth_state = auth::AuthState {
@@ -494,6 +510,7 @@ impl Server {
             trace_retention: None,
             trace_timeout: traces::DEFAULT_QUERY_TIMEOUT,
             audit: None,
+            datasets: None,
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),

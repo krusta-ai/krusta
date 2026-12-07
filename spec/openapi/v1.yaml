@@ -9,6 +9,7 @@ info:
     HTTP API of a Krusta server (`krusta dev`, self-hosted, or Krusta Cloud).
     Runs, threads, their messages and traces belong to the caller that created them;
     for any other caller they answer like an unknown id (404, or an empty listing).
+    Datasets belong to the tenant and need a tenant-level owner (RFC 0017).
     Error responses are always `{"error": ErrorBody}` (components.responses.Error); the
     HTTP status follows the error code
     (invalid_input 400, unauthorized 401, budget_exceeded 402, policy_denied 403,
@@ -308,6 +309,219 @@ paths:
               schema: { $ref: "../schemas/TraceDetail.schema.json" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/datasets:
+    get:
+      operationId: listDatasets
+      summary: List datasets
+      description: >
+        Datasets of the caller's tenant, by name. Like every dataset route, it needs the
+        `owner` role at the tenant level when authentication is on (403 policy_denied
+        otherwise), and answers 501 unsupported when the server keeps no datasets.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Datasets, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/Dataset.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createDataset
+      summary: Create a dataset
+      description: A name another dataset of the tenant has is 409 conflict.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/NewDataset.schema.json" }
+      responses:
+        "201":
+          description: The new dataset, with no version yet.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Dataset.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/datasets/{dataset_id}:
+    parameters:
+      - { $ref: "#/components/parameters/DatasetId" }
+    get:
+      operationId: getDataset
+      summary: Get a dataset
+      responses:
+        "200":
+          description: The dataset.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Dataset.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    patch:
+      operationId: updateDataset
+      summary: Update a dataset
+      description: >
+        Changes the fields present in the body; `null` clears an optional field. Does not
+        create a version.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/DatasetPatch.schema.json" }
+      responses:
+        "200":
+          description: The updated dataset.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Dataset.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteDataset
+      summary: Delete a dataset
+      description: Deletes the dataset, its items, their history and its versions.
+      responses:
+        "204": { description: "Deleted (also when it did not exist)." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/datasets/{dataset_id}/versions:
+    parameters:
+      - { $ref: "#/components/parameters/DatasetId" }
+    get:
+      operationId: listDatasetVersions
+      summary: List the versions of a dataset
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Versions, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/VersionInfo.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/datasets/{dataset_id}/items:
+    parameters:
+      - { $ref: "#/components/parameters/DatasetId" }
+    get:
+      operationId: listDatasetItems
+      summary: List the items of a dataset
+      description: >
+        Items as of `version` (default: the latest), by item id in byte order. A version
+        above the latest, or any version of a dataset with no version yet, is 400
+        invalid_input.
+      parameters:
+        - { $ref: "#/components/parameters/DatasetVersion" }
+        - name: q
+          in: query
+          description: >
+            1 to 200 characters matched, ignoring ASCII case, against string values inside
+            `input`, `ground_truth` and `metadata`.
+          schema: { type: string, minLength: 1, maxLength: 200 }
+        - name: source
+          in: query
+          description: Only items whose source has this type.
+          schema: { type: string, enum: [manual, trace, import] }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Items, by id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/DatasetItem.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: writeDatasetItems
+      summary: Create, update and delete items
+      description: >
+        Applies the write as one new version, atomically. An `expected_version` that
+        differs from the dataset's (`0` for no version yet) is 409 conflict; updating or
+        deleting an item the latest version does not have is 404 not_found. Any error
+        writes nothing. The body is at most 64 MiB (400 invalid_input above).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/ItemWrite.schema.json" }
+      responses:
+        "200":
+          description: The version the write created.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/ItemWriteResult.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/datasets/{dataset_id}/items/{item_id}:
+    parameters:
+      - { $ref: "#/components/parameters/DatasetId" }
+      - { $ref: "#/components/parameters/DatasetItemId" }
+    get:
+      operationId: getDatasetItem
+      summary: Get an item
+      description: The item as of `version` (default the latest); 404 when it is absent or deleted then.
+      parameters:
+        - { $ref: "#/components/parameters/DatasetVersion" }
+      responses:
+        "200":
+          description: The item.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/DatasetItem.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/datasets/{dataset_id}/items/{item_id}/history:
+    parameters:
+      - { $ref: "#/components/parameters/DatasetId" }
+      - { $ref: "#/components/parameters/DatasetItemId" }
+    get:
+      operationId: getDatasetItemHistory
+      summary: List the revisions of an item
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Revisions, oldest first; empty for an item the dataset never had.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/ItemRevision.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }
@@ -315,6 +529,13 @@ components:
     AgentId: { name: agent_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     RunId: { name: run_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     ThreadId: { name: thread_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    DatasetId: { name: dataset_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    DatasetItemId: { name: item_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    DatasetVersion:
+      name: version
+      in: query
+      description: A version of the dataset; default the latest.
+      schema: { type: integer, minimum: 1, maximum: 9007199254740991 }
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 50 } }
     Cursor: { name: cursor, in: query, schema: { type: string } }
   responses:
@@ -323,6 +544,15 @@ components:
       headers:
         WWW-Authenticate:
           schema: { type: string, const: Bearer }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { $ref: "../schemas/ErrorBody.schema.json" }
+    PolicyDenied:
+      description: The caller lacks the role the route needs (error code `policy_denied`).
       content:
         application/json:
           schema:

@@ -6,7 +6,9 @@
 //!
 //! - Agent `echo` answers with the text of the user's last message. When that text is
 //!   `suspend`, the run suspends instead; resuming it finishes with `resumed`.
-//! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`).
+//! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`). Its user is the tenant's
+//!   owner, so the dataset routes, which need that role, answer too.
+//! - Datasets in memory, empty at start.
 //! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`, for a
 //!   finished run owned by the token's user (traces are visible to their run's owner).
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
@@ -24,15 +26,16 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::connector::{Store, StoreExporter, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
-use krusta_core::memory::{MemoryStore, MemoryTraceStore};
+use krusta_core::memory::{MemoryDatasetStore, MemoryStore, MemoryTraceStore};
 use krusta_core::message::{Message, Role};
 use krusta_core::principal::Principal;
+use krusta_core::principal::ProjectRole;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_core::{Error, Result};
-use krusta_server::{Server, SimpleAuth};
+use krusta_server::{Authenticator, Server, SimpleAuth};
 use serde_json::{Map, Value, json};
 
 /// Id of the preloaded trace.
@@ -43,6 +46,18 @@ const DEFAULT_TOKEN: &str = "dev-token";
 const USER: &str = "dev";
 /// Address used when `KRUSTA_ADDR` is not set.
 const DEFAULT_ADDR: &str = "127.0.0.1:0";
+
+/// [`SimpleAuth`], with every caller the owner of the tenant (`default`).
+struct OwnerAuth(SimpleAuth);
+
+#[async_trait::async_trait]
+impl Authenticator for OwnerAuth {
+    async fn authenticate(&self, headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+        let mut context = self.0.authenticate(headers).await?;
+        context.caller.roles = vec![ProjectRole::Owner];
+        Ok(context)
+    }
+}
 
 /// Answers with the user's text; suspends on `suspend`.
 struct Echo {
@@ -216,7 +231,8 @@ async fn main() -> Result<()> {
         .agent(Arc::new(echo))
         .store(store)
         .trace_store(traces)
-        .auth(Arc::new(SimpleAuth::new().token(token, USER)?))
+        .datasets(Arc::new(MemoryDatasetStore::default()))
+        .auth(Arc::new(OwnerAuth(SimpleAuth::new().token(token, USER)?)))
         .build()?;
 
     let listener = tokio::net::TcpListener::bind(&addr)

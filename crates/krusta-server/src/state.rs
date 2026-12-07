@@ -4,13 +4,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use krusta_core::connector::{AuditSink, Store, TraceStore};
+use krusta_core::connector::{AuditSink, DatasetStore, Store, TraceStore};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
 
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
+
+/// The trace store and how long a route waits for it.
+pub(crate) struct TraceConfig {
+    pub(crate) store: Option<Arc<dyn TraceStore>>,
+    pub(crate) timeout: Duration,
+}
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
 /// traces. Cheap to clone.
@@ -29,6 +35,7 @@ struct Inner {
     traces: Option<Arc<dyn TraceStore>>,
     trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
+    datasets: Option<Arc<dyn DatasetStore>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -44,10 +51,14 @@ impl ServerState {
         agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
         store: Arc<dyn Store>,
         runs: Arc<RunManager>,
-        traces: Option<Arc<dyn TraceStore>>,
-        trace_timeout: Duration,
+        traces: TraceConfig,
         audit: Option<Arc<dyn AuditSink>>,
+        datasets: Option<Arc<dyn DatasetStore>>,
     ) -> Self {
+        let TraceConfig {
+            store: traces,
+            timeout: trace_timeout,
+        } = traces;
         Self {
             inner: Arc::new(Inner {
                 agents,
@@ -56,6 +67,7 @@ impl ServerState {
                 traces,
                 trace_timeout,
                 audit,
+                datasets,
             }),
         }
     }
@@ -104,5 +116,12 @@ impl ServerState {
     /// configured: custom routes record the actions they audit (policy changes, ...) here.
     pub fn audit(&self) -> Option<&Arc<dyn AuditSink>> {
         self.inner.audit.as_ref()
+    }
+
+    /// The dataset store given to [`ServerBuilder::datasets`](crate::ServerBuilder::datasets),
+    /// when configured. Not bound to a tenant: pass the caller's
+    /// (`caller.scope.tenant_id`) to every call.
+    pub fn datasets(&self) -> Option<&Arc<dyn DatasetStore>> {
+        self.inner.datasets.as_ref()
     }
 }

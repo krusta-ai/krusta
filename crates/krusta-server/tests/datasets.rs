@@ -1,0 +1,586 @@
+//! The dataset routes (RFC 0017): CRUD, items, versions and history through the router,
+//! who may use them, and tenant isolation.
+#![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use krusta_core::id::{ProjectId, UserId};
+use krusta_core::memory::MemoryDatasetStore;
+use krusta_core::principal::{Caller, Principal, ProjectRole};
+use krusta_core::runner::RequestContext;
+use krusta_core::scope::Scope;
+use krusta_core::{Error, Result};
+use krusta_server::{Authenticator, Server, TenancyMode};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// Reads the caller from its token, `<tenant>:<role>` (`owner`, `member`, or
+/// `project-owner`: an owner of one project only).
+struct RoleAuth;
+
+#[async_trait::async_trait]
+impl Authenticator for RoleAuth {
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<RequestContext> {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| Error::unauthorized("no token"))?;
+        let (tenant, role) = token
+            .split_once(':')
+            .ok_or_else(|| Error::unauthorized("unknown token"))?;
+        let mut scope = Scope::tenant(tenant.try_into()?);
+        let roles = match role {
+            "owner" => vec![ProjectRole::Owner],
+            "member" => vec![ProjectRole::Member],
+            "project-owner" => {
+                scope.project_id = Some(ProjectId::try_from("support")?);
+                vec![ProjectRole::Owner]
+            }
+            _ => return Err(Error::unauthorized("unknown role")),
+        };
+        let ana = Principal::User {
+            user_id: UserId::from_static("ana"),
+        };
+        Ok(RequestContext::new(
+            Caller::new(Some(ana), scope).with_roles(roles),
+        ))
+    }
+}
+
+fn server() -> Router {
+    Server::builder()
+        .auth(Arc::new(RoleAuth))
+        .tenancy(TenancyMode::Multi)
+        .datasets(Arc::new(MemoryDatasetStore::default()))
+        .build()
+        .unwrap()
+        .router()
+}
+
+fn request(token: Option<&str>, method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    }
+}
+
+/// Sends a request and returns the status and the JSON body (`Null` when empty).
+async fn call(
+    router: &Router,
+    token: Option<&str>,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(request(token, method, uri, body))
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+const OWNER: Option<&str> = Some("acme:owner");
+
+/// Creates a dataset named `name` as the acme owner and returns its id.
+async fn create(router: &Router, name: &str) -> String {
+    let (status, body) = call(
+        router,
+        OWNER,
+        Method::POST,
+        "/v1/datasets",
+        Some(json!({"name": name, "description": "Golden answers."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn datasets_are_created_read_updated_and_deleted() {
+    let router = server();
+    let id = create(&router, "golden").await;
+
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("/v1/datasets/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "golden");
+    assert_eq!(body["tenant_id"], "acme");
+    assert_eq!(body["item_count"], 0);
+
+    let (status, body) = call(&router, OWNER, Method::GET, "/v1/datasets?limit=10", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::PATCH,
+        &format!("/v1/datasets/{id}"),
+        Some(json!({"name": "golden-v2", "description": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "golden-v2");
+    assert!(body.get("description").is_none());
+
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        "/v1/datasets",
+        Some(json!({"name": "golden-v2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "conflict");
+
+    let uri = format!("/v1/datasets/{id}");
+    let (status, _) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+    // Deleting is idempotent.
+    let (status, _) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// A dataset with two versions: version 1 writes two items, version 2 changes the refund
+/// question. Returns the items URI and the refund item's id.
+async fn faq_with_two_versions(router: &Router) -> (String, String) {
+    let id = create(router, "faq").await;
+    let items = format!("/v1/datasets/{id}/items");
+    let (status, body) = call(
+        router,
+        OWNER,
+        Method::POST,
+        &items,
+        Some(json!({
+            "expected_version": 0,
+            "upsert": [
+                {"input": "What is the refund window?", "ground_truth": "30 days"},
+                {"input": "Do you ship abroad?"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"version": 1}));
+
+    let (status, body) = call(
+        router,
+        OWNER,
+        Method::GET,
+        &format!("{items}?q=REFUND"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let found = body["items"].as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    let item_id = found[0]["id"].as_str().unwrap().to_owned();
+
+    let (status, body) = call(
+        router,
+        OWNER,
+        Method::POST,
+        &items,
+        Some(json!({
+            "expected_version": 1,
+            "upsert": [{"id": item_id, "input": "What is the refund window now?"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"version": 2}));
+    (items, item_id)
+}
+
+#[tokio::test]
+async fn items_are_read_at_any_version() {
+    let router = server();
+    let (items, item_id) = faq_with_two_versions(&router).await;
+    let item = format!("{items}/{item_id}");
+    let (status, body) = call(&router, OWNER, Method::GET, &item, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["input"], "What is the refund window now?");
+    let (_, body) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("{item}?version=1"),
+        None,
+    )
+    .await;
+    assert_eq!(body["input"], "What is the refund window?");
+    let uri = format!("{items}?version=1&source=manual");
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn history_and_versions_list_every_write() {
+    let router = server();
+    let (items, item_id) = faq_with_two_versions(&router).await;
+    let uri = format!("{items}/{item_id}/history");
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions: Vec<&Value> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|revision| &revision["version"])
+        .collect();
+    assert_eq!(versions, [&json!(1), &json!(2)]);
+
+    let uri = items.replace("/items", "/versions");
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Vec<(&Value, &Value)> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|info| (&info["version"], &info["changed"]))
+        .collect();
+    assert_eq!(listed, [(&json!(2), &json!(1)), (&json!(1), &json!(2))]);
+}
+
+#[tokio::test]
+async fn stale_writes_conflict_and_deletes_go_through_the_batch() {
+    let router = server();
+    let (items, item_id) = faq_with_two_versions(&router).await;
+    // A stale `expected_version` is a conflict and writes nothing.
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        &items,
+        Some(json!({"expected_version": 1, "delete": [item_id]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "conflict");
+    let item = format!("{items}/{item_id}");
+    let (status, _) = call(&router, OWNER, Method::GET, &item, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let delete = json!({"delete": [item_id]});
+    let (status, body) = call(&router, OWNER, Method::POST, &items, Some(delete)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"version": 3}));
+    let (status, body) = call(&router, OWNER, Method::GET, &item, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn invalid_requests_are_invalid_input() {
+    let router = server();
+    let id = create(&router, "faq").await;
+    let items = format!("/v1/datasets/{id}/items");
+    for uri in [
+        format!("{items}?version=0"),
+        format!("{items}?version=1"),
+        format!("{items}?source=webhook"),
+        format!("{items}?q="),
+        format!("{items}?limit=0"),
+        format!("{items}?cursor=not%20an%20id"),
+        "/v1/datasets/not%20an%20id".to_owned(),
+    ] {
+        let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_input", "{uri}");
+    }
+    for write in [json!({}), json!({"upsert": [{"id": "dsi_x"}]}), json!([1])] {
+        let (status, body) = call(&router, OWNER, Method::POST, &items, Some(write.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{write}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_input", "{write}");
+    }
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        "/v1/datasets",
+        Some(json!({"name": "typed", "input_schema": {"type": "object"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["error"]["code"], "unsupported");
+}
+
+#[tokio::test]
+async fn only_tenant_owners_may_use_datasets() {
+    let router = server();
+    let id = create(&router, "faq").await;
+    let requests = [
+        (Method::GET, "/v1/datasets".to_owned(), None),
+        (
+            Method::POST,
+            "/v1/datasets".to_owned(),
+            Some(json!({"name": "mine"})),
+        ),
+        (Method::GET, format!("/v1/datasets/{id}"), None),
+        (
+            Method::PATCH,
+            format!("/v1/datasets/{id}"),
+            Some(json!({"name": "x"})),
+        ),
+        (Method::DELETE, format!("/v1/datasets/{id}"), None),
+        (Method::GET, format!("/v1/datasets/{id}/versions"), None),
+        (Method::GET, format!("/v1/datasets/{id}/items"), None),
+        (
+            Method::POST,
+            format!("/v1/datasets/{id}/items"),
+            Some(json!({"upsert": [{"input": "hi"}]})),
+        ),
+        (Method::GET, format!("/v1/datasets/{id}/items/dsi_1"), None),
+        (
+            Method::GET,
+            format!("/v1/datasets/{id}/items/dsi_1/history"),
+            None,
+        ),
+    ];
+    for token in ["acme:member", "acme:project-owner"] {
+        for (method, uri, body) in &requests {
+            let (status, answer) =
+                call(&router, Some(token), method.clone(), uri, body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token} {method} {uri}");
+            assert_eq!(
+                answer["error"]["code"], "policy_denied",
+                "{token} {method} {uri}"
+            );
+        }
+    }
+    // Refused before the body or query is read: a malformed one is still 403.
+    let uri = format!("/v1/datasets/{id}/items?source=webhook");
+    let (status, _) = call(&router, Some("acme:member"), Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let uri = format!("/v1/datasets/{id}/items");
+    let (status, _) = call(
+        &router,
+        Some("acme:member"),
+        Method::POST,
+        &uri,
+        Some(json!([1])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Nothing changed.
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("/v1/datasets/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "faq");
+    assert_eq!(body["item_count"], 0);
+    let (status, _) = call(&router, None, Method::GET, "/v1/datasets", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn tenants_do_not_see_each_others_datasets() {
+    let router = server();
+    let id = create(&router, "faq").await;
+    let other = Some("globex:owner");
+    let (status, _) = call(
+        &router,
+        other,
+        Method::GET,
+        &format!("/v1/datasets/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, body) = call(&router, other, Method::GET, "/v1/datasets", None).await;
+    assert_eq!(body["items"], json!([]));
+    let (status, _) = call(
+        &router,
+        other,
+        Method::POST,
+        &format!("/v1/datasets/{id}/items"),
+        Some(json!({"upsert": [{"input": "hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let uri = format!("/v1/datasets/{id}");
+    let (status, _) = call(
+        &router,
+        other,
+        Method::PATCH,
+        &uri,
+        Some(json!({"name": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A delete is idempotent, so it answers 204, and deletes nothing.
+    let (status, _) = call(&router, other, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "faq");
+    // The same name is free in another tenant.
+    let (status, _) = call(
+        &router,
+        other,
+        Method::POST,
+        "/v1/datasets",
+        Some(json!({"name": "faq"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn without_auth_anyone_may_use_datasets() {
+    let router = Server::builder()
+        .datasets(Arc::new(MemoryDatasetStore::default()))
+        .build()
+        .unwrap()
+        .router();
+    let (status, body) = call(
+        &router,
+        None,
+        Method::POST,
+        "/v1/datasets",
+        Some(json!({"name": "faq"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["tenant_id"], "default");
+}
+
+#[tokio::test]
+async fn a_server_without_a_dataset_store_answers_unsupported() {
+    let router = Server::builder()
+        .auth(Arc::new(RoleAuth))
+        .tenancy(TenancyMode::Multi)
+        .build()
+        .unwrap()
+        .router();
+    let (status, body) = call(&router, OWNER, Method::GET, "/v1/datasets", None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["error"]["code"], "unsupported");
+    // The role is checked first.
+    let (status, _) = call(
+        &router,
+        Some("acme:member"),
+        Method::GET,
+        "/v1/datasets",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_write_may_be_larger_than_the_default_body_limit() {
+    let router = server();
+    let id = create(&router, "large").await;
+    let text = "a".repeat(900 * 1024);
+    let upsert: Vec<Value> = (0..4).map(|_| json!({"input": text})).collect();
+    let uri = format!("/v1/datasets/{id}/items");
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        &uri,
+        Some(json!({"upsert": upsert})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"version": 1}));
+    // Other routes keep the default limit.
+    let metadata = json!({"text": "a".repeat(3 * 1024 * 1024)});
+    let uri = format!("/v1/datasets/{id}");
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::PATCH,
+        &uri,
+        Some(json!({"metadata": metadata})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_input");
+}
+
+#[tokio::test]
+async fn a_write_must_be_declared_as_json() {
+    let router = server();
+    let id = create(&router, "faq").await;
+    let uri = format!("/v1/datasets/{id}/items");
+    let body = json!({"upsert": [{"input": "hi"}]}).to_string();
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, "Bearer acme:owner");
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::from(body.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{content_type:?}"
+        );
+    }
+    // Nothing was written; a JSON type with parameters is accepted.
+    let (_, dataset) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("/v1/datasets/{id}"),
+        None,
+    )
+    .await;
+    assert!(dataset.get("latest_version").is_none());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(&uri)
+        .header(header::AUTHORIZATION, "Bearer acme:owner")
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
