@@ -396,8 +396,8 @@ The rules, in one place:
 ///
 /// Defaults: temperature 0, 2 attempts per step, 60 s timeout per attempt, a 1 s retry
 /// backoff that doubles, 4,096 output tokens. `build()` fails with `invalid_input` for 0
-/// attempts, more than 10, a zero timeout, or a negative or non-finite temperature
-/// (rule 32). `Debug` is written by hand (it shows the model's `info()`).
+/// attempts, more than 10, a zero timeout, a zero output token limit, or a negative or
+/// non-finite temperature (rule 32). `Debug` is written by hand (it shows the model's `info()`).
 #[derive(Clone)]
 pub struct JudgeConfig {
     model: Arc<dyn ModelProvider>,
@@ -579,8 +579,9 @@ impl Prepare {
     /// Messages left without content are dropped.
     #[must_use] pub fn keep_parts(self, parts: impl IntoIterator<Item = PartType>) -> Self;
     /// Keep only calls to (and results of) these tools (default: all; an empty list keeps
-    /// none). A result follows the call it answers, matched as `ScoreInput::tool_calls`
-    /// does; results that answer no call are dropped.
+    /// none). A result follows the call it answers: the latest unanswered call with its
+    /// id, the rule of `ScoreInput::tool_calls`, over the inputs and outputs of every
+    /// turn. Results that answer no call are dropped.
     #[must_use] pub fn keep_tools(self, tools: impl IntoIterator<Item = ToolName>) -> Self;
     /// Keep only the last `n` turns.
     #[must_use] pub fn last_turns(self, n: NonZeroUsize) -> Self;

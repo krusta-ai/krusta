@@ -144,9 +144,10 @@ impl Prepare {
     }
 
     /// Applies the settings in this order: `keep_tools`, `last_turns`, `keep_parts`,
-    /// `drop_metadata`, then `custom`. `keep_tools` matches each result to its call as
-    /// [`ScoreInput::tool_calls`] does (the latest unanswered call with the same id, so
-    /// reused ids work) and drops results that answer no call.
+    /// `drop_metadata`, then `custom`. `keep_tools` matches each result to the latest
+    /// unanswered call with the same id (the rule of [`ScoreInput::tool_calls`], so
+    /// reused ids work), over the inputs and outputs of every turn, and drops results
+    /// that answer no call.
     pub fn apply(&self, mut input: ScoreInput) -> Result<ScoreInput> {
         // Take the turns out instead of cloning them; a placeholder keeps `input` valid.
         let mut turns = input.set_turns(vec![ScoreTurn::new(Vec::new(), Vec::new())])?;
