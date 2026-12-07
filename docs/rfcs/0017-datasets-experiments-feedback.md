@@ -50,7 +50,15 @@ RFC 0016 says how one output gets a score: a `Scorer` reads a `ScoreInput` and r
 The sketches leave out derives unless they matter. Every wire type derives `Debug`,
 `Clone`, `Serialize`, `Deserialize` and `JsonSchema` (rules 17 and 35), uses `snake_case`,
 carries integers that fit in 53 bits and timestamps as integer milliseconds
-(`Timestamp`), and every open enum has a `#[serde(other)] Unknown` variant (rule 19).
+(`Timestamp`). Enums the server sends back have a `#[serde(other)] Unknown` variant
+(rule 19); request-only enums (`EligibilityFilter`, `FeedbackValue`, `ScoreDimension`,
+`ScoreMeasure`) have none, on purpose, as in RFC 0013: an unknown filter or measure is
+`invalid_input`, never a filter that matches nothing. Every `Unknown` read back from
+storage fails closed: it is shown as it is, and acting on it (running an `Unknown`
+target, reviewing an entry in an `Unknown` status, using an `Unknown` policy) answers
+`unsupported` unless the type says otherwise below. Every free-text field has a cap: names 1 to
+200 characters, descriptions, comments, labels and reasons at most 4096, and lists at
+most 100 entries unless stated; above that, `invalid_input`.
 Arbitrary JSON (`input`, `ground_truth`, `output`, `metadata`) is `serde_json::Value` or
 `Map<String, Value>`.
 
@@ -157,7 +165,9 @@ pub struct DatasetItem {
     /// Overrides the experiment's policy for calls without a mock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmocked_tool_policy: Option<UnmockedToolPolicy>,
-    /// Scorers that score this item. Empty: every scorer of the experiment.
+    /// Scorers that score this item. Empty: every scorer of the experiment. A name the
+    /// experiment does not have fails the experiment with `invalid_input` before any
+    /// item runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scorers: Vec<ScorerName>,
     /// Where the item came from.
@@ -223,11 +233,14 @@ Delete and purge differ on purpose:
 #### Snapshots, import and export
 
 ```rust
+/// The only snapshot format: serialized as the string `krusta.dataset`.
+pub enum SnapshotFormat { #[serde(rename = "krusta.dataset")] KrustaDataset }
+
 /// A dataset at one version, as one file. JSON Lines: the first line is the header,
 /// then one `DatasetItem` per line, ordered by item id.
 #[non_exhaustive]
 pub struct SnapshotHeader {
-    /// Always `krusta.dataset`. Lets a reader reject other files early.
+    /// Lets a reader reject other files early.
     pub format: SnapshotFormat,
     /// 1. A reader rejects higher versions with `invalid_input`.
     pub format_version: u32,
@@ -242,13 +255,19 @@ pub struct Snapshot;
 impl Snapshot {
     /// Writes the header and items to `out`, one line each.
     pub fn write(header: &SnapshotHeader, items: impl IntoIterator<Item = DatasetItem>, out: impl std::io::Write) -> Result<()>;
-    /// Reads a snapshot, validating the header and that `item_count` items follow.
-    pub fn read(input: impl std::io::BufRead) -> Result<(SnapshotHeader, Vec<DatasetItem>)>;
+    /// Reads the header, then returns an iterator over the items that checks each line
+    /// (at most 1 MiB) and, at the end, that exactly `item_count` items followed.
+    pub fn read<R: std::io::BufRead>(input: R) -> Result<(SnapshotHeader, SnapshotItems<R>)>;
 }
 ```
 
-Snapshots are the export format and an import format: importing one into an empty
-dataset writes all its items in one version, keeping their ids. Studio also imports CSV
+Import ignores the tenant, dataset id and versions in the file: items are written into
+the caller's tenant and dataset, at that dataset's next version. A snapshot holds at most
+100 000 items and an HTTP import body at most 256 MiB; above that, `invalid_input`.
+
+Snapshots are the export format and an import format: `import_items` writes all items
+of one snapshot into an empty dataset in one version, keeping their item ids (so
+experiment results of the source dataset can be matched). Studio also imports CSV
 and plain JSON arrays: it maps columns to `input`, `ground_truth` and `metadata` in the
 browser and sends `NewItem` batches, so the server parses one format only. `Snapshot` is
 synchronous (`std::io`); async callers run it in `spawn_blocking` (rule 13).
@@ -260,8 +279,9 @@ a chosen span:
 
 - `input`: the user messages that started the run, from the span's input attribute.
 - `ground_truth`: the run's final answer, when the caller asks to keep it as expected.
-- `tool_mocks`: one mock per tool span under it, in start order, when the caller asks
-  (below).
+- `tool_mocks`: when the caller asks, one `Arguments` mock per tool span that is a
+  direct child of the agent span, in start order. A sub-agent called as a tool is one
+  mock; its own tool spans are left out, since a mocked sub-agent never runs them.
 - `source`: `ItemSource::Trace`.
 
 This needs spans that carry their inputs and outputs. RFC 0014 decides those attributes
@@ -285,8 +305,9 @@ pub struct ToolMock {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum MockMatcher {
-    /// Arguments equal to these, compared as JSON values (key order ignored, numbers by
-    /// value).
+    /// Arguments equal to these as JSON values: object key order is ignored, arrays
+    /// compare in order, and numbers compare by type and value as `serde_json::Value`
+    /// does (`1` and `1.0` differ). The suite tests each rule.
     Arguments { arguments: Value },
     /// Any arguments.
     Any,
@@ -314,10 +335,14 @@ pub enum UnmockedToolPolicy {
     /// The item fails with `tool_not_mocked` before the tool runs. The default.
     #[default]
     Deny,
+    /// Read back from a newer version: acts as `Deny`.
     #[serde(other)]
     Unknown,
 }
 ```
+
+An item whose mocks hold an `Unknown` matcher or result fails with `mock_mismatch`
+before the target runs: a mock this version cannot read must not turn into a live call.
 
 Matching, for each call the model makes during an item:
 
@@ -334,6 +359,33 @@ Matching, for each call the model makes during an item:
    chain, and records a live call.
 5. A failure here aborts the item at once and is never retried: running it again gives
    the same answer.
+6. The agent runs tool calls in parallel (`max_parallel_tools`), so the tool loop calls
+   `take` for every call of one model response in the order the response lists them,
+   before any is spawned. Mock consumption therefore depends only on the model's answer,
+   never on timing; the suite tests it with two identical calls in one response.
+
+How a mock failure ends the run: the tool loop fails the run with a new error code,
+`ErrorCode::MockFailed` (additive, not retryable), and the `MockSet` keeps which rule
+failed. The runner reads `MockSet::failure()` to set the item's `ItemFailureKind`
+(`MockMismatch`, `MockExhausted` or `ToolNotMocked`); the stored `Run.error` carries the
+code and a message naming the tool.
+
+Only runners that run the standard tool loop can serve mocks:
+
+```rust
+// krusta_core::runner, additive provided method
+pub trait AgentRunner: Send + Sync {
+    // ...
+    /// Whether this runner honours `RunInput::tool_mocks`. Provided: `false`.
+    /// `krusta-agent`'s agents return `true`.
+    fn supports_tool_mocks(&self) -> bool { false }
+}
+```
+
+An experiment whose target does not support mocks fails with `unsupported` before any
+item runs when any item has mocks or the effective `unmocked_tool_policy` is `deny`
+(the default), so a custom, remote or A2A runner never runs real tools silently (rule
+22).
 
 Mocks reach the tool loop through the `RunInput` (a field the agent reads, below), not
 through the model's view: the model sees the same tools with the same specs. Sub-agents
@@ -350,14 +402,17 @@ pub struct RunInput {
 }
 
 /// The mocks of one item, with their use state. Shared by the tool loop and the runner,
-/// which reads the report after the run.
-pub struct MockSet { /* Mutex<state>; never held across an await */ }
+/// which reads the report after the run. Implements `Debug` (mocks and state), since
+/// `RunInput` derives it.
+pub struct MockSet { /* std::sync::Mutex<state>; never held across an await */ }
 
 impl MockSet {
     pub fn new(mocks: Vec<ToolMock>, policy: UnmockedToolPolicy) -> Self;
     /// The decision for one call; records it in the report.
     pub fn take(&self, tool: &ToolName, arguments: &Value) -> MockDecision;
     pub fn report(&self) -> ToolMockReport;
+    /// The first failure `take` returned, if any.
+    pub fn failure(&self) -> Option<ItemFailureKind>;
 }
 
 #[non_exhaustive]
@@ -428,12 +483,19 @@ pub enum ExperimentTarget {
 pub struct ExperimentConfig {
     /// Items running at once. 1 to 64, default 4.
     pub concurrency: u32,
-    /// Time for one attempt of one item, target and scorers included. Default 5 minutes,
-    /// at most 1 hour.
+    /// Time for one attempt of the target on one item. 1 second to 1 hour, default 5
+    /// minutes.
     pub item_timeout_ms: u64,
+    /// Time for one scorer on one item, counted separately, so a slow judge never fails
+    /// a target that finished. 1 second to 10 minutes, default 60 seconds.
+    pub scorer_timeout_ms: u64,
+    /// Time for each hook call. 1 second to 10 minutes, default 60 seconds.
+    pub hook_timeout_ms: u64,
     /// Extra attempts for an item whose target failed with a retryable error
-    /// (`ErrorCode::is_retryable`). 0 to 5, default 1. Mock failures, timeouts and
-    /// cancellation are never retried.
+    /// (`ErrorCode::is_retryable`). 0 to 5, default 1. Never retried: mock failures,
+    /// an attempt that ran past `item_timeout_ms` (even though `timeout` is otherwise
+    /// retryable), cancellation, and an attempt that made a live tool call (its side
+    /// effects would repeat).
     pub max_retries: u32,
     /// Default for items that do not set their own.
     pub unmocked_tool_policy: UnmockedToolPolicy,
@@ -447,8 +509,11 @@ pub enum Persistence {
     /// Output, scores, trace link and mock report. The default.
     #[default]
     Full,
-    /// Scores and status only; the output is not stored (sensitive outputs).
+    /// Status, scores (value and label; no `reason` and no `details`, which a judge may
+    /// fill with quotes of the output) and no output, in the store and in
+    /// `ExperimentEvent`s. The trace link stays: the trace has its own retention.
     ScoresOnly,
+    /// Read back from a newer version: acts as `ScoresOnly`.
     #[serde(other)]
     Unknown,
 }
@@ -472,11 +537,13 @@ pub struct ExperimentSummary {
 
 #[non_exhaustive]
 pub struct ScoreAggregate {
+    /// Items with a value.
     pub count: u64,
     pub not_scorable: u64,
-    pub mean: f64,
-    pub min: f64,
-    pub max: f64,
+    /// `None` when `count` is 0 (never NaN on the wire).
+    pub mean: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
 }
 ```
 
@@ -499,7 +566,9 @@ pub struct ItemResult {
     pub output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ItemFailure>,
-    /// Scores of this item (stored as `ScoreRecord`s, returned here joined).
+    /// One result per scorer of the item, `not_scorable` included. Stored with the
+    /// result, so aggregates and comparisons can be rebuilt; the `scored` ones are also
+    /// written to `ScoreStore` as `ScoreRecord`s, so traces and analytics see them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scores: Vec<ScoreResult>,
     pub attempts: u32,
@@ -544,9 +613,9 @@ pub enum ItemFailureKind {
 }
 ```
 
-A scorer that fails (an error, not `not_scorable`) does not fail the item: the item keeps
-its other scores, and the failed scorer is recorded as `ScoreResult::NotScorable` with
-the error as reason. An item is `Completed` when its target finished, whatever its
+A scorer that fails or runs past `scorer_timeout_ms` does not fail the item: the item
+keeps its other scores, and the failed scorer is recorded as `ScoreResult::NotScorable`
+with the error as reason. An item is `Completed` when its target finished, whatever its
 scores; a threshold that turns scores into pass or fail is RFC 0016's `EvalVerdict`.
 
 #### The runner (`krusta-evals`)
@@ -600,34 +669,44 @@ pub struct ExperimentRunner { /* built by ExperimentRunner::builder() */ }
 
 impl ExperimentRunner {
     pub fn builder(target: Arc<dyn EvalTarget>) -> ExperimentRunnerBuilder;
-    /// Runs the items. With a store, the experiment and every item result are written
-    /// there as they finish; without one (`cargo test`), nothing is stored and the report
-    /// is the only output.
-    pub async fn run(&self, items: Vec<DatasetItem>, cancel: CancellationToken) -> Result<ExperimentReport>;
+    /// Runs the items of `.dataset(id, version)`, paged from the `DatasetStore`; the
+    /// experiment and every item result are written as they finish. The report holds the
+    /// experiment and a summary only, never every output.
+    pub async fn run(&self, cancel: CancellationToken) -> Result<ExperimentReport>;
+    /// Runs items passed in memory, with no store (`cargo test`, #68): at most 10 000
+    /// items, else `invalid_input`; the report holds every item result.
+    pub async fn run_items(&self, items: Vec<DatasetItem>, cancel: CancellationToken)
+        -> Result<ExperimentReport>;
 }
 
 // builder: .name(), .dataset(id, version), .scorers(Vec<Arc<dyn Scorer>>), .config(cfg),
 // .hooks(Arc<dyn ExperimentHooks>), .observer(Arc<dyn ExperimentObserver>),
-// .store(Arc<dyn ExperimentStore>, Arc<dyn ScoreStore>), .request_context(ctx), .build()?
+// .stores(Arc<dyn DatasetStore>, Arc<dyn ExperimentStore>, Arc<dyn ScoreStore>),
+// .request_context(ctx), .build()?  (`run` without stores is `invalid_input`)
 
 #[non_exhaustive]
 pub struct ExperimentReport {
     pub experiment: Experiment,
+    /// Empty for `run`; every result, by item id, for `run_items`.
     pub items: Vec<ItemResult>,
 }
 ```
 
 Execution rules:
 
-1. Items run in dataset order with at most `concurrency` at once; the report lists them in
-   item id order, so the same dataset gives the same report layout whatever finished
-   first.
+1. Items run in item id order with at most `concurrency` at once; the report lists them
+   in item id order, so the same dataset gives the same report layout whatever finished
+   first. `run_items` checks that every item has the builder's `dataset_id` and a
+   `version` at most the builder's version (`invalid_input` otherwise).
 2. Each attempt runs the target, then the item's scorers concurrently, under one
    `item_timeout_ms` deadline. A retry starts a fresh `MockSet`.
 3. `cancel` stops scheduling new items and cancels the running ones (their status is
    `cancelled`); the experiment ends `Cancelled`.
-4. Hooks: a failing `before_all` ends the experiment `Failed` before any item runs. A
+4. Hooks: each call runs under `hook_timeout_ms`; running past it is a failure of that
+   hook. A failing `before_all` ends the experiment `Failed` before any item runs. A
    failing `before_each` or `after_each` fails that item with kind `Hook` (not retried).
+   `after_each` runs after the result is final and before it is stored, so a hook
+   failure is stored with it.
    `after_all` runs on every exit path (completed, failed, cancelled, and when the
    future returned by `run` is dropped): the run happens in a spawned task that a drop
    cancels but does not abort, and that task calls `after_all` last (rule 33). An
@@ -671,7 +750,8 @@ pub struct ExperimentComparison {
     /// Per scorer present in the baseline: each experiment's aggregate and its
     /// difference from the baseline's mean.
     pub scorers: Vec<ScorerComparison>,
-    /// Per item present in any experiment, by item id; a page of them.
+    /// Per item present in any experiment, by item id; a page of at most 100, and the
+    /// results in it carry no `output` (read one item result for it).
     pub items: Page<ItemComparison>,
 }
 
@@ -681,6 +761,7 @@ pub struct ScorerComparison {
     pub direction: ScoreDirection,
     /// Same order as `experiments`; `None` when an experiment did not use the scorer.
     pub aggregates: Vec<Option<ScoreAggregate>>,
+    /// Mean minus the baseline's mean; `None` when either mean is `None`.
     pub mean_delta: Vec<Option<f64>>,
     /// Items better, worse and equal than the baseline, per experiment (equal: within
     /// 1e-9).
@@ -697,7 +778,9 @@ pub struct ItemComparison {
 }
 ```
 
-Experiments of different dataset versions may be compared (that is how a fixed ground
+The request names the baseline and 1 to 9 other experiments, all distinct (a repeated id
+or the baseline among the others is `invalid_input`). Experiments of different dataset
+versions may be compared (that is how a fixed ground
 truth shows up); items are matched by id. Experiments of different datasets answer
 `invalid_input`. "Better" follows the scorer's `ScoreDirection`; `unknown` counts no
 item as improved or regressed.
@@ -737,8 +820,10 @@ pub enum ScoreTarget {
             #[serde(default, skip_serializing_if = "Option::is_none")] run_id: Option<RunId> },
     /// A run without a trace (tracing off).
     Run { run_id: RunId },
-    /// An item of an experiment (its trace, if any, is in the item result).
-    ExperimentItem { experiment_id: ExperimentId, item_id: DatasetItemId },
+    /// An item of an experiment, with the trace and run of the attempt it scored.
+    ExperimentItem { experiment_id: ExperimentId, item_id: DatasetItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")] trace_id: Option<TraceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] run_id: Option<RunId> },
     #[serde(other)]
     Unknown,
 }
@@ -760,6 +845,13 @@ pub enum ScoreSource {
 }
 ```
 
+Machine scores have deterministic ids: an `Online` or `Experiment` record's `ScoreId` is
+`sc_` followed by the first 32 hex digits of the SHA-256 of `(source kind, scorer,
+target)` (`sha2` is already a dependency of the backends that write them). Writing the same
+score again therefore replaces it, which is what a backfill or a retried item needs, and
+can never replace a `Feedback` or `Annotation` record, whose ids are random. `put_scores`
+inserts or replaces by id within the tenant.
+
 Feedback is a `ScoreRecord` with source `Feedback` and `score.kind = human`. The feedback
 name (`thumbs`, `stars`, `correct`) is the `ScorerName`, and the value is normalized to
 [0, 1] as RFC 0016 requires: thumbs up is 1, a 4 of 5 is 0.75 with the raw value in
@@ -769,8 +861,11 @@ name (`thumbs`, `stars`, `correct`) is the `ScorerName`, and the value is normal
 /// What an application sends. The server turns it into a `ScoreRecord`.
 #[non_exhaustive]
 pub struct FeedbackRequest {
-    pub trace_id: TraceId,
+    /// The trace or, for an untraced run, the run. Exactly one of `trace_id` and
+    /// `run_id` (with `span_id` only next to `trace_id`), else `invalid_input`.
+    pub trace_id: Option<TraceId>,
     pub span_id: Option<SpanId>,
+    pub run_id: Option<RunId>,
     pub name: ScorerName,
     pub value: FeedbackValue,
     pub comment: Option<String>,
@@ -786,12 +881,16 @@ pub enum FeedbackValue {
     Scale { value: f64, min: f64, max: f64 },
     /// A category; the value is 1 and the category is the score's `label`.
     Label { label: String },
-    #[serde(other)]
-    Unknown,
+    /// Free text (a correction, a note); the value is 1 and the text is the record's
+    /// `comment`.
+    Text { text: String },
 }
 ```
 
-The author is the caller's principal, never a field of the request. To let a UI attach
+The server sets `author` to the caller's principal key and `source` to `Feedback`; neither
+is a field of the request. It checks that the trace (through the trace store of RFC 0013)
+or the run exists in the caller's tenant and that the caller may read it (below);
+otherwise `not_found`, as for an unknown id. To let a UI attach
 feedback to a message, `Run` gains `trace_id: Option<TraceId>` (additive), set when the
 run is traced, and the HTTP responses that return a run return it.
 
@@ -812,17 +911,21 @@ pub struct ScoreFilter {
     pub scorer: Option<ScorerName>,
     /// The source variant, without its fields (`experiment`, `online`, ...).
     pub source: Option<ScoreSourceKind>,
+    /// Matches every target that names this trace (`Trace` and `ExperimentItem`).
     pub trace_id: Option<TraceId>,
     pub experiment_id: Option<ExperimentId>,
     pub queue_id: Option<AnnotationQueueId>,
     pub author: Option<PrincipalKey>,
-    /// `created_at` at or after, in milliseconds.
+    /// `created_at` at or after, in milliseconds. (RFC 0013's `TimeRange` is on span
+    /// start times in nanoseconds; scores have no span time, so they use their own.)
     pub from: Option<Timestamp>,
     /// `created_at` before, in milliseconds.
     pub to: Option<Timestamp>,
 }
 
-/// Like RFC 0013's `AggregateQuery`, over scores. `from` and `to` are required here.
+/// Like RFC 0013's `AggregateQuery`, over scores, with its limits: `from` and `to`
+/// required and at most 400 days apart, `bucket_ms` 1 second to 31 days, `limit` 1 to
+/// 1000 (default 100), at most 10 000 rows.
 #[non_exhaustive]
 pub struct ScoreAggregateQuery {
     pub filter: ScoreFilter,
@@ -836,7 +939,7 @@ pub struct ScoreAggregateQuery {
 
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum ScoreDimension { Scorer, Source, Label, Author, #[serde(other)] Unknown }
+pub enum ScoreDimension { Scorer, Source, Label, Author }
 
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -844,9 +947,11 @@ pub enum ScoreMeasure {
     Count,
     /// Over `score.value`; `Percentile { p }` gives p50, p90, p99.
     Value { agg: NumericAgg },
-    #[serde(other)]
-    Unknown,
 }
+
+/// `ScoreSource` without its fields, for filters. Request-only: no fallback.
+#[serde(rename_all = "snake_case")]
+pub enum ScoreSourceKind { Experiment, Online, Feedback, Annotation }
 ```
 
 `score_stats` returns RFC 0013's `AggregateResult`, with the same rules: at most 10 000
@@ -884,6 +989,8 @@ pub enum RubricKind {
     Label { options: Vec<String> },
     /// Free text; stored as the record's `comment` with value 1.
     Text,
+    /// Read back from a newer version: the field is shown read-only and cannot be
+    /// answered, so a required one blocks the review with `unsupported`.
     #[serde(other)]
     Unknown,
 }
@@ -906,6 +1013,14 @@ pub struct QueueEntry {
 pub enum ReviewStatus { NeedsReview, Reviewed, #[serde(other)] Unknown }
 ```
 
+`add_to_queue` takes at most 1000 `(trace_id, span_id)` pairs; the store sets
+`status: needs_review` and `added_at`, and leaves a trace already in the queue as it is.
+`assign` sets `assigned_to` (or clears it). Submitting a review for an entry already
+`Reviewed` replaces that reviewer's earlier scores for it (the annotation records of one
+reviewer, queue and trace have deterministic ids like machine scores) and keeps it
+`Reviewed`. The server checks the rubric; the store only writes. A `Scale` rubric needs
+`min < max`, and a `Label` rubric 1 to 100 options, checked when the queue is written.
+
 Submitting a review checks the answers against the rubric (a missing required field, a
 label outside `options`, a value outside the scale: `invalid_input`, nothing written),
 writes one `ScoreRecord` per answered field with source `Annotation`, and marks the entry
@@ -914,14 +1029,15 @@ writes one `ScoreRecord` per answered field with source `Annotation`, and marks 
 ### Online scoring (`krusta_core::online`, #65)
 
 ```rust
-/// Scores a sample of an agent's production runs.
-#[non_exhaustive]
+/// Scores a sample of an agent's production runs. Not a wire type: built with
+/// `OnlineScorer::new(scorer, sample)` and `.with_filter(filter)`, which validates the
+/// filter; `Debug` is written by hand and shows the scorer's name.
 pub struct OnlineScorer {
-    pub scorer: Arc<dyn Scorer>,
+    scorer: Arc<dyn Scorer>,
     /// Share of runs scored.
-    pub sample: SampleRatio,
+    sample: SampleRatio,
     /// Only runs that match.
-    pub filter: Option<EligibilityFilter>,
+    filter: Option<EligibilityFilter>,
 }
 
 /// A predicate over a run's context. Validated when the agent is built.
@@ -939,8 +1055,6 @@ pub enum EligibilityFilter {
     And { filters: Vec<EligibilityFilter> },
     Or { filters: Vec<EligibilityFilter> },
     Not { filter: Box<EligibilityFilter> },
-    #[serde(other)]
-    Unknown,
 }
 
 /// What a filter reads. On the wire a string: `tenant_id`, `project_id`, `agent_id`,
@@ -957,21 +1071,30 @@ Rules:
 2. **Sampled from the trace id**, with the same rule as `Sampler::ratio` (the last 8
    bytes of the id against the ratio), so a scorer at 10% and another at 10% score the
    same runs and a scorer at 20% scores those plus others. Without tracing, the run id is
-   hashed (SHA-256, first 8 bytes) instead. A run whose trace was not kept by the trace
-   sampler is not scored: its score would point at nothing.
+   hashed (SHA-256, first 8 bytes) instead. A run whose trace was not kept is not
+   scored, since its score would point at nothing. "Kept" is decided by the app's
+   configured trace `Sampler` (the one `SampledExporter` uses), which the agent already
+   consults for the root span; with several exporters, a trace is kept when any of
+   them keeps it.
 3. **Filters are validated when the agent is built**: an unknown field, `Gt` on a
    non-number, an empty `And`, or a depth above 8 is `invalid_input` from `build()`.
    At run time a missing field makes its comparison false (`Exists` exists for that).
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
    (default 4), each under a timeout (default 60 s). Errors become a log line and a
    metric, never a run error. With a queue configured, the work goes through the
-   `Queue` instead, so a judge's latency does not hold the server's memory.
+   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace_id, agent_id,
+   scorers }` that carries ids only; the worker reads the run's messages and spans in
+   that tenant and writes scores there only. A run whose content is not stored (content
+   capture off) is recorded as `not_scorable` in a metric, never guessed.
 5. **Scorers are registered on the app** (`App::scorer`), so the server knows their
    names and descriptions: `GET /v1/scorers` lists them, and a stored score whose scorer
    is not registered is still shown, by name.
 6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a trace filter
-   of RFC 0013) enqueues the same work for each matching trace; scores already present
-   for the same scorer and trace are replaced.
+   of RFC 0013 and a required `limit`, 1 to 10 000) enqueues the same jobs for the
+   matching traces, newest first, and returns the count enqueued. Scores already present
+   for the same scorer and trace are replaced (deterministic ids). Traces without stored
+   content are skipped and counted. It needs a configured `Queue`; without one,
+   `unsupported`.
 7. Scorers on workflow steps come with workflows (Phase 4), on the same worker.
 
 ### Store traits (`krusta_core::connector`)
@@ -985,41 +1108,96 @@ lists take a `PageRequest` and return a `Page`.
 ```rust
 #[async_trait]
 pub trait DatasetStore: Send + Sync {
-    /// Fails with `conflict` when the name exists in the tenant.
-    async fn create_dataset(&self, dataset: &Dataset) -> Result<()>;
+    /// Creates a dataset from `new` in `tenant` and returns it (id, timestamps,
+    /// `latest_version: None`, `item_count: 0` set by the store). `conflict` when the
+    /// name exists in the tenant.
+    async fn create_dataset(&self, tenant: &TenantId, new: &NewDataset) -> Result<Dataset>;
     async fn get_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<Option<Dataset>>;
     async fn get_dataset_by_name(&self, tenant: &TenantId, name: &DatasetName) -> Result<Option<Dataset>>;
+    /// By name.
     async fn list_datasets(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<Dataset>>;
-    /// Name, description, schemas and metadata. Does not create a version.
-    async fn update_dataset(&self, dataset: &Dataset) -> Result<()>;
-    /// Deletes the dataset, its items and their history. Idempotent.
+    /// Applies the fields set in `patch` (name, description, schemas, metadata) and
+    /// returns the dataset. Never touches versions or counts, so it cannot race with
+    /// `write_items`. `not_found` for an unknown id; `conflict` for a name another dataset
+    /// of the tenant has. Does not create a version.
+    async fn update_dataset(&self, tenant: &TenantId, id: &DatasetId, patch: &DatasetPatch)
+        -> Result<Dataset>;
+    /// Deletes the dataset, its items, their history and its versions. Idempotent.
     async fn delete_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<()>;
 
-    /// Creates or updates up to 1000 items and deletes up to 1000 ids in one new version,
-    /// atomically, and returns it. `expected_version` (when set) must be the dataset's
-    /// `latest_version`, else `conflict` and nothing written: two editors cannot
-    /// overwrite each other. An update of an id that is not in the dataset is `not_found`.
+    /// Applies one write as one new version, atomically, and returns it. See the rules
+    /// below.
     async fn write_items(&self, tenant: &TenantId, dataset: &DatasetId, write: &ItemWrite)
+        -> Result<DatasetVersion>;
+    /// Writes `items` into a dataset that has no version yet, keeping their ids, as
+    /// version 1. `conflict` when the dataset already has a version; at most 100 000
+    /// items; atomic. Backends may write in chunks inside one transaction.
+    async fn import_items(&self, tenant: &TenantId, dataset: &DatasetId, items: &[NewItem])
         -> Result<DatasetVersion>;
     /// The item as of `version` (latest when `None`); `None` when absent or deleted then.
     async fn get_item(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         version: Option<DatasetVersion>) -> Result<Option<DatasetItem>>;
-    /// Items as of `version`, by item id; `filter` matches a substring of the JSON of
-    /// `input`, `ground_truth` or `metadata` (search).
+    /// Items as of `version` (latest when `None`), by item id.
     async fn list_items(&self, tenant: &TenantId, dataset: &DatasetId,
         version: Option<DatasetVersion>, filter: &ItemFilter, page: &PageRequest)
         -> Result<Page<DatasetItem>>;
     /// Every revision of an item, oldest first.
     async fn item_history(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         page: &PageRequest) -> Result<Page<ItemRevision>>;
-    /// Versions of a dataset, newest first, with the count of items each changed.
+    /// Versions of a dataset, newest first.
     async fn list_versions(&self, tenant: &TenantId, dataset: &DatasetId, page: &PageRequest)
         -> Result<Page<VersionInfo>>;
-    /// Removes every revision of the item. Idempotent. Does not create a version.
+    /// Removes every revision of the item. Idempotent. Does not create a version, and the
+    /// versions it was written in stay listed, with `changed` unchanged.
     async fn purge_item(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId)
         -> Result<()>;
 }
 
+/// What `create_dataset` takes: the fields a caller chooses.
+pub struct NewDataset { pub name: DatasetName, pub description: Option<String>,
+    pub input_schema: Option<Value>, pub ground_truth_schema: Option<Value>,
+    pub metadata: Map<String, Value> }
+
+/// Fields to change; `None` leaves a field as it is. `Some(None)` clears an optional one.
+pub struct DatasetPatch { pub name: Option<DatasetName>, pub description: Option<Option<String>>,
+    pub input_schema: Option<Option<Value>>, pub ground_truth_schema: Option<Option<Value>>,
+    pub metadata: Option<Map<String, Value>> }
+
+/// One write: creates, updates and deletes, applied as one version.
+pub struct ItemWrite {
+    /// 0 to 1000 items to create or update.
+    pub upsert: Vec<NewItem>,
+    /// 0 to 1000 items to delete.
+    pub delete: Vec<DatasetItemId>,
+    /// The version the caller read: `Some(0)` means "the dataset has no version yet". The
+    /// write fails with `conflict`, writing nothing, when it differs from the dataset's.
+    pub expected_version: Option<u64>,
+}
+
+/// Item search. `text` (1 to 200 characters) matches, case-insensitively and
+/// literally (no wildcards), a substring of the JSON text of `input`, `ground_truth` or
+/// `metadata`. `source` keeps items whose source has that type.
+pub struct ItemFilter { pub text: Option<String>, pub source: Option<ItemSourceKind> }
+
+/// One version, from the versions table (kept apart from revisions so purge cannot
+/// remove a version).
+pub struct VersionInfo { pub version: DatasetVersion, pub created_at: Timestamp, pub changed: u64 }
+```
+
+`write_items` rules, each checked by the suite:
+
+- An empty write (no upsert, no delete) is `invalid_input`; so is an id that appears twice
+  in `upsert`, twice in `delete`, or in both.
+- A `NewItem` without `id` creates an item with a new id. With an `id`, it updates that
+  item; an id the dataset never had, or one deleted at the latest version, is
+  `not_found` (`import_items` is the only way to choose ids; a deleted item is not
+  revived, write a new one).
+- Deleting an id that is absent or already deleted at the latest version is `not_found`.
+- A schema set on the dataset is checked for every upserted item; a failure is
+  `invalid_input` naming the item's index, and nothing is written.
+- Any error writes nothing and creates no version.
+
+```rust
 #[async_trait]
 pub trait ExperimentStore: Send + Sync {
     /// Inserts or replaces the experiment in its tenant.
@@ -1028,20 +1206,21 @@ pub trait ExperimentStore: Send + Sync {
     /// Newest first; optionally only one dataset's.
     async fn list_experiments(&self, tenant: &TenantId, dataset: Option<&DatasetId>,
         page: &PageRequest) -> Result<Page<Experiment>>;
-    /// Deletes the experiment, its item results and their scores. Idempotent.
+    /// Deletes the experiment and its item results. Idempotent. The route also calls
+    /// `ScoreStore::delete_experiment_scores`, since scores may live in another backend.
     async fn delete_experiment(&self, tenant: &TenantId, id: &ExperimentId) -> Result<()>;
     /// Inserts or replaces the result of `(experiment, item)`. Fails with `not_found`
     /// when the experiment does not exist in the tenant.
     async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<()>;
-    /// Results by item id, without their scores (`ScoreStore` joins them).
+    /// Results by item id, with the `scores` stored on them.
     async fn list_item_results(&self, tenant: &TenantId, experiment: &ExperimentId,
         page: &PageRequest) -> Result<Page<ItemResult>>;
 }
 
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
-    /// Inserts up to 1000 records, atomically. A record whose `tenant_id` is not
-    /// `tenant` is `internal`, nothing written.
+    /// Inserts or replaces (by id) up to 1000 records, atomically. A record whose
+    /// `tenant_id` is not `tenant` is `internal`, nothing written.
     async fn put_scores(&self, tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()>;
     async fn get_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<Option<ScoreRecord>>;
     /// Newest first.
@@ -1051,6 +1230,12 @@ pub trait ScoreStore: Send + Sync {
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()>;
     /// Idempotent.
     async fn delete_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<()>;
+    /// Deletes every record whose target is an item of `experiment`. Idempotent.
+    async fn delete_experiment_scores(&self, tenant: &TenantId, experiment: &ExperimentId)
+        -> Result<()>;
+    /// Deletes records created before `before`, at most `limit` (1 to 1000); returns how
+    /// many. Retention, as RFC 0013's `prune`. Provided: `unsupported`.
+    async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64>;
     /// Provided: `unsupported`.
     async fn score_stats(&self, tenant: &TenantId, query: &ScoreAggregateQuery)
         -> Result<AggregateResult>;
@@ -1060,21 +1245,23 @@ pub trait ScoreStore: Send + Sync {
     async fn get_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<Option<AnnotationQueue>>;
     async fn list_queues(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AnnotationQueue>>;
     async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()>;
-    /// Adds traces; a trace already in the queue is left as it is.
+    /// Adds 1 to 1000 traces as `needs_review`; a trace already in the queue is left as
+    /// it is.
     async fn add_to_queue(&self, tenant: &TenantId, queue: &AnnotationQueueId,
-        entries: &[QueueEntry]) -> Result<()>;
+        traces: &[(TraceId, Option<SpanId>)]) -> Result<()>;
+    /// Sets or clears who should review an entry. `not_found` when it is not queued.
+    async fn assign(&self, tenant: &TenantId, queue: &AnnotationQueueId, trace: &TraceId,
+        to: Option<&PrincipalKey>) -> Result<()>;
     async fn list_queue_entries(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         status: Option<ReviewStatus>, page: &PageRequest) -> Result<Page<QueueEntry>>;
-    /// Writes the scores and marks the entry reviewed, atomically. `not_found` when the
-    /// entry is not in the queue.
+    /// Writes (inserts or replaces by id) the scores and marks the entry reviewed by
+    /// `reviewer`, atomically. `not_found` when the entry is not in the queue.
     async fn submit_review(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         trace: &TraceId, reviewer: &PrincipalKey, scores: &[ScoreRecord]) -> Result<()>;
 }
 ```
 
-`ItemWrite { upsert: Vec<NewItem>, delete: Vec<DatasetItemId>, expected_version:
-Option<DatasetVersion> }`, `ItemFilter { text: Option<String>, source: Option<...> }` and
-`VersionInfo { version, created_at, changed: u64 }` are plain structs in the same module.
+`ItemSourceKind` is `ItemSource` without its fields (request-only, no fallback).
 Cursors are keyset cursors in `krusta_core::page` shared by every backend (rule 34):
 `(item_id)` for items, `(created_at, id)` for experiments and scores.
 
@@ -1105,7 +1292,7 @@ usual error body. Lists take `limit` and `cursor`.
 | `GET, POST /datasets/{id}/items` | list (`version`, `q`), batch write (creates a version) |
 | `GET /datasets/{id}/items/{item}` | read (`version`) |
 | `GET /datasets/{id}/items/{item}/history` | item history |
-| `DELETE /datasets/{id}/items/{item}?purge=true` | purge (delete goes through the batch write) |
+| `POST /datasets/{id}/items/{item}/purge` | purge (delete goes through the batch write) |
 | `POST /datasets/{id}/items/from-trace` | add an item from a trace |
 | `GET /datasets/{id}/snapshot?version=N`, `POST /datasets/{id}/snapshot` | export, import (JSON Lines) |
 | `GET, POST /experiments` | list (`dataset_id`), start one on the server (an agent of the app) |
@@ -1114,16 +1301,75 @@ usual error body. Lists take `limit` and `cursor`.
 | `GET /experiments/{id}/events` | SSE of `ExperimentEvent` |
 | `GET /experiments/{id}/items` | item results with scores |
 | `POST /experiments/compare` | `{ "baseline": id, "experiments": [ids] }` |
-| `GET, POST /scores`, `GET, PUT, DELETE /scores/{id}`, `POST /scores/stats` | scores |
+| `GET /scores`, `GET, PUT, DELETE /scores/{id}`, `POST /scores/stats` | scores (records are created by feedback, reviews, experiments and online scoring, never directly) |
 | `POST /feedback` | one or a batch of `FeedbackRequest` |
 | `GET /traces/{id}/scores` | the scores of a trace (the trace route itself does not change) |
 | `GET /scorers`, `POST /scorers/{name}/backfill` | registered scorers, re-scoring |
 | `GET, POST /annotation-queues`, `GET, DELETE /annotation-queues/{id}` | queues |
-| `GET, POST /annotation-queues/{id}/entries`, `POST /annotation-queues/{id}/entries/{trace}/review` | entries, review |
+| `GET, POST /annotation-queues/{id}/entries`, `PUT /annotation-queues/{id}/entries/{trace}/assignee`, `POST /annotation-queues/{id}/entries/{trace}/review` | entries, assignment, review |
+
+`PUT /scores/{id}` changes only `comment`, `metadata` and, for `Feedback` and
+`Annotation` records, the value; `source`, `target` and `author` never change. Only the
+author may change or delete a `Feedback` or `Annotation` record (below).
+
+#### Starting an experiment on the server
+
+```rust
+/// Body of `POST /v1/experiments`.
+#[non_exhaustive]
+pub struct CreateExperimentRequest {
+    pub name: String,
+    pub dataset_id: DatasetId,
+    /// Default: the dataset's latest version; a dataset with no version is
+    /// `invalid_input`.
+    pub dataset_version: Option<DatasetVersion>,
+    /// `agent` (registered in the app) or `scorer` (registered with `App::scorer`);
+    /// `custom` and `workflow` are `unsupported` on the server.
+    pub target: ExperimentTarget,
+    /// 1 to 20 scorers registered with `App::scorer`; an unknown name is `invalid_input`.
+    pub scorers: Vec<ScorerName>,
+    /// Defaults as in `ExperimentConfig`.
+    pub config: Option<ExperimentConfig>,
+    pub metadata: Map<String, Value>,
+}
+```
 
 Experiments started through the server run in the server process under the run
 execution limits of RFC 0012, one experiment's items counting against its tenant's live
-run limit. `cargo test` experiments (#68) use the runner directly, with no server.
+run limit. The server that starts one claims it with the run lease of RFC 0012 (a claim
+on the experiment id); an experiment found `Running` whose claim lapsed is marked
+`Failed` with the reason "server stopped", by the same recovery worker that restarts
+lapsed runs. `POST /cancel` writes `Cancelled` through the store; the owning server
+checks the stored status between items and cancels its token, so cancel works from any
+replica. `cargo test` experiments (#68) use the runner directly, with no server.
+
+#### Who may do what
+
+The routes are bound to the caller's tenant and then checked by the `Authorizer` of
+RFC 0011, which gains these `Target` variants (additive):
+
+```rust
+pub enum Target {
+    // ...
+    Dataset { dataset_id: DatasetId },
+    Experiment { experiment_id: ExperimentId },
+    /// Scores and feedback about a trace or run; `owner` is the run's owner.
+    Scores { run_id: Option<RunId>, owner: Option<Principal> },
+    AnnotationQueue { queue_id: AnnotationQueueId },
+}
+```
+
+Until Phase 6 ships roles, the default `OwnerOnly` authorizer decides:
+
+- Datasets, experiments, annotation queues, score lists, analytics and backfill are
+  team tools, not end-user data: only a service account (an API key) or the local
+  developer (`krusta dev`) may use them. An end user's token gets the
+  same answer as for an unknown route id.
+- `POST /feedback`: any principal, on a run it owns (`Run.owner`), or a service account
+  on any run of the tenant (an app backend sending feedback for its users).
+- `PUT` and `DELETE /scores/{id}` on a `Feedback` or `Annotation` record: its author, or
+  a service account. Machine records: service accounts only.
+- `GET /traces/{id}/scores`: whoever may read the trace.
 
 ## Impact on other RFCs and order of work
 
@@ -1133,8 +1379,8 @@ run limit. `cargo test` experiments (#68) use the runner directly, with no serve
 | 0013 | The score, dataset and experiment tables sit in the trace store's database; score analytics reuse `NumericAgg` and `AggregateResult`; optional score counters in `TraceSummary` later | When both land |
 | 0015 | `ObserveEvent::Score(ScoreRecord)` | With the scores PR |
 | 0014 | Input and output attributes on agent and tool spans, needed by "add to dataset" and mocks from a trace | Before those two PRs |
-| 0012 (Proposed) | `RunInput::tool_mocks`; the tool pipeline serves mocks after validation and before the policy chain | In the tool mocks PR |
-| 0011 (Proposed) | Three more stores bound by `Scoped` | In the stores PRs |
+| 0012 (Proposed) | `RunInput::tool_mocks`, `AgentRunner::supports_tool_mocks`, `ErrorCode::MockFailed`; the tool pipeline serves mocks after validation and before the policy chain; the run lease also claims server experiments | In the tool mocks and experiment PRs |
+| 0011 (Proposed) | Three more stores bound by `Scoped`; `Target` variants for datasets, experiments, scores and queues | In the stores and routes PRs |
 
 Order, one concern per PR:
 
@@ -1149,7 +1395,9 @@ Order, one concern per PR:
    the runner, routes, comparison (#67).
 7. Online scoring (#65), then backfill once RFC 0013's trace store exists.
 8. Annotation queues and analytics (#58).
-9. Studio pages (datasets, experiments, scores, queues), with the Studio thread.
+9. Studio pages: datasets (with CSV and JSON import), experiments and comparison, the
+   Scorers tab with live online results per scorer (#65), scores on the trace view, and
+   annotation queues.
 
 ## Alternatives considered
 
@@ -1177,8 +1425,11 @@ Order, one concern per PR:
    and `boon` (smaller). Until one is approved, setting a schema answers `unsupported`.
 2. **Datasets per project.** RFC 0011 projects group work; datasets, experiments and
    queues could carry `project_id`. Left out until a project-scoped route needs it.
-3. **Retention.** Scores of purged traces: delete with the trace, or keep as aggregates?
-   Follows the retention rules of RFC 0013.
+3. **Retention.** Scores follow RFC 0013's `RetentionPolicy` through `prune_scores`
+   (like `prune`, it spans tenants, run by the server's background task). Experiments,
+   item results and datasets are kept until deleted: they are deliberate work, not
+   telemetry. Open: should deleting a trace by retention also delete its scores at once,
+   rather than at their own age?
 4. **Item size.** Large inputs (files, images) should be stored by reference in the
    `BlobStore` like RFC 0012's content by reference; the cap on one item's JSON is open
    (proposed: 1 MiB, `invalid_input` above).
