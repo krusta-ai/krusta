@@ -238,7 +238,7 @@
           "type": "object"
         },
         {
-          "description": "A number greater than the value. Spans whose attribute is not a number never match.",
+          "description": "A number greater than the value. Spans whose attribute is not a number never match.\nThe value must be finite (JSON cannot carry anything else); stores answer\n`invalid_input` for NaN or an infinity built in Rust.",
           "properties": {
             "type": {
               "const": "gt",
@@ -575,10 +575,12 @@
           "type": "array"
         },
         "kinds": {
-          "description": "Any of these kinds; empty means any kind. Names the server does not know are\nrefused (`custom` is a known name).",
+          "description": "Any of up to 16 kinds; empty means any kind. Names the server does not know are\nrefused (`custom` is a known name).",
           "items": {
             "$ref": "#/$defs/SpanKind"
           },
+          "maxItems": 16,
+          "minItems": 0,
           "type": "array"
         },
         "min_duration_nano": {
@@ -802,7 +804,8 @@
     "bucket_ms": {
       "description": "Bucket width in milliseconds (1 second to 31 days). Absent: one bucket.",
       "format": "uint64",
-      "minimum": 0,
+      "maximum": 2678400000,
+      "minimum": 1000,
       "type": [
         "integer",
         "null"
@@ -818,12 +821,15 @@
       "items": {
         "$ref": "#/$defs/Dimension"
       },
+      "maxItems": 3,
+      "minItems": 0,
       "type": "array"
     },
     "limit": {
       "description": "Groups returned at most, by the first measure descending (1 to 1000, default 100).",
       "format": "uint32",
-      "minimum": 0,
+      "maximum": 1000,
+      "minimum": 1,
       "type": [
         "integer",
         "null"
@@ -834,6 +840,8 @@
       "items": {
         "$ref": "#/$defs/Measure"
       },
+      "maxItems": 10,
+      "minItems": 1,
       "type": "array"
     },
     "time": {

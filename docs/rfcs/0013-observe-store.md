@@ -155,11 +155,11 @@ pub enum StatusFilter { Unset, Ok, Error }
 pub struct SpanFilter {
     #[serde(default)]
     pub time: TimeRange,
-    /// Any of these kinds; empty means any kind. A kind name the server does not know is
-    /// rejected with `invalid_input` while the filter is built; `custom` itself is
-    /// accepted. Because `SpanKind` reads unknown names as `Custom`, the wire form of the
-    /// filter holds the kind names as strings (`Vec<String>` in its JSON Schema) and
-    /// `TryFrom` maps them with `SpanKind::as_str`, rejecting any other name.
+    /// Any of up to 16 kinds; empty means any kind. A kind name the server does not
+    /// know is rejected with `invalid_input` while the filter is read; `custom` itself is
+    /// accepted. `SpanKind` reads unknown names as `Custom`, so the field is read with a
+    /// `deserialize_with` function that reads each name through serde and refuses one
+    /// that comes back as a different kind; the JSON Schema lists the known kinds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<SpanKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,7 +519,8 @@ Two tables, created by a new migration in each backend, `tenant_id` first in eve
 
 `write_spans` upserts the spans and recomputes the summary of each touched trace in the
 same transaction. Times are stored as signed 64-bit integers (Postgres has no unsigned);
-a span time above `i64::MAX` nanoseconds (year 2262) answers `invalid_input`.
+a span time above `i64::MAX` nanoseconds (year 2262) answers `invalid_input`, and
+`TimeRange` and `DurationNanos` refuse values above it, so queries agree on every backend.
 
 A `has_span` filter is an `EXISTS` subquery on `krusta_spans` for the same tenant and
 trace.

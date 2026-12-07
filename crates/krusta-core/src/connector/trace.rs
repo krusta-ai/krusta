@@ -62,8 +62,9 @@ pub const MAX_TRACE_SPANS: usize = 10_000;
 /// - Attribute comparisons are type-strict, numbers compare as `f64`.
 /// - `aggregate` answers `unsupported` unless the store implements it.
 /// - `prune` deletes whole traces of any tenant whose root started before `before`, at
-///   most `limit` per call, and returns how many it deleted. It is for the retention task,
-///   never for a route.
+///   most `limit` per call, and returns how many it deleted. `limit` 0 is `invalid_input`.
+///   It is for the retention task, never for a route.
+/// - A numeric comparison in a filter with a value that is not finite is `invalid_input`.
 #[async_trait]
 pub trait TraceStore: Send + Sync {
     /// Writes a batch of spans of one tenant.

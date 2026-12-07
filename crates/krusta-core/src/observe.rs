@@ -22,6 +22,11 @@ use crate::error::{Error, Result};
 use crate::id::{AgentId, RunId, ThreadId, ToolName};
 use crate::trace::{SpanKind, TraceId, UnixNanos};
 
+/// Largest time or duration in a filter, in nanoseconds: SQL backends store them as
+/// signed 64-bit integers (year 2262).
+pub const MAX_NANOS: u64 = i64::MAX as u64;
+/// Most kinds in [`SpanFilter::kinds`].
+pub const MAX_KINDS: usize = 16;
 /// Longest [`AttributeKey`] and [`FilterText`], in bytes.
 pub const MAX_FILTER_TEXT_LEN: usize = 256;
 /// Most attribute conditions in one [`SpanFilter`].
@@ -212,7 +217,15 @@ impl From<DurationNanos> for String {
 impl TryFrom<String> for DurationNanos {
     type Error = Error;
     fn try_from(value: String) -> Result<Self> {
-        UnixNanos::try_from(value).map(|nanos| Self(nanos.0))
+        let parsed = (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse::<u64>().ok())
+            .flatten()
+            .filter(|nanos| *nanos <= MAX_NANOS);
+        parsed.map(Self).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "a duration is a decimal string of nanoseconds up to {MAX_NANOS}, got {value:?}"
+            ))
+        })
     }
 }
 
@@ -270,12 +283,18 @@ struct TimeRangeWire {
 }
 
 impl TimeRange {
-    /// A range; `start` must be before `end` when both are set.
+    /// A range; `start` must be before `end` when both are set, and neither may be above
+    /// [`MAX_NANOS`].
     ///
     /// # Errors
     ///
-    /// `invalid_input` when `start >= end`.
+    /// `invalid_input` when `start >= end` or an end is above [`MAX_NANOS`].
     pub fn new(start: Option<UnixNanos>, end: Option<UnixNanos>) -> Result<Self> {
+        if let Some(t) = [start, end].into_iter().flatten().find(|t| t.0 > MAX_NANOS) {
+            return Err(Error::invalid_input(format!(
+                "a time in a filter is at most {MAX_NANOS} nanoseconds, got {t}"
+            )));
+        }
         if let (Some(start), Some(end)) = (start, end)
             && start >= end
         {
@@ -510,6 +529,8 @@ pub enum FilterOp {
         values: BoundedVec<ScalarValue, 1, MAX_IN_VALUES>,
     },
     /// A number greater than the value. Spans whose attribute is not a number never match.
+    /// The value must be finite (JSON cannot carry anything else); stores answer
+    /// `invalid_input` for NaN or an infinity built in Rust.
     Gt {
         /// The value.
         value: f64,
@@ -576,14 +597,14 @@ pub struct SpanFilter {
     /// Start time of the span.
     #[serde(default, skip_serializing_if = "TimeRange::is_all")]
     pub time: TimeRange,
-    /// Any of these kinds; empty means any kind. Names the server does not know are
+    /// Any of up to 16 kinds; empty means any kind. Names the server does not know are
     /// refused (`custom` is a known name).
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "known_kinds"
     )]
-    #[schemars(with = "Vec<SpanKind>")]
+    #[schemars(with = "BoundedVec<SpanKind, 0, MAX_KINDS>")]
     pub kinds: Vec<SpanKind>,
     /// Status of the span.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -624,6 +645,13 @@ pub struct SpanFilter {
 /// [`SpanKind::Custom`].
 fn known_kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SpanKind>, D::Error> {
     let names = Vec::<String>::deserialize(deserializer)?;
+    if names.len() > MAX_KINDS {
+        return Err(serde::de::Error::custom(format!(
+            "a filter names at most {MAX_KINDS} span kinds"
+        )));
+    }
+    // Read through serde so kinds added to `SpanKind` are known here without a list to
+    // keep in sync; a name that came back as another kind (the `custom` fallback) is unknown.
     names
         .iter()
         .map(|name| {
@@ -830,15 +858,17 @@ struct AggregateQueryWire {
     #[serde(default)]
     filter: SpanFilter,
     /// 0 to 3 dimensions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    group_by: Vec<Dimension>,
+    #[serde(default, skip_serializing_if = "BoundedVec::is_empty")]
+    group_by: BoundedVec<Dimension, 0, MAX_DIMENSIONS>,
     /// 1 to 10 measures.
-    measures: Vec<Measure>,
+    measures: BoundedVec<Measure, 1, MAX_MEASURES>,
     /// Bucket width in milliseconds (1 second to 31 days). Absent: one bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1000, max = 2_678_400_000_u64))]
     bucket_ms: Option<u64>,
     /// Groups returned at most, by the first measure descending (1 to 1000, default 100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 1000))]
     limit: Option<u32>,
 }
 
@@ -1004,8 +1034,8 @@ impl TryFrom<AggregateQueryWire> for AggregateQuery {
         Self::check(Self {
             time: wire.time,
             filter: wire.filter,
-            group_by: wire.group_by,
-            measures: wire.measures,
+            group_by: wire.group_by.into_vec(),
+            measures: wire.measures.into_vec(),
             bucket_ms: wire.bucket_ms,
             limit: wire.limit.unwrap_or(DEFAULT_AGGREGATE_LIMIT),
         })
@@ -1017,8 +1047,8 @@ impl From<AggregateQuery> for AggregateQueryWire {
         Self {
             time: query.time,
             filter: query.filter,
-            group_by: query.group_by,
-            measures: query.measures,
+            group_by: BoundedVec(query.group_by),
+            measures: BoundedVec(query.measures),
             bucket_ms: query.bucket_ms,
             limit: Some(query.limit),
         }
@@ -1118,6 +1148,8 @@ mod tests {
         assert!(serde_json::from_value::<SpanFilter>(json!({"attributes": too_many})).is_err());
         assert!(serde_json::from_value::<SpanFilter>(json!({"name": ""})).is_err());
         assert!(serde_json::from_value::<SpanFilter>(json!({"kinds": ["custom"]})).is_ok());
+        let kinds = vec!["model"; MAX_KINDS + 1];
+        assert!(serde_json::from_value::<SpanFilter>(json!({"kinds": kinds})).is_err());
     }
 
     #[test]
@@ -1148,6 +1180,17 @@ mod tests {
         let mut bad = ok;
         bad["measures"] = json!([{"type": "duration", "agg": {"type": "percentile", "p": 100}}]);
         assert!(serde_json::from_value::<AggregateQuery>(bad).is_err());
+    }
+
+    #[test]
+    fn times_above_i64_are_refused() {
+        assert!(TimeRange::new(Some(UnixNanos(MAX_NANOS + 1)), None).is_err());
+        assert!(TimeRange::new(None, Some(UnixNanos(MAX_NANOS))).is_ok());
+        assert!(serde_json::from_value::<DurationNanos>(json!(MAX_NANOS.to_string())).is_ok());
+        assert!(
+            serde_json::from_value::<DurationNanos>(json!((MAX_NANOS + 1).to_string())).is_err()
+        );
+        assert!(serde_json::from_value::<DurationNanos>(json!("+1")).is_err());
     }
 
     #[test]
