@@ -22,10 +22,12 @@
 //! | [`SandboxProvider`], [`Sandbox`] | isolated code execution |
 //! | [`ModelProvider`], [`EmbeddingModel`] | language and embedding models |
 //! | [`TraceExporter`] | sending finished spans |
+//! | [`AuditSink`] | the append-only audit log |
 //!
 //! `Arc<T>` and `Box<T>` implement each trait whenever `T` does, so `Arc<dyn Store>` is a
 //! `Store`.
 
+mod audit;
 mod blob;
 mod cache;
 mod forward;
@@ -37,6 +39,7 @@ mod tenant;
 mod trace;
 mod vector;
 
+pub use audit::AuditSink;
 pub use blob::{Blob, BlobMeta, BlobStore};
 pub use cache::{Cache, CacheExt};
 pub use model::{
@@ -50,5 +53,5 @@ pub use store::{
     ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
 };
 pub use tenant::{TenantCache, TenantQueue, tenant_key};
-pub use trace::{SampledExporter, TraceExporter};
+pub use trace::{MAX_TRACE_SPANS, MAX_WRITE_SPANS, SampledExporter, TraceExporter, TraceStore};
 pub use vector::{DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore};

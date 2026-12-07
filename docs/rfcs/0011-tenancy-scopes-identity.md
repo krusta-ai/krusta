@@ -491,7 +491,8 @@ pub enum Target {
     Unknown,
 }
 
-/// `Unknown` is treated as `Deny` (fail closed).
+/// `Unknown` is treated as `Deny` (fail closed). Defined in `krusta_core::audit` with the
+/// audit types (Phase 4); the `Authorizer` reuses it.
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
@@ -529,8 +530,38 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
 - **Idempotency.** Idempotency keys for creating runs are unique per tenant.
 - **Audit.** An append-only `AuditEvent { tenant_id, principal, action, target, decision,
   at }` records approvals, promotions, project moves, policy changes and denied accesses.
-  It is written through `AuditSink { async fn record(&self, event: &AuditEvent) -> Result<()> }`,
-  whose contract is append-only (no update, no delete). Phase 4 adds both.
+  It is written through `AuditSink`, whose contract is append-only (no update, no delete):
+
+  ```rust
+  #[async_trait]
+  pub trait AuditSink: Send + Sync {
+      async fn record(&self, event: &AuditEvent) -> Result<()>;
+      /// Oldest first, only `tenant`'s events; `unsupported` for a write-only sink.
+      async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>>;
+  }
+  ```
+
+  `action` is an open enum with the names of `Action` (Authorization, above) plus `reject` and
+  `change_policy`, so a denied access records the action that was tried (`delete` with
+  `deny`), and an approver's answer is `approve` or `reject` with `allow`; `target` is a
+  tagged union (`tenant`, `project`, `thread`, `run`, `tool_call`, `resource`, `source`);
+  `decision` is the `AccessDecision` above (`allow` or `deny`), defined with the audit
+  types and reused by the `Authorizer`. Each reads an unknown value as
+  `unknown`, and a sink refuses to record an event with an `unknown` value
+  (`invalid_input`). `at` is the producer's clock; a sink lists in record order. Phase 4
+  adds both, in `krusta_core::audit` and `krusta_core::connector`.
+  `krusta-server` records through the sink given to `ServerBuilder::audit`: each answer to
+  a pending tool call (`approve` or `reject` with `allow`), before the agent resumes, so
+  an answer whose event cannot be recorded does not take effect (an event records the
+  answer given, so a resume that fails afterwards, or is retried, keeps or repeats it); and each access denied
+  to another caller's run (`read`, `resume`, `cancel` with `deny`) or run started in
+  another caller's thread (`run` with `deny`), recorded in a spawned task and only logged
+  on failure, because the caller is answered like for an unknown id either way. Each
+  record waits at most 10 seconds. Without authentication there is no principal and
+  nothing is recorded. Custom routes record their own actions through
+  `ServerState::audit`. Denied reads and deletes of threads and traces, promotions,
+  project moves and policy changes are recorded once their routes do (see Open
+  questions).
 
 ### Tenancy mode (`krusta-server`)
 
@@ -672,6 +703,14 @@ Order of PRs, each small and with a test that fails without it:
   operators can come later.
 
 ## Open questions
+
+- **Audit coverage.** `krusta-server` does not yet record denied reads and deletes of
+  threads, messages and traces (#720), and has no routes for promotions, project moves or policy
+  changes; each records through the same sink when it is added.
+- **Audit details.** An `AuditEvent` names one target. A `move_project` does not yet say
+  which project the target left or joined, a `promote` which scope it reached, and events
+  carry no id, so a retried `record` cannot be told from a second decision. Each can be
+  an optional field (additive in `v1`) once the server records these actions.
 
 - **Leaving `default`.** Should there be an operator command that moves a single-tenant
   deployment's data into a named tenant? It must cover every store (checkpoints, queued

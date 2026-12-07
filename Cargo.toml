@@ -4,7 +4,7 @@ members = ["crates/*", "examples/*", "xtask"]
 default-members = ["crates/*", "examples/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -13,25 +13,25 @@ homepage = "https://krusta.ai"
 authors = ["Krusta contributors"]
 
 [workspace.dependencies]
-krusta-core = { path = "crates/krusta-core", version = "0.0.0", default-features = false }
-krusta-agent = { path = "crates/krusta-agent", version = "0.0.0" }
-krusta-memory = { path = "crates/krusta-memory", version = "0.0.0" }
-krusta-model-rig = { path = "crates/krusta-model-rig", version = "0.0.0" }
-krusta-testkit = { path = "crates/krusta-testkit", version = "0.0.0" }
-krusta-macros = { path = "crates/krusta-macros", version = "0.0.0" }
-krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "0.0.0" }
-krusta-daytona = { path = "crates/krusta-daytona", version = "0.0.0" }
-krusta-postgres = { path = "crates/krusta-postgres", version = "0.0.0" }
-krusta-redis = { path = "crates/krusta-redis", version = "0.0.0" }
-krusta-laravel = { path = "crates/krusta-laravel", version = "0.0.0" }
-krusta-mcp = { path = "crates/krusta-mcp", version = "0.0.0" }
-krusta-otlp = { path = "crates/krusta-otlp", version = "0.0.0" }
-krusta-sandbox = { path = "crates/krusta-sandbox", version = "0.0.0" }
-krusta-sqlite = { path = "crates/krusta-sqlite", version = "0.0.0" }
-krusta-server = { path = "crates/krusta-server", version = "0.0.0" }
-krusta-studio = { path = "crates/krusta-studio", version = "0.0.0" }
-krusta-client = { path = "crates/krusta-client", version = "0.0.0" }
-krusta-tools = { path = "crates/krusta-tools", version = "0.0.0" }
+krusta-core = { path = "crates/krusta-core", version = "=0.1.0-alpha.1", default-features = false }
+krusta-agent = { path = "crates/krusta-agent", version = "=0.1.0-alpha.1" }
+krusta-memory = { path = "crates/krusta-memory", version = "=0.1.0-alpha.1" }
+krusta-model-rig = { path = "crates/krusta-model-rig", version = "=0.1.0-alpha.1" }
+krusta-testkit = { path = "crates/krusta-testkit", version = "=0.1.0-alpha.1" }
+krusta-macros = { path = "crates/krusta-macros", version = "=0.1.0-alpha.1" }
+krusta-cloudflare = { path = "crates/krusta-cloudflare", version = "=0.1.0-alpha.1" }
+krusta-daytona = { path = "crates/krusta-daytona", version = "=0.1.0-alpha.1" }
+krusta-postgres = { path = "crates/krusta-postgres", version = "=0.1.0-alpha.1" }
+krusta-redis = { path = "crates/krusta-redis", version = "=0.1.0-alpha.1" }
+krusta-laravel = { path = "crates/krusta-laravel", version = "=0.1.0-alpha.1" }
+krusta-mcp = { path = "crates/krusta-mcp", version = "=0.1.0-alpha.1" }
+krusta-otlp = { path = "crates/krusta-otlp", version = "=0.1.0-alpha.1" }
+krusta-sandbox = { path = "crates/krusta-sandbox", version = "=0.1.0-alpha.1" }
+krusta-sqlite = { path = "crates/krusta-sqlite", version = "=0.1.0-alpha.1" }
+krusta-server = { path = "crates/krusta-server", version = "=0.1.0-alpha.1" }
+krusta-studio = { path = "crates/krusta-studio", version = "=0.1.0-alpha.1" }
+krusta-client = { path = "crates/krusta-client", version = "=0.1.0-alpha.1" }
+krusta-tools = { path = "crates/krusta-tools", version = "=0.1.0-alpha.1" }
 
 async-trait = "0.1"
 futures-core = "0.3"

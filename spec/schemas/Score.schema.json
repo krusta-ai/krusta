@@ -1,0 +1,110 @@
+{
+  "$defs": {
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScoreValue": {
+      "description": "A score from 0 to 1.",
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "ScorerKind": {
+      "description": "Who produced a score: code (checks, text metrics), an LLM judge, or a person.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Deterministic code.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "A language model acting as a judge.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "A person (feedback, annotation queues).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/Score.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What a scorer says about one run.",
+  "properties": {
+    "details": {
+      "additionalProperties": true,
+      "description": "Scorer-specific data (raw judge value, per-statement verdicts, probabilities).",
+      "type": "object"
+    },
+    "direction": {
+      "$ref": "#/$defs/ScoreDirection",
+      "description": "Which way is better."
+    },
+    "kind": {
+      "$ref": "#/$defs/ScorerKind",
+      "description": "Who produced it."
+    },
+    "label": {
+      "description": "The categorical answer behind `value`, such as `positive`, when there is one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "description": "Why, in a sentence or two.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scorer": {
+      "$ref": "#/$defs/ScorerName",
+      "description": "The scorer that produced it."
+    },
+    "value": {
+      "$ref": "#/$defs/ScoreValue",
+      "description": "The score, from 0 to 1."
+    }
+  },
+  "required": [
+    "scorer",
+    "value",
+    "direction",
+    "kind"
+  ],
+  "title": "Score",
+  "type": "object"
+}

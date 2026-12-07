@@ -1,0 +1,174 @@
+{
+  "$defs": {
+    "NotScorable": {
+      "description": "Why a run was not scored.",
+      "properties": {
+        "reason": {
+          "description": "What the run lacks, such as `no expected answer`.",
+          "type": "string"
+        },
+        "scorer": {
+          "$ref": "#/$defs/ScorerName",
+          "description": "The scorer."
+        }
+      },
+      "required": [
+        "scorer",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "Score": {
+      "description": "What a scorer says about one run.",
+      "properties": {
+        "details": {
+          "additionalProperties": true,
+          "description": "Scorer-specific data (raw judge value, per-statement verdicts, probabilities).",
+          "type": "object"
+        },
+        "direction": {
+          "$ref": "#/$defs/ScoreDirection",
+          "description": "Which way is better."
+        },
+        "kind": {
+          "$ref": "#/$defs/ScorerKind",
+          "description": "Who produced it."
+        },
+        "label": {
+          "description": "The categorical answer behind `value`, such as `positive`, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why, in a sentence or two.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scorer": {
+          "$ref": "#/$defs/ScorerName",
+          "description": "The scorer that produced it."
+        },
+        "value": {
+          "$ref": "#/$defs/ScoreValue",
+          "description": "The score, from 0 to 1."
+        }
+      },
+      "required": [
+        "scorer",
+        "value",
+        "direction",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScoreValue": {
+      "description": "A score from 0 to 1.",
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "ScorerKind": {
+      "description": "Who produced a score: code (checks, text metrics), an LLM judge, or a person.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Deterministic code.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "A language model acting as a judge.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "A person (feedback, annotation queues).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ScoreResult.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The outcome of one scorer on one run, tagged by `type`: `scored` or `not_scorable`.\n\nA scorer that fails returns `Err` instead: `not_scorable` is only for runs the scorer\nhas nothing to say about, and is left out of averages, gates and thresholds.\n\n```\nuse krusta_core::id::ScorerName;\nuse krusta_core::score::ScoreResult;\n\nlet result = ScoreResult::not_scorable(ScorerName::from_static(\"faithfulness\"), \"no context\");\nlet json = serde_json::to_value(&result)?;\nassert_eq!(json[\"type\"], \"not_scorable\");\nassert_eq!(serde_json::from_value::<ScoreResult>(json)?, result);\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Score",
+      "description": "The run was graded.",
+      "properties": {
+        "type": {
+          "const": "scored",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/NotScorable",
+      "description": "The run lacks what the scorer needs.",
+      "properties": {
+        "type": {
+          "const": "not_scorable",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A result type added by a newer version. Its content was lost when this version\nparsed it: reports skip it like `not_scorable`, and stores never persist it.",
+      "properties": {
+        "type": {
+          "const": "unknown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ScoreResult"
+}
