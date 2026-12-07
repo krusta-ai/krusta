@@ -103,6 +103,9 @@ async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
             schema::create_queued_runs_table(&connection).await.unwrap();
             schema::add_tenants(&connection).await.unwrap();
             schema::create_run_claims_tables(&connection).await.unwrap();
+            schema::add_checkpoint_journal_fields(&connection)
+                .await
+                .unwrap();
         }
         Tables::BeforeTenants => {
             schema::create_tables(&connection).await.unwrap();
@@ -398,6 +401,8 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                     seq,
                     state: serde_json::json!({ "seq": seq }),
                     created_at: Timestamp::now(),
+                    journal_seq: None,
+                    state_version: 0,
                 };
                 let local = TenantId::local();
                 let (a, b) = tokio::join!(
@@ -773,6 +778,7 @@ fn the_package_ships_its_migrations_in_order() {
             "2026_12_06_000100_create_krusta_queued_runs_table",
             "2026_12_07_000000_add_tenant_to_krusta_tables",
             "2026_12_07_000100_create_krusta_run_claims_tables",
+            "2026_12_07_000200_add_journal_fields_to_krusta_checkpoints",
         ]
     );
 }

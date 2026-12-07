@@ -275,6 +275,8 @@ async fn racing_checkpoint_writers_get_one_conflict() {
         seq,
         state: json!({ "seq": seq }),
         created_at: Timestamp::now(),
+        journal_seq: None,
+        state_version: 0,
     };
     store
         .put_checkpoint(&TenantId::local(), &checkpoint(0))
@@ -661,6 +663,8 @@ fn runs_before_tenants(conn: &rusqlite::Connection) {
             seq: 0,
             state: json!({}),
             created_at: Timestamp(1),
+            journal_seq: None,
+            state_version: 0,
         };
         conn.execute(
             "INSERT INTO krusta_checkpoints (run_id, seq, body) VALUES (?1, 0, ?2)",

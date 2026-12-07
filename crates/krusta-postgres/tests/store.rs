@@ -345,6 +345,8 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                 seq,
                 state: serde_json::json!({ "seq": seq }),
                 created_at: Timestamp::now(),
+                journal_seq: None,
+                state_version: 0,
             };
             let local = TenantId::local();
             let (a, b) = tokio::join!(

@@ -292,6 +292,16 @@ pub struct Checkpoint {
     pub state: Value,
     /// Creation time.
     pub created_at: Timestamp,
+    /// The highest journal `seq` such that every step at or below it is finished and
+    /// included in `state` (RFC 0012). `None` before the first effect finishes. With
+    /// parallel calls that finish out of order, it stays below the first one still running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_seq: Option<u64>,
+    /// Version of the shape of `state`, owned by the engine. An engine that reads a newer
+    /// version than it knows fails with `backend`; an older one is migrated by the engine.
+    /// Checkpoints of earlier releases read as 0.
+    #[serde(default)]
+    pub state_version: u32,
 }
 
 /// What a server keeps to start a stored `pending` run later, for example from a queue
@@ -852,6 +862,8 @@ mod claim_tests {
             seq: 0,
             state: Value::Null,
             created_at: Timestamp(0),
+            journal_seq: None,
+            state_version: 0,
         };
         let codes = [
             store

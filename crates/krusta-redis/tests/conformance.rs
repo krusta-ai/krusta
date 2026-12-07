@@ -289,6 +289,8 @@ async fn concurrent_put_checkpoint_has_one_winner() {
                 seq,
                 state: serde_json::json!({ "writer": writer }),
                 created_at: Timestamp::now(),
+                journal_seq: None,
+                state_version: 0,
             };
             tokio::spawn(async move { store.put_checkpoint(&TenantId::local(), &checkpoint).await })
         });

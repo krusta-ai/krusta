@@ -604,14 +604,14 @@ impl RunStore for LaravelStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let seq = checkpoint_seq(checkpoint)?;
+        let numbers = checkpoint_numbers(checkpoint)?;
         let dialect = self.dialect();
         // In a transaction only to retry it: on MySQL two writers racing on the same `seq`
         // can deadlock on the primary key, and the retry then sees the winner's row.
         let result = self
             .connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
-                insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, seq)
+                insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, numbers)
                     .await
                     .map(Ok)
             })
@@ -628,7 +628,7 @@ impl RunStore for LaravelStore {
         let (tenant, run_id) = (tenant.as_str(), run.as_str());
         let row = db::query!(
             conn,
-            "SELECT seq, state, created_at FROM krusta_checkpoints \
+            "SELECT seq, state, created_at, journal_seq, state_version FROM krusta_checkpoints \
              WHERE tenant_id = {tenant} AND run_id = {run_id} \
              ORDER BY seq DESC LIMIT 1"
         )
@@ -637,16 +637,17 @@ impl RunStore for LaravelStore {
         .await
         .map_err(backend)?;
         row.map(|row| {
-            let seq: i64 = get(&row, 0)?;
             let Json(state): Json<serde_json::Value> = get(&row, 1)?;
+            let journal_seq: Option<i64> = get(&row, 3)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: u64::try_from(seq).map_err(|err| {
-                    Error::new(ErrorCode::Backend, "stored checkpoint seq is invalid")
-                        .with_source(err)
-                })?,
+                seq: stored_number(get(&row, 0)?, "seq")?,
                 state,
                 created_at: Timestamp(get(&row, 2)?),
+                journal_seq: journal_seq
+                    .map(|seq| stored_number(seq, "journal_seq"))
+                    .transpose()?,
+                state_version: stored_number(get(&row, 4)?, "state_version")?,
             })
         })
         .transpose()
@@ -814,8 +815,13 @@ async fn insert_checkpoint(
     dialect: Dialect,
     tenant: &str,
     checkpoint: &Checkpoint,
-    seq: i64,
+    numbers: CheckpointNumbers,
 ) -> laravel::Result<u64> {
+    let CheckpointNumbers {
+        seq,
+        journal_seq,
+        state_version,
+    } = numbers;
     let run_id = checkpoint.run_id.as_str();
     let state = Value::json(&checkpoint.state);
     let created_at = checkpoint.created_at.as_millis();
@@ -823,8 +829,9 @@ async fn insert_checkpoint(
         Dialect::Postgres | Dialect::Sqlite => db::query!(
             tx,
             "INSERT INTO krusta_checkpoints \
-             (tenant_id, run_id, seq, state, created_at) \
-             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} \
+             (tenant_id, run_id, seq, state, created_at, journal_seq, state_version) \
+             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at}, {journal_seq}, \
+                    {state_version} \
              WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
                             FROM krusta_checkpoints \
                             WHERE tenant_id = {tenant} AND run_id = {run_id})"
@@ -832,8 +839,9 @@ async fn insert_checkpoint(
         Dialect::MySql => db::query!(
             tx,
             "INSERT INTO krusta_checkpoints \
-             (tenant_id, run_id, seq, state, created_at) \
-             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} FROM DUAL \
+             (tenant_id, run_id, seq, state, created_at, journal_seq, state_version) \
+             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at}, {journal_seq}, \
+                    {state_version} FROM DUAL \
              WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
                             FROM krusta_checkpoints \
                             WHERE tenant_id = {tenant} AND run_id = {run_id})"
@@ -844,11 +852,43 @@ async fn insert_checkpoint(
     Ok(result.rows_affected())
 }
 
-/// The `seq` of `checkpoint` as a `BIGINT` column.
-fn checkpoint_seq(checkpoint: &Checkpoint) -> Result<i64> {
-    i64::try_from(checkpoint.seq).map_err(|err| {
-        Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
-            .with_source(err)
+/// The number columns of a checkpoint, as `BIGINT`s.
+#[derive(Debug, Clone, Copy)]
+struct CheckpointNumbers {
+    seq: i64,
+    journal_seq: Option<i64>,
+    state_version: i64,
+}
+
+/// The number columns of `checkpoint`; `invalid_input` for one a `BIGINT` cannot hold.
+fn checkpoint_numbers(checkpoint: &Checkpoint) -> Result<CheckpointNumbers> {
+    let to_i64 = |value: u64, what: &str| {
+        i64::try_from(value).map_err(|err| {
+            Error::invalid_input(format!("checkpoint {what} {value} is too large")).with_source(err)
+        })
+    };
+    Ok(CheckpointNumbers {
+        seq: to_i64(checkpoint.seq, "seq")?,
+        journal_seq: checkpoint
+            .journal_seq
+            .map(|seq| to_i64(seq, "journal_seq"))
+            .transpose()?,
+        state_version: i64::from(checkpoint.state_version),
+    })
+}
+
+/// A checkpoint number column read back from storage, which must fit `T`; `backend`
+/// otherwise.
+fn stored_number<T: TryFrom<i64>>(value: i64, what: &str) -> Result<T>
+where
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    T::try_from(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("stored checkpoint {what} {value} is out of range"),
+        )
+        .with_source(err)
     })
 }
 
