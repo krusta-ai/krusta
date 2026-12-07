@@ -31,6 +31,7 @@ pub mod blob;
 pub mod cache;
 pub mod embedding;
 pub mod model;
+pub mod observe;
 pub mod queue;
 pub mod sandbox;
 pub mod sandbox_tools;

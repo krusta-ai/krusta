@@ -5,6 +5,7 @@
 //! without parsing messages.
 
 use std::fmt;
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,10 @@ pub struct Error {
     message: String,
     #[source]
     source: Option<BoxError>,
+    /// Set by [`Error::never_retry`]: retrying cannot help, whatever the code says.
+    final_attempt: bool,
+    /// Set by [`Error::with_retry_after`].
+    retry_after: Option<Duration>,
 }
 
 impl Error {
@@ -150,6 +155,8 @@ impl Error {
             code,
             message: message.into(),
             source: None,
+            final_attempt: false,
+            retry_after: None,
         }
     }
 
@@ -326,9 +333,52 @@ impl Error {
         &self.message
     }
 
-    /// Whether retrying later can succeed.
+    /// Whether retrying later can succeed: `false` after [`Error::never_retry`], else
+    /// what the code says ([`ErrorCode::is_retryable`]).
+    ///
+    /// ```
+    /// use krusta_core::Error;
+    ///
+    /// let err = Error::backend(std::io::Error::other("collector answered 503"));
+    /// assert!(err.is_retryable());
+    /// let err = Error::backend(std::io::Error::other("collector answered 400")).never_retry();
+    /// assert!(!err.is_retryable());
+    /// ```
     pub const fn is_retryable(&self) -> bool {
-        self.code.is_retryable()
+        !self.final_attempt && self.code.is_retryable()
+    }
+
+    /// Marks the error as final: [`Error::is_retryable`] answers `false` whatever the code
+    /// says. For an answer the code alone misjudges, such as an OTLP collector refusing a
+    /// request with 400: a `backend` error, but sending it again is refused again.
+    ///
+    /// The mark is not sent on the wire: [`ErrorBody`] keeps only the code and message.
+    #[must_use]
+    pub const fn never_retry(mut self) -> Self {
+        self.final_attempt = true;
+        self
+    }
+
+    /// Records how long the other side asked to wait before a retry (an HTTP
+    /// `Retry-After`). Retry loops wait this long instead of their own backoff.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use krusta_core::Error;
+    ///
+    /// let err = Error::rate_limited("slow down").with_retry_after(Duration::from_secs(2));
+    /// assert_eq!(err.retry_after(), Some(Duration::from_secs(2)));
+    /// assert_eq!(Error::rate_limited("slow down").retry_after(), None);
+    /// ```
+    #[must_use]
+    pub const fn with_retry_after(mut self, after: Duration) -> Self {
+        self.retry_after = Some(after);
+        self
+    }
+
+    /// How long the other side asked to wait before a retry, if it said.
+    pub const fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
     }
 
     /// The wire representation, as sent by the HTTP API.

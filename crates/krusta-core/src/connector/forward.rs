@@ -12,20 +12,21 @@ use futures_core::stream::BoxStream;
 
 use super::{
     AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel,
-    ExecOutput, ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
-    ModelResponse, NewJob, Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider,
-    SandboxSpec, Thread, ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord,
-    VectorStore,
+    EventExporter, ExecOutput, ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider,
+    ModelRequest, ModelResponse, NewJob, ObserveSink, Queue, QueuedRun, Resource, RunStore,
+    Sandbox, SandboxProvider, SandboxSpec, Signal, Thread, ThreadStore, TraceExporter, VectorMatch,
+    VectorQuery, VectorRecord, VectorStore,
 };
 use crate::audit::AuditEvent;
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
 use crate::error::Result;
 use crate::id::{JobId, LeaseName, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
 use crate::message::{BlobKey, Message};
+use crate::observe::ObserveEvent;
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
-use crate::trace::SpanRecord;
+use crate::trace::{SpanRecord, TraceId};
 
 macro_rules! forward {
     ($($wrapper:ident),*) => {$(
@@ -322,6 +323,40 @@ macro_rules! forward {
             }
             async fn shutdown(&self) -> Result<()> {
                 (**self).shutdown().await
+            }
+        }
+
+        #[async_trait]
+        impl<T: EventExporter + ?Sized> EventExporter for $wrapper<T> {
+            fn accepts(&self, signal: Signal) -> bool {
+                (**self).accepts(signal)
+            }
+            async fn export(&self, events: &[ObserveEvent]) -> Result<()> {
+                (**self).export(events).await
+            }
+            async fn flush(&self) -> Result<()> {
+                (**self).flush().await
+            }
+            async fn shutdown(&self) -> Result<()> {
+                (**self).shutdown().await
+            }
+        }
+
+        #[async_trait]
+        impl<T: ObserveSink + ?Sized> ObserveSink for $wrapper<T> {
+            fn emit(&self, event: ObserveEvent) {
+                (**self).emit(event);
+            }
+            async fn flush(&self, timeout: Duration) -> Result<()> {
+                (**self).flush(timeout).await
+            }
+            async fn flush_trace(
+                &self,
+                tenant: &TenantId,
+                trace_id: &TraceId,
+                timeout: Duration,
+            ) -> Result<()> {
+                (**self).flush_trace(tenant, trace_id, timeout).await
             }
         }
 
