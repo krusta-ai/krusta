@@ -29,6 +29,35 @@ reviewers who want a checklist. If anything here disagrees with an RFC in [`docs
 4. **Security problems are not issues.** Report them privately, as described in
    [`SECURITY.md`](SECURITY.md).
 
+## Your first contribution
+
+New here? This is the shortest path from a fresh clone to a merged pull request. Each step
+links to the section with the details.
+
+1. **Pick an issue.** Start with
+   [`good first issue`](https://github.com/krusta-ai/krusta/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22%20no%3Aassignee):
+   small, well described and unassigned. When you know your way around, try
+   [`help wanted`](https://github.com/krusta-ai/krusta/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22%20no%3Aassignee).
+   Comment on the issue to claim it.
+2. **Set up** the toolchain ([Set up](#set-up)) and fork the repository.
+3. **Create a branch** named after the issue, for example `fix/231-sqlite-busy-timeout`
+   ([Branches](#branches)).
+4. **Make the change** with a test that fails without it, following the
+   [style guide](docs/contributing/rust-style.md).
+5. **Run the quality gate**: `cargo xtask quality --json` must print `"ok": true`.
+6. **Open a pull request** with a title like `krusta-core: reject empty tool names`, fill in
+   the template and write `Fixes #N` ([Pull requests](#pull-requests)).
+7. **Answer the review.** Push new commits for each round; a maintainer squash-merges when
+   CI is green and the review is approved ([Review](#review)).
+
+## Questions
+
+Questions about using or building Krusta go to
+[GitHub Discussions](https://github.com/krusta-ai/krusta/discussions), not to issues. Issues
+are for bugs, features, improvements, documentation and design proposals, each with its own
+form. If a discussion turns out to describe a bug or a missing feature, a maintainer converts
+it into an issue.
+
 ## Set up
 
 You need the Rust toolchain from [`rust-toolchain.toml`](rust-toolchain.toml) (stable, with
@@ -135,6 +164,25 @@ can pick it up. Write titles as `<crate or area>: <imperative summary>` and, for
 use the sections **Problem** (what is wrong and why it matters), **Location** (file and line,
 when known) and **Suggested fix**. Maintainers triage new issues within a few days: they set
 `type:*`, `priority:*`, the area and, for roadmap work, the `phase:N` label and milestone.
+
+Pick the form that fits: **Bug report**, **Feature request**, **Code improvement**,
+**Documentation** or **Design proposal (RFC)**. Blank issues are turned off so every issue
+starts with the sections a maintainer needs.
+
+## Labels
+
+You rarely set labels yourself: the issue forms add the first ones and maintainers finish
+triage. What each group means, in short (the full list is in
+[`docs/contributing/labels.md`](docs/contributing/labels.md)):
+
+- `type:*` (exactly one): what kind of change. It also gives the branch prefix: `type:feature`
+  is `feat/`, `type:bug` is `fix/`, `type:docs` and `type:rfc` are `docs/`.
+- `priority:p0` to `priority:p3` (required on issues, optional on pull requests): how
+  urgent; `p2` is the default.
+- `crate:*` or `area:*`: where the change lives.
+- `good first issue` and `help wanted`: open to new contributors.
+- `status:*`: `needs-triage`, `needs-info` (waiting on the author) or `blocked`.
+- `semver:breaking` (pull requests): breaks the public API or the wire format.
 
 ## Code of conduct
 

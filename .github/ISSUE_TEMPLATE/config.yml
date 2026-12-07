@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Ask a question
+    url: https://github.com/krusta-ai/krusta/discussions
+    about: Questions about using or building Krusta. Issues are for bugs, features and docs.
   - name: Report a security vulnerability
     url: https://github.com/krusta-ai/krusta/security/advisories/new
     about: Please report security problems privately, not in a public issue.
