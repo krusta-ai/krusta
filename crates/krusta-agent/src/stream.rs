@@ -170,6 +170,7 @@ async fn drive(state: Result<RunState>, sink: Sink, suspended: Arc<SuspendedRuns
         }
     };
     sink.emit(RunEvent::RunStarted).await;
+    state.announce_trace(&sink).await;
     let result = state.run_steps(&sink).await;
     conclude(state, result, &sink, &suspended).await;
 }

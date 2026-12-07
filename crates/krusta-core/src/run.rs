@@ -14,6 +14,7 @@ use crate::error::{Error, ErrorBody, Result};
 use crate::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use crate::principal::Principal;
 use crate::time::Timestamp;
+use crate::trace::{SpanId, TraceId};
 
 /// Lifecycle of a run.
 ///
@@ -326,6 +327,16 @@ pub struct Run {
     /// counted in [`usage`](Self::usage); absent before the first step finishes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_through_seq: Option<u64>,
+    /// The trace of the run's latest segment, when it is traced (RFC 0017). A run resumed
+    /// after approval opens a new trace for the resumed segment (RFC 0004), so this moves
+    /// to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
+    /// The root `invoke_agent` span of that segment: the span feedback and online scores
+    /// of the run are attached to (RFC 0017). Set together with
+    /// [`trace_id`](Self::trace_id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_span_id: Option<SpanId>,
     /// Set exactly when `status` is `failed`; a run with `error` and any other status (or
     /// `failed` without `error`) is invalid and rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +391,12 @@ pub struct RunRecord {
     /// ([`Run::usage_through_seq`]).
     #[serde(default)]
     pub usage_through_seq: Option<u64>,
+    /// The trace of the run's latest segment ([`Run::trace_id`]).
+    #[serde(default)]
+    pub trace_id: Option<TraceId>,
+    /// The root span of that segment ([`Run::root_span_id`]).
+    #[serde(default)]
+    pub root_span_id: Option<SpanId>,
     /// Why the run failed ([`Run::error`]). Must be set exactly when `status` is `failed`,
     /// or the conversion to [`Run`] fails.
     #[serde(default)]
@@ -427,6 +444,8 @@ impl TryFrom<RunRecord> for Run {
             usage: r.usage,
             agent_version: r.agent_version,
             usage_through_seq: r.usage_through_seq,
+            trace_id: r.trace_id,
+            root_span_id: r.root_span_id,
             error: r.error,
             pause: r.pause,
             created_at: r.created_at,
@@ -450,6 +469,8 @@ impl Run {
             usage: Usage::default(),
             agent_version: None,
             usage_through_seq: None,
+            trace_id: None,
+            root_span_id: None,
             error: None,
             pause: None,
             created_at: now,

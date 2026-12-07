@@ -633,6 +633,7 @@ impl Agent {
             let (state, job) = prepared?;
             let sink = Sink::Structured(StructuredSink::new(tx, !job.has_structuring_model()));
             sink.emit(RunEvent::RunStarted).await;
+            state.announce_trace(&sink).await;
             run_structured(state, job, &sink).await
         })
     }

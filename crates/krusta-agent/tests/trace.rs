@@ -216,6 +216,15 @@ async fn stream_exports_before_run_finished_and_runner_and_generate_as_trace() {
         batches[0][0].trace_id, batches[1][0].trace_id,
         "one trace per run"
     );
+    // The runner announces the trace right after `RunStarted`, so a server can store it.
+    assert_eq!(events[0], RunEvent::RunStarted);
+    assert_eq!(
+        events[1],
+        RunEvent::TraceStarted {
+            trace_id: root(&batches[1]).trace_id.clone(),
+            root_span_id: root(&batches[1]).span_id.clone(),
+        }
+    );
 }
 
 #[tokio::test]
@@ -311,6 +320,10 @@ async fn dropping_the_stream_exports_open_spans_as_cancelled() {
 
     let mut stream = agent.stream("Hi", GenerateOptions::default());
     assert_eq!(stream.next().await, Some(RunEvent::RunStarted));
+    assert!(matches!(
+        stream.next().await,
+        Some(RunEvent::TraceStarted { .. })
+    ));
     assert!(matches!(
         stream.next().await,
         Some(RunEvent::TextDelta { .. })
@@ -580,6 +593,69 @@ async fn a_resumed_run_returns_the_trace_id_of_its_new_segment() {
     );
     assert_eq!(resumed.trace_id.as_ref(), Some(&root(&batches[1]).trace_id));
     assert_ne!(suspended.trace_id, resumed.trace_id);
+    // The run record names the latest segment's trace and root span (RFC 0017).
+    assert_eq!(suspended.run.trace_id, suspended.trace_id);
+    assert_eq!(
+        suspended.run.root_span_id.as_ref(),
+        Some(&root(&batches[0]).span_id)
+    );
+    assert_eq!(resumed.run.trace_id, resumed.trace_id);
+    assert_eq!(
+        resumed.run.root_span_id.as_ref(),
+        Some(&root(&batches[1]).span_id)
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_stream_announces_its_new_trace_first() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([calls(&[("c1", "refund", json!({}))]), text("Refunded.")]);
+    let agent = traced(model, &recorder)
+        .tool_arc(Echo::new("refund"))
+        .require_approval("refund")
+        .build()
+        .unwrap();
+
+    let suspended = agent
+        .generate("Refund A1", GenerateOptions::default())
+        .await
+        .unwrap();
+    let events: Vec<RunEvent> = agent
+        .resume_stream(&suspended.run.id, ToolApprovalResponse::approve_all())
+        .unwrap()
+        .collect()
+        .await;
+
+    let batches = recorder.batches();
+    assert_eq!(
+        events[0],
+        RunEvent::TraceStarted {
+            trace_id: root(&batches[1]).trace_id.clone(),
+            root_span_id: root(&batches[1]).span_id.clone(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn without_an_exporter_no_trace_is_announced() {
+    let agent = Agent::builder("support")
+        .model_arc(ScriptedModel::new([text("Hello"), text("Hello")]))
+        .build()
+        .unwrap();
+    let events: Vec<RunEvent> = agent
+        .stream("Hi", GenerateOptions::default())
+        .collect()
+        .await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RunEvent::TraceStarted { .. }))
+    );
+    let output = agent
+        .generate("Hi", GenerateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((output.run.trace_id, output.run.root_span_id), (None, None));
 }
 
 #[tokio::test]

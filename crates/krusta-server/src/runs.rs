@@ -245,6 +245,33 @@ impl EntryState {
         }
     }
 
+    /// Records an event that does not end the segment: sums `Usage`, keeps `Message`s,
+    /// copies the trace of `TraceStarted` to the run (RFC 0017), then appends it.
+    fn record(&mut self, event: RunEvent, max: usize) {
+        match &event {
+            RunEvent::Usage { usage } => {
+                self.usage_source = UsageSource::Events;
+                self.run.usage += *usage;
+            }
+            RunEvent::Message { message } => {
+                self.messages.push_back(message.clone());
+                while self.messages.len() > max {
+                    self.messages.pop_front();
+                }
+            }
+            RunEvent::TraceStarted {
+                trace_id,
+                root_span_id,
+            } => {
+                // Feedback and online scores of the run attach to this span.
+                self.run.trace_id = Some(trace_id.clone());
+                self.run.root_span_id = Some(root_span_id.clone());
+            }
+            _ => {}
+        }
+        self.append(event, max);
+    }
+
     /// Moves the run to the outcome's status, appends the matching event and closes the
     /// segment. A requested cancel turns a suspend (or a failure to resume) into a cancel.
     fn close(&mut self, outcome: Outcome, max: usize) {
@@ -1724,19 +1751,7 @@ impl RunManager {
                         ),
                     };
                 }
-                RunEvent::Usage { usage } => entry.update(|state| {
-                    state.usage_source = UsageSource::Events;
-                    state.run.usage += usage;
-                    state.append(RunEvent::Usage { usage }, max);
-                }),
-                RunEvent::Message { message } => entry.update(|state| {
-                    state.messages.push_back(message.clone());
-                    while state.messages.len() > max {
-                        state.messages.pop_front();
-                    }
-                    state.append(RunEvent::Message { message }, max);
-                }),
-                other => entry.update(|state| state.append(other, max)),
+                other => entry.update(|state| state.record(other, max)),
             }
         };
         drop(stream);

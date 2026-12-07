@@ -85,7 +85,8 @@ export type RunEvent =
   | { type: "run_finished"; status: RunStatus; usage: Usage; error?: ErrorBody | null }
   | { type: "step_started"; step_seq: number; kind: "model_call" | "tool_call" | "wait" | "unknown" }
   | { type: "step_retracted"; step_seq: number }
-  | { type: "agent_version_changed"; from: string; to: string };
+  | { type: "agent_version_changed"; from: string; to: string }
+  | { type: "trace_started"; trace_id: string; root_span_id: string };
 
 /** An event with its position in the run's stream (fields flattened on the wire). */
 export type EventEnvelope = RunEvent & { run_id: string; seq: number };
