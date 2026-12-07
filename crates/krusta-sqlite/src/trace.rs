@@ -628,18 +628,27 @@ impl TraceStore for SqliteStore {
         if limit == 0 {
             return Err(Error::invalid_input("a prune limit must be at least 1"));
         }
-        // Stored starts are at most `i64::MAX`: a larger `before` prunes every trace.
+        // Stored starts are at most `i64::MAX`: a larger `before` prunes every trace. The
+        // two queries differ in text, not in a `?1 IS NULL` test, so the common one keeps
+        // its index range scan.
         let before: Option<i64> = i64::try_from(before.0).ok();
+        let limit = i64::from(limit);
         self.write(move |tx| {
             let old: Vec<(String, String)> = {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "SELECT tenant_id, trace_id FROM krusta_traces
-                         WHERE ?1 IS NULL OR start_ns < ?1
+                let (sql, params) = match before {
+                    Some(before) => (
+                        "SELECT tenant_id, trace_id FROM krusta_traces WHERE start_ns < ?1
                          ORDER BY start_ns, tenant_id, trace_id LIMIT ?2",
-                    )
-                    .map_err(Error::backend)?;
-                stmt.query_map(params![before, i64::from(limit)], |row| {
+                        vec![before, limit],
+                    ),
+                    None => (
+                        "SELECT tenant_id, trace_id FROM krusta_traces
+                         ORDER BY start_ns, tenant_id, trace_id LIMIT ?1",
+                        vec![limit],
+                    ),
+                };
+                let mut stmt = tx.prepare_cached(sql).map_err(Error::backend)?;
+                stmt.query_map(params_from_iter(params), |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
                 .map_err(Error::backend)?
@@ -677,6 +686,10 @@ mod tests {
     use crate::SqliteStore;
 
     fn span(trace: u128, start: u64) -> SpanRecord {
+        span_until(trace, start, start + 1)
+    }
+
+    fn span_until(trace: u128, start: u64, end: u64) -> SpanRecord {
         SpanRecord {
             trace_id: TraceId::from_u128(trace),
             span_id: SpanId::from_u64(1),
@@ -684,7 +697,7 @@ mod tests {
             name: "root".to_owned(),
             kind: SpanKind::Agent,
             start_time_unix_nano: UnixNanos(start),
-            end_time_unix_nano: UnixNanos(start + 1),
+            end_time_unix_nano: UnixNanos(end),
             status: SpanStatus::Unset,
             attributes: Map::new(),
         }
@@ -725,7 +738,7 @@ mod tests {
         let last = u64::try_from(i64::MAX).unwrap();
         store.write_spans(&tenant, &[span(1, 10)]).await.unwrap();
         store
-            .write_spans(&tenant, &[span(2, last - 1)])
+            .write_spans(&tenant, &[span_until(2, last, last)])
             .await
             .unwrap();
         let filter = SpanFilter {
@@ -737,6 +750,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.items, []);
-        assert_eq!(store.prune(UnixNanos(u64::MAX), 10).await.unwrap(), 2);
+        // A root at exactly `i64::MAX` is not before `i64::MAX`, but is before anything
+        // larger.
+        assert_eq!(store.prune(UnixNanos(last), 10).await.unwrap(), 1);
+        assert_eq!(store.prune(UnixNanos(u64::MAX), 10).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn prune_breaks_start_ties_by_tenant_then_trace() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = TenantId::try_from("a").unwrap();
+        let b = TenantId::try_from("b").unwrap();
+        store.write_spans(&b, &[span(2, 10)]).await.unwrap();
+        store.write_spans(&a, &[span(3, 10)]).await.unwrap();
+        store.write_spans(&a, &[span(2, 10)]).await.unwrap();
+        let left = |tenant: TenantId| {
+            let store = store.clone();
+            async move {
+                store
+                    .query_traces(&tenant, &TraceFilter::default(), &PageRequest::first(10))
+                    .await
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .map(|t| t.trace_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(store.prune(UnixNanos(11), 1).await.unwrap(), 1);
+        assert_eq!(left(a.clone()).await, [TraceId::from_u128(3)]);
+        assert_eq!(store.prune(UnixNanos(11), 1).await.unwrap(), 1);
+        assert_eq!(left(a).await, []);
+        assert_eq!(left(b).await, [TraceId::from_u128(2)]);
     }
 }

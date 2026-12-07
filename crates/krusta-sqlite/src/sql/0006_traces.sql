@@ -48,4 +48,4 @@ CREATE TABLE krusta_traces (
 
 CREATE INDEX krusta_traces_start ON krusta_traces (tenant_id, start_ns DESC, trace_id);
 -- `prune` crosses tenants.
-CREATE INDEX krusta_traces_prune ON krusta_traces (start_ns);
+CREATE INDEX krusta_traces_prune ON krusta_traces (start_ns, tenant_id, trace_id);

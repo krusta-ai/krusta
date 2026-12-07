@@ -537,7 +537,7 @@ Two tables, created by a new migration in each backend, `tenant_id` first in eve
   `json_extract` plus `json_type` in SQLite, as in "Shared types".
 - `krusta_traces(tenant_id, trace_id, root_span_id, start_ns, summary, truncated)`,
   primary key `(tenant_id, trace_id)`, indexes on `(tenant_id, start_ns DESC, trace_id)`
-  and on `(start_ns)` for `prune`, which crosses tenants. `summary` is the
+  and on `(start_ns, tenant_id, trace_id)` for `prune`, which crosses tenants. `summary` is the
   `TraceSummary` as JSON, computed with `krusta_core::observe::summarize` over the
   trace's spans in `seq` order, so every backend applies the same summary rules;
   `start_ns` is the root's start (the sort and cursor key). `truncated` is set once a new
