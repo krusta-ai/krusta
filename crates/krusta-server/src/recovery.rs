@@ -479,7 +479,9 @@ pub(crate) async fn experiment_round(
         // An ended experiment leaves the list (its fresh claim is live), so the next read
         // starts on new ones; a full page where nothing could be ended would come back
         // the same, so the round stops. A full page of experiments that always fail to
-        // end would hold back the rest: unlikely, and logged each round.
+        // end would hold back the rest (unlikely, and logged each round); a full page of
+        // ones found finished or deleted stops the round a page early, and the next round
+        // goes on.
         if !full_page || ended_here == 0 {
             return Ok(ended);
         }
@@ -511,29 +513,23 @@ async fn end_lapsed(
         // `Held` by a live server, `Finished`, or an outcome a newer core added.
         Ok(_) => return Ok(false),
     }
-    // A cancel requested between the read and the move changes the status to end with:
-    // read again and retry once.
-    for _ in 0..2 {
-        let Some(experiment) = store.get_experiment(tenant, id).await? else {
-            return Ok(false);
-        };
-        if experiment.status.is_terminal() {
-            return Ok(false);
-        }
-        let (to, error) = if experiment.cancel_requested {
-            (ExperimentStatus::Cancelled, None)
-        } else {
-            let error = ExperimentError::new(ErrorCode::Timeout, SERVER_STOPPED);
-            (ExperimentStatus::Failed, Some(error))
-        };
-        if store
-            .transition_experiment(tenant, id, experiment.status, to, error.as_ref())
-            .await?
-        {
-            return Ok(true);
-        }
+    let Some(experiment) = store.get_experiment(tenant, id).await? else {
+        return Ok(false);
+    };
+    if experiment.status.is_terminal() {
+        return Ok(false);
     }
-    Ok(false)
+    // A cancel requested after this read only sets the flag, so the experiment still
+    // ends `failed`: still ended, under another terminal status (an open question).
+    let (to, error) = if experiment.cancel_requested {
+        (ExperimentStatus::Cancelled, None)
+    } else {
+        let error = ExperimentError::new(ErrorCode::Timeout, SERVER_STOPPED);
+        (ExperimentStatus::Failed, Some(error))
+    };
+    store
+        .transition_experiment(tenant, id, experiment.status, to, error.as_ref())
+        .await
 }
 
 #[cfg(test)]

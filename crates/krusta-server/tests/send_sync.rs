@@ -31,6 +31,7 @@ fn assert_send<T: Send>(_: &T) {}
 #[expect(dead_code, reason = "compile-time check only")]
 fn server_futures_are_send(server: Server) {
     assert_send(&server.recover_lapsed_runs());
+    assert_send(&server.recover_lapsed_experiments());
     assert_send(&server.serve("127.0.0.1:0"));
 }
 
