@@ -1097,15 +1097,14 @@ send a log to the default tenant. `krusta-core` gets no task-local. A log inside
 `ActiveSpan` (which is not async and opens no `tracing` span) correlates to its tool
 call. A test covers a nested span that was never recorded.
 
-- **Trust.** The layer reads these fields only on spans whose target starts with
-  `krusta` (the crates' own module paths); it ignores the same field names on any other
-  span, so an application span whose field value comes from user input cannot move logs
+- **Trust.** The layer reads these fields only on the three spans above: target starting
+  with `krusta_agent` (the crate's module path) and one of the three names. It ignores
+  the same field names on any other span (the #492 spans of other crates included), so an application span whose field value comes from user input cannot move logs
   to another tenant. Code that sets a `krusta*` target on purpose is the application
   choosing its own logs' tenant, which the layer's configuration already allows.
 - **Filters.** These spans exist only where the subscriber enables them (`info`). A filter that disables Krusta's
   targets loses log correlation, and under `RunsOnly::Yes` drops logs inside runs. The
-  rustdoc of `KrustaLogLayer` and `Server::log_layer()` says to enable `krusta=info` (or
-  the per-crate targets), and a test shows a log inside a run carrying its trace and span
+  rustdoc of `KrustaLogLayer` and `Server::log_layer()` says to enable `krusta_agent=info`, and a test shows a log inside a run carrying its trace and span
   ids under such a filter, run with a scoped subscriber. Warning automatically about a
   filtered-out bridge is an open question: a layer cannot reliably ask the filter from
   inside its callbacks under a scoped dispatcher.
