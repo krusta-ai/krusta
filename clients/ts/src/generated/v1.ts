@@ -252,7 +252,7 @@ export interface paths {
         put?: never;
         /**
          * Query traces
-         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. Only traces whose runs the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging.
+         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. Only traces whose runs the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. Answers 501 unsupported when the server keeps no trace store.
          */
         post: operations["queryTraces"];
         delete?: never;
@@ -450,7 +450,7 @@ export interface paths {
         put?: never;
         /**
          * Query spans
-         * @description Spans that match `filter`, across traces, newest first by start time. Looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise).
+         * @description Spans that match `filter`, across traces, newest first by start time. Looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). Answers 501 unsupported when the server keeps no trace store.
          */
         post: operations["querySpans"];
         delete?: never;
