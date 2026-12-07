@@ -233,6 +233,7 @@ pub struct TraceSummary {
     /// `krusta.run.id` that is not a valid run id. A partial list never grants access.
     /// Absent on the wire means `true`.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
+    #[schemars(extend("default" = true))]
     pub run_ids_complete: bool,
     /// Thread of the root span (`gen_ai.conversation.id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
