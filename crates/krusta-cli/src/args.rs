@@ -1,6 +1,6 @@
 //! Command-line arguments.
 //!
-//! Parsed by hand: three commands and a few flags do not justify a parser dependency
+//! Parsed by hand: four commands and a few flags do not justify a parser dependency
 //! (RFC 0005). Every flag takes its value as the next argument or after `=`.
 
 use std::net::SocketAddr;
@@ -39,7 +39,8 @@ Commands:
            Krusta servers given with --server (repeatable; the first is the
            default, the others are offered in Settings). Each server must allow
            this Studio's origin in its CORS settings. Without --server, Studio
-           calls its own origin. --base-path serves it under a path behind a
+           calls /v1 on its own origin (behind a proxy that routes the API to a
+           server). --base-path serves it under a path behind a
            proxy, --api-prefix changes the API path (default /v1), --asset-url
            loads the built files from a CDN copy.
 

@@ -288,7 +288,7 @@ fn health_ok(target: SocketAddr) -> bool {
 
 /// Where to connect to reach an app listening on `addr`: a wildcard address becomes
 /// loopback.
-fn connect_addr(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn connect_addr(addr: SocketAddr) -> SocketAddr {
     let ip = match addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),

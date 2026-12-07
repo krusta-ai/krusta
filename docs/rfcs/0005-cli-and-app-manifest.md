@@ -1,4 +1,4 @@
-# RFC 0005: CLI (`krusta new | dev | build`), project file and app manifest
+# RFC 0005: CLI (`krusta new | dev | build | studio`), project file and app manifest
 
 - Status: Proposed
 - Phase: 1
@@ -7,13 +7,14 @@
 
 A Krusta app is a normal Cargo binary plus a project file, `krusta.json`, that declares its
 agents and points to Markdown files with their instructions. A new crate, `krusta-cli`,
-ships the `krusta` binary with three commands:
+ships the `krusta` binary with four commands:
 
 - `krusta new <name>` writes a project from a template.
 - `krusta dev` builds and runs the app, serves Studio, and reloads on change. Changes to
   `krusta.json` or instructions files restart the already built binary: no recompilation.
 - `krusta build` produces a release bundle: the binary, `krusta.json`, the instructions
   files and `krusta-manifest.json`, whose JSON Schema is part of the `v1` contract.
+- `krusta studio` serves Studio on its own, for one or more remote Krusta servers.
 
 ## Motivation
 
@@ -135,8 +136,9 @@ let agent = Agent::builder(support.id.clone())
 
 ### The `krusta` binary (`krusta-cli`)
 
-No async runtime outside `krusta studio` (see below) and no new dependencies: argument
-parsing is hand-written (four commands, a few flags), file watching polls modification times every 300 ms, and child
+No async runtime outside `krusta studio`, and no dependencies beyond the workspace's
+(`krusta studio` adds `krusta-studio`, `tokio` and `axum`, see below): argument parsing is
+hand-written (four commands, a few flags), file watching polls modification times every 300 ms, and child
 processes use `std::process`. Hashing uses the existing `sha2` workspace dependency.
 
 ```text
@@ -233,9 +235,10 @@ impl StudioBuilder {
   says that a remote server must allow the Studio's origin in its CORS settings
   (`CorsConfig::allow_origin` in `krusta-server`), and lets the user pick another server.
 
-`krusta studio [--addr <host:port>] [--base-path <path>] [--server <url>]... [--api-prefix <path>] [--asset-url <url>]`
+`krusta studio [--server <url>]... [--addr <host:port>] [--base-path <path>] [--api-prefix <path>] [--asset-url <url>] [--open]`
 serves this router on its own (default address `127.0.0.1:4200`, base path `/`) until
-Ctrl-C, and prints its URL and the API URLs. `--open` opens the browser. A bad flag value
+Ctrl-C or `SIGTERM`, and prints its URL and the API URLs. After a stop signal, open
+connections get 5 seconds (a second signal stops at once). `--open` opens the browser. A bad flag value
 is a usage error (exit code 2). It is the one command that needs an async runtime, so the
 CLI depends on `krusta-studio`, `tokio` and `axum` (all already in the workspace) for it.
 
@@ -259,7 +262,7 @@ The target for the instructions restart was under one second. Most of the 0.5 s 
   JSON gives us a JSON Schema for editor completion for free. Can be added later as a
   second accepted format if users ask.
 - **`clap` and `notify`**: better help output and native file events. Not needed for
-  three commands and a dev loop that polls a handful of files; can be added with approval.
+  four commands and a dev loop that polls a handful of files; can be added with approval.
 - **In-process reload** (an HTTP endpoint that re-reads `krusta.json` without restarting):
   keeps in-memory threads across reloads. Deferred: a restart is simple, works for any app,
   and the in-memory store is a dev convenience. Revisit with the server RFC.
