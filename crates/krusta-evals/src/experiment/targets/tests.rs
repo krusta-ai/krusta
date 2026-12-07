@@ -34,6 +34,8 @@ struct Scripted {
     script: Vec<RunEvent>,
     hang: bool,
     mocks: bool,
+    /// Whether `start` refuses the run.
+    refuse: bool,
     /// Whether each start got mocks, and its run id.
     starts: Mutex<Vec<(bool, RunId)>>,
 }
@@ -45,6 +47,7 @@ impl Scripted {
             script,
             hang: false,
             mocks: false,
+            refuse: false,
             starts: Mutex::default(),
         }
     }
@@ -70,6 +73,9 @@ impl AgentRunner for Scripted {
             .lock()
             .unwrap()
             .push((input.tool_mocks.is_some(), input.run_id.clone()));
+        if self.refuse {
+            return Err(Error::invalid_input("no such model"));
+        }
         let events = stream::iter(self.script.clone());
         if self.hang {
             return Ok(events.chain(stream::pending()).boxed());
@@ -260,17 +266,10 @@ async fn a_failed_run_fails_the_item_with_its_error() {
 #[tokio::test]
 async fn a_suspended_run_fails_the_item_as_a_wait() {
     let runs = Arc::new(MemoryStore::new());
-    let suspending = vec![
-        RunEvent::ToolCall {
-            call_id: ToolCallId::try_from("call_1").unwrap(),
-            name: ToolName::from_static("refund"),
-            arguments: json!({}),
-        },
-        RunEvent::Suspended {
-            reason: "approval".to_owned(),
-            payload: Value::Null,
-        },
-    ];
+    let suspending = vec![RunEvent::Suspended {
+        reason: "tool_approval".to_owned(),
+        payload: json!({ "calls": [{ "call_id": "call_1", "name": "refund", "arguments": {} }] }),
+    }];
     let agent = Arc::new(Scripted::new(suspending));
     let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
     let result = run(target, allow_live(), json!("hi")).await;
@@ -279,6 +278,211 @@ async fn a_suspended_run_fails_the_item_as_a_wait() {
     assert!(failure.message.contains("refund"), "{}", failure.message);
     let run_id = agent.starts.lock().unwrap()[0].1.clone();
     assert_eq!(stored(&runs, &run_id).await.status(), RunStatus::Failed);
+
+    // A suspension that names no tool says why it waited.
+    let paused = vec![RunEvent::Suspended {
+        reason: "rate limited".to_owned(),
+        payload: Value::Null,
+    }];
+    let target = Arc::new(AgentTarget::new(Arc::new(Scripted::new(paused)), runs));
+    let failure = run(target, allow_live(), json!("hi"))
+        .await
+        .failure
+        .unwrap();
+    assert_eq!(failure.kind, ItemFailureKind::WaitInExperiment);
+    assert!(
+        failure.message.contains("rate limited"),
+        "{}",
+        failure.message
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_that_called_a_real_tool_is_not_retried() {
+    let runs = Arc::new(MemoryStore::new());
+    let script = vec![
+        RunEvent::ToolCall {
+            call_id: ToolCallId::try_from("call_1").unwrap(),
+            name: krusta_core::id::ToolName::from_static("refund"),
+            arguments: json!({}),
+        },
+        RunEvent::RunFinished {
+            status: RunStatus::Failed,
+            usage: Usage::default(),
+            error: Some(Error::rate_limited("slow down").to_body()),
+        },
+    ];
+    let agent = Arc::new(Scripted::new(script));
+    let target = Arc::new(AgentTarget::new(agent.clone(), runs));
+    let config = ExperimentConfig::builder()
+        .max_retries(3)
+        .unmocked_tool_policy(krusta_core::dataset::UnmockedToolPolicy::Allow)
+        .build()
+        .unwrap();
+    let result = run(target, config, json!("hi")).await;
+    assert_eq!(
+        result.failure.unwrap().kind,
+        ItemFailureKind::Target {
+            code: ErrorCode::RateLimited
+        }
+    );
+    // The refund ran once.
+    assert_eq!(agent.starts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn runs_that_end_badly_are_stored_failed_or_cancelled() {
+    let cases = [
+        // Ends with no terminal event.
+        (
+            vec![RunEvent::RunStarted],
+            ErrorCode::Internal,
+            RunStatus::Failed,
+        ),
+        // The agent cancelled it itself.
+        (
+            vec![RunEvent::RunFinished {
+                status: RunStatus::Cancelled,
+                usage: Usage::default(),
+                error: None,
+            }],
+            ErrorCode::Cancelled,
+            RunStatus::Cancelled,
+        ),
+    ];
+    for (script, code, status) in cases {
+        let runs = Arc::new(MemoryStore::new());
+        let agent = Arc::new(Scripted::new(script));
+        let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
+        let result = run(target, allow_live(), json!("hi")).await;
+        assert_eq!(
+            result.failure.unwrap().kind,
+            ItemFailureKind::Target { code }
+        );
+        let run_id = agent.starts.lock().unwrap()[0].1.clone();
+        assert_eq!(stored(&runs, &run_id).await.status(), status);
+    }
+
+    // `start` refusing the run.
+    let runs = Arc::new(MemoryStore::new());
+    let mut refusing = Scripted::new(Vec::new());
+    refusing.refuse = true;
+    let agent = Arc::new(refusing);
+    let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
+    let result = run(target, allow_live(), json!("hi")).await;
+    assert_eq!(
+        result.failure.unwrap().kind,
+        ItemFailureKind::Target {
+            code: ErrorCode::InvalidInput
+        }
+    );
+    let run_id = agent.starts.lock().unwrap()[0].1.clone();
+    assert_eq!(stored(&runs, &run_id).await.status(), RunStatus::Failed);
+}
+
+#[tokio::test]
+async fn retracted_steps_drop_their_messages_and_usage_falls_back_to_the_total() {
+    let runs = Arc::new(MemoryStore::new());
+    let script = vec![
+        RunEvent::StepStarted {
+            step_seq: 1,
+            kind: krusta_core::event::StepEventKind::ModelCall,
+        },
+        RunEvent::Message {
+            message: Message::assistant("lost"),
+        },
+        RunEvent::StepRetracted { step_seq: 1 },
+        RunEvent::Message {
+            message: Message::assistant("kept"),
+        },
+        RunEvent::RunFinished {
+            status: RunStatus::Completed,
+            usage: usage(9),
+            error: None,
+        },
+    ];
+    let target = Arc::new(AgentTarget::new(Arc::new(Scripted::new(script)), runs));
+    let result = run(target, allow_live(), json!("hi")).await;
+    let answer: Vec<Message> = serde_json::from_value(result.output.unwrap()).unwrap();
+    let texts: Vec<_> = answer.iter().map(Message::text).collect();
+    assert_eq!(texts, ["kept"]);
+    // No `usage` events: the run's total counts.
+    assert_eq!(result.usage.input_tokens, 9);
+}
+
+#[tokio::test]
+async fn scorers_see_the_input_and_every_message_of_the_run() {
+    /// Passes when it sees the one input message and the run's four messages.
+    struct Sees(ScorerInfo);
+
+    #[async_trait]
+    impl Scorer for Sees {
+        fn info(&self) -> &ScorerInfo {
+            &self.0
+        }
+
+        async fn score(&self, input: &ScoreInput) -> Result<ScoreResult> {
+            let seen = input.input().len() == 1 && input.output().count() == 4;
+            Ok(ScoreResult::Scored(
+                self.0.score(ScoreValue::from_bool(seen)),
+            ))
+        }
+    }
+
+    let runs = Arc::new(MemoryStore::new());
+    let target = Arc::new(AgentTarget::new(Arc::new(Scripted::new(answering())), runs));
+    let sees = Arc::new(Sees(ScorerInfo::new(
+        ScorerName::from_static("sees"),
+        ScoreDirection::HigherIsBetter,
+        ScorerKind::Code,
+        "test",
+    )));
+    let runner = ExperimentRunner::builder(target)
+        .name("agent")
+        .dataset(DatasetId::try_from("ds_1").unwrap(), DatasetVersion::FIRST)
+        .scorers(vec![sees])
+        .config(allow_live())
+        .build()
+        .unwrap();
+    let report = runner
+        .run_items(vec![item(json!("hi"))], CancellationToken::new())
+        .await
+        .unwrap();
+    let score = report.items[0].scores[0].score().unwrap().value;
+    assert_eq!(score, ScoreValue::ONE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_experiment_cancels_the_run() {
+    let runs = Arc::new(MemoryStore::new());
+    let mut scripted = Scripted::new(vec![RunEvent::RunStarted]);
+    scripted.hang = true;
+    let agent = Arc::new(scripted);
+    let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
+    let runner = ExperimentRunner::builder(target)
+        .name("agent")
+        .dataset(DatasetId::try_from("ds_1").unwrap(), DatasetVersion::FIRST)
+        .scorers(vec![pass()])
+        .config(allow_live())
+        .build()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { runner.run_items(vec![item(json!("hi"))], cancel).await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancel.cancel();
+    let report = run.await.unwrap().unwrap();
+    assert_eq!(report.items[0].status, ItemStatus::Cancelled);
+    let run_id = agent.starts.lock().unwrap()[0].1.clone();
+    for _ in 0..100 {
+        if stored(&runs, &run_id).await.status() == RunStatus::Cancelled {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run was never stored cancelled");
 }
 
 #[tokio::test(start_paused = true)]
