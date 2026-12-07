@@ -730,9 +730,15 @@ scores; a threshold that turns scores into pass or fail is RFC 0016's `EvalVerdi
 ```rust
 /// What an experiment runs on each item. Implemented by three wrappers (a blanket impl
 /// for closures would conflict with impls for `Arc<_>`):
-/// - `AgentTarget(Arc<dyn AgentRunner>, Arc<dyn RunStore>)`: stores the item's `Run` as
-///   `pending` (with `experiment` set) in the experiment's tenant, then calls `start`;
-///   the output is the run's final assistant messages, `score_input` its turns.
+/// - `AgentTarget(Arc<dyn AgentRunner>, Arc<dyn RunStore>)`: the item's `input` is a
+///   text (one user message) or a list of messages (`invalid_input` for the item
+///   otherwise). Stores the item's `Run` as `pending` (with `experiment` set) in the
+///   experiment's tenant, then calls `start`, and keeps the record up to date (status,
+///   trace, usage; not the events). The output is the run's final assistant messages
+///   (after its last tool results) as a JSON list, `score_input` one turn: the input and
+///   every message the run produced. When the attempt runs out of time or the
+///   experiment is cancelled, a task of its own cancels the run and stores it
+///   `cancelled`.
 /// - `ScorerTarget(Arc<dyn Scorer>)`: calibration. The item's `input` must parse as a
 ///   `ScoreInput` (`invalid_input` for the item otherwise); the output is the scorer's
 ///   `ScoreResult` as JSON. The experiment's scorers then get a `ScoreInput` whose one
