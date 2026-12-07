@@ -5,7 +5,9 @@
 //!
 //! A write may take time to show in `query` on some backends (see the `VectorStore`
 //! contract). [`run_all_eventually`] re-reads after writes until the expected result shows
-//! or its [`Eventually`] runs out of attempts; [`run_all`] reads once.
+//! or its [`Eventually`] runs out of attempts; [`run_all`] reads once. Checks that something
+//! did *not* change (a rejected upsert, the other tenant's records) read once, so on an
+//! eventually consistent backend they cannot rule out a change that shows later.
 
 use std::fmt;
 use std::future::Future;
@@ -27,7 +29,7 @@ use serde_json::{Map, Value, json};
 /// use krusta_testkit::vector::Eventually;
 ///
 /// // Up to 60 reads, 5 seconds apart (the pause comes from the caller's runtime).
-/// let reads = Eventually::retry(60, || async { std::thread::sleep(Duration::ZERO) });
+/// let reads = Eventually::retry(60, || tokio::time::sleep(Duration::from_secs(5)));
 /// assert_eq!(reads.attempts(), 60);
 /// assert_eq!(Eventually::immediate().attempts(), 1);
 /// ```
@@ -284,7 +286,10 @@ pub async fn query_orders_by_similarity(store: impl VectorStore, reads: &Eventua
         .await
         .expect("upsert");
     let q = query([1.0, 0.1, 0.0], 2, None);
-    let matches = settled(reads, &store, &local(), &index, &q, |m| m.len() == 2).await;
+    let matches = settled(reads, &store, &local(), &index, &q, |m| {
+        ids_of(m) == ["x", "xy"]
+    })
+    .await;
     let got: Vec<_> = matches.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(got, ["x", "xy"], "best first, top_k respected");
     assert!(matches[0].score >= matches[1].score, "scores descending");
@@ -441,7 +446,8 @@ pub async fn delete_ignores_missing_ids(store: impl VectorStore, reads: &Eventua
         .await
         .expect("upsert");
     let q = query([1.0, 0.0, 0.0], 10, None);
-    settled(reads, &store, &local(), &index, &q, |m| m.len() == 2).await;
+    let before = settled(reads, &store, &local(), &index, &q, |m| m.len() == 2).await;
+    assert_eq!(ids_of(&before), ["a", "b"], "both records written");
     store
         .delete(&local(), &index, &["a".into(), "missing".into()])
         .await
@@ -534,7 +540,11 @@ pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore, re
 
     let q = query([1.0, 0.0, 0.0], 10, None);
     for (tenant, name) in [(acme(), "acme"), (local(), "default")] {
-        let matches = settled(reads, &store, &tenant, &index, &q, |m| !m.is_empty()).await;
+        let matches = settled(reads, &store, &tenant, &index, &q, |m| {
+            m.iter()
+                .any(|found| found.metadata["tenant"] == json!(name))
+        })
+        .await;
         let tags: Vec<_> = matches
             .iter()
             .map(|m| m.metadata["tenant"].clone())
@@ -546,7 +556,8 @@ pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore, re
         .delete(&local(), &index, &["a".to_owned()])
         .await
         .expect("delete (default)");
-    settled(reads, &store, &local(), &index, &q, Vec::is_empty).await;
+    let ours = settled(reads, &store, &local(), &index, &q, Vec::is_empty).await;
+    assert!(ours.is_empty(), "delete in default kept the record");
     let theirs = query_in(&store, &acme(), &index, &q).await;
     assert_eq!(
         theirs.len(),
@@ -576,7 +587,8 @@ pub async fn single_tenant_stores_fail_closed(store: impl VectorStore, reads: &E
         .await
         .expect("upsert (default)");
     let q = query([1.0, 0.0, 0.0], 10, None);
-    settled(reads, &store, &local(), &index, &q, |m| m.len() == 1).await;
+    let written = settled(reads, &store, &local(), &index, &q, |m| m.len() == 1).await;
+    assert_eq!(written.len(), 1, "upsert (default) never showed");
 
     let err = store
         .query(&acme(), &index, &query([1.0, 0.0, 0.0], 10, None))
@@ -734,6 +746,12 @@ mod tests {
         let reads = Eventually::retry(3, || async {});
         query_orders_by_similarity(broken(Flaw::LaggingReads), &reads).await;
         every_metric_ranks_the_same_vector_first(broken(Flaw::LaggingReads), &reads).await;
+    }
+
+    #[tokio::test]
+    async fn the_whole_suite_passes_with_lagging_reads_when_read_again() {
+        let reads = Eventually::retry(3, || async {});
+        run_all_eventually(|| broken(Flaw::LaggingReads), &reads).await;
     }
 
     #[tokio::test]
