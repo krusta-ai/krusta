@@ -591,3 +591,15 @@ async fn file_trace_store_conforms() {
     let store = SqliteStore::open(&db.path).await.unwrap();
     krusta_testkit::trace_store::run_all(|| store.clone()).await;
 }
+
+#[tokio::test]
+async fn dataset_store_conforms() {
+    krusta_testkit::dataset_store::run_all(|| SqliteStore::in_memory().unwrap()).await;
+}
+
+#[tokio::test]
+async fn file_dataset_store_conforms() {
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.path).await.unwrap();
+    krusta_testkit::dataset_store::run_all(|| store.clone()).await;
+}
