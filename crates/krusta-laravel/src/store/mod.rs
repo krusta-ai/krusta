@@ -141,10 +141,11 @@ const MESSAGE_CHUNK: usize = 500;
 ///
 /// Timeouts and pool sizes are the connection's own (`acquire_timeout` and
 /// `max_connections` in `src/config/database.rs`). A call that runs out of time fails with
-/// [`ErrorCode::Timeout`]: waiting for a pool connection past `acquire_timeout`, a statement
+/// [`ErrorCode::Timeout`]: getting a connection past `acquire_timeout`, a statement
 /// PostgreSQL cancelled (`statement_timeout`), a MySQL or MariaDB lock wait past
-/// `innodb_lock_wait_timeout` (after the retries of a write that retries), and SQLite
-/// still busy after its busy timeout. Every other database error is [`ErrorCode::Backend`].
+/// `innodb_lock_wait_timeout`, and SQLite still busy after its busy timeout (the last two
+/// after the retries of a write that retries). Every other database error is
+/// [`ErrorCode::Backend`].
 /// Cloning is cheap: clones share the connection's pools.
 ///
 /// ```no_run
@@ -268,10 +269,10 @@ fn backend(error: laravel::Error) -> Error {
 
 /// What `error` timed out doing, when it is one of the database's timeouts:
 ///
-/// - no pool connection freed up within the connection's `acquire_timeout`
-///   (`PoolTimedOut`);
+/// - no connection could be taken from the pool or opened within the connection's
+///   `acquire_timeout` (`PoolTimedOut`);
 /// - PostgreSQL cancelled a statement (`query_canceled`, SQLSTATE 57014, raised by
-///   `statement_timeout`);
+///   `statement_timeout`, and also by an explicit cancel, which this cannot tell apart);
 /// - MySQL or MariaDB gave up waiting for a row lock (error 1205,
 ///   `innodb_lock_wait_timeout`);
 /// - SQLite was still locked by another connection after its busy timeout (`SQLITE_BUSY`).
@@ -280,7 +281,7 @@ fn timed_out(error: &laravel::Error) -> Option<&'static str> {
 
     let error = error.downcast_ref::<sqlx::Error>()?;
     if matches!(error, sqlx::Error::PoolTimedOut) {
-        return Some("waiting for a free database connection");
+        return Some("getting a database connection");
     }
     let database = error.as_database_error()?;
     #[cfg(feature = "postgres")]
@@ -300,12 +301,10 @@ fn timed_out(error: &laravel::Error) -> Option<&'static str> {
     #[cfg(feature = "sqlite")]
     if database
         .try_downcast_ref::<sqlx::sqlite::SqliteError>()
-        .is_some()
-        && database
-            .code()
-            .and_then(|code| code.parse::<i32>().ok())
-            // An extended result code keeps its primary code in the low byte.
-            .is_some_and(|code| code & 0xff == SQLITE_BUSY)
+        .and_then(sqlx::error::DatabaseError::code)
+        .and_then(|code| code.parse::<i32>().ok())
+        // An extended result code keeps its primary code in the low byte.
+        .is_some_and(|code| code & 0xff == SQLITE_BUSY)
     {
         return Some("waiting for another connection to release the SQLite database");
     }
