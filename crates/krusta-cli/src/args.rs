@@ -180,8 +180,9 @@ pub(crate) struct BuildArgs {
 /// Options of `krusta traces`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TracesArgs {
-    /// Base URL of the server, without `/v1`.
-    pub(crate) server: String,
+    /// `--server`: base URL of the server, without `/v1`. `None` reads `KRUSTA_URL`, then
+    /// falls back to [`DEFAULT_SERVER`].
+    pub(crate) server: Option<String>,
     /// How to print the answer; `None` picks by whether stdout is a terminal.
     pub(crate) format: Option<Format>,
     /// What to read.
@@ -390,10 +391,7 @@ fn parse_traces(mut args: impl Iterator<Item = String>) -> Result<Command> {
         None
     };
     let mut flags = Flags::split(args)?;
-    let server = flags
-        .value("--server")
-        .or_else(|| std::env::var("KRUSTA_URL").ok())
-        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let server = flags.value("--server");
     let format = match flags.value("--format").as_deref() {
         None => None,
         Some("table") => Some(Format::Table),
@@ -756,7 +754,7 @@ mod tests {
             "traces list --agent echo --status error --run r-1 --thread t1 --start 10 --end 20 \
              --limit 5 --cursor c --server http://example.test --format json",
         );
-        assert_eq!(args.server, "http://example.test");
+        assert_eq!(args.server.as_deref(), Some("http://example.test"));
         assert_eq!(args.format, Some(Format::Json));
         let TracesAction::List { root, page } = args.action else {
             panic!("not list")
@@ -778,6 +776,7 @@ mod tests {
         );
 
         let args = traces("traces list");
+        assert_eq!(args.server, None);
         assert_eq!(args.format, None);
         let TracesAction::List { root, page } = args.action else {
             panic!("not list")

@@ -1,8 +1,8 @@
 //! `krusta studio`: serve Studio on its own, for remote Krusta servers (RFC 0005).
 //!
-//! The one command with an async runtime: it serves `krusta_studio::Studio::router` with
-//! axum until Ctrl-C or `SIGTERM`. The settings were validated while parsing the
-//! arguments.
+//! One of the two commands with an async runtime (with `krusta traces`): it serves
+//! `krusta_studio::Studio::router` with axum until Ctrl-C or `SIGTERM`. The settings
+//! were validated while parsing the arguments.
 
 use std::time::Duration;
 

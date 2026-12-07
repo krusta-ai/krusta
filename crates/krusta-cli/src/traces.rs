@@ -4,30 +4,43 @@
 //! server, local or remote. The answer is printed as a table for a person or as the
 //! server's JSON for scripts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 use std::time::Duration;
 
 use krusta_client::Client;
 use krusta_core::api::{TraceDetail, TraceSummary};
-use krusta_core::observe::{AggregateQuery, AggregateResult, GroupValue};
+use krusta_core::observe::{
+    AggregateQuery, AggregateResult, Dimension, GroupValue, Measure, NumericAgg,
+};
 use krusta_core::page::Page;
 use krusta_core::trace::{SpanId, SpanRecord, SpanStatus, UnixNanos};
 use krusta_core::{Error, Result};
 use serde::Serialize;
 
-use crate::args::{Format, TracesAction, TracesArgs};
+use crate::args::{DEFAULT_SERVER, Format, TracesAction, TracesArgs};
 use crate::io_error;
 
 /// Environment variable holding the bearer token sent to the server.
 const TOKEN_VAR: &str = "KRUSTA_API_KEY";
+/// Environment variable naming the server when `--server` is absent.
+const SERVER_VAR: &str = "KRUSTA_URL";
+
+/// A set, non-empty environment variable.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
 
 /// Runs one `krusta traces` command and prints its answer on stdout.
 pub(crate) fn run(args: &TracesArgs) -> Result<()> {
-    let token = std::env::var(TOKEN_VAR).ok().filter(|t| !t.is_empty());
-    let mut client = Client::new(&args.server)?;
-    if let Some(token) = token {
+    let server = args
+        .server
+        .clone()
+        .or_else(|| env(SERVER_VAR))
+        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let mut client = Client::new(&server)?;
+    if let Some(token) = env(TOKEN_VAR) {
         client = client.with_token(&token)?;
     }
     let format = args.format.unwrap_or_else(|| {
@@ -110,31 +123,25 @@ fn trace_table(page: &Page<TraceSummary>) -> String {
     ];
     let mut out = table(&headers, rows);
     if let Some(cursor) = &page.next_cursor {
-        let _ = writeln!(out, "\nmore: --cursor {cursor}");
+        let _ = writeln!(out, "\nmore: --cursor {}", printable(cursor));
     }
     out
 }
 
-/// The spans of one trace in start order, names indented under their parents.
+/// The spans of one trace, depth first: each span under its parent, siblings by start
+/// time. A span whose parent is not in the trace starts a tree of its own.
 fn span_table(trace: &TraceDetail) -> String {
-    let mut spans: Vec<&SpanRecord> = trace.spans.iter().collect();
-    spans.sort_by_key(|span| span.start_time_unix_nano);
-    let start = spans
-        .first()
-        .map_or(UnixNanos(0), |span| span.start_time_unix_nano);
-    let parents: HashMap<&SpanId, Option<&SpanId>> = spans
+    let start = trace
+        .spans
         .iter()
-        .map(|span| (&span.span_id, span.parent_span_id.as_ref()))
-        .collect();
-    let rows = spans.iter().map(|span| {
+        .map(|span| span.start_time_unix_nano)
+        .min()
+        .unwrap_or(UnixNanos(0));
+    let rows = tree(&trace.spans).into_iter().map(|(depth, span)| {
         vec![
             span.span_id.to_string(),
             span.kind.as_str().to_owned(),
-            format!(
-                "{}{}",
-                "  ".repeat(depth(&parents, &span.span_id)),
-                span.name
-            ),
+            format!("{}{}", "  ".repeat(depth), span.name),
             duration(start, span.start_time_unix_nano),
             duration(span.start_time_unix_nano, span.end_time_unix_nano),
             status(&span.status),
@@ -147,28 +154,51 @@ fn span_table(trace: &TraceDetail) -> String {
     out
 }
 
-/// How many ancestors of `span` are in the trace; a cycle or a missing parent stops it.
-fn depth(parents: &HashMap<&SpanId, Option<&SpanId>>, span: &SpanId) -> usize {
-    let mut depth = 0;
-    let mut current = span;
-    while let Some(Some(parent)) = parents.get(current) {
-        if !parents.contains_key(parent) || depth >= parents.len() {
-            break;
-        }
-        depth += 1;
-        current = parent;
+/// `spans` in depth-first order with their depth. Every span appears once, even in a
+/// cycle of parents (its members are then printed as roots).
+fn tree(spans: &[SpanRecord]) -> Vec<(usize, &SpanRecord)> {
+    let ids: HashSet<&SpanId> = spans.iter().map(|span| &span.span_id).collect();
+    let mut children: HashMap<Option<&SpanId>, Vec<&SpanRecord>> = HashMap::new();
+    for span in spans {
+        let parent = span
+            .parent_span_id
+            .as_ref()
+            .filter(|parent| ids.contains(parent));
+        children.entry(parent).or_default().push(span);
     }
-    depth
+    for list in children.values_mut() {
+        list.sort_by_key(|span| span.start_time_unix_nano);
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    let mut seen: HashSet<&SpanId> = HashSet::new();
+    let mut roots: Vec<&SpanRecord> = children.get(&None).cloned().unwrap_or_default();
+    let mut rest: Vec<&SpanRecord> = spans.iter().collect();
+    rest.sort_by_key(|span| span.start_time_unix_nano);
+    // The spans no root reaches (cycles) become roots after the real ones.
+    roots.extend(rest);
+    for root in roots {
+        let mut stack = vec![(0, root)];
+        while let Some((depth, span)) = stack.pop() {
+            if !seen.insert(&span.span_id) {
+                continue;
+            }
+            out.push((depth, span));
+            if let Some(kids) = children.get(&Some(&span.span_id)) {
+                stack.extend(kids.iter().rev().map(|kid| (depth + 1, *kid)));
+            }
+        }
+    }
+    out
 }
 
 /// One line per group: the group values, the bucket start, then the measures.
 fn aggregate_table(query: &AggregateQuery, result: &AggregateResult) -> String {
-    let mut headers: Vec<String> = query.group_by().iter().map(label).collect();
+    let mut headers: Vec<String> = query.group_by().iter().map(dimension_label).collect();
     let buckets = query.bucket_ms().is_some();
     if buckets {
         headers.push("BUCKET (UTC)".to_owned());
     }
-    headers.extend(query.measures().iter().map(label));
+    headers.extend(query.measures().iter().map(measure_label));
     let rows = result.rows.iter().map(|row| {
         let mut cells: Vec<String> = row
             .group
@@ -199,31 +229,52 @@ fn aggregate_table(query: &AggregateQuery, result: &AggregateResult) -> String {
     out
 }
 
-/// A column name for a dimension or measure: its `type`, then its other fields
-/// (`duration:percentile:95`, `attribute:cost:sum`).
-fn label<T: Serialize>(item: &T) -> String {
-    fn parts(value: &serde_json::Value, out: &mut Vec<String>) {
-        match value {
-            serde_json::Value::Object(map) => {
-                if let Some(kind) = map.get("type") {
-                    parts(kind, out);
-                }
-                for (key, value) in map {
-                    if key != "type" {
-                        parts(value, out);
-                    }
-                }
-            }
-            serde_json::Value::String(text) => out.push(text.clone()),
-            serde_json::Value::Null => {}
-            other => out.push(other.to_string()),
-        }
+/// The column name of a dimension, its attribute key as written.
+fn dimension_label(dimension: &Dimension) -> String {
+    match dimension {
+        Dimension::Agent => "AGENT".to_owned(),
+        Dimension::Model => "MODEL".to_owned(),
+        Dimension::Provider => "PROVIDER".to_owned(),
+        Dimension::Tool => "TOOL".to_owned(),
+        Dimension::Kind => "KIND".to_owned(),
+        Dimension::Status => "STATUS".to_owned(),
+        Dimension::Name => "NAME".to_owned(),
+        Dimension::Attribute { key } => key.as_str().to_owned(),
+        // A dimension added after this CLI was built: its wire name.
+        other => wire_type(other),
     }
-    let mut out = Vec::new();
-    if let Ok(value) = serde_json::to_value(item) {
-        parts(&value, &mut out);
+}
+
+/// The column name of a measure: `COUNT`, `DURATION P95`, `cost SUM`.
+fn measure_label(measure: &Measure) -> String {
+    match measure {
+        Measure::Count => "COUNT".to_owned(),
+        Measure::ErrorCount => "ERRORS".to_owned(),
+        Measure::Duration { agg } => format!("DURATION {}", agg_label(*agg)),
+        Measure::InputTokens { agg } => format!("INPUT TOKENS {}", agg_label(*agg)),
+        Measure::OutputTokens { agg } => format!("OUTPUT TOKENS {}", agg_label(*agg)),
+        Measure::Attribute { key, agg } => format!("{} {}", key.as_str(), agg_label(*agg)),
+        other => wire_type(other),
     }
-    out.join(":").to_uppercase()
+}
+
+fn agg_label(agg: NumericAgg) -> String {
+    match agg {
+        NumericAgg::Sum => "SUM".to_owned(),
+        NumericAgg::Avg => "AVG".to_owned(),
+        NumericAgg::Min => "MIN".to_owned(),
+        NumericAgg::Max => "MAX".to_owned(),
+        NumericAgg::Percentile { p } => format!("P{}", p.get()),
+        other => wire_type(&other),
+    }
+}
+
+/// The `type` tag of a value the CLI does not know, upper-cased.
+fn wire_type<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.get("type")?.as_str().map(str::to_uppercase))
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 fn group_value(value: Option<&GroupValue>) -> String {
@@ -261,10 +312,11 @@ fn duration(start: UnixNanos, end: UnixNanos) -> String {
         reason = "a duration for a person: three significant digits"
     )]
     let value = nanos as f64;
+    // Each unit up to the value that would round to 1000 of it.
     match nanos {
         0..1_000 => format!("{nanos}ns"),
-        1_000..1_000_000 => format!("{:.1}µs", value / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1}ms", value / 1e6),
+        1_000..999_950 => format!("{:.1}µs", value / 1e3),
+        999_950..999_950_000 => format!("{:.1}ms", value / 1e6),
         _ => format!("{:.2}s", value / 1e9),
     }
 }
@@ -298,9 +350,29 @@ const fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
+/// `text` with control characters escaped, so values from the server (span names,
+/// attributes) cannot move the cursor or break a line of the table.
+fn printable(text: &str) -> String {
+    if text.chars().any(char::is_control) {
+        text.chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_debug().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Left-aligned columns two spaces apart; `(none)` without rows.
 fn table(headers: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
-    let rows: Vec<Vec<String>> = rows.collect();
+    let rows: Vec<Vec<String>> = rows
+        .map(|row| row.into_iter().map(|cell| printable(&cell)).collect())
+        .collect();
     if rows.is_empty() {
         return "(none)\n".to_owned();
     }
@@ -354,6 +426,9 @@ mod tests {
         assert_eq!(d(45_600_000), "45.6ms");
         assert_eq!(d(7_890_000_000), "7.89s");
         assert_eq!(duration(UnixNanos(10), UnixNanos(5)), "0ns");
+        assert_eq!(d(999_949), "999.9µs");
+        assert_eq!(d(999_950), "1.0ms");
+        assert_eq!(d(999_950_000), "1.00s");
     }
 
     fn span(id: u64, parent: Option<u64>, start: u64) -> SpanRecord {
@@ -371,44 +446,93 @@ mod tests {
     }
 
     #[test]
-    fn spans_are_indented_under_their_parents() {
+    fn spans_are_printed_depth_first() {
+        // Two children of the root; the first child's own child starts after the second
+        // child, and still prints under the first.
         let trace = TraceDetail {
             trace_id: TraceId::from_u128(1),
             spans: vec![
-                span(3, Some(2), 30),
+                span(4, Some(2), 40),
+                span(3, Some(1), 30),
                 span(1, None, 10),
                 span(2, Some(1), 20),
+                // A parent outside the trace: a root of its own.
+                span(5, Some(9), 50),
             ],
             truncated: false,
         };
+        let names: Vec<String> = tree(&trace.spans)
+            .into_iter()
+            .map(|(depth, span)| format!("{}{}", "-".repeat(depth), span.name))
+            .collect();
+        assert_eq!(names, ["s1", "-s2", "--s4", "-s3", "s5"]);
         let out = span_table(&trace);
-        assert!(out.contains("agent  s1"), "{out}");
-        assert!(out.contains("agent    s2"), "{out}");
-        assert!(out.contains("agent      s3"), "{out}");
+        assert!(out.contains("agent      s4"), "{out}");
+    }
+
+    #[test]
+    fn cycles_of_parents_still_print_every_span() {
+        let spans = vec![span(1, Some(2), 10), span(2, Some(1), 20)];
+        let names: Vec<&str> = tree(&spans)
+            .into_iter()
+            .map(|(_, s)| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["s1", "s2"]);
+    }
+
+    #[test]
+    fn control_characters_are_escaped_in_tables() {
+        let out = table(
+            &["NAME"],
+            std::iter::once(vec!["a\u{1b}[2Jb\nc".to_owned()]),
+        );
+        assert_eq!(out, "NAME\na\\u{1b}[2Jb\\nc\n");
     }
 
     #[test]
     fn aggregations_name_their_columns() {
         let query: AggregateQuery = serde_json::from_value(serde_json::json!({
             "time": {"start_unix_nano": "0", "end_unix_nano": "100"},
-            "measures": [{"type": "count"}, {"type": "duration", "agg": {"type": "percentile", "p": 95}}],
-            "group_by": [{"type": "kind"}],
+            "measures": [
+                {"type": "count"},
+                {"type": "duration", "agg": {"type": "percentile", "p": 95}},
+                {"type": "attribute", "key": "gen_ai.usage.cost", "agg": {"type": "sum"}},
+            ],
+            "group_by": [{"type": "kind"}, {"type": "attribute", "key": "tenant.Plan"}],
         }))
         .unwrap();
         assert_eq!(query.measures()[0], Measure::Count);
-        assert_eq!(query.group_by(), [Dimension::Kind]);
+        assert_eq!(query.group_by()[0], Dimension::Kind);
         let result = AggregateResult {
             rows: vec![AggregateRow {
                 bucket_start_ms: None,
-                group: vec![Some(GroupValue::String("model".into()))],
-                values: vec![Some(3.0), Some(1_234.5)],
+                group: vec![Some(GroupValue::String("model".into())), None],
+                values: vec![Some(3.0), Some(1_234.5), Some(0.125)],
             }],
             truncated: false,
         };
         let out = aggregate_table(&query, &result);
+        let lines: Vec<Vec<&str>> = out
+            .lines()
+            .map(|line| {
+                line.split("  ")
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            })
+            .collect();
         assert_eq!(
-            out,
-            "KIND   COUNT  DURATION:PERCENTILE:95\nmodel  3      1234.5\n"
+            lines,
+            [
+                vec![
+                    "KIND",
+                    "tenant.Plan",
+                    "COUNT",
+                    "DURATION P95",
+                    "gen_ai.usage.cost SUM"
+                ],
+                vec!["model", "-", "3", "1234.5", "0.125"],
+            ]
         );
     }
 
