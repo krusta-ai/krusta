@@ -12,16 +12,19 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
-use krusta_core::connector::{QueuedRun, Store, Thread};
+use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
+use krusta_core::connector::{AuditSink, QueuedRun, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, ToolCallId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::time::Timestamp;
+use krusta_core::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -361,6 +364,8 @@ pub struct RunManager {
     /// Live runs by tenant and id: run ids are unique per tenant only (RFC 0011), so two
     /// tenants' runs of the same id are two entries, and a lookup only sees the caller's.
     runs: Mutex<HashMap<LiveKey, Arc<Entry>>>,
+    /// Where approvals and denied accesses are recorded, when configured.
+    audit: Option<Arc<dyn AuditSink>>,
 }
 
 impl std::fmt::Debug for RunManager {
@@ -372,11 +377,16 @@ impl std::fmt::Debug for RunManager {
 }
 
 impl RunManager {
-    pub(crate) fn new(store: Arc<dyn Store>, config: StreamConfig) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn Store>,
+        config: StreamConfig,
+        audit: Option<Arc<dyn AuditSink>>,
+    ) -> Self {
         Self {
             store,
             config,
             runs: Mutex::new(HashMap::new()),
+            audit,
         }
     }
 
@@ -396,18 +406,69 @@ impl RunManager {
     }
 
     /// The live run `id` of the caller's tenant if `caller` started it. A run of another
-    /// caller is [`Lookup::Hidden`], answered like an unknown run; a run of another tenant
-    /// has a different key and is never found.
-    fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
+    /// caller is [`Lookup::Hidden`], answered like an unknown run, and its `action` is
+    /// audited as denied; a run of another tenant has a different key and is never found.
+    fn entry_for(&self, id: &RunId, caller: &RequestContext, action: AuditAction) -> Lookup {
         let key = (caller.caller.scope.tenant_id.clone(), id.clone());
         let entry = self.runs().get(&key).cloned();
         match entry {
             Some(entry) if caller.caller.owns(&entry.tenant_id, entry.owner.as_ref()) => {
                 Lookup::Live(entry)
             }
-            Some(_) => Lookup::Hidden,
+            Some(_) => {
+                self.audit_denied(caller, action, run_target(id));
+                Lookup::Hidden
+            }
             None => Lookup::NotLive,
         }
+    }
+
+    /// Records that `caller` was denied `action` on `target`, when an audit sink is set and
+    /// the caller has a principal (authentication on).
+    ///
+    /// The event is recorded in a spawned task, so a client that disconnects cannot skip
+    /// it. A failure is only logged: the caller is answered like for an unknown target
+    /// either way, so the audit log never reveals that the target exists.
+    fn audit_denied(&self, caller: &RequestContext, action: AuditAction, target: AuditTarget) {
+        let (Some(sink), Some(principal)) = (&self.audit, &caller.caller.principal) else {
+            return;
+        };
+        let event = AuditEvent::new(
+            caller.caller.scope.tenant_id.clone(),
+            principal.clone(),
+            action,
+            target,
+            AccessDecision::Deny,
+        );
+        let sink = Arc::clone(sink);
+        spawn_in_span(async move {
+            if let Err(err) = sink.record(&event).await {
+                tracing::warn!(code = %err.code(), error = %err, "could not record a denied access");
+            }
+        });
+    }
+
+    /// Records the approver's answer to each pending tool call of a suspended run, before
+    /// the agent resumes: no approval takes effect without its audit event.
+    ///
+    /// Only an approval resume is recorded: `suspension` holds a [`ToolApprovalRequest`]
+    /// and `payload` a [`ToolApprovalResponse`] whose `calls` each name a pending call
+    /// once. Anything else is left to the agent, which rejects it. Without a sink or a
+    /// principal (authentication off) nothing is recorded.
+    async fn audit_approvals(
+        &self,
+        run_id: &RunId,
+        suspension: Option<&Suspension>,
+        payload: &Value,
+        caller: &RequestContext,
+    ) -> Result<()> {
+        let (Some(sink), Some(principal)) = (&self.audit, &caller.caller.principal) else {
+            return Ok(());
+        };
+        for event in approval_events(run_id, suspension, payload, principal, caller) {
+            sink.record(&event).await?;
+        }
+        Ok(())
     }
 
     /// Drops logs of runs that finished longer ago than the retention.
@@ -738,6 +799,10 @@ impl RunManager {
             // The owner check comes first: the `conflict` below is only for the caller's
             // own threads.
             if !caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()) {
+                let target = AuditTarget::Thread {
+                    thread_id: thread_id.clone(),
+                };
+                self.audit_denied(caller, AuditAction::Run, target);
                 return Err(Error::not_found("thread", thread_id));
             }
             if resource_id
@@ -785,16 +850,21 @@ impl RunManager {
         payload: Value,
         context: RequestContext,
     ) -> Result<Run> {
-        let entry = match self.entry_for(run_id, &context) {
+        let entry = match self.entry_for(run_id, &context, AuditAction::Resume) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => {
-                return Err(match self.stored_run(run_id, &context).await? {
-                    Some(_) => Error::conflict(format!(
-                        "run `{run_id}` is not live on this server and cannot be resumed"
-                    )),
-                    None => Error::not_found("run", run_id),
-                });
+                return Err(
+                    match self
+                        .stored_run(run_id, &context, AuditAction::Resume)
+                        .await?
+                    {
+                        Some(_) => Error::conflict(format!(
+                            "run `{run_id}` is not live on this server and cannot be resumed"
+                        )),
+                        None => Error::not_found("run", run_id),
+                    },
+                );
             }
         };
         if entry.origin == Origin::Queued {
@@ -848,16 +918,27 @@ impl RunManager {
         payload: Value,
         context: RequestContext,
     ) -> Result<Run> {
+        // The approver's answers are recorded before the agent acts on them. Without the
+        // record the agent is not called and the run stays suspended (or is cancelled, if
+        // a cancel came meanwhile), so it may be resumed again.
+        let suspension = entry.lock().suspension.clone();
+        let audited = self
+            .audit_approvals(run_id, suspension.as_ref(), &payload, &context)
+            .await;
         // Catch a panic here, not in the caller: the caller may be gone. A cancel requested
         // meanwhile stops waiting for the agent.
         let mut cancel = entry.cancel.subscribe();
-        let result = tokio::select! {
-            biased;
-            () = cancelled(&mut cancel) => Err(Error::cancelled("run cancelled")),
-            result = AssertUnwindSafe(async { agent.resume(run_id, payload, context).await }).catch_unwind() => {
-                result.unwrap_or_else(|_panic| {
-                    Err(Error::internal("the agent panicked while resuming"))
-                })
+        let result = if let Err(err) = audited {
+            Err(err)
+        } else {
+            tokio::select! {
+                biased;
+                () = cancelled(&mut cancel) => Err(Error::cancelled("run cancelled")),
+                result = AssertUnwindSafe(async { agent.resume(run_id, payload, context).await }).catch_unwind() => {
+                    result.unwrap_or_else(|_panic| {
+                        Err(Error::internal("the agent panicked while resuming"))
+                    })
+                }
             }
         };
         let max = self.config.max_events_per_run;
@@ -920,7 +1001,7 @@ impl RunManager {
     }
 
     async fn cancel_detached(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
-        let entry = match self.entry_for(run_id, caller) {
+        let entry = match self.entry_for(run_id, caller, AuditAction::Cancel) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => return self.cancel_stored(run_id, caller).await,
@@ -964,7 +1045,7 @@ impl RunManager {
     /// a conditional write too where the store has one. A run whose status changes during
     /// the cancel answers `conflict`.
     async fn cancel_stored(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
-        let Some(run) = self.stored_run(run_id, caller).await? else {
+        let Some(run) = self.stored_run(run_id, caller, AuditAction::Cancel).await? else {
             return Err(Error::not_found("run", run_id));
         };
         // A target this version does not know lost its fields when read: writing the run
@@ -1078,27 +1159,39 @@ impl RunManager {
     /// The latest state of a run: from memory when live, otherwise from the store. A live
     /// run started by another caller is `None`.
     pub async fn get(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
-        match self.entry_for(run_id, caller) {
+        match self.entry_for(run_id, caller, AuditAction::Read) {
             Lookup::Live(entry) => Ok(Some(entry.lock().run.clone())),
             Lookup::Hidden => Ok(None),
-            Lookup::NotLive => self.stored_run(run_id, caller).await,
+            Lookup::NotLive => self.stored_run(run_id, caller, AuditAction::Read).await,
         }
     }
 
     /// The stored run `run_id` if `caller` owns it; another caller's run is `None`, like an
-    /// unknown one.
-    async fn stored_run(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
-        Ok(self
+    /// unknown one, and its `action` is audited as denied.
+    async fn stored_run(
+        &self,
+        run_id: &RunId,
+        caller: &RequestContext,
+        action: AuditAction,
+    ) -> Result<Option<Run>> {
+        let run = self
             .store_in(&caller.caller.scope.tenant_id)
             .get_run(run_id)
-            .await?
-            .filter(|run| caller.caller.owns(&run.tenant_id, run.owner.as_ref())))
+            .await?;
+        Ok(match run {
+            Some(run) if caller.caller.owns(&run.tenant_id, run.owner.as_ref()) => Some(run),
+            Some(_) => {
+                self.audit_denied(caller, action, run_target(run_id));
+                None
+            }
+            None => None,
+        })
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages
     /// produced so far. A live run started by another caller is `not_found`.
     pub async fn wait(&self, run_id: &RunId, caller: &RequestContext) -> Result<RunResult> {
-        let entry = match self.entry_for(run_id, caller) {
+        let entry = match self.entry_for(run_id, caller, AuditAction::Read) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => return Err(self.missing(run_id, caller).await),
@@ -1131,7 +1224,7 @@ impl RunManager {
         after: Option<u64>,
         caller: &RequestContext,
     ) -> Result<BoxStream<'static, EventEnvelope>> {
-        let entry = match self.entry_for(run_id, caller) {
+        let entry = match self.entry_for(run_id, caller, AuditAction::Read) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => return Err(self.missing(run_id, caller).await),
@@ -1191,7 +1284,7 @@ impl RunManager {
 
     /// The error for a run that has no live log.
     async fn missing(&self, run_id: &RunId, caller: &RequestContext) -> Error {
-        match self.stored_run(run_id, caller).await {
+        match self.stored_run(run_id, caller, AuditAction::Read).await {
             Ok(Some(_)) => Error::conflict(format!(
                 "events of run `{run_id}` are no longer retained by this server"
             )),
@@ -1451,6 +1544,67 @@ impl Drop for RecordGuard {
 /// A span closes when its last handle drops, so the request's span stays open until the
 /// run's drive task ends: an exporter records its end when the run ends, not when the
 /// response was sent.
+fn run_target(run_id: &RunId) -> AuditTarget {
+    AuditTarget::Run {
+        run_id: run_id.clone(),
+    }
+}
+
+/// One `approve` or `reject` event per pending call of an approval resume (see
+/// [`RunManager::audit_approvals`]); none for any other resume.
+fn approval_events(
+    run_id: &RunId,
+    suspension: Option<&Suspension>,
+    payload: &Value,
+    principal: &Principal,
+    caller: &RequestContext,
+) -> Vec<AuditEvent> {
+    let Some(suspension) = suspension else {
+        return Vec::new();
+    };
+    let (Ok(request), Ok(response)) = (
+        ToolApprovalRequest::deserialize(&suspension.payload),
+        ToolApprovalResponse::deserialize(payload),
+    ) else {
+        return Vec::new();
+    };
+    let pending = |id: &ToolCallId| request.calls.iter().any(|call| call.call_id == *id);
+    let each_once = response.calls.iter().enumerate().all(|(i, decision)| {
+        pending(&decision.call_id)
+            && !response.calls[..i]
+                .iter()
+                .any(|earlier| earlier.call_id == decision.call_id)
+    });
+    if !each_once {
+        return Vec::new();
+    }
+    request
+        .calls
+        .iter()
+        .map(|call| {
+            let approved = response
+                .calls
+                .iter()
+                .find(|decision| decision.call_id == call.call_id)
+                .map_or(response.approved, |decision| decision.approved);
+            AuditEvent::new(
+                caller.caller.scope.tenant_id.clone(),
+                principal.clone(),
+                if approved {
+                    AuditAction::Approve
+                } else {
+                    AuditAction::Reject
+                },
+                AuditTarget::ToolCall {
+                    run_id: run_id.clone(),
+                    tool_call_id: call.call_id.clone(),
+                },
+                AccessDecision::Allow,
+            )
+        })
+        .collect()
+}
+
 fn spawn_in_span<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,

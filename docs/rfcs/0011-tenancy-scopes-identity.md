@@ -550,6 +550,14 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
   `unknown`, and a sink refuses to record an event with an `unknown` value
   (`invalid_input`). `at` is the producer's clock; a sink lists in record order. Phase 4
   adds both, in `krusta_core::audit` and `krusta_core::connector`.
+  `krusta-server` records through the sink given to `ServerBuilder::audit`: each answer to
+  a pending tool call (`approve` or `reject` with `allow`), before the agent resumes, so
+  an answer whose event cannot be recorded does not take effect; and each access denied
+  to another caller's run or thread (`read`, `resume`, `cancel` or `run` with `deny`),
+  recorded in a spawned task and only logged on failure, because the caller is answered
+  like for an unknown id either way. Without authentication there is no principal and
+  nothing is recorded. Custom routes record their own actions through
+  `ServerState::audit`.
 
 ### Tenancy mode (`krusta-server`)
 

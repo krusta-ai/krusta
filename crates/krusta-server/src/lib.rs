@@ -49,7 +49,7 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::Store;
+use krusta_core::connector::{AuditSink, Store};
 use krusta_core::memory::MemoryStore;
 use krusta_core::runner::AgentRunner;
 use krusta_core::{Error, ErrorCode, Result};
@@ -111,6 +111,7 @@ pub struct ServerBuilder {
     agents: Vec<Arc<dyn AgentRunner>>,
     store: StoreChoice,
     traces: Option<Arc<dyn TraceQuery>>,
+    audit: Option<Arc<dyn AuditSink>>,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
@@ -125,6 +126,7 @@ impl std::fmt::Debug for ServerBuilder {
         f.debug_struct("ServerBuilder")
             .field("agents", &self.agents.len())
             .field("auth", &self.auth.is_some())
+            .field("audit", &self.audit.is_some())
             .field("tenancy", &self.tenancy)
             .finish_non_exhaustive()
     }
@@ -167,6 +169,18 @@ impl ServerBuilder {
     /// Serves `/v1/traces` from `traces`. Without it those routes answer `unsupported`.
     pub fn traces(mut self, traces: Arc<dyn TraceQuery>) -> Self {
         self.traces = Some(traces);
+        self
+    }
+
+    /// Records audit events in `sink` (RFC 0011): each approval or rejection of a tool
+    /// call, before the agent resumes (a resume whose event cannot be recorded fails and
+    /// the run stays suspended), and each access denied to another caller's run or thread
+    /// (answered like an unknown id, so a failure to record it is only logged). Events need
+    /// a principal, so nothing is recorded while authentication is off. Without a sink
+    /// nothing is recorded. Custom routes record their own actions (policy changes, ...)
+    /// through [`ServerState::audit`].
+    pub fn audit(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.audit = Some(sink);
         self
     }
 
@@ -272,8 +286,12 @@ impl ServerBuilder {
             }
         }
         let has_auth = self.auth.is_some();
-        let runs = Arc::new(RunManager::new(Arc::clone(&store), self.streams));
-        let state = ServerState::new(agents, store, runs, self.traces);
+        let runs = Arc::new(RunManager::new(
+            Arc::clone(&store),
+            self.streams,
+            self.audit.clone(),
+        ));
+        let state = ServerState::new(agents, store, runs, self.traces, self.audit);
 
         let auth_state = auth::AuthState {
             auth: self.auth,
@@ -377,6 +395,7 @@ impl Server {
             agents: Vec::new(),
             store: StoreChoice::InMemory,
             traces: None,
+            audit: None,
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),
