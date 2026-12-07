@@ -63,6 +63,7 @@ use serde::de::DeserializeOwned;
 
 pub use reqwest;
 pub use stream::RunStream;
+pub use traces::lists_root;
 
 pub use krusta_core::api::RUN_ID_HEADER;
 

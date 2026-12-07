@@ -26,9 +26,11 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt as _};
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::args::ObserveMcpArgs;
 use crate::{io_error, traces};
@@ -117,46 +119,107 @@ impl ObserveTool {
         }
     }
 
-    fn input_schema(self) -> Arc<JsonObject> {
+    /// The JSON Schema of the tool's arguments, derived from the wire types.
+    ///
+    /// # Errors
+    ///
+    /// `internal` when a derived schema is not a JSON object, which cannot happen for
+    /// these types (a unit test checks every tool).
+    fn input_schema(self) -> Result<Arc<JsonObject>> {
         let schema = match self {
             Self::SearchTraces => schemars::schema_for!(SearchTraces),
             Self::GetTrace => schemars::schema_for!(GetTrace),
             Self::ListErrors => schemars::schema_for!(ListErrors),
             Self::Aggregate => schemars::schema_for!(AggregateQuery),
         };
-        match schema.to_value() {
-            Value::Object(map) => Arc::new(map),
-            // A derived schema is always an object.
-            _ => Arc::new(JsonObject::new()),
+        let mut schema = schema.to_value();
+        trim_descriptions(&mut schema);
+        match schema {
+            Value::Object(map) => Ok(Arc::new(map)),
+            other => Err(Error::internal(format!(
+                "the schema of {} is not an object: {other}",
+                self.name()
+            ))),
         }
     }
 
-    fn spec(self) -> Tool {
-        Tool::new(self.name(), self.description(), self.input_schema()).annotate(
-            ToolAnnotations::new()
-                .read_only(true)
-                .destructive(false)
-                .idempotent(true)
-                .open_world(false),
+    /// The tool as MCP describes it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::input_schema`].
+    fn spec(self) -> Result<Tool> {
+        Ok(
+            Tool::new(self.name(), self.description(), self.input_schema()?).annotate(
+                ToolAnnotations::new()
+                    .read_only(true)
+                    .destructive(false)
+                    .idempotent(true)
+                    .open_world(false),
+            ),
         )
     }
 }
 
+/// Rewrites every `description` of `schema`, in place, keeping the prose a model needs
+/// and dropping the Rust examples the doc comments carry (rule 19: the MCP surface is
+/// language-neutral, and the schemas are sent on every `tools/list`).
+fn trim_descriptions(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(Value::String(text)) = map.get_mut("description") {
+                *text = prose(text);
+            }
+            for value in map.values_mut() {
+                trim_descriptions(value);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(trim_descriptions),
+        _ => {}
+    }
+}
+
+/// `text` without its fenced code blocks, and without the paragraphs after the first
+/// one, so one or two sentences remain.
+fn prose(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.trim().is_empty() {
+            if kept.is_empty() {
+                continue;
+            }
+            // A paragraph after the first one is detail the model does not need.
+            break;
+        }
+        kept.push(line.trim_end());
+    }
+    kept.join(" ")
+}
+
 /// Arguments of `search_traces`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchTraces {
     /// Conditions on the traces; absent matches every trace.
     #[serde(default)]
     filter: TraceFilter,
     /// Traces per page, 1 to 1000 (default 20).
+    #[schemars(range(min = 1, max = krusta_core::page::MAX_PAGE_SIZE))]
     limit: Option<u32>,
     /// `next_cursor` of the previous page.
     cursor: Option<String>,
 }
 
 /// Arguments of `get_trace`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct GetTrace {
     /// The trace id: 32 lowercase hex digits.
@@ -164,7 +227,7 @@ struct GetTrace {
 }
 
 /// Arguments of `list_errors`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListErrors {
     /// Start times of the spans; absent means any time.
@@ -173,6 +236,7 @@ struct ListErrors {
     /// Only the spans of this agent.
     agent_id: Option<AgentId>,
     /// Spans per page, 1 to 1000 (default 20).
+    #[schemars(range(min = 1, max = krusta_core::page::MAX_PAGE_SIZE))]
     limit: Option<u32>,
     /// `next_cursor` of the previous page.
     cursor: Option<String>,
@@ -180,19 +244,6 @@ struct ListErrors {
 
 /// Page size when a tool call gives none: small, as the answer goes into a model's context.
 const DEFAULT_TOOL_LIMIT: u32 = 20;
-
-/// Whether `root` holds only conditions `GET /v1/traces` takes, so any caller may run it.
-fn listable(root: &SpanFilter) -> bool {
-    let listed = SpanFilter {
-        time: root.time,
-        status: root.status,
-        agent_id: root.agent_id.clone(),
-        run_id: root.run_id.clone(),
-        thread_id: root.thread_id.clone(),
-        ..SpanFilter::default()
-    };
-    &listed == root
-}
 
 /// One tool call with its arguments read.
 #[derive(Debug)]
@@ -205,7 +256,7 @@ enum ObserveCall {
 
 impl ObserveCall {
     /// Reads the arguments of `tool`, or `invalid_input` saying what is wrong with them.
-    fn parse(tool: ObserveTool, arguments: Value) -> Result<Self> {
+    fn parse(tool: ObserveTool, arguments: &Value) -> Result<Self> {
         Ok(match tool {
             ObserveTool::SearchTraces => Self::SearchTraces(Box::new(parse(arguments)?)),
             ObserveTool::GetTrace => Self::GetTrace(parse(arguments)?),
@@ -226,7 +277,9 @@ impl ObserveServer {
                     cursor: args.cursor,
                 };
                 // The listing route serves every caller; the query route only the owner.
-                let found = if args.filter.has_span.is_none() && listable(&args.filter.root) {
+                let found = if args.filter.has_span.is_none()
+                    && krusta_client::lists_root(&args.filter.root)
+                {
                     self.client.list_traces(&args.filter.root, &page).await?
                 } else {
                     let request = TraceQueryRequest {
@@ -265,9 +318,51 @@ impl ObserveServer {
 }
 
 /// The arguments of a call, or `invalid_input` saying what is wrong with them.
-fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T> {
-    serde_json::from_value(arguments)
-        .map_err(|err| Error::invalid_input(format!("invalid arguments: {err}")).with_source(err))
+///
+/// The nested filter types accept unknown fields, which would silently widen a search
+/// (`{"root": {"agant_id": "x"}}` matches every trace), so the arguments are written back
+/// and any key that did not survive is refused.
+fn parse<T: DeserializeOwned + Serialize>(arguments: &Value) -> Result<T> {
+    let parsed: T = serde_json::from_value(arguments.clone()).map_err(|err| {
+        Error::invalid_input(format!("invalid arguments: {err}")).with_source(err)
+    })?;
+    let kept = serde_json::to_value(&parsed)
+        .map_err(|err| Error::internal("cannot write the arguments back").with_source(err))?;
+    if let Some(key) = unknown_key(arguments, &kept, "") {
+        return Err(Error::invalid_input(format!(
+            "invalid arguments: unknown field `{key}`"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// The path of the first key of `given` that `kept`, the same value written back, does
+/// not hold. A key whose value is `null` is ignored: that is how an absent field reads.
+fn unknown_key(given: &Value, kept: &Value, path: &str) -> Option<String> {
+    let at = |path: &str, key: &str| {
+        if path.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{path}.{key}")
+        }
+    };
+    match (given, kept) {
+        (Value::Object(given), Value::Object(kept)) => {
+            given.iter().find_map(|(key, value)| match kept.get(key) {
+                None if !value.is_null() => Some(at(path, key)),
+                None => None,
+                Some(mine) => unknown_key(value, mine, &at(path, key)),
+            })
+        }
+        (Value::Array(given), Value::Array(kept)) if given.len() == kept.len() => given
+            .iter()
+            .zip(kept)
+            .enumerate()
+            .find_map(|(index, (value, mine))| {
+                unknown_key(value, mine, &format!("{path}[{index}]"))
+            }),
+        _ => None,
+    }
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value> {
@@ -294,11 +389,15 @@ impl ServerHandler for ObserveServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = std::result::Result<ListToolsResult, ErrorData>> + Send + '_ {
-        let tools = ObserveTool::ALL
+        let tools: Result<Vec<Tool>> = ObserveTool::ALL
             .into_iter()
             .map(ObserveTool::spec)
             .collect();
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
+        std::future::ready(
+            tools
+                .map(ListToolsResult::with_all_items)
+                .map_err(|err| ErrorData::internal_error(err.to_string(), None)),
+        )
     }
 
     async fn call_tool(
@@ -314,15 +413,16 @@ impl ServerHandler for ObserveServer {
         };
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         // Bad arguments are the caller's mistake: a protocol error it can fix.
-        let call = ObserveCall::parse(tool, arguments)
+        let call = ObserveCall::parse(tool, &arguments)
             .map_err(|err| ErrorData::invalid_params(err.to_string(), None))?;
         let answer = tokio::select! {
             answer = self.call(call) => answer,
+            // rmcp drops the answer of a cancelled call; this only stops the HTTP call.
             () = context.ct.cancelled() => Err(Error::new(ErrorCode::Cancelled, "the call was cancelled")),
         };
         let result = match answer {
             Ok(value) => {
-                let text = serde_json::to_string_pretty(&value).unwrap_or_default();
+                let text = value.to_string();
                 let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                 result.structured_content = Some(value);
                 result
@@ -335,5 +435,59 @@ impl ServerHandler for ObserveServer {
             ))]),
         };
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_has_an_object_schema_without_rust_examples() {
+        for tool in ObserveTool::ALL {
+            let spec = tool.spec().unwrap();
+            let schema = serde_json::to_string(&spec.input_schema).unwrap();
+            assert!(schema.contains("\"properties\""), "{}", tool.name());
+            assert!(
+                !schema.contains("```"),
+                "{} keeps a code fence",
+                tool.name()
+            );
+            assert!(
+                !schema.contains("krusta_core::"),
+                "{} keeps Rust paths",
+                tool.name()
+            );
+        }
+    }
+
+    #[test]
+    fn descriptions_keep_their_first_paragraph() {
+        assert_eq!(
+            prose("A filter.\n\n```\nuse krusta_core::x;\n```\n"),
+            "A filter."
+        );
+        assert_eq!(prose("Two\nlines."), "Two lines.");
+        assert_eq!(prose("```\ncode\n```\nAfter."), "After.");
+        assert_eq!(prose(""), "");
+    }
+
+    #[test]
+    fn unknown_fields_of_a_nested_filter_are_refused() {
+        let good = json!({"filter": {"root": {"agent_id": "support"}}, "limit": 5});
+        let args: SearchTraces = parse(&good).unwrap();
+        assert_eq!(args.limit, Some(5));
+        for bad in [
+            json!({"filter": {"root": {"agant_id": "support"}}}),
+            json!({"filter": {"has_span": {"kindz": ["tool"]}}}),
+            json!({"filter": {"root": {"attributes": [{"key": "k", "op": {"type": "exists"}, "x": 1}]}}}),
+        ] {
+            let err = parse::<SearchTraces>(&bad).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{bad}");
+            assert!(err.to_string().contains("unknown field"), "{err} for {bad}");
+        }
+        // An explicit null reads as an absent field, not as an unknown one.
+        let args: SearchTraces = parse(&json!({"filter": {"has_span": null}})).unwrap();
+        assert!(args.filter.has_span.is_none());
     }
 }

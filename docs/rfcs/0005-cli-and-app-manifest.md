@@ -136,7 +136,7 @@ let agent = Agent::builder(support.id.clone())
 
 ### The `krusta` binary (`krusta-cli`)
 
-No async runtime outside `krusta studio` and `krusta traces`, and no dependencies beyond
+No async runtime outside `krusta studio`, `krusta traces` and `krusta observe mcp`, and no dependencies beyond
 the workspace's (`krusta studio` adds `krusta-studio`, `tokio` and `axum`, see below;
 `krusta traces` and `krusta observe mcp`, specified in RFC 0013, add `krusta-client`,
 and the second `rmcp` and `schemars`): argument parsing is

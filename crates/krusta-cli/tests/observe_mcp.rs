@@ -13,7 +13,7 @@ use krusta_core::memory::MemoryTraceStore;
 use krusta_core::tool::{Tool, ToolContext};
 use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_mcp::McpClient;
-use krusta_server::{Server, axum};
+use krusta_server::{Server, SimpleAuth, axum};
 use serde_json::{Value, json};
 
 const KRUSTA: &str = env!("CARGO_BIN_EXE_krusta");
@@ -36,9 +36,10 @@ fn span(trace: u128, id: u64, kind: SpanKind, start: u64, agent: &str) -> SpanRe
     }
 }
 
-/// Serves two traces without authentication: agent `greeter` succeeded; for agent
+/// Serves two traces, with `token` required when set and its caller a member of the
+/// tenant (no role, so the owner-only routes refuse it): agent `greeter` succeeded; for agent
 /// `refunder` the tool span and the root failed. Returns the base URL.
-async fn serve() -> String {
+async fn serve(token: Option<&str>) -> String {
     let store = Arc::new(MemoryTraceStore::default());
     let mut root = span(2, 1, SpanKind::Agent, 20, "refunder");
     root.status = SpanStatus::Error {
@@ -57,21 +58,27 @@ async fn serve() -> String {
         ])
         .await
         .unwrap();
-    let server = Server::builder().trace_store(store).build().unwrap();
+    let mut builder = Server::builder().trace_store(store);
+    if let Some(token) = token {
+        builder = builder.auth(Arc::new(SimpleAuth::new().token(token, "ana").unwrap()));
+    }
+    let server = builder.build().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
     format!("http://{addr}")
 }
 
-/// The tools of `krusta observe mcp` reading `server`, by name.
-async fn tools(server: &str) -> (McpClient, HashMap<String, Arc<dyn Tool>>) {
-    let client = McpClient::builder("observe")
+/// The tools of `krusta observe mcp` reading `server`, by name, with `token` in
+/// `KRUSTA_API_KEY` when set.
+async fn tools(server: &str, token: Option<&str>) -> (McpClient, HashMap<String, Arc<dyn Tool>>) {
+    let mut builder = McpClient::builder("observe")
         .stdio(KRUSTA, ["observe", "mcp", "--server", server])
-        .no_prefix()
-        .connect()
-        .await
-        .unwrap();
+        .no_prefix();
+    if let Some(token) = token {
+        builder = builder.env("KRUSTA_API_KEY", token);
+    }
+    let client = builder.connect().await.unwrap();
     let tools = client
         .tools()
         .into_iter()
@@ -95,8 +102,8 @@ fn trace_ids(page: &Value) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_coding_agent_finds_the_failing_trace_of_a_run() {
-    let server = serve().await;
-    let (client, tools) = tools(&server).await;
+    let server = serve(None).await;
+    let (client, tools) = tools(&server, None).await;
     let mut names: Vec<&str> = tools.keys().map(String::as_str).collect();
     names.sort_unstable();
     assert_eq!(
@@ -154,8 +161,8 @@ async fn a_coding_agent_finds_the_failing_trace_of_a_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mistakes_and_server_errors_reach_the_agent() {
-    let server = serve().await;
-    let (client, tools) = tools(&server).await;
+    let server = serve(None).await;
+    let (client, tools) = tools(&server, None).await;
     // Bad arguments are refused before any request.
     let err = tools["get_trace"]
         .call(&ctx(), json!({"trace_id": "nope"}))
@@ -181,4 +188,54 @@ async fn mistakes_and_server_errors_reach_the_agent() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_without_the_owner_role_can_still_search_by_root() {
+    // `SimpleAuth` callers carry no role (issue #784), so only the routes open to every
+    // caller answer. Which route a search took is then visible in its answer.
+    let server = serve(Some("secret")).await;
+    let (client, member) = tools(&server, Some("secret")).await;
+
+    // Root conditions go to `GET /v1/traces`, which serves any caller: the page comes
+    // back, empty because these traces name no run the caller owns (RFC 0006, "Traces").
+    let page = member["search_traces"]
+        .call(&ctx(), json!({"filter": {"root": {"status": "error"}}}))
+        .await
+        .unwrap();
+    assert_eq!(trace_ids(&page), [] as [String; 0], "{page}");
+
+    // Anything else goes to a route only the tenant's owner may call, and says so.
+    for (tool, arguments) in [
+        (
+            "search_traces",
+            json!({"filter": {"has_span": {"kinds": ["tool"]}}}),
+        ),
+        ("list_errors", json!({})),
+        (
+            "aggregate",
+            json!({
+                "time": {"start_unix_nano": "0", "end_unix_nano": "100"},
+                "measures": [{"type": "count"}],
+            }),
+        ),
+    ] {
+        let err = member[tool].call(&ctx(), arguments).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Tool, "{tool}");
+        assert!(err.to_string().contains("policy_denied"), "{tool}: {err}");
+    }
+
+    // Without the token nothing answers.
+    let (anonymous, anonymous_member) = tools(&server, None).await;
+    let err = anonymous_member["search_traces"]
+        .call(&ctx(), json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Tool);
+    assert!(err.to_string().contains("unauthorized"), "{err}");
+    // The token never reaches the tool's answer.
+    assert!(!err.to_string().contains("secret"), "{err}");
+
+    client.close().await.unwrap();
+    anonymous.close().await.unwrap();
 }
