@@ -535,6 +535,108 @@ impl fmt::Display for ToolName {
     }
 }
 
+/// Stable name of a scorer (RFC 0016), such as `faithfulness` or `called_tool`. Same rules
+/// as [`ToolName`]: 1 to 64 characters among `A-Z a-z 0-9 _ -`.
+///
+/// Stored scores are grouped by it, so a built-in scorer never changes its name. Names
+/// known at compile time use [`ScorerName::from_static`], a `const fn`.
+///
+/// ```
+/// use krusta_core::id::ScorerName;
+///
+/// const RELEVANCY: ScorerName = ScorerName::from_static("answer_relevancy");
+/// assert_eq!(RELEVANCY.as_str(), "answer_relevancy");
+/// assert!(ScorerName::try_from("answer relevancy").is_err());
+/// ```
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct ScorerName(Cow<'static, str>);
+
+impl ScorerName {
+    /// Builds a scorer name from a string literal, checked at compile time in `const`
+    /// context.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is invalid. In a `const` item this panic becomes a compile error,
+    /// which is the intended use.
+    pub const fn from_static(name: &'static str) -> Self {
+        assert!(
+            is_valid_tool_name(name),
+            "invalid scorer name: use 1 to 64 characters among A-Z a-z 0-9 _ -"
+        );
+        Self(Cow::Borrowed(name))
+    }
+
+    /// The name as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl schemars::JsonSchema for ScorerName {
+    fn schema_name() -> Cow<'static, str> {
+        "ScorerName".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_TOOL_NAME_LEN,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "Stable name of a scorer."
+        })
+    }
+}
+
+impl TryFrom<String> for ScorerName {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self, Error> {
+        if is_valid_tool_name(&value) {
+            Ok(Self(Cow::Owned(value)))
+        } else {
+            Err(Error::invalid_input(format!(
+                "scorer name {value:?} must have 1 to {MAX_TOOL_NAME_LEN} characters among A-Z a-z 0-9 _ -"
+            )))
+        }
+    }
+}
+
+impl TryFrom<&str> for ScorerName {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self, Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl std::str::FromStr for ScorerName {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        Self::try_from(value)
+    }
+}
+
+impl AsRef<str> for ScorerName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<ScorerName> for String {
+    fn from(name: ScorerName) -> String {
+        name.0.into_owned()
+    }
+}
+
+impl fmt::Display for ScorerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Defines a name with the rules of [`ToolName`]: 1 to 64 characters among
 /// `A-Z a-z 0-9 _ -`, built through `TryFrom` and checked on deserialization. The long form
 /// takes another validator, the rule it states in errors and the matching JSON Schema

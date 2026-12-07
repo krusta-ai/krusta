@@ -1182,10 +1182,41 @@ export interface components {
             agent_id?: components["schemas"]["AgentId"] | null;
             /** @description End of the root span. */
             end_time_unix_nano: components["schemas"]["UnixNanos"];
+            /**
+             * Format: uint32
+             * @description Spans with status `error`.
+             * @default 0
+             */
+            error_count: number;
+            /**
+             * Format: uint64
+             * @description Input tokens summed over the `model` spans (agent spans repeat their run's total).
+             * @default 0
+             */
+            input_tokens: number;
             /** @description Name of the root span. */
             name: string;
+            /**
+             * Format: uint64
+             * @description Output tokens summed over the `model` spans.
+             * @default 0
+             */
+            output_tokens: number;
             /** @description Run that produced the trace, when known. */
             run_id?: components["schemas"]["RunId"] | null;
+            /**
+             * @description Every run named by a `krusta.run.id` attribute in the trace, root run first, at
+             *     most [`MAX_SUMMARY_RUN_IDS`]. Lets the server check ownership without reading the
+             *     spans (RFC 0013).
+             */
+            run_ids?: components["schemas"]["RunId"][];
+            /**
+             * @description `false` when `run_ids` is not the full list: more runs than fit, or a
+             *     `krusta.run.id` that is not a valid run id. A partial list never grants access.
+             *     Absent on the wire means `true`.
+             * @default true
+             */
+            run_ids_complete: boolean;
             /**
              * Format: uint32
              * @description Number of spans in the trace.
@@ -1195,6 +1226,8 @@ export interface components {
             start_time_unix_nano: components["schemas"]["UnixNanos"];
             /** @description Status of the root span. */
             status: components["schemas"]["SpanStatus"];
+            /** @description Thread of the root span (`gen_ai.conversation.id`). */
+            thread_id?: components["schemas"]["ThreadId"] | null;
             /** @description Id of the trace. */
             trace_id: components["schemas"]["TraceId"];
         };
@@ -1234,6 +1267,11 @@ export interface components {
             spans: components["schemas"]["SpanRecord"][];
             /** @description Id of the trace. */
             trace_id: components["schemas"]["TraceId"];
+            /**
+             * @description Whether the trace has more spans than were returned (a store returns at most
+             *     10 000, RFC 0013).
+             */
+            truncated?: boolean;
         };
     };
     responses: {

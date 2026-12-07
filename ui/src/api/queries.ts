@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { ApiError, listRuns, pollUnlessNotFound } from "./client";
+import { ApiError, health, listRuns, pollUnlessNotFound } from "./client";
 
 /**
  * Key prefix of the Traces page's infinite lists (`[...TRACE_LIST_KEY, agent]`). Other
@@ -23,5 +23,18 @@ export function useSuspendedRuns(intervalMs: number) {
     refetchInterval: pollUnlessNotFound(intervalMs),
     retry: (failures, error) =>
       !(error instanceof ApiError && error.status >= 400 && error.status < 500) && failures < 3,
+  });
+}
+
+/**
+ * `GET /v1/health` of the server in use, polled every 10 s and never retried, shared by
+ * the sidebar status and the connect form.
+ */
+export function useHealth() {
+  return useQuery({
+    queryKey: ["health"],
+    queryFn: ({ signal }) => health(signal),
+    refetchInterval: 10_000,
+    retry: false,
   });
 }

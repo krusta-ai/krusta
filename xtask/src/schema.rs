@@ -17,7 +17,11 @@ use krusta_core::audit::AuditEvent;
 use krusta_core::connector::{Checkpoint, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
+use krusta_core::observe::{AggregateQuery, AggregateResult, SpanFilter, TraceFilter};
 use krusta_core::run::{Run, RunPause, RunStatus, Usage};
+use krusta_core::score::{
+    EvalVerdict, Score, ScoreInput, ScoreResult, ScoreThreshold, ScoreTurn, ScorerInfo,
+};
 use krusta_core::tool::{
     ToolApprovalRequest, ToolApprovalResponse, ToolSpec, UncertainEffectResolution,
 };
@@ -79,6 +83,17 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         AppConfig,
         AppManifest,
         AuditEvent,
+        Score,
+        ScoreResult,
+        ScoreInput,
+        ScoreTurn,
+        ScorerInfo,
+        ScoreThreshold,
+        EvalVerdict,
+        TraceFilter,
+        SpanFilter,
+        AggregateQuery,
+        AggregateResult,
     );
     Ok(files)
 }
