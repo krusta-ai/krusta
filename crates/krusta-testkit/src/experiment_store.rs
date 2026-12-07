@@ -8,7 +8,8 @@
 //! a real deployment).
 //!
 //! The lease checks run only when `claim_experiment` is supported; otherwise they check
-//! that the other two lease methods answer `unsupported` too. Checks that wait for a lease
+//! that the other two lease methods answer `unsupported` too. The comparison checks run
+//! only when `compare_experiments` is supported. Checks that wait for a lease
 //! to expire use a 100 ms TTL and wait 350 ms, through the `wait` the caller passes.
 
 #![expect(
@@ -31,6 +32,7 @@ use krusta_core::id::{
     AgentId, DatasetId, DatasetItemId, ExperimentId, ScorerName, TenantId, WorkerId,
 };
 use krusta_core::page::PageRequest;
+use krusta_core::score::{Score, ScoreDirection, ScoreResult, ScoreValue, ScorerKind};
 use krusta_core::time::Timestamp;
 use krusta_core::trace::TraceId;
 
@@ -63,6 +65,8 @@ where
     leases_are_all_or_nothing(make(), &wait).await;
     lapsed_experiments_span_tenants(make(), &wait).await;
     lapsed_limits_are_checked(make()).await;
+    comparisons_read_every_result(make()).await;
+    comparisons_check_their_experiments(make()).await;
 }
 
 fn tenant(check: &str) -> TenantId {
@@ -145,7 +149,11 @@ async fn get(store: &impl ExperimentStore, tenant: &TenantId, id: &str) -> Optio
 /// experiments that would crowd out the lapse check's own.
 async fn clean_up(store: &impl ExperimentStore, tenants: &[&TenantId]) {
     for tenant in tenants {
-        loop {
+        for round in 0.. {
+            assert!(
+                round < 100,
+                "delete_experiment left experiments of {tenant}"
+            );
             let listed = store
                 .list_experiments(tenant, None, &PageRequest::first(100))
                 .await
@@ -1105,4 +1113,144 @@ async fn lapsed_limits_are_checked(store: impl ExperimentStore) {
         Some(ErrorCode::InvalidInput),
         "grace beyond ClaimTtl::MAX"
     );
+}
+
+/// A result of `item_id` in `experiment` scored `value` by `exact_match`, with an output.
+fn scored(experiment: &str, item_id: &str, value: f64) -> ItemResult {
+    let mut scored = result(experiment, item_id, None);
+    let score = Score::new(
+        ScorerName::try_from("exact_match").expect("ScorerName::try_from"),
+        ScoreValue::try_from(value).expect("ScoreValue::try_from"),
+        ScoreDirection::HigherIsBetter,
+        ScorerKind::Code,
+    );
+    scored.scores = vec![ScoreResult::Scored(score)];
+    scored.output = Some(serde_json::json!("an answer"));
+    scored
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "a flat scenario: rustfmt spreads each call over several lines"
+)]
+async fn comparisons_read_every_result(store: impl ExperimentStore) {
+    let a = tenant("experiment-compare");
+    let (base, other) = (experiment_id("exp_a"), experiment_id("exp_b"));
+    let unsupported = store
+        .compare_experiments(
+            &a,
+            &base,
+            std::slice::from_ref(&other),
+            &PageRequest::first(10),
+        )
+        .await;
+    if code(unsupported) == Some(ErrorCode::Unsupported) {
+        return;
+    }
+    for id in ["exp_a", "exp_b"] {
+        create_running(&store, &experiment(&a, id, "ds_1", 1_000)).await;
+    }
+    for (exp, id, value) in [
+        ("exp_a", "item_1", 1.0),
+        ("exp_a", "item_2", 0.0),
+        ("exp_b", "item_2", 1.0),
+        ("exp_b", "item_3", 1.0),
+    ] {
+        store
+            .put_item_result(&a, &scored(exp, id, value))
+            .await
+            .expect("put");
+    }
+
+    let compared = store
+        .compare_experiments(
+            &a,
+            &base,
+            std::slice::from_ref(&other),
+            &PageRequest::first(2),
+        )
+        .await
+        .expect("compare a running experiment");
+    assert_eq!(compared.baseline, base);
+    let ids: Vec<&ExperimentId> = compared.experiments.iter().map(|e| &e.id).collect();
+    assert_eq!(ids, [&base, &other], "baseline first, in request order");
+    let exact = &compared.scorers[0];
+    assert_eq!(exact.mean_delta, [Some(0.0), Some(0.5)]);
+    assert_eq!(
+        (exact.improved[1], exact.regressed[1]),
+        (1, 0),
+        "item_2 only"
+    );
+
+    let mut rows = compared.items.items;
+    let next = PageRequest {
+        cursor: compared.items.next_cursor,
+        ..PageRequest::first(2)
+    };
+    let rest = store
+        .compare_experiments(&a, &base, &[other], &next)
+        .await
+        .expect("second page");
+    assert_eq!(rest.items.next_cursor, None);
+    rows.extend(rest.items.items);
+    let ran: Vec<(String, Vec<bool>)> = rows
+        .iter()
+        .map(|row| {
+            let ran = row.results.iter().map(Option::is_some).collect();
+            (row.item_id.to_string(), ran)
+        })
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            ("item_1".to_owned(), vec![true, false]),
+            ("item_2".to_owned(), vec![true, true]),
+            ("item_3".to_owned(), vec![false, true]),
+        ]
+    );
+    let results = rows.iter().flat_map(|row| row.results.iter().flatten());
+    assert!(
+        results
+            .into_iter()
+            .all(|r| r.output.is_none() && !r.scores.is_empty()),
+        "results keep their scores and leave their output out"
+    );
+    clean_up(&store, &[&a]).await;
+}
+
+async fn comparisons_check_their_experiments(store: impl ExperimentStore) {
+    let a = tenant("experiment-compare-checks-a");
+    let b = tenant("experiment-compare-checks-b");
+    let (one, two, other) = (
+        experiment_id("exp_1"),
+        experiment_id("exp_2"),
+        experiment_id("exp_other"),
+    );
+    let page = PageRequest::first(10);
+    let unsupported = store
+        .compare_experiments(&a, &one, std::slice::from_ref(&two), &page)
+        .await;
+    if code(unsupported) == Some(ErrorCode::Unsupported) {
+        return;
+    }
+    for (id, ds) in [("exp_1", "ds_1"), ("exp_2", "ds_1"), ("exp_other", "ds_2")] {
+        store
+            .create_experiment(&experiment(&a, id, ds, 1_000))
+            .await
+            .expect("create");
+    }
+    let cases: [(&TenantId, &[ExperimentId], ErrorCode); 5] = [
+        (&a, &[], ErrorCode::InvalidInput),
+        (&a, std::slice::from_ref(&one), ErrorCode::InvalidInput),
+        (&a, &[two.clone(), two.clone()], ErrorCode::InvalidInput),
+        (&a, &[other], ErrorCode::InvalidInput),
+        (&a, &[experiment_id("exp_missing")], ErrorCode::NotFound),
+    ];
+    for (tenant, others, expected) in cases {
+        let compared = store.compare_experiments(tenant, &one, others, &page).await;
+        assert_eq!(code(compared), Some(expected), "{others:?}");
+    }
+    let foreign = store.compare_experiments(&b, &one, &[two], &page).await;
+    assert_eq!(code(foreign), Some(ErrorCode::NotFound), "another tenant");
+    clean_up(&store, &[&a]).await;
 }

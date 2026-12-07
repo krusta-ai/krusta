@@ -47,8 +47,11 @@ use crate::page::{Page, PageRequest};
 ///   `delete_experiment` leaves; `drop_purge_tombstones` removes it. Both are
 ///   idempotent.
 ///
-/// `compare_experiments` arrives in a later step: the provided method answers
-/// `unsupported`.
+/// - `compare_experiments` checks the ids with
+///   [`check_compared`](crate::experiment::check_compared) (`invalid_input`), answers
+///   `not_found` for an experiment missing in the tenant, and builds its answer with
+///   [`ExperimentComparison::compute`] from every stored result of each experiment, read
+///   in the same call (never cached), so a `running` experiment shows its current state.
 #[async_trait]
 pub trait ExperimentStore: Send + Sync {
     /// Creates `experiment` in its tenant. `conflict` when the id exists there.
@@ -181,7 +184,8 @@ pub trait ExperimentStore: Send + Sync {
         item: &DatasetItemId,
     ) -> Result<()>;
 
-    /// Compares `baseline` with `others` (RFC 0017, "Comparison"). Provided:
+    /// Compares `baseline` with `others` (1 to 9, distinct, same dataset), with one page
+    /// of items by item id (at most 100; cursor: the last item id). Provided:
     /// `unsupported`.
     async fn compare_experiments(
         &self,
