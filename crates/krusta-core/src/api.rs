@@ -54,6 +54,7 @@ impl Default for HealthResponse {
 
 /// An agent registered in the app, as listed by `GET /v1/agents`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct AgentInfo {
     /// Agent id, used in `/v1/agents/{agent_id}/runs`.
     pub id: AgentId,
@@ -62,6 +63,34 @@ pub struct AgentInfo {
     pub description: Option<String>,
     /// Tools the agent can call.
     pub tools: Vec<ToolSpec>,
+}
+
+impl AgentInfo {
+    /// An agent with its id and tools, and no description.
+    ///
+    /// ```
+    /// use krusta_core::api::AgentInfo;
+    /// use krusta_core::id::AgentId;
+    ///
+    /// let info = AgentInfo::new(AgentId::try_from("support")?, Vec::new())
+    ///     .with_description("Answers support tickets");
+    /// assert_eq!(info.description.as_deref(), Some("Answers support tickets"));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn new(id: AgentId, tools: Vec<ToolSpec>) -> Self {
+        Self {
+            id,
+            description: None,
+            tools,
+        }
+    }
+
+    /// Sets what the agent does, for display.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
 }
 
 /// A message sent by a client. The server assigns `id` and `created_at`.
@@ -152,6 +181,7 @@ impl InputMessage {
 
 /// Body of `POST /v1/agents/{agent_id}/runs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct CreateRunRequest {
     /// New input for the agent, usually one user message. Must not be empty.
     #[schemars(length(min = 1))]
@@ -163,6 +193,42 @@ pub struct CreateRunRequest {
     /// Resource of the thread (whose memory the conversation feeds), scoped by its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<ResourceId>,
+}
+
+impl CreateRunRequest {
+    /// A request with these messages, on no thread.
+    ///
+    /// ```
+    /// use krusta_core::api::{CreateRunRequest, InputMessage};
+    /// use krusta_core::id::{ResourceId, ThreadId};
+    ///
+    /// let request = CreateRunRequest::new(vec![InputMessage::user("Hello")])
+    ///     .with_thread(ThreadId::try_from("thread-1")?)
+    ///     .with_resource(ResourceId::try_from("user-42")?);
+    /// assert_eq!(request.thread_id.as_ref().map(|id| id.as_str()), Some("thread-1"));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn new(messages: Vec<InputMessage>) -> Self {
+        Self {
+            messages,
+            thread_id: None,
+            resource_id: None,
+        }
+    }
+
+    /// Continues the conversation `thread_id`.
+    #[must_use]
+    pub fn with_thread(mut self, thread_id: ThreadId) -> Self {
+        self.thread_id = Some(thread_id);
+        self
+    }
+
+    /// Sets the resource of the thread.
+    #[must_use]
+    pub fn with_resource(mut self, resource_id: ResourceId) -> Self {
+        self.resource_id = Some(resource_id);
+        self
+    }
 }
 
 /// Response of `POST /v1/agents/{agent_id}/runs` without streaming: the finished (or

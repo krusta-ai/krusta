@@ -148,11 +148,9 @@ fn manager() -> (Server, Arc<RunManager>) {
 }
 
 fn request() -> CreateRunRequest {
-    CreateRunRequest {
-        messages: vec![InputMessage::user("Oi")],
-        thread_id: Some(ThreadId::try_from("t_queued").unwrap()),
-        resource_id: Some(ResourceId::try_from("user_1").unwrap()),
-    }
+    CreateRunRequest::new(vec![InputMessage::user("Oi")])
+        .with_thread(ThreadId::try_from("t_queued").unwrap())
+        .with_resource(ResourceId::try_from("user_1").unwrap())
 }
 
 fn caller() -> RequestContext {

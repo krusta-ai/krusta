@@ -481,11 +481,9 @@ pub async fn queued_runs_round_trip(store: impl Store) {
     }
     assert_eq!(missing.expect("get_queued_run (unknown id)"), None);
 
-    let request = CreateRunRequest {
-        messages: vec![InputMessage::user("Oi")],
-        thread_id: Some(ThreadId::try_from("t_1").expect("ThreadId::try_from")),
-        resource_id: Some(ResourceId::try_from("user_1").expect("ResourceId::try_from")),
-    };
+    let request = CreateRunRequest::new(vec![InputMessage::user("Oi")])
+        .with_thread(ThreadId::try_from("t_1").expect("ThreadId::try_from"))
+        .with_resource(ResourceId::try_from("user_1").expect("ResourceId::try_from"));
     // The record's tenant is the call's; a project shows the whole scope round-trips.
     let project = ProjectId::try_from("support").expect("ProjectId::try_from");
     let scope = Scope::local().with_project(project);
@@ -567,11 +565,7 @@ pub async fn deleting_a_queued_run_is_idempotent(store: impl Store) {
 /// A small queued-run record for `user`.
 fn queued_run(user: &str) -> QueuedRun {
     QueuedRun::new(
-        CreateRunRequest {
-            messages: vec![InputMessage::user("Oi")],
-            thread_id: None,
-            resource_id: None,
-        },
+        CreateRunRequest::new(vec![InputMessage::user("Oi")]),
         context_for(user),
     )
 }

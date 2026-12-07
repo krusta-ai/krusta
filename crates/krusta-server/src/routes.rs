@@ -141,10 +141,12 @@ async fn health() -> Json<HealthResponse> {
 async fn list_agents(State(state): State<ServerState>) -> Json<Page<AgentInfo>> {
     let items = state
         .agents()
-        .map(|agent| AgentInfo {
-            id: agent.id().clone(),
-            description: agent.description().map(str::to_owned),
-            tools: agent.tools(),
+        .map(|agent| {
+            let info = AgentInfo::new(agent.id().clone(), agent.tools());
+            match agent.description() {
+                Some(description) => info.with_description(description),
+                None => info,
+            }
         })
         .collect();
     Json(Page {

@@ -45,6 +45,7 @@ impl ModelInfo {
 
 /// Generation settings. `None` means "provider default".
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct ModelSettings {
     /// Sampling temperature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +56,40 @@ pub struct ModelSettings {
     /// Sequences that stop generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
+}
+
+impl ModelSettings {
+    /// Sets the sampling temperature.
+    ///
+    /// ```
+    /// use krusta_core::connector::ModelSettings;
+    ///
+    /// let settings = ModelSettings::default()
+    ///     .with_temperature(0.2)
+    ///     .with_max_output_tokens(512)
+    ///     .with_stop(vec!["END".to_owned()]);
+    /// assert_eq!(settings.temperature, Some(0.2));
+    /// assert_eq!(settings.max_output_tokens, Some(512));
+    /// ```
+    #[must_use]
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Sets the maximum number of tokens to generate.
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u32) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    /// Sets the sequences that stop generation.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Vec<String>) -> Self {
+        self.stop = stop;
+        self
+    }
 }
 
 /// One call to a model.

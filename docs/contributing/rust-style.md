@@ -54,7 +54,9 @@ fn finish(status: RunStatus) {
 ```
 
 Public enums that will grow are `#[non_exhaustive]`, and wire enums that will grow also get
-a `#[serde(other)]` fallback variant (RFC 0002, rule 2).
+a `#[serde(other)]` fallback variant (RFC 0002, rule 2). Wire structs that will grow fields
+are `#[non_exhaustive]` with a constructor and `with_*` setters, such as
+`CreateRunRequest::new(messages).with_thread(thread_id)`.
 
 **Parse, don't validate.** Ids and validated values are newtypes built through `TryFrom`,
 `FromStr` or Serde. Once you hold a `ToolName`, it is valid; never re-check it, and never

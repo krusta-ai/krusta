@@ -349,11 +349,7 @@ fn setup(script: Script) -> Setup {
 }
 
 fn request() -> CreateRunRequest {
-    CreateRunRequest {
-        messages: vec![InputMessage::user("Oi")],
-        thread_id: None,
-        resource_id: None,
-    }
+    CreateRunRequest::new(vec![InputMessage::user("Oi")])
 }
 
 fn caller() -> RequestContext {

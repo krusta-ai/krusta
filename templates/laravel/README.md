@@ -58,12 +58,9 @@ use krusta_laravel::{caller, to_laravel_error};
 // In a handler that takes `user: Authenticated<User>`, `auth: Auth<User>` and
 // `krusta: Inject<Krusta>`:
 let me = caller(&auth).await.map_err(to_laravel_error)?.ok_or_else(|| laravel::abort(401))?;
-let request = CreateRunRequest {
-    messages: vec![InputMessage::user("Summarize my week")],
-    thread_id: None,
-    // The user's own resource, as on the chat page.
-    resource_id: Some(ResourceId::try_from(user.krusta_resource.to_string()).map_err(to_laravel_error)?),
-};
+// The user's own resource, as on the chat page.
+let resource = ResourceId::try_from(user.krusta_resource.to_string()).map_err(to_laravel_error)?;
+let request = CreateRunRequest::new(vec![InputMessage::user("Summarize my week")]).with_resource(resource);
 let agent = AgentId::try_from(ASSISTANT).map_err(to_laravel_error)?;
 let run_id = krusta.dispatch(&agent, request, me).await.map_err(to_laravel_error)?;
 ```

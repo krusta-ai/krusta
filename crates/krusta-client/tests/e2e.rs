@@ -212,11 +212,7 @@ fn agent(id: &str) -> AgentId {
 }
 
 fn request(text: &str) -> CreateRunRequest {
-    CreateRunRequest {
-        messages: vec![InputMessage::user(text)],
-        thread_id: None,
-        resource_id: None,
-    }
+    CreateRunRequest::new(vec![InputMessage::user(text)])
 }
 
 async fn collect(stream: RunStream) -> Vec<EventEnvelope> {
@@ -279,13 +275,7 @@ async fn create_run_waits_for_the_result() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
     let err = client
-        .create_run(
-            &agent("hello"),
-            &CreateRunRequest {
-                messages: vec![],
-                ..request("")
-            },
-        )
+        .create_run(&agent("hello"), &CreateRunRequest::new(vec![]))
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);

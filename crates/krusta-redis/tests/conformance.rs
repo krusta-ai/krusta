@@ -267,11 +267,7 @@ async fn optional_run_store_methods_are_supported() {
         .unwrap();
     let queued_id = RunId::generate();
     let queued = QueuedRun::new(
-        CreateRunRequest {
-            messages: vec![InputMessage::user("Oi")],
-            thread_id: None,
-            resource_id: None,
-        },
+        CreateRunRequest::new(vec![InputMessage::user("Oi")]),
         RequestContext::for_user(krusta_core::id::UserId::from_static("ana")),
     );
     store
@@ -679,11 +675,7 @@ async fn tenants_and_resources_are_supported() {
     );
 
     let mut queued = QueuedRun::new(
-        CreateRunRequest {
-            messages: vec![InputMessage::user("Oi")],
-            thread_id: None,
-            resource_id: None,
-        },
+        CreateRunRequest::new(vec![InputMessage::user("Oi")]),
         RequestContext::for_user(krusta_core::id::UserId::from_static("ana")),
     );
     queued.context.caller.scope.tenant_id = acme.clone();

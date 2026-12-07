@@ -58,11 +58,7 @@ async fn idle_stream_server(keep_alive: Option<Duration>) -> String {
 }
 
 fn request() -> CreateRunRequest {
-    CreateRunRequest {
-        messages: vec![InputMessage::user("hi")],
-        thread_id: None,
-        resource_id: None,
-    }
+    CreateRunRequest::new(vec![InputMessage::user("hi")])
 }
 
 fn agent() -> AgentId {

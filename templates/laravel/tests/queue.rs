@@ -19,13 +19,8 @@ fn database_queue() -> Application {
 }
 
 fn request(user: &User, text: &str) -> CreateRunRequest {
-    CreateRunRequest {
-        messages: vec![InputMessage::user(text)],
-        thread_id: None,
-        resource_id: Some(
-            ResourceId::try_from(user.krusta_resource.to_string()).expect("a UUID is a valid resource id"),
-        ),
-    }
+    CreateRunRequest::new(vec![InputMessage::user(text)])
+        .with_resource(ResourceId::try_from(user.krusta_resource.to_string()).expect("a UUID is a valid resource id"))
 }
 
 /// The caller `krusta_laravel::caller` gives `user` in a request (tests run outside one).

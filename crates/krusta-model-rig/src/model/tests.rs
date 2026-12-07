@@ -62,11 +62,9 @@ fn request() -> ModelRequest {
         ],
         tools: vec![weather_tool()],
         output_schema: None,
-        settings: ModelSettings {
-            temperature: Some(0.5),
-            max_output_tokens: Some(100),
-            stop: vec![],
-        },
+        settings: ModelSettings::default()
+            .with_temperature(0.5)
+            .with_max_output_tokens(100),
     }
 }
 

@@ -315,11 +315,10 @@ fn tools_schema_and_settings() {
         .with_output_schema(json!({"type": "number"})),
     ];
     req.output_schema = Some(json!({"type": "object"}));
-    req.settings = ModelSettings {
-        temperature: Some(0.7),
-        max_output_tokens: Some(256),
-        stop: vec!["END".into()],
-    };
+    req.settings = ModelSettings::default()
+        .with_temperature(0.7)
+        .with_max_output_tokens(256)
+        .with_stop(vec!["END".into()]);
     let out = to_rig_request(&req).unwrap();
     assert_eq!(out.tools.len(), 1);
     assert_eq!(out.tools[0].name.as_str(), "get_weather");

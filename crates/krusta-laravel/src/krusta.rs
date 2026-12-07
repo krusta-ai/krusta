@@ -151,22 +151,14 @@ mod tests {
         let agent = AgentId::try_from("echo").expect("valid id");
         let future = krusta.run(
             &agent,
-            CreateRunRequest {
-                messages: Vec::new(),
-                thread_id: None,
-                resource_id: None,
-            },
+            CreateRunRequest::new(Vec::new()),
             RequestContext::default(),
         );
         assert_send(&future);
         #[cfg(feature = "queue")]
         assert_send(&krusta.dispatch(
             &agent,
-            CreateRunRequest {
-                messages: Vec::new(),
-                thread_id: None,
-                resource_id: None,
-            },
+            CreateRunRequest::new(Vec::new()),
             RequestContext::default(),
         ));
     }

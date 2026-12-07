@@ -1127,11 +1127,9 @@ mod tests {
                 }),
             )],
             output_schema: None,
-            settings: ModelSettings {
-                temperature: Some(0.5),
-                max_output_tokens: Some(64),
-                stop: vec![],
-            },
+            settings: ModelSettings::default()
+                .with_temperature(0.5)
+                .with_max_output_tokens(64),
         }
     }
 

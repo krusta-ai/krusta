@@ -62,10 +62,7 @@ async fn one_tool_round_trip() {
     let echo = Echo::new("echo");
     let agent = agent(Arc::clone(&model))
         .tool_arc(Arc::clone(&echo) as Arc<dyn Tool>)
-        .settings(ModelSettings {
-            temperature: Some(0.5),
-            ..ModelSettings::default()
-        })
+        .settings(ModelSettings::default().with_temperature(0.5))
         .build()
         .unwrap();
     let run_id = RunId::try_from("run_1").unwrap();

@@ -13,11 +13,7 @@
 //! # async fn run() -> krusta_core::Result<()> {
 //! let client = Client::new("http://localhost:4111")?.with_token("change-me")?;
 //! let agent = AgentId::try_from("assistant")?;
-//! let request = CreateRunRequest {
-//!     messages: vec![InputMessage::user("Olá")],
-//!     thread_id: None,
-//!     resource_id: None,
-//! };
+//! let request = CreateRunRequest::new(vec![InputMessage::user("Olá")]);
 //! let mut events = client.stream_run(&agent, &request).await?;
 //! while let Some(envelope) = events.next().await {
 //!     let envelope = envelope?;

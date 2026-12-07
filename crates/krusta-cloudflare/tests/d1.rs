@@ -555,11 +555,7 @@ fn queued_run(user: &str) -> krusta_core::connector::QueuedRun {
     use krusta_core::runner::RequestContext;
 
     krusta_core::connector::QueuedRun::new(
-        CreateRunRequest {
-            messages: vec![InputMessage::user("Oi")],
-            thread_id: None,
-            resource_id: None,
-        },
+        CreateRunRequest::new(vec![InputMessage::user("Oi")]),
         RequestContext::for_user(user.try_into().unwrap()),
     )
 }

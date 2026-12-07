@@ -211,11 +211,7 @@ async fn a_fenced_transition_racing_a_takeover_is_a_conflict() {
 /// A small queued-run record for `user`.
 fn queued_run(user: &str) -> QueuedRun {
     QueuedRun::new(
-        CreateRunRequest {
-            messages: vec![InputMessage::user("Oi")],
-            thread_id: None,
-            resource_id: None,
-        },
+        CreateRunRequest::new(vec![InputMessage::user("Oi")]),
         RequestContext::for_user(user.try_into().unwrap()),
     )
 }

@@ -77,11 +77,9 @@ impl JudgeConfig {
         JudgeConfigBuilder {
             model,
             instructions: None,
-            settings: ModelSettings {
-                temperature: Some(0.0),
-                max_output_tokens: Some(DEFAULT_MAX_OUTPUT_TOKENS),
-                stop: Vec::new(),
-            },
+            settings: ModelSettings::default()
+                .with_temperature(0.0)
+                .with_max_output_tokens(DEFAULT_MAX_OUTPUT_TOKENS),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             timeout: DEFAULT_TIMEOUT,
             backoff: DEFAULT_BACKOFF,
