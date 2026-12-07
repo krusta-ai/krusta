@@ -29,6 +29,15 @@
 //! - A stream that ends without a terminal event is a bug in the runner; the caller then
 //!   records `RunFinished { status: failed }` with an `internal` error itself.
 //! - [`AgentRunner::resume`] continues a suspended run and follows the same rules.
+//! - The caller, not the runner, stores [`RunInput::experiment`] as
+//!   [`Run::experiment`](crate::run::Run::experiment) before calling `start` (RFC 0017).
+//! - A runner whose [`AgentRunner::supports_tool_mocks`] is `true` passes every tool call
+//!   of a run with [`RunInput::tool_mocks`] through [`MockSet::take`] after argument
+//!   validation and before the policy chain, for all calls of one model response in
+//!   their order before running any; it never runs a tool the set refuses, and fails the
+//!   run with [`ErrorCode::MockFailed`](crate::ErrorCode::MockFailed) when the set
+//!   fails. Such a run never suspends: it fails instead. A runner whose method returns
+//!   `false` is never given mocks.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -269,10 +278,11 @@ pub struct RunInput {
     /// runner that honours it says so with [`AgentRunner::supports_tool_mocks`]; its tool
     /// loop checks the set after argument validation and before the policy chain.
     pub tool_mocks: Option<Arc<MockSet>>,
-    /// The experiment item the run belongs to (RFC 0017), stored as
-    /// [`Run::experiment`](crate::run::Run::experiment): recovery skips such a run, online
-    /// scoring ignores it, and it never waits (an approval or any other durable wait
-    /// fails it instead).
+    /// The experiment item the run belongs to (RFC 0017). The caller stores it as
+    /// [`Run::experiment`](crate::run::Run::experiment) before calling
+    /// [`AgentRunner::start`]. An experiment run must not wait: a runner that serves mocks
+    /// fails it instead of suspending, and the experiment runner cancels any other
+    /// runner's run that suspends.
     pub experiment: Option<ExperimentRef>,
 }
 
@@ -343,7 +353,7 @@ pub trait AgentRunner: Send + Sync {
 
     /// Whether this runner honours [`RunInput::tool_mocks`] (RFC 0017). Provided: `false`,
     /// so an experiment never sends mocks to a runner that would ignore them and run the
-    /// real tools; `krusta-agent`'s agents return `true`.
+    /// real tools. See the [module docs](self) for what returning `true` commits to.
     fn supports_tool_mocks(&self) -> bool {
         false
     }

@@ -751,6 +751,10 @@ pub struct Run {
     pub trace_id: Option<TraceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_span_id: Option<SpanId>,
+    /// The experiment item the run belongs to, copied from `RunInput::experiment`
+    /// (RFC 0017). Recovery never restarts such a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentRef>,
 }
 
 /// What a worker does with a run started by another agent version. Builder setting, not a
@@ -768,6 +772,11 @@ pub enum ResumeVersion {
     Pinned,
 }
 ```
+
+RFC 0017 adds, additively, `RunInput::tool_mocks` and `RunInput::experiment` (the
+recorded tool results and the experiment item of a run) and the provided method
+`AgentRunner::supports_tool_mocks` (default `false`); the runner contract that goes with
+them is in RFC 0017, "Tool mocks".
 
 `AgentBuilder::resume_version` sets it. Versioned agent definitions stored as data, with
 gradual rollout per tenant, build on `AgentVersion` later (#450, #452); they are not part
