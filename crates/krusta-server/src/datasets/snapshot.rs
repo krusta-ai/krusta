@@ -8,6 +8,7 @@
 //! Import reads the whole body (an import is one atomic `import_items`), then parses it
 //! off the runtime.
 
+use std::cell::Cell;
 use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,6 +116,7 @@ pub(super) async fn export_snapshot(
             &ChunkSender {
                 chunks: chunks_tx,
                 handle,
+                client_gone: Cell::new(false),
             },
         );
     });
@@ -225,8 +227,13 @@ fn write_snapshot(
     let ((Some(err), _) | (None, Err(err))) = (store_error, written) else {
         return;
     };
-    if chunks.chunks.is_closed() {
-        // The client hung up: nothing to report.
+    if chunks.client_gone.get() || chunks.chunks.is_closed() {
+        // The client hung up or stopped reading: nothing to report to it.
+        tracing::warn!(
+            dataset_id = %header.dataset.id,
+            version = %header.version,
+            "a dataset snapshot export stopped: the client left or stopped reading"
+        );
         return;
     }
     tracing::error!(
@@ -243,22 +250,34 @@ fn write_snapshot(
 struct ChunkSender {
     chunks: mpsc::Sender<io::Result<Bytes>>,
     handle: Handle,
+    /// Set once a send failed: later sends (the buffer flushed on drop, the error chunk)
+    /// fail at once, so a stalled client costs one timeout, not several.
+    client_gone: Cell<bool>,
 }
 
 impl ChunkSender {
     /// Sends one chunk, waiting at most [`EXPORT_IDLE_TIMEOUT`] for room. Fails with
     /// `BrokenPipe` when the client hung up and `TimedOut` when it stopped reading.
     fn send(&self, chunk: io::Result<Bytes>) -> io::Result<()> {
+        if self.client_gone.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the client left or stopped reading",
+            ));
+        }
         self.handle
             .block_on(self.chunks.send_timeout(chunk, EXPORT_IDLE_TIMEOUT))
-            .map_err(|err| match err {
-                mpsc::error::SendTimeoutError::Closed(_) => {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "the client hung up")
+            .map_err(|err| {
+                self.client_gone.set(true);
+                match err {
+                    mpsc::error::SendTimeoutError::Closed(_) => {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "the client hung up")
+                    }
+                    mpsc::error::SendTimeoutError::Timeout(_) => io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the client read nothing for the export idle timeout",
+                    ),
                 }
-                mpsc::error::SendTimeoutError::Timeout(_) => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the client read nothing for the export idle timeout",
-                ),
             })
     }
 }

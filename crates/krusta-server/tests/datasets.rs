@@ -960,6 +960,7 @@ async fn dropping_the_body_stops_the_export() {
     // 5 pages of about 2 KiB items: far more than the channels hold.
     let (router, uri) = exporting(Arc::clone(&store), 5, 2048).await;
     let before = store.calls();
+    let handles = Arc::strong_count(&store);
     let response = router.clone().oneshot(get_snapshot(&uri)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body();
@@ -984,4 +985,12 @@ async fn dropping_the_body_stops_the_export() {
         "the export kept reading after the client left"
     );
     assert!(seen - before < 5, "read {} pages", seen - before);
+    // The paging task holds the store: it ended, rather than waiting forever.
+    for _ in 0..100 {
+        if Arc::strong_count(&store) == handles {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the paging task is still alive");
 }
