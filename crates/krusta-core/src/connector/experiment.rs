@@ -24,7 +24,8 @@ use crate::page::{Page, PageRequest};
 ///   [`check_transition`](crate::experiment::check_transition) (an impossible move, or
 ///   `failed` without an error, is `invalid_input`). It sets `started_at` on the move to
 ///   `running`, `finished_at` on the move to a terminal status, and `error` on the move
-///   to `failed`. `update_experiment_summary` writes only to a `running` experiment.
+///   to `failed` (an `error` passed with any other move is ignored).
+///   `update_experiment_summary` writes only to a `running` experiment.
 /// - `put_item_result` inserts or replaces the result of `(experiment, item)` and gives
 ///   it the experiment's next `seq` (from 1, in the same atomic step as the write and
 ///   the check that the experiment is not terminal), so the `seq`s an experiment's
@@ -93,9 +94,9 @@ pub trait ExperimentStore: Send + Sync {
         Err(Error::unsupported("this experiment store keeps no leases"))
     }
 
-    /// Extends the lease to `ttl` from now when `owner` holds it live; `Ok(false)`
-    /// otherwise (expired, another owner, no lease, missing experiment). Provided:
-    /// `unsupported`.
+    /// Extends the lease to `ttl` from now when `owner` holds it live and the experiment is
+    /// not terminal; `Ok(false)` otherwise (expired, another owner, no lease, terminal or
+    /// missing experiment). Provided: `unsupported`.
     async fn renew_experiment_claim(
         &self,
         tenant: &TenantId,

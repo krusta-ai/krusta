@@ -1455,8 +1455,8 @@ pub trait ExperimentStore: Send + Sync {
     /// `Claimed`.
     async fn claim_experiment(&self, tenant: &TenantId, id: &ExperimentId,
         owner: &WorkerId, ttl: ClaimTtl) -> Result<ExperimentClaimOutcome>;
-    /// Extends the lease when `owner` holds it live; `Ok(false)` otherwise (expired,
-    /// another owner, missing). By owner, not by fence: one runner per experiment, and
+    /// Extends the lease when `owner` holds it live and the experiment is not terminal;
+    /// `Ok(false)` otherwise (expired, another owner, terminal, missing). By owner, not by fence: one runner per experiment, and
     /// every write it makes is already conditional on `Running`.
     async fn renew_experiment_claim(&self, tenant: &TenantId, id: &ExperimentId,
         owner: &WorkerId, ttl: ClaimTtl) -> Result<bool>;

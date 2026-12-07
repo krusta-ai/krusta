@@ -1,10 +1,11 @@
 //! Conformance suite for [`ExperimentStore`] (RFC 0017).
 //!
-//! Every check works in its own tenants (see [`unique_name`](crate::unique_name)), so the
-//! suite passes on a shared, non-empty store. Only `list_lapsed_experiments` reaches across
-//! tenants: its check reads only its own tenant's entries, gives its unleased experiments
-//! `created_at` values from 1970 so they sort before anything a real run writes, and
-//! deletes what it created.
+//! Every check works in its own tenants (see [`unique_name`](crate::unique_name)) and
+//! deletes the experiments it created, so the suite passes on a shared, non-empty store.
+//! Only `list_lapsed_experiments` reaches across tenants: its check reads only its own
+//! tenants' entries, which it lists with the largest limit, so the store must hold fewer
+//! than [`MAX_EXPERIMENT_BATCH`] lapsed experiments from elsewhere (recovery fails them in
+//! a real deployment).
 //!
 //! The lease checks run only when `claim_experiment` is supported; otherwise they check
 //! that the other two lease methods answer `unsupported` too. Checks that wait for a lease
@@ -53,6 +54,7 @@ where
     cancel_sets_the_flag(make()).await;
     list_experiments_pages_newest_first(make()).await;
     results_get_increasing_seqs(make()).await;
+    concurrent_results_get_distinct_seqs(make()).await;
     results_need_a_live_experiment(make()).await;
     list_item_results_pages_by_item(make()).await;
     item_results_since_reads_by_seq(make()).await;
@@ -139,6 +141,28 @@ async fn get(store: &impl ExperimentStore, tenant: &TenantId, id: &str) -> Optio
         .expect("get_experiment")
 }
 
+/// Deletes every experiment of `tenants`, so a shared store does not fill with lapsed
+/// experiments that would crowd out the lapse check's own.
+async fn clean_up(store: &impl ExperimentStore, tenants: &[&TenantId]) {
+    for tenant in tenants {
+        loop {
+            let listed = store
+                .list_experiments(tenant, None, &PageRequest::first(100))
+                .await
+                .expect("list_experiments");
+            if listed.items.is_empty() {
+                break;
+            }
+            for experiment in listed.items {
+                store
+                    .delete_experiment(tenant, &experiment.id)
+                    .await
+                    .expect("delete_experiment");
+            }
+        }
+    }
+}
+
 fn code<T>(result: Result<T>) -> Option<ErrorCode> {
     result.err().map(|err| err.code())
 }
@@ -166,6 +190,7 @@ async fn experiments_round_trip(store: impl ExperimentStore) {
         .expect("the same id in another tenant");
     assert_eq!(get(&store, &b, "exp_1").await, Some(other));
     assert_eq!(get(&store, &a, "exp_1").await, Some(stored));
+    clean_up(&store, &[&a, &b]).await;
 }
 
 #[expect(
@@ -271,6 +296,28 @@ async fn transitions_are_conditional(store: impl ExperimentStore) {
         .expect("a second writer");
     assert!(!moved, "a terminal experiment never moves again");
     assert_eq!(get(&store, &a, "exp_1").await, Some(failed));
+
+    let cancelled = experiment_id("exp_2");
+    store
+        .create_experiment(&experiment(&a, "exp_2", "ds_1", 1_000))
+        .await
+        .expect("create");
+    let moved = store
+        .transition_experiment(
+            &a,
+            &cancelled,
+            ExperimentStatus::Pending,
+            ExperimentStatus::Cancelled,
+            Some(&stopped()),
+        )
+        .await
+        .expect("to cancelled");
+    assert!(moved);
+    let cancelled = get(&store, &a, "exp_2").await.expect("stored");
+    assert_eq!(cancelled.error, None, "an error only goes with `failed`");
+    assert!(cancelled.finished_at.is_some(), "finished_at is set");
+    assert_eq!(cancelled.started_at, None);
+    clean_up(&store, &[&a]).await;
 }
 
 async fn summaries_need_a_running_experiment(store: impl ExperimentStore) {
@@ -322,6 +369,8 @@ async fn summaries_need_a_running_experiment(store: impl ExperimentStore) {
         .await
         .expect("to completed");
     assert!(moved);
+    let completed = get(&store, &a, "exp_1").await.expect("stored");
+    assert!(completed.finished_at.is_some(), "finished_at is set");
     let mut late = ExperimentSummary::default();
     late.total = 9;
     let written = store
@@ -338,6 +387,7 @@ async fn summaries_need_a_running_experiment(store: impl ExperimentStore) {
         get(&store, &a, "exp_1").await.expect("stored").summary,
         summary
     );
+    clean_up(&store, &[&a]).await;
 }
 
 async fn cancel_sets_the_flag(store: impl ExperimentStore) {
@@ -364,6 +414,7 @@ async fn cancel_sets_the_flag(store: impl ExperimentStore) {
         .request_cancel(&a, &experiment_id("exp_missing"))
         .await;
     assert_eq!(code(missing), Some(ErrorCode::NotFound));
+    clean_up(&store, &[&a]).await;
 }
 
 async fn list_ids(
@@ -444,6 +495,7 @@ async fn list_experiments_pages_newest_first(store: impl ExperimentStore) {
     };
     let listed = store.list_experiments(&a, None, &malformed).await;
     assert_eq!(code(listed), Some(ErrorCode::InvalidInput));
+    clean_up(&store, &[&a, &b]).await;
 }
 
 async fn results_get_increasing_seqs(store: impl ExperimentStore) {
@@ -480,6 +532,39 @@ async fn results_get_increasing_seqs(store: impl ExperimentStore) {
         [expected_retry, expected_second],
         "a retry replaces"
     );
+    clean_up(&store, &[&a]).await;
+}
+
+async fn concurrent_results_get_distinct_seqs(store: impl ExperimentStore) {
+    let a = tenant("experiment-concurrent-seqs");
+    let stored = experiment(&a, "exp_1", "ds_1", 1_000);
+    create_running(&store, &stored).await;
+    let writes: Vec<ItemResult> = (0..20)
+        .map(|n| result("exp_1", &format!("item_{n:02}"), None))
+        .collect();
+    let returned = futures_util::future::join_all(
+        writes
+            .iter()
+            .map(|written| store.put_item_result(&a, written)),
+    )
+    .await;
+    let mut seqs: Vec<u64> = returned
+        .into_iter()
+        .map(|seq| seq.expect("concurrent put_item_result"))
+        .collect();
+    seqs.sort_unstable();
+    let read: Vec<u64> = store
+        .item_results_since(&a, &stored.id, 0, MAX_EXPERIMENT_BATCH)
+        .await
+        .expect("item_results_since")
+        .iter()
+        .map(|result| result.seq)
+        .collect();
+    assert_eq!(read, seqs, "each write has its own seq, read back in order");
+    let mut distinct = seqs.clone();
+    distinct.dedup();
+    assert_eq!(distinct, seqs, "no two writes share a seq");
+    clean_up(&store, &[&a]).await;
 }
 
 async fn results_need_a_live_experiment(store: impl ExperimentStore) {
@@ -525,6 +610,7 @@ async fn results_need_a_live_experiment(store: impl ExperimentStore) {
         .await
         .expect("list");
     assert_eq!(listed.items.len(), 1);
+    clean_up(&store, &[&a]).await;
 }
 
 async fn list_item_results_pages_by_item(store: impl ExperimentStore) {
@@ -571,6 +657,7 @@ async fn list_item_results_pages_by_item(store: impl ExperimentStore) {
     };
     let listed = store.list_item_results(&a, &stored.id, &malformed).await;
     assert_eq!(code(listed), Some(ErrorCode::InvalidInput));
+    clean_up(&store, &[&a]).await;
 }
 
 async fn item_results_since_reads_by_seq(store: impl ExperimentStore) {
@@ -615,6 +702,7 @@ async fn item_results_since_reads_by_seq(store: impl ExperimentStore) {
         .await
         .expect("another tenant");
     assert_eq!(other, Vec::new());
+    clean_up(&store, &[&a]).await;
 }
 
 async fn delete_removes_results(store: impl ExperimentStore) {
@@ -668,6 +756,7 @@ async fn delete_removes_results(store: impl ExperimentStore) {
         .await
         .expect("another tenant");
     assert_eq!(other.len(), 1);
+    clean_up(&store, &[&a, &b]).await;
 }
 
 async fn purge(store: &impl ExperimentStore, tenant: &TenantId, ds: &str, id: &str) -> Vec<u128> {
@@ -684,6 +773,10 @@ async fn purge(store: &impl ExperimentStore, tenant: &TenantId, ds: &str, id: &s
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "a flat scenario: rustfmt spreads each call over several lines"
+)]
 async fn purge_keeps_trace_ids_in_a_tombstone(store: impl ExperimentStore) {
     let a = tenant("experiment-purge-a");
     let b = tenant("experiment-purge-b");
@@ -691,6 +784,7 @@ async fn purge_keeps_trace_ids_in_a_tombstone(store: impl ExperimentStore) {
         (&a, "exp_1", "ds_1"),
         (&a, "exp_2", "ds_1"),
         (&a, "exp_3", "ds_2"),
+        (&a, "exp_4", "ds_1"),
         (&b, "exp_1", "ds_1"),
     ] {
         create_running(&store, &experiment(tenant, id, ds, 1_000)).await;
@@ -700,6 +794,7 @@ async fn purge_keeps_trace_ids_in_a_tombstone(store: impl ExperimentStore) {
         (&a, "exp_1", "item_2", Some(9)),
         (&a, "exp_2", "item_1", Some(1)),
         (&a, "exp_3", "item_1", Some(5)),
+        (&a, "exp_4", "item_1", None),
         (&b, "exp_1", "item_1", Some(7)),
     ] {
         store
@@ -726,6 +821,11 @@ async fn purge_keeps_trace_ids_in_a_tombstone(store: impl ExperimentStore) {
     assert_eq!(items(&a, "exp_1").await, ["item_2"]);
     assert_eq!(items(&a, "exp_2").await, Vec::<String>::new());
     assert_eq!(items(&a, "exp_3").await, ["item_1"], "another dataset");
+    assert_eq!(
+        items(&a, "exp_4").await,
+        Vec::<String>::new(),
+        "a result without a trace is deleted too"
+    );
     assert_eq!(items(&b, "exp_1").await, ["item_1"], "another tenant");
 
     assert_eq!(
@@ -762,6 +862,11 @@ async fn purge_keeps_trace_ids_in_a_tombstone(store: impl ExperimentStore) {
         [7],
         "b kept its own"
     );
+    store
+        .drop_purge_tombstones(&b, &ds, &id)
+        .await
+        .expect("drop in b");
+    clean_up(&store, &[&a, &b]).await;
 }
 
 #[expect(
@@ -870,6 +975,12 @@ async fn leases_are_all_or_nothing<Fut: Future<Output = ()>>(
         store.claim_experiment(&a, &id, &one, long).await,
         Ok(ExperimentClaimOutcome::Finished)
     ));
+    let renewed = store
+        .renew_experiment_claim(&a, &id, &two, long)
+        .await
+        .expect("renew");
+    assert!(!renewed, "a finished experiment's lease is never renewed");
+    clean_up(&store, &[&a]).await;
 }
 
 #[expect(
@@ -975,19 +1086,7 @@ async fn lapsed_experiments_span_tenants<Fut: Future<Output = ()>>(
         "recent expiries wait"
     );
 
-    for (tenant, id) in [
-        (&a, "exp_old"),
-        (&b, "exp_older"),
-        (&a, "exp_done"),
-        (&a, "exp_live"),
-        (&a, "exp_expired"),
-        (&a, "exp_pending_expired"),
-    ] {
-        store
-            .delete_experiment(tenant, &experiment_id(id))
-            .await
-            .expect("clean up");
-    }
+    clean_up(&store, &[&a, &b]).await;
 }
 
 async fn lapsed_limits_are_checked(store: impl ExperimentStore) {

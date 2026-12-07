@@ -1451,4 +1451,19 @@ mod tests {
         assert_eq!(serde_json::from_value::<ExperimentRef>(wire)?, reference);
         Ok(())
     }
+
+    #[test]
+    fn purged_results_are_sorted_distinct_and_capped() {
+        let purged = PurgedResults::new([3, 1, 3].map(TraceId::from_u128));
+        assert_eq!(purged.trace_ids, [1, 3].map(TraceId::from_u128));
+        assert!(!purged.truncated);
+
+        let many = (0..=MAX_PURGED_TRACE_IDS as u128)
+            .rev()
+            .map(TraceId::from_u128);
+        let purged = PurgedResults::new(many);
+        assert_eq!(purged.trace_ids.len(), MAX_PURGED_TRACE_IDS);
+        assert_eq!(purged.trace_ids.first(), Some(&TraceId::from_u128(0)));
+        assert!(purged.truncated);
+    }
 }

@@ -239,7 +239,9 @@ impl ExperimentStore for MemoryExperimentStore {
         let mut state = lock(&self.state)?;
         let now = Timestamp::now();
         match state.get_mut(tenant, id) {
-            Some(stored) if holds_live(stored, owner, now) => {
+            Some(stored)
+                if !stored.experiment.status.is_terminal() && holds_live(stored, owner, now) =>
+            {
                 stored.lease = Some(ExperimentLease::new(
                     id.clone(),
                     owner.clone(),
