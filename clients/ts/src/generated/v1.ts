@@ -241,6 +241,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/traces/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query traces
+         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. The filter looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). Only traces whose runs the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. Answers 501 unsupported when the server keeps no trace store.
+         */
+        post: operations["queryTraces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/traces/aggregate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Aggregate spans
+         * @description Measures the spans in `time` that match `filter`, grouped by `group_by` and optionally split into buckets of `bucket_ms`. Looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). A store that cannot aggregate answers 501 unsupported.
+         */
+        post: operations["aggregateTraces"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/traces/{trace_id}": {
         parameters: {
             query?: never;
@@ -393,6 +433,26 @@ export interface paths {
         get: operations["getDatasetItemHistory"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/spans/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query spans
+         * @description Spans that match `filter`, across traces, newest first by start time. Looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). Answers 501 unsupported when the server keeps no trace store.
+         */
+        post: operations["querySpans"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1370,8 +1430,389 @@ export interface components {
             /** @description Id of the trace. */
             trace_id: components["schemas"]["TraceId"];
         };
+        /** @description A span attribute key (flat, not a path). */
+        AttributeKey: string;
+        /** @description A string in a filter, 1 to 256 bytes (maxLength counts characters; the server counts UTF-8 bytes). */
+        FilterText: string;
+        /**
+         * @description A JSON scalar an attribute filter compares with. Numbers compare as `f64` in every
+         *     backend, so `1` equals `1.0`; comparisons are type-strict otherwise (`"1"` is not `1`).
+         *
+         *     ```
+         *     use krusta_core::observe::ScalarValue;
+         *
+         *     let v: ScalarValue = serde_json::from_str(r#""ok""#)?;
+         *     assert!(matches!(v, ScalarValue::String(_)));
+         *     assert!(matches!(serde_json::from_str::<ScalarValue>("1.5")?, ScalarValue::Number(_)));
+         *     assert!(serde_json::from_str::<ScalarValue>("[1]").is_err());
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        ScalarValue: boolean | number | components["schemas"]["FilterText"];
+        /**
+         * @description A condition on an attribute value. Tagged with `type`.
+         *
+         *     ```
+         *     use krusta_core::observe::FilterOp;
+         *
+         *     let op: FilterOp = serde_json::from_str(r#"{"type":"gte","value":2}"#)?;
+         *     assert_eq!(op, FilterOp::Gte { value: 2.0 });
+         *     assert!(serde_json::from_str::<FilterOp>(r#"{"type":"in","values":[]}"#).is_err());
+         *     assert!(serde_json::from_str::<FilterOp>(r#"{"type":"regex"}"#).is_err());
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        FilterOp: {
+            /** @constant */
+            type: "exists";
+        } | {
+            /** @constant */
+            type: "missing";
+        } | {
+            /** @constant */
+            type: "eq";
+            /** @description The value. */
+            value: components["schemas"]["ScalarValue"];
+        } | {
+            /** @constant */
+            type: "ne";
+            /** @description The value. */
+            value: components["schemas"]["ScalarValue"];
+        } | {
+            /** @constant */
+            type: "in";
+            /** @description The values. */
+            values: components["schemas"]["ScalarValue"][];
+        } | {
+            /** @constant */
+            type: "gt";
+            /**
+             * Format: double
+             * @description The value.
+             */
+            value: number;
+        } | {
+            /** @constant */
+            type: "gte";
+            /**
+             * Format: double
+             * @description The value.
+             */
+            value: number;
+        } | {
+            /** @constant */
+            type: "lt";
+            /**
+             * Format: double
+             * @description The value.
+             */
+            value: number;
+        } | {
+            /** @constant */
+            type: "lte";
+            /**
+             * Format: double
+             * @description The value.
+             */
+            value: number;
+        } | {
+            /** @description The text. */
+            text: components["schemas"]["FilterText"];
+            /** @constant */
+            type: "contains";
+        };
+        /** @description A condition on one span attribute. */
+        AttributeFilter: {
+            /** @description The attribute. */
+            key: components["schemas"]["AttributeKey"];
+            /** @description The condition. */
+            op: components["schemas"]["FilterOp"];
+        };
         /** @description What a span represents. Maps to the `krusta.span.kind` attribute. */
         SpanKind: "agent" | "model" | "tool" | "workflow" | "step" | "custom";
+        /** @description A duration in nanoseconds, as a decimal string (a JSON number would lose precision). */
+        DurationNanos: string;
+        /** @description Status of a span, as a filter value. */
+        StatusFilter: "unset" | "ok" | "error";
+        /**
+         * @description A half-open time range `[start, end)` on span start times. Either end may be open,
+         *     except in an [`AggregateQuery`], which needs both.
+         *
+         *     ```
+         *     use krusta_core::observe::TimeRange;
+         *     use krusta_core::trace::UnixNanos;
+         *
+         *     let range = TimeRange::new(Some(UnixNanos(10)), Some(UnixNanos(20)))?;
+         *     assert!(range.contains(UnixNanos(10)));
+         *     assert!(!range.contains(UnixNanos(20)));
+         *     assert!(TimeRange::new(Some(UnixNanos(20)), Some(UnixNanos(10))).is_err());
+         *     assert!(TimeRange::all().contains(UnixNanos(0)));
+         *     # Ok::<(), krusta_core::Error>(())
+         *     ```
+         */
+        TimeRange: {
+            /** @description Exclusive end, nanoseconds since the Unix epoch. */
+            end_unix_nano?: components["schemas"]["UnixNanos"] | null;
+            /** @description Inclusive start, nanoseconds since the Unix epoch. */
+            start_unix_nano?: components["schemas"]["UnixNanos"] | null;
+        };
+        /**
+         * @description Conditions on spans. Every set field must hold. The default matches every span.
+         *
+         *     ```
+         *     use krusta_core::observe::SpanFilter;
+         *     use krusta_core::trace::SpanKind;
+         *
+         *     let filter: SpanFilter = serde_json::from_str(r#"{"kinds":["model"],"status":"error"}"#)?;
+         *     assert_eq!(filter.kinds, vec![SpanKind::Model]);
+         *     // Unknown kinds are refused, not read as `custom`.
+         *     assert!(serde_json::from_str::<SpanFilter>(r#"{"kinds":["teleport"]}"#).is_err());
+         *     assert_eq!(serde_json::to_string(&SpanFilter::default())?, "{}");
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        SpanFilter: {
+            /** @description `gen_ai.agent.name`. */
+            agent_id?: components["schemas"]["AgentId"] | null;
+            /** @description Up to 20 attribute conditions. */
+            attributes?: components["schemas"]["AttributeFilter"][];
+            /**
+             * @description Any of up to 16 kinds; empty means any kind. Names the server does not know are
+             *     refused (`custom` is a known name).
+             */
+            kinds?: components["schemas"]["SpanKind"][];
+            /** @description Minimum duration. */
+            min_duration_nano?: components["schemas"]["DurationNanos"] | null;
+            /** @description `gen_ai.request.model`. */
+            model?: components["schemas"]["FilterText"] | null;
+            /** @description Exact span name. */
+            name?: components["schemas"]["FilterText"] | null;
+            /** @description `gen_ai.provider.name`. */
+            provider?: components["schemas"]["FilterText"] | null;
+            /** @description `krusta.run.id`. */
+            run_id?: components["schemas"]["RunId"] | null;
+            /** @description Status of the span. */
+            status?: components["schemas"]["StatusFilter"] | null;
+            /** @description `gen_ai.conversation.id`. */
+            thread_id?: components["schemas"]["ThreadId"] | null;
+            /** @description Start time of the span. */
+            time?: components["schemas"]["TimeRange"];
+            /** @description `gen_ai.tool.name`. */
+            tool?: components["schemas"]["ToolName"] | null;
+            /** @description Trace of the span. */
+            trace_id?: components["schemas"]["TraceId"] | null;
+        };
+        /**
+         * @description Conditions on traces: the root span must match `root` and, when set, some span of the
+         *     trace must match `has_span`.
+         *
+         *     `root.run_id` matches the root span's own run; use `has_span` for "any span of run X".
+         */
+        TraceFilter: {
+            /** @description A condition some span of the trace must meet. */
+            has_span?: components["schemas"]["SpanFilter"] | null;
+            /**
+             * @description Conditions on the root span.
+             * @default {}
+             */
+            root: components["schemas"]["SpanFilter"];
+        };
+        /**
+         * TraceQueryRequest
+         * @description The body of `POST /v1/traces/query` (RFC 0013, "HTTP routes"): the traces whose root
+         *     matches `filter`, a page at a time. `limit` is 1 to
+         *     [`MAX_PAGE_SIZE`](crate::page::MAX_PAGE_SIZE), [`DEFAULT_QUERY_LIMIT`] when absent;
+         *     the server answers `invalid_input` outside that range.
+         *
+         *     ```
+         *     use krusta_core::observe::{StatusFilter, TraceQueryRequest};
+         *
+         *     let body: TraceQueryRequest =
+         *         serde_json::from_str(r#"{"filter":{"root":{"status":"error"}},"limit":10}"#)?;
+         *     assert_eq!(body.filter.root.status, Some(StatusFilter::Error));
+         *     assert_eq!(body.cursor, None);
+         *     assert_eq!(serde_json::from_str::<TraceQueryRequest>("{}")?.limit, 50);
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        "TraceQueryRequest.schema": {
+            /** @description `next_cursor` of the previous page. */
+            cursor?: string | null;
+            /**
+             * @description Conditions on the traces; empty matches every trace.
+             * @default {
+             *       "root": {}
+             *     }
+             */
+            filter: components["schemas"]["TraceFilter"];
+            /**
+             * Format: uint32
+             * @description Items per page.
+             * @default 50
+             */
+            limit: number;
+        };
+        Percentile: number;
+        /** @description How the numbers of a group are combined. Tagged with `type`. */
+        NumericAgg: {
+            /** @constant */
+            type: "sum";
+        } | {
+            /** @constant */
+            type: "avg";
+        } | {
+            /** @constant */
+            type: "min";
+        } | {
+            /** @constant */
+            type: "max";
+        } | {
+            /** @description Which percentile. */
+            p: components["schemas"]["Percentile"];
+            /** @constant */
+            type: "percentile";
+        };
+        /** @description A grouping key of an aggregation. Tagged with `type`. */
+        Dimension: {
+            /** @constant */
+            type: "agent";
+        } | {
+            /** @constant */
+            type: "model";
+        } | {
+            /** @constant */
+            type: "provider";
+        } | {
+            /** @constant */
+            type: "tool";
+        } | {
+            /** @constant */
+            type: "kind";
+        } | {
+            /** @constant */
+            type: "status";
+        } | {
+            /** @constant */
+            type: "name";
+        } | {
+            /** @description The attribute. */
+            key: components["schemas"]["AttributeKey"];
+            /** @constant */
+            type: "attribute";
+        };
+        /** @description A number computed over the spans of a group. Tagged with `type`. */
+        Measure: {
+            /** @constant */
+            type: "count";
+        } | {
+            /** @constant */
+            type: "error_count";
+        } | {
+            /** @description How to combine. */
+            agg: components["schemas"]["NumericAgg"];
+            /** @constant */
+            type: "duration";
+        } | {
+            /** @description How to combine. */
+            agg: components["schemas"]["NumericAgg"];
+            /** @constant */
+            type: "input_tokens";
+        } | {
+            /** @description How to combine. */
+            agg: components["schemas"]["NumericAgg"];
+            /** @constant */
+            type: "output_tokens";
+        } | {
+            /** @description How to combine. */
+            agg: components["schemas"]["NumericAgg"];
+            /** @description The attribute. */
+            key: components["schemas"]["AttributeKey"];
+            /** @constant */
+            type: "attribute";
+        };
+        /**
+         * AggregateQuery
+         * @description An aggregation: spans matching `filter` in `time`, grouped by `group_by`, measured by
+         *     `measures`, optionally split into time buckets aligned at multiples of `bucket_ms`
+         *     since the Unix epoch.
+         *
+         *     Built with [`AggregateQuery::new`] and its setters, or read from JSON; both check the
+         *     limits of RFC 0013.
+         *
+         *     ```
+         *     use krusta_core::observe::{AggregateQuery, Dimension, Measure, TimeRange};
+         *     use krusta_core::trace::UnixNanos;
+         *
+         *     let day = 86_400_000_000_000;
+         *     let time = TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(day)))?;
+         *     let query = AggregateQuery::new(time, vec![Measure::Count, Measure::ErrorCount])?
+         *         .with_group_by(vec![Dimension::Agent])?
+         *         .with_bucket_ms(Some(3_600_000))?;
+         *     assert_eq!(query.limit(), 100);
+         *
+         *     // An open range would scan the whole store.
+         *     assert!(AggregateQuery::new(TimeRange::all(), vec![Measure::Count]).is_err());
+         *     // 24 hourly buckets times 1000 groups is more than 10 000 rows.
+         *     assert!(query.with_limit(Some(1000)).is_err());
+         *     # Ok::<(), krusta_core::Error>(())
+         *     ```
+         */
+        "AggregateQuery.schema": {
+            /**
+             * Format: uint64
+             * @description Bucket width in milliseconds (1 second to 31 days). Absent: one bucket.
+             */
+            bucket_ms?: number | null;
+            /**
+             * @description Which spans; its `time` must be empty.
+             * @default {}
+             */
+            filter: components["schemas"]["SpanFilter"];
+            /** @description 0 to 3 dimensions. */
+            group_by?: components["schemas"]["Dimension"][];
+            /**
+             * Format: uint32
+             * @description Groups returned at most, by the first measure descending (1 to 1000, default 100).
+             */
+            limit?: number | null;
+            /** @description 1 to 10 measures. */
+            measures: components["schemas"]["Measure"][];
+            /** @description Required on both ends; at most 400 days long. */
+            time: components["schemas"]["TimeRange"];
+        };
+        /**
+         * @description A value in an aggregation result: a JSON scalar of any length, or `null` when the
+         *     span had no value for the dimension.
+         */
+        GroupValue: boolean | number | string;
+        /** @description One group in one bucket. */
+        AggregateRow: {
+            /**
+             * Format: int64
+             * @description Bucket start in milliseconds since the Unix epoch; absent without buckets.
+             */
+            bucket_start_ms?: number | null;
+            /** @description One value per dimension, in order; `null` when the span had no value. */
+            group: (components["schemas"]["GroupValue"] | null)[];
+            /** @description One value per measure, in order; `null` when no span had a value. */
+            values: (number | null)[];
+        };
+        /**
+         * AggregateResult
+         * @description The answer to an [`AggregateQuery`].
+         */
+        "AggregateResult.schema": {
+            /**
+             * @description One row per group and bucket, by bucket start, then by the first measure
+             *     descending.
+             */
+            rows: components["schemas"]["AggregateRow"][];
+            /**
+             * @description Whether groups beyond `limit` were left out.
+             * @default false
+             */
+            truncated: boolean;
+        };
         /** @description OpenTelemetry span id: 16 lowercase hex characters. */
         SpanId: string;
         /** @description A finished span. */
@@ -1714,6 +2155,62 @@ export interface components {
             item?: components["schemas"]["DatasetItem"] | null;
             /** @description Version the revision was written at. */
             version: components["schemas"]["DatasetVersion"];
+        };
+        /**
+         * SpanQueryRequest
+         * @description The body of `POST /v1/spans/query` (RFC 0013, "HTTP routes"): the spans that match
+         *     `filter`, across traces, a page at a time. `limit` is as in [`TraceQueryRequest`].
+         *
+         *     ```
+         *     use krusta_core::observe::SpanQueryRequest;
+         *     use krusta_core::trace::SpanKind;
+         *
+         *     let body: SpanQueryRequest = serde_json::from_str(r#"{"filter":{"kinds":["tool"]}}"#)?;
+         *     assert_eq!(body.filter.kinds, vec![SpanKind::Tool]);
+         *     assert_eq!(body.limit, 50);
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        "SpanQueryRequest.schema": {
+            /** @description `next_cursor` of the previous page. */
+            cursor?: string | null;
+            /**
+             * @description Conditions on the spans; empty matches every span.
+             * @default {}
+             */
+            filter: components["schemas"]["SpanFilter"];
+            /**
+             * Format: uint32
+             * @description Items per page.
+             * @default 50
+             */
+            limit: number;
+        };
+        /**
+         * SpanRecord
+         * @description A finished span.
+         */
+        "SpanRecord.schema": {
+            /** @description Attributes. Keys follow OpenTelemetry conventions; see [`attr`]. */
+            attributes?: {
+                [key: string]: unknown;
+            };
+            /** @description End, nanoseconds since the Unix epoch. */
+            end_time_unix_nano: components["schemas"]["UnixNanos"];
+            /** @description What the span represents. */
+            kind: components["schemas"]["SpanKind"];
+            /** @description Span name, for example `chat claude-sonnet-5-5`. */
+            name: string;
+            /** @description Parent span, absent for the root. */
+            parent_span_id?: components["schemas"]["SpanId"] | null;
+            /** @description The span's own id. */
+            span_id: components["schemas"]["SpanId"];
+            /** @description Start, nanoseconds since the Unix epoch. */
+            start_time_unix_nano: components["schemas"]["UnixNanos"];
+            /** @description Outcome. */
+            status: components["schemas"]["SpanStatus"];
+            /** @description Trace the span belongs to. */
+            trace_id: components["schemas"]["TraceId"];
         };
     };
     responses: {
@@ -2122,6 +2619,63 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    queryTraces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TraceQueryRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description A page of traces, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["TraceSummary.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    aggregateTraces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AggregateQuery.schema"];
+            };
+        };
+        responses: {
+            /** @description One row per group and bucket. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AggregateResult.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
     getTrace: {
         parameters: {
             query?: never;
@@ -2428,6 +2982,36 @@ export interface operations {
                 content: {
                     "application/json": {
                         items: components["schemas"]["ItemRevision.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    querySpans: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpanQueryRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description A page of spans, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["SpanRecord.schema"][];
                         next_cursor?: string;
                     };
                 };
