@@ -52,9 +52,9 @@ mod journal;
 /// - The run journal (RFC 0012) is `krusta_steps`, keyed by `(tenant_id, run_id, seq)` and
 ///   deleted with its run. Each journal write locks the claim row `FOR SHARE` like the
 ///   fenced writes and then writes conditionally, so of two writers of one `seq` or
-///   attempt exactly one wins; `finish_step` locks the run row first and writes the step
-///   and the run in one transaction. `retry_step` starts the new attempt at the database
-///   clock.
+///   attempt exactly one wins. `begin_step` and `finish_step` lock the run row first, in
+///   the order of `claim_run`, and `finish_step` writes the step and the run in one
+///   transaction. `retry_step` starts the new attempt at the database clock.
 /// - Queued-run records live in their own table, keyed by tenant and run id, with no
 ///   foreign key to the run: `delete_queued_run` never touches the run, and nothing
 ///   deletes a record but `delete_queued_run` (the store has no run deletion; checkpoints

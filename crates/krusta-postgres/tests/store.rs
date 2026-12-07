@@ -403,8 +403,70 @@ async fn corrupt_stored_steps_are_backend_errors() {
     db.drop().await;
 }
 
+/// A worker whose claim expired begins a step while another worker takes the run over:
+/// the two lock the run row and the claim row in the same order, so neither deadlocks
+/// (which Postgres would report as an error). The step is written before the takeover
+/// or refused with `conflict` after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_racing_a_takeover_never_deadlocks() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    use krusta_core::journal::{StepKind, StepRecord};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let local = TenantId::local();
+    let client = db.pool.get().await.unwrap();
+    for _ in 0..30 {
+        let mut run = Run::for_agent(AgentId::try_from("a").unwrap());
+        run.transition(RunStatus::Running).unwrap();
+        store.put_run(&run).await.unwrap();
+        let ClaimOutcome::Claimed(claim) = store
+            .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("the first claim was not taken");
+        };
+        client
+            .execute(
+                "UPDATE krusta_run_claims SET expires_at = 0 WHERE run_id = $1",
+                &[&run.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let record = StepRecord::started(
+            local.clone(),
+            run.id.clone(),
+            0,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp::now(),
+        );
+        let (fence, other_worker) = (claim.fence(), WorkerId::generate());
+        let (began, taken) = tokio::join!(
+            store.begin_step(&local, &record, &fence),
+            store.claim_run(&local, &run.id, &other_worker, ClaimTtl::DEFAULT)
+        );
+        assert!(
+            matches!(taken, Ok(ClaimOutcome::Claimed(_))),
+            "takeover: {taken:?}"
+        );
+        assert!(
+            began
+                .as_ref()
+                .map_or_else(|err| err.code() == ErrorCode::Conflict, |()| true),
+            "begin_step: {began:?}"
+        );
+    }
+    drop(client);
+    db.drop().await;
+}
+
 /// Two workers holding the same fence (a duplicated message, say) race to begin the same
-/// `seq`, then to finish it: each time exactly one wins and the other gets `conflict`.
+/// `seq`, then to retry it, then to finish it: each time exactly one wins and the other
+/// gets `conflict`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_journal_writes_of_one_step_let_exactly_one_win() {
     use krusta_core::claim::{ClaimOutcome, ClaimTtl};
@@ -449,7 +511,13 @@ async fn concurrent_journal_writes_of_one_step_let_exactly_one_win() {
                 store.begin_step(&local, &record, &fence)
             );
             one_winner([a, b], "begin_step");
+            let (a, b) = tokio::join!(
+                store.retry_step(&local, &run.id, seq, 1, &fence),
+                store.retry_step(&local, &run.id, seq, 1, &fence)
+            );
+            one_winner([a, b], "retry_step");
             let mut finished = record;
+            finished.attempt = 2;
             finished.state = StepState::Cancelled;
             finished.finished_at = Some(Timestamp::now());
             let (a, b) = tokio::join!(

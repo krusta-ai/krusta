@@ -3,7 +3,10 @@
 //!
 //! Each write runs in one transaction that locks the claim row of its fence (`FOR SHARE`,
 //! [`lock_current`]) before it writes, so a takeover waits for it and it never writes
-//! under a generation that is no longer current. The writes themselves are conditional:
+//! under a generation that is no longer current. `begin_step` and `finish_step` lock the
+//! run row before the claim row, the order of `claim_run`: the foreign key of a new step
+//! locks the run row (`FOR KEY SHARE`) when it is checked, which after the claim row
+//! would deadlock with a takeover. The writes themselves are conditional:
 //! `begin_step` inserts only the run's next `seq` (`ON CONFLICT DO NOTHING`), and
 //! `retry_step` and `finish_step` update only a `started` record at the expected
 //! attempt. Under READ COMMITTED a concurrent writer of the same row waits, then
@@ -37,8 +40,16 @@ pub(super) async fn begin(
 ) -> Result<()> {
     let mut client = pool.get().await.map_err(Error::backend)?;
     let tx = client.transaction().await.map_err(Error::backend)?;
-    lock_current(&tx, tenant, fence).await?;
     let run = fence.run_id();
+    // The lock the foreign key of the new step takes anyway, taken before the claim row.
+    execute_tx(
+        &tx,
+        "SELECT 1 FROM krusta_runs WHERE tenant_id = $1::TEXT AND id = $2::TEXT \
+         FOR KEY SHARE",
+        &[&tenant.as_str(), &run.as_str()],
+    )
+    .await?;
+    lock_current(&tx, tenant, fence).await?;
     // A `seq` above `i64::MAX` is never the next one: the column holds no larger value.
     let inserted = match i64::try_from(record.seq) {
         Ok(seq) => {
