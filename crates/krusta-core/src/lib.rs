@@ -27,6 +27,7 @@ pub mod id;
 pub mod journal;
 pub mod limits;
 pub mod message;
+pub mod observe;
 pub mod page;
 pub mod policy;
 pub mod principal;

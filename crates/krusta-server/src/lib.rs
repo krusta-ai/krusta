@@ -28,6 +28,7 @@
 
 mod access;
 mod auth;
+mod claims;
 mod error;
 mod routes;
 mod runs;

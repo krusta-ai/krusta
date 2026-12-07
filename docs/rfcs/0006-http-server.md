@@ -136,7 +136,12 @@ impl ServerBuilder {
     pub fn store(self, store: Arc<dyn Store>) -> Self;          // default: MemoryStore
     /// build() fails with invalid_input unless `store` was called (no MemoryStore fallback).
     pub fn require_store(self) -> Self;
-    pub fn traces(self, traces: Arc<dyn TraceQuery>) -> Self;   // default: none (501 unsupported)
+    /// Durable or in-memory trace storage (RFC 0013). Default: none (501 unsupported).
+    pub fn trace_store(self, traces: Arc<dyn TraceStore>) -> Self;
+    /// Deletes traces older than the policy in a background task (RFC 0013, Retention).
+    pub fn trace_retention(self, policy: RetentionPolicy) -> Self;
+    /// Timeout of each trace store call made by a route. Default: 10 seconds.
+    pub fn trace_query_timeout(self, timeout: Duration) -> Self;
     pub fn auth(self, auth: Arc<dyn Authenticator>) -> Self;    // default: none (open API)
     /// How callers map to tenants (see Ownership). Default: `TenancyMode::Single`.
     pub fn tenancy(self, mode: TenancyMode) -> Self;
@@ -164,8 +169,10 @@ impl ServerState {
     pub fn scoped(&self, caller: &Caller) -> Scoped<'_, dyn Store>;
     /// An `Arc`, so a handler can move a clone into a spawned task.
     pub fn runs(&self) -> &Arc<RunManager>;
-    /// The trace reader given to `ServerBuilder::traces`, if any.
-    pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>>;
+    /// The trace store given to `ServerBuilder::trace_store`, if any. Every read takes
+    /// the caller's tenant (`caller.scope.tenant_id`); `prune` crosses tenants and is for
+    /// the retention task only, never for a route.
+    pub fn trace_store(&self) -> Option<&Arc<dyn TraceStore>>;
 }
 
 /// Request context extractor for custom routes (the authenticated request). Named
@@ -412,16 +419,22 @@ then such an owner fails to read with `backend`, never silently in `default`.
   another caller of the same tenant already uses answers `404`; ids in other tenants
   never collide. Applications use generated thread ids
   (`ThreadId::generate`). Resource ids are not taken this way (see Resources).
-- **Traces:** a trace is visible only to a caller that owns every run named by a
-  `krusta.run.id` attribute in its spans; a run that cannot be read back counts as not
-  owned. To find those runs, the listing reads each trace on the page (`get_trace`). A
-  trace that names no run is visible only to callers without a principal. Spans carry
-  `krusta.tenant.id` (and `krusta.project.id` when set). The server filters every trace
-  it reads on that attribute before any other rule: a trace of another tenant answers as
-  unknown (`404`, or left out of a listing). `TraceQuery` itself takes no tenant.
-  `TraceSummary.run_id` stays the root span's run. The listing filters each page, so a
-  page can hold fewer than `limit` items, even none while `next_cursor` is set: clients
-  keep paging.
+- **Traces:** spans carry `krusta.tenant.id` (and `krusta.project.id` when set; the
+  store keeps it as a column for a later project filter). Every trace read goes through
+  `TraceStore` (RFC 0013) with the caller's
+  tenant, so a trace of another tenant answers as unknown (`404`, or left out of a
+  listing) without being read. Inside the tenant, a trace is visible only to a caller
+  that owns every run named by a `krusta.run.id` attribute in its spans; a run that
+  cannot be read back counts as not owned. The listing takes those runs from
+  `TraceSummary.run_ids` when `run_ids_complete` is `true`, and otherwise reads the trace
+  (`get_trace`), refusing it when the read is `truncated`. `GET /v1/traces/{trace_id}`
+  checks the spans it read and answers a `truncated` detail as unknown (`404`), so runs
+  beyond the 10 000th span are never left unchecked. A trace that names no run is
+  visible only to callers without a principal. `TraceSummary.run_id` stays the root
+  span's run. The listing filters each page, so a page can hold fewer than `limit` items,
+  even none while `next_cursor` is set: clients keep paging. Span queries and
+  aggregations (`POST /v1/spans/query`, `POST /v1/traces/aggregate`) need a tenant-level
+  `ProjectRole::Owner` when authentication is on (RFC 0013, HTTP routes).
 - **Callers without a principal** (authentication off) see only what has no owner in
   their tenant, and share it with each other. With an authenticator set, a context
   without a principal is answered `401 unauthorized`, so an authenticator that forgets the
@@ -492,16 +505,12 @@ follows the same rule.
 
 ### Traces
 
-```rust
-#[async_trait]
-pub trait TraceQuery: Send + Sync {
-    async fn list_traces(&self, agent: Option<&AgentId>, page: &PageRequest) -> Result<Page<TraceSummary>>;
-    async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>>;
-}
-```
-
-`MemoryTraces` implements both `TraceExporter` and `TraceQuery` (bounded ring buffer), for
-`krusta dev` and the Studio. Observe (phase 3) provides a durable one.
+Trace storage and queries are specified in RFC 0013: the `TraceStore` trait,
+`MemoryTraceStore` (bounded, for `krusta dev` and the Studio, replacing the earlier
+`MemoryTraces`), the SQLite and Postgres implementations, and the routes
+`GET /v1/traces` (with filters), `POST /v1/traces/query`, `GET /v1/traces/{trace_id}`,
+`POST /v1/spans/query` and `POST /v1/traces/aggregate`. The earlier `TraceQuery` trait,
+which took no tenant, is removed.
 
 ### Studio and custom routes (issue #35)
 
@@ -554,8 +563,8 @@ PR that adds it (AGENTS.md rule 5):
 ## Open questions
 
 - Sharing between users of the same tenant.
-- Filtering a trace listing reads each trace (`get_trace`) and each run it names
-  (`get_run`); a `TraceQuery` that returns run ids per trace would avoid this.
+- Filtering a trace listing still reads each run a trace names (`get_run`); the trace
+  itself is usually no longer read, since `TraceSummary.run_ids` carries the run ids (RFC 0013).
 - Durable, multi-instance event logs: `RunStore` in Phase 4 (RFC 0012); `PubSub` (phase
   6) only speeds up live delivery between servers.
 - `GET /v1/runs` lists only the runs in memory. Listing older runs from storage needs a

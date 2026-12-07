@@ -2,8 +2,12 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 
-use crate::error::Result;
-use crate::trace::{Sampler, SamplingContext, SpanRecord, TraceId};
+use crate::api::{TraceDetail, TraceSummary};
+use crate::error::{Error, Result};
+use crate::id::TenantId;
+use crate::observe::{AggregateQuery, AggregateResult, SpanFilter, TraceFilter};
+use crate::page::{Page, PageRequest};
+use crate::trace::{Sampler, SamplingContext, SpanRecord, TraceId, UnixNanos};
 
 /// Sends finished spans somewhere (Krusta Observe, any OTLP endpoint, Langfuse, ...).
 ///
@@ -24,6 +28,80 @@ pub trait TraceExporter: Send + Sync {
     async fn shutdown(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Most spans [`TraceStore::write_spans`] takes in one call.
+pub const MAX_WRITE_SPANS: usize = 10_000;
+
+/// Most spans [`TraceStore::get_trace`] returns; a longer trace comes back with
+/// `truncated` set.
+pub const MAX_TRACE_SPANS: usize = 10_000;
+
+/// Durable trace storage for Krusta Observe (RFC 0013): writes spans by tenant, reads a
+/// trace, queries traces and spans, aggregates and prunes.
+///
+/// Contract (checked by `krusta_testkit::trace_store`):
+///
+/// - Every read takes a tenant and never returns a span of another tenant, even with the
+///   same trace id.
+/// - `write_spans` fails with `internal` and writes nothing when a span carries a
+///   `krusta.tenant.id` attribute that differs from `tenant`, is not a string or is not a
+///   valid tenant id, as every tenant mismatch on a write (RFC 0011). A span without it
+///   is stored under `tenant`. It takes at most [`MAX_WRITE_SPANS`] spans per call
+///   (`invalid_input` above), and a span time above `i64::MAX` nanoseconds is
+///   `invalid_input`.
+/// - Writing a span whose `(tenant, trace_id, span_id)` exists replaces it, and the trace
+///   summary reflects the new span. One trace may arrive over several writes.
+/// - The summary's root is the earliest span without a parent, or the earliest span when
+///   every span has one; on a tie the first span written stays.
+/// - `get_trace` returns `Ok(None)` for unknown ids and at most [`MAX_TRACE_SPANS`] spans
+///   ordered by start time, then span id, with `truncated` set when it cut the trace.
+/// - `query_traces` lists newest root first, then by trace id; `query_spans` newest first,
+///   then by trace id and span id. Cursors survive writes between two pages; a malformed
+///   cursor or one of the wrong kind is `invalid_input`.
+/// - Attribute comparisons are type-strict, numbers compare as `f64`.
+/// - `aggregate` answers `unsupported` unless the store implements it.
+/// - `prune` deletes whole traces of any tenant whose root started before `before`, at
+///   most `limit` per call, and returns how many it deleted. `limit` 0 is `invalid_input`.
+///   It is for the retention task, never for a route.
+/// - A numeric comparison in a filter with a value that is not finite is `invalid_input`.
+#[async_trait]
+pub trait TraceStore: Send + Sync {
+    /// Writes a batch of spans of one tenant.
+    async fn write_spans(&self, tenant: &TenantId, spans: &[SpanRecord]) -> Result<()>;
+
+    /// Reads every span of a trace (up to [`MAX_TRACE_SPANS`]).
+    async fn get_trace(&self, tenant: &TenantId, trace_id: &TraceId)
+    -> Result<Option<TraceDetail>>;
+
+    /// Lists the summaries of the traces that match `filter`.
+    async fn query_traces(
+        &self,
+        tenant: &TenantId,
+        filter: &TraceFilter,
+        page: &PageRequest,
+    ) -> Result<Page<TraceSummary>>;
+
+    /// Lists the spans that match `filter`, across traces.
+    async fn query_spans(
+        &self,
+        tenant: &TenantId,
+        filter: &SpanFilter,
+        page: &PageRequest,
+    ) -> Result<Page<SpanRecord>>;
+
+    /// Aggregates spans. The default answers `unsupported`.
+    async fn aggregate(
+        &self,
+        tenant: &TenantId,
+        query: &AggregateQuery,
+    ) -> Result<AggregateResult> {
+        let _ = (tenant, query);
+        Err(Error::unsupported("this trace store cannot aggregate"))
+    }
+
+    /// Deletes up to `limit` traces, of any tenant, whose root started before `before`.
+    async fn prune(&self, before: UnixNanos, limit: u32) -> Result<u64>;
 }
 
 /// Wraps a [`TraceExporter`] and forwards only the spans of the traces its

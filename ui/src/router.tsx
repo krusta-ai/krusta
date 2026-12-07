@@ -1,4 +1,5 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
+import { studioConfig } from "./api/client";
 import { Layout } from "./routes/layout";
 
 // Pages load on first visit (or on hover, with intent preloading) to keep the first
@@ -65,7 +66,7 @@ const routeTree = rootRoute.addChildren([
   settingsRoute,
 ]);
 
-export const router = createRouter({ routeTree, basepath: "/studio", defaultPreload: "intent" });
+export const router = createRouter({ routeTree, basepath: studioConfig.basePath, defaultPreload: "intent" });
 
 declare module "@tanstack/react-router" {
   interface Register {
