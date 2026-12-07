@@ -38,8 +38,8 @@ CREATE INDEX IF NOT EXISTS krusta_spans_run ON krusta_spans (tenant_id, run_id);
 
 -- One row per trace: its root span and its summary (a `TraceSummary`), recomputed on
 -- every write to the trace. Writers of a trace lock this row first, so they are
--- serialized with each other and with `prune`. `truncated` is set once a span was dropped because the trace
--- held 10 000 spans.
+-- serialized with each other and with `prune`. `truncated` is set once a span was
+-- dropped because the trace held 10 000 spans.
 CREATE TABLE IF NOT EXISTS krusta_traces (
     tenant_id    TEXT COLLATE "C" NOT NULL,
     trace_id     TEXT COLLATE "C" NOT NULL,
