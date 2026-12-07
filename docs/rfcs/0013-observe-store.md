@@ -218,6 +218,22 @@ with `new` and `with_*` setters or read from JSON) for the limits that span fiel
 conditions, an empty `In`, an inverted time range or an unknown key format answer
 `invalid_input` before the store is called.
 
+Every request type of this RFC is closed to unknown fields: `SpanFilter`, `TraceFilter`,
+`TimeRange`, `AttributeFilter`, `FilterOp`, `NumericAgg`, `Dimension`, `Measure`,
+`AggregateQuery`, `TraceQueryRequest` and `SpanQueryRequest` refuse a key they do not
+know with `invalid_input` naming it (``unknown field `agant_id` ``), at any depth, in one
+place for the server, the client and the MCP tools (rule 32). An ignored condition would
+widen the query instead of failing: `{"root": {"agant_id": "support"}}` would match
+every trace. Structs carry `#[serde(deny_unknown_fields)]` (on the wire form for
+`TimeRange` and `AggregateQuery`, which are read through it). Serde does not apply it to
+the unit variants of an internally tagged enum (`{"type": "exists", "value": 1}` reads as
+`Exists`), so the four tagged enums are read through a function that writes the value
+back and refuses a key it does not hold. No request type uses `#[serde(flatten)]`, which
+`deny_unknown_fields` does not support. The JSON Schemas say `additionalProperties:
+false` for each of these objects. Result types (`TraceSummary`, `AggregateResult`, ...)
+stay open: clients ignore fields they do not know (RFC 0001). `GET /v1/traces` refuses an
+unknown query parameter (`?agant_id=support`) the same way.
+
 RFC 0014 adds `tags`, `metadata`, `outcome` and `stop_reason` to `SpanRecord`. When it
 lands they become `SpanFilter` fields (`tags`: all of these tags; `outcome`: any of these;
 `metadata`: a list of `AttributeFilter` whose keys name metadata entries) and `Dimension`
@@ -637,13 +653,14 @@ root conditions that route takes, so a caller who is not the tenant's owner can 
 search; any other filter goes to `POST /v1/traces/query`. Input schemas are the JSON
 Schemas of the wire types, with the Rust examples and paths dropped from their
 descriptions (rule 19) and every object closed to unknown keys, which is what the tools
-accept, and each tool is annotated read-only, non-destructive,
-idempotent and closed-world. An answer is the route's JSON, as `structuredContent` and
-as compact text, which costs a model fewer tokens than an indented copy; a page holds
-20 items unless the call sets `limit`. Arguments the
-tools cannot read are a JSON-RPC `invalid params` error, while anything the server
-answered (403, 404, timeout) is a tool error carrying its `ErrorCode`, so the model can
-read it and act. Mounting the same tools on the server (`/v1/mcp`) waits for a request.
+accept (the wire types refuse them too; see "Trace and span filters"), and each tool
+is annotated read-only, non-destructive, idempotent and closed-world. An answer is the
+route's JSON, as `structuredContent` and as compact text, which costs a model fewer
+tokens than an indented copy; a page holds 20 items unless the call sets `limit`.
+Arguments the tools cannot read are a JSON-RPC `invalid params` error, while anything
+the server answered (403, 404, timeout) is a tool error carrying its `ErrorCode`, so the
+model can read it and act. Mounting the same tools on the server (`/v1/mcp`) waits for a
+request.
 
 ### Changes to RFC 0006
 
