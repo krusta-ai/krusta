@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use krusta_core::Error;
@@ -31,7 +32,7 @@ use krusta_core::time::Timestamp;
 use krusta_core::trace::TraceId;
 use serde::Deserialize;
 
-use crate::access::{owned_trace, require_tenant_owner};
+use crate::access::{owned_trace, require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
@@ -44,8 +45,14 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route("/feedback", post(send_feedback))
         .route("/runs/{run_id}/scores", get(run_scores))
         .route("/traces/{trace_id}/scores", get(trace_scores))
-        .route("/scores", get(list_scores))
         .route("/scores/{score_id}", get(get_score).delete(delete_score))
+        .merge(
+            // The tenant's scores are a tenant-wide tool: the layer refuses other callers
+            // before the query is read.
+            Router::new()
+                .route("/scores", get(list_scores))
+                .route_layer(middleware::from_fn(tenant_owner_only)),
+        )
 }
 
 /// The score store and the caller's tenant.
@@ -93,12 +100,17 @@ fn visible(context: &RequestContext, mut filter: ScoreFilter) -> Option<ScoreFil
     Some(filter)
 }
 
-/// The body of `POST /v1/feedback`: one request or a batch.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FeedbackBody {
-    Batch(Vec<FeedbackRequest>),
-    One(Box<FeedbackRequest>),
+/// The requests of a `POST /v1/feedback` body: one request or an array. Parsed by shape,
+/// so an error names the field that is wrong (`invalid_input`, with the cause attached).
+fn feedback_requests(body: serde_json::Value) -> ApiResult<Vec<FeedbackRequest>> {
+    let parsed = if body.is_array() {
+        serde_json::from_value(body)
+    } else {
+        serde_json::from_value(body).map(|request| vec![request])
+    };
+    parsed.map_err(|err| {
+        ApiError(Error::invalid_input(format!("invalid feedback: {err}")).with_source(err))
+    })
 }
 
 /// The target of `request`, checked as reading its run or trace is (RFC 0006). A run or
@@ -172,12 +184,9 @@ async fn readable_trace(
 async fn send_feedback(
     State(state): State<ServerState>,
     CallerContext(context): CallerContext,
-    ApiJson(body): ApiJson<FeedbackBody>,
+    ApiJson(body): ApiJson<serde_json::Value>,
 ) -> ApiResult<(StatusCode, Json<FeedbackResult>)> {
-    let requests = match body {
-        FeedbackBody::Batch(requests) => requests,
-        FeedbackBody::One(request) => vec![*request],
-    };
+    let requests = feedback_requests(body)?;
     if !(1..=MAX_FEEDBACK_BATCH).contains(&requests.len()) {
         return Err(ApiError(Error::invalid_input(format!(
             "send 1 to {MAX_FEEDBACK_BATCH} feedback requests at once, got {}",
@@ -207,6 +216,7 @@ async fn send_feedback(
         if let Some(comment) = comment {
             record = record.with_comment(comment);
         }
+        keep_run(store.as_ref(), &tenant, &mut record).await?;
         records.push(record);
     }
     store.put_scores(&tenant, &records).await?;
@@ -222,6 +232,31 @@ async fn send_feedback(
         );
     }
     Ok((StatusCode::CREATED, Json(FeedbackResult::new(stored))))
+}
+
+/// Feedback by trace id names no run, yet has the id of feedback sent by run id on the
+/// same span (the id leaves the run out). When it replaces such a record, the record keeps
+/// its run, so it stays in that run's scores.
+async fn keep_run(
+    store: &dyn ScoreStore,
+    tenant: &TenantId,
+    record: &mut ScoreRecord,
+) -> ApiResult<()> {
+    let ScoreTarget::Trace {
+        run_id: run @ None, ..
+    } = &mut record.target
+    else {
+        return Ok(());
+    };
+    if let Some(stored) = store.get_score(tenant, &record.id).await?
+        && let ScoreTarget::Trace {
+            run_id: Some(stored_run),
+            ..
+        } = stored.target
+    {
+        *run = Some(stored_run);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

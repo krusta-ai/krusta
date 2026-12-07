@@ -372,7 +372,7 @@ async fn readers_see_their_own_feedback_and_owners_see_every_score() {
     let feedback = body["scores"][0]["id"].as_str().unwrap().to_owned();
     let online = online_score(&fixture, &run).await.id.to_string();
 
-    // Ana reads her run: only her feedback, not the judge's score.
+    // The tenant owner sees every record of the run and of its trace.
     for uri in [
         format!("/v1/runs/{run}/scores"),
         format!("/v1/traces/{}/scores", trace_id()),
@@ -385,6 +385,7 @@ async fn readers_see_their_own_feedback_and_owners_see_every_score() {
         expected.sort();
         assert_eq!(all, expected, "{uri}");
     }
+    // Ana reads her run: only her feedback, not the judge's score.
     let (status, page) = call(
         &fixture.router,
         ANA,
@@ -532,6 +533,28 @@ async fn feedback_by_trace_needs_a_trace_the_caller_may_read() {
     let (status, page) = call(&router, ANA, Method::GET, &uri, None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(ids(&page).len(), 1);
+
+    // Feedback by trace on the run's root span has the id of the feedback sent by run id,
+    // and replacing it keeps the run, so it stays in the run's scores.
+    let (_, body) = call(
+        &router,
+        ANA,
+        Method::POST,
+        "/v1/feedback",
+        Some(thumbs(&run, true)),
+    )
+    .await;
+    let by_run = body["scores"][0]["id"].clone();
+    let by_trace = json!({
+        "trace_id": trace_id(),
+        "span_id": root_span(),
+        "name": "thumbs",
+        "value": {"type": "boolean", "value": false},
+    });
+    let (status, body) = call(&router, ANA, Method::POST, "/v1/feedback", Some(by_trace)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["scores"][0]["id"], by_run);
+    assert_eq!(body["scores"][0]["target"]["run_id"], json!(run));
     let (status, _) = call(&router, BOB, Method::GET, &uri, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -596,4 +619,96 @@ async fn the_tenant_scores_are_for_tenant_owners() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn feedback_names_runs_the_caller_may_read() {
+    let fixture = fixture();
+    let run = run_of(&fixture.store, "ana", true).await;
+    let send = async |token, body| {
+        call(
+            &fixture.router,
+            token,
+            Method::POST,
+            "/v1/feedback",
+            Some(body),
+        )
+        .await
+    };
+
+    // Another tenant, a tenant owner who did not start the run, and a project owner
+    // cannot send feedback on Ana's run: it reads as unknown.
+    for token in [OTHER_TENANT, OWNER, PROJECT_OWNER, BOB] {
+        let (status, body) = send(token, thumbs(&run, true)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    // Ownership is checked before the trace matches: Bob learns nothing from a wrong trace.
+    let mut wrong = thumbs(&run, true);
+    wrong["trace_id"] = json!(TraceId::from_u128(0xdef));
+    let (status, _) = send(BOB, wrong).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The same feedback twice in one batch writes nothing.
+    let (status, body) = send(ANA, json!([thumbs(&run, true), thumbs(&run, false)])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (_, page) = call(&fixture.router, OWNER, Method::GET, "/v1/scores", None).await;
+    assert_eq!(ids(&page), Vec::<String>::new());
+
+    // A malformed request names the field.
+    let (status, body) = send(
+        ANA,
+        json!({"run_id": run, "value": {"type": "boolean", "value": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains("name"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn project_owners_and_members_are_not_tenant_owners() {
+    let fixture = fixture();
+    let run = run_of(&fixture.store, "ana", true).await;
+    let (_, body) = call(
+        &fixture.router,
+        ANA,
+        Method::POST,
+        "/v1/feedback",
+        Some(thumbs(&run, true)),
+    )
+    .await;
+    let feedback = body["scores"][0]["id"].as_str().unwrap().to_owned();
+
+    let reads = [
+        format!("/v1/runs/{run}/scores"),
+        format!("/v1/scores/{feedback}"),
+    ];
+    for uri in &reads {
+        let (status, _) = call(&fixture.router, PROJECT_OWNER, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    let (status, _) = call(
+        &fixture.router,
+        PROJECT_OWNER,
+        Method::DELETE,
+        &format!("/v1/scores/{feedback}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&fixture.router, ANA, Method::GET, &reads[1], None).await;
+    assert_eq!(status, StatusCode::OK, "the project owner deleted nothing");
+
+    // The tenant's scores refuse a member before reading the query.
+    let (status, body) = call(
+        &fixture.router,
+        ANA,
+        Method::GET,
+        "/v1/scores?source=bogus",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

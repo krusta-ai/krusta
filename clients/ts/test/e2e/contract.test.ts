@@ -18,13 +18,10 @@ import { client } from "./context.js";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
 
-const schemaFiles = import.meta.glob<JsonObject>(
-  "../../../../spec/schemas/*.json",
-  {
-    eager: true,
-    import: "default",
-  },
-);
+const schemaFiles = import.meta.glob<JsonObject>("../../../../spec/schemas/*.json", {
+  eager: true,
+  import: "default",
+});
 const spec = parse(specText) as JsonObject;
 
 // ---------------------------------------------------------------------------------------
@@ -32,15 +29,7 @@ const spec = parse(specText) as JsonObject;
 
 const SCHEMA_BASE = "https://krusta.ai/spec/v1/schemas/";
 const COMPONENTS_ID = "urn:krusta:openapi:components";
-const METHODS = [
-  "get",
-  "put",
-  "post",
-  "delete",
-  "patch",
-  "head",
-  "options",
-] as const;
+const METHODS = ["get", "put", "post", "delete", "patch", "head", "options"] as const;
 
 const ajv = new Ajv2020({ allErrors: true, strict: true });
 // Numeric formats emitted by schemars.
@@ -48,21 +37,14 @@ const integerFormat = (min: number, max: number) => ({
   type: "number" as const,
   validate: (n: number) => Number.isInteger(n) && n >= min && n <= max,
 });
-ajv.addFormat(
-  "int64",
-  integerFormat(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
-);
+ajv.addFormat("int64", integerFormat(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER));
 ajv.addFormat("uint64", integerFormat(0, Number.MAX_SAFE_INTEGER));
 ajv.addFormat("uint32", integerFormat(0, 2 ** 32 - 1));
-ajv.addFormat("double", {
-  type: "number",
-  validate: (n: number) => Number.isFinite(n),
-});
+ajv.addFormat("double", { type: "number", validate: (n: number) => Number.isFinite(n) });
 
 for (const [path, schema] of Object.entries(schemaFiles)) {
   const file = path.split("/").at(-1)!;
-  if (schema.$id !== `${SCHEMA_BASE}${file}`)
-    throw new Error(`${file}: unexpected $id ${String(schema.$id)}`);
+  if (schema.$id !== `${SCHEMA_BASE}${file}`) throw new Error(`${file}: unexpected $id ${String(schema.$id)}`);
   ajv.addSchema(schema);
 }
 
@@ -73,11 +55,9 @@ function rewriteRefs(value: Json): Json {
   const out: JsonObject = {};
   for (const [key, v] of Object.entries(value)) {
     if (key === "$ref" && typeof v === "string") {
-      if (v.startsWith("../schemas/"))
-        out[key] = SCHEMA_BASE + v.slice("../schemas/".length);
+      if (v.startsWith("../schemas/")) out[key] = SCHEMA_BASE + v.slice("../schemas/".length);
       else if (v.startsWith("#/components/schemas/"))
-        out[key] =
-          `${COMPONENTS_ID}#/$defs/${v.slice("#/components/schemas/".length)}`;
+        out[key] = `${COMPONENTS_ID}#/$defs/${v.slice("#/components/schemas/".length)}`;
       else throw new Error(`unsupported $ref ${v}`);
     } else {
       out[key] = rewriteRefs(v);
@@ -87,10 +67,7 @@ function rewriteRefs(value: Json): Json {
 }
 
 const components = spec.components as JsonObject;
-ajv.addSchema({
-  $id: COMPONENTS_ID,
-  $defs: rewriteRefs(components.schemas!) as JsonObject,
-});
+ajv.addSchema({ $id: COMPONENTS_ID, $defs: rewriteRefs(components.schemas!) as JsonObject });
 
 const compiled = new Map<string, ValidateFunction>();
 function validator(schema: Json): ValidateFunction {
@@ -131,9 +108,7 @@ interface Operation {
   protected: boolean;
 }
 
-const operations: Operation[] = Object.entries(
-  spec.paths as JsonObject,
-).flatMap(([path, item]) =>
+const operations: Operation[] = Object.entries(spec.paths as JsonObject).flatMap(([path, item]) =>
   METHODS.filter((m) => (item as JsonObject)[m] !== undefined).map((method) => {
     const op = (item as JsonObject)[method] as JsonObject;
     const security = (op.security ?? spec.security) as Json[];
@@ -148,9 +123,7 @@ const operations: Operation[] = Object.entries(
 );
 
 function operationOf(method: string, pathname: string): Operation | undefined {
-  return operations.find(
-    (op) => op.method === method && op.pattern.test(pathname),
-  );
+  return operations.find((op) => op.method === method && op.pattern.test(pathname));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -170,15 +143,11 @@ function schemaErrors(validate: ValidateFunction): string {
 /** Checks one response against the operation's spec; returns problems. */
 async function check(op: Operation, response: Response): Promise<string[]> {
   const out: string[] = [];
-  const declared =
-    op.responses[String(response.status)] ?? op.responses.default;
-  if (declared === undefined)
-    return [`status ${response.status} is not in the spec`];
+  const declared = op.responses[String(response.status)] ?? op.responses.default;
+  if (declared === undefined) return [`status ${response.status} is not in the spec`];
   const spec = deref(declared);
 
-  for (const [name, header] of Object.entries(
-    (spec.headers ?? {}) as JsonObject,
-  )) {
+  for (const [name, header] of Object.entries((spec.headers ?? {}) as JsonObject)) {
     const schema = (header as JsonObject).schema as JsonObject;
     const value = response.headers.get(name);
     if (value === null) {
@@ -194,12 +163,9 @@ async function check(op: Operation, response: Response): Promise<string[]> {
     if (text !== "") out.push(`expected no body, got ${text.slice(0, 200)}`);
     return out;
   }
-  const mediaType = (response.headers.get("content-type") ?? "")
-    .split(";")[0]!
-    .trim();
+  const mediaType = (response.headers.get("content-type") ?? "").split(";")[0]!.trim();
   const media = content[mediaType] as JsonObject | undefined;
-  if (media === undefined)
-    return [...out, `content type ${mediaType} is not in the spec`];
+  if (media === undefined) return [...out, `content type ${mediaType} is not in the spec`];
   const validate = validator(media.schema!);
 
   if (mediaType === "text/event-stream") {
@@ -207,35 +173,24 @@ async function check(op: Operation, response: Response): Promise<string[]> {
     for await (const message of parseSse(response.body!)) {
       const data = JSON.parse(message.data) as JsonObject;
       events += 1;
-      if (!validate(data))
-        out.push(`event ${message.data}: ${schemaErrors(validate)}`);
-      if (message.id !== String(data.seq))
-        out.push(`SSE id ${message.id} != seq ${String(data.seq)}`);
-      if (message.event !== data.type)
-        out.push(`SSE event ${message.event} != type ${String(data.type)}`);
+      if (!validate(data)) out.push(`event ${message.data}: ${schemaErrors(validate)}`);
+      if (message.id !== String(data.seq)) out.push(`SSE id ${message.id} != seq ${String(data.seq)}`);
+      if (message.event !== data.type) out.push(`SSE event ${message.event} != type ${String(data.type)}`);
     }
     if (events === 0) out.push("empty event stream");
   } else if (mediaType === "application/x-ndjson") {
     // A dataset snapshot: a header line, then one item per line.
-    const lines = (await response.text())
-      .split("\n")
-      .filter((line) => line !== "");
+    const lines = (await response.text()).split("\n").filter((line) => line !== "");
     if (lines.length === 0) out.push("empty snapshot");
     const header = validator({ $ref: "../schemas/SnapshotHeader.schema.json" });
     const item = validator({ $ref: "../schemas/DatasetItem.schema.json" });
     lines.forEach((line, index) => {
       const check = index === 0 ? header : item;
-      if (!check(JSON.parse(line)))
-        out.push(
-          `line ${index + 1} ${line.slice(0, 200)}: ${schemaErrors(check)}`,
-        );
+      if (!check(JSON.parse(line))) out.push(`line ${index + 1} ${line.slice(0, 200)}: ${schemaErrors(check)}`);
     });
   } else {
     const body = (await response.json()) as Json;
-    if (!validate(body))
-      out.push(
-        `body ${JSON.stringify(body).slice(0, 500)}: ${schemaErrors(validate)}`,
-      );
+    if (!validate(body)) out.push(`body ${JSON.stringify(body).slice(0, 500)}: ${schemaErrors(validate)}`);
   }
   return out;
 }
@@ -255,9 +210,7 @@ const recordingFetch: typeof globalThis.fetch = async (input, init) => {
   pending.push(
     check(op, copy).then(
       (found) => {
-        problems.push(
-          ...found.map((p) => `${op.key} ${response.status}: ${p}`),
-        );
+        problems.push(...found.map((p) => `${op.key} ${response.status}: ${p}`));
       },
       (error: unknown) => {
         problems.push(`${op.key} ${response.status}: ${String(error)}`);
@@ -278,16 +231,10 @@ const threadId = `contract-thread-${unique}`;
 const input = (text: string) => ({
   thread_id: threadId,
   resource_id: resourceId,
-  messages: [
-    { role: "user" as const, content: [{ type: "text" as const, text }] },
-  ],
+  messages: [{ role: "user" as const, content: [{ type: "text" as const, text }] }],
 });
 
-async function rejects(
-  promise: Promise<unknown>,
-  status: number,
-  code: string,
-): Promise<void> {
+async function rejects(promise: Promise<unknown>, status: number, code: string): Promise<void> {
   const error = await promise.then(
     () => undefined,
     (e: unknown) => e,
@@ -298,9 +245,7 @@ async function rejects(
 }
 
 /** The body of a successful `raw` call, or throws the mapped {@link KrustaError}. */
-async function ok<T>(
-  call: Promise<{ data?: T; error?: unknown; response: Response }>,
-): Promise<T> {
+async function ok<T>(call: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
   const { data, error, response } = await call;
   if (!response.ok || error !== undefined) {
     throw KrustaError.fromResponse(response.status, response.statusText, error);
@@ -341,11 +286,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
   it("runs: suspend, resume", async () => {
     const result = await krusta.createRun("echo", input("suspend"));
     expect(result.run.status).toBe("suspended");
-    const waiting = await krusta.listRuns({
-      status: "suspended",
-      agentId: "echo",
-      limit: 100,
-    });
+    const waiting = await krusta.listRuns({ status: "suspended", agentId: "echo", limit: 100 });
     const listed = waiting.items.find((info) => info.run.id === result.run.id);
     expect(listed?.suspension?.reason).toBeTruthy();
     const resumed = await krusta.raw.POST("/v1/runs/{run_id}/resume", {
@@ -357,9 +298,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const upToSuspend = await drain(krusta.streamRunEvents(result.run.id));
     const suspended = upToSuspend.at(-1)!;
     expect(suspended.type).toBe("suspended");
-    const rest = await drain(
-      krusta.streamRunEvents(result.run.id, { lastEventId: suspended.seq }),
-    );
+    const rest = await drain(krusta.streamRunEvents(result.run.id, { lastEventId: suspended.seq }));
     expect(rest[0]?.seq).toBe(suspended.seq + 1);
     expect(rest.at(-1)?.type).toBe("run_finished");
   });
@@ -396,27 +335,14 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const filtered = await krusta.listTraces({ agentId: "echo", start, end });
     expect(filtered.items.map((t) => t.trace_id)).toContain(traceId);
 
-    const queried = await krusta.queryTraces({
-      filter: { root: { agent_id: "echo" } },
-      limit: 10,
-    });
+    const queried = await krusta.queryTraces({ filter: { root: { agent_id: "echo" } }, limit: 10 });
     expect(queried.items.map((t) => t.trace_id)).toContain(traceId);
-    const spans = await krusta.querySpans({
-      filter: { trace_id: traceId },
-      limit: 100,
-    });
+    const spans = await krusta.querySpans({ filter: { trace_id: traceId }, limit: 100 });
     expect(spans.items.length).toBe(detail.spans.length);
     const now = BigInt(Date.now()) * 1_000_000n;
     const hour = 3_600_000_000_000n;
-    const time = {
-      start_unix_nano: String(now - hour),
-      end_unix_nano: String(now + hour),
-    };
-    const counted = await krusta.aggregateTraces({
-      time,
-      measures: [{ type: "count" }],
-      group_by: [{ type: "kind" }],
-    });
+    const time = { start_unix_nano: String(now - hour), end_unix_nano: String(now + hour) };
+    const counted = await krusta.aggregateTraces({ time, measures: [{ type: "count" }], group_by: [{ type: "kind" }] });
     expect(counted.rows.length).toBeGreaterThan(0);
   });
 
@@ -426,12 +352,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const runId = result.run.id;
     const sent = await ok(
       raw.POST("/v1/feedback", {
-        body: {
-          run_id: runId,
-          name: "thumbs",
-          value: { type: "boolean", value: true },
-          comment: "Contract test.",
-        },
+        body: { run_id: runId, name: "thumbs", value: { type: "boolean", value: true }, comment: "Contract test." },
       }),
     );
     const record = sent.scores[0]!;
@@ -439,43 +360,21 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(record.score.value).toBe(1);
     const batch = await ok(
       raw.POST("/v1/feedback", {
-        body: [
-          {
-            run_id: runId,
-            name: "stars",
-            value: { type: "scale", value: 4, min: 1, max: 5 },
-          },
-        ],
+        body: [{ run_id: runId, name: "stars", value: { type: "scale", value: 4, min: 1, max: 5 } }],
       }),
     );
     expect(batch.scores[0]!.score.value).toBe(0.75);
 
-    const ofRun = await ok(
-      raw.GET("/v1/runs/{run_id}/scores", {
-        params: { path: { run_id: runId } },
-      }),
-    );
-    expect(ofRun.items.map((s) => s.id).sort()).toEqual(
-      [record.id, batch.scores[0]!.id].sort(),
-    );
+    const ofRun = await ok(raw.GET("/v1/runs/{run_id}/scores", { params: { path: { run_id: runId } } }));
+    expect(ofRun.items.map((s) => s.id).sort()).toEqual([record.id, batch.scores[0]!.id].sort());
     const traces = await krusta.listTraces({ agentId: "echo", limit: 1 });
-    const ofTrace = await ok(
-      raw.GET("/v1/traces/{trace_id}/scores", {
-        params: { path: { trace_id: traces.items[0]!.trace_id } },
-      }),
-    );
+    const tracePath = { trace_id: traces.items[0]!.trace_id };
+    const ofTrace = await ok(raw.GET("/v1/traces/{trace_id}/scores", { params: { path: tracePath } }));
     expect(Array.isArray(ofTrace.items)).toBe(true);
-    const listed = await ok(
-      raw.GET("/v1/scores", {
-        params: { query: { run_id: runId, scorer: "thumbs" } },
-      }),
-    );
+    const listed = await ok(raw.GET("/v1/scores", { params: { query: { run_id: runId, scorer: "thumbs" } } }));
     expect(listed.items.map((s) => s.id)).toEqual([record.id]);
     const path = { score_id: record.id };
-    expect(
-      (await ok(raw.GET("/v1/scores/{score_id}", { params: { path } })))
-        .comment,
-    ).toBe("Contract test.");
+    expect((await ok(raw.GET("/v1/scores/{score_id}", { params: { path } }))).comment).toBe("Contract test.");
     await ok(raw.DELETE("/v1/scores/{score_id}", { params: { path } }));
     const gone = await raw.GET("/v1/scores/{score_id}", { params: { path } });
     expect(gone.response.status).toBe(404);
@@ -483,91 +382,46 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
 
   it("datasets: create, update, write items, read at a version, history, delete", async () => {
     const raw = krusta.raw;
-    const dataset = await ok(
-      raw.POST("/v1/datasets", { body: { name: `contract-${unique}` } }),
-    );
+    const dataset = await ok(raw.POST("/v1/datasets", { body: { name: `contract-${unique}` } }));
     const path = { dataset_id: dataset.id };
-    expect(
-      (await ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })))
-        .name,
-    ).toBe(dataset.name);
-    const listed = await ok(
-      raw.GET("/v1/datasets", { params: { query: { limit: 100 } } }),
-    );
+    expect((await ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } }))).name).toBe(dataset.name);
+    const listed = await ok(raw.GET("/v1/datasets", { params: { query: { limit: 100 } } }));
     expect(listed.items.map((d) => d.id)).toContain(dataset.id);
     const renamed = await ok(
-      raw.PATCH("/v1/datasets/{dataset_id}", {
-        params: { path },
-        body: { description: "Contract test." },
-      }),
+      raw.PATCH("/v1/datasets/{dataset_id}", { params: { path }, body: { description: "Contract test." } }),
     );
     expect(renamed.description).toBe("Contract test.");
 
     const first = await ok(
       raw.POST("/v1/datasets/{dataset_id}/items", {
         params: { path },
-        body: {
-          expected_version: 0,
-          upsert: [
-            {
-              input: "What is the refund window?",
-              ground_truth: "30 days",
-              source: { type: "manual" },
-            },
-          ],
-        },
+        body: { expected_version: 0, upsert: [{ input: "What is the refund window?", ground_truth: "30 days", source: { type: "manual" } }] },
       }),
     );
     expect(first.version).toBe(1);
-    const items = await ok(
-      raw.GET("/v1/datasets/{dataset_id}/items", {
-        params: { path, query: { q: "refund" } },
-      }),
-    );
+    const items = await ok(raw.GET("/v1/datasets/{dataset_id}/items", { params: { path, query: { q: "refund" } } }));
     const itemId = items.items[0]!.id;
     await ok(
       raw.POST("/v1/datasets/{dataset_id}/items", {
         params: { path },
-        body: {
-          expected_version: 1,
-          upsert: [
-            {
-              id: itemId,
-              input: "What is the refund window now?",
-              source: { type: "manual" },
-            },
-          ],
-        },
+        body: { expected_version: 1, upsert: [{ id: itemId, input: "What is the refund window now?", source: { type: "manual" } }] },
       }),
     );
     const itemPath = { ...path, item_id: itemId };
     const old = await ok(
-      raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", {
-        params: { path: itemPath, query: { version: 1 } },
-      }),
+      raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", { params: { path: itemPath, query: { version: 1 } } }),
     );
     expect(old.input).toBe("What is the refund window?");
-    const history = await ok(
-      raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", {
-        params: { path: itemPath },
-      }),
-    );
+    const history = await ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", { params: { path: itemPath } }));
     expect(history.items.map((r) => r.version)).toEqual([1, 2]);
-    const versions = await ok(
-      raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } }),
-    );
+    const versions = await ok(raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } }));
     expect(versions.items.map((v) => v.version)).toEqual([2, 1]);
 
     const snapshot = await ok(
-      raw.GET("/v1/datasets/{dataset_id}/snapshot", {
-        params: { path, query: { version: 1 } },
-        parseAs: "text",
-      }),
+      raw.GET("/v1/datasets/{dataset_id}/snapshot", { params: { path, query: { version: 1 } }, parseAs: "text" }),
     );
     expect(snapshot.split("\n").filter((line) => line !== "")).toHaveLength(2);
-    const copy = await ok(
-      raw.POST("/v1/datasets", { body: { name: `contract-copy-${unique}` } }),
-    );
+    const copy = await ok(raw.POST("/v1/datasets", { body: { name: `contract-copy-${unique}` } }));
     const imported = await ok(
       raw.POST("/v1/datasets/{dataset_id}/snapshot", {
         params: { path: { dataset_id: copy.id } },
@@ -577,37 +431,17 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       }),
     );
     expect(imported.version).toBe(1);
-    await ok(
-      raw.DELETE("/v1/datasets/{dataset_id}", {
-        params: { path: { dataset_id: copy.id } },
-      }),
-    );
+    await ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path: { dataset_id: copy.id } } }));
 
     await ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path } }));
-    await rejects(
-      ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })),
-      404,
-      "not_found",
-    );
+    await rejects(ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })), 404, "not_found");
   });
 
   it("errors use the Error response of each route family", async () => {
-    await rejects(
-      krusta.createRun("no-such-agent", input("x")),
-      404,
-      "not_found",
-    );
+    await rejects(krusta.createRun("no-such-agent", input("x")), 404, "not_found");
     await rejects(krusta.getRun("no-such-run"), 404, "not_found");
-    await rejects(
-      krusta.resumeRun(completedRun, { payload: {} }),
-      409,
-      "conflict",
-    );
-    await rejects(
-      krusta.listThreads(resourceId, { limit: 0 }),
-      400,
-      "invalid_input",
-    );
+    await rejects(krusta.resumeRun(completedRun, { payload: {} }), 409, "conflict");
+    await rejects(krusta.listThreads(resourceId, { limit: 0 }), 400, "invalid_input");
     await rejects(krusta.listMessages("no-such-thread"), 404, "not_found");
     await rejects(krusta.getTrace("0".repeat(32)), 404, "not_found");
   });
@@ -642,44 +476,14 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.GET("/v1/datasets")),
       () => ok(raw.POST("/v1/datasets", { body: { name: "x" } })),
       () => ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })),
-      () =>
-        ok(
-          raw.PATCH("/v1/datasets/{dataset_id}", {
-            params: { path },
-            body: {},
-          }),
-        ),
+      () => ok(raw.PATCH("/v1/datasets/{dataset_id}", { params: { path }, body: {} })),
       () => ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path } })),
-      () =>
-        ok(raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } })),
-      () =>
-        ok(raw.GET("/v1/datasets/{dataset_id}/items", { params: { path } })),
-      () =>
-        ok(
-          raw.POST("/v1/datasets/{dataset_id}/items", {
-            params: { path },
-            body: { delete: ["x"] },
-          }),
-        ),
-      () =>
-        ok(
-          raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", {
-            params: { path: itemPath },
-          }),
-        ),
-      () =>
-        ok(
-          raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", {
-            params: { path: itemPath },
-          }),
-        ),
-      () =>
-        ok(
-          raw.GET("/v1/datasets/{dataset_id}/snapshot", {
-            params: { path },
-            parseAs: "text",
-          }),
-        ),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/items", { params: { path } })),
+      () => ok(raw.POST("/v1/datasets/{dataset_id}/items", { params: { path }, body: { delete: ["x"] } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", { params: { path: itemPath } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", { params: { path: itemPath } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/snapshot", { params: { path }, parseAs: "text" })),
       () =>
         ok(
           raw.POST("/v1/datasets/{dataset_id}/snapshot", {
@@ -691,36 +495,14 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
         ),
     );
     const scorePath = { score_id: "no-such-score" };
+    const feedback = { run_id: run, name: "thumbs", value: { type: "boolean" as const, value: true } };
     calls.push(
-      () =>
-        ok(
-          raw.POST("/v1/feedback", {
-            body: {
-              run_id: run,
-              name: "thumbs",
-              value: { type: "boolean", value: true },
-            },
-          }),
-        ),
-      () =>
-        ok(
-          raw.GET("/v1/runs/{run_id}/scores", {
-            params: { path: { run_id: run } },
-          }),
-        ),
-      () =>
-        ok(
-          raw.GET("/v1/traces/{trace_id}/scores", {
-            params: { path: { trace_id: "0".repeat(32) } },
-          }),
-        ),
+      () => ok(raw.POST("/v1/feedback", { body: feedback })),
+      () => ok(raw.GET("/v1/runs/{run_id}/scores", { params: { path: { run_id: run } } })),
+      () => ok(raw.GET("/v1/traces/{trace_id}/scores", { params: { path: { trace_id: "0".repeat(32) } } })),
       () => ok(raw.GET("/v1/scores")),
-      () =>
-        ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
-      () =>
-        ok(
-          raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } }),
-        ),
+      () => ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
+      () => ok(raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } })),
     );
     for (const call of calls) await rejects(call(), 401, "unauthorized");
   });
@@ -729,13 +511,9 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     await Promise.all(pending);
     expect(problems).toEqual([]);
     const statuses = (op: Operation) => [...(seen.get(op.key) ?? [])];
-    const without2xx = operations.filter(
-      (op) => !statuses(op).some((s) => s >= 200 && s < 300),
-    );
+    const without2xx = operations.filter((op) => !statuses(op).some((s) => s >= 200 && s < 300));
     expect(without2xx.map((op) => op.key)).toEqual([]);
-    const without401 = operations.filter(
-      (op) => op.protected && !statuses(op).includes(401),
-    );
+    const without401 = operations.filter((op) => op.protected && !statuses(op).includes(401));
     expect(without401.map((op) => op.key)).toEqual([]);
   });
 });
