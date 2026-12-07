@@ -428,9 +428,8 @@ then such an owner fails to read with `backend`, never silently in `default`.
   cannot be read back counts as not owned. The listing takes those runs from
   `TraceSummary.run_ids` when `run_ids_complete` is `true`, and otherwise reads the trace
   (`get_trace`), refusing it when the read is `truncated`. `GET /v1/traces/{trace_id}`
-  follows the same rule: when the detail is `truncated` and the summary's
-  `run_ids_complete` is not `true`, the trace answers as unknown (`404`), so runs beyond
-  the 10 000th span are never left unchecked. A trace that names no run is
+  checks the spans it read and answers a `truncated` detail as unknown (`404`), so runs
+  beyond the 10 000th span are never left unchecked. A trace that names no run is
   visible only to callers without a principal. `TraceSummary.run_id` stays the root
   span's run. The listing filters each page, so a page can hold fewer than `limit` items,
   even none while `next_cursor` is set: clients keep paging. Span queries and
@@ -565,7 +564,7 @@ PR that adds it (AGENTS.md rule 5):
 
 - Sharing between users of the same tenant.
 - Filtering a trace listing still reads each run a trace names (`get_run`); the trace
-  itself is no longer read, since `TraceSummary.run_ids` carries the run ids (RFC 0013).
+  itself is usually no longer read, since `TraceSummary.run_ids` carries the run ids (RFC 0013).
 - Durable, multi-instance event logs: `RunStore` in Phase 4 (RFC 0012); `PubSub` (phase
   6) only speeds up live delivery between servers.
 - `GET /v1/runs` lists only the runs in memory. Listing older runs from storage needs a
