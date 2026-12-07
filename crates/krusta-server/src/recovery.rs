@@ -12,6 +12,10 @@
 //! journal of RFC 0012 lands, a restarted run starts over from its request: an effect its
 //! first worker already had (a tool call) can happen again, so tools with side effects
 //! should be idempotent.
+//!
+//! An experiment run ([`Run::experiment`](krusta_core::run::Run::experiment) set) is never
+//! restarted: a restart would run without the item's tool mocks (RFC 0017). Recovery
+//! stores it as failed with `timeout` instead, and gives up its claim.
 
 use std::sync::Arc;
 use std::time::Duration;
