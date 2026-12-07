@@ -201,11 +201,14 @@ impl ExperimentRunner {
     /// the dataset has no such version; `not_found` when the dataset does not exist.
     ///
     /// The experiment is created `pending` in the request context's tenant, leased (when
-    /// the store keeps leases) and renewed every third of [`ClaimTtl::DEFAULT`], so a run
+    /// the store keeps leases) and renewed every third of [`ClaimTtl::DEFAULT`] from then
+    /// on, `before_all` included, so a run
     /// whose process dies is failed by recovery. Every renewal also reads the experiment:
     /// a cancel requested through the store cancels the run, like `cancel`, and so does a
     /// lost lease or an experiment ended by someone else. Items not started when the run
-    /// is cancelled get no result. The `scored` results are written to the score store
+    /// is cancelled get no result, and the summary's `total` counts the items that got
+    /// one (the run reads the items page by page, never counting them first). The
+    /// `scored` results are written to the score store
     /// too. A store error while items run cancels the rest and fails the experiment; one
     /// while creating or ending it is returned (recovery fails an experiment left
     /// behind). The report holds the experiment and no item result.
@@ -526,7 +529,7 @@ async fn run_experiment(
     };
     let results = Mutex::new(Vec::new());
     let from;
-    let (mut end, mut error) = if let Err(err) = before_all {
+    let (end, error) = if let Err(err) = before_all {
         from = ExperimentStatus::Pending;
         (
             ExperimentStatus::Failed,
@@ -535,12 +538,15 @@ async fn run_experiment(
     } else {
         from = ExperimentStatus::Running;
         experiment.apply_transition(ExperimentStatus::Running, None, Timestamp::now());
-        if let Some(store) = &store {
-            store.start(&experiment).await;
+        let started_in_store = match &store {
+            Some(store) => store.start(&experiment).await,
+            None => true,
+        };
+        if started_in_store {
+            events.send(ExperimentEvent::ExperimentStarted {
+                experiment: Box::new(experiment.clone()),
+            });
         }
-        events.send(ExperimentEvent::ExperimentStarted {
-            experiment: Box::new(experiment.clone()),
-        });
         let run = Items {
             inner: &inner,
             experiment_id: &experiment.id,
@@ -555,20 +561,7 @@ async fn run_experiment(
     };
     experiment.summary = lock(&progress).summary(started.elapsed());
 
-    if let Some(hooks) = &inner.hooks {
-        // `after_all` sees the status the experiment ends with unless it fails; the
-        // experiment moves to its final status once, after the hook (RFC 0017).
-        let mut ending = experiment.clone();
-        ending.apply_transition(end, error.clone(), Timestamp::now());
-        let after_all = hook(hook_limit, "after_all", hooks.after_all(&ending)).await;
-        // Only a completed experiment turns failed: never replace an earlier outcome.
-        if let Err(err) = after_all
-            && end == ExperimentStatus::Completed
-        {
-            end = ExperimentStatus::Failed;
-            error = Some(hook_error("after_all", &err));
-        }
-    }
+    let (end, error) = after_all(&inner, &experiment, end, error).await;
     experiment.summary.duration_ms = elapsed_ms(started.elapsed());
     experiment.apply_transition(end, error, Timestamp::now());
     let finished = match &store {
@@ -583,6 +576,31 @@ async fn run_experiment(
     let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     results.sort_by(|a, b| a.item_id.cmp(&b.item_id));
     Ok(ExperimentReport::new(experiment, results))
+}
+
+/// Runs `after_all`, which sees the status the experiment ends with unless it fails, and
+/// says how the experiment ends: it moves to its final status once, after the hook
+/// (RFC 0017).
+async fn after_all(
+    inner: &Inner,
+    experiment: &Experiment,
+    end: ExperimentStatus,
+    error: Option<ExperimentError>,
+) -> (ExperimentStatus, Option<ExperimentError>) {
+    let Some(hooks) = &inner.hooks else {
+        return (end, error);
+    };
+    let mut ending = experiment.clone();
+    ending.apply_transition(end, error.clone(), Timestamp::now());
+    let limit = millis(inner.config.hook_timeout_ms);
+    match hook(limit, "after_all", hooks.after_all(&ending)).await {
+        // Only a completed experiment turns failed: never replace an earlier outcome.
+        Err(err) if end == ExperimentStatus::Completed => (
+            ExperimentStatus::Failed,
+            Some(hook_error("after_all", &err)),
+        ),
+        _ => (end, error),
+    }
 }
 
 /// What running the items needs.
@@ -632,13 +650,13 @@ impl Items<'_> {
             self.events,
         )
         .await;
-        let summary = {
-            let mut progress = lock(self.progress);
-            progress.add(&result, keep);
-            progress.summary(self.started.elapsed())
-        };
+        lock(self.progress).add(&result, keep);
         if let Some(store) = self.store {
-            store.record(&mut result, summary).await;
+            store.record(&mut result).await;
+            if store.progress_due() {
+                let summary = lock(self.progress).summary(self.started.elapsed());
+                store.write_progress(&summary).await;
+            }
         }
         self.events.send(ExperimentEvent::ItemCompleted {
             result: Box::new(result.clone()),

@@ -1,6 +1,7 @@
 //! An experiment run from the stores: items paged from the dataset store, the experiment,
 //! its results and their scores written as items finish, a lease kept while it runs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,18 @@ use tokio::task::JoinHandle;
 
 use super::{Inner, Stop, lock};
 
-/// Items read from the dataset store per page.
-const ITEM_PAGE: u32 = 100;
+/// Items read from the dataset store per page; small in tests, to cover paging.
+const ITEM_PAGE: u32 = if cfg!(test) { 2 } else { 100 };
+
+/// The lease's TTL: [`ClaimTtl::DEFAULT`], and 1 second in tests, which wait for it in
+/// real time (the stores' lease clock is the system clock).
+fn lease_ttl() -> ClaimTtl {
+    if cfg!(test) {
+        ClaimTtl::try_from(Duration::from_secs(1)).unwrap_or_default()
+    } else {
+        ClaimTtl::DEFAULT
+    }
+}
 
 /// Least time between two summary writes while items run; the last one is always written.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
@@ -89,8 +100,6 @@ pub(super) struct StoreRun {
     stores: Stores,
     tenant: TenantId,
     experiment_id: ExperimentId,
-    /// The lease's owner, when the store keeps leases.
-    owner: Option<WorkerId>,
     /// Who the scores are by: the caller, when it has a key.
     author: Option<PrincipalKey>,
     /// The first store error while items ran.
@@ -98,11 +107,14 @@ pub(super) struct StoreRun {
     last_progress: Mutex<Option<Instant>>,
     /// Cancels the run: lease lost, cancel requested, store failure.
     own: CancellationToken,
+    /// Set when the lease was lost: someone else (recovery) owns the experiment's end.
+    lease_lost: Arc<AtomicBool>,
     monitor: Mutex<AbortOnDrop>,
 }
 
 impl StoreRun {
-    /// Creates the experiment `pending` and takes its lease when the store keeps leases.
+    /// Creates the experiment `pending`, takes its lease when the store keeps leases and
+    /// starts keeping it (through `before_all` too).
     pub(super) async fn begin(
         inner: &Inner,
         stores: Stores,
@@ -114,7 +126,7 @@ impl StoreRun {
         let owner = WorkerId::generate();
         let owner = match stores
             .experiments
-            .claim_experiment(&tenant, &experiment.id, &owner, ClaimTtl::DEFAULT)
+            .claim_experiment(&tenant, &experiment.id, &owner, lease_ttl())
             .await
         {
             Ok(ExperimentClaimOutcome::Claimed(_)) => Some(owner),
@@ -133,22 +145,31 @@ impl StoreRun {
             .principal
             .as_ref()
             .and_then(Principal::key);
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let monitor = tokio::spawn(keep_lease(
+            stores.experiments.clone(),
+            tenant.clone(),
+            experiment.id.clone(),
+            owner,
+            own.clone(),
+            Arc::clone(&lease_lost),
+        ));
         Ok(Self {
             stores,
             tenant,
             experiment_id: experiment.id.clone(),
-            owner,
             author,
             failure: Mutex::new(None),
             last_progress: Mutex::new(None),
             own,
-            monitor: Mutex::new(AbortOnDrop(None)),
+            lease_lost,
+            monitor: Mutex::new(AbortOnDrop(Some(monitor))),
         })
     }
 
-    /// Writes the experiment `running` and starts keeping its lease. When it is no longer
-    /// `pending` (cancelled or failed through the store), the run is cancelled.
-    pub(super) async fn start(&self, experiment: &Experiment) {
+    /// Writes the experiment `running`; `false` when it did not (no longer `pending`, or a
+    /// store error), which cancels the run.
+    pub(super) async fn start(&self, experiment: &Experiment) -> bool {
         let moved = self
             .stores
             .experiments
@@ -161,18 +182,16 @@ impl StoreRun {
             )
             .await;
         match moved {
-            Ok(true) => {}
-            Ok(false) => self.own.cancel(),
-            Err(err) => self.fail(err),
+            Ok(true) => true,
+            Ok(false) => {
+                self.own.cancel();
+                false
+            }
+            Err(err) => {
+                self.fail(err);
+                false
+            }
         }
-        let task = tokio::spawn(keep_lease(
-            self.stores.experiments.clone(),
-            self.tenant.clone(),
-            self.experiment_id.clone(),
-            self.owner.clone(),
-            self.own.clone(),
-        ));
-        lock(&self.monitor).0 = Some(task);
     }
 
     /// The items of the experiment's version, page by page, until the run stops. A read
@@ -225,7 +244,7 @@ impl StoreRun {
     /// Writes a finished item's result (setting its `seq`), its scores, and now and then
     /// the summary. An experiment ended or deleted through the store cancels the run;
     /// any other error fails it.
-    pub(super) async fn record(&self, result: &mut ItemResult, summary: ExperimentSummary) {
+    pub(super) async fn record(&self, result: &mut ItemResult) {
         let experiments = &self.stores.experiments;
         match experiments.put_item_result(&self.tenant, result).await {
             Ok(seq) => result.seq = seq,
@@ -240,21 +259,28 @@ impl StoreRun {
         }
         if let Err(err) = self.put_scores(result).await {
             self.fail(err);
-            return;
         }
-        let due = {
-            let mut last = lock(&self.last_progress);
-            let due = last.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY);
-            if due {
-                *last = Some(Instant::now());
-            }
-            due
-        };
-        if due
-            && let Err(err) = experiments
-                .update_experiment_summary(&self.tenant, &self.experiment_id, &summary)
-                .await
-        {
+    }
+
+    /// Whether the summary is due for a write (at most once per [`PROGRESS_EVERY`]); a
+    /// `true` answer counts as the write, so take the summary right after it.
+    pub(super) fn progress_due(&self) -> bool {
+        let mut last = lock(&self.last_progress);
+        let due = last.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
+
+    /// Writes the summary of the running experiment.
+    pub(super) async fn write_progress(&self, summary: &ExperimentSummary) {
+        let written = self
+            .stores
+            .experiments
+            .update_experiment_summary(&self.tenant, &self.experiment_id, summary)
+            .await;
+        if let Err(err) = written {
             self.fail(err);
         }
     }
@@ -305,8 +331,12 @@ impl StoreRun {
     }
 
     /// Stops keeping the lease, writes the final summary and moves the experiment from
-    /// `from` to its final status. When someone else moved it first (cancel, recovery),
-    /// `experiment` becomes the stored one.
+    /// `from` to its final status. When the stored experiment is in another non-terminal
+    /// status (a store error hid whether it turned `running`), it moves from that one.
+    /// When someone else ended it (cancel, recovery) or the lease was lost (recovery ends
+    /// it), it is left as it is and `experiment` becomes the stored one. A failing
+    /// summary write does not keep the transition from being tried; the first error is
+    /// returned.
     pub(super) async fn finish(
         &self,
         experiment: &mut Experiment,
@@ -318,24 +348,52 @@ impl StoreRun {
         ));
         let experiments = &self.stores.experiments;
         let tenant = &self.tenant;
-        if from == ExperimentStatus::Running {
+        let summary = if from == ExperimentStatus::Running {
             experiments
                 .update_experiment_summary(tenant, &experiment.id, &experiment.summary)
-                .await?;
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let moved = if self.lease_lost.load(Ordering::SeqCst) {
+            Ok(false)
+        } else {
+            self.transition(experiment, from).await
+        };
+        if !matches!(moved, Ok(true))
+            && let Some(stored) = experiments.get_experiment(tenant, &experiment.id).await?
+        {
+            *experiment = stored;
         }
-        let moved = experiments
-            .transition_experiment(
-                tenant,
+        summary.and(moved.map(|_| ()))
+    }
+
+    /// Moves the experiment from `from` to its status, or from the stored status when it
+    /// is another non-terminal one; whether it moved.
+    async fn transition(&self, experiment: &Experiment, from: ExperimentStatus) -> Result<bool> {
+        let experiments = &self.stores.experiments;
+        let move_from = |from| {
+            experiments.transition_experiment(
+                &self.tenant,
                 &experiment.id,
                 from,
                 experiment.status,
                 experiment.error.as_ref(),
             )
-            .await?;
-        if !moved && let Some(stored) = experiments.get_experiment(tenant, &experiment.id).await? {
-            *experiment = stored;
+        };
+        if move_from(from).await? {
+            return Ok(true);
         }
-        Ok(())
+        match experiments
+            .get_experiment(&self.tenant, &experiment.id)
+            .await?
+        {
+            Some(stored) if !stored.status.is_terminal() && stored.status != from => {
+                move_from(stored.status).await
+            }
+            _ => Ok(false),
+        }
     }
 }
 
@@ -349,15 +407,18 @@ async fn keep_lease(
     id: ExperimentId,
     owner: Option<WorkerId>,
     own: CancellationToken,
+    lease_lost: Arc<AtomicBool>,
 ) {
-    let every = ClaimTtl::DEFAULT.as_duration() / 3;
+    let ttl = lease_ttl();
+    let every = ttl.as_duration() / 3;
     loop {
         tokio::time::sleep(every).await;
         if let Some(owner) = &owner
             && let Ok(false) = experiments
-                .renew_experiment_claim(&tenant, &id, owner, ClaimTtl::DEFAULT)
+                .renew_experiment_claim(&tenant, &id, owner, ttl)
                 .await
         {
+            lease_lost.store(true, Ordering::SeqCst);
             own.cancel();
             return;
         }
