@@ -17,6 +17,13 @@
 //! | [`trajectory_accuracy_judge`] | higher | no tool call |
 //! | [`tool_call_accuracy`] (code) | higher | never |
 //! | [`trajectory_accuracy`] (code) | higher | never |
+//! | [`answer_similarity`] | higher | no `expected` text |
+//! | [`completeness`] | higher | the input makes no ask |
+//! | [`prompt_alignment`] | higher | no instruction |
+//! | [`bias`] | lower | the answer has no statement |
+//! | [`summarization`] | higher | no `context` (the source) |
+//! | [`multi_turn`] | higher | never |
+//! | [`classifier`] | given | never |
 //!
 //! ```
 //! # use std::sync::Arc;
@@ -70,6 +77,12 @@ use serde_json::json;
 use crate::judge::{JudgeConfig, JudgePrompt, ScoreScale, Step, data};
 use crate::pipeline::{AnalyzeInput, Graded, PipelineScorer, ScoreStepInput};
 use crate::prepare::Prepare;
+
+mod second;
+pub use second::{
+    Classifier, MultiTurn, Summarization, answer_similarity, bias, classifier, completeness,
+    multi_turn, prompt_alignment, summarization,
+};
 
 /// Checks a run before the judge is called: `Some(reason)` makes it `not_scorable`.
 type Requires = fn(&ScoreInput) -> Option<&'static str>;
