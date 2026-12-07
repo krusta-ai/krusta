@@ -13,6 +13,7 @@ use krusta_core::api::{
     RunResult, Suspension, TraceDetail, TraceSummary,
 };
 use krusta_core::app::{AppConfig, AppManifest};
+use krusta_core::audit::AuditEvent;
 use krusta_core::connector::{Checkpoint, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
@@ -77,6 +78,7 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         TraceDetail,
         AppConfig,
         AppManifest,
+        AuditEvent,
     );
     Ok(files)
 }

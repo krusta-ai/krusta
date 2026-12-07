@@ -18,12 +18,13 @@ features and code (not config files), and must pass the trait's conformance suit
 | `RunStore` | runs and checkpoints | works in one tenant like `ThreadStore`: `put_run` in the run's `tenant_id`, every other method in its `tenant` argument, checkpoints numbered per tenant and run; `put_run` upserts; `put_checkpoint` only accepts `seq = latest + 1` (0 first), else `conflict`; provided (default `unsupported`): `transition_run(tenant, id, from, to)` replaces atomically only from status `from` and returns whether it did, and `put`/`get`/`delete_queued_run(tenant, id, ..)` keep a store-only `QueuedRun` record (request and full `RequestContext`) per run, `delete` idempotent (RFC 0007); a `to` run or record whose tenant is not the `tenant` argument is `internal`, and nothing changes |
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
 | `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers; `TenantCache` prefixes every key with the tenant (`tenant/key`, RFC 0011) |
-| `VectorStore` | embeddings | every method takes the tenant first, and an index name is unique per tenant (RFC 0011); `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |
+| `VectorStore` | embeddings | every method takes the tenant first, and an index name is unique per tenant (RFC 0011); `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric; a write may show in `query` only after a delay on an eventually consistent backend (Vectorize), which documents the delay |
 | `BlobStore` | files | every method takes the tenant first, and a key is unique per tenant (`BlobMeta::key` is returned without it); keys are `BlobKey`s (validated `/` paths, RFC 0012); `list` by prefix in key order |
 | `Queue` | background jobs | at-least-once; leases with visibility timeout, matched on job id, token and queue; handlers must be idempotent; `TenantQueue` prefixes every queue name with the tenant and returns jobs with the name as given |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
 | `TraceExporter` | sending spans | one batch per run, bounded time, no endless retries |
+| `AuditSink` | the audit log (RFC 0011) | `record` only appends (recording twice keeps both) and refuses events with an `unknown` value (`invalid_input`); `list(tenant, page)` returns only that tenant's events, oldest first in record order, a cursor that does not decode is `invalid_input` and no cursor reaches another tenant's events; a write-only sink answers `list` with `unsupported` |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
 trait is normative.
@@ -67,8 +68,11 @@ work, step 4).
 `krusta_testkit::trace` checks `TraceExporter` (an exporter is write-only, so the suite
 checks what every exporter must accept: empty batches, every span kind and status, one
 trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
-collector and checks the requests it received itself, and `krusta-server` runs it against
-its in-memory `MemoryTraces`.
+collector and checks the requests it received itself, and `krusta-core` runs it against
+`StoreExporter` over `MemoryTraceStore` (RFC 0013).
+`krusta_testkit::audit` checks `AuditSink` (append only, unknown values refused, tenants
+never cross on any page, record order over pages, broken cursors) against
+`MemoryAuditSink`; for a write-only sink it checks `record`, and that `list` stays `unsupported`.
 
 ### OTLP exporter (`krusta-otlp`)
 

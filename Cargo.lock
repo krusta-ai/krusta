@@ -2051,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "krusta"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-agent",
  "krusta-client",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-agent"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "criterion",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-cli"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-core",
  "serde",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-client"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-cloudflare"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-core"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-daytona"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "krusta-core",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-laravel"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-macros"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-core",
  "proc-macro2",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-mcp"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-memory"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-core",
  "serde_json",
@@ -2258,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-model-rig"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "futures-util",
  "krusta-agent",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-otlp"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "krusta-core",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-postgres"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-redis"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "krusta-core",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-sandbox"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "futures-util",
  "krusta-core",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-server"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-sqlite"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "krusta-core",
@@ -2363,9 +2363,10 @@ dependencies = [
 
 [[package]]
 name = "krusta-studio"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
+ "krusta-core",
  "rust-embed",
  "tokio",
  "tower",
@@ -2373,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-testkit"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "futures-util",
  "krusta-core",
@@ -2383,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-tools"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-agent",
  "krusta-core",

@@ -13,3 +13,8 @@ export function Input({ className, ...props }: ComponentProps<"input">) {
 export function Textarea({ className, ...props }: ComponentProps<"textarea">) {
   return <textarea className={cn(field, "py-2 leading-relaxed", className)} {...props} />;
 }
+
+/** A drop-down list. */
+export function Select({ className, ...props }: ComponentProps<"select">) {
+  return <select className={cn(field, "h-8", className)} {...props} />;
+}
