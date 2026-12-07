@@ -1,4 +1,4 @@
-# RFC 0005: CLI (`krusta new | dev | build | studio`), project file and app manifest
+# RFC 0005: CLI (`krusta new | dev | build | studio | traces | observe`), project file and app manifest
 
 - Status: Proposed
 - Phase: 1
@@ -138,7 +138,8 @@ let agent = Agent::builder(support.id.clone())
 
 No async runtime outside `krusta studio` and `krusta traces`, and no dependencies beyond
 the workspace's (`krusta studio` adds `krusta-studio`, `tokio` and `axum`, see below;
-`krusta traces`, specified in RFC 0013, adds `krusta-client`): argument parsing is
+`krusta traces` and `krusta observe mcp`, specified in RFC 0013, add `krusta-client`,
+and the second `rmcp` and `schemars`): argument parsing is
 hand-written (a few commands and flags), file watching polls modification times every 300 ms, and child
 processes use `std::process`. Hashing uses the existing `sha2` workspace dependency.
 
