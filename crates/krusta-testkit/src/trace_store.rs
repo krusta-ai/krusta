@@ -34,6 +34,7 @@ async fn write_checks<S: TraceStore, F: Fn() -> S>(make: &F) {
     write_limits_are_invalid_input(make()).await;
     rewrite_replaces_the_span(make()).await;
     summary_spans_several_writes(make()).await;
+    summary_reads_the_root_first(make()).await;
     summary_caps_run_ids(make()).await;
     prune_deletes_old_traces(make()).await;
 }
@@ -338,6 +339,52 @@ async fn summary_spans_several_writes<S: TraceStore>(store: S) {
     assert_eq!(summary.output_tokens, 4);
 }
 
+async fn summary_reads_the_root_first<S: TraceStore>(store: S) {
+    let tenant = tenant("ts-summary-root");
+    // The root carries an invalid agent name and no thread; a child carries both.
+    let root = with(
+        span(1, 1, None, SpanKind::Agent, 0, 100),
+        json!({ attr::GEN_AI_AGENT_NAME: "" }),
+    );
+    let child = with(
+        span(1, 2, Some(1), SpanKind::Model, 1, 10),
+        json!({
+            attr::GEN_AI_AGENT_NAME: "helper",
+            attr::GEN_AI_CONVERSATION_ID: "thr_child",
+            attr::KRUSTA_RUN_ID: "run_child",
+        }),
+    );
+    let later = with(
+        span(1, 3, Some(1), SpanKind::Tool, 5, 10),
+        json!({ attr::KRUSTA_RUN_ID: "run_later" }),
+    );
+    // A second span without a parent, written later but starting at the same time: the
+    // first written stays the root.
+    let twin_root = span(1, 4, None, SpanKind::Custom, 0, 1);
+    write(&store, &tenant, &[root, later, child, twin_root]).await;
+    let summary = store
+        .query_traces(&tenant, &TraceFilter::default(), &page(1))
+        .await
+        .expect("query")
+        .items
+        .remove(0);
+    assert_eq!(summary.name, "agent-1", "the first root written wins a tie");
+    assert_eq!(
+        summary
+            .agent_id
+            .as_ref()
+            .map(krusta_core::id::AgentId::as_str),
+        Some("helper"),
+        "falls back to the earliest span with a valid agent"
+    );
+    assert_eq!(
+        summary.thread_id, None,
+        "the thread comes from the root only"
+    );
+    let runs: Vec<_> = summary.run_ids.iter().map(RunId::as_str).collect();
+    assert_eq!(runs, ["run_child", "run_later"], "by start time");
+}
+
 async fn summary_caps_run_ids<S: TraceStore>(store: S) {
     let tenant = tenant("ts-run-ids");
     let mut spans = vec![span(1, 1, None, SpanKind::Agent, 0, 1000)];
@@ -418,16 +465,17 @@ async fn query_traces_pages_newest_first<S: TraceStore>(store: S) {
         write(&store, &tenant, &run(t, start, "a", "m", false)).await;
     }
     let mut seen = Vec::new();
-    let mut request = page(2);
+    // One trace per page, so the tie between traces 4 and 5 straddles a page boundary.
+    let mut request = page(1);
     loop {
         let result = store
             .query_traces(&tenant, &TraceFilter::default(), &request)
             .await
             .expect("query");
-        assert!(result.items.len() <= 2);
+        assert!(result.items.len() <= 1);
         seen.extend(result.items.into_iter().map(|t| t.trace_id));
         // A trace written between two pages must not shift the next one.
-        if seen.len() == 2 {
+        if seen.len() == 1 {
             write(&store, &tenant, &run(6, 100, "a", "m", false)).await;
         }
         match result.next_cursor {
@@ -594,10 +642,14 @@ async fn attribute_filters_match<S: TraceStore>(store: S) {
 
 async fn query_spans_pages_and_filters<S: TraceStore>(store: S) {
     let tenant = tenant("ts-spans");
+    // Both runs start together, and span 4 starts with span 2 of the same trace, so ties
+    // on start (by trace id, then span id) straddle the one-span pages.
     write(&store, &tenant, &run(1, 0, "a", "m", false)).await;
+    let twin = span(1, 4, Some(1), SpanKind::Custom, 1, 5);
+    write(&store, &tenant, &[twin]).await;
     write(&store, &tenant, &run(2, 0, "a", "m", false)).await;
     let mut seen = Vec::new();
-    let mut request = page(4);
+    let mut request = page(1);
     loop {
         let result = store
             .query_spans(&tenant, &SpanFilter::default(), &request)
@@ -609,7 +661,7 @@ async fn query_spans_pages_and_filters<S: TraceStore>(store: S) {
             None => break,
         }
     }
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen.len(), 7);
     let keys: Vec<_> = seen
         .iter()
         .map(|s| {
@@ -685,6 +737,29 @@ async fn non_finite_filter_is_invalid_input<S: TraceStore>(store: S) {
     );
 }
 
+/// Rows with ties on the first measure in a canonical order: the contract leaves the
+/// order of tied groups to the backend.
+fn tie_insensitive(
+    mut result: krusta_core::observe::AggregateResult,
+) -> krusta_core::observe::AggregateResult {
+    result.rows.sort_by(|a, b| {
+        let first = |r: &krusta_core::observe::AggregateRow| r.values.first().copied().flatten();
+        a.bucket_start_ms
+            .cmp(&b.bucket_start_ms)
+            .then_with(|| {
+                first(b)
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&first(a).unwrap_or(f64::NEG_INFINITY))
+            })
+            .then_with(|| {
+                serde_json::to_string(&a.group)
+                    .unwrap_or_default()
+                    .cmp(&serde_json::to_string(&b.group).unwrap_or_default())
+            })
+    });
+    result
+}
+
 /// Aggregations over `time` that cover grouping, percentiles, buckets and the limit.
 fn aggregate_queries(time: TimeRange) -> Vec<AggregateQuery> {
     let p95 = NumericAgg::Percentile {
@@ -718,6 +793,10 @@ fn aggregate_queries(time: TimeRange) -> Vec<AggregateQuery> {
             .with_group_by(vec![Dimension::Attribute {
                 key: AttributeKey::try_from("retries").expect("key"),
             }])
+            .expect("group"),
+        AggregateQuery::new(time, vec![Measure::Count])
+            .expect("query")
+            .with_group_by(vec![Dimension::Model])
             .expect("group")
             .with_limit(Some(1))
             .expect("limit"),
@@ -729,7 +808,8 @@ async fn aggregate_matches_the_reference<S: TraceStore>(store: S) {
     let mut spans = Vec::new();
     for t in 1..=6_u128 {
         let start = u64::try_from(t).unwrap_or(0) * 20 * 60 * 1000; // every 20 minutes
-        let model = if t % 2 == 0 { "small" } else { "large" };
+        // Four small runs and two large ones, so the top group under a limit is not a tie.
+        let model = if t % 3 == 0 { "large" } else { "small" };
         spans.extend(run(t, start, "support", model, t % 3 == 0));
     }
     write(&store, &tenant, &spans).await;
@@ -745,7 +825,11 @@ async fn aggregate_matches_the_reference<S: TraceStore>(store: S) {
             other => other.expect("aggregate"),
         };
         let expected = krusta_core::observe::aggregate(&spans, query);
-        assert_eq!(answer, expected, "{query:?}");
+        assert_eq!(
+            tie_insensitive(answer),
+            tie_insensitive(expected),
+            "{query:?}"
+        );
     }
 }
 
@@ -781,7 +865,8 @@ async fn prune_deletes_old_traces<S: TraceStore>(store: S) {
 
     let before = UnixNanos(old_base + 3_600_000 * MS);
     let first = store.prune(before, 1).await.expect("prune");
-    assert_eq!(first, 1, "at most limit traces");
+    // At most `limit`; another run of this check on a shared store may have pruned first.
+    assert!(first <= 1, "at most limit traces");
     while store.prune(before, 1000).await.expect("prune") == 1000 {}
     for id in &old_ids {
         assert!(store.get_trace(&tenant, id).await.expect("get").is_none());

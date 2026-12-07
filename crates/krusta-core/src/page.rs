@@ -355,6 +355,37 @@ impl fmt::Display for SpanCursor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trace_cursor_breaks_ties_by_id() {
+        use crate::trace::{TraceId, UnixNanos};
+        let cursor = TraceCursor {
+            start: UnixNanos(10),
+            trace_id: TraceId::from_u128(5),
+        };
+        assert!(cursor.is_before(UnixNanos(9), &TraceId::from_u128(1)));
+        assert!(cursor.is_before(UnixNanos(10), &TraceId::from_u128(6)));
+        assert!(!cursor.is_before(UnixNanos(10), &TraceId::from_u128(5)));
+        assert!(!cursor.is_before(UnixNanos(10), &TraceId::from_u128(4)));
+        assert!(!cursor.is_before(UnixNanos(11), &TraceId::from_u128(9)));
+    }
+
+    #[test]
+    fn span_cursor_breaks_ties_by_trace_then_span() {
+        use crate::trace::{SpanId, TraceId, UnixNanos};
+        let cursor = SpanCursor {
+            start: UnixNanos(10),
+            trace_id: TraceId::from_u128(5),
+            span_id: SpanId::from_u64(5),
+        };
+        let t = TraceId::from_u128;
+        let s = SpanId::from_u64;
+        assert!(cursor.is_before(UnixNanos(10), &t(5), &s(6)));
+        assert!(cursor.is_before(UnixNanos(10), &t(6), &s(1)));
+        assert!(!cursor.is_before(UnixNanos(10), &t(5), &s(5)));
+        assert!(!cursor.is_before(UnixNanos(10), &t(4), &s(9)));
+        assert!(cursor.is_before(UnixNanos(9), &t(1), &s(1)));
+    }
+
     use super::*;
     use crate::ErrorCode;
 

@@ -186,12 +186,14 @@ async fn suites_pass_twice_on_one_shared_backend() {
     let blobs = Arc::new(MemoryBlobStore::new());
     let queue = Arc::new(MemoryQueue::new());
     let audit = Arc::new(MemoryAuditSink::new());
+    let traces = Arc::new(MemoryTraceStore::default());
     for _ in 0..2 {
         krusta_testkit::store::run_all(|| Arc::clone(&store)).await;
         krusta_testkit::vector::run_all(|| Arc::clone(&vectors)).await;
         krusta_testkit::blob::run_all(|| Arc::clone(&blobs)).await;
         krusta_testkit::queue::run_all(|| Arc::clone(&queue), tokio::time::sleep).await;
         krusta_testkit::audit::run_all(|| Arc::clone(&audit)).await;
+        krusta_testkit::trace_store::run_all(|| Arc::clone(&traces)).await;
     }
 }
 

@@ -290,10 +290,11 @@ pub fn summarize(spans: &[SpanRecord]) -> Option<TraceSummary> {
     by_start.sort_by(|a, b| {
         (a.start_time_unix_nano, &a.span_id).cmp(&(b.start_time_unix_nano, &b.span_id))
     });
-    let first_valid = |key: &str| {
+    // The first valid value: an invalid one on the root falls back to a later span.
+    let first_valid = |key: &'static str| {
         std::iter::once(root)
             .chain(by_start.iter().copied())
-            .find_map(|s| attr_str(&s.attributes, key))
+            .filter_map(move |s| attr_str(&s.attributes, key))
     };
 
     let mut run_ids = Vec::new();
@@ -324,8 +325,8 @@ pub fn summarize(spans: &[SpanRecord]) -> Option<TraceSummary> {
         end_time_unix_nano: root.end_time_unix_nano,
         status: root.status.clone(),
         span_count: u32::try_from(spans.len()).unwrap_or(u32::MAX),
-        agent_id: first_valid(attr::GEN_AI_AGENT_NAME).and_then(|a| AgentId::try_from(a).ok()),
-        run_id: first_valid(attr::KRUSTA_RUN_ID).and_then(|r| RunId::try_from(r).ok()),
+        agent_id: first_valid(attr::GEN_AI_AGENT_NAME).find_map(|a| AgentId::try_from(a).ok()),
+        run_id: first_valid(attr::KRUSTA_RUN_ID).find_map(|r| RunId::try_from(r).ok()),
         run_ids,
         run_ids_complete: complete,
         thread_id: attr_str(&root.attributes, attr::GEN_AI_CONVERSATION_ID)
@@ -349,9 +350,24 @@ pub fn summarize(spans: &[SpanRecord]) -> Option<TraceSummary> {
 fn group_value(value: Option<&Value>) -> Option<GroupValue> {
     match value? {
         Value::Bool(b) => Some(GroupValue::Bool(*b)),
-        Value::Number(n) => Some(GroupValue::Number(n.clone())),
+        Value::Number(n) => Some(GroupValue::Number(normalize_number(n))),
         Value::String(s) => Some(GroupValue::String(s.clone())),
         _ => None,
+    }
+}
+
+/// A number as SQL groups it: by value, so `1` and `1.0` are one group (written `1`).
+fn normalize_number(n: &serde_json::Number) -> serde_json::Number {
+    match n.as_f64() {
+        Some(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "integral and below 2^53, so exact"
+            )]
+            let i = f as i64;
+            i.into()
+        }
+        _ => n.clone(),
     }
 }
 
@@ -429,7 +445,9 @@ fn combine(measure: &Measure, values: &mut [f64]) -> Option<f64> {
     })
 }
 
-/// Orders group keys for ties: by their JSON text, `null` first.
+/// A group key as JSON text: tells groups apart and gives this implementation a stable
+/// order among groups tied on the first measure. That order is not part of the contract
+/// (RFC 0013): backends may order tied groups differently.
 fn key_text(key: &[Option<GroupValue>]) -> String {
     serde_json::to_string(key).unwrap_or_default()
 }

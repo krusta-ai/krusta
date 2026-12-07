@@ -480,6 +480,11 @@ Buckets are aligned at multiples of `bucket_ms` since the Unix epoch (UTC), not 
 Buckets and groups multiply: a query that could produce more than 10 000 rows (buckets
 times `limit`) answers `invalid_input` before running.
 
+Groups are formed by value: numbers that are equal as `f64` (`1` and `1.0`) are one
+group, while a number and a string (`1` and `"1"`) are two. Among groups tied on the
+first measure the order is up to the backend, including which tied groups make the
+`limit`; the conformance suite compares tied rows without regard to their order.
+
 `limit` picks the top groups over the whole time range (by the first measure), then
 splits those groups into buckets, so a group is either in every bucket or in none. SQL
 backends do it in two passes: the top groups first, then the bucketed query restricted

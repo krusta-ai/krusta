@@ -112,7 +112,8 @@ pub trait TraceStore: Send + Sync {
 ///
 /// A span whose tenant attribute is not a string or not a valid tenant id fails the
 /// export with `backend` (the agent recorded bad data; it is not the caller's input) and
-/// nothing of the batch is written.
+/// nothing of the batch is written. Once the batch is checked, groups are written one
+/// after another: a store error on a later group leaves the earlier groups written.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -297,6 +298,72 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SampledExporter<std::sync::Arc<dyn TraceExporter>>>();
 };
+
+#[cfg(test)]
+#[cfg(feature = "memory")]
+mod store_exporter_tests {
+    use super::*;
+    use crate::memory::MemoryTraceStore;
+    use crate::trace::{SpanId, SpanKind, SpanStatus};
+    use serde_json::json;
+
+    fn span(trace: u128, tenant: Option<serde_json::Value>) -> SpanRecord {
+        let mut attributes = serde_json::Map::new();
+        if let Some(t) = tenant {
+            attributes.insert(attr::KRUSTA_TENANT_ID.into(), t);
+        }
+        SpanRecord {
+            trace_id: TraceId::from_u128(trace),
+            span_id: SpanId::from_u64(1),
+            parent_span_id: None,
+            name: "root".into(),
+            kind: SpanKind::Agent,
+            start_time_unix_nano: UnixNanos(1),
+            end_time_unix_nano: UnixNanos(2),
+            status: SpanStatus::Ok,
+            attributes,
+        }
+    }
+
+    async fn has(store: &MemoryTraceStore, tenant: &str, trace: u128) -> bool {
+        let tenant = TenantId::try_from(tenant).unwrap();
+        store
+            .get_trace(&tenant, &TraceId::from_u128(trace))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn writes_each_span_under_its_tenant() {
+        let store = Arc::new(MemoryTraceStore::default());
+        let exporter = StoreExporter::new(store.clone());
+        exporter
+            .export(&[span(1, Some(json!("acme"))), span(2, None)])
+            .await
+            .unwrap();
+        assert!(has(&store, "acme", 1).await);
+        assert!(!has(&store, "default", 1).await);
+        assert!(has(&store, "default", 2).await);
+    }
+
+    #[tokio::test]
+    async fn a_bad_tenant_writes_nothing() {
+        let store = Arc::new(MemoryTraceStore::default());
+        let exporter = StoreExporter::new(store.clone());
+        for bad in [json!(7), json!("")] {
+            let err = exporter
+                .export(&[span(1, None), span(2, Some(bad))])
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Backend);
+            assert!(
+                !has(&store, "default", 1).await,
+                "nothing of the batch is written"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

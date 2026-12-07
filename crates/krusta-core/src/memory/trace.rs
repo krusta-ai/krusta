@@ -25,6 +25,8 @@ type Key = (TenantId, TraceId);
 /// One trace: its spans in the order they were first written, and its summary.
 struct StoredTrace {
     spans: Vec<SpanRecord>,
+    /// Position of each span in `spans`, so a rewrite does not scan the trace.
+    index: HashMap<SpanId, usize>,
     summary: TraceSummary,
     /// Whether spans were dropped because the trace reached [`MAX_TRACE_SPANS`].
     truncated: bool,
@@ -101,9 +103,14 @@ impl MemoryTraceStore {
 /// Upserts `span` into `trace`; a new span beyond [`MAX_TRACE_SPANS`] is dropped and marks
 /// the trace truncated.
 fn upsert(trace: &mut StoredTrace, span: &SpanRecord) {
-    if let Some(old) = trace.spans.iter_mut().find(|s| s.span_id == span.span_id) {
+    if let Some(old) = trace
+        .index
+        .get(&span.span_id)
+        .and_then(|&i| trace.spans.get_mut(i))
+    {
         old.clone_from(span);
     } else if trace.spans.len() < MAX_TRACE_SPANS {
+        trace.index.insert(span.span_id.clone(), trace.spans.len());
         trace.spans.push(span.clone());
     } else {
         trace.truncated = true;
@@ -131,6 +138,7 @@ impl TraceStore for MemoryTraceStore {
                     key.clone(),
                     StoredTrace {
                         spans: Vec::new(),
+                        index: HashMap::new(),
                         // Replaced below, once the trace holds its spans.
                         summary: placeholder_summary(span),
                         truncated: false,
@@ -274,13 +282,20 @@ impl TraceStore for MemoryTraceStore {
         query: &AggregateQuery,
     ) -> Result<AggregateResult> {
         query.filter().check()?;
-        let inner = lock(&self.inner)?;
-        let spans = inner
-            .traces
-            .iter()
-            .filter(|((t, _), _)| t == tenant)
-            .flat_map(|(_, trace)| &trace.spans);
-        Ok(aggregate(spans, query))
+        // Copy the tenant's matching spans under the lock and aggregate after releasing it,
+        // so writers wait only for the copy (rule 13).
+        let spans: Vec<SpanRecord> = {
+            let inner = lock(&self.inner)?;
+            inner
+                .traces
+                .iter()
+                .filter(|((t, _), _)| t == tenant)
+                .flat_map(|(_, trace)| &trace.spans)
+                .filter(|s| query.time().contains(s.start_time_unix_nano))
+                .cloned()
+                .collect()
+        };
+        Ok(aggregate(&spans, query))
     }
 
     async fn prune(&self, before: UnixNanos, limit: u32) -> Result<u64> {
@@ -331,5 +346,100 @@ fn placeholder_summary(span: &SpanRecord) -> TraceSummary {
         error_count: 0,
         input_tokens: 0,
         output_tokens: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::{SpanKind, SpanStatus};
+
+    fn span(trace: u128, id: u64, start: u64) -> SpanRecord {
+        SpanRecord {
+            trace_id: TraceId::from_u128(trace),
+            span_id: SpanId::from_u64(id),
+            parent_span_id: (id != 1).then(|| SpanId::from_u64(1)),
+            name: format!("s{id}"),
+            kind: SpanKind::Custom,
+            start_time_unix_nano: UnixNanos(start),
+            end_time_unix_nano: UnixNanos(start + 1),
+            status: SpanStatus::Ok,
+            attributes: serde_json::Map::new(),
+        }
+    }
+
+    async fn ids(store: &MemoryTraceStore, tenant: &TenantId) -> Vec<TraceId> {
+        store
+            .query_traces(tenant, &TraceFilter::default(), &PageRequest::first(100))
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|t| t.trace_id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn evicts_the_oldest_trace_beyond_capacity() {
+        let store = MemoryTraceStore::new(2).unwrap();
+        let tenant = TenantId::local();
+        for t in 1..=3 {
+            store
+                .write_spans(&tenant, &[span(t, 1, 10 * u64::try_from(t).unwrap())])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            ids(&store, &tenant).await,
+            vec![TraceId::from_u128(3), TraceId::from_u128(2)]
+        );
+        // Rewriting an evicted trace's span stores it again as the newest.
+        store.write_spans(&tenant, &[span(1, 1, 10)]).await.unwrap();
+        assert_eq!(
+            ids(&store, &tenant).await,
+            vec![TraceId::from_u128(3), TraceId::from_u128(1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_the_eviction_order() {
+        let store = MemoryTraceStore::new(2).unwrap();
+        let tenant = TenantId::local();
+        store.write_spans(&tenant, &[span(1, 1, 10)]).await.unwrap();
+        store.write_spans(&tenant, &[span(2, 1, 20)]).await.unwrap();
+        assert_eq!(store.prune(UnixNanos(15), 10).await.unwrap(), 1);
+        store.write_spans(&tenant, &[span(3, 1, 30)]).await.unwrap();
+        // Capacity 2 holds traces 2 and 3: the pruned trace left no stale order entry.
+        assert_eq!(
+            ids(&store, &tenant).await,
+            vec![TraceId::from_u128(3), TraceId::from_u128(2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn spans_beyond_the_cap_are_dropped_and_marked() {
+        let store = MemoryTraceStore::default();
+        let tenant = TenantId::local();
+        let spans: Vec<_> = (1..=MAX_TRACE_SPANS as u64)
+            .map(|i| span(1, i, i))
+            .collect();
+        store.write_spans(&tenant, &spans).await.unwrap();
+        let full = store
+            .get_trace(&tenant, &TraceId::from_u128(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!full.truncated);
+        // A rewrite of a kept span still fits; a new one does not.
+        store.write_spans(&tenant, &[span(1, 1, 1)]).await.unwrap();
+        let extra = span(1, MAX_TRACE_SPANS as u64 + 1, 0);
+        store.write_spans(&tenant, &[extra]).await.unwrap();
+        let cut = store
+            .get_trace(&tenant, &TraceId::from_u128(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cut.spans.len(), MAX_TRACE_SPANS);
+        assert!(cut.truncated);
     }
 }
