@@ -575,9 +575,12 @@ return the scorer itself (see the next section for the few that validate an argu
 pub struct Prepare { /* keep_parts, keep_tools, last_turns, drop_metadata, custom */ }
 impl Prepare {
     pub fn new() -> Self;
-    /// Keep only these content part types (default: all).
+    /// Keep only these content part types (default: all; an empty list keeps none).
+    /// Messages left without content are dropped.
     #[must_use] pub fn keep_parts(self, parts: impl IntoIterator<Item = PartType>) -> Self;
-    /// Keep only calls to (and results of) these tools (default: all).
+    /// Keep only calls to (and results of) these tools (default: all; an empty list keeps
+    /// none). A result follows the call it answers, matched as `ScoreInput::tool_calls`
+    /// does; results that answer no call are dropped.
     #[must_use] pub fn keep_tools(self, tools: impl IntoIterator<Item = ToolName>) -> Self;
     /// Keep only the last `n` turns.
     #[must_use] pub fn last_turns(self, n: NonZeroUsize) -> Self;
@@ -585,6 +588,8 @@ impl Prepare {
     #[must_use] pub fn drop_metadata(self) -> Self;
     /// Runs last, for anything else.
     #[must_use] pub fn custom(self, f: impl Fn(ScoreInput) -> Result<ScoreInput> + Send + Sync + 'static) -> Self;
+    /// Applies `keep_tools`, `last_turns`, `keep_parts`, `drop_metadata`, then `custom`.
+    pub fn apply(&self, input: ScoreInput) -> Result<ScoreInput>;
 }
 
 /// Content part types, by their wire `type` name.

@@ -260,7 +260,8 @@ impl JudgeConfigBuilder {
     }
 
     /// The configuration. Fails with `invalid_input` for 0 attempts, more than
-    /// [`MAX_ATTEMPTS`], a zero timeout, or a temperature that is negative or not finite.
+    /// [`MAX_ATTEMPTS`], a zero timeout, a zero output token limit, or a temperature that
+    /// is negative or not finite.
     pub fn build(self) -> Result<JudgeConfig> {
         if !(1..=MAX_ATTEMPTS).contains(&self.max_attempts) {
             return Err(Error::invalid_input(format!(
@@ -270,6 +271,11 @@ impl JudgeConfigBuilder {
         }
         if self.timeout.is_zero() {
             return Err(Error::invalid_input("a judge timeout must not be zero"));
+        }
+        if self.settings.max_output_tokens == Some(0) {
+            return Err(Error::invalid_input(
+                "a judge output token limit must not be zero",
+            ));
         }
         if let Some(temperature) = self.settings.temperature
             && !(temperature.is_finite() && temperature >= 0.0)
@@ -731,6 +737,7 @@ pub(crate) mod tests {
         assert!(builder().max_attempts(0).build().is_err());
         assert!(builder().max_attempts(11).build().is_err());
         assert!(builder().timeout(Duration::ZERO).build().is_err());
+        assert!(builder().max_output_tokens(0).build().is_err());
         assert!(builder().temperature(f32::NAN).build().is_err());
         assert!(builder().build().is_ok());
     }

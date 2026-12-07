@@ -1,6 +1,5 @@
 //! Narrowing a run before a scorer sees it (RFC 0016, "Preparing the run").
 
-use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -104,7 +103,7 @@ impl Prepare {
     }
 
     /// Keep only calls to (and results of) these tools (default: all). An empty list
-    /// drops every tool call and result.
+    /// drops every tool call and result. Results that answer no call are dropped.
     #[must_use]
     pub fn keep_tools(mut self, tools: impl IntoIterator<Item = ToolName>) -> Self {
         self.keep_tools = Some(tools.into_iter().collect());
@@ -144,27 +143,32 @@ impl Prepare {
             && self.custom.is_none()
     }
 
-    /// Applies the settings in this order: `last_turns`, `keep_tools`, `keep_parts`,
-    /// `drop_metadata`, then `custom`. Tool calls are matched to their tool across the
-    /// whole run, so `keep_tools` also drops a result whose call `last_turns` cut off.
+    /// Applies the settings in this order: `keep_tools`, `last_turns`, `keep_parts`,
+    /// `drop_metadata`, then `custom`. `keep_tools` matches each result to its call as
+    /// [`ScoreInput::tool_calls`] does (the latest unanswered call with the same id, so
+    /// reused ids work) and drops results that answer no call.
     pub fn apply(&self, mut input: ScoreInput) -> Result<ScoreInput> {
-        let dropped = self
-            .keep_tools
-            .as_deref()
-            .map(|keep| dropped_calls(input.turns(), keep));
         // Take the turns out instead of cloning them; a placeholder keeps `input` valid.
         let mut turns = input.set_turns(vec![ScoreTurn::new(Vec::new(), Vec::new())])?;
+        if let Some(keep) = &self.keep_tools {
+            // Unanswered calls, oldest first, with whether each is kept.
+            let mut open: Vec<(String, bool)> = Vec::new();
+            retain_parts(&mut turns, |part| match part {
+                ContentPart::ToolCall { call_id, name, .. } => {
+                    let kept = keep.contains(name);
+                    open.push((call_id.as_str().to_owned(), kept));
+                    kept
+                }
+                ContentPart::ToolResult { call_id, .. } => open
+                    .iter()
+                    .rposition(|(id, _)| id == call_id.as_str())
+                    .is_some_and(|at| open.remove(at).1),
+                _ => true,
+            });
+        }
         if let Some(n) = self.last_turns {
             let skip = turns.len().saturating_sub(n.get());
             turns.drain(..skip);
-        }
-        if let Some(dropped) = dropped {
-            retain_parts(&mut turns, |part| match part {
-                ContentPart::ToolCall { call_id, .. } | ContentPart::ToolResult { call_id, .. } => {
-                    !dropped.contains(call_id.as_str())
-                }
-                _ => true,
-            });
         }
         if let Some(keep) = &self.keep_parts {
             retain_parts(&mut turns, |part| {
@@ -181,6 +185,7 @@ impl Prepare {
             input.spans = Vec::new();
             input.metadata = Map::new();
         }
+        // Never fails: the run had a turn and no setting removes turns down to zero.
         input.set_turns(turns)?;
         match &self.custom {
             Some(custom) => custom(input),
@@ -189,27 +194,12 @@ impl Prepare {
     }
 }
 
-/// Ids of the calls to tools outside `keep`.
-fn dropped_calls(turns: &[ScoreTurn], keep: &[ToolName]) -> HashSet<String> {
-    turns
-        .iter()
-        .flat_map(|turn| turn.input.iter().chain(&turn.output))
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolCall { call_id, name, .. } if !keep.contains(name) => {
-                Some(call_id.as_str().to_owned())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// Keeps the parts `keep` accepts, then drops messages left empty.
-fn retain_parts(turns: &mut [ScoreTurn], keep: impl Fn(&ContentPart) -> bool) {
+fn retain_parts(turns: &mut [ScoreTurn], mut keep: impl FnMut(&ContentPart) -> bool) {
     for turn in turns.iter_mut() {
         for messages in [&mut turn.input, &mut turn.output] {
             for message in messages.iter_mut() {
-                message.content.retain(&keep);
+                message.content.retain(|part| keep(part));
             }
             messages.retain(|message| !message.content.is_empty());
         }
@@ -272,6 +262,51 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].output, Some(json!("found")));
         assert_eq!(prepared.output().count(), 4);
+    }
+
+    #[test]
+    fn keep_tools_follows_reused_call_ids() {
+        let id = krusta_core::id::ToolCallId::try_from("call_0").unwrap();
+        let call = |name: &'static str| {
+            Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    call_id: id.clone(),
+                    name: ToolName::from_static(name),
+                    arguments: json!({}),
+                }],
+            )
+        };
+        let result = |output: &str| {
+            Message::new(
+                Role::Tool,
+                vec![ContentPart::ToolResult {
+                    call_id: id.clone(),
+                    output: json!(output),
+                    is_error: false,
+                }],
+            )
+        };
+        let input = ScoreInput::from_turns(vec![
+            ScoreTurn::new(
+                vec![Message::user("q")],
+                vec![call("search"), result("found")],
+            ),
+            ScoreTurn::new(
+                vec![Message::user("again")],
+                vec![call("log"), result("ok"), Message::assistant("done")],
+            ),
+        ])
+        .unwrap();
+        let prepared = Prepare::new()
+            .keep_tools([ToolName::from_static("search")])
+            .apply(input)
+            .unwrap();
+        let calls = prepared.tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name.as_str(), "search");
+        assert_eq!(calls[0].output, Some(json!("found")));
+        assert_eq!(prepared.turns()[1].output.len(), 1);
     }
 
     #[test]
