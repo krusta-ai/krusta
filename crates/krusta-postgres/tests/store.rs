@@ -1713,6 +1713,17 @@ async fn dataset_store_conforms() {
 }
 
 #[tokio::test]
+async fn experiment_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::experiment_store::run_all(|| store.clone(), tokio::time::sleep).await;
+    assert_eq!(schema_version(&db, "experiment").await, Some(1));
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn score_store_conforms() {
     let Some(db) = TestDb::new().await else {
         return;
@@ -1772,6 +1783,104 @@ async fn corrupt_stored_scores_are_backend_errors() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
+    db.drop().await;
+}
+
+/// Experiment rows that do not decode are corrupt stored data: `backend`, with a source.
+/// Outputs are stored apart and left out of comparisons.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat scenario on one database: setup, the stored layout, then corruptions"
+)]
+async fn corrupt_stored_experiments_are_backend_errors() {
+    use krusta_core::connector::ExperimentStore;
+    use krusta_core::dataset::DatasetVersion;
+    use krusta_core::experiment::{
+        CreateExperimentRequest, Experiment, ExperimentTarget, ItemResult, ItemStatus,
+    };
+    use krusta_core::id::{AgentId, DatasetId, DatasetItemId, ExperimentId, ScorerName};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let experiment = |id: &str| {
+        let request = CreateExperimentRequest::new(
+            "corrupt",
+            DatasetId::try_from("ds_1").unwrap(),
+            ExperimentTarget::agent(AgentId::try_from("support").unwrap()),
+            vec![ScorerName::try_from("exact_match").unwrap()],
+        );
+        let id = ExperimentId::try_from(id).unwrap();
+        Experiment::from_request(tenant.clone(), id, request, DatasetVersion::FIRST)
+    };
+    let (base, other) = (experiment("exp_1"), experiment("exp_2"));
+    store.create_experiment(&base).await.unwrap();
+    store.create_experiment(&other).await.unwrap();
+    let mut result = ItemResult::new(
+        base.id.clone(),
+        DatasetItemId::try_from("dsi_1").unwrap(),
+        DatasetVersion::FIRST,
+        ItemStatus::Completed,
+    );
+    result.output = Some(serde_json::json!({"answer": 42}));
+    let seq = store.put_item_result(&tenant, &result).await.unwrap();
+    let page = PageRequest::first(10);
+
+    let client = db.pool.get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT record::text, output::text FROM krusta_experiment_results",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (record, output): (String, Option<String>) = (row.get(0), row.get(1));
+    assert!(!record.contains("answer"), "{record}");
+    assert_eq!(output.as_deref(), Some(r#"{"answer":42}"#));
+    let compared = store
+        .compare_experiments(&tenant, &base.id, std::slice::from_ref(&other.id), &page)
+        .await
+        .unwrap();
+    let first = compared.items.items[0].results[0].as_ref().unwrap();
+    assert_eq!((first.output.as_ref(), first.seq), (None, seq));
+
+    let backend = |err: krusta_core::Error| {
+        assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+        assert!(std::error::Error::source(&err).is_some());
+    };
+    client
+        .execute(
+            "UPDATE krusta_experiment_results SET record = '{}'::json",
+            &[],
+        )
+        .await
+        .unwrap();
+    backend(
+        store
+            .list_item_results(&tenant, &base.id, &page)
+            .await
+            .unwrap_err(),
+    );
+    backend(
+        store
+            .compare_experiments(&tenant, &base.id, std::slice::from_ref(&other.id), &page)
+            .await
+            .unwrap_err(),
+    );
+    client
+        .execute("UPDATE krusta_experiments SET record = '{}'::json", &[])
+        .await
+        .unwrap();
+    backend(store.get_experiment(&tenant, &base.id).await.unwrap_err());
+    backend(
+        store
+            .list_experiments(&tenant, None, &page)
+            .await
+            .unwrap_err(),
+    );
     db.drop().await;
 }
 
