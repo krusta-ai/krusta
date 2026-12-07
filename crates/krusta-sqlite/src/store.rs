@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0003_queued_runs.sql"),
     include_str!("sql/0004_tenant.sql"),
     include_str!("sql/0005_run_claims.sql"),
+    include_str!("sql/0006_traces.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -175,7 +176,7 @@ impl SqliteStore {
     }
 
     /// Runs `f` with the connection on the blocking thread pool.
-    async fn call<T, F>(&self, f: F) -> Result<T>
+    pub(crate) async fn call<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -194,7 +195,7 @@ impl SqliteStore {
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
     /// back otherwise. Waiting longer than [`BUSY_TIMEOUT`] for another connection's write
     /// lock fails with [`ErrorCode::Timeout`].
-    async fn write<T, F>(&self, f: F) -> Result<T>
+    pub(crate) async fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
@@ -1772,7 +1773,7 @@ mod tests {
         .unwrap();
         let mut conn = conn;
         super::configure(&mut conn).unwrap();
-        assert_eq!(super::user_version(&conn).unwrap(), 5);
+        assert_eq!(super::user_version(&conn).unwrap(), super::latest_version());
         let store = SqliteStore::from_connection(conn);
         let outcome = store
             .claim_run(

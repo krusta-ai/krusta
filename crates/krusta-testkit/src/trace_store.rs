@@ -152,6 +152,7 @@ async fn traces<S: TraceStore>(store: &S, tenant: &TenantId, filter: &TraceFilte
             .await
             .expect("query_traces");
         ids.extend(result.items.into_iter().map(|t| t.trace_id));
+        assert!(ids.len() <= 100_000, "query_traces paging never ends");
         match result.next_cursor {
             Some(cursor) => request.cursor = Some(cursor),
             None => return ids,
@@ -477,6 +478,7 @@ async fn query_traces_pages_newest_first<S: TraceStore>(store: S) {
             .expect("query");
         assert!(result.items.len() <= 1);
         seen.extend(result.items.into_iter().map(|t| t.trace_id));
+        assert!(seen.len() <= 10, "query_traces paging never ends");
         // A trace written between two pages must not shift the next one.
         if seen.len() == 1 {
             write(&store, &tenant, &run(6, 100, "a", "m", false)).await;
@@ -580,6 +582,16 @@ fn attribute_cases() -> Vec<(&'static str, SpanFilter, usize)> {
             2,
         ),
         (
+            "eq number written as a float",
+            one(
+                "retries",
+                FilterOp::Eq {
+                    value: ScalarValue::Number(serde_json::Number::from_f64(1.0).expect("finite")),
+                },
+            ),
+            2,
+        ),
+        (
             "eq string",
             one(
                 "retries",
@@ -662,6 +674,7 @@ async fn query_spans_pages_and_filters<S: TraceStore>(store: S) {
             .await
             .expect("query_spans");
         seen.extend(result.items);
+        assert!(seen.len() <= 100, "query_spans paging never ends");
         match result.next_cursor {
             Some(cursor) => request.cursor = Some(cursor),
             None => break,

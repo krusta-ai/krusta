@@ -524,19 +524,24 @@ Phase 4).
 
 Two tables, created by a new migration in each backend, `tenant_id` first in every key:
 
-- `krusta_spans(tenant_id, trace_id, span_id, parent_span_id, name, kind, status,
-  status_message, start_ns, end_ns, duration_ns, agent_id, model, provider, tool, run_id,
-  thread_id, project_id, input_tokens, output_tokens, attributes)`, primary key
-  `(tenant_id, trace_id, span_id)`, indexes on `(tenant_id, start_ns)`,
-  `(tenant_id, agent_id, start_ns)`, `(tenant_id, model, start_ns)` and
-  `(tenant_id, run_id)`. `attributes` is `jsonb` in Postgres and JSON text in SQLite;
-  attribute filters read values with `->` (type-strict `jsonb`) in Postgres and
+- `krusta_spans(tenant_id, trace_id, span_id, seq, parent_span_id, name, kind, status,
+  start_ns, end_ns, duration_ns, agent_id, model, provider, tool, run_id, thread_id,
+  project_id, input_tokens, output_tokens, attributes, record)`, primary key
+  `(tenant_id, trace_id, span_id)`, indexes on `(tenant_id, start_ns DESC, trace_id,
+  span_id)`, `(tenant_id, agent_id, start_ns)`, `(tenant_id, model, start_ns)` and
+  `(tenant_id, run_id)`. `record` is the whole `SpanRecord` as JSON and is what reads
+  return; the other columns copy its fields for filters, sorts and aggregation. `seq`
+  numbers the spans of a trace in the order they were first written (a rewrite keeps it),
+  which the root tie rule needs. `attributes` is `jsonb` in Postgres and JSON text in
+  SQLite; attribute filters read values with `->` (type-strict `jsonb`) in Postgres and
   `json_extract` plus `json_type` in SQLite, as in "Shared types".
-- `krusta_traces(tenant_id, trace_id, root_span_id, name, status, status_message,
-  start_ns, end_ns, root_has_parent, agent_id, run_id, thread_id, run_ids, span_count,
-  error_count, input_tokens, output_tokens)`, primary key `(tenant_id, trace_id)`,
-  indexes on `(tenant_id, start_ns DESC, trace_id)` and on `(start_ns)` for `prune`,
-  which crosses tenants.
+- `krusta_traces(tenant_id, trace_id, root_span_id, start_ns, summary, truncated)`,
+  primary key `(tenant_id, trace_id)`, indexes on `(tenant_id, start_ns DESC, trace_id)`
+  and on `(start_ns)` for `prune`, which crosses tenants. `summary` is the
+  `TraceSummary` as JSON, computed with `krusta_core::observe::summarize` over the
+  trace's spans in `seq` order, so every backend applies the same summary rules;
+  `start_ns` is the root's start (the sort and cursor key). `truncated` is set once a new
+  span was dropped because the trace already held `MAX_TRACE_SPANS`, and never cleared.
 
 `write_spans` upserts the spans and recomputes the summary of each touched trace in the
 same transaction. Times are stored as signed 64-bit integers (Postgres has no unsigned);
