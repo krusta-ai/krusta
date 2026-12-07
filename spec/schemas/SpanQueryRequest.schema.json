@@ -8,6 +8,7 @@
       "type": "string"
     },
     "AttributeFilter": {
+      "additionalProperties": false,
       "description": "A condition on one span attribute.",
       "properties": {
         "key": {
@@ -39,6 +40,7 @@
       "description": "A condition on an attribute value. Tagged with `type`.\n\n```\nuse krusta_core::observe::FilterOp;\n\nlet op: FilterOp = serde_json::from_str(r#\"{\"type\":\"gte\",\"value\":2}\"#)?;\nassert_eq!(op, FilterOp::Gte { value: 2.0 });\nassert!(serde_json::from_str::<FilterOp>(r#\"{\"type\":\"in\",\"values\":[]}\"#).is_err());\nassert!(serde_json::from_str::<FilterOp>(r#\"{\"type\":\"regex\"}\"#).is_err());\n# Ok::<(), serde_json::Error>(())\n```",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "The attribute is present.",
           "properties": {
             "type": {
@@ -52,6 +54,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "The attribute is absent.",
           "properties": {
             "type": {
@@ -65,6 +68,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Equal to the value.",
           "properties": {
             "type": {
@@ -83,6 +87,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Present and not equal to the value.",
           "properties": {
             "type": {
@@ -101,6 +106,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Equal to one of 1 to 100 values.",
           "properties": {
             "type": {
@@ -124,6 +130,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number greater than the value. Spans whose attribute is not a number never match.\nThe value must be finite (JSON cannot carry anything else); stores answer\n`invalid_input` for NaN or an infinity built in Rust.",
           "properties": {
             "type": {
@@ -143,6 +150,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number greater than or equal to the value.",
           "properties": {
             "type": {
@@ -162,6 +170,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number less than the value.",
           "properties": {
             "type": {
@@ -181,6 +190,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number less than or equal to the value.",
           "properties": {
             "type": {
@@ -200,6 +210,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A string that contains the text (case-sensitive; `%` and `_` are plain characters).",
           "properties": {
             "text": {
@@ -250,7 +261,8 @@
       "description": "A JSON scalar an attribute filter compares with. Numbers compare as `f64` in every\nbackend, so `1` equals `1.0`; comparisons are type-strict otherwise (`\"1\"` is not `1`).\n\n```\nuse krusta_core::observe::ScalarValue;\n\nlet v: ScalarValue = serde_json::from_str(r#\"\"ok\"\"#)?;\nassert!(matches!(v, ScalarValue::String(_)));\nassert!(matches!(serde_json::from_str::<ScalarValue>(\"1.5\")?, ScalarValue::Number(_)));\nassert!(serde_json::from_str::<ScalarValue>(\"[1]\").is_err());\n# Ok::<(), serde_json::Error>(())\n```"
     },
     "SpanFilter": {
-      "description": "Conditions on spans. Every set field must hold. The default matches every span.\n\n```\nuse krusta_core::observe::SpanFilter;\nuse krusta_core::trace::SpanKind;\n\nlet filter: SpanFilter = serde_json::from_str(r#\"{\"kinds\":[\"model\"],\"status\":\"error\"}\"#)?;\nassert_eq!(filter.kinds, vec![SpanKind::Model]);\n// Unknown kinds are refused, not read as `custom`.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"kinds\":[\"teleport\"]}\"#).is_err());\nassert_eq!(serde_json::to_string(&SpanFilter::default())?, \"{}\");\n# Ok::<(), serde_json::Error>(())\n```",
+      "additionalProperties": false,
+      "description": "Conditions on spans. Every set field must hold. The default matches every span.\n\n```\nuse krusta_core::observe::SpanFilter;\nuse krusta_core::trace::SpanKind;\n\nlet filter: SpanFilter = serde_json::from_str(r#\"{\"kinds\":[\"model\"],\"status\":\"error\"}\"#)?;\nassert_eq!(filter.kinds, vec![SpanKind::Model]);\n// Unknown kinds are refused, not read as `custom`.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"kinds\":[\"teleport\"]}\"#).is_err());\n// So are unknown fields: a misspelled condition must not match every span.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"agant_id\":\"support\"}\"#).is_err());\nassert_eq!(serde_json::to_string(&SpanFilter::default())?, \"{}\");\n# Ok::<(), serde_json::Error>(())\n```",
       "properties": {
         "agent_id": {
           "anyOf": [
@@ -450,6 +462,7 @@
       "type": "string"
     },
     "TimeRange": {
+      "additionalProperties": false,
       "description": "A half-open time range `[start, end)` on span start times. Either end may be open,\nexcept in an [`AggregateQuery`], which needs both.\n\n```\nuse krusta_core::observe::TimeRange;\nuse krusta_core::trace::UnixNanos;\n\nlet range = TimeRange::new(Some(UnixNanos(10)), Some(UnixNanos(20)))?;\nassert!(range.contains(UnixNanos(10)));\nassert!(!range.contains(UnixNanos(20)));\nassert!(TimeRange::new(Some(UnixNanos(20)), Some(UnixNanos(10))).is_err());\nassert!(TimeRange::all().contains(UnixNanos(0)));\n# Ok::<(), krusta_core::Error>(())\n```",
       "properties": {
         "end_unix_nano": {
@@ -497,6 +510,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/SpanQueryRequest.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
   "description": "The body of `POST /v1/spans/query` (RFC 0013, \"HTTP routes\"): the spans that match\n`filter`, across traces, a page at a time. `limit` is as in [`TraceQueryRequest`].\n\n```\nuse krusta_core::observe::SpanQueryRequest;\nuse krusta_core::trace::SpanKind;\n\nlet body: SpanQueryRequest = serde_json::from_str(r#\"{\"filter\":{\"kinds\":[\"tool\"]}}\"#)?;\nassert_eq!(body.filter.kinds, vec![SpanKind::Tool]);\nassert_eq!(body.limit, 50);\n# Ok::<(), serde_json::Error>(())\n```",
   "properties": {
     "cursor": {

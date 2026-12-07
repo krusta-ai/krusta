@@ -26,11 +26,11 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt as _};
 use schemars::JsonSchema;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use serde_json::{Map, Value};
 
 use crate::args::ObserveMcpArgs;
 use crate::{io_error, traces};
@@ -221,7 +221,7 @@ fn prose(text: &str) -> String {
 }
 
 /// Arguments of `search_traces`.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchTraces {
     /// Conditions on the traces; absent matches every trace.
@@ -235,7 +235,7 @@ struct SearchTraces {
 }
 
 /// Arguments of `get_trace`.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct GetTrace {
     /// The trace id: 32 lowercase hex digits.
@@ -243,7 +243,7 @@ struct GetTrace {
 }
 
 /// Arguments of `list_errors`.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListErrors {
     /// Start times of the spans; absent means any time.
@@ -335,70 +335,12 @@ impl ObserveServer {
 
 /// The arguments of a call, or `invalid_input` saying what is wrong with them.
 ///
-/// The nested filter types accept unknown fields, which would silently widen a search
-/// (`{"root": {"agant_id": "x"}}` matches every trace), so the arguments are written back
-/// and any key that did not survive is refused. An empty object or array survives as
-/// nothing of its own, because the wire types skip their defaults, so it is let through.
-fn parse<T: DeserializeOwned + Serialize>(arguments: &Value) -> Result<T> {
-    let parsed: T = serde_json::from_value(arguments.clone()).map_err(|err| {
-        Error::invalid_input(format!("invalid arguments: {err}")).with_source(err)
-    })?;
-    let kept = serde_json::to_value(&parsed)
-        .map_err(|err| Error::internal("cannot write the arguments back").with_source(err))?;
-    if let Some(key) = unknown_key(arguments, &kept, "") {
-        return Err(Error::invalid_input(format!(
-            "invalid arguments: unknown field `{key}`"
-        )));
-    }
-    Ok(parsed)
-}
-
-/// The path of the first key of `given` that `kept`, the same value written back, does
-/// not hold. A key whose value is `null` is ignored: that is how an absent field reads.
-fn unknown_key(given: &Value, kept: &Value, path: &str) -> Option<String> {
-    let at = |path: &str, key: &str| {
-        if path.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{path}.{key}")
-        }
-    };
-    match (given, kept) {
-        (Value::Object(given), Value::Object(kept)) => {
-            given.iter().find_map(|(key, value)| match kept.get(key) {
-                // A key `kept` does not hold at all may still carry a typo deeper
-                // down, which is the name worth reporting.
-                None if !skippable(value) => {
-                    unknown_key(value, &Value::Object(Map::new()), &at(path, key))
-                        .or_else(|| Some(at(path, key)))
-                }
-                None => None,
-                Some(mine) => unknown_key(value, mine, &at(path, key)),
-            })
-        }
-        (Value::Array(given), Value::Array(kept)) if given.len() == kept.len() => given
-            .iter()
-            .zip(kept)
-            .enumerate()
-            .find_map(|(index, (value, mine))| {
-                unknown_key(value, mine, &format!("{path}[{index}]"))
-            }),
-        _ => None,
-    }
-}
-
-/// Whether a value could have disappeared from the arguments written back: a field the
-/// wire types skip when it holds its default (`null`, an empty list or object, or one
-/// holding only such values).
-fn skippable(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        // A list or an object built only from those carries no condition either, however
-        // the model spelled it out (`{"time": {"start_unix_nano": null}}`).
-        Value::Array(items) => items.iter().all(skippable),
-        Value::Object(map) => map.values().all(skippable),
-        _ => false,
-    }
+/// The wire types refuse unknown fields at every level (RFC 0013, "Trace and span
+/// filters"), so a misspelled condition (`{"root": {"agant_id": "x"}}`) is refused here
+/// as it is by the server, instead of silently widening the search.
+fn parse<T: DeserializeOwned>(arguments: &Value) -> Result<T> {
+    serde_json::from_value(arguments.clone())
+        .map_err(|err| Error::invalid_input(format!("invalid arguments: {err}")).with_source(err))
 }
 
 /// `value` as JSON, or `internal` if it cannot be written.

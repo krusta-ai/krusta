@@ -1947,6 +1947,9 @@ async fn trace_listings_filter_on_the_root_span() {
         "start=9&end=3",
         "run_id=",
         "agent_id=no%20spaces",
+        // A misspelled condition is refused instead of listing every trace (#791).
+        "agant_id=hello",
+        "status=error&page=2",
     ] {
         let res = send(
             &router,

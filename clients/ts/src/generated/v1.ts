@@ -1748,6 +1748,8 @@ export interface components {
          *     assert_eq!(filter.kinds, vec![SpanKind::Model]);
          *     // Unknown kinds are refused, not read as `custom`.
          *     assert!(serde_json::from_str::<SpanFilter>(r#"{"kinds":["teleport"]}"#).is_err());
+         *     // So are unknown fields: a misspelled condition must not match every span.
+         *     assert!(serde_json::from_str::<SpanFilter>(r#"{"agant_id":"support"}"#).is_err());
          *     assert_eq!(serde_json::to_string(&SpanFilter::default())?, "{}");
          *     # Ok::<(), serde_json::Error>(())
          *     ```
