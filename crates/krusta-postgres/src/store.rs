@@ -11,6 +11,7 @@ use krusta_core::connector::{
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::journal::{StepRecord, check_begin_step, check_finish_step};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -22,6 +23,8 @@ use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
 use crate::{Param, PgPool, execute, get, query, query_opt, to_i64};
+
+mod journal;
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -46,6 +49,12 @@ use crate::{Param, PgPool, execute, get, query, query_opt, to_i64};
 ///   under a generation that is no longer current. `list_lapsed_claims` reads the claims through an index on
 ///   unreleased claims by expiry; named leases are rows of `krusta_leases`, taken with one
 ///   conditional upsert.
+/// - The run journal (RFC 0012) is `krusta_steps`, keyed by `(tenant_id, run_id, seq)` and
+///   deleted with its run. Each journal write locks the claim row `FOR SHARE` like the
+///   fenced writes and then writes conditionally, so of two writers of one `seq` or
+///   attempt exactly one wins; `finish_step` locks the run row first and writes the step
+///   and the run in one transaction. `retry_step` starts the new attempt at the database
+///   clock.
 /// - Queued-run records live in their own table, keyed by tenant and run id, with no
 ///   foreign key to the run: `delete_queued_run` never touches the run, and nothing
 ///   deletes a record but `delete_queued_run` (the store has no run deletion; checkpoints
@@ -688,6 +697,58 @@ impl RunStore for PostgresStore {
         .await?;
         tx.commit().await.map_err(Error::backend)?;
         Ok(updated > 0)
+    }
+
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_begin_step(tenant, record, fence)?;
+        journal::begin(&self.pool, tenant, record, fence).await
+    }
+
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, run)?;
+        journal::retry(&self.pool, tenant, seq, expected_attempt, fence).await
+    }
+
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_finish_step(tenant, record, run, fence)?;
+        journal::finish(&self.pool, tenant, record, run, fence).await
+    }
+
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        journal::get_step(&self.pool, tenant, run, seq).await
+    }
+
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        journal::list_steps(&self.pool, tenant, run, after, page).await
     }
 
     async fn list_lapsed_claims(

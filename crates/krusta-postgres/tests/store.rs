@@ -331,6 +331,137 @@ async fn migrate_is_idempotent_and_safe_concurrently() {
     db.drop().await;
 }
 
+/// The store keeps a run journal, so the journal checks of `store::run_all` run on it
+/// instead of being skipped.
+#[tokio::test]
+async fn store_keeps_a_journal() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    krusta_testkit::store::journal::keeps_a_journal(store(&db).await).await;
+    db.drop().await;
+}
+
+/// A stored step that no longer decodes is corrupt stored data: `backend` from `get_step`
+/// and `list_steps`. A write that only needs to know the step is no longer `started`
+/// still answers `conflict`.
+#[tokio::test]
+async fn corrupt_stored_steps_are_backend_errors() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    use krusta_core::journal::{StepKind, StepRecord, StepState};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let local = TenantId::local();
+    let run = Run::for_agent(AgentId::try_from("a").unwrap());
+    store.put_run(&run).await.unwrap();
+    let ClaimOutcome::Claimed(claim) = store
+        .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap()
+    else {
+        panic!("the first claim was not taken");
+    };
+    let fence = claim.fence();
+    let record = StepRecord::started(
+        local.clone(),
+        run.id.clone(),
+        0,
+        StepKind::ModelCall { model: "m".into() },
+        Timestamp::now(),
+    );
+    store.begin_step(&local, &record, &fence).await.unwrap();
+    let client = db.pool.get().await.unwrap();
+    for corruption in [
+        "UPDATE krusta_steps SET kind = '{\"type\": \"model_call\"}'",
+        "UPDATE krusta_steps SET kind = '{\"type\": \"model_call\", \"model\": \"m\"}', \
+         state = '{\"type\": \"completed\"}'",
+    ] {
+        client.batch_execute(corruption).await.unwrap();
+        let read = store.get_step(&local, &run.id, 0).await.map(|_| ());
+        let listed = store
+            .list_steps(&local, &run.id, None, &PageRequest::default())
+            .await
+            .map(|_| ());
+        for result in [read, listed] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Backend, "{corruption}: {err}");
+            assert!(std::error::Error::source(&err).is_some(), "{corruption}");
+        }
+    }
+    drop(client);
+    let mut finished = record;
+    finished.state = StepState::Cancelled;
+    let retried = store.retry_step(&local, &run.id, 0, 1, &fence).await;
+    let finished = store.finish_step(&local, &finished, &run, &fence).await;
+    for result in [retried, finished] {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::Conflict);
+    }
+    db.drop().await;
+}
+
+/// Two workers holding the same fence (a duplicated message, say) race to begin the same
+/// `seq`, then to finish it: each time exactly one wins and the other gets `conflict`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_journal_writes_of_one_step_let_exactly_one_win() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    use krusta_core::journal::{StepKind, StepRecord, StepState};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let local = TenantId::local();
+    let one_winner = |results: [krusta_core::Result<()>; 2], what: &str| {
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let conflicts = results
+            .iter()
+            .filter(|r| r.as_ref().is_err_and(|e| e.code() == ErrorCode::Conflict))
+            .count();
+        assert_eq!((ok, conflicts), (1, 1), "{what}: {results:?}");
+    };
+    for _ in 0..10 {
+        let mut run = Run::for_agent(AgentId::try_from("a").unwrap());
+        run.transition(RunStatus::Running).unwrap();
+        store.put_run(&run).await.unwrap();
+        let ClaimOutcome::Claimed(claim) = store
+            .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("the first claim was not taken");
+        };
+        let fence = claim.fence();
+        for seq in 0..3 {
+            let record = StepRecord::started(
+                local.clone(),
+                run.id.clone(),
+                seq,
+                StepKind::ModelCall { model: "m".into() },
+                Timestamp::now(),
+            );
+            let (a, b) = tokio::join!(
+                store.begin_step(&local, &record, &fence),
+                store.begin_step(&local, &record, &fence)
+            );
+            one_winner([a, b], "begin_step");
+            let mut finished = record;
+            finished.state = StepState::Cancelled;
+            finished.finished_at = Some(Timestamp::now());
+            let (a, b) = tokio::join!(
+                store.finish_step(&local, &finished, &run, &fence),
+                store.finish_step(&local, &finished, &run, &fence)
+            );
+            one_winner([a, b], "finish_step");
+        }
+    }
+    db.drop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
     let Some(db) = TestDb::new().await else {
@@ -518,9 +649,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(6));
+    assert_eq!(schema_version(&db, "store").await, Some(7));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(6));
+    assert_eq!(schema_version(&db, "store").await, Some(7));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -551,7 +682,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(6));
+    assert_eq!(schema_version(&db, "store").await, Some(7));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(
         store
