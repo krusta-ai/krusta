@@ -141,6 +141,11 @@ impl RunTracer {
         &self.trace_id
     }
 
+    /// The root `invoke_agent` span's id.
+    pub(crate) fn root_span_id(&self) -> &SpanId {
+        &self.root
+    }
+
     fn lock(&self) -> MutexGuard<'_, Spans> {
         self.spans.lock().unwrap_or_else(PoisonError::into_inner)
     }

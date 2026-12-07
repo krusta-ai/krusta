@@ -25,6 +25,7 @@ use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
+use krusta_core::trace::{SpanId, TraceId};
 use krusta_core::{Error, ErrorCode, Result};
 use krusta_server::{CallerContext, Server, ServerState, SimpleAuth, StreamConfig};
 use serde_json::{Value, json};
@@ -519,6 +520,72 @@ async fn suspended_runs_resume_with_the_next_seq() {
             .collect::<Vec<_>>(),
         vec![(2, "text_delta"), (3, "run_finished")]
     );
+}
+
+/// The run record names the trace and root span of its latest segment (RFC 0017).
+#[tokio::test]
+async fn runs_record_the_trace_of_their_latest_segment() {
+    let traced = |trace: u128, span: u64| RunEvent::TraceStarted {
+        trace_id: TraceId::from_u128(trace),
+        root_span_id: SpanId::from_u64(span),
+    };
+    let mut agent = FakeAgent::new(
+        "support",
+        vec![
+            RunEvent::RunStarted,
+            traced(1, 2),
+            RunEvent::Suspended {
+                reason: "approve tool".into(),
+                payload: json!({"call_id": "c1"}),
+            },
+        ],
+    );
+    agent.resume_script = vec![traced(3, 4), finished()];
+    let router = server(vec![Arc::new(agent)]);
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/v1/agents/support/runs",
+            Some(run_body("Oi")),
+        ),
+    )
+    .await;
+    let result: RunResult = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(result.run.trace_id, Some(TraceId::from_u128(1)));
+    assert_eq!(result.run.root_span_id, Some(SpanId::from_u64(2)));
+    let run_id = result.run.id.as_str().to_owned();
+
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            &format!("/v1/runs/{run_id}/resume"),
+            Some(json!({"payload": {"approved": true}})),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    // The event stream ends with the run.
+    let frames = sse_body(
+        send(
+            &router,
+            request(Method::GET, &format!("/v1/runs/{run_id}/events"), None),
+        )
+        .await,
+    )
+    .await;
+    assert!(frames.iter().any(|f| f.1 == "trace_started"));
+
+    let res = send(
+        &router,
+        request(Method::GET, &format!("/v1/runs/{run_id}"), None),
+    )
+    .await;
+    let run: Run = serde_json::from_value(json_body(res).await).unwrap();
+    assert_eq!(run.status(), RunStatus::Completed);
+    assert_eq!(run.trace_id, Some(TraceId::from_u128(3)));
+    assert_eq!(run.root_span_id, Some(SpanId::from_u64(4)));
 }
 
 async fn list_runs(router: &Router, query: &str) -> Page<RunInfo> {

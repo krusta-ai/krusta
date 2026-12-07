@@ -744,6 +744,12 @@ pub struct Run {
     pub agent_version: Option<AgentVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_through_seq: Option<u64>,
+    /// The trace and root `invoke_agent` span of the run's latest segment, copied from
+    /// `RunEvent::TraceStarted` (RFC 0017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_span_id: Option<SpanId>,
 }
 
 /// What a worker does with a run started by another agent version. Builder setting, not a

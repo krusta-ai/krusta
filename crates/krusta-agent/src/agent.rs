@@ -351,7 +351,8 @@ impl Agent {
     }
 
     /// Like [`resume`](Self::resume), but streams the events of the resumed run. The stream
-    /// starts with the `ToolResult` events of the decided calls (no new `RunStarted`) and
+    /// starts with `TraceStarted` when the agent has a trace exporter, then the `ToolResult`
+    /// events of the decided calls (no new `RunStarted`), and
     /// ends with `RunFinished` or another `suspended`.
     ///
     /// Fails before streaming, and without changing the run, with `not_found` or
@@ -633,6 +634,7 @@ impl Agent {
             let (state, job) = prepared?;
             let sink = Sink::Structured(StructuredSink::new(tx, !job.has_structuring_model()));
             sink.emit(RunEvent::RunStarted).await;
+            state.announce_trace(&sink).await;
             run_structured(state, job, &sink).await
         })
     }

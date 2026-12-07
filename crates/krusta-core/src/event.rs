@@ -13,6 +13,7 @@ use crate::error::ErrorBody;
 use crate::id::{RunId, ToolCallId, ToolName};
 use crate::message::Message;
 use crate::run::{AgentVersion, RunStatus, Usage};
+use crate::trace::{SpanId, TraceId};
 
 /// Something that happened during a run.
 ///
@@ -109,6 +110,15 @@ pub enum RunEvent {
         /// The version that runs now.
         to: AgentVersion,
     },
+    /// The run's segment is traced: its trace and root `invoke_agent` span (RFC 0017).
+    /// Sent after `RunStarted`, and again first when a resumed segment opens its own trace
+    /// (RFC 0004). Feedback on the run is attached to this span.
+    TraceStarted {
+        /// The segment's trace.
+        trace_id: TraceId,
+        /// Its root `invoke_agent` span.
+        root_span_id: SpanId,
+    },
     /// An event type added by a newer version of the protocol. Never sent by this
     /// version; clients skip it.
     #[serde(other)]
@@ -170,6 +180,7 @@ impl RunEvent {
             Self::StepStarted { .. } => "step_started",
             Self::StepRetracted { .. } => "step_retracted",
             Self::AgentVersionChanged { .. } => "agent_version_changed",
+            Self::TraceStarted { .. } => "trace_started",
             Self::Unknown => "unknown",
         }
     }
@@ -306,6 +317,10 @@ mod tests {
                 status: RunStatus::Completed,
                 usage: Usage::default(),
                 error: None,
+            },
+            RunEvent::TraceStarted {
+                trace_id: TraceId::from_u128(1),
+                root_span_id: SpanId::from_u64(2),
             },
             RunEvent::StepStarted {
                 step_seq: 0,

@@ -29,14 +29,15 @@ type Driver = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The events of one run, from [`Agent::stream`](crate::Agent::stream).
 ///
-/// Yields, in order: `RunStarted`; for each step the model's `TextDelta` /
+/// Yields, in order: `RunStarted`; `TraceStarted` when the agent has a trace exporter; for
+/// each step the model's `TextDelta` /
 /// `ReasoningDelta` / `ToolCall` events as they arrive, then `Usage` with the tokens of
 /// that model call, then `Message` with the assistant message; when it asked for tools,
 /// one `ToolResult` per call (in call order, after all calls of the step finished) and
 /// `Message` with the `tool` message; finally exactly one `RunFinished`, whose `usage` is
 /// the sum of every `Usage` event. A failure (including invalid input) ends the stream
 /// with `RunFinished { status: failed, error }`; with memory, a failed history recall ends
-/// the stream that way right after `RunStarted`, before any model call.
+/// the stream that way right after `RunStarted` (and `TraceStarted`), before any model call.
 ///
 /// When a tool call needs approval, the stream ends instead with a `suspended` event
 /// (reason [`TOOL_APPROVAL_REASON`], payload a
@@ -170,6 +171,7 @@ async fn drive(state: Result<RunState>, sink: Sink, suspended: Arc<SuspendedRuns
         }
     };
     sink.emit(RunEvent::RunStarted).await;
+    state.announce_trace(&sink).await;
     let result = state.run_steps(&sink).await;
     conclude(state, result, &sink, &suspended).await;
 }

@@ -98,6 +98,9 @@ export function applyEvent(turn: AssistantTurn, event: StreamEvent): AssistantTu
     case "message":
       // The complete message, sent after the deltas that built it: already shown.
       return next;
+    case "trace_started":
+      // The run's trace (RFC 0017): read from the run record, nothing to show here.
+      return next;
     case "step_started":
     case "step_retracted":
     case "agent_version_changed":
