@@ -73,10 +73,11 @@ pub struct SpanRecord {
     pub attributes: Map<String, Value>,
 
     // New, all optional on the wire:
-    /// `true` when `parent_span_id` names a span of another process (a `traceparent`),
-    /// so this span is the local root of its trace.
+    /// `true` when `parent_span_id` names a span Krusta did not record: a W3C
+    /// `traceparent` or the application's OpenTelemetry context. Such a span is the root
+    /// of its run in Krusta's data.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remote_parent: bool,
+    pub external_parent: bool,
     /// How the work ended. `None` from writers older than this RFC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<SpanOutcome>,
@@ -114,14 +115,22 @@ impl SpanRecord {
     /// Builder-style setters for the optional fields: `with_parent`, `with_status`,
     /// `with_attributes`, `with_outcome`, `with_stop_reason`, `with_tags`,
     /// `with_metadata`, `with_input`, `with_output`.
+
+    /// Whether this span is the root of a run: it has no parent, an external parent, or
+    /// the attribute `krusta.run.root=true` (a run nested under a span of another Krusta
+    /// run, see "Trace context"). The sampler, the processor chain and RFC 0013's trace
+    /// root use this one rule.
+    pub fn is_run_root(&self) -> bool;
 }
 ```
 
 Fields stay `pub`, so processors and exporters read and change them in place.
 `#[non_exhaustive]` stops struct literals outside `krusta-core`, so later fields are not
 breaking. This is the only breaking change of the RFC (`semver:breaking`); no `vX.Y.Z`
-tag exists yet, and the callers in the workspace (testkit, OTLP, server tests) move to
-`SpanRecord::new`.
+tag exists yet, and the callers in the workspace move to `SpanRecord::new`: the
+`krusta-agent` tracer and tests, `krusta-server` (`src/traces.rs`, `examples/dev_server.rs`,
+tests), `krusta-laravel` tests, `krusta-otlp`, `krusta-testkit` and the tests of
+`connector/trace.rs`.
 
 `metadata` and `attributes` stay separate: `attributes` hold the keys Krusta and the
 OpenTelemetry conventions define (`gen_ai.*`, `krusta.*`); `metadata` holds only what the
@@ -142,7 +151,7 @@ pub struct SpanStart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_span_id: Option<SpanId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remote_parent: bool,
+    pub external_parent: bool,
     pub name: String,
     pub kind: SpanKind,
     pub start_time_unix_nano: UnixNanos,
@@ -154,6 +163,18 @@ pub struct SpanStart {
     pub metadata: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
+}
+
+impl SpanStart {
+    /// A starting span with the required fields, like `SpanRecord::new`, and the same
+    /// `with_*` setters for the optional ones.
+    pub fn new(
+        trace_id: TraceId,
+        span_id: SpanId,
+        name: impl Into<String>,
+        kind: SpanKind,
+        start: UnixNanos,
+    ) -> Self;
 }
 ```
 
@@ -179,6 +200,7 @@ to `custom` (the existing fallback).
 | `WorkflowSleep` | `workflow_sleep` | a durable sleep | workflows |
 | `WorkflowWaitEvent` | `workflow_wait_event` | a wait for an external event | workflows |
 
+`ModelStep` is a step of the agent's tool loop; the existing `Step` stays a workflow step.
 Kinds whose emitter does not exist yet are defined now so that Observe, the Studio and
 other languages get one closed list. The agent's tree becomes:
 
@@ -216,11 +238,11 @@ pub enum SpanOutcome {
     Abort,
     /// The process or worker stopped under it; the run may be recovered (RFC 0012).
     Interrupted,
-    /// Paused, to be resumed (approval, sleep, flow control).
+    /// Paused, to be resumed (approval, flow control, an uncertain effect).
     Suspend,
-    /// A configured limit stopped it (max steps, deadline).
+    /// A configured limit stopped it (max steps, timeout, budget).
     Limit,
-    /// A guardrail or processor refused it.
+    /// A guardrail, processor or policy refused it.
     Blocked,
     /// An outcome added by a newer version. Never written by this version.
     #[serde(other)]
@@ -234,83 +256,113 @@ pub enum SpanOutcome {
 pub enum StopReason {
     /// The run used its `max_steps` model calls.
     MaxSteps,
-    /// A deadline of the run or wait passed (not a single call's timeout, which is an
-    /// error with code `timeout`).
+    /// The run failed with `ErrorCode::Timeout`.
     Timeout,
     /// A guardrail or processor blocked the input or output.
     Guardrail,
+    /// A tool policy denied a call and the run failed with `ErrorCode::PolicyDenied`.
+    PolicyDenied,
     /// A caller cancelled the run or dropped it.
     CallerCancelled,
     /// A tool call waits for a person's approval.
     ApprovalRequired,
-    /// A budget limit would be crossed (RFC 0012 `RunPause::BudgetExceeded`).
+    /// A budget limit stopped or paused the run (`ErrorCode::BudgetExceeded`, RFC 0012
+    /// `RunPause::BudgetExceeded`).
     BudgetExceeded,
     /// A flow limit paused the run (RFC 0012 `RunPause::RateLimited`).
     RateLimited,
+    /// A non-idempotent call has no recorded outcome (RFC 0012
+    /// `RunPause::UncertainEffect`).
+    UncertainEffect,
     /// The worker shut down or lost the run's lease.
     Shutdown,
-    /// A reason added by a newer version.
+    /// A reason added by a newer version. Never written by this version.
     #[serde(other)]
-    Other,
+    Unknown,
 }
 
 /// Bounded details of a stop reason: a few scalars, never content.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct StopReasonContext {
-    /// The configured limit (max steps, deadline in milliseconds).
+    /// The configured limit (max steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
-    /// The value reached (steps used, milliseconds elapsed).
+    /// The value reached (steps used).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<u64>,
+    /// When a paused run continues by itself (`rate_limited`), integer milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
     /// What decided: a guardrail, processor or policy name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<StopSource>,
 }
 
+impl StopReasonContext {
+    /// Setters, as `StopReasonContext::default().with_limit(10).with_observed(10)`:
+    /// `with_limit`, `with_observed`, `with_until`, `with_source`.
+}
+
 /// A guardrail, processor or policy name: 1 to 128 bytes of `[A-Za-z0-9_.:-]`.
-/// Built with `TryFrom<&str>` / `TryFrom<String>`; anything else is `invalid_input`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
 pub struct StopSource(String);
 ```
 
 `StopReason` here is a wire type for spans. `krusta_agent::StopReason` (finished, max
 steps, suspended) stays the Rust result of a run; the agent maps it onto these values.
-`StopSource` rejects long or odd values instead of cutting them (rule 32): names come from
-code, not from users.
+`StopSource` is built with `TryFrom<&str>` / `TryFrom<String>` and rejects long or odd
+values with `invalid_input` instead of cutting them (rule 32): names come from code, not
+from users.
 
 Rules:
 
-- `status` follows `outcome`: `success`, `suspend` and `limit` are `ok`; `error`, `abort`,
-  `interrupted` and `blocked` are `error`. `status` keeps today's fixed messages (built in
-  `span_error_status`, codes only), plus `blocked` and `interrupted`.
+- `status` is `error` exactly when the work failed: the run (or call) returned an error,
+  was cancelled, or was interrupted. Otherwise it is `ok`. `outcome` says which kind of
+  ending it was, so `limit` can be `ok` (`max_steps`, the run completes) or `error`
+  (`timeout`, the caller gets an error). `status` keeps today's fixed messages (built in
+  `span_error_status`, codes only), plus `interrupted`.
 - `stop_reason` is set only on the span where the decision was made: the root for run
   limits, cancellation and suspension; a `processor` span for a guardrail block (and the
   root, which ends `blocked` with the same reason). Spans closed because their parent
   stopped get the outcome (`abort`, `interrupted`) without a reason.
-- The agent sets them on these paths (tests for each, #436):
+- The agent sets them on these paths (a test for each path the agent has today, #436):
 
-| Path | Root outcome | Stop reason | Context |
-|---|---|---|---|
-| Model answered without tools | `success` | none | none |
-| `max_steps` reached | `limit` | `max_steps` | `limit`, `observed` |
-| Approval needed | `suspend` | `approval_required` | none |
-| Run failed | `error` | none | none |
-| Dropped future or stream, `AgentRunner` cancel | `abort` | `caller_cancelled` | none |
-| Guardrail blocked (once processors exist) | `blocked` | `guardrail` | `source` |
-| Flow control or budget pause (RFC 0012 engine) | `suspend` | `rate_limited` / `budget_exceeded` | `limit` |
-| Worker stopped or lease lost (RFC 0012 engine) | `interrupted` | `shutdown` | none |
-| Run deadline (when one exists) | `limit` | `timeout` | `limit`, `observed` |
+| Path | Root outcome | Status | Stop reason | Context |
+|---|---|---|---|---|
+| Run finished (with or without tool calls) | `success` | `ok` | none | none |
+| `max_steps` reached | `limit` | `ok` | `max_steps` | `limit`, `observed` |
+| Approval needed | `suspend` | `ok` | `approval_required` | none |
+| Dropped future or stream, `AgentRunner` cancel, error `cancelled` | `abort` | `error` | `caller_cancelled` | none |
+| Error `timeout` | `limit` | `error` | `timeout` | none |
+| Error `budget_exceeded` | `limit` | `error` | `budget_exceeded` | none |
+| Error `policy_denied` | `blocked` | `error` | `policy_denied` | `source` when known |
+| Any other error | `error` | `error` | none | none |
+| Guardrail blocked (once processors run in the loop) | `blocked` | `error` | `guardrail` | `source` |
+| Flow-control pause (RFC 0012 engine) | `suspend` | `ok` | `rate_limited` | `until` |
+| Budget pause (RFC 0012 engine) | `suspend` | `ok` | `budget_exceeded` | none |
+| Uncertain effect (RFC 0012 engine) | `suspend` | `ok` | `uncertain_effect` | none |
+| Worker stopped or lease lost (RFC 0012 engine) | `interrupted` | `error` | `shutdown` | none |
+
+A `chat` or `execute_tool` span that fails gets `error`, or the outcome its error code maps
+to in the table above, without a stop reason.
+
 
 ### Tags, metadata and trace names
 
 ```rust
 /// A tag: 1 to 200 bytes, no control characters, no leading or trailing whitespace.
-/// Built with `TryFrom`.
+/// Built with `TryFrom<&str>` / `TryFrom<String>` (`invalid_input` otherwise).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
 pub struct SpanTag(String);
 
 /// A path into `RequestContext::values`: dot-separated keys (`plan`, `org.region`),
-/// 1 to 8 segments, each 1 to 64 bytes of `[A-Za-z0-9_-]`. Built with `TryFrom`.
+/// 1 to 8 segments of 1 to 64 bytes of `[A-Za-z0-9_-]`, at most 256 bytes in all, so
+/// the dotted path is always a valid `AttributeKey`. Built with `TryFrom`. Not a wire
+/// type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContextKeyPath { /* segments */ }
 ```
 
@@ -320,7 +372,8 @@ On the agent (`krusta-agent`):
 impl AgentBuilder {
     /// Name of every run's trace (`krusta.trace.name` on the root span). Default: none.
     pub fn trace_name(self, name: impl Into<String>) -> Self;
-    /// Tags on every run's root span. At most 32 (`build` fails with `invalid_input`).
+    /// Tags on every run's root span. More than 32 makes `build` fail with
+    /// `invalid_input`.
     pub fn trace_tags(self, tags: impl IntoIterator<Item = SpanTag>) -> Self;
     /// Metadata on every run's root span.
     pub fn trace_metadata(self, metadata: Map<String, Value>) -> Self;
@@ -333,7 +386,8 @@ impl AgentBuilder {
 impl GenerateOptions {
     /// Replaces the builder's trace name for this run.
     pub fn with_trace_name(self, name: impl Into<String>) -> Self;
-    /// Adds tags to the builder's for this run (the total limit still applies).
+    /// Adds tags to the builder's for this run. More than 32 in all fails the run with
+    /// `invalid_input` before it starts.
     pub fn with_trace_tags(self, tags: impl IntoIterator<Item = SpanTag>) -> Self;
     /// Merged over the builder's metadata; this run's value wins per key.
     pub fn with_trace_metadata(self, metadata: Map<String, Value>) -> Self;
@@ -349,8 +403,11 @@ impl GenerateOptions {
   Explicit metadata wins over a copied value with the same key.
 - Metadata values pass through the processors like any other value, so the sensitive-data
   filter applies to them.
-- Invalid metadata keys fail the builder or the run with `invalid_input` before the run
-  starts (rule 15).
+- Metadata keys are `AttributeKey`s (RFC 0013): 1 to 256 bytes of `[A-Za-z0-9_.-]`. The
+  type lives in one place in `krusta-core` (rule 34): whichever of the two type PRs lands
+  first adds it. Invalid keys fail the builder or the run with `invalid_input` before the
+  run starts (rule 15). The 32-tag cap here is the same number as `SpanLimits`' tag cap,
+  which only guards spans from other sources.
 
 ### Custom child spans
 
@@ -365,13 +422,14 @@ impl ToolContext {
 }
 
 /// A span that is open. Ends with `end`; dropped without it, it ends with outcome
-/// `abort` and status `cancelled`, like a dropped run.
-pub struct ActiveSpan { /* sink, span start, hide flags */ }
+/// `abort` and status `SpanStatus::Error { message: "cancelled" }`, like a dropped run.
+/// `Send + Sync + Debug`, with compile-time assertions (rule 35).
+pub struct ActiveSpan { /* Weak<dyn SpanSink>, span start, content policy */ }
 
 impl ActiveSpan {
     pub fn context(&self) -> Option<&SpanContext>;
     pub fn set_attribute(&mut self, key: impl Into<String>, value: impl Into<Value>);
-    pub fn set_metadata(&mut self, key: impl Into<String>, value: impl Into<Value>);
+    pub fn set_metadata(&mut self, key: AttributeKey, value: impl Into<Value>);
     pub fn add_tag(&mut self, tag: SpanTag);
     /// Ignored when content capture is off or the run hides inputs.
     pub fn set_input(&mut self, input: impl Serialize);
@@ -391,7 +449,16 @@ pub trait SpanSink: Send + Sync + fmt::Debug {
 }
 ```
 
-`end_with_error` uses the same code-only message rule as the agent. `ToolContext` gets a
+`end_with_error` uses the same code-only message rule as the agent, and the outcome its
+code maps to (see "Outcome and stop reason").
+
+Lifecycle: an `ActiveSpan` holds a `Weak` reference to its sink, so it never keeps a run's
+tracer alive. When the run ends, its tracer closes every span still open, custom spans
+included, with `abort` (as it does for model and tool spans today). An `ActiveSpan` that
+ends after that (held by a spawned task) is ignored: its span was already closed and
+exported.
+
+ `ToolContext` gets a
 private field holding `Option<Arc<dyn SpanSink>>` and the call's `SpanContext`; it is
 already `#[non_exhaustive]`. Span ids move from `krusta-agent` to `SpanId::generate` and
 `TraceId::generate` in `krusta-core`, so every crate makes them the same way (rule 34).
@@ -411,12 +478,20 @@ pub enum TraceContent {
 }
 
 /// What a sink may record for one run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContentPolicy {
     pub content: TraceContent,
     pub hide_input: bool,
     pub hide_output: bool,
+}
+
+impl ContentPolicy {
+    pub const fn new(content: TraceContent, hide_input: bool, hide_output: bool) -> Self;
+    /// Whether an input may be recorded.
+    pub const fn records_input(self) -> bool;
+    /// Whether an output may be recorded.
+    pub const fn records_output(self) -> bool;
 }
 ```
 
@@ -432,6 +507,12 @@ pub struct ContentPolicy {
   the result.
 - Off by default keeps the promise of RFC 0004 that spans carry no model output unless the
   application asks.
+- A `chat` span's input repeats the conversation so far, so with `Full` a run's stored
+  content grows with the square of its steps. `SpanLimits` bounds each span; recording
+  only the messages new since the previous step is an open question.
+- An agent run from a tool and nested under it (see "Trace context") gets the parent
+  run's content policy when the tool passes `ToolContext` along
+  (`GenerateOptions::with_parent_span`), so a hidden input stays hidden below it.
 
 ### Span processors
 
@@ -448,8 +529,8 @@ pub enum SpanAction {
 
 /// Changes or drops spans before they are sampled or exported.
 ///
-/// Processors run synchronously on the recording path: they must be fast, do no I/O and
-/// never block (rule 13). They see every span of every run, so they must not panic.
+/// Processors are synchronous CPU work: they do no I/O and never block. See "Where the
+/// chain runs" for the thread they run on and what a panic does.
 pub trait SpanProcessor: Send + Sync + fmt::Debug {
     /// Name used in errors and in the Studio's processor page.
     fn name(&self) -> &str;
@@ -478,10 +559,11 @@ impl SpanProcessors {
     pub fn with(self, processor: impl SpanProcessor + 'static) -> Self;
     /// Replaces the limits, which always run last.
     pub fn limits(self, limits: SpanLimits) -> Self;
-    /// Runs the chain over a batch (see the rules below).
-    pub fn process(&self, spans: Vec<SpanRecord>) -> Vec<SpanRecord>;
-    /// Runs the chain over one starting span.
-    pub fn process_start(&self, span: SpanStart) -> Option<SpanStart>;
+    /// Runs the chain over a batch (see the rules below). `Err(internal)` when a
+    /// processor panicked: the whole batch is dropped.
+    pub fn process(&self, spans: Vec<SpanRecord>) -> Result<Vec<SpanRecord>>;
+    /// Runs the chain over one starting span; `Ok(None)` when it is dropped.
+    pub fn process_start(&self, span: SpanStart) -> Result<Option<SpanStart>>;
 }
 ```
 
@@ -498,8 +580,26 @@ Dropping:
 
 - A dropped span's children in the same batch are re-parented to the dropped span's
   parent, so the tree stays connected.
-- Dropping a local root (no parent, or `remote_parent`) drops every span of that trace in
-  the batch: a processor that drops a run's root asks to drop the run, as a sampler would.
+- Dropping a run root (`SpanRecord::is_run_root`) drops every span of that run in the
+  batch: a processor that drops a run's root asks to drop the run, as a sampler would. So
+  `SpanExclusion::kinds([SpanKind::Agent])` drops whole runs; its rustdoc says so.
+- A span dropped at start stays dropped at end: the tracer keeps the ids dropped by
+  `on_start` and drops those spans without calling `on_end`. Children that start after
+  it are re-parented at start already, so start events and the final batch agree. A span
+  kept at start may still be dropped at end; RFC 0015 then sends no `SpanEnded` for it.
+
+Where the chain runs:
+
+- The tracer takes the run's batch out of its `std::sync::Mutex` first; the chain never
+  runs under the lock (rule 13).
+- With `TraceContent::Off` a batch is a few small maps and the chain runs inline before
+  export. With `Full` it walks every message of the run, so the agent runs it in
+  `tokio::task::spawn_blocking`, once per batch; `RunTracer::drop` already spawns its
+  export task and does the same there.
+- Each processor call runs under `std::panic::catch_unwind`. A panic drops the whole
+  batch (or start event) and logs an `error` without span content: exporting a batch
+  that a redaction step did not finish could leak what it was meant to hide. A panic
+  never reaches `Drop`.
 
 The agent takes `AgentBuilder::span_processors(SpanProcessors)` (default:
 `SpanProcessors::default()`) and runs the chain before export.
@@ -510,9 +610,22 @@ Built-in processors (no new dependency):
 
 ```rust
 /// Redacts values whose key matches a field name, at any depth of `attributes`,
-/// `metadata`, `input` and `output`.
+/// `metadata`, `input` and `output`. It checks key names only, never free text: a
+/// secret written inside a message is not found (with `TraceContent::Full`, use
+/// `hide_input` / `hide_output` or a custom processor for that).
+///
+/// Matching: a key is normalized by taking its last dot-separated segment, lowercasing
+/// it and removing `-` and `_` (`x-api-key` → `xapikey`, `auth.token` → `token`). It
+/// matches when the normalized key equals a normalized field name, or ends with one of
+/// the suffix names. `gen_ai.usage.input_tokens` (`inputtokens`) matches neither
+/// `token` exactly nor as a suffix.
 #[derive(Debug, Clone)]
-pub struct SensitiveDataFilter { /* fields, style */ }
+pub struct SensitiveDataFilter { /* fields, suffixes, style */ }
+
+impl Default for SensitiveDataFilter {
+    /// The default field and suffix names, `RedactionStyle::Full`.
+    fn default() -> Self;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -522,31 +635,42 @@ pub enum RedactionStyle {
     /// Keeps the first and last `keep` characters of strings at least `4 * keep` long,
     /// `"sk-a…[REDACTED]…9f"`; shorter values and non-strings are redacted in full.
     Partial { keep: NonZeroU8 },
-    /// `"[REDACTED:n]"`, the same `n` for the same value within one batch, so equal
-    /// secrets can be correlated without being shown.
+    /// `"[REDACTED:n]"`, the same `n` for the same value within one run (the tracer
+    /// keeps the numbering for start events and the final batch), so equal secrets can
+    /// be correlated without being shown.
     Indexed,
 }
 
 impl SensitiveDataFilter {
-    /// Default field names, compared case-insensitively with `-` and `_` ignored:
-    /// password, passwd, secret, token, api_key, apikey, access_token, refresh_token,
-    /// id_token, client_secret, authorization, cookie, set_cookie, private_key,
-    /// session_id, credential, credentials.
+    /// Default exact names: password, passwd, secret, token, apikey, authorization,
+    /// cookie, setcookie, privatekey, sessionid, credential, credentials.
+    /// Default suffixes: password, secret, apikey, token (so `auth_token`,
+    /// `access_token`, `OPENAI_API_KEY`, `client_secret` match).
     pub fn new() -> Self;
+    /// Replaces the exact names.
     pub fn fields(self, fields: impl IntoIterator<Item = impl Into<String>>) -> Self;
+    /// Adds exact names.
     pub fn add_fields(self, fields: impl IntoIterator<Item = impl Into<String>>) -> Self;
+    /// Replaces the suffix names.
+    pub fn suffixes(self, suffixes: impl IntoIterator<Item = impl Into<String>>) -> Self;
     pub fn style(self, style: RedactionStyle) -> Self;
     /// Redacts one JSON value in place (RFC 0015 uses it on log bodies).
     pub fn redact_value(&self, value: &mut Value);
 }
 
-/// Drops spans by kind or predicate.
-#[derive(Clone)]
-pub struct SpanExclusion { /* kinds, predicate */ }
+/// Drops spans by kind or predicate. A span is dropped when its kind is listed or the
+/// predicate returns `true`. Dropping a run root drops the run (see "Dropping").
+/// `Debug` is written by hand (`predicate: ..`), as for `Sampler`.
+#[derive(Clone, Default)]
+pub struct SpanExclusion { /* kinds, Option<Arc<dyn Fn(&SpanRecord) -> bool + Send + Sync>> */ }
 
 impl SpanExclusion {
-    pub fn kinds(kinds: impl IntoIterator<Item = SpanKind>) -> Self;
-    pub fn drop_if(predicate: impl Fn(&SpanRecord) -> bool + Send + Sync + 'static) -> Self;
+    /// Drops nothing.
+    pub fn new() -> Self;
+    /// Also drops these kinds.
+    pub fn kinds(self, kinds: impl IntoIterator<Item = SpanKind>) -> Self;
+    /// Also drops the spans `predicate` returns `true` for (replaces an earlier one).
+    pub fn drop_if(self, predicate: impl Fn(&SpanRecord) -> bool + Send + Sync + 'static) -> Self;
 }
 
 /// Size limits applied last. Strings longer than the limit are cut at a character
@@ -557,7 +681,8 @@ impl SpanExclusion {
 pub struct SpanLimits { /* validated fields */ }
 
 impl SpanLimits {
-    /// Fails with `invalid_input` for a zero limit (rule 32: no silent correction).
+    /// A builder starting from the defaults. Its `build()` fails with `invalid_input`
+    /// for a zero limit (rule 32: no silent correction).
     pub fn builder() -> SpanLimitsBuilder;
     /// Limits one JSON value in place (RFC 0015 uses it on logs).
     pub fn limit_value(&self, value: &mut Value);
@@ -565,8 +690,10 @@ impl SpanLimits {
 ```
 
 Defaults of `SpanLimits`, documented on the builder: strings 16 KiB, depth 16, arrays 256
-items, objects 256 keys, 128 attributes, 128 metadata keys, 32 tags. Limits apply to
-`attributes`, `metadata`, `input` and `output`; `name` is cut to 1 KiB.
+items, objects 256 keys, 128 attributes, 128 metadata keys, 32 tags, and 256 KiB for each
+of `input`, `output` and `metadata` as a whole (serialized JSON size; past it, the field
+is replaced by `"[size limit: <n> bytes]"`). Limits apply to `attributes`, `metadata`,
+`input` and `output`; `name` is cut to 1 KiB.
 
 A custom formatter is any `SpanProcessor` (rename attributes, reformat values).
 
@@ -580,81 +707,119 @@ pub struct SpanContext {
     pub span_id: SpanId,
 }
 
-/// A W3C `traceparent` value: the parent of a run that joins an existing trace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A W3C `traceparent` value from outside Krusta: the parent of a run that joins an
+/// existing trace. Serialized as the header string (it is kept with queued runs inside
+/// `RequestContext`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
 #[non_exhaustive]
 pub struct TraceParent {
     pub trace_id: TraceId,
     pub parent_span_id: SpanId,
-    /// The `sampled` flag of the parent.
+    /// The `sampled` flag (bit 0 of the flags) of the parent.
     pub sampled: bool,
 }
 
 impl TraceParent {
-    /// A local parent, to nest a run under a span of another run (a tool call).
-    pub fn child_of(context: &SpanContext) -> Self;
+    pub fn new(trace_id: TraceId, parent_span_id: SpanId, sampled: bool) -> Self;
 }
 
 /// Parses a `traceparent` header value. `invalid_input` when:
 /// - the version is `ff` or not two lowercase hex characters;
 /// - version `00` is not exactly 55 characters `00-<32 hex>-<16 hex>-<2 hex>`;
-/// - a later version is shorter than 55 characters or its character 55 is not `-`
-///   (its extra fields are ignored, as W3C asks);
+/// - a later version is shorter than 55 characters, or longer and its character at
+///   index 55 is not `-` (the extra fields are ignored, as W3C asks);
 /// - the trace id or parent id is all zeros, or any hex is uppercase.
+/// Flag bits other than `sampled` are ignored, not rejected.
 impl FromStr for TraceParent { /* ... */ }
+impl TryFrom<String> for TraceParent { /* FromStr */ }
 
 /// Writes `00-<trace>-<parent>-<01|00>`.
 impl fmt::Display for TraceParent { /* ... */ }
+
+/// Supplies an external parent when a run starts (the `tracing` bridge implements it).
+/// Implemented for every `Fn() -> Option<TraceParent> + Send + Sync`.
+pub trait TraceParentProvider: Send + Sync {
+    fn trace_parent(&self) -> Option<TraceParent>;
+}
 ```
 
-Where a parent comes from, in order of precedence:
+**External parents** (`external_parent = true` on the run's root), in order of
+precedence:
 
 1. `GenerateOptions::with_trace_parent(TraceParent)`.
-2. `RequestContext::trace_parent: Option<TraceParent>` (a new field; it is serialized, so
-   a queued run keeps its parent). `krusta-server` fills it from the `traceparent` header
-   of the run-creating routes (`POST /v1/runs` and its streaming form). An invalid header
-   is ignored and logged at `debug`, as W3C requires; it never fails the request.
-   `tracestate` is not read yet.
-3. `AgentBuilder::trace_parent_provider(Arc<dyn Fn() -> Option<TraceParent> + Send + Sync>)`,
-   called when a run starts; the `tracing` bridge provides one.
+2. `RequestContext::trace_parent: Option<TraceParent>` (a new field, serialized, so a
+   queued run keeps its parent). `krusta-server` fills it from the `traceparent` header
+   of `POST /v1/agents/{agent_id}/runs` when `ServerBuilder::accept_trace_context(true)`
+   is set. It is **off by default**: a client chooses the trace id, and inside a tenant a
+   caller who knows another caller's trace id could add a run to that trace (RFC 0013
+   checks access per run, so the owner would see a foreign run in it). Turn it on when
+   the callers are your own services. An invalid header is ignored and logged at
+   `debug`, as W3C requires; it never fails the request. `tracestate` is not read yet.
+3. `AgentBuilder::trace_parent_provider(impl TraceParentProvider + 'static)`, called when
+   a run starts; the `tracing` bridge provides one. The builder's `Debug` shows it as
+   `..`.
 4. None: a new trace, as today.
 
-With a parent, the run's trace id is the parent's, its root span's `parent_span_id` is the
-parent id, and `remote_parent` is `true` unless the parent came from `child_of`. The
-sampler's root becomes "the span with no parent or a remote parent". Honouring the
-parent's `sampled` flag is an open question; Krusta's `Sampler` decides as today.
+With an external parent, the run's trace id is the parent's, its root's `parent_span_id`
+is the parent id, and `external_parent` is `true`.
 
-Nesting under an earlier Krusta run: an agent called from a tool uses
-`TraceParent::child_of(ctx.span_context()?)`. `AgentOutput` gets `root_span_id:
-Option<SpanId>` next to `trace_id`, so a caller can nest a follow-up run under a finished
-one.
+**Krusta parents.** `GenerateOptions::with_parent_span(&ToolContext)` nests a run under a
+tool call of another run (an agent used as a tool): same trace id, the root's parent is
+the tool call's span, `external_parent` is `false`, the root gets `krusta.run.root=true`
+(so `is_run_root` still finds it), and the run inherits the parent run's content policy.
+`AgentOutput` gets `root_span_id: Option<SpanId>` next to `trace_id`, and
+`GenerateOptions::with_parent_run(&AgentOutput)` nests a follow-up run under a finished
+one the same way. Precedence: a Krusta parent wins over all external ones.
 
-Outgoing MCP calls: `krusta-mcp` opens an `mcp_tool` span under the tool call's span and
-sends its context as `params._meta.traceparent` on `tools/call` (MCP SEP-414), over every
-transport. The flag is `01`, because Krusta samples at export.
+**Resumed runs.** RFC 0004 opens a new trace for each segment of a run resumed after
+approval. That stays: the stored `RequestContext::trace_parent` applies to the first
+segment only. A segment started by `POST /v1/runs/{run_id}/resume` uses that request's
+own `traceparent` (with `accept_trace_context`), or a new trace. Its root gets
+`krusta.run.previous_trace_id`, the trace id of the segment before it, so Observe can link
+the segments.
+
+**Sampling.** `SampledExporter` takes as a trace's root the span for which
+`is_run_root` is true. Honouring an external parent's `sampled` flag is an open question;
+Krusta's `Sampler` decides as today.
+
+**Outgoing MCP calls.** `krusta-mcp` opens an `mcp_tool` span under the tool call's span
+(through `ToolContext::start_span`) and sends its context as `params._meta.traceparent`
+on `tools/call` (MCP SEP-414), over every transport. The flag is the run's external
+parent's `sampled` flag when it has one, otherwise `01`, because Krusta samples at export.
 
 **`tracing` bridge.** A new feature `otel-bridge` of `krusta-otlp` provides
 `krusta_otlp::bridge::current_trace_parent() -> Option<TraceParent>`, read from the current
 `tracing` span's OpenTelemetry context through `tracing-opentelemetry`, and
-`bridge::provider()` for `AgentBuilder::trace_parent_provider`. Its test uses the in-memory
-exporter of `opentelemetry_sdk`. This needs three new dependencies, which this RFC asks to
-approve (rule 5): `opentelemetry` and `tracing-opentelemetry` (optional, behind the
-feature) and `opentelemetry_sdk` (dev-dependency). Nothing else can read the
-OpenTelemetry context of a `tracing` span.
+`bridge::provider()`, a `TraceParentProvider`. The provider runs when the run starts,
+inside the run's own `krusta.agent.generate` `tracing` span (see #492): with
+`tracing-opentelemetry` installed that span is itself an OpenTelemetry span, child of the
+application's request span, so the application's backend shows request →
+`krusta.agent.generate` → the run's Krusta spans. The bridge returns `None` when the
+application uses another major version of `opentelemetry` than Krusta (the context types
+differ); the rustdoc says which version it needs. Its test uses the in-memory exporter
+of `opentelemetry_sdk`. This needs three new dependencies, which this RFC asks to approve
+(rule 5): `opentelemetry` and `tracing-opentelemetry` (optional, behind the feature) and
+`opentelemetry_sdk` (dev-dependency). Nothing else can read the OpenTelemetry context of a
+`tracing` span.
 
-**Correlation for logs.** The agent enters a `tracing` span around each Krusta span it
-records, with the fields `krusta.trace_id` and `krusta.span_id`. RFC 0015's log layer
-(#438) reads them from the current `tracing` span; `krusta-core` gets no task-local.
+**Correlation for logs.** The agent runs the work of each Krusta span inside a `tracing`
+span (with `.instrument(..)`, never an entered guard held across `.await`), with the
+fields `krusta.trace.id` and `krusta.span.id`. RFC 0015's log layer (#438) reads them from
+the current `tracing` span; `krusta-core` gets no task-local.
 
 ### `tracing` spans on public async operations (#492)
 
 These are diagnostics for the application's own telemetry, not Observe records.
 
-- **Which**: every `pub async fn` (free or inherent) in `crates/*/src`, and every method
-  of an `impl` of a `krusta-core` connector trait there. `krusta-testkit` (test code) and
-  `xtask` are excluded.
+- **Which**: every `async fn` reachable from outside its crate (effective visibility, so
+  `pub` items in private modules are out), free or inherent, in `crates/*/src`, and every
+  method of an `impl` of a `krusta-core` connector trait there. `krusta-testkit` (test
+  code) and `xtask` are excluded; default methods of the traits themselves are out of
+  scope.
 - **How**: `#[tracing::instrument(name = "...", level = "...", skip_all, fields(...))]`.
-  `skip_all` is required: arguments can hold content and secrets.
+  `skip_all` is required: arguments can hold content and secrets. On `#[async_trait]`
+  methods the attribute goes below `#[async_trait]`, as `tracing` documents.
 - **Names**: `krusta.<area>.<operation>`, lowercase: `krusta.agent.generate`,
   `krusta.agent.stream`, `krusta.tool.call`, `krusta.store.get_thread`,
   `krusta.vector.query`, `krusta.server.create_run`, `krusta.mcp.call_tool`. The area is
@@ -666,38 +831,64 @@ These are diagnostics for the application's own telemetry, not Observe records.
 - **Levels**: `info` for agent runs, tool calls and server requests; `debug` for
   connector calls; `trace` for the in-memory backends.
 - **Lint**: `async_fn_without_span` in `lints/`, next to the rule 12 and 13 lints. It
-  flags a function in scope whose body creates no `tracing::Span` (through `instrument`,
-  `*_span!` plus `Instrument`, or `Span::new`). UI tests have a passing and a failing
-  example; `cargo xtask quality` runs it; the workspace passes with no `allow`.
-- `krusta-core` needs `tracing` (workspace dependency, `default-features = false`,
-  `std`) for its memory backends. This RFC asks to approve it (rule 5); it is small,
-  already in the workspace, and is how every other crate reports spans.
+  runs on the expanded code and flags a function in scope whose body (for
+  `#[async_trait]` methods, the boxed `async move` block the macro produces) creates no
+  `tracing::Span`, through `instrument`, a `*_span!` macro, or `Span::new`. UI tests have
+  a passing and a failing example of each form; `cargo xtask quality` runs it; the
+  workspace passes with no `allow`.
+- **Dependencies to approve (rule 5).** The workspace `tracing` entry gains the
+  `attributes` feature (the `tracing-attributes` proc-macro that `#[instrument]` needs;
+  it stays `default-features = false`). `tracing` becomes a dependency of `krusta-core`
+  (memory backends), `krusta-agent`, `krusta-mcp`, `krusta-otlp`, `krusta-client`,
+  `krusta-sandbox`, `krusta-tools`, `krusta-cli` and every storage backend crate; today
+  only `krusta-server` has it. It is small, already in the lock file, and is how every
+  Rust library reports spans.
 
 ### OTLP mapping (`krusta-otlp`)
+
+Values use OTLP `AnyValue` as the encoder does today (arrays as `arrayValue`, objects as
+`kvlistValue`), so they round-trip without guessing whether a string was JSON.
 
 | Field | OTLP |
 |---|---|
 | `outcome` | attribute `krusta.outcome` |
 | `stop_reason` | attribute `krusta.stop_reason` |
-| `stop_reason_context` | `krusta.stop_reason.limit`, `.observed`, `.source` |
+| `stop_reason_context` | `krusta.stop_reason.limit`, `.observed`, `.until`, `.source` |
 | `tags` | attribute `krusta.tags` (string array) |
-| `metadata` | `krusta.metadata.<key>`: scalars as is, arrays and objects as JSON strings |
-| `input` / `output` on `model` spans | `gen_ai.input.messages` / `gen_ai.output.messages` (JSON strings) |
+| `metadata` | one attribute per key, `krusta.metadata.<key>` |
+| `input` / `output` on `agent` and `model` spans | `gen_ai.input.messages` / `gen_ai.output.messages`, in the GenAI conventions' message shape (`role` and `parts`: `text`, `tool_call`, `tool_call_response`, ...), converted from Krusta's `Message` |
 | `input` / `output` on `tool` spans | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` |
-| `input` / `output` on other spans | `krusta.input` / `krusta.output` (JSON strings) |
-| `remote_parent` | span `flags`: has-is-remote and is-remote bits |
+| `input` / `output` on other spans | `krusta.input` / `krusta.output` |
+| `external_parent` | attribute `krusta.parent.external=true`; span `flags` stay unset, because a bridge parent is in the same process and OpenTelemetry would not mark it remote |
 | new kinds | OTLP kind `CLIENT` for `mcp_tool` and `provider_tool`, `INTERNAL` for the rest |
 
-RFC 0015's OTLP ingestion uses the same table in reverse.
+RFC 0015's OTLP ingestion uses the same table in reverse; message parts Krusta does not
+know are kept in `krusta.input` / `krusta.output` as they came.
+
+### Deviations from the issues
+
+- #436 asks for tests of the timeout and guardrail paths. The timeout path is covered
+  (an error with code `timeout`); the agent has no guardrails yet, so the guardrail row
+  is tested when processors run in the loop.
+- #436 asks for a span kind for streamed chunks. Chunks get attributes on the `chat`
+  span instead (see "Alternatives"); the issue's goal (time to first token, streaming
+  visible in traces) is met.
+- #437 asks the server to read `traceparent`. It does, behind
+  `accept_trace_context(true)`, for the security reason above.
 
 ## Impact on other RFCs and order of work
 
 - **RFC 0004 (Accepted)**: its Tracing section changes (model steps, memory spans,
   outcome, content capture, processors, trace parents). It changes first, in its own PR,
   after this RFC is accepted (rules 1 and 36).
-- **RFC 0006 (Accepted)**: the server reads `traceparent`; a short amendment PR.
+- **RFC 0006 (Accepted)**: the server reads `traceparent` when
+  `ServerBuilder::accept_trace_context(true)` is set; a short amendment PR.
 - **RFC 0013**: stores the new fields; `tags`, `metadata`, `outcome` and `stop_reason` are
   filter fields and aggregation dimensions there. Metadata keys reuse its `AttributeKey`.
+  A trace's root is the span for which `SpanRecord::is_run_root` holds (earliest first,
+  when nested runs give a trace several), not only a span without a parent. A trace that
+  joined from outside (`external_parent`) mixes runs only when the server accepts trace
+  context; access stays checked per run.
   Its query filter is `observe::SpanFilter`, so the exclusion processor here is named
   `SpanExclusion`.
 - **RFC 0015**: uses `SpanStart`, runs its event exporters after the processor chain, and
@@ -716,9 +907,11 @@ Pull requests, one concern each:
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
 7. `ActiveSpan`, `SpanSink`, `ToolContext::start_span` (#434).
 8. `SpanProcessor`, built-ins, `ProcessedExporter`, content capture and hide flags (#435).
-9. Trace parents in run options and `RequestContext`, server header, MCP `_meta` (#437).
+9. Trace parents in run options and `RequestContext`, Krusta parents, the server header
+   behind `accept_trace_context`, MCP `_meta` (#437).
 10. `tracing` bridge (after the dependency approval) (#437).
-11. `tracing` spans on public async operations, then the lint (#492).
+11. `tracing` spans on public async operations (after the dependency approval), then the
+    lint (#492).
 
 ## Alternatives considered
 
@@ -739,6 +932,8 @@ Pull requests, one concern each:
 - **A task-local "current span" in `krusta-core`.** It needs Tokio in `krusta-core`, and is
   lost in spawned tasks; explicit `ToolContext` plus `tracing` span fields cover tools and
   logs.
+- **Read `traceparent` by default.** Simple, but lets one caller add runs to another
+  caller's trace inside a tenant; opt-in costs one builder call for services that want it.
 - **Truncate a long `StopSource`.** Names come from code; rejecting them finds the bug.
 
 ## Open questions
@@ -749,3 +944,5 @@ Pull requests, one concern each:
 - Request-context keys that contain a dot cannot be addressed by a dotted path; is an
   escape needed?
 - When the agent gets client tools and provider tools, which attributes describe them?
+- With `TraceContent::Full`, should a `chat` span record only the messages added since
+  the previous step, to avoid storing the conversation once per step?
