@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use krusta_core::connector::{Cache, Store};
 use krusta_core::memory::{
-    MemoryAuditSink, MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryTraceStore,
-    MemoryVectorStore,
+    MemoryAuditSink, MemoryBlobStore, MemoryCache, MemoryDatasetStore, MemoryQueue, MemoryStore,
+    MemoryTraceStore, MemoryVectorStore,
 };
 
 #[tokio::test]
@@ -208,4 +208,11 @@ async fn store_exporter_conforms() {
     use std::sync::Arc;
     krusta_testkit::trace::run_all(|| StoreExporter::new(Arc::new(MemoryTraceStore::default())))
         .await;
+}
+
+#[tokio::test]
+async fn memory_dataset_store_conforms() {
+    krusta_testkit::dataset_store::run_all(MemoryDatasetStore::new).await;
+    let shared: Arc<dyn krusta_core::connector::DatasetStore> = Arc::new(MemoryDatasetStore::new());
+    krusta_testkit::dataset_store::run_all(|| shared.clone()).await;
 }

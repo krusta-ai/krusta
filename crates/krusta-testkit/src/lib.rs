@@ -29,6 +29,7 @@
 pub mod audit;
 pub mod blob;
 pub mod cache;
+pub mod dataset_store;
 pub mod embedding;
 pub mod model;
 pub mod observe;

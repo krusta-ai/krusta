@@ -1044,6 +1044,98 @@ impl VersionInfo {
     }
 }
 
+/// Most trace ids [`PurgedSources`] lists: 10 000.
+pub const MAX_PURGED_TRACE_IDS: usize = 10_000;
+
+/// What `DatasetStore::purge_item` returns: the trace ids that the removed revisions held
+/// in [`ItemSource::Trace`], so an operator can delete those traces too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PurgedSources {
+    /// Trace ids, deduplicated and sorted, at most [`MAX_PURGED_TRACE_IDS`].
+    pub trace_ids: Vec<TraceId>,
+    /// Whether ids beyond [`MAX_PURGED_TRACE_IDS`] were left out.
+    pub truncated: bool,
+}
+
+impl PurgedSources {
+    /// The trace ids of the [`ItemSource::Trace`] sources among `sources`, deduplicated,
+    /// sorted and capped. Every backend builds its answer with it.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{ItemSource, PurgedSources};
+    /// use krusta_core::trace::TraceId;
+    ///
+    /// let trace = ItemSource::Trace { trace_id: TraceId::from_u128(7), span_id: None };
+    /// let purged = PurgedSources::from_sources([&trace, &ItemSource::Manual, &trace]);
+    /// assert_eq!(purged.trace_ids, vec![TraceId::from_u128(7)]);
+    /// assert!(!purged.truncated);
+    /// ```
+    pub fn from_sources<'a>(sources: impl IntoIterator<Item = &'a ItemSource>) -> Self {
+        let ids: std::collections::BTreeSet<TraceId> = sources
+            .into_iter()
+            .filter_map(|source| match source {
+                ItemSource::Trace { trace_id, .. } => Some(trace_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let truncated = ids.len() > MAX_PURGED_TRACE_IDS;
+        Self {
+            trace_ids: ids.into_iter().take(MAX_PURGED_TRACE_IDS).collect(),
+            truncated,
+        }
+    }
+}
+
+/// Parses the cursor of `DatasetStore::list_datasets`: the name of the last dataset of a
+/// page. Anything else is `invalid_input`.
+///
+/// ```
+/// use krusta_core::dataset::name_cursor;
+///
+/// assert_eq!(name_cursor("faq")?.as_str(), "faq");
+/// assert!(name_cursor("").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn name_cursor(cursor: &str) -> Result<DatasetName> {
+    DatasetName::try_from(cursor)
+        .map_err(|err| Error::invalid_input("malformed dataset cursor").with_source(err))
+}
+
+/// Parses the cursor of `DatasetStore::list_items`: the id of the last item of a page.
+/// Anything else is `invalid_input`.
+///
+/// ```
+/// use krusta_core::dataset::item_cursor;
+///
+/// assert_eq!(item_cursor("dsi_1")?.as_str(), "dsi_1");
+/// assert!(item_cursor("not an id").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn item_cursor(cursor: &str) -> Result<DatasetItemId> {
+    DatasetItemId::try_from(cursor)
+        .map_err(|err| Error::invalid_input("malformed item cursor").with_source(err))
+}
+
+/// Parses the cursor of `DatasetStore::item_history` and `list_versions`: the decimal
+/// version of the last entry of a page. Anything else is `invalid_input`.
+///
+/// ```
+/// use krusta_core::dataset::version_cursor;
+///
+/// assert_eq!(version_cursor("3")?.get(), 3);
+/// assert!(version_cursor("0").is_err());
+/// assert!(version_cursor("three").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn version_cursor(cursor: &str) -> Result<DatasetVersion> {
+    let number = cursor
+        .parse::<u64>()
+        .map_err(|err| Error::invalid_input("malformed version cursor").with_source(err))?;
+    DatasetVersion::try_from(number)
+        .map_err(|err| Error::invalid_input("malformed version cursor").with_source(err))
+}
+
 /// The only snapshot format, serialized as `krusta.dataset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]

@@ -20,8 +20,16 @@ use super::{
 use crate::api::{TraceDetail, TraceSummary};
 use crate::audit::AuditEvent;
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
+use crate::connector::DatasetStore;
+use crate::dataset::{
+    Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
+    NewDataset, NewItem, PurgedSources, VersionInfo,
+};
 use crate::error::Result;
-use crate::id::{JobId, LeaseName, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
+use crate::id::{
+    DatasetId, DatasetItemId, DatasetName, JobId, LeaseName, ResourceId, RunId, SandboxId,
+    TenantId, ThreadId, WorkerId,
+};
 use crate::message::{BlobKey, Message};
 use crate::observe::{AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, TraceFilter};
 use crate::page::{Page, PageRequest};
@@ -363,6 +371,105 @@ macro_rules! forward {
                 timeout: Duration,
             ) -> Result<()> {
                 (**self).flush_trace(tenant, trace_id, timeout).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: DatasetStore + ?Sized> DatasetStore for $wrapper<T> {
+            async fn create_dataset(&self, tenant: &TenantId, new: &NewDataset) -> Result<Dataset> {
+                (**self).create_dataset(tenant, new).await
+            }
+            async fn get_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<Option<Dataset>> {
+                (**self).get_dataset(tenant, id).await
+            }
+            async fn get_dataset_by_name(
+                &self,
+                tenant: &TenantId,
+                name: &DatasetName,
+            ) -> Result<Option<Dataset>> {
+                (**self).get_dataset_by_name(tenant, name).await
+            }
+            async fn list_datasets(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<Dataset>> {
+                (**self).list_datasets(tenant, page).await
+            }
+            async fn update_dataset(
+                &self,
+                tenant: &TenantId,
+                id: &DatasetId,
+                patch: &DatasetPatch,
+            ) -> Result<Dataset> {
+                (**self).update_dataset(tenant, id, patch).await
+            }
+            async fn delete_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<()> {
+                (**self).delete_dataset(tenant, id).await
+            }
+            async fn write_items(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                write: &ItemWrite,
+            ) -> Result<DatasetVersion> {
+                (**self).write_items(tenant, dataset, write).await
+            }
+            async fn import_items(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                items: &[NewItem],
+            ) -> Result<DatasetVersion> {
+                (**self).import_items(tenant, dataset, items).await
+            }
+            async fn get_item(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                id: &DatasetItemId,
+                version: Option<DatasetVersion>,
+            ) -> Result<Option<DatasetItem>> {
+                (**self).get_item(tenant, dataset, id, version).await
+            }
+            async fn list_items(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                version: Option<DatasetVersion>,
+                filter: &ItemFilter,
+                page: &PageRequest,
+            ) -> Result<Page<DatasetItem>> {
+                (**self).list_items(tenant, dataset, version, filter, page).await
+            }
+            async fn item_history(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                id: &DatasetItemId,
+                page: &PageRequest,
+            ) -> Result<Page<ItemRevision>> {
+                (**self).item_history(tenant, dataset, id, page).await
+            }
+            async fn list_versions(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                page: &PageRequest,
+            ) -> Result<Page<VersionInfo>> {
+                (**self).list_versions(tenant, dataset, page).await
+            }
+            async fn hide_item(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                id: &DatasetItemId,
+            ) -> Result<()> {
+                (**self).hide_item(tenant, dataset, id).await
+            }
+            async fn purge_item(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                id: &DatasetItemId,
+            ) -> Result<PurgedSources> {
+                (**self).purge_item(tenant, dataset, id).await
             }
         }
 

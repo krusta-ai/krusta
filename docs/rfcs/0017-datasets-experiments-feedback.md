@@ -1311,8 +1311,8 @@ pub trait DatasetStore: Send + Sync {
     /// below.
     async fn write_items(&self, tenant: &TenantId, dataset: &DatasetId, write: &ItemWrite)
         -> Result<DatasetVersion>;
-    /// Writes `items` into a dataset that has no version yet, keeping their ids, as
-    /// version 1. `conflict` when the dataset already has a version; at most 100 000
+    /// Writes `items` into a dataset that has no version yet, keeping their ids (an item
+    /// without one gets a new id), as version 1. `conflict` when the dataset already has a version; at most 100 000
     /// items; atomic. Backends may write in chunks inside one transaction.
     async fn import_items(&self, tenant: &TenantId, dataset: &DatasetId, items: &[NewItem])
         -> Result<DatasetVersion>;
@@ -1324,7 +1324,10 @@ pub trait DatasetStore: Send + Sync {
     async fn list_items(&self, tenant: &TenantId, dataset: &DatasetId,
         version: Option<DatasetVersion>, filter: &ItemFilter, page: &PageRequest)
         -> Result<Page<DatasetItem>>;
-    /// Every revision of an item, oldest first.
+    /// Every revision of an item, oldest first; empty for an item that is missing,
+    /// purged or hidden. Cursors of `list_datasets` (a name), `list_items` (an item id),
+    /// `item_history` and `list_versions` (a version) are parsed by helpers in
+    /// `krusta_core::dataset`, so every backend reads the same cursors.
     async fn item_history(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         page: &PageRequest) -> Result<Page<ItemRevision>>;
     /// Versions of a dataset, newest first.
