@@ -5,11 +5,11 @@
 //! row (the order of `krusta-postgres`); `renew_claim` and `put_fenced_checkpoint` lock only
 //! the claim row. So a takeover and a fenced write never wait on each other in a cycle.
 //! PostgreSQL, MySQL and MariaDB lock with `SELECT ... FOR UPDATE`, or a shared lock where
-//! the claim only has to stay current. On MySQL and MariaDB a claim row is locked only once
-//! a plain read found it: a locking read of a missing row takes a gap lock, and two first
-//! claims of runs in the same gap would then deadlock on their inserts. SQLite has no row
-//! locks: a first statement that may write takes the database's write lock for the whole
-//! transaction, so two writers never both read and then fail to upgrade.
+//! the claim only has to stay current. On MySQL and MariaDB `claim_run` locks the claim row
+//! only once a plain read found it: a locking read of a missing row takes a gap lock, and
+//! two first claims of runs in the same gap would then deadlock on their inserts. SQLite
+//! has no row locks: a first statement that may write takes the database's write lock for
+//! the whole transaction, so two writers never both read and then fail to upgrade.
 //!
 //! Expiry is read from the database clock on PostgreSQL, MySQL and MariaDB, so every app
 //! server compares against one clock, and from the process clock on SQLite, whose database

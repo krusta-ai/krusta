@@ -805,7 +805,7 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
             to.id
         )));
     }
-    krusta_core::connector::ensure_same_tenant(tenant, &to.tenant_id)
+    ensure_same_tenant(tenant, &to.tenant_id)
 }
 
 /// Inserts `checkpoint` when its `seq` is the next one of its run; how many rows it wrote.

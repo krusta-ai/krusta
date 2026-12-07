@@ -159,8 +159,15 @@ async fn postgres_with(tables: Tables) -> Option<TestDb> {
     })
 }
 
-#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+/// A test database on the MySQL or MariaDB server of `env`.
 async fn mysql(env: &str, tables: Tables) -> Option<TestDb> {
+    mysql_with(env, tables, None).await
+}
+
+/// A test database on the MySQL or MariaDB server of `env`, whose connections first run
+/// `initialize` (a session setting), when given.
+#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+async fn mysql_with(env: &str, tables: Tables, initialize: Option<&'static str>) -> Option<TestDb> {
     let Ok(url) = std::env::var(env) else {
         eprintln!("skipped: set {env} to run it");
         return None;
@@ -185,7 +192,12 @@ async fn mysql(env: &str, tables: Tables) -> Option<TestDb> {
     } else {
         format!("{base}/{database}?{query}")
     };
-    let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+    let config = ConnectionConfig::new(url);
+    let config = match initialize {
+        Some(sql) => config.initialize(laravel::db::sqlx::AssertSqlSafe(sql)),
+        None => config,
+    };
+    let connection = manager.connect(config).unwrap();
     Some(TestDb {
         store: store_on(connection, tables).await,
         cleanup: Cleanup::Sql {
@@ -252,6 +264,24 @@ async fn concurrent_first_claims_of_many_runs_all_win() {
         }
         db.drop().await;
     }
+}
+
+#[tokio::test]
+async fn mariadb_leases_do_not_depend_on_assignment_order() {
+    // MariaDB's `SIMULTANEOUS_ASSIGNMENT` evaluates every assignment of an upsert on the
+    // old row; a taken-over lease must still store the new holder's expiry.
+    let Some(db) = mysql_with(
+        MARIADB_ENV,
+        Tables::Current,
+        Some("SET SESSION sql_mode = CONCAT(@@sql_mode, ',SIMULTANEOUS_ASSIGNMENT')"),
+    )
+    .await
+    else {
+        return;
+    };
+    let wait = tokio::time::sleep;
+    krusta_testkit::store::claims::an_expired_lease_is_free(db.store.clone(), &wait).await;
+    db.drop().await;
 }
 
 #[test]
