@@ -1,8 +1,9 @@
 //! Conformance suite for [`DatasetStore`] (RFC 0017).
 //!
 //! Every check works in its own tenants (see [`unique_name`](crate::unique_name)), so the
-//! suite passes on a shared, non-empty store. The item limit check imports
-//! [`MAX_ITEMS`] small items into one dataset.
+//! suite passes on a shared, non-empty store. The limit checks import [`MAX_ITEMS`]
+//! small items into one dataset, and [`MAX_DATASET_ITEM_BYTES`] of large items into
+//! another.
 
 #![expect(
     clippy::cognitive_complexity,
@@ -14,7 +15,7 @@ use krusta_core::Result;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
     Dataset, DatasetPatch, DatasetVersion, ItemChange, ItemFilter, ItemSource, ItemSourceKind,
-    ItemWrite, MAX_ITEM_BYTES, MAX_ITEMS, NewDataset, NewItem,
+    ItemWrite, MAX_DATASET_ITEM_BYTES, MAX_ITEM_BYTES, MAX_ITEMS, NewDataset, NewItem,
 };
 use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use krusta_core::page::PageRequest;
@@ -48,6 +49,7 @@ async fn write_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     expected_version_guards_writes(make()).await;
     import_keeps_ids(make()).await;
     item_limit_is_invalid_input(make()).await;
+    byte_limit_is_invalid_input(make()).await;
 }
 
 async fn read_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
@@ -56,12 +58,14 @@ async fn read_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     list_items_pages_in_byte_order(make()).await;
     list_items_filters(make()).await;
     history_and_versions_page(make()).await;
+    cursors_survive_writes(make()).await;
     broken_cursors_are_invalid_input(make()).await;
 }
 
 async fn purge_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     hide_item_hides_everywhere(make()).await;
     purge_item_returns_sources(make()).await;
+    purging_a_deleted_item_keeps_the_count(make()).await;
 }
 
 fn tenant(check: &str) -> TenantId {
@@ -130,6 +134,21 @@ async fn listed(
         .collect()
 }
 
+/// The id of the first item `list_items` returns at the latest version.
+async fn listed_page(
+    store: &impl DatasetStore,
+    tenant: &TenantId,
+    dataset: &DatasetId,
+) -> DatasetItemId {
+    store
+        .list_items(tenant, dataset, None, &ItemFilter::default(), &first(1))
+        .await
+        .expect("list items")
+        .items
+        .remove(0)
+        .id
+}
+
 async fn datasets_round_trip(store: impl DatasetStore) {
     let t = tenant("ds-round-trip");
     let new = NewDataset::new(name("faq")).with_description("Support questions");
@@ -179,16 +198,26 @@ async fn tenants_never_cross(store: impl DatasetStore) {
         store.get_dataset_by_name(&b, &name("faq")).await.unwrap(),
         Some(other.clone())
     );
-    let listed = store.list_datasets(&b, &first(10)).await.unwrap();
-    assert_eq!(listed.items, vec![other]);
+    let datasets = store.list_datasets(&b, &first(10)).await.unwrap();
+    assert_eq!(datasets.items, vec![other]);
 
+    let id = item_id(&listed(&store, &a, &dataset.id, None).await[0]);
     store.delete_dataset(&b, &dataset.id).await.unwrap();
-    store
-        .hide_item(&b, &dataset.id, &item_id("dsi_x"))
-        .await
-        .unwrap();
+    store.hide_item(&b, &dataset.id, &id).await.unwrap();
+    let purged = store.purge_item(&b, &dataset.id, &id).await.unwrap();
+    assert_eq!(purged.trace_ids, []);
     let still = store.get_dataset(&a, &dataset.id).await.unwrap().unwrap();
-    assert_eq!(still.item_count, 1, "tenant b cannot delete or hide in a");
+    assert_eq!(
+        still.item_count, 1,
+        "tenant b cannot delete, hide or purge in a"
+    );
+    assert!(
+        store
+            .get_item(&a, &dataset.id, &id, None)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 async fn list_datasets_pages_by_name(store: impl DatasetStore) {
@@ -581,12 +610,96 @@ async fn item_limit_is_invalid_input(store: impl DatasetStore) {
     let read = store.get_dataset(&t, &dataset.id).await.unwrap().unwrap();
     assert_eq!(read.item_count, MAX_ITEMS);
 
+    let first_id = listed_page(&store, &t, &dataset.id).await;
+    store
+        .write_items(
+            &t,
+            &dataset.id,
+            &ItemWrite::default().with_delete(vec![first_id]),
+        )
+        .await
+        .unwrap();
+    store
+        .write_items(&t, &dataset.id, &upsert(vec![NewItem::new(json!("fits"))]))
+        .await
+        .expect("a delete frees a slot");
+
     let other = create(&store, &t, "too-many").await;
     let items: Vec<_> = (0..=count).map(|n| NewItem::new(json!(n))).collect();
     assert_eq!(
         code(store.import_items(&t, &other.id, &items).await),
         ErrorCode::InvalidInput
     );
+}
+
+async fn byte_limit_is_invalid_input(store: impl DatasetStore) {
+    let t = tenant("ds-bytes");
+    let dataset = create(&store, &t, "large").await;
+    // 256 items just under 1 MiB fill the dataset to 256 KiB under its byte limit.
+    let big = MAX_ITEM_BYTES - 1024;
+    let count = usize::try_from(MAX_DATASET_ITEM_BYTES).expect("fits") / MAX_ITEM_BYTES;
+    let items: Vec<_> = (0..count)
+        .map(|n| NewItem::new(json!(format!("{n:04}{}", "x".repeat(big - 16)))))
+        .collect();
+    store.import_items(&t, &dataset.id, &items).await.unwrap();
+    drop(items);
+    let half = || NewItem::new(json!("y".repeat(MAX_ITEM_BYTES / 2)));
+    assert_eq!(
+        code(
+            store
+                .write_items(&t, &dataset.id, &upsert(vec![half()]))
+                .await
+        ),
+        ErrorCode::InvalidInput,
+        "past the byte limit"
+    );
+    let read = store.get_dataset(&t, &dataset.id).await.unwrap().unwrap();
+    assert_eq!(
+        read.latest_version,
+        Some(DatasetVersion::FIRST),
+        "nothing written"
+    );
+
+    let large = listed_page(&store, &t, &dataset.id).await;
+    let shrink = upsert(vec![NewItem::new(json!("small")).with_id(large.clone())]);
+    store
+        .write_items(&t, &dataset.id, &shrink)
+        .await
+        .expect("an update frees the bytes of the old revision");
+    store
+        .write_items(&t, &dataset.id, &upsert(vec![half()]))
+        .await
+        .expect("the freed bytes take a new item");
+    let mut full = false;
+    for _ in 0..2 {
+        match store
+            .write_items(&t, &dataset.id, &upsert(vec![half()]))
+            .await
+        {
+            Ok(_) => {}
+            Err(err) => {
+                assert_eq!(err.code(), ErrorCode::InvalidInput);
+                full = true;
+                break;
+            }
+        }
+    }
+    assert!(full, "the dataset fills up again");
+    let page = store
+        .list_items(&t, &dataset.id, None, &ItemFilter::default(), &first(2))
+        .await
+        .unwrap();
+    let hidden = page
+        .items
+        .into_iter()
+        .map(|item| item.id)
+        .find(|id| *id != large)
+        .expect("a large item");
+    store.hide_item(&t, &dataset.id, &hidden).await.unwrap();
+    store
+        .write_items(&t, &dataset.id, &upsert(vec![half()]))
+        .await
+        .expect("a hidden item frees its bytes");
 }
 
 async fn reads_as_of_a_version(store: impl DatasetStore) {
@@ -815,6 +928,66 @@ async fn history_and_versions_page(store: impl DatasetStore) {
     assert_eq!(two.next_cursor, None);
 }
 
+async fn cursors_survive_writes(store: impl DatasetStore) {
+    let t = tenant("ds-cursor-writes");
+    let dataset = create(&store, &t, "faq").await;
+    let items: Vec<_> = ["dsi_b", "dsi_d", "dsi_f", "dsi_h"]
+        .into_iter()
+        .map(|id| NewItem::new(json!(id)).with_id(item_id(id)))
+        .collect();
+    store.import_items(&t, &dataset.id, &items).await.unwrap();
+    let filter = ItemFilter::default();
+    let one = store
+        .list_items(&t, &dataset.id, None, &filter, &first(2))
+        .await
+        .unwrap();
+    store
+        .write_items(
+            &t,
+            &dataset.id,
+            &upsert(vec![NewItem::new(json!("d2")).with_id(item_id("dsi_d"))])
+                .with_delete(vec![item_id("dsi_h")]),
+        )
+        .await
+        .unwrap();
+    let two = store
+        .list_items(&t, &dataset.id, None, &filter, &after(10, one.next_cursor))
+        .await
+        .unwrap();
+    let ids: Vec<_> = one
+        .items
+        .iter()
+        .chain(&two.items)
+        .map(|item| item.id.to_string())
+        .filter(|id| id.starts_with("dsi_") && id.len() == 5)
+        .collect();
+    assert_eq!(
+        ids,
+        ["dsi_b", "dsi_d", "dsi_f"],
+        "nothing skipped or repeated"
+    );
+
+    let one = store
+        .list_versions(&t, &dataset.id, &first(1))
+        .await
+        .unwrap();
+    store
+        .write_items(&t, &dataset.id, &upsert(vec![NewItem::new(json!("new"))]))
+        .await
+        .unwrap();
+    let two = store
+        .list_versions(&t, &dataset.id, &after(10, one.next_cursor))
+        .await
+        .unwrap();
+    let versions: Vec<_> = one
+        .items
+        .iter()
+        .chain(&two.items)
+        .map(|v| v.version.get())
+        .collect();
+    assert_eq!(versions, [2, 1], "a newer version does not shift the pages");
+}
+
 async fn broken_cursors_are_invalid_input(store: impl DatasetStore) {
     let t = tenant("ds-cursor");
     let dataset = create(&store, &t, "faq").await;
@@ -955,4 +1128,41 @@ async fn purge_item_returns_sources(store: impl DatasetStore) {
     assert_eq!(purged.trace_ids, [trace(9)], "a hidden item purges too");
     let read = store.get_dataset(&t, &dataset.id).await.unwrap().unwrap();
     assert_eq!(read.item_count, 0, "hiding already counted it out");
+}
+
+async fn purging_a_deleted_item_keeps_the_count(store: impl DatasetStore) {
+    let t = tenant("ds-purge-deleted");
+    let dataset = create(&store, &t, "faq").await;
+    store
+        .write_items(&t, &dataset.id, &upsert(vec![NewItem::new(json!("stays"))]))
+        .await
+        .unwrap();
+    let gone = store
+        .write_items(&t, &dataset.id, &upsert(vec![NewItem::new(json!("gone"))]))
+        .await
+        .unwrap();
+    let gone_id = store
+        .list_items(
+            &t,
+            &dataset.id,
+            Some(gone),
+            &ItemFilter::text("gone"),
+            &first(1),
+        )
+        .await
+        .unwrap()
+        .items[0]
+        .id
+        .clone();
+    store
+        .write_items(
+            &t,
+            &dataset.id,
+            &ItemWrite::default().with_delete(vec![gone_id.clone()]),
+        )
+        .await
+        .unwrap();
+    store.purge_item(&t, &dataset.id, &gone_id).await.unwrap();
+    let read = store.get_dataset(&t, &dataset.id).await.unwrap().unwrap();
+    assert_eq!(read.item_count, 1, "a deleted item was already counted out");
 }

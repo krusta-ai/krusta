@@ -1554,7 +1554,7 @@ the same database as the trace store of RFC 0013, so a trace and its scores are 
 connection away; the traits stay separate so that a ClickHouse trace store (#60) can sit
 next to a Postgres score store.
 
-`krusta_testkit::{dataset, experiment, score}::run_all` check the contract: versions and
+`krusta_testkit::{dataset_store, experiment_store, score_store}::run_all` check the contract: versions and
 history, `expected_version` conflicts, delete versus purge, reading old versions, two
 tenants with the same ids, atomic batches, paging, joins of results and scores, the
 review rules.

@@ -1992,6 +1992,22 @@ mod tests {
     }
 
     #[test]
+    fn purged_sources_are_capped() {
+        let sources: Vec<_> = (0..=MAX_PURGED_TRACE_IDS as u128)
+            .map(|n| ItemSource::Trace {
+                trace_id: TraceId::from_u128(n + 1),
+                span_id: None,
+            })
+            .collect();
+        let purged = PurgedSources::from_sources(&sources);
+        assert_eq!(purged.trace_ids.len(), MAX_PURGED_TRACE_IDS);
+        assert!(purged.truncated);
+        assert_eq!(purged.trace_ids[0], TraceId::from_u128(1));
+        let fits = PurgedSources::from_sources(&sources[..MAX_PURGED_TRACE_IDS]);
+        assert!(!fits.truncated);
+    }
+
+    #[test]
     fn writers_order_ids_byte_by_byte() {
         let with_id = |id: &str| {
             let mut item = item(1);

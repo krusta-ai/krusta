@@ -19,10 +19,6 @@ use crate::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
 use crate::page::{Page, PageRequest};
 use crate::time::Timestamp;
 
-/// Times `write_items` builds a write again when another write landed while it was
-/// building, before it answers `conflict`.
-const WRITE_ATTEMPTS: usize = 8;
-
 /// One revision and the size of its item as a snapshot line (0 for a deletion).
 struct StoredRevision {
     revision: ItemRevision,
@@ -52,7 +48,7 @@ impl StoredItem {
         self.at(version)?.revision.item.as_ref()
     }
 
-    /// The size the item counts at `version`: 0 unless present.
+    /// The size the item counts at `version`; `None` unless present.
     fn size_at(&self, version: DatasetVersion) -> Option<u64> {
         self.item_at(version)?;
         self.at(version).map(|stored| stored.size)
@@ -128,8 +124,12 @@ struct Built {
 /// A [`DatasetStore`] in process memory. Data is lost on exit. For `krusta dev`, tests and
 /// the Studio; production uses `krusta-sqlite` or `krusta-postgres`.
 ///
-/// Writes build and size their items outside the lock, then apply them under it. Reads
-/// scan the items of one dataset under the lock, which [`MAX_ITEMS`] bounds.
+/// Writes take an async writer gate, so they run one at a time; each builds and sizes its
+/// items without holding the data lock, then applies them under it, so reads are not
+/// blocked while a large write is built. Reads scan the items of one dataset under the
+/// lock, which [`MAX_ITEMS`] bounds. `krusta-core` has no runtime, so that work runs on
+/// the calling task: this store is for development and tests, and the SQL backends move
+/// it to `spawn_blocking`.
 ///
 /// ```
 /// use krusta_core::connector::DatasetStore;
@@ -155,6 +155,8 @@ struct Built {
 #[derive(Default)]
 pub struct MemoryDatasetStore {
     inner: Mutex<Inner>,
+    /// Held across the build and the apply of a write, so two writes never race.
+    writer: futures_util::lock::Mutex<()>,
 }
 
 impl fmt::Debug for MemoryDatasetStore {
@@ -183,7 +185,7 @@ impl MemoryDatasetStore {
             .enumerate()
             .map(|(index, new)| {
                 let at = |err: Error| {
-                    Error::invalid_input(format!("item {index}: {}", err.message()))
+                    Error::new(err.code(), format!("item {index}: {}", err.message()))
                         .with_source(err)
                 };
                 let update = new.id.is_some() && !keep_ids;
@@ -245,7 +247,7 @@ impl MemoryDatasetStore {
             )));
         }
 
-        let changed = (built.len() + delete.len()) as u64;
+        let changed = u64::try_from(built.len() + delete.len()).unwrap_or(u64::MAX);
         for entry in built {
             let id = entry.item.id.clone();
             let revision = if entry.update {
@@ -424,35 +426,32 @@ impl DatasetStore for MemoryDatasetStore {
         dataset: &DatasetId,
         write: &ItemWrite,
     ) -> Result<DatasetVersion> {
-        lock(&self.inner)?.dataset(tenant, dataset)?;
+        let _writer = self.writer.lock().await;
+        let latest = lock(&self.inner)?
+            .dataset(tenant, dataset)?
+            .dataset
+            .latest_version;
         write.validate()?;
-        for _ in 0..WRITE_ATTEMPTS {
-            let latest = lock(&self.inner)?
-                .dataset(tenant, dataset)?
-                .dataset
-                .latest_version;
-            if let Some(expected) = write.expected_version {
-                let current = latest.map_or(0, DatasetVersion::get);
-                if expected != current {
-                    return Err(Error::conflict(format!(
-                        "dataset `{dataset}` is at version {current}, not {expected}"
-                    )));
-                }
+        if let Some(expected) = write.expected_version {
+            let current = latest.map_or(0, DatasetVersion::get);
+            if expected != current {
+                return Err(Error::conflict(format!(
+                    "dataset `{dataset}` is at version {current}, not {expected}"
+                )));
             }
-            let version = next_version(latest)?;
-            let now = Timestamp::now();
-            let built = Self::build(dataset, &write.upsert, version, now, false)?;
-            let mut inner = lock(&self.inner)?;
-            let stored = inner.dataset_mut(tenant, dataset)?;
-            if stored.dataset.latest_version != latest {
-                continue;
-            }
-            Self::apply(stored, built, &write.delete, version, now)?;
-            return Ok(version);
         }
-        Err(Error::conflict(format!(
-            "dataset `{dataset}` kept changing during the write; try again"
-        )))
+        let version = next_version(latest)?;
+        let now = Timestamp::now();
+        let built = Self::build(dataset, &write.upsert, version, now, false)?;
+        let mut inner = lock(&self.inner)?;
+        let stored = inner.dataset_mut(tenant, dataset)?;
+        if stored.dataset.latest_version != latest {
+            return Err(Error::internal(
+                "dataset version changed while the writer gate was held",
+            ));
+        }
+        Self::apply(stored, built, &write.delete, version, now)?;
+        Ok(version)
     }
 
     async fn import_items(
@@ -461,6 +460,7 @@ impl DatasetStore for MemoryDatasetStore {
         dataset: &DatasetId,
         items: &[NewItem],
     ) -> Result<DatasetVersion> {
+        let _writer = self.writer.lock().await;
         let already = |dataset: &DatasetId| {
             Error::conflict(format!("dataset `{dataset}` already has a version"))
         };
@@ -472,7 +472,7 @@ impl DatasetStore for MemoryDatasetStore {
         {
             return Err(already(dataset));
         }
-        if items.len() as u64 > MAX_ITEMS {
+        if u64::try_from(items.len()).unwrap_or(u64::MAX) > MAX_ITEMS {
             return Err(Error::invalid_input(format!(
                 "an import holds at most {MAX_ITEMS} items"
             )));
