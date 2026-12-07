@@ -444,8 +444,10 @@ Experiment runs must never continue without their mocks:
   restarted by the recovery worker of RFC 0012: a lapsed experiment run is failed, and
   the item fails with `Timeout`.
 - An experiment run never waits. In `krusta-agent`, a run with `RunInput::experiment`
-  set fails instead of suspending when a live call (policy `allow`) needs approval or
-  any other durable wait starts. For any other runner, `AgentTarget` cancels a run that
+  or `RunInput::tool_mocks` set (a resumed run carries no mocks) fails instead of suspending when a live call (policy `allow`) needs approval or
+  any other durable wait starts: the run fails with `unsupported`, and
+  `MockSet::refuse_wait` records `WaitInExperiment` as the set's failure. For any other
+  runner, `AgentTarget` cancels a run that
   ends `suspended` and marks it failed. Either way the item fails with
   `ItemFailureKind::WaitInExperiment`, and `resume`, which carries no mocks, is never
   called.
@@ -485,12 +487,17 @@ impl MockSet {
     /// before its target runs), or the first one `take` returned. Once failed, every
     /// `take` returns it again and uses no mock.
     pub fn failure(&self) -> Option<ItemFailure>;
+    /// Records that a call would make an experiment run wait: `WaitInExperiment`,
+    /// unless the set already failed. Returns the set's first failure.
+    pub fn refuse_wait(&self, tool: &ToolName) -> ItemFailure;
 }
 
 #[non_exhaustive]
 pub enum MockDecision { Mocked(MockResult), RunLive, Fail(ItemFailure) }
 
-/// Per item: which mocks were used, which were left, and which calls ran for real.
+/// Per item: which mocks were used, which were left, and which calls were allowed to run
+/// for real. `take` runs for every call of a response before any runs, so when a later
+/// call fails, earlier ones are listed although they never ran.
 #[non_exhaustive]
 pub struct ToolMockReport {
     /// Indexes into the item's `tool_mocks`, in call order.

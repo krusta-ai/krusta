@@ -12,7 +12,9 @@ use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::connector::{
     FinishReason, ModelEvent, ModelProvider, ModelRequest, ModelResponse, ModelSettings,
 };
+use krusta_core::dataset::{MockDecision, MockResult, MockSet};
 use krusta_core::event::RunEvent;
+use krusta_core::experiment::ExperimentRef;
 use krusta_core::id::{RunId, ToolCallId, ToolName};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::run::{Run, RunStatus, Usage};
@@ -179,6 +181,8 @@ pub(crate) struct RunState {
     request: Arc<RequestContext>,
     /// Cancels the tools' token when the run is dropped (finished, failed or cancelled).
     cancel: CancelOnDrop,
+    /// Recorded tool results that serve this run's calls (RFC 0017, an experiment item).
+    mocks: Option<Arc<MockSet>>,
 }
 
 impl RunState {
@@ -245,7 +249,21 @@ impl RunState {
             output,
             config,
             pending: None,
+            mocks: None,
         })
+    }
+
+    /// Serves the run's tool calls from `mocks` and records the experiment item the run
+    /// belongs to (RFC 0017, "Tool mocks"). A run with either never suspends: a call that
+    /// needs approval fails it instead, since resuming re-decides the pending calls
+    /// without the mocks.
+    pub(crate) fn serve_experiment(
+        &mut self,
+        mocks: Option<Arc<MockSet>>,
+        experiment: Option<ExperimentRef>,
+    ) {
+        self.mocks = mocks;
+        self.run.experiment = experiment;
     }
 
     /// The run record as it is now.
@@ -412,13 +430,7 @@ impl RunState {
                 });
                 return Ok(StopReason::Finished);
             }
-            let decided: Vec<(Call, CallDecision)> = calls
-                .into_iter()
-                .map(|call| {
-                    let decision = self.check_call(&call);
-                    (call, decision)
-                })
-                .collect();
+            let decided = self.decide(calls)?;
             if decided
                 .iter()
                 .any(|(_, decision)| matches!(decision, CallDecision::NeedsApproval(_)))
@@ -718,6 +730,85 @@ impl RunState {
             output,
             is_error,
         }
+    }
+
+    /// Decides every call of one model response, in order, before any runs: checks it,
+    /// serves it from the run's mocks, and fails a run with mocks or an experiment that
+    /// would wait.
+    fn decide(&self, calls: Vec<Call>) -> Result<Vec<(Call, CallDecision)>> {
+        let decided = calls
+            .into_iter()
+            .map(|call| {
+                let decision = self.check_call(&call);
+                (call, decision)
+            })
+            .collect();
+        let decided = self.serve_mocks(decided)?;
+        if (self.mocks.is_some() || self.run.experiment.is_some())
+            && let Some((call, _)) = decided
+                .iter()
+                .find(|(_, decision)| matches!(decision, CallDecision::NeedsApproval(_)))
+        {
+            return Err(self.refuse_wait(&call.name));
+        }
+        Ok(decided)
+    }
+
+    /// Serves the calls of one model response from the run's mocks, in the order the
+    /// response lists them, before any runs (RFC 0017): after argument validation, a
+    /// mocked call gets its recorded result and neither runs nor asks for approval, a
+    /// call the set allows to run live keeps its decision, and a call the set refuses
+    /// fails the run with `mock_failed`. Without mocks the decisions are unchanged.
+    fn serve_mocks(&self, decided: Vec<(Call, CallDecision)>) -> Result<Vec<(Call, CallDecision)>> {
+        let Some(mocks) = &self.mocks else {
+            return Ok(decided);
+        };
+        decided
+            .into_iter()
+            .map(|(call, decision)| {
+                let tool = match &decision {
+                    CallDecision::Allow(tool) | CallDecision::NeedsApproval(tool) => {
+                        Arc::clone(tool)
+                    }
+                    CallDecision::Reject(_) | CallDecision::Provided(_) => {
+                        return Ok((call, decision));
+                    }
+                };
+                if let Err(err) = tool.check_input(&call.arguments) {
+                    return Ok((call, CallDecision::Reject(err)));
+                }
+                let served = match mocks.take(&call.name, &call.arguments) {
+                    MockDecision::Mocked(MockResult::Output { output }) => {
+                        CallDecision::Provided(output)
+                    }
+                    MockDecision::Mocked(MockResult::Error { message }) => {
+                        CallDecision::Reject(Error::tool(message))
+                    }
+                    MockDecision::RunLive => decision,
+                    MockDecision::Fail(failure) => return Err(Error::mock_failed(failure.message)),
+                    // `MockSet` never serves an unreadable result, and this version knows
+                    // every decision it makes.
+                    _ => {
+                        return Err(Error::internal(format!(
+                            "a mock of `{}` returned a decision this version cannot serve",
+                            call.name
+                        )));
+                    }
+                };
+                Ok((call, served))
+            })
+            .collect()
+    }
+
+    /// The error that fails a run with mocks or an experiment whose call of `tool` needs
+    /// approval: such a run never waits (RFC 0017). Recorded in the mocks, when the run has
+    /// them, so the experiment sees `wait_in_experiment`.
+    fn refuse_wait(&self, tool: &ToolName) -> Error {
+        let message = match &self.mocks {
+            Some(mocks) => mocks.refuse_wait(tool).message,
+            None => format!("`{tool}` needs approval, and an experiment run never waits"),
+        };
+        Error::unsupported(message)
     }
 
     /// The single place where a call is checked before it runs. See [`CallDecision`].

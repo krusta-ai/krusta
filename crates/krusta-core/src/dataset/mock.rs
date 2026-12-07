@@ -180,7 +180,36 @@ impl MockSet {
         state.fail(ItemFailureKind::MockMismatch, message)
     }
 
-    /// Which mocks were used, which were left, and which calls ran for real.
+    /// Records that a call of `tool` would make the run wait (an approval). A run served
+    /// from mocks never waits, since a resumed run carries no mocks (RFC 0017): the set fails with
+    /// `wait_in_experiment` unless it already failed, and returns its first failure. The
+    /// runner that serves mocks then fails the run.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{MockSet, UnmockedToolPolicy};
+    /// use krusta_core::experiment::ItemFailureKind;
+    /// use krusta_core::id::ToolName;
+    ///
+    /// let mocks = MockSet::new(Vec::new(), UnmockedToolPolicy::Allow);
+    /// let failure = mocks.refuse_wait(&ToolName::try_from("refund")?);
+    /// assert_eq!(failure.kind, ItemFailureKind::WaitInExperiment);
+    /// assert_eq!(mocks.failure(), Some(failure));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn refuse_wait(&self, tool: &ToolName) -> ItemFailure {
+        let mut state = self.lock();
+        state
+            .failure
+            .get_or_insert_with(|| {
+                ItemFailure::new(
+                    ItemFailureKind::WaitInExperiment,
+                    format!("`{tool}` needs approval, and an experiment run never waits"),
+                )
+            })
+            .clone()
+    }
+
+    /// Which mocks were used, which were left, and which calls were allowed to run for real.
     pub fn report(&self) -> ToolMockReport {
         let state = self.lock();
         let used = state.used.iter().copied().map(index_u32).collect();
@@ -293,8 +322,9 @@ pub enum MockDecision {
     Fail(ItemFailure),
 }
 
-/// Per item: which mocks were used, which were left, and which calls ran for real. Unused
-/// mocks do not fail the item; scorers that check the trajectory see them here.
+/// Per item: which mocks were used, which were left, and which calls were allowed to run
+/// for real. Unused mocks do not fail the item; scorers that check the trajectory see them
+/// here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct ToolMockReport {
@@ -582,6 +612,16 @@ mod tests {
         assert!(failed(mocks.take(&search, &json!({}))).is_some());
         assert_eq!(mocks.report().used, Vec::<u32>::new());
         assert_eq!(mocks.report().unused, vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_wait_keeps_an_earlier_failure() -> Result<()> {
+        let mocks = MockSet::new(Vec::new(), UnmockedToolPolicy::Deny);
+        assert!(failed(mocks.take(&tool("search")?, &json!({}))).is_some());
+        let failure = mocks.refuse_wait(&tool("refund")?);
+        assert_eq!(failure.kind, ItemFailureKind::ToolNotMocked);
+        assert_eq!(mocks.failure(), Some(failure));
         Ok(())
     }
 

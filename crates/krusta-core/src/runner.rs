@@ -36,7 +36,8 @@
 //!   validation and before the policy chain, for all calls of one model response in
 //!   their order before running any; it never runs a tool the set refuses, and fails the
 //!   run with [`ErrorCode::MockFailed`](crate::ErrorCode::MockFailed) when the set
-//!   fails. On such a runner, a run with [`RunInput::experiment`] set never suspends: it
+//!   fails. On such a runner, a run with [`RunInput::tool_mocks`] or
+//!   [`RunInput::experiment`] set never suspends (a resumed run carries no mocks): it
 //!   fails instead. A runner whose method returns `false` is never given mocks.
 
 use std::any::{Any, TypeId};
