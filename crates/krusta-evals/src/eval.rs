@@ -969,7 +969,7 @@ impl Eval {
     async fn run_case(&self, target: &dyn EvalTarget, case: &Arc<EvalCase>) -> CaseReport {
         match tokio::time::timeout(self.case_timeout, self.run_case_inner(target, case)).await {
             Ok(report) => report,
-            Err(_) => CaseReport {
+            Err(elapsed) => CaseReport {
                 case: case.name.clone(),
                 results: Vec::new(),
                 turn_results: Vec::new(),
@@ -978,6 +978,7 @@ impl Eval {
                         "the case did not finish within {:?}",
                         self.case_timeout
                     ))
+                    .with_source(elapsed)
                     .to_body(),
                 ),
                 passed: false,
@@ -1147,6 +1148,19 @@ mod tests {
         }
     }
 
+    /// A scorer whose judge is down.
+    struct Down(ScorerInfo);
+
+    #[async_trait]
+    impl Scorer for Down {
+        fn info(&self) -> &ScorerInfo {
+            &self.0
+        }
+        async fn score(&self, _: &ScoreInput) -> Result<ScoreResult> {
+            Err(Error::model("judge down"))
+        }
+    }
+
     fn never() -> Never {
         Never(ScorerInfo::new(
             ScorerName::from_static("never"),
@@ -1270,6 +1284,31 @@ mod tests {
             report.cases[0].error.as_ref().unwrap().code,
             ErrorCode::Model
         );
+    }
+
+    #[tokio::test]
+    async fn a_failing_scorer_fails_its_case() {
+        let down = Down(ScorerInfo::new(
+            ScorerName::from_static("down"),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Judge,
+            "always fails",
+        ));
+        let report = Eval::builder("down")
+            .target(echo())
+            .case(EvalCase::new("a", "hi"))
+            .gate(down)
+            .build()
+            .unwrap()
+            .run()
+            .await
+            .unwrap();
+        let error = report.cases[0].error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::Model);
+        assert!(error.message.contains("scorer `down`"), "{}", error.message);
+        assert!(!report.cases[0].passed);
+        assert_eq!(report.verdict, Some(EvalVerdict::Failed));
+        assert_eq!(report.scorers[0].scored, 0);
     }
 
     #[tokio::test]

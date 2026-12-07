@@ -315,7 +315,8 @@ impl ScorerInfo {
 ///   (`model`, `timeout`, `rate_limited`, `unauthorized`, ...) except `invalid_input`, which
 ///   becomes `model`; a judge answer that does
 ///   not parse or is rejected after the retries is `model` (rule 31).
-/// - Deterministic scorers (`kind == Code`) return the same result for the same input.
+/// - Deterministic scorers (`kind == Code`) return the same result for the same input,
+///   and never fail: a run they cannot grade is `not_scorable`.
 /// - The future is `Send` and cancel-safe: dropping it leaves nothing behind.
 #[async_trait]
 pub trait Scorer: Send + Sync {
