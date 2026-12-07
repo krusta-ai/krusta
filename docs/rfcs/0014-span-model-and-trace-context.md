@@ -729,8 +729,8 @@ Dropping:
   storage exporter with the `Realtime`, `Batched` or `EventSourced` strategy); the
   default is `false`, so OTLP, `TraceExporterAdapter`, `InsertOnly` stores and users' own
   exporters never see it. A pipeline test in `krusta-observe` checks the routing, and
-`krusta_testkit::observe` checks, for an exporter that returns `true`, that the dropped
-record replaces its provisional record. RFC 0013 hides
+`StoreExporter`'s tests check, against a `TraceStore`, that the dropped record replaces
+its provisional record for each strategy that returns `true`. RFC 0013 hides
   such spans (see "Impact"). A drop at end cannot take back a `SpanStarted` already sent
   to start consumers (with its tags, metadata and input): to keep a span away from them,
   a processor drops it in `on_start`. The same holds for every span of a run dropped
@@ -1075,28 +1075,35 @@ of `opentelemetry_sdk`. This needs new dependencies, which this RFC asks to appr
 lock file. Nothing else can read the OpenTelemetry context of a
 `tracing` span.
 
-**Correlation for logs.** The agent runs the work of each Krusta span inside a `tracing`
-span (with `.instrument(..)`, never an entered guard held across `.await`), with the
-fields `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id` and `krusta.run.id`. RFC
-0015's log layer (#438) reads them from the nearest such span through the registry's span
-extensions; `krusta-core` gets no task-local. The agent creates these spans with the
-fixed target `krusta::current_span`; the layer reads their four fields in `on_new_span`
-only for that target, stores them as a `CurrentSpan` extension (a type of
-`krusta-observe`) and ignores the same field names on any other span. An application span
-that merely has a `krusta.tenant.id` field, or one whose field value comes from user
-input, cannot move logs to another tenant; writing the target on purpose is application
-code choosing its own logs' tenant, which the layer's configuration already allows. The
-agent needs only `tracing`, no `tracing-subscriber`. The bridge spans are at level
-`ERROR` (a span's level only gates whether it exists; it emits nothing), so a filter by
-level alone (a global `warn`) keeps them. A filter that disables the target
-`krusta::current_span` (an `EnvFilter` naming only the application's targets) loses log
-correlation, and under `RunsOnly::Yes` drops logs inside runs. So: the rustdoc of
-`KrustaLogLayer` and `Server::log_layer()` says to add `krusta::current_span=error` to
-such filters; the layer checks once, outside its recursion guard's scope, with
-`tracing::enabled!(target: "krusta::current_span", tracing::Level::ERROR)`, and when the
-target is disabled writes one `warn` record of its own (not through `tracing`) naming
-the missing directive; and a test shows a log inside a
-run carrying its trace and span ids with that directive, and the warning without it.
+**Correlation for logs.** The current-span bridge adds no spans of its own. The agent's
+`tracing` spans of #492 that wrap Krusta spans (`krusta.agent.generate`,
+`krusta.agent.stream`, `krusta.model.chat`, `krusta.tool.call`) declare the fields `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`
+and `krusta.run.id`, and the agent records them (`Span::record`) when it opens the Krusta
+span. The work runs inside them with `.instrument(..)`, never an entered guard held
+across `.await`. RFC 0015's log layer (#438) reads the four fields in `on_new_span` and
+`on_record`, stores them as a `CurrentSpan` extension (a type of `krusta-observe`), and
+uses the nearest one for each event; `krusta-core` gets no task-local. A log inside a custom
+`ActiveSpan` (which is not async and opens no `tracing` span) correlates to its tool
+call's span; a log inside a model call correlates to the run's root when `debug` spans
+are filtered out.
+
+- **Trust.** The layer reads these fields only on spans whose target starts with
+  `krusta` (the crates' own module paths); it ignores the same field names on any other
+  span, so an application span whose field value comes from user input cannot move logs
+  to another tenant. Code that sets a `krusta*` target on purpose is the application
+  choosing its own logs' tenant, which the layer's configuration already allows.
+- **Filters.** These spans exist only where the subscriber enables them (`info` for runs
+  and tool calls, `debug` for model calls, per #492). A filter that disables Krusta's
+  targets loses log correlation, and under `RunsOnly::Yes` drops logs inside runs. The
+  rustdoc of `KrustaLogLayer` and `Server::log_layer()` says to enable `krusta=info` (or
+  the per-crate targets), and a test shows a log inside a run carrying its trace and span
+  ids under such a filter, run with a scoped subscriber. Warning automatically about a
+  filtered-out bridge is an open question: a layer cannot reliably ask the filter from
+  inside its callbacks under a scoped dispatcher.
+- **No side spans.** Because the bridge reuses the #492 spans, which already exist for
+  diagnostics, it adds nothing to `fmt` output or to spans exported by
+  `tracing-opentelemetry` beyond the four id fields on those spans.
+- The agent needs only `tracing`, no `tracing-subscriber`.
 
 ### `tracing` spans on public async operations (#492)
 
@@ -1252,10 +1259,11 @@ Pull requests, one concern each:
 4. OTLP mapping, with tests that tags and metadata survive the local exporter
    (`MemoryTraces`) and OTLP encoding (#434).
 5. Agent: outcome and stop reason on every path, model step and memory spans, and the
-   current-span bridge (the `tracing` span around each Krusta span with
-   `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`, `krusta.run.id`), which RFC
-   0015's log layer waits for (#436, #437). It adds `tracing` to `krusta-agent`, so it
-   comes after the dependency approval of the #492 section.
+   current-span bridge (the agent's `tracing` spans around runs, model calls and tool
+   calls, with `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`,
+   `krusta.run.id`), which RFC 0015's log layer waits for (#436, #437). It adds
+   `tracing` to `krusta-agent`, so it comes after the dependency approval of the #492
+   section; PR 12 then covers the remaining public async operations and the lint.
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
 7. `ActiveSpan`, `SpanSink`, `ToolContext::start_span` (#434).
 8. `SpanProcessor`, built-ins, `ProcessedExporter`, content capture and hide flags (#435).
@@ -1297,6 +1305,8 @@ Pull requests, one concern each:
 
 ## Open questions
 
+- Can the log layer warn when a filter disables the bridge spans, given that a layer
+  cannot query the filter from its callbacks under a scoped dispatcher?
 - Span events and links: first-class fields on `SpanRecord`, or attributes as RFC 0015
   ingests them today?
 - `tracestate`: pass it through unchanged on outgoing MCP calls?
