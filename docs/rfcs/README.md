@@ -18,6 +18,7 @@ review checks the code against it.
 | [0012](0012-run-execution-contract.md) | Run execution contract | Proposed |
 | [0013](0013-observe-store.md) | Observe store and trace queries | Proposed |
 | [0016](0016-scorers-and-evals.md) | Scorers and evals | Proposed |
+| [0017](0017-datasets-experiments-feedback.md) | Datasets, experiments, online scoring and feedback | Proposed |
 
 Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as
 `Accepted`. Changing an accepted RFC needs a new PR that says what changed and why.
