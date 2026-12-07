@@ -72,9 +72,11 @@ impl PostgresStore {
         Self { pool }
     }
 
-    /// Applies the pending schema migrations and records the schema version. Idempotent.
+    /// Applies the pending schema migrations and records the schema versions (of the
+    /// store tables, then of the trace tables). Idempotent.
     pub async fn migrate(&self) -> Result<()> {
-        crate::migrate(&self.pool, crate::Component::Store).await
+        crate::migrate(&self.pool, crate::Component::Store).await?;
+        crate::migrate(&self.pool, crate::Component::Trace).await
     }
 
     /// The underlying pool.

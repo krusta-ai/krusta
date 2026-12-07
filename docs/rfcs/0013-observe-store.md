@@ -543,6 +543,14 @@ Two tables, created by a new migration in each backend, `tenant_id` first in eve
   `start_ns` is the root's start (the sort and cursor key). `truncated` is set once a new
   span was dropped because the trace already held `MAX_TRACE_SPANS`, and never cleared.
 
+In Postgres the two tables are their own schema component (`trace`, versioned in
+`krusta_schema_versions` apart from `store`), migrated by `PostgresStore::migrate` after
+the store tables and published as `krusta_postgres::schema::TRACE`; `record` and
+`summary` are `jsonb`, and the id columns use `COLLATE "C"` so ties sort byte by byte,
+as in Rust, whatever the database's default collation. A write takes a transaction-level
+advisory lock per trace (in trace id order, so writers never deadlock) before it reads
+`seq` and recomputes the summary, so concurrent writers of one trace are serialized.
+
 `write_spans` upserts the spans and recomputes the summary of each touched trace in the
 same transaction. Times are stored as signed 64-bit integers (Postgres has no unsigned);
 a span time above `i64::MAX` nanoseconds (year 2262) answers `invalid_input`, and

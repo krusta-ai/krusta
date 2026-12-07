@@ -987,3 +987,70 @@ async fn a_foreign_key_into_store_tables_stops_the_tenant_migration() {
     drop(client);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn trace_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::trace_store::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+/// Concurrent writers of one trace are serialized: every span is kept, with its own
+/// `seq`, and the summary counts them all.
+#[tokio::test]
+async fn concurrent_writes_to_one_trace_keep_every_span() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::observe::TraceFilter;
+    use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let trace = TraceId::from_u128(7);
+    let span = |id: u64| SpanRecord {
+        trace_id: trace.clone(),
+        span_id: SpanId::from_u64(id),
+        parent_span_id: (id > 1).then(|| SpanId::from_u64(1)),
+        name: format!("span {id}"),
+        kind: SpanKind::Custom,
+        start_time_unix_nano: UnixNanos(1_000 + id),
+        end_time_unix_nano: UnixNanos(2_000 + id),
+        status: SpanStatus::Unset,
+        attributes: serde_json::Map::new(),
+    };
+    let writers: Vec<_> = (1..=16)
+        .map(|id| {
+            let store = store.clone();
+            let tenant = tenant.clone();
+            let span = span(id);
+            tokio::spawn(async move { store.write_spans(&tenant, &[span]).await })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap().unwrap();
+    }
+    let detail = store.get_trace(&tenant, &trace).await.unwrap().unwrap();
+    assert_eq!(detail.spans.len(), 16);
+    let page = store
+        .query_traces(&tenant, &TraceFilter::default(), &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].span_count, 16);
+    let client = db.pool.get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT COUNT(DISTINCT seq), MIN(seq), MAX(seq) FROM krusta_spans",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (distinct, min, max): (i64, i64, i64) = (row.get(0), row.get(1), row.get(2));
+    assert_eq!((distinct, min, max), (16, 0, 15));
+    db.drop().await;
+}

@@ -1,7 +1,8 @@
 //! Postgres backends for [Krusta](https://krusta.ai).
 //!
 //! - [`PostgresStore`]: threads, messages, runs, checkpoints and queued-run records
-//!   ([`Store`](krusta_core::connector::Store)).
+//!   ([`Store`](krusta_core::connector::Store)), and traces
+//!   ([`TraceStore`](krusta_core::connector::TraceStore)).
 //! - [`PostgresVectorStore`]: embeddings with [pgvector](https://github.com/pgvector/pgvector)
 //!   ([`VectorStore`](krusta_core::connector::VectorStore)).
 //! - [`PostgresQueue`]: background jobs with `SELECT ... FOR UPDATE SKIP LOCKED`
@@ -97,6 +98,7 @@
 mod queue;
 mod store;
 mod tls;
+mod trace;
 mod vector;
 
 pub use queue::PostgresQueue;
@@ -125,7 +127,7 @@ use tokio_postgres::types::{FromSql, ToSql};
 /// their own migration tool. Apply them in order: `STORE` is store version 1,
 /// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3, `STORE_TENANT` version 4,
 /// `STORE_RUN_CLAIMS` version 5. `VECTOR` is vector version 1 and `VECTOR_TENANT` version 2;
-/// `QUEUE` is queue version 1.
+/// `QUEUE` is queue version 1; `TRACE` is trace version 1.
 /// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
 /// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
@@ -149,6 +151,9 @@ pub mod schema {
     pub const VECTOR_TENANT: &str = include_str!("sql/vector_0002_tenant.sql");
     /// Tables of [`PostgresQueue`](crate::PostgresQueue).
     pub const QUEUE: &str = include_str!("sql/queue.sql");
+    /// Trace tables of [`PostgresStore`](crate::PostgresStore), its
+    /// [`TraceStore`](krusta_core::connector::TraceStore) (trace version 1, RFC 0013).
+    pub const TRACE: &str = include_str!("sql/trace.sql");
 }
 
 /// Key of the advisory lock that serializes concurrent migrations (`"krusta"` in ASCII).
@@ -287,6 +292,9 @@ enum Component {
     Vector,
     /// Tables of [`PostgresQueue`].
     Queue,
+    /// Trace tables of [`PostgresStore`] (RFC 0013), versioned apart from its other
+    /// tables so they can be managed (or dropped) on their own.
+    Trace,
 }
 
 impl Component {
@@ -296,6 +304,7 @@ impl Component {
             Self::Store => "store",
             Self::Vector => "vector",
             Self::Queue => "queue",
+            Self::Trace => "trace",
         }
     }
 
@@ -318,6 +327,7 @@ impl Component {
             ],
             Self::Vector => &[schema::VECTOR, schema::VECTOR_TENANT],
             Self::Queue => &[schema::QUEUE],
+            Self::Trace => &[schema::TRACE],
         }
     }
 
@@ -334,7 +344,7 @@ impl Component {
                     "krusta_queued_runs",
                 ],
             )],
-            Self::Vector | Self::Queue => &[],
+            Self::Vector | Self::Queue | Self::Trace => &[],
         }
     }
 }
