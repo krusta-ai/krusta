@@ -727,11 +727,13 @@ async fn the_mysql_thread_listing_reads_its_index_in_order() {
             .await
             .unwrap();
         for sql in [
-            "EXPLAIN SELECT id FROM krusta_threads WHERE tenant_id = 'default' \
-             AND owner_key = 'user:u3' AND resource_id = 'r3' \
+            "EXPLAIN SELECT id FROM krusta_threads \
+             WHERE list_key = UNHEX(SHA2(CONCAT_WS('/', 'default', 'user:u3', 'r3'), 256)) \
+             AND tenant_id = 'default' AND owner_key = 'user:u3' AND resource_id = 'r3' \
              ORDER BY created_at DESC, id ASC LIMIT 11",
-            "EXPLAIN SELECT id FROM krusta_threads WHERE tenant_id = 'default' \
-             AND owner_key = 'user:u3' AND resource_id = 'r3' \
+            "EXPLAIN SELECT id FROM krusta_threads \
+             WHERE list_key = UNHEX(SHA2(CONCAT_WS('/', 'default', 'user:u3', 'r3'), 256)) \
+             AND tenant_id = 'default' AND owner_key = 'user:u3' AND resource_id = 'r3' \
              AND (created_at < 50 OR (created_at = 50 AND id > 't50')) \
              ORDER BY created_at DESC, id ASC LIMIT 11",
         ] {

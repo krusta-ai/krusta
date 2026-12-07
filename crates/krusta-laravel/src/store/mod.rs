@@ -298,24 +298,49 @@ impl ThreadStore for LaravelStore {
         let owner_key = filter.owner_key();
         let limit = page.limit_plus_one();
         // Newest first, the id breaks ties, served by the index on
-        // (tenant_id, owner_key, resource_id, created_at DESC, id). Ties follow the column's
-        // collation: bytes on SQLite and MySQL (`utf8mb4_bin`), the database's default on
-        // PostgreSQL (like `krusta-postgres`). The cursor compares with the same collation,
-        // so pages never skip or repeat a thread.
-        let query = match &after {
-            None => db::query!(
+        // (tenant_id, owner_key, resource_id, created_at DESC, id); on MySQL and MariaDB, by
+        // the one on (list_key, created_at DESC, id), where `list_key` hashes the three
+        // columns (`schema::add_thread_owner_keys`), so the query matches the hash too.
+        // Ties follow the column's collation: bytes on SQLite and MySQL (`utf8mb4_bin`), the
+        // database's default on PostgreSQL (like `krusta-postgres`). The cursor compares
+        // with the same collation, so pages never skip or repeat a thread.
+        let query = match (&after, self.dialect()) {
+            (None, Dialect::Postgres | Dialect::Sqlite) => db::query!(
                 conn,
                 "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
                  FROM krusta_threads WHERE tenant_id = {tenant} AND owner_key = {owner_key} \
                    AND resource_id = {resource} \
                  ORDER BY created_at DESC, id ASC LIMIT {limit}"
             ),
-            Some(ThreadCursor { created_at, id }) => {
+            (None, Dialect::MySql) => db::query!(
+                conn,
+                "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
+                 FROM krusta_threads \
+                 WHERE list_key = UNHEX(SHA2(CONCAT_WS('/', {tenant}, {owner_key}, {resource}), 256)) \
+                   AND tenant_id = {tenant} AND owner_key = {owner_key} \
+                   AND resource_id = {resource} \
+                 ORDER BY created_at DESC, id ASC LIMIT {limit}"
+            ),
+            (Some(ThreadCursor { created_at, id }), Dialect::Postgres | Dialect::Sqlite) => {
                 let created_at = created_at.as_millis();
                 db::query!(
                     conn,
                     "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
                      FROM krusta_threads WHERE tenant_id = {tenant} AND owner_key = {owner_key} \
+                       AND resource_id = {resource} \
+                       AND (created_at < {created_at} \
+                            OR (created_at = {created_at} AND id > {id})) \
+                     ORDER BY created_at DESC, id ASC LIMIT {limit}"
+                )
+            }
+            (Some(ThreadCursor { created_at, id }), Dialect::MySql) => {
+                let created_at = created_at.as_millis();
+                db::query!(
+                    conn,
+                    "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
+                     FROM krusta_threads \
+                     WHERE list_key = UNHEX(SHA2(CONCAT_WS('/', {tenant}, {owner_key}, {resource}), 256)) \
+                       AND tenant_id = {tenant} AND owner_key = {owner_key} \
                        AND resource_id = {resource} \
                        AND (created_at < {created_at} \
                             OR (created_at = {created_at} AND id > {id})) \

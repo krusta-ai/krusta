@@ -247,18 +247,22 @@ const MYSQL_FILL_OWNER_KEY: &str = "UPDATE krusta_threads SET owner_key =
         END
     WHERE owner_key IS NULL";
 
-/// MySQL and MariaDB: the `list_threads` index with the owner key. `InnoDB` keys hold at
-/// most 3072 bytes, and the columns are `utf8mb4` (4 bytes a character), so the columns
-/// that `list_threads` only compares for equality are indexed on a prefix: the tenant and
-/// resource ids on 128 characters (every valid id has at most 128 ASCII characters, so
-/// that is the whole value) and the owner key on 250 (a longer key still matches, as the
-/// row is checked). `id`, which the order uses, is indexed whole: a prefix there would
-/// make the database sort the rows instead of reading them in index order. 512 + 1000 +
-/// 512 + 8 + 1020 = 3052 bytes.
+/// MySQL and MariaDB: `list_key`, a SHA-256 hash of the three columns that `list_threads`
+/// compares for equality (tenant id, owner key, resource id), computed and stored by the
+/// database. `InnoDB` keys hold at most 3072 bytes and the columns are `utf8mb4` (4 bytes
+/// a character), so the index cannot hold them whole; with prefixes of them, MySQL sorts
+/// the rows instead of reading the index in order. The 32-byte hash replaces them in the
+/// index, and the query still compares the columns, so two keys with the same hash never
+/// mix. Adding a stored column rewrites the table once.
+const MYSQL_ADD_LIST_KEY: &str = "ALTER TABLE krusta_threads ADD COLUMN list_key BINARY(32) \
+     AS (UNHEX(SHA2(CONCAT_WS('/', tenant_id, owner_key, resource_id), 256))) STORED";
+
+/// MySQL and MariaDB: the `list_threads` index on the hash, then the order. `id`, which
+/// the order uses, is indexed whole: a prefix there would also make the database sort the
+/// rows. 32 + 8 + 1020 = 1060 bytes.
 const MYSQL_OWNER_KEY_INDEX: &str = "ALTER TABLE krusta_threads \
      DROP INDEX krusta_threads_resource_idx, \
-     ADD INDEX krusta_threads_resource_idx \
-         (tenant_id(128), owner_key(250), resource_id(128), created_at DESC, id)";
+     ADD INDEX krusta_threads_resource_idx (list_key, created_at DESC, id)";
 
 /// Adds `owner_key` to `krusta_threads` (RFC 0011): the owner part of a thread's resource
 /// key, so `list_threads` filters by owner in the query. It is the owner's key
@@ -300,7 +304,8 @@ pub(crate) async fn add_thread_owner_keys(connection: &AnyConnection) -> laravel
 }
 
 /// [`add_thread_owner_keys`] on MySQL and MariaDB: adds the column unless the catalog shows
-/// it, fills the rows without a key, then moves the index unless it already has the column.
+/// it, fills the rows without a key, adds the `list_key` hash unless the catalog shows it,
+/// then moves the index unless it already has the hash.
 async fn add_thread_owner_keys_mysql(connection: &AnyConnection) -> laravel::Result<()> {
     let has_column = connection
         .transaction(async |tx| has_owner_keys(tx).await)
@@ -309,11 +314,21 @@ async fn add_thread_owner_keys_mysql(connection: &AnyConnection) -> laravel::Res
         connection.query(MYSQL_ADD_OWNER_KEY).statement().await?;
     }
     connection.query(MYSQL_FILL_OWNER_KEY).statement().await?;
+    let has_list_key = connection
+        .query(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() \
+             AND table_name = 'krusta_threads' AND column_name = 'list_key'",
+        )
+        .select_one()
+        .await?;
+    if has_list_key.is_none() {
+        connection.query(MYSQL_ADD_LIST_KEY).statement().await?;
+    }
     let indexed = connection
         .query(
             "SELECT 1 FROM information_schema.statistics WHERE table_schema = DATABASE() \
              AND table_name = 'krusta_threads' AND index_name = 'krusta_threads_resource_idx' \
-             AND column_name = 'owner_key'",
+             AND column_name = 'list_key'",
         )
         .select_one()
         .await?;
