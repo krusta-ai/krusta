@@ -12,6 +12,7 @@ keywords = ["ai", "agents", "evals", "llm", "testing"]
 categories = ["development-tools::testing", "asynchronous"]
 
 [dependencies]
+futures-util.workspace = true
 krusta-core.workspace = true
 regex.workspace = true
 schemars.workspace = true
