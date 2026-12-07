@@ -252,14 +252,15 @@ Delete and purge differ on purpose:
      call.
   6. `DatasetStore::purge_item` removes the revisions and returns the source trace ids
      (`ItemSource::Trace`) they held, deduplicated.
-  7. `ExperimentStore::drop_purge_tombstones` removes the tombstones.
+  7. `ExperimentStore::drop_purge_tombstones` removes the tombstones. A failure here is
+     logged and does not fail the call, which still answers 200 with both lists: a
+     leftover tombstone holds only trace ids, and the next purge of the item drops it.
 
   The response lists both sets of trace ids (each capped at 10 000, with `truncated`),
   so an operator can delete those traces too; they otherwise follow trace retention
-  (RFC 0013). Until step 7 succeeds, a call again re-runs every step and still finds
-  the revisions (until step 6) and the tombstones (until step 7), so a purge that stopped
-  half-way loses no trace id; a route test makes step 6 fail after step 5 and checks the
-  HTTP body of the retry. A call after a finished purge finds nothing and returns empty
+  (RFC 0013). Until step 6 succeeds, a call again re-runs every step and still finds
+  the revisions and the tombstones, so a purge that stopped half-way loses no trace id;
+  route tests make step 6 fail after step 5, and step 7 fail, and check the HTTP bodies. A call after a finished purge finds nothing and returns empty
   lists. Traces whose
   `TraceSummary.run_ids` is incomplete (RFC 0013 keeps at most 64) are not involved:
   purge reads results, not traces.
@@ -414,7 +415,8 @@ How a mock failure ends the run: the tool loop fails the run with a new error co
 `ErrorCode::MockFailed` (additive, wire name `mock_failed`, HTTP 422, not retryable), and the `MockSet` keeps which rule
 failed. The runner reads `MockSet::failure()` to set the item's `ItemFailureKind`
 (`MockMismatch`, `MockExhausted` or `ToolNotMocked`); the stored `Run.error` carries the
-code and a message naming the tool.
+code and a message naming the tool. The same PR adds `Error::mock_failed` and puts
+`MockFailed` on krusta-server's list of codes whose message reaches clients.
 
 Only runners that run the standard tool loop can serve mocks:
 
@@ -1242,9 +1244,12 @@ Rules:
    is not registered is still shown, by name.
 6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a trace filter
    of RFC 0013, a required `limit` of jobs, 1 to 10 000, and an optional `cursor`)
-   enqueues the same jobs for the matching traces' runs, newest trace first, stops at
-   `limit` jobs or after 10 seconds, and returns the count enqueued, the skip counts and
-   a `next_cursor` to continue. A scorer attached as an
+   enqueues the same jobs for the matching traces' runs, newest trace first, stops after
+   the trace that reaches `limit` jobs (a trace's jobs are always enqueued together, so
+   `limit` may be passed by at most 63) or after 10 seconds, and answers a
+   `BackfillResponse { enqueued, skipped_experiment, skipped_no_root_span,
+   skipped_context_filter, partial_traces, next_cursor }` (`krusta_core::online`), where
+   `next_cursor` is RFC 0013's trace cursor of the last trace finished. A scorer attached as an
    `OnlineScorer` to no agent is `invalid_input`. Each job is built from a run of the
    trace (`TraceSummary.run_ids` of RFC 0013) whose agent has this scorer as an
    `OnlineScorer`, with that agent's filter; runs with `Run.experiment` set are skipped
@@ -1447,10 +1452,12 @@ pub trait ExperimentStore: Send + Sync {
     /// 1000). What the SSE polling path reads.
     async fn item_results_since(&self, tenant: &TenantId, experiment: &ExperimentId,
         after_seq: u64, limit: u32) -> Result<Vec<ItemResult>>;
-    /// Deletes the content of `item`'s results in every experiment of `dataset`,
-    /// keeping a tombstone of their run trace ids, and returns those ids, from the
-    /// tombstone too on a repeated call (at most 10 000; `truncated` beyond).
-    /// Idempotent. Used by purge, after the scores.
+    /// Deletes `item`'s results in every experiment of `dataset` and writes a
+    /// tombstone: a separate record keyed by `(tenant_id, dataset_id, item_id)` that
+    /// holds only their run trace ids. Returns those ids, from the tombstone too on a
+    /// repeated call (at most 10 000; `truncated` beyond). Idempotent. Tombstones are
+    /// not results: no read (`list_item_results`, `item_results_since`,
+    /// `compare_experiments`) returns them, and `delete_experiment` leaves them.
     async fn purge_item_results(&self, tenant: &TenantId, dataset: &DatasetId,
         item: &DatasetItemId) -> Result<PurgedResults>;
     /// Removes the tombstones `purge_item_results` left for `item`. Idempotent.
@@ -1535,7 +1542,9 @@ SQL backends keep item revisions in one table keyed by `(tenant_id, dataset_id,
 item_id, version)`; reading version *N* selects, per item, the highest version at most
 *N*, and drops deletions. Scores are keyed by `(tenant_id, id)` with indexes on
 `(tenant_id, trace_id)`, `(tenant_id, experiment_id)` and `(tenant_id, scorer,
-created_at)`, plus `(created_at)` alone for `prune_scores`, which spans tenants. Every table starts its keys with `tenant_id` (RFC 0011). The tables live in
+created_at)`, plus `(created_at)` alone for `prune_scores`, which spans tenants. Every primary key and
+index starts with `tenant_id` (RFC 0011), except that `(created_at)` retention index, like
+RFC 0013's `(start_ns)`. The tables live in
 the same database as the trace store of RFC 0013, so a trace and its scores are one
 connection away; the traits stay separate so that a ClickHouse trace store (#60) can sit
 next to a Postgres score store.
@@ -1697,6 +1706,7 @@ for traces and RFC 0013 for anything that looks across traces:
 | 0014 | Input and output attributes on agent and tool spans, needed by "add to dataset" and mocks from a trace | Before those two PRs |
 | 0012 (Proposed) | `RunInput::tool_mocks`, `AgentRunner::supports_tool_mocks`, `ErrorCode::MockFailed`; the tool pipeline serves mocks after validation and before the policy chain; `RunInput::experiment` and the additive `Run.experiment`; recovery never restarts an experiment run, and such a run fails instead of waiting | In the tool mocks and experiment PRs |
 | 0012 (Proposed) | The additive `Run.trace_id` and `Run.root_span_id` | Together, in the scores PR (step 5) |
+| 0011 (Proposed) | Its rule that every index starts with `tenant_id` gets an exception for retention indexes that span tenants (RFC 0013's `(start_ns)`, this RFC's `(created_at)`) | In the scores PR |
 | 0011 (Proposed) | Three more stores bound by `Scoped`; `Target` variants for datasets, experiments, scores and queues; `PrincipalKey` becomes a wire type | In the stores and routes PRs |
 
 Order, one concern per PR:
