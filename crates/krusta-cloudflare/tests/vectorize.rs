@@ -41,7 +41,10 @@ fn store() -> Option<VectorizeStore> {
 #[tokio::test]
 async fn vectorize_store_conforms() {
     let Some(store) = store() else { return };
-    vector::run_all(|| store.clone()).await;
+    // Vectorize queries can lag a write that `info` already reports as processed:
+    // re-read for up to 5 minutes.
+    let reads = vector::Eventually::retry(60, || tokio::time::sleep(Duration::from_secs(5)));
+    vector::run_all_eventually(|| store.clone(), &reads).await;
 }
 
 /// `run_all` covers `Eq`, `In` and `And`; Vectorize cannot express `Or` or `Not`.

@@ -2,24 +2,108 @@
 //!
 //! Index names are unique per check (`kt-<check>-<time>-<n>`: lowercase, digits and dashes,
 //! under 32 characters) so a suite can run against a shared remote service.
+//!
+//! A write may take time to show in `query` on some backends (see the `VectorStore`
+//! contract). [`run_all_eventually`] re-reads after writes until the expected result shows
+//! or its [`Eventually`] runs out of attempts; [`run_all`] reads once.
 
+use std::fmt;
+use std::future::Future;
+
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use krusta_core::ErrorCode;
-use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
+use krusta_core::connector::{
+    DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+};
 use krusta_core::id::TenantId;
 use serde_json::{Map, Value, json};
 
-/// Runs every check against stores from `make` (fresh or shared).
+/// How the checks read back a write: once, or again after a pause until the expected
+/// result shows. A read that is still wrong after the last attempt fails the check.
+///
+/// ```
+/// use std::time::Duration;
+/// use krusta_testkit::vector::Eventually;
+///
+/// // Up to 60 reads, 5 seconds apart (the pause comes from the caller's runtime).
+/// let reads = Eventually::retry(60, || async { std::thread::sleep(Duration::ZERO) });
+/// assert_eq!(reads.attempts(), 60);
+/// assert_eq!(Eventually::immediate().attempts(), 1);
+/// ```
+pub struct Eventually {
+    attempts: u32,
+    pause: Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+}
+
+impl Eventually {
+    /// One read, for backends where a finished write is visible at once.
+    pub fn immediate() -> Self {
+        Self::retry(1, || async {})
+    }
+
+    /// Up to `attempts` reads (at least one), awaiting `pause` between two of them.
+    pub fn retry<P, Fut>(attempts: u32, pause: P) -> Self
+    where
+        P: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            attempts: attempts.max(1),
+            pause: Box::new(move || pause().boxed()),
+        }
+    }
+
+    /// How many reads a check makes at most.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Calls `read` until `done` holds on its result or the attempts run out, and returns
+    /// the last result.
+    async fn read<T, Fut>(&self, mut read: impl FnMut() -> Fut, done: impl Fn(&T) -> bool) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let mut attempt = 1;
+        loop {
+            let value = read().await;
+            if done(&value) || attempt >= self.attempts {
+                return value;
+            }
+            attempt += 1;
+            (self.pause)().await;
+        }
+    }
+}
+
+impl fmt::Debug for Eventually {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Eventually")
+            .field("attempts", &self.attempts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs every check against stores from `make` (fresh or shared), reading each write
+/// back once.
 pub async fn run_all<V: VectorStore, F: Fn() -> V>(make: F) {
+    run_all_eventually(make, &Eventually::immediate()).await;
+}
+
+/// Runs every check against stores from `make`, re-reading writes as `reads` says, for
+/// backends whose queries may lag their writes.
+pub async fn run_all_eventually<V: VectorStore, F: Fn() -> V>(make: F, reads: &Eventually) {
     create_index_is_idempotent(make()).await;
     unknown_index_is_not_found(make()).await;
     wrong_dimensions_are_rejected(make()).await;
-    query_orders_by_similarity(make()).await;
-    upsert_replaces_by_id(make()).await;
-    filters_select_by_metadata(make()).await;
-    delete_ignores_missing_ids(make()).await;
-    every_metric_ranks_the_same_vector_first(make()).await;
-    same_index_in_two_tenants_never_crosses(make()).await;
-    single_tenant_stores_fail_closed(make()).await;
+    query_orders_by_similarity(make(), reads).await;
+    upsert_replaces_by_id(make(), reads).await;
+    filters_select_by_metadata(make(), reads).await;
+    delete_ignores_missing_ids(make(), reads).await;
+    every_metric_ranks_the_same_vector_first(make(), reads).await;
+    same_index_in_two_tenants_never_crosses(make(), reads).await;
+    single_tenant_stores_fail_closed(make(), reads).await;
 }
 
 /// Dimensions of every index the suite creates: the smallest count every backend accepts
@@ -67,13 +151,32 @@ fn query(vector: [f32; 3], top_k: u32, filter: Option<Filter>) -> VectorQuery {
 }
 
 async fn ids(store: &impl VectorStore, index: &str, q: &VectorQuery) -> Vec<String> {
-    store
-        .query(&local(), index, q)
-        .await
-        .expect("query")
-        .into_iter()
-        .map(|m| m.id)
-        .collect()
+    ids_of(&query_in(store, &local(), index, q).await)
+}
+
+fn ids_of(matches: &[VectorMatch]) -> Vec<String> {
+    matches.iter().map(|m| m.id.clone()).collect()
+}
+
+async fn query_in(
+    store: &impl VectorStore,
+    tenant: &TenantId,
+    index: &str,
+    q: &VectorQuery,
+) -> Vec<VectorMatch> {
+    store.query(tenant, index, q).await.expect("query")
+}
+
+/// Queries `index` in `tenant` until `done` holds on the matches or `reads` runs out.
+async fn settled(
+    reads: &Eventually,
+    store: &impl VectorStore,
+    tenant: &TenantId,
+    index: &str,
+    q: &VectorQuery,
+    done: impl Fn(&Vec<VectorMatch>) -> bool,
+) -> Vec<VectorMatch> {
+    reads.read(|| query_in(store, tenant, index, q), done).await
 }
 
 /// Same settings twice succeed; other settings are a `conflict`.
@@ -162,7 +265,7 @@ pub async fn wrong_dimensions_are_rejected(store: impl VectorStore) {
 }
 
 /// Matches come best first, limited to `top_k`, with their metadata.
-pub async fn query_orders_by_similarity(store: impl VectorStore) {
+pub async fn query_orders_by_similarity(store: impl VectorStore, reads: &Eventually) {
     let index = index_name("order");
     store
         .create_index(&local(), &index, DIMENSIONS, DistanceMetric::Cosine)
@@ -180,10 +283,8 @@ pub async fn query_orders_by_similarity(store: impl VectorStore) {
         )
         .await
         .expect("upsert");
-    let matches = store
-        .query(&local(), &index, &query([1.0, 0.1, 0.0], 2, None))
-        .await
-        .expect("query");
+    let q = query([1.0, 0.1, 0.0], 2, None);
+    let matches = settled(reads, &store, &local(), &index, &q, |m| m.len() == 2).await;
     let got: Vec<_> = matches.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(got, ["x", "xy"], "best first, top_k respected");
     assert!(matches[0].score >= matches[1].score, "scores descending");
@@ -191,7 +292,7 @@ pub async fn query_orders_by_similarity(store: impl VectorStore) {
 }
 
 /// Upserting an existing id replaces its vector and metadata.
-pub async fn upsert_replaces_by_id(store: impl VectorStore) {
+pub async fn upsert_replaces_by_id(store: impl VectorStore, reads: &Eventually) {
     let index = index_name("replace");
     store
         .create_index(&local(), &index, DIMENSIONS, DistanceMetric::Cosine)
@@ -213,10 +314,11 @@ pub async fn upsert_replaces_by_id(store: impl VectorStore) {
         )
         .await
         .expect("upsert");
-    let matches = store
-        .query(&local(), &index, &query([0.0, 1.0, 0.0], 10, None))
-        .await
-        .expect("query");
+    let q = query([0.0, 1.0, 0.0], 10, None);
+    let matches = settled(reads, &store, &local(), &index, &q, |m| {
+        m.len() == 1 && m[0].metadata.get("v") == Some(&json!(2))
+    })
+    .await;
     assert_eq!(matches.len(), 1, "upsert duplicated a record");
     assert_eq!(matches[0].metadata.get("v"), Some(&json!(2)));
     assert!(
@@ -227,7 +329,7 @@ pub async fn upsert_replaces_by_id(store: impl VectorStore) {
 
 /// Every portable [`Filter`] operator. `Or` and `Not` may fail with `unsupported` instead
 /// (RFC 0003: a backend that cannot follow a rule says so rather than differ).
-pub async fn filters_select_by_metadata(store: impl VectorStore) {
+pub async fn filters_select_by_metadata(store: impl VectorStore, reads: &Eventually) {
     let index = index_name("filter");
     store
         .create_index(&local(), &index, DIMENSIONS, DistanceMetric::Cosine)
@@ -282,32 +384,46 @@ pub async fn filters_select_by_metadata(store: impl VectorStore) {
         ),
     ];
     for (filter, expected) in required {
-        let got = ids(
-            &store,
-            &index,
-            &query([1.0, 0.0, 0.0], 10, Some(filter.clone())),
-        )
+        let q = query([1.0, 0.0, 0.0], 10, Some(filter.clone()));
+        let matches = settled(reads, &store, &local(), &index, &q, |m| {
+            ids_of(m) == expected
+        })
         .await;
-        assert_eq!(got, expected, "filter {filter:?}");
+        assert_eq!(ids_of(&matches), expected, "filter {filter:?}");
     }
     for (filter, expected) in optional {
-        let q = query([1.0, 0.0, 0.0], 10, Some(filter.clone()));
-        match store.query(&local(), &index, &q).await {
-            Ok(matches) => {
-                let got: Vec<_> = matches.into_iter().map(|m| m.id).collect();
-                assert_eq!(got, expected, "filter {filter:?}");
-            }
-            Err(err) => assert_eq!(
-                err.code(),
-                ErrorCode::Unsupported,
-                "filter {filter:?} failed with {err}"
-            ),
-        }
+        check_optional_filter(&store, &index, reads, filter, &expected).await;
+    }
+}
+
+/// `filter` returns `expected` (re-read as `reads` says) or fails with `unsupported`.
+async fn check_optional_filter(
+    store: &impl VectorStore,
+    index: &str,
+    reads: &Eventually,
+    filter: Filter,
+    expected: &[&str],
+) {
+    let tenant = local();
+    let q = query([1.0, 0.0, 0.0], 10, Some(filter.clone()));
+    let answer = reads
+        .read(
+            || store.query(&tenant, index, &q),
+            |result| !matches!(result, Ok(m) if ids_of(m) != expected),
+        )
+        .await;
+    match answer {
+        Ok(matches) => assert_eq!(ids_of(&matches), expected, "filter {filter:?}"),
+        Err(err) => assert_eq!(
+            err.code(),
+            ErrorCode::Unsupported,
+            "filter {filter:?} failed with {err}"
+        ),
     }
 }
 
 /// `delete` removes records and ignores ids that do not exist.
-pub async fn delete_ignores_missing_ids(store: impl VectorStore) {
+pub async fn delete_ignores_missing_ids(store: impl VectorStore, reads: &Eventually) {
     let index = index_name("delete");
     store
         .create_index(&local(), &index, DIMENSIONS, DistanceMetric::Cosine)
@@ -324,19 +440,19 @@ pub async fn delete_ignores_missing_ids(store: impl VectorStore) {
         )
         .await
         .expect("upsert");
+    let q = query([1.0, 0.0, 0.0], 10, None);
+    settled(reads, &store, &local(), &index, &q, |m| m.len() == 2).await;
     store
         .delete(&local(), &index, &["a".into(), "missing".into()])
         .await
         .expect("delete");
-    assert_eq!(
-        ids(&store, &index, &query([1.0, 0.0, 0.0], 10, None)).await,
-        ["b"]
-    );
+    let matches = settled(reads, &store, &local(), &index, &q, |m| ids_of(m) == ["b"]).await;
+    assert_eq!(ids_of(&matches), ["b"]);
 }
 
 /// Higher score is more similar for every metric, and the score is the metric's own
 /// value: the cosine similarity, the negated Euclidean distance or the dot product.
-pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
+pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore, reads: &Eventually) {
     // Scores of `near` ([2, 2, 0]) and `far` ([-2, 0, 1]) for the query [2, 2, 0].
     for (metric, expected) in [
         (DistanceMetric::Cosine, [1.0, -4.0 / 40.0_f32.sqrt()]),
@@ -359,10 +475,8 @@ pub async fn every_metric_ranks_the_same_vector_first(store: impl VectorStore) {
             )
             .await
             .expect("upsert");
-        let matches = store
-            .query(&local(), &index, &query([2.0, 2.0, 0.0], 2, None))
-            .await
-            .expect("query");
+        let q = query([2.0, 2.0, 0.0], 2, None);
+        let matches = settled(reads, &store, &local(), &index, &q, |m| m.len() == 2).await;
         let got: Vec<&str> = matches.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(got, ["near", "far"], "{metric:?}");
         for (found, want) in matches.iter().zip(expected) {
@@ -395,7 +509,7 @@ fn unsupported<T: std::fmt::Debug>(result: &krusta_core::Result<T>) -> bool {
 /// One index name in `default` and in `acme` names two indexes (RFC 0011), even with
 /// other settings: each tenant queries only its own records, and deleting in one keeps
 /// the other's. Skipped (passes) when the store answers `unsupported` for `acme`.
-pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore) {
+pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore, reads: &Eventually) {
     let index = index_name("tenants");
     let created = store
         .create_index(&acme(), &index, DIMENSIONS, DistanceMetric::Cosine)
@@ -418,11 +532,9 @@ pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore) {
         .await
         .expect("upsert (default, same id)");
 
+    let q = query([1.0, 0.0, 0.0], 10, None);
     for (tenant, name) in [(acme(), "acme"), (local(), "default")] {
-        let matches = store
-            .query(&tenant, &index, &query([1.0, 0.0, 0.0], 10, None))
-            .await
-            .expect("query");
+        let matches = settled(reads, &store, &tenant, &index, &q, |m| !m.is_empty()).await;
         let tags: Vec<_> = matches
             .iter()
             .map(|m| m.metadata["tenant"].clone())
@@ -434,10 +546,8 @@ pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore) {
         .delete(&local(), &index, &["a".to_owned()])
         .await
         .expect("delete (default)");
-    let theirs = store
-        .query(&acme(), &index, &query([1.0, 0.0, 0.0], 10, None))
-        .await
-        .expect("query (acme)");
+    settled(reads, &store, &local(), &index, &q, Vec::is_empty).await;
+    let theirs = query_in(&store, &acme(), &index, &q).await;
     assert_eq!(
         theirs.len(),
         1,
@@ -448,7 +558,7 @@ pub async fn same_index_in_two_tenants_never_crosses(store: impl VectorStore) {
 /// A store that keeps the `default` tenant only answers every write in `acme` with
 /// `unsupported`, finds no index of `default` there (`not_found`), and leaves `default`
 /// unchanged. Skipped (passes) for a store that keeps every tenant.
-pub async fn single_tenant_stores_fail_closed(store: impl VectorStore) {
+pub async fn single_tenant_stores_fail_closed(store: impl VectorStore, reads: &Eventually) {
     let index = index_name("one-tenant");
     let created = store
         .create_index(&acme(), &index, DIMENSIONS, DistanceMetric::Cosine)
@@ -465,6 +575,8 @@ pub async fn single_tenant_stores_fail_closed(store: impl VectorStore) {
         .upsert(&local(), &index, std::slice::from_ref(&kept))
         .await
         .expect("upsert (default)");
+    let q = query([1.0, 0.0, 0.0], 10, None);
+    settled(reads, &store, &local(), &index, &q, |m| m.len() == 1).await;
 
     let err = store
         .query(&acme(), &index, &query([1.0, 0.0, 0.0], 10, None))
@@ -476,10 +588,7 @@ pub async fn single_tenant_stores_fail_closed(store: impl VectorStore) {
     let deleted = store.delete(&acme(), &index, &["a".to_owned()]).await;
     assert!(unsupported(&deleted), "delete in acme: {deleted:?}");
 
-    let matches = store
-        .query(&local(), &index, &query([1.0, 0.0, 0.0], 10, None))
-        .await
-        .expect("query (default)");
+    let matches = query_in(&store, &local(), &index, &q).await;
     assert_eq!(
         matches.len(),
         1,
@@ -502,11 +611,24 @@ mod tests {
         DeleteIgnoresUnknownIndex,
         /// Scores are squared (keeping the sign), which keeps their order.
         SquaredScores,
+        /// The two queries after each write see no matches yet (an eventually consistent
+        /// backend).
+        LaggingReads,
     }
 
     struct Broken {
         inner: MemoryVectorStore,
         flaw: Flaw,
+        /// Queries left that still miss the last write ([`Flaw::LaggingReads`]).
+        stale: std::sync::atomic::AtomicU32,
+    }
+
+    impl Broken {
+        fn wrote(&self) {
+            if matches!(self.flaw, Flaw::LaggingReads) {
+                self.stale.store(2, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     #[async_trait]
@@ -529,7 +651,9 @@ mod tests {
             index: &str,
             records: &[VectorRecord],
         ) -> Result<()> {
-            self.inner.upsert(tenant, index, records).await
+            self.inner.upsert(tenant, index, records).await?;
+            self.wrote();
+            Ok(())
         }
 
         async fn query(
@@ -539,6 +663,17 @@ mod tests {
             query: &VectorQuery,
         ) -> Result<Vec<VectorMatch>> {
             let mut matches = self.inner.query(tenant, index, query).await?;
+            let stale = self
+                .stale
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
+            if stale {
+                matches.clear();
+            }
             if matches!(self.flaw, Flaw::SquaredScores) {
                 for found in &mut matches {
                     found.score *= found.score.abs();
@@ -564,13 +699,18 @@ mod tests {
         Broken {
             inner: MemoryVectorStore::new(),
             flaw,
+            stale: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
     #[tokio::test]
     async fn the_memory_store_passes_the_new_checks() {
         unknown_index_is_not_found(MemoryVectorStore::new()).await;
-        every_metric_ranks_the_same_vector_first(MemoryVectorStore::new()).await;
+        every_metric_ranks_the_same_vector_first(
+            MemoryVectorStore::new(),
+            &Eventually::immediate(),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -582,6 +722,23 @@ mod tests {
     #[tokio::test]
     #[should_panic(expected = "score of `far`")]
     async fn scores_must_be_the_metric_value() {
-        every_metric_ranks_the_same_vector_first(broken(Flaw::SquaredScores)).await;
+        every_metric_ranks_the_same_vector_first(
+            broken(Flaw::SquaredScores),
+            &Eventually::immediate(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lagging_reads_pass_when_read_again() {
+        let reads = Eventually::retry(3, || async {});
+        query_orders_by_similarity(broken(Flaw::LaggingReads), &reads).await;
+        every_metric_ranks_the_same_vector_first(broken(Flaw::LaggingReads), &reads).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "best first, top_k respected")]
+    async fn lagging_reads_fail_when_read_once() {
+        query_orders_by_similarity(broken(Flaw::LaggingReads), &Eventually::immediate()).await;
     }
 }
