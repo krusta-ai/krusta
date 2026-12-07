@@ -247,7 +247,7 @@ const MYSQL_FILL_OWNER_KEY: &str = "UPDATE krusta_threads SET owner_key =
         END
     WHERE owner_key IS NULL";
 
-/// MySQL and MariaDB: the `list_threads` index with the owner key. InnoDB keys hold at most
+/// MySQL and MariaDB: the `list_threads` index with the owner key. `InnoDB` keys hold at most
 /// 3072 bytes, and the id columns are `VARCHAR(255)` in `utf8mb4` (1020 bytes each), so they
 /// are indexed on their first 128 characters: every valid id ([`TenantId`], `ResourceId`,
 /// `ThreadId`) has at most 128 ASCII characters, so the prefix is the whole value.

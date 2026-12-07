@@ -1440,9 +1440,11 @@ async fn threads_are_listed_per_owner_in_full_pages_and_record_resources() {
         assert!(full, "a page before the last is short: {seen:?}");
         uri = format!("/v1/threads?resource_id=r1&limit=2&cursor={cursor}");
     }
+    // Threads created in the same millisecond sort by id, so only the set is fixed.
+    seen.sort_by_key(ToString::to_string);
     assert_eq!(
         seen,
-        [json!("t_mine_2"), json!("t_mine_1"), json!("t_mine_0")]
+        [json!("t_mine_0"), json!("t_mine_1"), json!("t_mine_2")]
     );
 
     let user = |id: &str| Principal::User {
@@ -1495,13 +1497,13 @@ impl krusta_core::connector::ThreadStore for RacingStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        r: &krusta_core::connector::ThreadFilter,
+        filter: &krusta_core::connector::ThreadFilter,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
         if self.fail_list {
             return Err(Error::backend("database unavailable"));
         }
-        self.inner.list_threads(tenant, r, p).await
+        self.inner.list_threads(tenant, filter, p).await
     }
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
         self.inner.delete_thread(tenant, id).await
@@ -1869,10 +1871,10 @@ impl krusta_core::connector::ThreadStore for SlowStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        r: &krusta_core::connector::ThreadFilter,
+        filter: &krusta_core::connector::ThreadFilter,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
-        self.0.list_threads(tenant, r, p).await
+        self.0.list_threads(tenant, filter, p).await
     }
     async fn delete_thread(&self, tenant: &TenantId, id: &krusta_core::id::ThreadId) -> Result<()> {
         self.0.delete_thread(tenant, id).await
@@ -2030,10 +2032,10 @@ impl krusta_core::connector::ThreadStore for JsonRunStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        r: &krusta_core::connector::ThreadFilter,
+        filter: &krusta_core::connector::ThreadFilter,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
-        self.threads.list_threads(tenant, r, p).await
+        self.threads.list_threads(tenant, filter, p).await
     }
     async fn delete_thread(&self, tenant: &TenantId, id: &krusta_core::id::ThreadId) -> Result<()> {
         self.threads.delete_thread(tenant, id).await

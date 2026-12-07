@@ -529,8 +529,9 @@ impl D1Store {
     /// releases (which recorded no version) are keyed by tenant (RFC 0011). Their rows go
     /// to the tenant recorded in their owner (or a queued run's context), or `default`, and
     /// earlier owners and contexts are rewritten in the current shape; messages and
-    /// checkpoints follow their thread and run. Version 3 then gives each thread its owner
-    /// key ([`OWNER_KEY_MIGRATION`]), in the same request.
+    /// checkpoints follow their thread and run. Version 3 then gives each thread the key of
+    /// its stored owner (RFC 0011), so threads are listed per owner and resource in the
+    /// query, in the same request.
     ///
     /// # All or nothing
     ///

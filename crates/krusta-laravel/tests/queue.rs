@@ -13,7 +13,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::CreateRunRequest;
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Store, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::id::{AgentId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -258,10 +258,10 @@ impl ThreadStore for Recording {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &krusta_core::connector::ThreadFilter,
+        filter: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.inner.list_threads(tenant, resource, page).await
+        self.inner.list_threads(tenant, filter, page).await
     }
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
         self.inner.delete_thread(tenant, id).await

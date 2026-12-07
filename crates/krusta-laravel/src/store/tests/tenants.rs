@@ -665,7 +665,7 @@ async fn the_owner_key_migration_lists_threads_per_owner() {
         ];
         for (id, created_at, owner) in rows {
             let owner = owner.map_or(Value::Json(None), |owner| {
-                Value::json(&serde_json::from_str::<serde_json::Value>(owner).unwrap())
+                Value::json(serde_json::from_str::<serde_json::Value>(owner).unwrap())
             });
             db::query!(
                 conn,
