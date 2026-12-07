@@ -295,13 +295,18 @@ async fn rewrite_replaces_the_span<S: TraceStore>(store: S) {
     assert!(matches!(summary.status, SpanStatus::Error { .. }));
 }
 
-/// A span repeated in one batch is stored once, as its last copy; the same span id in
-/// another trace is another span. The batch is large enough for backends that write in
-/// chunks to split it.
+/// A span repeated in one batch is stored once, as its last copy, whether the repeat is
+/// next to the first copy or far from it; the same span id in another trace is another
+/// span, and each trace is summarized from its own spans.
 async fn batch_repeats_keep_the_last_copy<S: TraceStore>(store: S) {
     let tenant = tenant("ts-repeats");
     let mut spans = vec![span(1, 1, None, SpanKind::Agent, 0, 1_000)];
     spans.extend((2..=601).map(|id| span(1, id, Some(1), SpanKind::Custom, id, 1)));
+    // A repeat next to its first copy (inside one chunk of a chunked write) and one at the
+    // end of the batch.
+    let mut near = span(1, 3, Some(1), SpanKind::Custom, 3, 1);
+    near.name = "near".into();
+    spans.insert(3, near);
     let mut last = span(1, 2, Some(1), SpanKind::Custom, 2, 1);
     last.name = "last".into();
     spans.push(span(2, 2, None, SpanKind::Agent, 0, 10));
@@ -320,6 +325,7 @@ async fn batch_repeats_keep_the_last_copy<S: TraceStore>(store: S) {
         .collect();
     assert_eq!(repeated.len(), 1);
     assert_eq!(repeated[0].name, "last");
+    assert!(one.spans.iter().any(|s| s.name == "near"));
     let two = store
         .get_trace(&tenant, &trace_id(2))
         .await
@@ -327,6 +333,17 @@ async fn batch_repeats_keep_the_last_copy<S: TraceStore>(store: S) {
         .expect("trace 2");
     assert_eq!(two.spans.len(), 1);
     assert_eq!(two.spans[0].kind, SpanKind::Agent);
+    // Each trace of the batch is summarized from its own spans.
+    let mut counts: Vec<_> = store
+        .query_traces(&tenant, &TraceFilter::default(), &page(10))
+        .await
+        .expect("query")
+        .items
+        .into_iter()
+        .map(|s| (s.trace_id, s.span_count))
+        .collect();
+    counts.sort();
+    assert_eq!(counts, [(trace_id(1), 601), (trace_id(2), 1)]);
 }
 
 /// A full trace still takes rewrites of its spans (and stays complete), but drops new

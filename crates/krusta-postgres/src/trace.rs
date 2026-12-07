@@ -630,7 +630,8 @@ async fn refresh_summaries(
             let Json(span): Json<SpanRecord> = get(row, 1)?;
             spans.push(span);
         }
-        if usize::try_from(READ_CHUNK).is_ok_and(|chunk| rows.len() < chunk) {
+        // A short chunk is the last one (`usize::MAX` if the conversion ever failed).
+        if rows.len() < usize::try_from(READ_CHUNK).unwrap_or(usize::MAX) {
             break;
         }
     }
@@ -722,6 +723,12 @@ impl TraceStore for PostgresStore {
             .collect();
         let mut client = self.pool().get().await.map_err(pool_error)?;
         let tx = client.transaction().await.map_err(db_error)?;
+        // The cached statements of a write take arrays whose length the generic plan
+        // cannot see; with stale statistics it picks nested loops over the whole tenant.
+        // A custom plan per execution sees the array and hashes it.
+        tx.batch_execute("SET LOCAL plan_cache_mode = force_custom_plan")
+            .await
+            .map_err(db_error)?;
         lock_traces(&tx, tenant, &traces).await?;
         let truncated = upsert_spans(&tx, tenant, &traces, &spans).await?;
         refresh_summaries(&tx, tenant, &traces, &truncated).await?;
