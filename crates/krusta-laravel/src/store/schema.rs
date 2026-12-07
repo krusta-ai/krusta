@@ -232,7 +232,7 @@ const SQLITE_CHECKPOINT_JOURNAL: [&str; 2] = [
 
 /// Checkpoint journal fields on MySQL and MariaDB: each column with the statement that adds
 /// it.
-const MYSQL_CHECKPOINT_JOURNAL: [(&str, &str); 2] = [
+pub(super) const MYSQL_CHECKPOINT_JOURNAL: [(&str, &str); 2] = [
     (
         "journal_seq",
         "ALTER TABLE krusta_checkpoints ADD COLUMN journal_seq BIGINT NULL \

@@ -494,6 +494,12 @@ async fn a_mysql_migration_that_stopped_half_way_runs_again() {
                     conn.query(*sql).statement().await.unwrap();
                 }
                 schema::add_tenants(conn).await.unwrap();
+                // The checkpoint journal migration also stops after its first column.
+                conn.query(schema::MYSQL_CHECKPOINT_JOURNAL[0].1)
+                    .statement()
+                    .await
+                    .unwrap();
+                schema::add_checkpoint_journal_fields(conn).await.unwrap();
                 check_moved_threads(&db).await;
                 check_moved_messages(&db).await;
                 check_moved_runs(&db).await;
