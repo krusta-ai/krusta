@@ -1,0 +1,5 @@
+# Build context of the Dockerfile: sources only, never build output.
+target/
+**/node_modules/
+crates/krusta-studio/assets/
+.git/
