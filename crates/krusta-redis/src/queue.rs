@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Job, Lease, NewJob, Queue};
+use krusta_core::connector::{Job, Lease, NewJob, Queue, decode_stored};
 use krusta_core::id::JobId;
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
@@ -13,7 +13,7 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ORDER_DIGITS, corrupt, decode, encode};
+use crate::{ORDER_DIGITS, decode, encode};
 
 /// Default key prefix of [`RedisQueue`].
 const DEFAULT_PREFIX: &str = "krusta:";
@@ -230,7 +230,7 @@ impl Queue for RedisQueue {
         let stored: StoredJob = decode(&stored)?;
         Ok(Some(Lease {
             job: Job {
-                id: JobId::try_from(id).map_err(corrupt)?,
+                id: decode_stored::<JobId>(id, "job id", "Redis")?,
                 queue: queue.to_owned(),
                 payload: stored.payload,
                 attempts,

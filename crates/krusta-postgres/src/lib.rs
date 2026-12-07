@@ -492,19 +492,6 @@ fn get<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T> {
     row.try_get(idx).map_err(Error::backend)
 }
 
-/// Re-validates an id read back from column `idx`. An id that the newtype rejects is
-/// corrupt stored data, so the error is [`ErrorCode::Backend`], not
-/// [`ErrorCode::InvalidInput`].
-fn stored_id<T: TryFrom<String, Error = Error>>(row: &Row, idx: usize, what: &str) -> Result<T> {
-    T::try_from(get::<String>(row, idx)?).map_err(|err| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("corrupt {what} in Postgres: {}", err.message()),
-        )
-        .with_source(err)
-    })
-}
-
 /// Converts an unsigned count or position to the `BIGINT` Postgres stores.
 fn to_i64(value: u64, what: &str) -> Result<i64> {
     i64::try_from(value).map_err(|err| {

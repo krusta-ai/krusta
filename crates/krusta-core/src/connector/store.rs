@@ -110,6 +110,38 @@ pub fn ensure_same_tenant(tenant: &TenantId, record: &TenantId) -> Result<()> {
     ))
 }
 
+/// Re-validates a value read back from storage (an id, for example) through its newtype.
+/// A value the newtype rejects is corrupt or incompatible stored data, not the caller's
+/// input, so the newtype's `invalid_input` becomes [`ErrorCode::Backend`] (named after
+/// `what` and `backend`), with the original error as its source.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::connector::decode_stored;
+/// use krusta_core::id::ThreadId;
+///
+/// let id: ThreadId = decode_stored("thr_1".to_owned(), "thread id", "SQLite")?;
+/// assert_eq!(id.as_str(), "thr_1");
+///
+/// let err = decode_stored::<ThreadId>("not an id".to_owned(), "thread id", "SQLite").unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::Backend);
+/// assert!(err.message().starts_with("corrupt thread id in SQLite: "));
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn decode_stored<T: TryFrom<String, Error = Error>>(
+    value: String,
+    what: &str,
+    backend: &str,
+) -> Result<T> {
+    T::try_from(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in {backend}: {}", err.message()),
+        )
+        .with_source(err)
+    })
+}
+
 /// Where a subthread hangs in its tree (RFC 0011): a subagent's conversation, a workflow
 /// step, a fork. A subthread has its root's tenant and project.
 ///
@@ -585,6 +617,30 @@ mod tenancy_tests {
 
         let kind: SubthreadKind = serde_json::from_value(json!("branch")).unwrap();
         assert_eq!(kind, SubthreadKind::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_value_the_newtype_rejects_is_a_backend_error_with_a_source() {
+        let err = decode_stored::<ThreadId>("a/b".to_owned(), "thread id", "Postgres").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(
+            err.message().starts_with("corrupt thread id in Postgres: "),
+            "{err}"
+        );
+        let source = std::error::Error::source(&err).expect("the newtype's error is kept");
+        let source = source.downcast_ref::<Error>().expect("a krusta error");
+        assert_eq!(source.code(), ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn a_valid_stored_value_decodes() {
+        let id: ResourceId = decode_stored("user_1".to_owned(), "resource id", "Redis").unwrap();
+        assert_eq!(id.as_str(), "user_1");
     }
 }
 
