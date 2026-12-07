@@ -94,7 +94,7 @@ characters of `A-Za-z0-9_-`) into a `krusta-core` newtype (rule 9), and `McpClie
 uses it. `McpTransport::Http::origin` is built from the parsed `Url` in `krusta-mcp`, next
 to its existing `redact_url`, so there is one normalizer (rule 34).
 
-How the agent knows a tool's source: `Tool` (RFC 0003) gains a provided method,
+How the agent knows a tool's source: `Tool` (RFC 0004) gains a provided method,
 
 ```rust
 /// Where the tool comes from, for display. The default is `None`: a local tool.
@@ -157,7 +157,7 @@ POST /v1/agents/{agent_id}/tools/{tool_name}/runs
 
 The body is a `ToolRunRequest`; the response is that of `POST /v1/agents/{agent_id}/runs`
 (a `RunResult`, or the event stream with `Accept: text/event-stream`, with the
-`Krusta-Run-Id` header). The run emits one `tool_call` event with the input, the
+`Krusta-Run-Id` header). The run emits `run_started`, one `tool_call` event with the input, the
 `tool_result` event (`output`, or the error description the model would have seen, with
 `is_error`), one `message` event (role `tool`, a `tool_result` part with the same content,
 so a JSON caller finds it in `RunResult.messages`) and the terminal run event. A tool that
@@ -272,7 +272,8 @@ pub struct RequestContext {
   any runner sees it, so every runner behaves the same.
 - The server copies the accepted map into `RequestContext::client_values` (replacing
   whatever was there); a queued run keeps it only there, and `start_stored` checks that
-  copy again.
+  copy again. Likewise `start_stored` checks `settings` again and passes them to
+  `RunInput::with_settings`.
 - The server then calls `AgentRunner::accept_context(&self, &Map<String, Value>) -> Result<()>`
   (provided; the default answers `invalid_input` for a non-empty map: "agent `x` accepts no
   context values"). This runs when the run is stored as pending (`RunManager`, rule 15) and
@@ -307,14 +308,16 @@ pub struct SettingsInfo {
 pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
 ```
 
-- `ModelSettings` gains `top_p: Option<f32>` (additive). Rig's `CompletionRequest` has no
-  `top_p`, so `krusta-model-rig` sends it through `additional_params` under each provider's
-  key (`top_p`, or `generationConfig.topP` for Gemini); a provider without it answers
-  `unsupported` (rule 22).
+- `ModelSettings` gains `top_p: Option<f32>` (additive). `krusta-model-rig` sends it through
+  rig's portable `CompletionRequest::top_p`, as it already sends `stop`; each rig wire maps
+  it, and one that cannot take it refuses with `unsupported` (rule 22).
 - Ranges differ by provider. `ModelProvider` gains a provided
-  `check_settings(&ModelSettings) -> Result<()>` (default `Ok`); each adapter checks its
-  ranges there, and `accept_settings` calls it, so a bad value is `invalid_input` before a
-  run exists. Nothing is clamped.
+  `check_settings(&ModelSettings) -> Result<()>` (default `Ok`), and `accept_settings`
+  calls it, so a bad choice is `invalid_input` before a run exists. `RigModel` checks that
+  the values are finite and in range and, through rig's model catalog, that the model
+  takes them (for example `temperature` and `top_p` together). Nothing is clamped. An
+  agent's own configured settings that a model refuses still answer `unsupported` at send
+  time, as today.
 - `AgentBuilder::allow_model(model: impl ModelProvider + 'static)` adds a model a client
   may pick, identified by its `ModelProvider::info()`; `build()` fails with
   `invalid_input` on two models with the same `ModelInfo`.
@@ -348,7 +351,9 @@ them `#[non_exhaustive]` with constructors (`AgentInfo::new(id, tools)`,
 moves the callers, and is labelled `semver:breaking`. The new structs (`RunSettings`,
 `SettingsInfo`, `ToolRunRequest`, `RunnerDetails`) are `#[non_exhaustive]` from the start,
 with `ToolRunRequest::new(input)` plus `with_context`, `with_thread`, `with_resource`,
-`RunSettings::default()` plus setters, and `RunInput::with_settings`. RFC 0002 (Proposed)
+`RunSettings::default()` plus setters, `SettingsInfo::new(models, sampling)`,
+`RunInput::with_settings` and `Run::for_tool(agent_id, tool_name)` next to `Run::for_agent`
+(`cancel_stored` and the `RunTarget::Unknown` paths handle the new target). RFC 0002 (Proposed)
 says `#[non_exhaustive]` is for public enums; it gains "and for wire structs that grow".
 No release is affected yet (`0.1.0-alpha.N`).
 
@@ -365,6 +370,7 @@ No release is affected yet (`0.1.0-alpha.N`).
 - Playground: a request-context panel (a form from `context_schema`, or raw JSON), kept per
   agent and server in local storage and sent with every chat; a settings panel (model,
   temperature, top-p) when the agent allows them.
+- Runs and Approvals show the tool name of a tool run (`RunTarget::Tool`).
 - Settings: custom headers sent with every API call, kept per server like the token. The
   server's CORS layer mirrors request headers, so no server change is needed.
 - Each page gets UI tests for its data logic (`ui/src/lib`), like the existing pages. Server
@@ -415,7 +421,7 @@ RFC 0004 (agent):
   per thread and live in `krusta-sandbox`; listing and editing their files needs its own
   routes and ownership rules. Separate issue and RFC.
 - The input and output processor trait (the `processors` field is display only).
-- Recent Anthropic models reject `temperature` and `top_p` together. The adapter's
-  `check_settings` answers `invalid_input`; whether Studio should prevent it is open.
+- Some models take `temperature` or `top_p`, not both. `check_settings` refuses that
+  choice with `invalid_input`; whether Studio should prevent it in the form is open.
 - Dev mode has no authentication and tool runs make every tool directly callable. A
   `Host` header check against DNS rebinding in `RunMode::Dev` belongs with that work.
