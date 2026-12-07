@@ -431,7 +431,8 @@ impl AgentBuilder {
    `max_steps` budget (none left → `StopReason::MaxSteps`). An approved entry of `calls`
    with an `output` does not run its tool: the model receives `output` as a successful
    result (how `ask_user` returns a person's answer; JSON `null` counts as absent). The resumed stream starts with
-   the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
+   `TraceStarted` for the segment's new trace (when traced, RFC 0017), then the step's
+   `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
    names one twice, or declines a call and gives it an `output`, is `invalid_input`. So is
@@ -848,8 +849,10 @@ One trace per run (new random trace id), all children parented to the root:
 **Trace id in the output.** `AgentOutput::trace_id` (`Option<TraceId>`) is the id of the
 run's trace, so callers can link to it; `None` without an exporter. A run resumed after
 approval opens a new trace for the resumed segment (same `krusta.run.id`), and the output of
-`resume` carries that segment's id. Streams do not carry it yet: a `RunEvent` field is
-additive.
+`resume` carries that segment's id. Streams carry it in `RunEvent::TraceStarted {
+trace_id, root_span_id }` (RFC 0017), sent right after `RunStarted` and first in a
+resumed stream, only when the run is traced; `Run.trace_id` and `Run.root_span_id` name
+the latest segment's trace and root span.
 
 **Export.** Finished spans are buffered per run (a `Mutex<Vec<_>>`, never held across an
 `.await`) and exported in **one batch when the run ends**: awaited inline at the end of

@@ -333,6 +333,10 @@ on any worker without repeating a finished effect. What changes for the server:
   - `StepRetracted { step_seq }` when a step is attempted again after a crash: the
     client drops what it showed since the matching `StepStarted`.
   - `AgentVersionChanged { from, to }` when a run resumes on another agent version.
+  - `TraceStarted { trace_id, root_span_id }` (RFC 0017) right after `RunStarted`, and
+    first when a resumed segment opens its own trace, only for traced runs. The server
+    copies both ids to `Run.trace_id` and `Run.root_span_id`, so feedback can name the
+    run's root span.
   Older clients read them as `unknown` events and skip them.
 - **Disconnect is not cancel.** As today, closing the stream only detaches the client.
   Only `POST /v1/runs/{id}/cancel` (or dropping a `StoredRunGuard`, above) cancels;

@@ -1041,7 +1041,13 @@ feedback to a message, `Run` gains `trace_id: Option<TraceId>` and `root_span_id
 Option<SpanId>` (additive, the run's own root agent span), set when the run is traced,
 and the HTTP responses that return a run return them. Feedback by `run_id` and online
 scoring take the `span_id` of a resolved `Trace` target from `root_span_id`, so neither
-needs the trace store to build the score id.
+needs the trace store to build the score id. The agent sets both on its `Run` when it
+opens the root span, and announces them with an additive `RunEvent::TraceStarted {
+trace_id, root_span_id }`, right after `RunStarted`; the server copies them to its own
+`Run` when the event arrives, as it does with `Usage`. A run resumed after approval opens
+a new trace for the resumed segment (RFC 0004), and its stream starts with a new
+`TraceStarted`: the fields always name the latest segment, the one that holds the
+answer a user reacts to. Feedback sent on an earlier segment keeps its own target.
 
 Scores are exported as they are written: the `ObserveEvent` of RFC 0015 gets a
 `Score(ScoreRecord)` variant, and exporters that understand feedback (Langfuse, Datadog,
@@ -1717,11 +1723,12 @@ for traces and RFC 0013 for anything that looks across traces:
 | 0016 | None: this RFC uses `Score`, `ScoreResult`, `ScoreInput`, `ScorerName`, `Scorer` as defined there | — |
 | 0013 | The score, dataset and experiment tables sit in the trace store's database; score analytics reuse `NumericAgg` and `AggregateResult`; optional score counters in `TraceSummary` later | When both land |
 | 0013 (Proposed) | Its tenant-wide routes name their error code: `policy_denied` (HTTP 403) instead of `403 forbidden` | This PR |
-| 0006 (Accepted) | None: trace and run reads keep its ownership rules; the new tenant-wide routes follow RFC 0013's `ProjectRole::Owner` rule | — |
+| 0006 (Accepted) | Trace and run reads keep its ownership rules; the new tenant-wide routes follow RFC 0013's `ProjectRole::Owner` rule. One new event, `TraceStarted { trace_id, root_span_id }`, copied to `Run.trace_id` and `Run.root_span_id` | Its own PR, before the run fields PR |
+| 0004 (Accepted) | Streams carry the trace id in `TraceStarted`, after `RunStarted` and first in a resumed stream | Its own PR, before the run fields PR |
 | 0015 | `ObserveEvent::Score(ScoreRecord)` | With the scores PR |
 | 0014 | Input and output attributes on agent and tool spans, needed by "add to dataset" and mocks from a trace | Before those two PRs |
 | 0012 (Proposed) | `RunInput::tool_mocks`, `AgentRunner::supports_tool_mocks`, `ErrorCode::MockFailed`; the tool pipeline serves mocks after validation and before the policy chain; `RunInput::experiment` and the additive `Run.experiment`; recovery never restarts an experiment run, and such a run fails instead of waiting | In the tool mocks and experiment PRs |
-| 0012 (Proposed) | The additive `Run.trace_id` and `Run.root_span_id` | Together, in the scores PR (step 5) |
+| 0012 (Proposed) | The additive `Run.trace_id` and `Run.root_span_id` | In step 5, before the score store |
 | 0011 (Proposed) | Its rule that every index starts with `tenant_id` gets an exception for retention indexes that span tenants (RFC 0013's `(start_ns)`, this RFC's `(created_at)`) | In the scores PR |
 | 0011 (Proposed) | Three more stores bound by `Scoped`; `Target` variants for datasets, experiments, scores and queues; `PrincipalKey` becomes a wire type | In the stores and routes PRs |
 
@@ -1733,8 +1740,8 @@ Order, one concern per PR:
 3. `DatasetStore` with its suite and the memory backend, then SQLite, then Postgres.
 4. Dataset routes, client, snapshot import and export.
 5. Once RFC 0016's types are on `main`: `ScoreRecord`, `ScoreStore` (suite, memory,
-   SQLite, Postgres), feedback and score routes, with `Run.trace_id` and
-   `Run.root_span_id` in the same PR (score ids depend on both).
+   SQLite, Postgres), feedback and score routes. `Run.trace_id` and
+   `Run.root_span_id` come first (score ids depend on both).
 6. `MockSet` and the tool loop change (#445), then experiment types, `ExperimentStore`,
    the runner, routes, comparison (#67).
 7. Online scoring (#65), then backfill once RFC 0013's trace store exists.
