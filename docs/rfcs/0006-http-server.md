@@ -65,7 +65,7 @@ pub struct RequestContext { /// Who calls, in which tenant and project, with whi
                             pub values: Map<String, Value>,
                             /// Values the client sent and the agent accepted (RFC 0018);
                             /// never mixed into `values`. Serialized with queued runs.
-                            pub client_values: Map<String, Value>,
+                            pub client_values: Map<String, Value>,   // client_values_as::<T>()
                             /// Typed values (one per type, shared in an `Arc`); not
                             /// serialized, so a queued run read back from a store has none.
                             #[serde(skip)] pub extensions: Extensions }
@@ -547,10 +547,15 @@ there:
   `accept_settings` when it stores the pending run and again when the run starts; a
   failure when a stored run starts fails the run, as an agent that fails to start does.
 - `POST /v1/agents/{agent_id}/tools/{tool_name}/runs` (body `ToolRunRequest`) is a run
-  route like `POST /v1/agents/{agent_id}/runs`: same response, stream, ownership, stored
-  runs, slots and cancel, with `RunTarget::Tool { agent_id, tool_name }`. It calls
-  `start_tool` and is served only when `ServerBuilder::tool_runs(ToolRuns::Enabled)` was
-  called; otherwise it answers `route_not_found`.
+  route like `POST /v1/agents/{agent_id}/runs`: same response shapes, stream, ownership,
+  slots and cancel, with `RunTarget::Tool { agent_id, tool_name }`. Before storing
+  anything it answers `not_found` for a tool not in `AgentRunner::tools()` and
+  `invalid_input` for an input that is not an object or `null`. `RunManager::start_tool`
+  starts it directly; tool runs are never queued (`QueuedRun` still holds a
+  `CreateRunRequest`), so a dying process fails them. The run emits one `tool` message, so
+  `RunResult.messages` holds the output; no message is saved to the thread. Served only
+  after `ServerBuilder::tool_runs(ToolRuns::Enabled)`; otherwise `route_not_found`.
+- The `agent_id` filter of `GET /v1/runs` matches tool runs of that agent too.
 - `GET /v1/agents` adds the runner's details only with
   `ServerBuilder::agent_details(AgentDetails::Shown)`.
 

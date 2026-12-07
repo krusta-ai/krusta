@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Phase: 1
-- Issues: #14, #15, #16, #17, #18, #19, #547, #552
+- Issues: #14, #15, #16, #17, #18, #19, #547, #552, #447
 
 ## Summary
 
@@ -334,6 +334,9 @@ pub trait Tool: Send + Sync {
     /// another forwards it.
     fn check_input(&self, _input: &Value) -> Result<()> { Ok(()) }
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value>;
+    /// Where the tool comes from, for display (RFC 0018): `krusta-mcp` tools name their
+    /// server and transport. Default `None` (a local tool); a wrapper forwards it.
+    fn source(&self) -> Option<ToolOrigin> { None }
 }
 pub trait TypedTool: Send + Sync {
     // ... Input, Output, NAME, DESCRIPTION, REQUIRES_APPROVAL ...
@@ -773,8 +776,10 @@ impl AgentRunner for Agent {
     fn details(&self) -> RunnerDetails;
     /// One `tool_call` with `arguments`, through the call check below (unknown tool:
     /// `not_found`; `check_input` or policy rejection: an `is_error` result; approval:
-    /// the run suspends as for a model's call), then the `tool_result`. No model call and
-    /// no message saved to the thread.
+    /// the run suspends as for a model's call), then the `tool_result` and one `tool`
+    /// `Message` with the same content (not saved to the thread). Runs the
+    /// `context_values::<T>()` check like `start`. Never calls the model, also after an
+    /// approval resume.
     async fn start_tool(&self, input: RunInput, tool: ToolName, arguments: Value)
         -> Result<BoxStream<'static, RunEvent>>;
     /// Accepts the map when it parses as the `client_context::<T>()` type.
@@ -789,7 +794,7 @@ impl AgentRunner for Agent {
 JsonSchema>()` (independent of `context_values::<T>()`, which checks middleware values),
 `allow_model(impl ModelProvider + 'static)` (`build` fails with `invalid_input` on two
 models with the same `ModelInfo`, the agent's own included) and `adjustable_sampling()`.
-`ToolContext` gains `client_values_as::<T>()`. A run's `RunSettings` override the agent's
+`ToolContext` and `RequestContext` gain `client_values_as::<T>()`. A run's `RunSettings` override the agent's
 `ModelSettings` field by field.
 
 **Persistence.** RFC 0006 makes the runner responsible for appending the input and every
