@@ -25,11 +25,12 @@ with the `krusta` CLI and inspected in Studio v0. Pre-releases may break anythin
 - krusta-core: add TraceId and SpanId newtypes (#307); add an Unknown fallback to RunTarget (#297); make AppConfig.agents private behind an accessor (#303)
 - krusta-agent: suspend runs for tool approval and resume them (#509); take an AgentId in Agent::builder and non-zero limits (#324)
 - krusta-model-rig: validate secrets and deployment names with newtypes (#325); validate embedding dimensions once in RigEmbedding::new (#672)
+- krusta-core: BlobStore takes a BlobKey instead of raw strings (#691)
 - krusta-server: reject a zero MemoryTraces capacity instead of clamping it (#657)
 - krusta-client: validate the bearer token in with_token (#665)
 - krusta-sandbox: share exit codes with the scripts and simplify tool inputs (#288); mark growing public types #[non_exhaustive] (#301)
 - krusta-mcp: type skip reasons and take OS strings for stdio (#299)
-- krusta-cloudflare: bound response bodies, validate the account id and map Vectorize errors by identifier (#308); make store constructors consistent (#316); reject a zero mutation wait in VectorizeStore (#682)
+- krusta-cloudflare: bound response bodies, validate the account id and map Vectorize errors by identifier (#308); make store constructors consistent (#316); reject a zero mutation wait in VectorizeStore (#682); keep R2 files and Vectorize indexes per tenant (#645)
 
 ### Features
 
@@ -39,7 +40,8 @@ with the `krusta` CLI and inspected in Studio v0. Pre-releases may break anythin
 - krusta-core: queued-run records and conditional run writes in RunStore (#342); blob and unknown media sources, rejected in input (#582)
 - krusta-core: sample traces by ratio, rule or custom closure (#510); RunEvent::Usage with per-call usage, kept when a run is cancelled (#211)
 - krusta-core: let an approval resume provide a tool call's result (#518)
-- krusta-core: run claim types (WorkerId, ClaimTtl, Fence, RunClaim, ClaimOutcome) and RunStore claim methods that answer unsupported by default (#648), implemented by MemoryStore with a conformance suite (#687)
+- krusta-core: run claim types (WorkerId, ClaimTtl, Fence, RunClaim, ClaimOutcome) and RunStore claim methods that answer unsupported by default (#648), implemented by MemoryStore with a conformance suite (#687); lapsed claims and named leases for run recovery (#699)
+- krusta-core: append-only audit events and AuditSink (#707)
 - krusta-agent: Agent, tool loop, streaming and structured output (#204); trace spans (#214), usage events (#215) and the trace id in AgentOutput (#519)
 - krusta-agent: generate_as with a fallback for invalid output (#504), a separate structuring model (#524), a choice of schema mode (#529), a final_answer tool (#543) and stream_as with partial answers (#551)
 - krusta-agent: pass the request context, agent id and a cancellation token to tools (#523)
@@ -51,7 +53,7 @@ with the `krusta` CLI and inspected in Studio v0. Pre-releases may break anythin
 - krusta-memory: message history for agents (#196)
 - krusta-sandbox: code execution and workspace file tools (#203)
 - krusta-otlp: export traces over OTLP/HTTP (#500)
-- Storage backends: Postgres, Redis, Cloudflare and Daytona (#3); SQLite Store (#194); tenant-keyed tables with migrations for SQLite (#590) and Postgres (#594, #595); queued-run records and transition_run for SQLite, Postgres, Redis, D1 and Laravel (#478, #479, #480, #481, #482)
+- Storage backends: Postgres, Redis, Cloudflare and Daytona (#3); SQLite Store (#194); tenant-keyed tables with migrations for SQLite (#590) and Postgres (#594, #595); queued-run records and transition_run for SQLite, Postgres, Redis, D1 and Laravel (#478, #479, #480, #481, #482); tenant-keyed records with migrations for Redis (#639) and D1 (#638); run claims and recovery leases for SQLite (#702) and Postgres (#703)
 - krusta-server: HTTP API v1 with resumable SSE, auth and custom routes (#195); list runs with their suspension (#216); TenancyMode, with Multi taking the tenant from the authenticator (#596); Scoped, a store handle bound to the caller's tenant (#626); the live-run table keyed by tenant and run id (#668)
 - krusta-agent, krusta-server: spans tagged with the tenant, and trace reads filtered by it (#650)
 - krusta-server: Authenticator::authenticate_parts (#331), ServerBuilder::require_store (#333), store_pending, start_stored and StoredRunGuard (#486), conditional cancel of queued runs (#491), spawned run tasks inside the caller's span (#497)
@@ -75,7 +77,7 @@ with the `krusta` CLI and inspected in Studio v0. Pre-releases may break anythin
 - krusta-client: treat only API not-found responses as absence (#259); set connect, request and stream idle timeouts (#398); cap response bodies and SSE event size (#477)
 - krusta-cli: apply the 1 MiB and UTF-8 checks to instructions files (#264); use backend error codes for toolchain failures and accept --help (#294); keep blocking calls out of async fn in the app templates (#296); keep traces in memory under krusta dev (#506); stop documenting the krusta binary (#475); refuse app names Cargo forbids as binary names (#666); stop the app with SIGTERM before SIGKILL in krusta dev (#662); `krusta new` depends on the released krusta version, with `--krusta-git` and `--krusta-path` for other sources (#689)
 - krusta-studio: read embedded files on the blocking pool (#254); access token text, message events and no retries on client errors (#207, #209); follow the cursor past short trace pages (#336)
-- Storage: report corrupt stored data as backend errors (#311); delete Redis threads atomically in one script (#265); report malformed connection URLs as invalid_input (#667); bound Postgres statements on pools from connect_pool with a timeout (#653)
+- Storage: report corrupt stored data as backend errors (#311); delete Redis threads atomically in one script (#265); report malformed connection URLs as invalid_input (#667); bound Postgres statements on pools from connect_pool with a timeout (#653); report pool, response and busy timeouts as timeout (#663)
 - krusta-cloudflare: set request and connect timeouts on the HTTP client (#256); read R2 object bodies with a size cap (#681)
 - krusta-daytona: pass the live conformance run (#205); delete the exec session even when the call is cancelled (#261); report a malformed sandbox id from Daytona as backend (#321); delete the sandbox when a create call is dropped (#641); set a connect timeout and reject zero timeouts and bad URLs (#651); percent-encode ids from Daytona in URL paths (#656)
 - krusta-mcp: enable the axum features its HTTP tests use (#343)
@@ -107,6 +109,7 @@ with the `krusta` CLI and inspected in Studio v0. Pre-releases may break anythin
 
 ### Other
 
+- Storage: shared stored-id decoding and overfetch paging in krusta-core (#674)
 - Errors keep their sources and use one constructor per code across crates (#286, #332, #339, #483, #669)
 - krusta-core: AppManifest is validated when parsed (#295); backends implement Debug (#293)
 - krusta-agent: AgentStream is a FusedStream, AgentBuilder is Clone and AgentInput collects from messages (#284)
