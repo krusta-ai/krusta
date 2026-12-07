@@ -59,12 +59,45 @@ pub struct RigEmbedding {
 
 impl RigEmbedding {
     /// Wraps a Rig embedding model that returns vectors of length `dimensions`.
-    pub fn new(model: impl Into<DynModel<Embedding>>, info: ModelInfo, dimensions: usize) -> Self {
-        Self {
+    ///
+    /// Every constructor of this crate ends here, so the width is checked once, here.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` when `dimensions` is zero.
+    ///
+    /// ```
+    /// use krusta_core::ErrorCode;
+    /// use krusta_core::connector::{EmbeddingModel, ModelInfo};
+    /// use krusta_model_rig::RigEmbedding;
+    /// use rig_core::providers::openai::OpenAIConfig;
+    ///
+    /// let client = OpenAIConfig::new("api-key").client();
+    /// let info = ModelInfo { provider: "openai".into(), model: "text-embedding-3-small".into() };
+    /// let model = RigEmbedding::new(client.embedding("text-embedding-3-small", Some(256)), info.clone(), 256)?;
+    /// assert_eq!(model.dimensions(), 256);
+    ///
+    /// let zero = RigEmbedding::new(client.embedding("text-embedding-3-small", None), info, 0);
+    /// assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn new(
+        model: impl Into<DynModel<Embedding>>,
+        info: ModelInfo,
+        dimensions: usize,
+    ) -> Result<Self> {
+        if dimensions == 0 {
+            return Err(Error::invalid_input(format!(
+                "the width of embedding model `{}` must be at least 1: pass `dimensions` when \
+                 the model's width is not known",
+                info.model
+            )));
+        }
+        Ok(Self {
             model: model.into(),
             info,
             dimensions,
-        }
+        })
     }
 
     /// An OpenAI embedding model with `api_key`, at the public API.
@@ -232,20 +265,16 @@ impl RigEmbedding {
         Self::known(OLLAMA, client.embedding(&model, dimensions), model)
     }
 
-    /// Wraps a provider model whose width Rig resolved from the caller or its tables.
+    /// Wraps a provider model whose width Rig resolved from the caller or its tables (zero
+    /// when unknown, which [`Self::new`] refuses).
     fn known(provider: &str, model: impl Into<DynModel<Embedding>>, id: String) -> Result<Self> {
         let model = model.into();
         let dimensions = model.capabilities().ndims;
-        if dimensions == 0 {
-            return Err(Error::invalid_input(format!(
-                "the width of embedding model `{id}` is unknown: pass `dimensions`"
-            )));
-        }
         let info = ModelInfo {
             provider: provider.to_owned(),
             model: id,
         };
-        Ok(Self::new(model, info, dimensions))
+        Self::new(model, info, dimensions)
     }
 
     /// Embeds one provider-sized batch. The count and width are checked; the order is the

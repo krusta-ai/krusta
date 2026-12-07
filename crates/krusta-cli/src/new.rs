@@ -63,11 +63,21 @@ fn variant(template: Template) -> Variant {
 /// cannot depend on a crate with its own name).
 const RESERVED_NAMES: [&str; 2] = ["krusta", "tokio"];
 
+/// Names Cargo refuses as binary target names, because they clash with folders of its
+/// build directory. The app name is also the name of its binary.
+const CARGO_FORBIDDEN_BIN_NAMES: [&str; 4] = ["build", "deps", "examples", "incremental"];
+
 /// Runs `krusta new` in `cwd` and returns the project directory.
 pub(crate) fn run(args: &NewArgs, cwd: &Path) -> Result<PathBuf> {
     if RESERVED_NAMES.contains(&args.name.as_str()) {
         return Err(Error::invalid_input(format!(
             "{:?} is the name of a dependency of the project; choose another name",
+            args.name.as_str()
+        )));
+    }
+    if CARGO_FORBIDDEN_BIN_NAMES.contains(&args.name.as_str()) {
+        return Err(Error::invalid_input(format!(
+            "{:?} cannot be the name of the app's binary: Cargo forbids it; choose another name",
             args.name.as_str()
         )));
     }
@@ -271,10 +281,20 @@ mod tests {
 
     #[test]
     fn reserved_names_are_refused() {
-        let mut args = args(Template::Basic);
-        args.name = AppName::try_from("krusta").unwrap();
-        let err = run(&args, &std::env::temp_dir()).unwrap_err();
-        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+        let cwd = std::env::temp_dir().join(format!(
+            "krusta-new-reserved-{}",
+            krusta_core::id::RunId::generate()
+        ));
+        fs::create_dir(&cwd).unwrap();
+        let names = RESERVED_NAMES.iter().chain(&CARGO_FORBIDDEN_BIN_NAMES);
+        for name in names {
+            let mut args = args(Template::Basic);
+            args.name = AppName::try_from(*name).unwrap();
+            let err = run(&args, &cwd).unwrap_err();
+            assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput, "{name}");
+            assert!(!cwd.join(name).exists(), "{name}: a directory was created");
+        }
+        fs::remove_dir_all(&cwd).unwrap();
     }
 
     /// The templates copy `secure` on purpose (each is a complete program to read), so the
