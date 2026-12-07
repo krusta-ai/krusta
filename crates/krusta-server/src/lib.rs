@@ -25,6 +25,8 @@
 //!   routes added with [`ServerBuilder::merge`] stay public.
 //! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
 //!   and the authenticated [`CallerContext`]; and any Tower middleware ([`ServerBuilder::layer`]).
+//! - An audit log ([`ServerBuilder::audit`]): approvals of tool calls and accesses denied
+//!   to other callers' runs, in any `AuditSink`.
 
 mod access;
 mod auth;
@@ -172,13 +174,21 @@ impl ServerBuilder {
         self
     }
 
-    /// Records audit events in `sink` (RFC 0011): each approval or rejection of a tool
-    /// call, before the agent resumes (a resume whose event cannot be recorded fails and
-    /// the run stays suspended), and each access denied to another caller's run or thread
-    /// (answered like an unknown id, so a failure to record it is only logged). Events need
-    /// a principal, so nothing is recorded while authentication is off. Without a sink
-    /// nothing is recorded. Custom routes record their own actions (policy changes, ...)
-    /// through [`ServerState::audit`].
+    /// Records audit events in `sink` (RFC 0011). Without a sink nothing is recorded.
+    ///
+    /// - Each approval or rejection of a pending tool call, before the agent resumes: a
+    ///   resume whose events cannot be recorded fails and the run stays suspended. A
+    ///   response the agent would refuse ([`ToolApprovalResponse::check`]) records
+    ///   nothing.
+    /// - Each access denied to another caller's run (`read`, `resume`, `cancel`) and each
+    ///   run started in another caller's thread (`run`). The caller is answered like for an
+    ///   unknown id, so these are recorded in a spawned task and a failure is only logged.
+    ///
+    /// Each event waits at most 10 seconds for the sink (a timeout is `timeout`). Events
+    /// need a principal, so nothing is recorded while authentication is off. Custom routes
+    /// record their own actions (policy changes, ...) through [`ServerState::audit`].
+    ///
+    /// [`ToolApprovalResponse::check`]: krusta_core::tool::ToolApprovalResponse::check
     pub fn audit(mut self, sink: Arc<dyn AuditSink>) -> Self {
         self.audit = Some(sink);
         self

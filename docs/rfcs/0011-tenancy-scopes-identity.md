@@ -553,11 +553,14 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
   `krusta-server` records through the sink given to `ServerBuilder::audit`: each answer to
   a pending tool call (`approve` or `reject` with `allow`), before the agent resumes, so
   an answer whose event cannot be recorded does not take effect; and each access denied
-  to another caller's run or thread (`read`, `resume`, `cancel` or `run` with `deny`),
-  recorded in a spawned task and only logged on failure, because the caller is answered
-  like for an unknown id either way. Without authentication there is no principal and
+  to another caller's run (`read`, `resume`, `cancel` with `deny`) or run started in
+  another caller's thread (`run` with `deny`), recorded in a spawned task and only logged
+  on failure, because the caller is answered like for an unknown id either way. Each
+  record waits at most 10 seconds. Without authentication there is no principal and
   nothing is recorded. Custom routes record their own actions through
-  `ServerState::audit`.
+  `ServerState::audit`. Denied reads and deletes of threads and traces, promotions,
+  project moves and policy changes are recorded once their routes do (see Open
+  questions).
 
 ### Tenancy mode (`krusta-server`)
 
@@ -700,6 +703,9 @@ Order of PRs, each small and with a test that fails without it:
 
 ## Open questions
 
+- **Audit coverage.** `krusta-server` does not yet record denied reads and deletes of
+  threads, messages and traces, and has no routes for promotions, project moves or policy
+  changes; each records through the same sink when it is added.
 - **Audit details.** An `AuditEvent` names one target. A `move_project` does not yet say
   which project the target left or joined, a `promote` which scope it reached, and events
   carry no id, so a retried `record` cannot be told from a second decision. Each can be

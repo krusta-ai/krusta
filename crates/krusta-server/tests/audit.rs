@@ -13,10 +13,10 @@ use futures_util::stream::{BoxStream, StreamExt};
 use http_body_util::BodyExt;
 use krusta_core::api::RunResult;
 use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
-use krusta_core::connector::AuditSink;
+use krusta_core::connector::{AuditSink, Store};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, TenantId, ToolCallId};
-use krusta_core::memory::MemoryAuditSink;
+use krusta_core::memory::{MemoryAuditSink, MemoryStore};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::Principal;
 use krusta_core::run::{RunStatus, Usage};
@@ -109,8 +109,31 @@ fn two_calls() -> Value {
     ]})
 }
 
+/// A sink whose `record` never returns.
+#[derive(Debug)]
+struct Hanging;
+
+#[async_trait::async_trait]
+impl AuditSink for Hanging {
+    async fn record(&self, _event: &AuditEvent) -> Result<()> {
+        std::future::pending().await
+    }
+    async fn list(&self, _: &TenantId, _: &PageRequest) -> Result<Page<AuditEvent>> {
+        Err(Error::unsupported("write-only"))
+    }
+}
+
 fn router(agent: Arc<Agent>, sink: Arc<dyn AuditSink>, auth: bool) -> Router {
-    let mut builder = Server::builder().agent(agent).audit(sink);
+    router_on(agent, sink, auth, Arc::new(MemoryStore::new()))
+}
+
+fn router_on(
+    agent: Arc<Agent>,
+    sink: Arc<dyn AuditSink>,
+    auth: bool,
+    store: Arc<dyn Store>,
+) -> Router {
+    let mut builder = Server::builder().agent(agent).audit(sink).store(store);
     if auth {
         let auth = SimpleAuth::new()
             .token(TOKEN, "tester")
@@ -390,4 +413,122 @@ async fn nothing_is_recorded_without_authentication() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(events(&sink, 0).await, Vec::<AuditEvent>::new());
+}
+
+/// A response the agent would refuse (an unknown or twice-decided call) records nothing.
+#[tokio::test]
+async fn a_response_the_agent_would_refuse_records_nothing() {
+    for calls in [
+        json!([{"call_id": "c9", "approved": false}]),
+        json!([
+            {"call_id": "c1", "approved": false},
+            {"call_id": "c1", "approved": true},
+        ]),
+        json!([{"call_id": "c1", "approved": false, "output": 1}]),
+    ] {
+        let sink = Arc::new(MemoryAuditSink::new());
+        let router = router(Agent::new(two_calls()), sink.clone(), true);
+        let run_id = suspended_run(&router, Some(TOKEN), run_body()).await;
+        let payload = json!({"payload": {"approved": true, "calls": calls}});
+        send(
+            &router,
+            request(
+                Some(TOKEN),
+                Method::POST,
+                &format!("/v1/runs/{run_id}/resume"),
+                Some(payload),
+            ),
+        )
+        .await;
+        assert_eq!(events(&sink, 0).await, Vec::<AuditEvent>::new(), "{calls}");
+    }
+}
+
+/// A run that is only in the store (not live on this server) is audited the same way.
+#[tokio::test]
+async fn accesses_to_another_callers_stored_run_are_recorded_as_denied() {
+    let sink = Arc::new(MemoryAuditSink::new());
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let first = router_on(
+        Agent::new(two_calls()),
+        sink.clone(),
+        true,
+        Arc::clone(&store),
+    );
+    let run_id = suspended_run(&first, Some(TOKEN), run_body()).await;
+    // Another server on the same store: the run is not live there.
+    let second = router_on(Agent::new(two_calls()), sink.clone(), true, store);
+    for (method, uri, body) in [
+        (Method::GET, format!("/v1/runs/{run_id}"), None),
+        (Method::GET, format!("/v1/runs/{run_id}/events"), None),
+        (
+            Method::POST,
+            format!("/v1/runs/{run_id}/resume"),
+            Some(json!({"payload": {"approved": true}})),
+        ),
+        (Method::POST, format!("/v1/runs/{run_id}/cancel"), None),
+    ] {
+        let (status, _) = send(&second, request(Some(OTHER_TOKEN), method, &uri, body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    let run = AuditTarget::Run {
+        run_id: run_id.clone(),
+    };
+    let mut recorded: Vec<_> = events(&sink, 4).await.iter().map(summary).collect();
+    recorded.sort_by_key(|(_, action, _, _)| format!("{action:?}"));
+    let denied = |action| (user("intruder"), action, run.clone(), AccessDecision::Deny);
+    assert_eq!(
+        recorded,
+        vec![
+            denied(AuditAction::Cancel),
+            denied(AuditAction::Read),
+            denied(AuditAction::Read),
+            denied(AuditAction::Resume),
+        ]
+    );
+}
+
+/// A sink that never answers does not keep a cancel from ending the run.
+#[tokio::test]
+async fn a_hanging_sink_does_not_block_a_cancel() {
+    let agent = Agent::new(two_calls());
+    let router = router(Arc::clone(&agent), Arc::new(Hanging), true);
+    let run_id = suspended_run(&router, Some(TOKEN), run_body()).await;
+    let resume = tokio::spawn({
+        let router = router.clone();
+        let uri = format!("/v1/runs/{run_id}/resume");
+        async move {
+            send(
+                &router,
+                request(
+                    Some(TOKEN),
+                    Method::POST,
+                    &uri,
+                    Some(json!({"payload": {"approved": true}})),
+                ),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cancel = send(
+        &router,
+        request(
+            Some(TOKEN),
+            Method::POST,
+            &format!("/v1/runs/{run_id}/cancel"),
+            None,
+        ),
+    );
+    let (status, run) = tokio::time::timeout(Duration::from_secs(5), cancel)
+        .await
+        .expect("the cancel waited for the audit sink");
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["status"], json!("cancelled"));
+    let (status, _) = tokio::time::timeout(Duration::from_secs(5), resume)
+        .await
+        .expect("the resume waited for the audit sink")
+        .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(agent.resumes.load(Ordering::SeqCst), 0);
 }
