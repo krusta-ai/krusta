@@ -87,8 +87,9 @@ export class Studio extends DurableObject<Env> {
         entrypoint: ["/usr/local/bin/krusta", "studio", "--addr", `0.0.0.0:${PORT}`, "--server", this.env.KRUSTA_SERVER],
         enableInternet: false,
       });
-      await container.setInactivityTimeout(30 * 60 * 1000);
     }
+    // Also after the Durable Object restarts while its container keeps running.
+    await container.setInactivityTimeout(30 * 60 * 1000);
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
         const response = await container.getTcpPort(PORT).fetch("http://container/");

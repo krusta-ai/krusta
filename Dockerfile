@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 #
 # The `krusta` binary with Krusta Studio built in, as a small non-root image. By default it
-# runs `krusta studio` on 0.0.0.0:4200; pass other arguments to run another command, for
-# example `--server https://agents.example.com`. See docs/deploy/docker.md.
+# runs `krusta studio` on 0.0.0.0:4200; arguments after the image name are more
+# `krusta studio` flags, for example `--server https://agents.example.com`. See docs/deploy/docker.md.
 #
 # Multi-arch: the UI and the binary are built on the build machine's platform and the binary
 # is cross-compiled for the target, so `docker buildx build --platform linux/amd64,linux/arm64`
@@ -22,7 +22,8 @@ COPY ui ui
 RUN pnpm --dir ui exec vite build
 
 # 2. The `krusta` binary, cross-compiled for the target platform. The Rust version comes from
-# rust-toolchain.toml (installed below), not from RUST_VERSION, which only picks the base image.
+# rust-toolchain.toml (installed below), not from RUST_VERSION, which only picks the base image
+# (it needs rustup 1.28 or later, for `rustup toolchain install` without arguments).
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS build
 ARG TARGETARCH
 WORKDIR /src
