@@ -182,9 +182,12 @@ Filters validate once, in `TryFrom` of their wire form (rule 32): too many attri
 conditions, an empty `In`, an inverted time range or an unknown key format answer
 `invalid_input` before the store is called.
 
-Front 2 (RFC 0014) adds span outcome, stop reason, tags and metadata. They become fields
-of `SpanFilter` (`outcome`, `tags`) and dimensions in the same additive way; metadata is
-reached through `attributes` with the `krusta.metadata.` key prefix.
+RFC 0014 adds `tags`, `metadata`, `outcome` and `stop_reason` to `SpanRecord`. When it
+lands they become `SpanFilter` fields (`tags`: all of these tags; `outcome`: any of these;
+`metadata`: a list of `AttributeFilter` whose keys name metadata entries) and `Dimension`
+variants (`Outcome`, `StopReason`, `Metadata { key }`), additive within `v1`. The store
+keeps `tags` and `metadata` as JSON columns beside `attributes`, and `outcome` and
+`stop_reason` as indexed columns.
 
 ### Trace summary
 
