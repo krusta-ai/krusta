@@ -1218,3 +1218,38 @@ async fn migrate_records_the_trace_version() {
     assert_eq!(row.get::<_, i64>(0), 1);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn dataset_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::dataset_store::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+/// Records that do not decode are corrupt stored data: `backend`, not `invalid_input`.
+#[tokio::test]
+async fn corrupt_stored_datasets_are_backend_errors() {
+    use krusta_core::connector::DatasetStore;
+    use krusta_core::dataset::NewDataset;
+    use krusta_core::id::DatasetName;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let new = NewDataset::new(DatasetName::try_from("faq").unwrap());
+    let dataset = store.create_dataset(&tenant, &new).await.unwrap();
+    let client = db.pool.get().await.unwrap();
+    client
+        .execute("UPDATE krusta_datasets SET record = '{}'::json", &[])
+        .await
+        .unwrap();
+    let err = store.get_dataset(&tenant, &dataset.id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
+    db.drop().await;
+}
