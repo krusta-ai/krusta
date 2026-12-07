@@ -232,9 +232,14 @@ Delete and purge differ on purpose:
   one if the item was present at the latest version. Purge also deletes the item's
   results in every experiment of this dataset (`ExperimentStore::purge_item_results`)
   and their scores (`ScoreStore::delete_item_scores`), since outputs and judge reasons
-  may quote the input. The route calls the result store first, then the score store,
-  then `DatasetStore::purge_item`; each step is idempotent, so a purge that failed
-  half-way is completed by calling it again. The traces of those experiment runs, and
+  may quote the input. While an experiment of the dataset is `Pending` or `Running`,
+  purge answers `conflict` and changes nothing (a running experiment holds the items
+  in memory and would write results for the purged item again). Otherwise the route
+  lists the dataset's experiments with `list_experiments` (paged, independent of the
+  results), deletes the item's scores in chunks of 1000 experiments, then its results,
+  then calls `DatasetStore::purge_item`. Each step is idempotent and the experiment ids
+  do not come from a previous step, so a purge that failed half-way is completed by
+  calling it again. The traces of those experiment runs, and
   the trace the item was copied from, follow trace retention (RFC 0013); the response
   lists their trace ids so an operator can delete them too. Purge does not create a
   version: it rewrites history, which is the point. The audit event of #541 records it.
@@ -274,12 +279,13 @@ Import ignores the tenant, dataset id and versions in the file: items are writte
 the caller's tenant and dataset (which must have no version yet, see `import_items`) as
 version 1, keeping their item ids; two items with the same id are `invalid_input`.
 
-Limits, the same on every path so that every export can be imported again: one item's
-JSON (input, ground truth, mocks and metadata together) is at most 1 MiB; a dataset holds
-at most 100 000 items and 256 MiB of item JSON at its latest version (`write_items` and
-`import_items` answer `invalid_input` above either), so its snapshot always fits the
-import body; an HTTP batch write body is at most 64 MiB and an import body
-at most 256 MiB. Large inputs (files, images) are stored by reference in the `BlobStore`,
+Limits, measured on the serialized `DatasetItem` (one snapshot line) so that every
+export can be imported again: one item is at most 1 MiB; a dataset holds at most 100 000
+items and 256 MiB of serialized items at its latest version (`write_items` and
+`import_items` answer `invalid_input` above either). A snapshot line is read with a
+1 MiB cap, and an import body is capped at 256 MiB plus 1 MiB for the header and line
+breaks, so a dataset at its limits exports and imports again (the suite does exactly
+that). An HTTP batch write body is at most 64 MiB. Large inputs (files, images) are stored by reference in the `BlobStore`,
 as RFC 0012's content by reference.
 
 Snapshots are the export format and an import format: `import_items` writes all items
@@ -619,6 +625,11 @@ pub struct ItemResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scores: Vec<ScoreResult>,
     pub attempts: u32,
+    /// Set by the store on every `put_item_result`: the experiment's next sequence
+    /// number, from 1. The SSE event id on the polling path, so a client reconnects
+    /// with `Last-Event-ID` and misses nothing.
+    #[serde(default)]
+    pub seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -925,8 +936,10 @@ depends on `sha2`):
 ///   Trace { trace_id, span_id, .. }  -> ["trace", trace_id, span_id or ""]
 ///   Run { run_id }                   -> ["run", run_id]
 ///   ExperimentItem { experiment_id, item_id, .. } -> ["item", experiment_id, item_id]
-/// The `run_id` inside `Trace` and the attempt ids inside `ExperimentItem` are never
-/// hashed. The parts, by source (author and reviewer: the `PrincipalKey`, or ""):
+/// The attempt ids inside `ExperimentItem` are never hashed. A trace can hold
+/// several runs (sub-agents), so when a `Trace` target is resolved from a run (online
+/// scoring, feedback sent with `run_id`), its `span_id` is set to that run's root agent
+/// span, and two runs of one trace never share an id. The parts, by source (author and reviewer: the `PrincipalKey`, or ""):
 ///   experiment: ["experiment", scorer, ..target parts]
 ///   online:     ["online", scorer, ..target parts]
 ///   feedback:   ["feedback", name, author, ..target parts]
@@ -939,8 +952,8 @@ Only the stable identity is hashed, never the attempt's `run_id` or a field a se
 writer may fill differently. So a backfill replaces the online score of the same trace,
 a retried item replaces its scores, a user who changes a thumb from down to up replaces
 their earlier feedback instead of adding a second record (feedback sent by run id on a
-traced run resolves to the `Trace` target, so it hashes the same as feedback sent by
-trace id), and a reviewer who submits
+traced run resolves to the `Trace` target with the run's root span, so it hashes the
+same as feedback sent with that trace and span id), and a reviewer who submits
 again replaces each field. Sources never replace each other's records. `put_scores`
 inserts or replaces by id within the tenant, keeping the stored `created_at` and setting
 `updated_at`. A test in the suite checks fixed ids for fixed parts.
@@ -955,7 +968,7 @@ name (`thumbs`, `stars`, `correct`) is the `ScorerName`, and the value is normal
 #[non_exhaustive]
 pub struct FeedbackRequest {
     /// The run, the trace, or both. At least one, else `invalid_input`; `span_id` only
-    /// with `trace_id`. With both, `run_id` must be a run of that trace
+    /// with `trace_id` and without `run_id` (a run resolves to its root span). With both, `run_id` must be a run of that trace
     /// (`Run.trace_id`), else `invalid_input`.
     pub trace_id: Option<TraceId>,
     pub span_id: Option<SpanId>,
@@ -1277,6 +1290,10 @@ pub struct NewDataset { pub name: DatasetName, pub description: Option<String>,
     pub metadata: Map<String, Value> }
 
 /// Fields to change; `None` leaves a field as it is. `Some(None)` clears an optional one.
+/// On the wire an absent field is `None` and `null` is `Some(None)`: the double options
+/// use `#[serde(default, deserialize_with = "present")]`, a small helper in
+/// `krusta-core` that wraps any present value, `null` included, in `Some` (no new
+/// dependency), with a schema that allows `null`. A test checks both cases.
 pub struct DatasetPatch { pub name: Option<DatasetName>, pub description: Option<Option<String>>,
     pub input_schema: Option<Option<Value>>, pub ground_truth_schema: Option<Option<Value>>,
     pub metadata: Option<Map<String, Value>> }
@@ -1376,7 +1393,8 @@ pub trait ExperimentStore: Send + Sync {
     async fn item_results_since(&self, tenant: &TenantId, experiment: &ExperimentId,
         after_seq: u64, limit: u32) -> Result<Vec<ItemResult>>;
     /// Deletes the results of `item` in every experiment of `dataset` and returns the
-    /// experiment ids and trace ids they referenced. Idempotent. Used by purge.
+    /// trace ids they referenced (at most 10 000; the rest are deleted all the same and
+    /// `truncated` is set). Idempotent. Used by purge, after the scores.
     async fn purge_item_results(&self, tenant: &TenantId, dataset: &DatasetId,
         item: &DatasetItemId) -> Result<PurgedResults>;
     /// The comparison of `baseline` and `others` (1 to 9, distinct, same dataset), with
@@ -1395,7 +1413,7 @@ pub struct ExperimentError { pub code: ErrorCode, pub message: String }
 pub enum ExperimentClaimOutcome { Claimed(ExperimentLease), Held(ExperimentLease), Finished }
 pub struct ExperimentLease { pub experiment_id: ExperimentId, pub owner: WorkerId,
     pub expires_at: Timestamp }
-pub struct PurgedResults { pub experiment_ids: Vec<ExperimentId>, pub trace_ids: Vec<TraceId> }
+pub struct PurgedResults { pub trace_ids: Vec<TraceId>, pub truncated: bool }
 
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
@@ -1529,7 +1547,8 @@ run limit. A tenant runs at most 4 experiments at once (configurable on
 experiments that start no runs are bounded too.
 
 RFC 0012's claims are keyed by run, so experiments get their own small lease in
-`ExperimentStore`, with the same semantics (generation, `ttl`, store clock):
+`ExperimentStore`, with the same `ttl` and store clock as RFC 0012's claims but no
+generation or fence (see the trait):
 `claim_experiment`, `renew_experiment_claim` and `list_lapsed_experiments`. The server
 that starts an experiment claims it and renews the claim while it runs. The recovery
 worker lists lapsed experiments of every tenant and marks each `Failed` with the
