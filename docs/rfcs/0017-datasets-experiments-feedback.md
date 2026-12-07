@@ -851,8 +851,9 @@ Execution rules:
    crashed experiment shows what ran. The summary is written at most once a second while
    items run, and once at the end. The runner renews the lease every third of its TTL
    and reads the experiment then: a `cancel_requested` flag, a lost lease or an
-   experiment ended or deleted by someone else cancels the run; after a lost lease the
-   runner leaves the experiment's end to recovery. Items not started when a stored run
+   experiment ended or deleted by someone else cancels the run. The runner still tries
+   its final transition: transitions are conditional, so when recovery failed the
+   experiment first, it stays failed and the report holds it. Items not started when a stored run
    is cancelled get no result, and its summary's `total` counts the items that got one. A store error while items run cancels the rest
    and fails the experiment; one while creating or ending it is returned, and recovery
    fails an experiment left behind. A store error that hides whether the experiment

@@ -325,11 +325,20 @@ async fn a_store_error_fails_the_experiment_and_stops_the_items() {
     assert_eq!(experiment.summary.cancelled, 0);
 }
 
-/// The memory experiment store, failing the move of an experiment to `running`.
-struct FailingStart(MemoryExperimentStore);
+/// What [`Faulty`] gets wrong.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// Fails the move of an experiment to `running`.
+    Start,
+    /// Answers that the lease is lost.
+    Renew,
+}
+
+/// The memory experiment store, with one fault.
+struct Faulty(MemoryExperimentStore, Fault);
 
 #[async_trait]
-impl ExperimentStore for FailingStart {
+impl ExperimentStore for Faulty {
     async fn create_experiment(&self, experiment: &Experiment) -> Result<()> {
         self.0.create_experiment(experiment).await
     }
@@ -341,7 +350,10 @@ impl ExperimentStore for FailingStart {
         to: ExperimentStatus,
         error: Option<&ExperimentError>,
     ) -> Result<bool> {
-        if from == ExperimentStatus::Pending && to == ExperimentStatus::Running {
+        if self.1 == Fault::Start
+            && from == ExperimentStatus::Pending
+            && to == ExperimentStatus::Running
+        {
             return Err(Error::backend("experiment store down"));
         }
         self.0
@@ -375,6 +387,9 @@ impl ExperimentStore for FailingStart {
         owner: &WorkerId,
         ttl: ClaimTtl,
     ) -> Result<bool> {
+        if self.1 == Fault::Renew {
+            return Ok(false);
+        }
         self.0.renew_experiment_claim(tenant, id, owner, ttl).await
     }
     async fn list_lapsed_experiments(
@@ -456,7 +471,7 @@ impl ExperimentStore for FailingStart {
 #[tokio::test(start_paused = true)]
 async fn a_store_error_when_starting_fails_the_experiment() {
     let fixture = Fixture::new().await;
-    let experiments = Arc::new(FailingStart(MemoryExperimentStore::new()));
+    let experiments = Arc::new(Faulty(MemoryExperimentStore::new(), Fault::Start));
     let runner = ExperimentRunner::builder(echo())
         .name("stored")
         .dataset(fixture.dataset.clone(), DatasetVersion::FIRST)
@@ -507,4 +522,33 @@ async fn the_lease_is_kept_through_a_slow_before_all() {
     let report = runner.run(CancellationToken::new()).await.unwrap();
     assert_eq!(report.experiment.status, ExperimentStatus::Completed);
     assert_eq!(report.experiment.summary.completed, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_lease_cancels_the_run() {
+    let fixture = Fixture::new().await;
+    let experiments = Arc::new(Faulty(MemoryExperimentStore::new(), Fault::Renew));
+    let runner = ExperimentRunner::builder(waiting())
+        .name("stored")
+        .dataset(fixture.dataset.clone(), DatasetVersion::FIRST)
+        .scorers(vec![TestScorer::shared(
+            "exact",
+            ScorerMode::MatchesExpected,
+        )])
+        .stores(
+            fixture.datasets.clone(),
+            experiments.clone(),
+            fixture.scores.clone(),
+        )
+        .build()
+        .unwrap();
+    let report = runner.run(CancellationToken::new()).await.unwrap();
+    // Nobody else ended it, so the runner's own transition wins: never left running.
+    assert_eq!(report.experiment.status, ExperimentStatus::Cancelled);
+    let stored = experiments
+        .get_experiment(&TenantId::local(), &report.experiment.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ExperimentStatus::Cancelled);
 }

@@ -1,7 +1,6 @@
 //! An experiment run from the stores: items paged from the dataset store, the experiment,
 //! its results and their scores written as items finish, a lease kept while it runs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,8 +106,6 @@ pub(super) struct StoreRun {
     last_progress: Mutex<Option<Instant>>,
     /// Cancels the run: lease lost, cancel requested, store failure.
     own: CancellationToken,
-    /// Set when the lease was lost: someone else (recovery) owns the experiment's end.
-    lease_lost: Arc<AtomicBool>,
     monitor: Mutex<AbortOnDrop>,
 }
 
@@ -145,14 +142,12 @@ impl StoreRun {
             .principal
             .as_ref()
             .and_then(Principal::key);
-        let lease_lost = Arc::new(AtomicBool::new(false));
         let monitor = tokio::spawn(keep_lease(
             stores.experiments.clone(),
             tenant.clone(),
             experiment.id.clone(),
             owner,
             own.clone(),
-            Arc::clone(&lease_lost),
         ));
         Ok(Self {
             stores,
@@ -162,7 +157,6 @@ impl StoreRun {
             failure: Mutex::new(None),
             last_progress: Mutex::new(None),
             own,
-            lease_lost,
             monitor: Mutex::new(AbortOnDrop(Some(monitor))),
         })
     }
@@ -333,10 +327,10 @@ impl StoreRun {
     /// Stops keeping the lease, writes the final summary and moves the experiment from
     /// `from` to its final status. When the stored experiment is in another non-terminal
     /// status (a store error hid whether it turned `running`), it moves from that one.
-    /// When someone else ended it (cancel, recovery) or the lease was lost (recovery ends
-    /// it), it is left as it is and `experiment` becomes the stored one. A failing
-    /// summary write does not keep the transition from being tried; the first error is
-    /// returned.
+    /// When someone else ended it first (cancel, recovery after a lost lease), it is left
+    /// as it is and `experiment` becomes the stored one: transitions are conditional, so
+    /// the first writer wins. A failing summary write does not keep the transition from
+    /// being tried; the first error is returned.
     pub(super) async fn finish(
         &self,
         experiment: &mut Experiment,
@@ -356,13 +350,9 @@ impl StoreRun {
         } else {
             Ok(())
         };
-        let moved = if self.lease_lost.load(Ordering::SeqCst) {
-            Ok(false)
-        } else {
-            self.transition(experiment, from).await
-        };
-        if !matches!(moved, Ok(true))
-            && let Some(stored) = experiments.get_experiment(tenant, &experiment.id).await?
+        let moved = self.transition(experiment, from).await;
+        if matches!(moved, Ok(false))
+            && let Ok(Some(stored)) = experiments.get_experiment(tenant, &experiment.id).await
         {
             *experiment = stored;
         }
@@ -407,7 +397,6 @@ async fn keep_lease(
     id: ExperimentId,
     owner: Option<WorkerId>,
     own: CancellationToken,
-    lease_lost: Arc<AtomicBool>,
 ) {
     let ttl = lease_ttl();
     let every = ttl.as_duration() / 3;
@@ -418,7 +407,6 @@ async fn keep_lease(
                 .renew_experiment_claim(&tenant, &id, owner, ttl)
                 .await
         {
-            lease_lost.store(true, Ordering::SeqCst);
             own.cancel();
             return;
         }
