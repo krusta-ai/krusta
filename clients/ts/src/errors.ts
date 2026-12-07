@@ -12,6 +12,7 @@ const CODES: Readonly<Record<ErrorCode, true>> = {
   rate_limited: true,
   policy_denied: true,
   budget_exceeded: true,
+  mock_failed: true,
   model: true,
   tool: true,
   backend: true,

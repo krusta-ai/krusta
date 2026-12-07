@@ -55,6 +55,7 @@ pub(crate) fn public_body(error: &Error) -> ErrorBody {
         | ErrorCode::RateLimited
         | ErrorCode::PolicyDenied
         | ErrorCode::BudgetExceeded
+        | ErrorCode::MockFailed
         | ErrorCode::Unsupported => return error.to_body(),
         // `ErrorCode` is non-exhaustive: hide anything added later until it is reviewed.
         _ => "error".to_owned(),
@@ -102,6 +103,14 @@ mod tests {
     fn client_errors_keep_their_message() {
         let err = Error::not_found("thread", "t_1");
         assert_eq!(public_body(&err).message, err.message());
+    }
+
+    #[test]
+    fn mock_failures_keep_their_message() {
+        let err = Error::mock_failed("`search` has no unused mock for these arguments");
+        let body = public_body(&err);
+        assert_eq!(body.code, ErrorCode::MockFailed);
+        assert_eq!(body.message, err.message());
     }
 
     #[test]

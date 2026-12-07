@@ -8,6 +8,7 @@
       "type": "string"
     },
     "AttributeFilter": {
+      "additionalProperties": false,
       "description": "A condition on one span attribute.",
       "properties": {
         "key": {
@@ -34,6 +35,7 @@
       "description": "A grouping key of an aggregation. Tagged with `type`.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "`gen_ai.agent.name`.",
           "properties": {
             "type": {
@@ -47,6 +49,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "`gen_ai.request.model`.",
           "properties": {
             "type": {
@@ -60,6 +63,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "`gen_ai.provider.name`.",
           "properties": {
             "type": {
@@ -73,6 +77,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "`gen_ai.tool.name`.",
           "properties": {
             "type": {
@@ -86,6 +91,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Span kind.",
           "properties": {
             "type": {
@@ -99,6 +105,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Span status.",
           "properties": {
             "type": {
@@ -112,6 +119,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Span name.",
           "properties": {
             "type": {
@@ -125,6 +133,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Any attribute; values that are not scalars group as `null`.",
           "properties": {
             "key": {
@@ -153,6 +162,7 @@
       "description": "A condition on an attribute value. Tagged with `type`.\n\n```\nuse krusta_core::observe::FilterOp;\n\nlet op: FilterOp = serde_json::from_str(r#\"{\"type\":\"gte\",\"value\":2}\"#)?;\nassert_eq!(op, FilterOp::Gte { value: 2.0 });\nassert!(serde_json::from_str::<FilterOp>(r#\"{\"type\":\"in\",\"values\":[]}\"#).is_err());\nassert!(serde_json::from_str::<FilterOp>(r#\"{\"type\":\"regex\"}\"#).is_err());\n# Ok::<(), serde_json::Error>(())\n```",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "The attribute is present.",
           "properties": {
             "type": {
@@ -166,6 +176,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "The attribute is absent.",
           "properties": {
             "type": {
@@ -179,6 +190,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Equal to the value.",
           "properties": {
             "type": {
@@ -197,6 +209,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Present and not equal to the value.",
           "properties": {
             "type": {
@@ -215,6 +228,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Equal to one of 1 to 100 values.",
           "properties": {
             "type": {
@@ -238,6 +252,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number greater than the value. Spans whose attribute is not a number never match.\nThe value must be finite (JSON cannot carry anything else); stores answer\n`invalid_input` for NaN or an infinity built in Rust.",
           "properties": {
             "type": {
@@ -257,6 +272,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number greater than or equal to the value.",
           "properties": {
             "type": {
@@ -276,6 +292,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number less than the value.",
           "properties": {
             "type": {
@@ -295,6 +312,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A number less than or equal to the value.",
           "properties": {
             "type": {
@@ -314,6 +332,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A string that contains the text (case-sensitive; `%` and `_` are plain characters).",
           "properties": {
             "text": {
@@ -343,6 +362,7 @@
       "description": "A number computed over the spans of a group. Tagged with `type`.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "Spans in the group.",
           "properties": {
             "type": {
@@ -356,6 +376,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Spans with status `error`.",
           "properties": {
             "type": {
@@ -369,6 +390,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Span duration in nanoseconds.",
           "properties": {
             "agg": {
@@ -387,6 +409,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "`gen_ai.usage.input_tokens` over `model` spans only (agent spans repeat their\nrun's total).",
           "properties": {
             "agg": {
@@ -405,6 +428,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "`gen_ai.usage.output_tokens` over `model` spans only.",
           "properties": {
             "agg": {
@@ -423,6 +447,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "A numeric attribute; spans without a number there are left out of this measure.",
           "properties": {
             "agg": {
@@ -451,6 +476,7 @@
       "description": "How the numbers of a group are combined. Tagged with `type`.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "Sum.",
           "properties": {
             "type": {
@@ -464,6 +490,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Arithmetic mean.",
           "properties": {
             "type": {
@@ -477,6 +504,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Smallest value.",
           "properties": {
             "type": {
@@ -490,6 +518,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Largest value.",
           "properties": {
             "type": {
@@ -503,6 +532,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Nearest-rank percentile: the smallest value with at least `p`% of the values at or\nbelow it.",
           "properties": {
             "p": {
@@ -552,7 +582,8 @@
       "description": "A JSON scalar an attribute filter compares with. Numbers compare as `f64` in every\nbackend, so `1` equals `1.0`; comparisons are type-strict otherwise (`\"1\"` is not `1`).\n\n```\nuse krusta_core::observe::ScalarValue;\n\nlet v: ScalarValue = serde_json::from_str(r#\"\"ok\"\"#)?;\nassert!(matches!(v, ScalarValue::String(_)));\nassert!(matches!(serde_json::from_str::<ScalarValue>(\"1.5\")?, ScalarValue::Number(_)));\nassert!(serde_json::from_str::<ScalarValue>(\"[1]\").is_err());\n# Ok::<(), serde_json::Error>(())\n```"
     },
     "SpanFilter": {
-      "description": "Conditions on spans. Every set field must hold. The default matches every span.\n\n```\nuse krusta_core::observe::SpanFilter;\nuse krusta_core::trace::SpanKind;\n\nlet filter: SpanFilter = serde_json::from_str(r#\"{\"kinds\":[\"model\"],\"status\":\"error\"}\"#)?;\nassert_eq!(filter.kinds, vec![SpanKind::Model]);\n// Unknown kinds are refused, not read as `custom`.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"kinds\":[\"teleport\"]}\"#).is_err());\nassert_eq!(serde_json::to_string(&SpanFilter::default())?, \"{}\");\n# Ok::<(), serde_json::Error>(())\n```",
+      "additionalProperties": false,
+      "description": "Conditions on spans. Every set field must hold. The default matches every span.\n\n```\nuse krusta_core::observe::SpanFilter;\nuse krusta_core::trace::SpanKind;\n\nlet filter: SpanFilter = serde_json::from_str(r#\"{\"kinds\":[\"model\"],\"status\":\"error\"}\"#)?;\nassert_eq!(filter.kinds, vec![SpanKind::Model]);\n// Unknown kinds are refused, not read as `custom`.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"kinds\":[\"teleport\"]}\"#).is_err());\n// So are unknown fields: a misspelled condition must not match every span.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"agant_id\":\"support\"}\"#).is_err());\nassert_eq!(serde_json::to_string(&SpanFilter::default())?, \"{}\");\n# Ok::<(), serde_json::Error>(())\n```",
       "properties": {
         "agent_id": {
           "anyOf": [
@@ -752,6 +783,7 @@
       "type": "string"
     },
     "TimeRange": {
+      "additionalProperties": false,
       "description": "A half-open time range `[start, end)` on span start times. Either end may be open,\nexcept in an [`AggregateQuery`], which needs both.\n\n```\nuse krusta_core::observe::TimeRange;\nuse krusta_core::trace::UnixNanos;\n\nlet range = TimeRange::new(Some(UnixNanos(10)), Some(UnixNanos(20)))?;\nassert!(range.contains(UnixNanos(10)));\nassert!(!range.contains(UnixNanos(20)));\nassert!(TimeRange::new(Some(UnixNanos(20)), Some(UnixNanos(10))).is_err());\nassert!(TimeRange::all().contains(UnixNanos(0)));\n# Ok::<(), krusta_core::Error>(())\n```",
       "properties": {
         "end_unix_nano": {
@@ -799,6 +831,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/AggregateQuery.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
   "description": "An aggregation: spans matching `filter` in `time`, grouped by `group_by`, measured by\n`measures`, optionally split into time buckets aligned at multiples of `bucket_ms`\nsince the Unix epoch.\n\nBuilt with [`AggregateQuery::new`] and its setters, or read from JSON; both check the\nlimits of RFC 0013.\n\n```\nuse krusta_core::observe::{AggregateQuery, Dimension, Measure, TimeRange};\nuse krusta_core::trace::UnixNanos;\n\nlet day = 86_400_000_000_000;\nlet time = TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(day)))?;\nlet query = AggregateQuery::new(time, vec![Measure::Count, Measure::ErrorCount])?\n    .with_group_by(vec![Dimension::Agent])?\n    .with_bucket_ms(Some(3_600_000))?;\nassert_eq!(query.limit(), 100);\n\n// An open range would scan the whole store.\nassert!(AggregateQuery::new(TimeRange::all(), vec![Measure::Count]).is_err());\n// 24 hourly buckets times 1000 groups is more than 10 000 rows.\nassert!(query.with_limit(Some(1000)).is_err());\n# Ok::<(), krusta_core::Error>(())\n```",
   "properties": {
     "bucket_ms": {

@@ -15,6 +15,7 @@ type ErrorCode =
   | "rate_limited"
   | "policy_denied"
   | "budget_exceeded"
+  | "mock_failed"
   | "model"
   | "tool"
   | "backend"

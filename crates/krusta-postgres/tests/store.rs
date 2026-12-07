@@ -208,6 +208,116 @@ async fn a_fenced_transition_racing_a_takeover_is_a_conflict() {
     db.drop().await;
 }
 
+/// A transactional write that Postgres cancels on `statement_timeout` fails with
+/// `timeout`, not `backend` (AGENTS.md rule 31): `claim_run` and the journal's
+/// `begin_step` both wait on a run row that another transaction has locked.
+#[tokio::test]
+async fn a_transactional_write_cancelled_by_the_statement_timeout_fails_with_timeout() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    use krusta_core::journal::{StepKind, StepRecord};
+    use krusta_postgres::tokio_postgres::Config;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let local = TenantId::local();
+    let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+    run.transition(RunStatus::Running).unwrap();
+    store.put_run(&run).await.unwrap();
+    let ClaimOutcome::Claimed(claim) = store
+        .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap()
+    else {
+        panic!("the first claim was not taken");
+    };
+
+    // A second store whose statements time out after 200 ms.
+    let mut config: Config = std::env::var(common::ENV).unwrap().parse().unwrap();
+    config.options(format!(
+        "-c search_path={},public -c statement_timeout=200",
+        db.schema
+    ));
+    let bounded = PostgresStore::from_pool(common::pool(config, 1));
+
+    // Holding the run row's lock makes every write to the run wait until it is cancelled.
+    let mut client = db.pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.execute(
+        "SELECT 1 FROM krusta_runs WHERE id = $1::TEXT FOR UPDATE",
+        &[&run.id.as_str()],
+    )
+    .await
+    .unwrap();
+
+    let err = bounded
+        .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout, "claim_run: {err}");
+    let record = StepRecord::started(
+        local.clone(),
+        run.id.clone(),
+        0,
+        StepKind::ModelCall { model: "m".into() },
+        Timestamp::now(),
+    );
+    let err = bounded
+        .begin_step(&local, &record, &claim.fence())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout, "begin_step: {err}");
+
+    tx.rollback().await.unwrap();
+    drop(client);
+    db.drop().await;
+}
+
+/// A transactional write that waits too long for a free pool connection fails with
+/// `timeout`, not `backend`.
+#[tokio::test]
+async fn a_transactional_write_that_waits_too_long_for_a_connection_fails_with_timeout() {
+    use krusta_core::claim::ClaimTtl;
+    use krusta_core::id::WorkerId;
+    use krusta_postgres::deadpool_postgres::{Manager, Pool, Runtime};
+    use krusta_postgres::tokio_postgres::{Config, NoTls};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+
+    // A pool of one connection that waits at most 200 ms for it.
+    let mut config: Config = std::env::var(common::ENV).unwrap().parse().unwrap();
+    config.options(format!("-c search_path={},public", db.schema));
+    let pool = Pool::builder(Manager::new(config, NoTls))
+        .max_size(1)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(std::time::Duration::from_millis(200)))
+        .build()
+        .unwrap();
+    let bounded = PostgresStore::from_pool(pool.clone());
+    let held = pool.get().await.unwrap();
+
+    let err = bounded
+        .claim_run(
+            &TenantId::local(),
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+
+    drop(held);
+    db.drop().await;
+}
+
 /// A small queued-run record for `user`.
 fn queued_run(user: &str) -> QueuedRun {
     QueuedRun::new(

@@ -193,6 +193,56 @@ async fn invalid_queries_are_invalid_input() {
     }
 }
 
+/// A misspelled condition answers `400 invalid_input` naming the field, instead of being
+/// dropped and matching every trace (#791).
+#[tokio::test]
+async fn unknown_filter_fields_are_invalid_input() {
+    let router = router(false, Some(store("default").await));
+    let time = json!({"start_unix_nano": "0", "end_unix_nano": "100"});
+    for (uri, body, field) in [
+        (
+            "/v1/traces/query",
+            json!({"filter": {"root": {"agant_id": "support"}}, "limit": 20}),
+            "agant_id",
+        ),
+        (
+            "/v1/traces/query",
+            json!({"filter": {"has_span": {"status": "error", "kindz": ["tool"]}}}),
+            "kindz",
+        ),
+        ("/v1/traces/query", json!({"filter": {}, "page": 2}), "page"),
+        (
+            "/v1/spans/query",
+            json!({"filter": {"time": {"start_unix_nanos": "5"}}}),
+            "start_unix_nanos",
+        ),
+        (
+            "/v1/spans/query",
+            json!({"filter": {"attributes": [{"key": "a", "op": {"type": "exists", "value": 1}}]}}),
+            "value",
+        ),
+        (
+            "/v1/traces/aggregate",
+            json!({"time": time, "measures": [{"type": "count"}], "filter": {"agant_id": "x"}}),
+            "agant_id",
+        ),
+        (
+            "/v1/traces/aggregate",
+            json!({"time": time, "measures": [{"type": "count"}], "groupby": [{"type": "agent"}]}),
+            "groupby",
+        ),
+    ] {
+        let (status, answer) = post(&router, None, uri, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {answer}");
+        assert_eq!(answer["error"]["code"], "invalid_input", "{uri} {body}");
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("`{field}`")),
+            "{uri} {body}: {message}"
+        );
+    }
+}
+
 /// Span queries and aggregations read the caller's tenant only.
 #[tokio::test]
 async fn span_queries_and_aggregations_read_the_callers_tenant() {
