@@ -1789,6 +1789,10 @@ async fn corrupt_stored_scores_are_backend_errors() {
 /// Experiment rows that do not decode are corrupt stored data: `backend`, with a source.
 /// Outputs are stored apart and left out of comparisons.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat scenario on one database: setup, the stored layout, then corruptions"
+)]
 async fn corrupt_stored_experiments_are_backend_errors() {
     use krusta_core::connector::ExperimentStore;
     use krusta_core::dataset::DatasetVersion;
