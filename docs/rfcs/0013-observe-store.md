@@ -116,12 +116,14 @@ pub enum FilterOp {
     Contains { text: String },
 }
 
-/// A JSON scalar: the values an attribute filter can compare with.
 /// A span duration in nanoseconds, a decimal string on the wire like [`UnixNanos`] (a
-/// `u64` does not fit a JSON number in JavaScript). A new type, so a duration is never
+/// `u64` does not fit a JSON number in JavaScript), with the same hand-written
+/// `Serialize`, `Deserialize` and `JsonSchema`. A new type, so a duration is never
 /// passed where a point in time is expected.
 pub struct DurationNanos(pub u64);
 
+/// A JSON scalar: the values an attribute filter can compare with. A string holds 1 to
+/// 256 bytes, checked when the filter is built.
 #[serde(untagged)]
 pub enum ScalarValue {
     Bool(bool),
@@ -151,12 +153,14 @@ pub enum StatusFilter { Unset, Ok, Error }
 pub struct SpanFilter {
     #[serde(default)]
     pub time: TimeRange,
-    /// Any of these kinds; empty means any kind.
+    /// Any of these kinds; empty means any kind. A kind name the server does not know is
+    /// rejected with `invalid_input` while the filter is built (`SpanKind`'s `Custom`
+    /// fallback is for reading spans, not for filters); `custom` itself is accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<SpanKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusFilter>,
-    /// Exact span name.
+    /// Exact span name, 1 to 256 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,10 +260,11 @@ the earliest span when every span has one; on a tie the first span written stays
 ///
 /// - Every read takes a tenant and never returns a span of another tenant, even with the
 ///   same trace id. The suite writes the same ids into two tenants.
-/// - `write_spans` fails with `invalid_input` and writes nothing when a span carries a
+/// - `write_spans` fails with `internal` and writes nothing when a span carries a
 ///   `krusta.tenant.id` attribute that differs from `tenant`, is not a string or is not a
-///   valid `TenantId`. A span without it is stored under `tenant`. (`invalid_input`, not
-///   `internal`: the caller of the trait passed the spans, rule 31.)
+///   valid `TenantId`, as every tenant mismatch on a write in RFC 0011: the callers are
+///   Krusta's own code (`StoreExporter`, the ingestion route, which sets the attribute
+///   from the authenticated caller first). A span without it is stored under `tenant`.
 /// - `write_spans` takes at most 10 000 spans per call (`invalid_input` above).
 /// - Writing a span whose `(tenant, trace_id, span_id)` exists replaces it (retries and
 ///   late updates are idempotent), and the trace summary reflects the new span.
@@ -269,7 +274,8 @@ the earliest span when every span has one; on a tie the first span written stays
 ///   span id.
 /// - `query_traces` orders by root start time, newest first, then trace id; `query_spans`
 ///   by start time, newest first, then trace id and span id. Cursors are opaque, survive
-///   writes between two pages, and a cursor from another query answers `invalid_input`.
+///   writes between two pages, and a malformed cursor or one of the wrong kind answers
+///   `invalid_input`.
 /// - `aggregate` requires both ends of `query.time`; answers `unsupported` by default.
 /// - `prune` deletes whole traces whose root started before `before`, at most `limit`
 ///   per call, and returns how many it deleted.
@@ -326,8 +332,9 @@ field, default `false`) when it cut the trace.
 The trace cursor (`<root start ns>:<trace id>`) and the span cursor
 (`<start ns>:<trace id>:<span id>`) are keyset cursors, defined once in
 `krusta_core::page` beside `ThreadCursor` and used by every backend (rule 34). A
-cursor from another query (a trace cursor given to `query_spans`, or a malformed one)
-answers `invalid_input`.
+malformed cursor, or one of the wrong kind (a trace cursor given to `query_spans`),
+answers `invalid_input`. Cursors do not record the filter: a cursor reused with another
+filter pages that filter from the cursor's position, which is harmless.
 
 A trace's root can change when an earlier span without a parent arrives late, which
 moves the trace's sort key. Paging during such a write may then repeat or skip that
@@ -338,8 +345,9 @@ trace once; listings are not snapshots, as for threads.
 ```rust
 /// A [`TraceExporter`] that writes to a [`TraceStore`]: groups each batch by the
 /// `krusta.tenant.id` attribute of its spans (`default` when absent) and writes each
-/// group under its tenant. A span whose attribute is not a valid `TenantId` fails the
-/// export with `invalid_input` and nothing of the batch is written.
+/// group under its tenant. A span whose attribute is not a string or not a valid
+/// `TenantId` fails the export with `backend` (the agent wrote it, so the data is bad,
+/// not the caller's input) and nothing of the batch is written.
 /// `Debug` is written by hand (it prints the type name only), because `dyn TraceStore`
 /// is not `Debug`.
 pub struct StoreExporter<S: ?Sized> { store: Arc<S> }
@@ -439,6 +447,10 @@ pub struct AggregateRow {
 }
 ```
 
+Buckets are aligned at multiples of `bucket_ms` since the Unix epoch (UTC), not at
+`time.start`, so the same span lands in the same bucket whatever range is asked;
+`bucket_start_ms` is that multiple. The first and last buckets may be partial.
+
 Buckets and groups multiply: a query that could produce more than 10 000 rows (buckets
 times `limit`) answers `invalid_input` before running.
 
@@ -483,11 +495,12 @@ Two tables, created by a new migration in each backend, `tenant_id` first in eve
 
 - `krusta_spans(tenant_id, trace_id, span_id, parent_span_id, name, kind, status,
   status_message, start_ns, end_ns, duration_ns, agent_id, model, provider, tool, run_id,
-  thread_id, input_tokens, output_tokens, attributes)`, primary key
+  thread_id, project_id, input_tokens, output_tokens, attributes)`, primary key
   `(tenant_id, trace_id, span_id)`, indexes on `(tenant_id, start_ns)`,
   `(tenant_id, agent_id, start_ns)`, `(tenant_id, model, start_ns)` and
   `(tenant_id, run_id)`. `attributes` is `jsonb` in Postgres and JSON text in SQLite;
-  attribute filters use `->>` / `json_extract`.
+  attribute filters read values with `->` (type-strict `jsonb`) in Postgres and
+  `json_extract` plus `json_type` in SQLite, as in "Shared types".
 - `krusta_traces(tenant_id, trace_id, root_span_id, name, status, status_message,
   start_ns, end_ns, root_has_parent, agent_id, run_id, thread_id, run_ids, span_count,
   error_count, input_tokens, output_tokens)`, primary key `(tenant_id, trace_id)`,
@@ -526,10 +539,14 @@ Queries use `POST` because filters are nested and do not fit a query string. Eac
 runs the store call under a 10 second timeout (`timeout` error code), configurable on
 `ServerBuilder`. The ownership rules of RFC 0006 ("Traces") still apply to listings and
 reads, using `TraceSummary.run_ids` instead of reading each trace when `run_ids_complete`
-is `true`, and reading the trace otherwise. Aggregations and span
+is `true`, and reading the trace otherwise. When that read comes back `truncated`, the
+trace is refused: runs beyond the 10 000th span would never be checked. Aggregations and span
 queries look inside traces the caller may not own, so with authentication on they need
-a caller with `ProjectRole::Owner` in its `roles` (RFC 0011) and answer `403 forbidden`
-otherwise. Finer permissions wait for roles and `resource:action` permissions (#161,
+a caller with `ProjectRole::Owner` at the tenant level (`scope.project_id` is `None`, so
+the role covers every project of the tenant; RFC 0011) and answer `403 forbidden`
+otherwise. An owner of one project cannot aggregate another project's spans. The spans
+table keeps `project_id` (from `krusta.project.id`) as a column, so a later change can
+open these routes to project owners with a project filter. Finer permissions wait for roles and `resource:action` permissions (#161,
 RFC 0011 Phase 6). With authentication off they answer as the other routes do.
 
 ### Client and CLI
