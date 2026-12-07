@@ -145,27 +145,54 @@ async fn renew(
         // The next renewal, or the local deadline if it comes first: when renewals keep
         // failing fast, the run still stops before the store's expiry.
         tokio::time::sleep_until((Instant::now() + period).min(deadline)).await;
-        let sent = Instant::now();
-        let Some(left) = deadline.checked_duration_since(sent) else {
-            break;
-        };
-        match tokio::time::timeout(left, store.renew_claim(&tenant, &fence, ttl)).await {
-            Ok(Ok(_)) => deadline = sent + lifetime(ttl),
-            Ok(Err(err)) if is_final(&err) => {
-                tracing::warn!(fence = %fence, error = %err, "the run's claim was taken");
-                break;
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(fence = %fence, error = %err, "could not renew the run's claim");
-            }
-            Err(_elapsed) => {}
-        }
-        if Instant::now() >= deadline {
-            break;
+        match renew_once(store.as_ref(), &tenant, &fence, ttl, deadline).await {
+            Renewal::Renewed(until) => deadline = until,
+            Renewal::Retry if Instant::now() < deadline => {}
+            Renewal::Retry | Renewal::Lost => break,
         }
     }
     tracing::warn!(fence = %fence, "the run lost its claim and stops");
     lost.send_replace(true);
+}
+
+/// What one renewal attempt gave.
+enum Renewal {
+    /// Renewed: the new local deadline.
+    Renewed(Instant),
+    /// Not renewed, for now (an error or no answer in time).
+    Retry,
+    /// The claim is gone for good, or the deadline already passed.
+    Lost,
+}
+
+/// Sends one renewal, waiting for it no longer than `deadline`.
+async fn renew_once(
+    store: &dyn Store,
+    tenant: &TenantId,
+    fence: &Fence,
+    ttl: ClaimTtl,
+    deadline: Instant,
+) -> Renewal {
+    let sent = Instant::now();
+    let Some(left) = deadline.checked_duration_since(sent) else {
+        return Renewal::Lost;
+    };
+    match tokio::time::timeout(left, store.renew_claim(tenant, fence, ttl)).await {
+        Ok(Ok(_)) => Renewal::Renewed(sent + lifetime(ttl)),
+        Ok(Err(err)) => failed(fence, &err),
+        Err(_elapsed) => Renewal::Retry,
+    }
+}
+
+/// Logs a renewal that failed with `err`, and says whether the claim is gone for good.
+fn failed(fence: &Fence, err: &krusta_core::Error) -> Renewal {
+    let (outcome, what) = if is_final(err) {
+        (Renewal::Lost, "the run's claim was taken")
+    } else {
+        (Renewal::Retry, "could not renew the run's claim")
+    };
+    tracing::warn!(fence = %fence, error = %err, "{what}");
+    outcome
 }
 
 /// Whether a renewal error means the claim is gone for good.
