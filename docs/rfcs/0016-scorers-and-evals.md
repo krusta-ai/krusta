@@ -619,7 +619,7 @@ says what was found:
 | `excludes(text)` | `excludes` | the answer does not contain `text` |
 | `equals(text)` | `equals` | the answer, trimmed, equals `text` |
 | `equals_expected()` | `equals_expected` | the answer equals `expected` (string), or parses as JSON equal to it; not scorable without `expected` |
-| `matches(pattern)` | `matches` | the answer matches the regular expression (see "Crate and features") |
+| `matches(pattern)` | `matches` | the answer matches the regular expression (linear-time `regex` syntax) |
 | `similarity(text, min: ScoreValue)` | `similarity` | normalized edit similarity of the answer and `text` is at least `min` |
 | `called_tool(name)` | `called_tool` | some turn called `name` |
 | `did_not_call(name)` | `did_not_call` | no turn called `name` |
@@ -899,10 +899,8 @@ hand; the rest derive it. Compile-time assertions: `Eval`, `PipelineScorer<P, A>
   `is_valid_tool_name`), and re-exported from `score`. No new
   dependency.
 - `krusta-evals`: new crate, depends on `krusta-core`, `async-trait`, `futures-util`,
-  `schemars`, `serde`, `serde_json`, `tokio` (`time`). `matches` needs a regular
-  expression engine: the `regex` crate (already in the dependency graph through other
-  crates) needs approval as a direct dependency (rule 5); until then `matches` is not
-  built.
+  `schemars`, `serde`, `serde_json`, `tokio` (`rt`, `time`) and `regex` (for `matches`;
+  approved, and already in the dependency graph through other crates).
 - `krusta`: feature `evals` re-exports `krusta_evals` as `krusta::evals`.
 - `krusta-testkit`: `scorer::run_all(scorer, cases)` checks the trait contract for any
   scorer (names, direction, kind, determinism of code scorers).
@@ -941,7 +939,6 @@ that runs in CI (#68); (8) docs on the site.
 
 ## Open questions
 
-- `regex` as a direct dependency of `krusta-evals` for `matches` (needs approval).
 - Embedding-based similarity (`EmbeddingModel`) as a second `content_similarity` mode.
 - `ScoreInput::from_spans` (turns from `chat` and `execute_tool` spans), once RFC 0014
   records message content on spans; until then online scoring builds inputs from stored

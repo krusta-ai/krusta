@@ -38,11 +38,12 @@ use serde_json::{Value, json};
 use crate::distance::{compare_async, normalize};
 
 /// What a check tests.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum Rule {
     Includes(String),
     Excludes(String),
     Equals(String),
+    Matches(regex::Regex),
     EqualsExpected,
     Similarity { text: String, min: ScoreValue },
     CalledTool(ToolName),
@@ -87,6 +88,14 @@ impl Check {
     #[must_use]
     pub fn case_insensitive(mut self) -> Self {
         self.case_insensitive = true;
+        if let Rule::Matches(pattern) = &self.rule
+            && let Ok(folded) = regex::RegexBuilder::new(pattern.as_str())
+                .case_insensitive(true)
+                .build()
+        {
+            // The pattern already compiled once, so it compiles again.
+            self.rule = Rule::Matches(folded);
+        }
         self
     }
 
@@ -176,6 +185,15 @@ impl Check {
                     format!("the answer {:?} is not {text:?}", answer.trim())
                 };
                 (equal, reason, json!(text))
+            }
+            Rule::Matches(pattern) => {
+                let found = pattern.is_match(answer);
+                let reason = if found {
+                    format!("the answer matches /{pattern}/")
+                } else {
+                    format!("the answer does not match /{pattern}/")
+                };
+                (found, reason, json!(pattern.as_str()))
             }
             _ => return None,
         })
@@ -293,6 +311,26 @@ pub fn equals(text: impl Into<String>) -> Check {
         "The answer equals a text.",
         Rule::Equals(text.into()),
     )
+}
+
+/// Passes when the answer matches the regular expression `pattern` ([`regex`] syntax;
+/// matching takes linear time). Use `(?i)` in the pattern for a case-insensitive match;
+/// [`Check::case_insensitive`] does the same. Fails with `invalid_input` when the pattern
+/// does not compile.
+///
+/// [`regex`]: https://docs.rs/regex
+pub fn matches(pattern: &str) -> Result<Check> {
+    let compiled = regex::Regex::new(pattern).map_err(|err| {
+        Error::invalid_input(format!(
+            "invalid pattern for the matches check: {pattern:?}"
+        ))
+        .with_source(err)
+    })?;
+    Ok(Check::new(
+        "matches",
+        "The answer matches a regular expression.",
+        Rule::Matches(compiled),
+    ))
 }
 
 /// Passes when the answer equals the expected answer: the same string (trimmed), or JSON
@@ -417,6 +455,18 @@ mod tests {
         assert_eq!(value(&excludes("refund"), &run).await, 1.0);
         assert_eq!(value(&equals(" Booked: Order 42. "), &run).await, 1.0);
         assert_eq!(value(&equals("Booked"), &run).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn matches_uses_regular_expressions() {
+        let run = multi_turn();
+        assert_eq!(value(&matches(r"Order \d+").unwrap(), &run).await, 1.0);
+        assert_eq!(value(&matches(r"^Order").unwrap(), &run).await, 0.0);
+        assert_eq!(value(&matches(r"order \d+").unwrap(), &run).await, 0.0);
+        let folded = matches(r"order \d+").unwrap().case_insensitive();
+        assert_eq!(value(&folded, &run).await, 1.0);
+        let err = matches("(unclosed").unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
     }
 
     #[tokio::test]

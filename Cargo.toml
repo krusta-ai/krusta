@@ -69,6 +69,9 @@ sha2 = "0.11"
 # MCP client (krusta-mcp): the official Rust SDK. Default features off (they pull the
 # server side and chrono); TLS is rustls through reqwest 0.13, as in rig-core.
 rmcp = { version = "3.12", default-features = false }
+# Regular expressions for the `matches` check of krusta-evals (approved for #444). Already
+# in the dependency graph through other crates; linear-time matching, no backtracking.
+regex = "1"
 # URL parsing for krusta-mcp (already in the graph through reqwest).
 url = "2"
 
