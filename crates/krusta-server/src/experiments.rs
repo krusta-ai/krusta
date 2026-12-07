@@ -27,6 +27,7 @@ use krusta_core::page::Page;
 use krusta_core::runner::RequestContext;
 use krusta_core::{Error, ErrorCode};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::access::{require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
@@ -143,7 +144,8 @@ fn refuse_terminal(experiment: &Experiment) -> ApiResult<()> {
 /// not terminal is deleted only when no live server holds its lease: the route takes the
 /// lease itself first, so the runner of a lapsed experiment (whose writes are refused
 /// once it is gone) cannot be mistaken for a live one. One still held answers
-/// `conflict` (cancel it first). Deleting an unknown experiment answers `204`.
+/// `conflict` (cancel it first). Deleting an unknown experiment answers `204`, after
+/// deleting any score records a failed earlier delete left, so a retry finishes it.
 async fn delete_experiment(
     State(state): State<ServerState>,
     ApiPath(experiment_id): ApiPath<String>,
@@ -151,14 +153,15 @@ async fn delete_experiment(
 ) -> ApiResult<StatusCode> {
     let (store, tenant) = experiments(&state, &context)?;
     let experiment_id: ExperimentId = id(experiment_id)?;
-    let Some(experiment) = store.get_experiment(&tenant, &experiment_id).await? else {
-        return Ok(StatusCode::NO_CONTENT);
-    };
-    if !experiment.status.is_terminal() {
+    let experiment = store.get_experiment(&tenant, &experiment_id).await?;
+    if let Some(experiment) = experiment
+        && !experiment.status.is_terminal()
+    {
         take_lease(store.as_ref(), &tenant, &experiment_id).await?;
     }
     store.delete_experiment(&tenant, &experiment_id).await?;
-    // Scores may live in another backend, so they are deleted here too (RFC 0017).
+    // Scores may live in another backend, so they are deleted here too (RFC 0017), and
+    // last: a delete that fails here leaves no experiment, and its retry still gets here.
     if let Some(scores) = state.scores() {
         scores
             .delete_experiment_scores(&tenant, &experiment_id)
@@ -167,10 +170,17 @@ async fn delete_experiment(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Takes the lease of a non-terminal experiment for a worker of its own, so no other
-/// server may claim it while it is deleted. `conflict` when a live server holds it. A
-/// store that keeps no leases runs no experiment (the runner claims one before it
-/// starts), so there is nothing to wait for; an experiment that turned terminal or
+/// Takes the lease of a non-terminal experiment, so no other server may claim it while
+/// it is deleted. `conflict` when a live server holds it.
+///
+/// The worker is derived from the tenant and experiment ids, never generated: a delete
+/// that fails after the claim (or whose request is dropped) leaves a lease that a retry,
+/// on any replica, takes again (`Claimed`, as its owner) instead of answering `conflict`
+/// until it expires. No runner uses such a worker id.
+///
+/// A store that keeps no leases (`unsupported`) gives no protection: the runner then
+/// runs without a lease, so the experiment is deleted even while a runner works on it,
+/// which stops at its next write (`not_found`). An experiment that turned terminal or
 /// vanished meanwhile is deleted like any other.
 async fn take_lease(
     store: &dyn ExperimentStore,
@@ -181,7 +191,7 @@ async fn take_lease(
         .claim_experiment(
             tenant,
             experiment_id,
-            &WorkerId::generate(),
+            &deleting_worker(tenant, experiment_id)?,
             ClaimTtl::DEFAULT,
         )
         .await;
@@ -195,6 +205,22 @@ async fn take_lease(
         Err(err) if matches!(err.code(), ErrorCode::Unsupported | ErrorCode::NotFound) => Ok(()),
         Err(err) => Err(ApiError(err)),
     }
+}
+
+/// The worker that deletes `experiment_id` of `tenant`: `wrk_delete_` and the first 16
+/// bytes of the SHA-256 of both ids, in hex.
+fn deleting_worker(tenant: &TenantId, experiment_id: &ExperimentId) -> ApiResult<WorkerId> {
+    let mut hasher = Sha256::new();
+    // The length prefix keeps `("a", "bc")` and `("ab", "c")` apart.
+    hasher.update(tenant.as_str().len().to_le_bytes());
+    hasher.update(tenant.as_str());
+    hasher.update(experiment_id.as_str());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut first = [0; 16];
+    first.copy_from_slice(&digest[..16]);
+    let hex = u128::from_be_bytes(first);
+    WorkerId::try_from(format!("wrk_delete_{hex:032x}"))
+        .map_err(|err| ApiError(Error::internal("invalid delete worker id").with_source(err)))
 }
 
 #[derive(Deserialize)]

@@ -1737,12 +1737,16 @@ experiment. `POST /cancel` sets `cancel_requested` through the store; the owning
 checks it when it renews its claim (every third of the TTL), cancels its token, and moves the
 experiment from `Running` to `Cancelled`. `DELETE` of a `Running` or `Pending` experiment
 answers `conflict` while it holds a live lease (cancel it first), and deletes it
-otherwise. The route finds out by claiming the experiment for a worker of its own:
-`Held` is the live lease; `Claimed` (a lapsed lease, or none) keeps any other server from
-claiming it while it is deleted. A cancel of a terminal experiment answers `conflict`, like
-a cancel of a terminal run, and `GET /experiments/{id}/items` of an unknown experiment
-answers `not_found`. The runner (`ExperimentRunner::run` in CI too) claims and renews the lease the
-same way, so an experiment whose process died is always found by recovery.
+otherwise. The route finds out by claiming the experiment for a worker whose id it
+derives from the tenant and experiment ids: `Held` is the live lease; `Claimed` (a
+lapsed lease, or none) keeps any other server from claiming it while it is deleted, and
+a retry after a failed delete claims it again as the same owner. A store that keeps no
+leases gives no such protection. The route deletes the score records last, also when
+the experiment is already gone, so a retry finishes a delete that failed there. A
+cancel of a terminal experiment answers `conflict`, like a cancel of a terminal run, and
+`GET /experiments/{id}/items` of an unknown experiment answers `not_found`. The runner
+(`ExperimentRunner::run` in CI too) claims and renews the lease the same way, so an
+experiment whose process died is always found by recovery.
 
 `GET /experiments/{id}/events` reads results from the store on every replica, the owning
 one included, so it cannot reorder or drop them: it sends `ItemCompleted` for each

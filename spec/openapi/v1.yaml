@@ -712,8 +712,9 @@ paths:
       operationId: cancelExperiment
       summary: Cancel an experiment
       description: >
-        Sets `cancel_requested`; the server that runs the experiment cancels its items and
-        moves it to `cancelled`. A finished experiment is 409 conflict.
+        Sets `cancel_requested`; the server that runs the experiment sees it when it
+        renews its lease, cancels the running items and moves the experiment to
+        `cancelled`. A finished experiment is 409 conflict.
       responses:
         "200":
           description: The experiment, with `cancel_requested` set.

@@ -3,7 +3,8 @@
 //! tenant.
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -14,22 +15,22 @@ use krusta_core::claim::ClaimTtl;
 use krusta_core::connector::{ExperimentStore, ScoreStore};
 use krusta_core::dataset::DatasetVersion;
 use krusta_core::experiment::{
-    CreateExperimentRequest, Experiment, ExperimentClaimOutcome, ExperimentStatus,
-    ExperimentTarget, ItemResult, ItemStatus,
+    CreateExperimentRequest, Experiment, ExperimentClaimOutcome, ExperimentError, ExperimentStatus,
+    ExperimentSummary, ExperimentTarget, ItemResult, ItemStatus, PurgedResults,
 };
 use krusta_core::feedback::{ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
 use krusta_core::id::{
-    AgentId, DatasetId, DatasetItemId, ExperimentId, ProjectId, ScorerName, TenantId, UserId,
-    WorkerId,
+    AgentId, DatasetId, DatasetItemId, ExperimentId, ProjectId, ScoreId, ScorerName, TenantId,
+    UserId, WorkerId,
 };
 use krusta_core::memory::{MemoryExperimentStore, MemoryScoreStore};
-use krusta_core::page::PageRequest;
+use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::{Caller, Principal, ProjectRole};
 use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
 use krusta_core::score::{Score, ScoreDirection, ScoreResult, ScoreValue, ScorerKind};
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use krusta_server::{Authenticator, Server, TenancyMode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -455,6 +456,7 @@ async fn a_delete_waits_for_a_live_lease_but_not_for_a_lapsed_one() {
         .claim_experiment(&acme(), &lapsed.id, &WorkerId::generate(), short)
         .await
         .unwrap();
+    // The memory store reads the wall clock: 20 ms is far past a 1 ms lease.
     tokio::time::sleep(Duration::from_millis(20)).await;
     let uri = format!("/v1/experiments/{}", lapsed.id);
     let (status, body) = call(router, OWNER, Method::DELETE, &uri, None).await;
@@ -682,4 +684,361 @@ async fn a_server_without_an_experiment_store_answers_unsupported() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+}
+
+/// Wraps the memory stores with faults: `delete_experiment` and
+/// `delete_experiment_scores` fail as many times as asked, and `claim_experiment` may
+/// answer an error.
+#[derive(Default)]
+struct Faulty {
+    experiments: MemoryExperimentStore,
+    scores: MemoryScoreStore,
+    failed_deletes: AtomicUsize,
+    failed_score_deletes: AtomicUsize,
+    claim_error: Mutex<Option<ErrorCode>>,
+}
+
+fn injected() -> Error {
+    Error::backend(std::io::Error::other("injected fault"))
+}
+
+/// Takes one of the failures left in `count`, if any.
+fn take(count: &AtomicUsize) -> bool {
+    let mut left = count.load(Ordering::SeqCst);
+    while left > 0 {
+        match count.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => left = now,
+        }
+    }
+    false
+}
+
+#[async_trait::async_trait]
+impl ExperimentStore for Faulty {
+    async fn create_experiment(&self, experiment: &Experiment) -> Result<()> {
+        self.experiments.create_experiment(experiment).await
+    }
+    async fn transition_experiment(
+        &self,
+        tenant: &TenantId,
+        id: &ExperimentId,
+        from: ExperimentStatus,
+        to: ExperimentStatus,
+        error: Option<&ExperimentError>,
+    ) -> Result<bool> {
+        self.experiments
+            .transition_experiment(tenant, id, from, to, error)
+            .await
+    }
+    async fn update_experiment_summary(
+        &self,
+        tenant: &TenantId,
+        id: &ExperimentId,
+        summary: &ExperimentSummary,
+    ) -> Result<bool> {
+        self.experiments
+            .update_experiment_summary(tenant, id, summary)
+            .await
+    }
+    async fn request_cancel(&self, tenant: &TenantId, id: &ExperimentId) -> Result<()> {
+        self.experiments.request_cancel(tenant, id).await
+    }
+    async fn claim_experiment(
+        &self,
+        tenant: &TenantId,
+        id: &ExperimentId,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<ExperimentClaimOutcome> {
+        let code = *self.claim_error.lock().unwrap();
+        if let Some(code) = code {
+            return Err(Error::new(code, "injected claim error"));
+        }
+        self.experiments
+            .claim_experiment(tenant, id, owner, ttl)
+            .await
+    }
+    async fn get_experiment(
+        &self,
+        tenant: &TenantId,
+        id: &ExperimentId,
+    ) -> Result<Option<Experiment>> {
+        self.experiments.get_experiment(tenant, id).await
+    }
+    async fn list_experiments(
+        &self,
+        tenant: &TenantId,
+        dataset: Option<&DatasetId>,
+        page: &PageRequest,
+    ) -> Result<Page<Experiment>> {
+        self.experiments
+            .list_experiments(tenant, dataset, page)
+            .await
+    }
+    async fn delete_experiment(&self, tenant: &TenantId, id: &ExperimentId) -> Result<()> {
+        if take(&self.failed_deletes) {
+            return Err(injected());
+        }
+        self.experiments.delete_experiment(tenant, id).await
+    }
+    async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<u64> {
+        self.experiments.put_item_result(tenant, result).await
+    }
+    async fn list_item_results(
+        &self,
+        tenant: &TenantId,
+        experiment: &ExperimentId,
+        page: &PageRequest,
+    ) -> Result<Page<ItemResult>> {
+        self.experiments
+            .list_item_results(tenant, experiment, page)
+            .await
+    }
+    async fn item_results_since(
+        &self,
+        tenant: &TenantId,
+        experiment: &ExperimentId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<ItemResult>> {
+        self.experiments
+            .item_results_since(tenant, experiment, after_seq, limit)
+            .await
+    }
+    async fn purge_item_results(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        item: &DatasetItemId,
+    ) -> Result<PurgedResults> {
+        self.experiments
+            .purge_item_results(tenant, dataset, item)
+            .await
+    }
+    async fn drop_purge_tombstones(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        item: &DatasetItemId,
+    ) -> Result<()> {
+        self.experiments
+            .drop_purge_tombstones(tenant, dataset, item)
+            .await
+    }
+}
+
+/// The score store of [`Faulty`], as its own type.
+struct FaultyScores(Arc<Faulty>);
+
+#[async_trait::async_trait]
+impl ScoreStore for FaultyScores {
+    async fn put_scores(&self, tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()> {
+        self.0.scores.put_scores(tenant, scores).await
+    }
+    async fn get_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<Option<ScoreRecord>> {
+        self.0.scores.get_score(tenant, id).await
+    }
+    async fn list_scores(
+        &self,
+        tenant: &TenantId,
+        filter: &ScoreFilter,
+        page: &PageRequest,
+    ) -> Result<Page<ScoreRecord>> {
+        self.0.scores.list_scores(tenant, filter, page).await
+    }
+    async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {
+        self.0.scores.replace_score(score).await
+    }
+    async fn delete_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<()> {
+        self.0.scores.delete_score(tenant, id).await
+    }
+    async fn delete_experiment_scores(
+        &self,
+        tenant: &TenantId,
+        experiment: &ExperimentId,
+    ) -> Result<()> {
+        if take(&self.0.failed_score_deletes) {
+            return Err(injected());
+        }
+        self.0
+            .scores
+            .delete_experiment_scores(tenant, experiment)
+            .await
+    }
+    async fn delete_item_scores(
+        &self,
+        tenant: &TenantId,
+        experiments: &[ExperimentId],
+        item: &DatasetItemId,
+    ) -> Result<()> {
+        self.0
+            .scores
+            .delete_item_scores(tenant, experiments, item)
+            .await
+    }
+}
+
+/// A router over [`Faulty`] stores, and the stores.
+fn faulty() -> (Router, Arc<Faulty>) {
+    let stores = Arc::new(Faulty::default());
+    let router = Server::builder()
+        .auth(Arc::new(RoleAuth))
+        .tenancy(TenancyMode::Multi)
+        .experiments(Arc::clone(&stores) as Arc<dyn ExperimentStore>)
+        .scores(Arc::new(FaultyScores(Arc::clone(&stores))))
+        .build()
+        .unwrap()
+        .router();
+    (router, stores)
+}
+
+/// The score records of `experiment` in `stores`.
+async fn faulty_scores(stores: &Faulty, experiment: &Experiment) -> usize {
+    let mut filter = ScoreFilter::default();
+    filter.experiment_id = Some(experiment.id.clone());
+    stores
+        .scores
+        .list_scores(&experiment.tenant_id, &filter, &PageRequest::default())
+        .await
+        .unwrap()
+        .items
+        .len()
+}
+
+/// Stores one scored result of a running experiment, and its score record, in `stores`.
+async fn faulty_record(stores: &Faulty, experiment: &Experiment) {
+    let mut result = ItemResult::new(
+        experiment.id.clone(),
+        item("dsi_a"),
+        DatasetVersion::FIRST,
+        ItemStatus::Completed,
+    );
+    result.scores = vec![ScoreResult::Scored(score(1.0))];
+    stores
+        .experiments
+        .put_item_result(&experiment.tenant_id, &result)
+        .await
+        .unwrap();
+    let target = ScoreTarget::ExperimentItem {
+        experiment_id: experiment.id.clone(),
+        item_id: item("dsi_a"),
+        trace_id: None,
+        run_id: None,
+    };
+    let record = ScoreRecord::new(
+        experiment.tenant_id.clone(),
+        target,
+        ScoreSource::Experiment,
+        score(1.0),
+        None,
+        Timestamp::now(),
+    )
+    .unwrap();
+    stores
+        .scores
+        .put_scores(&experiment.tenant_id, &[record])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_retried_delete_removes_the_scores_a_failed_one_left() {
+    let (router, stores) = faulty();
+    let experiment = seed(
+        &stores.experiments,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    faulty_record(&stores, &experiment).await;
+    stores.failed_score_deletes.store(1, Ordering::SeqCst);
+
+    let uri = format!("/v1/experiments/{}", experiment.id);
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    // The experiment is gone, its scores are not yet.
+    let (status, _) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(faulty_scores(&stores, &experiment).await, 1);
+
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(faulty_scores(&stores, &experiment).await, 0);
+}
+
+#[tokio::test]
+async fn a_retried_delete_takes_the_lease_a_failed_one_left() {
+    let (router, stores) = faulty();
+    let experiment = seed(
+        &stores.experiments,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    stores.failed_deletes.store(1, Ordering::SeqCst);
+
+    let uri = format!("/v1/experiments/{}", experiment.id);
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    // The first delete holds the lease now; the retry takes it again as its owner.
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_store_without_leases_or_a_vanished_experiment_does_not_block_a_delete() {
+    for code in [ErrorCode::Unsupported, ErrorCode::NotFound] {
+        let (router, stores) = faulty();
+        let experiment = seed(
+            &stores.experiments,
+            &acme(),
+            &dataset("ds_1"),
+            ExperimentStatus::Running,
+        )
+        .await;
+        *stores.claim_error.lock().unwrap() = Some(code);
+        let uri = format!("/v1/experiments/{}", experiment.id);
+        let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{code:?}: {body}");
+        let (status, _) = call(&router, OWNER, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{code:?}");
+    }
+    // Any other claim error is the delete's error, and deletes nothing.
+    let (router, stores) = faulty();
+    let experiment = seed(
+        &stores.experiments,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    *stores.claim_error.lock().unwrap() = Some(ErrorCode::Backend);
+    let uri = format!("/v1/experiments/{}", experiment.id);
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    *stores.claim_error.lock().unwrap() = None;
+    let (status, _) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_delete_does_not_claim_a_terminal_experiment() {
+    let (router, stores) = faulty();
+    let experiment = seed(
+        &stores.experiments,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Completed,
+    )
+    .await;
+    // A claim would fail: a terminal experiment is deleted without one.
+    *stores.claim_error.lock().unwrap() = Some(ErrorCode::Backend);
+    let uri = format!("/v1/experiments/{}", experiment.id);
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
