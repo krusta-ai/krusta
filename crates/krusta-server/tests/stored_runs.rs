@@ -1636,8 +1636,8 @@ enum Renewals {
 struct FaultyClaims {
     inner: MemoryStore,
     renewals: Mutex<Renewals>,
-    /// When set, `transition_fenced_run` fails with `backend`.
-    fenced_writes_fail: std::sync::atomic::AtomicBool,
+    /// `transition_fenced_run` to this status fails with `backend`.
+    failing_writes: Mutex<Option<RunStatus>>,
 }
 
 impl FaultyClaims {
@@ -1645,12 +1645,27 @@ impl FaultyClaims {
         Arc::new(Self {
             inner: MemoryStore::new(),
             renewals: Mutex::new(Renewals::Work),
-            fenced_writes_fail: std::sync::atomic::AtomicBool::new(false),
+            failing_writes: Mutex::new(None),
         })
     }
 
     fn renewals(&self, renewals: Renewals) {
         *self.renewals.lock().unwrap() = renewals;
+    }
+
+    /// Makes fenced writes of runs moving to `status` fail.
+    fn fail_writes_to(&self, status: RunStatus) {
+        *self.failing_writes.lock().unwrap() = Some(status);
+    }
+
+    /// Whether `run`'s claim is among the lapsed ones.
+    async fn lapsed(&self, run: &RunId) -> bool {
+        self.inner
+            .list_lapsed_claims(Duration::ZERO, 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|claim| &claim.run_id == run)
     }
 }
 
@@ -1780,10 +1795,7 @@ impl RunStore for FaultyClaims {
         to: &Run,
         fence: &krusta_core::claim::Fence,
     ) -> Result<bool> {
-        if self
-            .fenced_writes_fail
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if *self.failing_writes.lock().unwrap() == Some(to.status()) {
             return Err(Error::backend(std::io::Error::other("the store is down")));
         }
         self.inner
@@ -1870,9 +1882,7 @@ async fn a_renewal_answered_not_found_stops_the_run() {
 async fn a_run_whose_final_write_fails_keeps_its_claim_for_recovery() {
     let store = FaultyClaims::new();
     let (_server, guard, id, events) = claimed_run_on(&store, Duration::from_millis(300)).await;
-    store
-        .fenced_writes_fail
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    store.fail_writes_to(RunStatus::Completed);
 
     events.send(finished()).unwrap();
     drop(guard.wait().await);
@@ -1914,4 +1924,61 @@ async fn a_run_whose_renewals_keep_failing_stops_before_its_claim_expires() {
         started.elapsed()
     );
     drop(events);
+}
+
+/// A start whose `pending` to `running` write fails may still have written it: the claim
+/// is left to lapse, so recovery finds the run whatever happened.
+#[tokio::test]
+async fn a_start_whose_first_write_fails_keeps_its_claim_for_recovery() {
+    let store = FaultyClaims::new();
+    store.fail_writes_to(RunStatus::Running);
+    let (_server, runs) = manager_with_claims(
+        Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>,
+        Duration::from_millis(300),
+    );
+    let agent = FakeAgent::hello();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let err = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(store.lapsed(&id).await, "the claim was released");
+}
+
+/// An agent that fails to start, on a store that cannot store the failed run: the run
+/// stays `running`, and its claim is left to lapse for recovery.
+#[tokio::test]
+async fn a_failed_start_that_cannot_be_stored_keeps_its_claim_for_recovery() {
+    let store = FaultyClaims::new();
+    store.fail_writes_to(RunStatus::Failed);
+    let (_server, runs) = manager_with_claims(
+        Arc::clone(&store) as Arc<dyn krusta_core::connector::Store>,
+        Duration::from_millis(300),
+    );
+    let agent = FakeAgent::new("hello", Script::Fails);
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let err = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
+    assert_eq!(
+        store
+            .get_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        RunStatus::Running
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(store.lapsed(&id).await, "the claim was released");
 }

@@ -100,6 +100,9 @@ impl HeldClaim {
     /// instead of leaving it active with no claim.
     pub(crate) fn abandon(&self) {
         self.keeper.abort();
+        if self.is_lost() {
+            return;
+        }
         tracing::warn!(fence = %self.fence, "left the run's claim to lapse, for recovery");
     }
 
