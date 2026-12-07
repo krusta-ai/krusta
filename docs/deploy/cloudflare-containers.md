@@ -9,6 +9,11 @@ You need a Cloudflare account with Containers, Node.js, Wrangler and Docker runn
 locally (Wrangler builds the image from the Dockerfile and pushes it to your account's
 registry). Cloudflare runs `linux/amd64` images.
 
+This guide uses the default scheduling policy: a top-level `image` in `wrangler.jsonc` and
+`start()` without an `image` option. Newer Cloudflare examples use
+`"scheduling_policy": "durable_object"` with named `images`; that form also needs
+`start({ image: this.ctx.container.images.<name>, ... })`. Do not mix the two.
+
 ## Project
 
 ```text
@@ -21,7 +26,8 @@ krusta-studio-worker/
 `Dockerfile` reuses a published image (replace `<version>` with a release), so Wrangler only pushes it:
 
 ```dockerfile
-FROM ghcr.io/krusta-ai/krusta:<version>   # a published release tag
+# A published release tag.
+FROM ghcr.io/krusta-ai/krusta:<version>
 ```
 
 `wrangler.jsonc` declares the container and its Durable Object
@@ -58,7 +64,13 @@ export class Studio extends DurableObject<Env> {
   private ready: Promise<void> | undefined;
 
   async fetch(request: Request): Promise<Response> {
-    this.ready ??= this.start().finally(() => (this.ready = undefined));
+    // Start once and reuse the result while the container runs; start again after it
+    // stops (inactivity) or after a failed start.
+    if (!this.ctx.container!.running) this.ready = undefined;
+    this.ready ??= this.start().catch((error) => {
+      this.ready = undefined;
+      throw error;
+    });
     await this.ready;
     const url = new URL(request.url);
     return this.ctx.container!.getTcpPort(PORT).fetch(

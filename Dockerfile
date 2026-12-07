@@ -21,9 +21,12 @@ RUN pnpm install --frozen-lockfile --filter @krusta/ui
 COPY ui ui
 RUN pnpm --dir ui exec vite build
 
-# 2. The `krusta` binary, cross-compiled for the target platform.
+# 2. The `krusta` binary, cross-compiled for the target platform. The Rust version comes from
+# rust-toolchain.toml (installed below), not from RUST_VERSION, which only picks the base image.
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS build
 ARG TARGETARCH
+WORKDIR /src
+COPY rust-toolchain.toml ./
 RUN case "$TARGETARCH" in \
       amd64) echo x86_64-unknown-linux-gnu > /rust-target ;; \
       arm64) echo aarch64-unknown-linux-gnu > /rust-target ;; \
@@ -37,15 +40,18 @@ RUN case "$TARGETARCH" in \
       apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
       && rm -rf /var/lib/apt/lists/*; \
     fi \
+ && rustup toolchain install \
  && rustup target add "$(cat /rust-target)"
+# Cross linkers for both targets. On a native build (target = build machine) the RUN below
+# unsets them, because Debian's native `gcc` is the right linker there.
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
-WORKDIR /src
 COPY . .
 COPY --from=ui /src/crates/krusta-studio/assets crates/krusta-studio/assets
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,id=krusta-target-$TARGETARCH \
-    if [ "$(uname -m)" = "$(cat /rust-target | cut -d- -f1)" ]; then \
+    if [ "$(uname -m)" = "$(cut -d- -f1 /rust-target)" ]; then \
       unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER; \
     fi \
  && cargo build --release --locked -p krusta-cli --target "$(cat /rust-target)" \
@@ -53,7 +59,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # 3. Runtime: glibc and nothing else, as an unprivileged user.
 FROM gcr.io/distroless/cc-debian12:nonroot
+LABEL org.opencontainers.image.source="https://github.com/krusta-ai/krusta" \
+      org.opencontainers.image.description="The krusta command with Krusta Studio built in" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
 COPY --from=build /krusta /usr/local/bin/krusta
 EXPOSE 4200
-USER nonroot
 ENTRYPOINT ["/usr/local/bin/krusta", "studio", "--addr", "0.0.0.0:4200"]
