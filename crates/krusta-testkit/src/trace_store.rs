@@ -50,6 +50,7 @@ async fn query_checks<S: TraceStore, F: Fn() -> S>(make: &F) {
     broken_cursors_are_invalid_input(make()).await;
     non_finite_filter_is_invalid_input(make()).await;
     aggregate_matches_the_reference(make()).await;
+    aggregate_groups_values_by_type(make()).await;
 }
 
 /// 2023-11-14, in nanoseconds: a fixed base so every backend sees the same times.
@@ -1033,6 +1034,87 @@ async fn aggregate_matches_the_reference<S: TraceStore>(store: S) {
     )
     .expect("range");
     let queries = aggregate_queries(time);
+    for query in &queries {
+        let answer = match store.aggregate(&tenant, query).await {
+            Err(err) if err.code() == ErrorCode::Unsupported => return,
+            other => other.expect("aggregate"),
+        };
+        let expected = krusta_core::observe::aggregate(&spans, query);
+        assert_eq!(
+            tie_insensitive(answer),
+            tie_insensitive(expected),
+            "{query:?}"
+        );
+    }
+}
+
+/// Groups are values of one JSON type: `1` and `1.0` are one group, `"1"` another, and
+/// so are integers an `f64` cannot tell apart; strings that look like type tags stay
+/// strings, and objects, arrays and `null` group as `null`. Another tenant's spans never
+/// count, a filter applies, and an empty range gives no rows.
+async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
+    let tenant = tenant("ts-aggregate-types");
+    let values = [
+        json!(1),
+        json!(1.0),
+        json!("1"),
+        json!(true),
+        json!(false),
+        Value::Null,
+        json!({ "a": 1 }),
+        json!([1]),
+        json!("s:x"),
+        json!("n:1"),
+        json!(9_007_199_254_740_992_u64),
+        json!(9_007_199_254_740_993_u64),
+        json!(-0.0),
+        json!(0.0),
+        json!(0.1),
+    ];
+    let spans: Vec<SpanRecord> = values
+        .into_iter()
+        .zip(1_u64..)
+        .map(|(value, id)| {
+            let kind = if id % 2 == 0 {
+                SpanKind::Custom
+            } else {
+                SpanKind::Tool
+            };
+            with(span(1, id, None, kind, id, id), json!({ "v": value }))
+        })
+        .collect();
+    write(&store, &tenant, &spans).await;
+    write(&store, &self::tenant("ts-aggregate-noise"), &spans).await;
+    let time = TimeRange::new(
+        Some(UnixNanos(BASE)),
+        Some(UnixNanos(BASE + 3_600_000 * MS)),
+    )
+    .expect("range");
+    let by_v = |time| {
+        AggregateQuery::new(
+            time,
+            vec![
+                Measure::Count,
+                Measure::Duration {
+                    agg: NumericAgg::Max,
+                },
+            ],
+        )
+        .expect("query")
+        .with_group_by(vec![Dimension::Attribute { key: key("v") }])
+        .expect("group")
+    };
+    let tools = SpanFilter {
+        kinds: vec![SpanKind::Tool],
+        ..SpanFilter::default()
+    };
+    let empty =
+        TimeRange::new(Some(UnixNanos(BASE - 10 * MS)), Some(UnixNanos(BASE))).expect("range");
+    let queries = [
+        by_v(time),
+        by_v(time).with_filter(tools).expect("filter"),
+        by_v(empty),
+    ];
     for query in &queries {
         let answer = match store.aggregate(&tenant, query).await {
             Err(err) if err.code() == ErrorCode::Unsupported => return,

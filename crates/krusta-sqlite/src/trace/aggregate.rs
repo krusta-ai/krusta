@@ -13,7 +13,9 @@
 //! The first pass groups the whole range (`k` = 0) and keeps the top `limit + 1` groups by
 //! the first measure; the second, only with buckets, splits the chosen groups by bucket.
 //! Percentiles are ranked inside the query (`ROW_NUMBER` and `COUNT(*) OVER`), never by
-//! loading spans into Rust.
+//! loading spans into Rust. `b` is materialized, so the spans are read once however many
+//! percentiles the query has. `SUM` and `AVG` use compensated summation, so sums of
+//! non-integers may differ from a plain left-to-right sum in the last bits.
 
 use std::cmp::Ordering;
 
@@ -198,8 +200,10 @@ fn build(tenant: &str, query: &AggregateQuery, pass: &Pass<'_>) -> Result<Sql> {
     sql.push(" FROM krusta_spans s WHERE s.tenant_id = ")
         .bind(tenant.to_owned());
     let (Some(start), Some(end)) = (query.time().start(), query.time().end()) else {
-        return Err(Error::invalid_input(
-            "an aggregation needs a time range with both ends",
+        // `AggregateQuery` refuses an open range, so this is a bug.
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "an aggregation query has an open time range",
         ));
     };
     sql.push(" AND s.start_ns >= ")
@@ -207,7 +211,7 @@ fn build(tenant: &str, query: &AggregateQuery, pass: &Pass<'_>) -> Result<Sql> {
         .push(" AND s.start_ns < ")
         .bind(ns(end)?);
     span_conditions(&mut sql, "s", query.filter())?;
-    sql.push("), b AS (SELECT * FROM b0");
+    sql.push("), b AS MATERIALIZED (SELECT * FROM b0");
     if let Pass::Buckets { groups, .. } = pass {
         let groups = serde_json::to_string(groups).map_err(|err| {
             Error::new(ErrorCode::Internal, "cannot encode aggregation groups").with_source(err)
@@ -258,9 +262,10 @@ async fn run(store: &SqliteStore, sql: Sql, measures: usize) -> Result<Vec<Raw>>
 
 /// Reads a group key back: a JSON array of tagged texts or `null`.
 fn decode_key(text: &str) -> Result<Vec<Option<GroupValue>>> {
+    // The key is built from stored attributes: one that does not read back is bad data.
     let bad = || {
         Error::new(
-            ErrorCode::Internal,
+            ErrorCode::Backend,
             format!("bad aggregation group key {text}"),
         )
     };
