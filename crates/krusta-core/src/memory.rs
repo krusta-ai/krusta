@@ -32,7 +32,7 @@ use crate::connector::{
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
-use crate::journal::{StepRecord, StepState};
+use crate::journal::{StepRecord, StepState, check_begin_step, check_finish_step};
 use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -150,40 +150,6 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
         )));
     }
     ensure_same_tenant(tenant, &to.tenant_id)
-}
-
-/// The argument checks of `begin_step`: tenant and fence first, then a first attempt.
-fn check_begin(tenant: &TenantId, record: &StepRecord, fence: &Fence) -> Result<()> {
-    ensure_same_tenant(tenant, &record.tenant_id)?;
-    ensure_fence_for(fence, &record.run_id)?;
-    if record.state != StepState::Started || record.attempt != 1 {
-        return Err(Error::invalid_input(format!(
-            "begin_step: step {} of run `{}` must be started, attempt 1",
-            record.seq, record.run_id
-        )));
-    }
-    Ok(())
-}
-
-/// The argument checks of `finish_step`: the run first, then tenant and fence, then an
-/// outcome.
-fn check_finish(tenant: &TenantId, record: &StepRecord, run: &Run, fence: &Fence) -> Result<()> {
-    if run.id != record.run_id {
-        return Err(Error::invalid_input(format!(
-            "finish_step: run `{}` given for a step of run `{}`",
-            run.id, record.run_id
-        )));
-    }
-    ensure_same_tenant(tenant, &record.tenant_id)?;
-    ensure_same_tenant(tenant, &run.tenant_id)?;
-    ensure_fence_for(fence, &record.run_id)?;
-    if record.state == StepState::Started {
-        return Err(Error::invalid_input(format!(
-            "finish_step: step {} of run `{}` has no outcome",
-            record.seq, record.run_id
-        )));
-    }
-    Ok(())
 }
 
 fn step_not_found(run: &RunId, seq: u64) -> Error {
@@ -583,7 +549,7 @@ impl RunStore for MemoryStore {
         record: &StepRecord,
         fence: &Fence,
     ) -> Result<()> {
-        check_begin(tenant, record, fence)?;
+        check_begin_step(tenant, record, fence)?;
         let mut state = lock(&self.state)?;
         state.ensure_current(tenant, fence)?;
         let journal = state.steps.entry(key(tenant, &record.run_id)).or_default();
@@ -633,7 +599,7 @@ impl RunStore for MemoryStore {
         run: &Run,
         fence: &Fence,
     ) -> Result<()> {
-        check_finish(tenant, record, run, fence)?;
+        check_finish_step(tenant, record, run, fence)?;
         let mut state = lock(&self.state)?;
         state.ensure_current(tenant, fence)?;
         let step = state

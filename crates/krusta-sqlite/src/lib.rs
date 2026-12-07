@@ -31,6 +31,8 @@
 //! the trace store of RFC 0013 ([`TraceStore`](krusta_core::connector::TraceStore)).
 //! Schema version 7 adds `journal_seq` and `state_version` to `krusta_checkpoints`
 //! (RFC 0012); checkpoints written before it read with no journal position and version 0.
+//! Schema version 8 adds `krusta_steps`, the run journal of RFC 0012, deleted with its
+//! run.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads

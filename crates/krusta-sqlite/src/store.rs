@@ -12,6 +12,7 @@ use krusta_core::connector::{
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::journal::{StepRecord, check_begin_step, check_finish_step};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -20,6 +21,8 @@ use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
+
+mod journal;
 
 /// Embedded migrations, in order. Migration `i` brings the schema from `user_version = i`
 /// to `i + 1`. Never edit one that has shipped: add a new file instead.
@@ -31,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0005_run_claims.sql"),
     include_str!("sql/0006_traces.sql"),
     include_str!("sql/0007_checkpoint_journal.sql"),
+    include_str!("sql/0008_run_journal.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -1042,6 +1046,77 @@ impl RunStore for SqliteStore {
             transition_in(tx, &tenant, &id, from, &body)
         })
         .await
+    }
+
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_begin_step(tenant, record, fence)?;
+        let row = journal::StartedRow::new(record)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| journal::begin(tx, &tenant, &fence, &row))
+            .await
+    }
+
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, run)?;
+        let seq = journal::seq_column(seq)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| journal::retry(tx, &tenant, &fence, seq, expected_attempt))
+            .await
+    }
+
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_finish_step(tenant, record, run, fence)?;
+        let row = journal::OutcomeRow::new(record, run)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| journal::finish(tx, &tenant, &fence, &row))
+            .await
+    }
+
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        let tenant = tenant.clone();
+        let run = run.clone();
+        self.call(move |conn| journal::get_step(conn, &tenant, &run, seq))
+            .await
+    }
+
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        let tenant = tenant.clone();
+        let run = run.clone();
+        let page = page.clone();
+        self.call(move |conn| journal::list_steps(conn, &tenant, &run, after, &page))
+            .await
     }
 
     async fn list_lapsed_claims(

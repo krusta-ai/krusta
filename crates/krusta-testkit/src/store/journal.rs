@@ -8,10 +8,12 @@ use krusta_core::ErrorCode;
 use krusta_core::claim::{ClaimOutcome, ClaimTtl, RunClaim};
 use krusta_core::connector::Store;
 use krusta_core::id::{AgentId, RunId, WorkerId};
-use krusta_core::journal::{Payload, StepKind, StepRecord, StepState};
+use krusta_core::id::{ToolCallId, ToolName};
+use krusta_core::journal::{ArgumentsHash, Payload, StepKind, StepRecord, StepState};
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::time::Timestamp;
+use krusta_core::tool::ToolEffect;
 
 use super::{acme, local, unsupported};
 
@@ -25,6 +27,23 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     stale_fences_write_no_steps(make()).await;
     mismatched_arguments_write_no_steps(make()).await;
     journals_stay_in_their_tenant(make()).await;
+    steps_read_back_and_page_in_order(make()).await;
+}
+
+/// For a backend's own tests: panics unless `store` keeps run claims and a journal, so the
+/// checks of [`run_all`] run on it instead of being skipped.
+pub async fn keeps_a_journal(store: impl Store) {
+    let (run, _claim) = journaled_run(&store)
+        .await
+        .expect("the store keeps run claims and a journal");
+    assert!(
+        store
+            .get_step(&local(), &run.id, 0)
+            .await
+            .expect("get_step")
+            .is_some(),
+        "begin_step wrote no step"
+    );
 }
 
 /// A stored, running, claimed run, or `None` when the store has no claims.
@@ -134,6 +153,106 @@ async fn seqs(store: &impl Store, run: &RunId, after: Option<u64>) -> Vec<u64> {
         .iter()
         .map(|step| step.seq)
         .collect()
+}
+
+/// Records read back as written, with `get_step` and `list_steps`, and pages of
+/// `list_steps` follow each other in `seq` order, also after `after`.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "a flat list of assertions, each one line of the contract"
+)]
+pub async fn steps_read_back_and_page_in_order(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let written = write_tool_steps(&store, &run, &claim).await;
+    for record in &written {
+        assert_eq!(
+            store
+                .get_step(&local(), &run.id, record.seq)
+                .await
+                .expect("get_step")
+                .as_ref(),
+            Some(record),
+            "step {} read back otherwise",
+            record.seq
+        );
+    }
+    assert_eq!(list_two_at_a_time(&store, &run.id, None).await, written);
+    assert_eq!(
+        list_two_at_a_time(&store, &run.id, Some(1)).await,
+        written[2..]
+    );
+    assert_eq!(seqs(&store, &run.id, Some(4)).await, Vec::<u64>::new());
+    assert_eq!(
+        seqs(&store, &run.id, Some(u64::MAX)).await,
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        store
+            .get_step(&local(), &run.id, u64::MAX)
+            .await
+            .expect("get_step (u64::MAX)"),
+        None
+    );
+}
+
+/// Adds tool calls 1 to 4 after the model call 0 of `journaled_run`, finishes step 2, and
+/// returns the five records as stored.
+async fn write_tool_steps(store: &impl Store, run: &Run, claim: &RunClaim) -> Vec<StepRecord> {
+    let fence = claim.fence();
+    let mut written = vec![
+        store
+            .get_step(&local(), &run.id, 0)
+            .await
+            .expect("get_step")
+            .expect("step 0 is stored"),
+    ];
+    for seq in 1..5 {
+        let mut record = step(&run.id, seq);
+        let arguments = serde_json::json!({ "seq": seq });
+        record.kind = StepKind::ToolCall {
+            call_id: ToolCallId::generate(),
+            name: ToolName::from_static("lookup"),
+            arguments_hash: ArgumentsHash::of(&arguments),
+            arguments: Payload::Inline { value: arguments },
+            effect: ToolEffect::Idempotent,
+        };
+        store
+            .begin_step(&local(), &record, &fence)
+            .await
+            .expect("begin_step");
+        written.push(record);
+    }
+    let finished = completed(written[2].clone(), 1);
+    store
+        .finish_step(&local(), &finished, run, &fence)
+        .await
+        .expect("finish_step");
+    written[2] = finished;
+    written
+}
+
+/// Every record of `run` after `after`, read in pages of two.
+async fn list_two_at_a_time(
+    store: &impl Store,
+    run: &RunId,
+    after: Option<u64>,
+) -> Vec<StepRecord> {
+    let mut read = Vec::new();
+    let mut page = PageRequest::first(2);
+    loop {
+        let listed = store
+            .list_steps(&local(), run, after, &page)
+            .await
+            .expect("list_steps");
+        assert!(listed.items.len() <= 2, "a page holds at most its limit");
+        read.extend(listed.items);
+        match listed.next_cursor {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => return read,
+        }
+    }
 }
 
 /// `begin_step` takes only the run's next `seq`: 0 first, then the highest plus one, so
