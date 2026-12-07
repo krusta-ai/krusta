@@ -510,6 +510,19 @@ impl ScoreInput {
         &self.turns
     }
 
+    /// Replaces the turns, keeping everything else (code that narrows a run before a
+    /// scorer sees it). Fails with `invalid_input` when `turns` is empty; then nothing
+    /// changes.
+    pub fn set_turns(&mut self, turns: Vec<ScoreTurn>) -> Result<()> {
+        if turns.is_empty() {
+            return Err(Error::invalid_input(
+                "a score input needs at least one turn",
+            ));
+        }
+        self.turns = turns;
+        Ok(())
+    }
+
     /// The input of the first turn.
     pub fn input(&self) -> &[Message] {
         self.turns.first().map_or(&[], |turn| &turn.input)
@@ -1227,6 +1240,12 @@ mod tests {
         assert_eq!(first.output_text(), "a");
         assert_eq!(first.expected_text(), Some("b"));
         assert!(input.first_turns(NonZeroUsize::new(3).unwrap()).is_none());
+        let mut cut = input.clone();
+        assert!(cut.set_turns(Vec::new()).is_err());
+        assert_eq!(cut, input);
+        cut.set_turns(input.turns()[1..].to_vec()).unwrap();
+        assert_eq!(cut.input_text(), "2");
+        assert_eq!(cut.expected_text(), Some("b"));
     }
 
     #[test]

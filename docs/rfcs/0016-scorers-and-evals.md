@@ -248,6 +248,9 @@ impl ScoreInput {
     #[must_use] pub fn with_system(self, system: impl Into<String>) -> Self;
 
     pub fn turns(&self) -> &[ScoreTurn];
+    /// Replaces the turns, keeping the rest (`Prepare` narrows runs with it);
+    /// `invalid_input` when `turns` is empty.
+    pub fn set_turns(&mut self, turns: Vec<ScoreTurn>) -> Result<()>;
     /// The input of the first turn: what most single-answer scorers grade against.
     pub fn input(&self) -> &[Message];
     /// Every output message of every turn, in order (the accumulated output).
@@ -391,9 +394,10 @@ The rules, in one place:
 ```rust
 /// How a scorer calls its judge model. Built with `JudgeConfig::builder(model)`.
 ///
-/// Defaults: temperature 0, 2 attempts per step, 60 s timeout per attempt, 4,096 output
-/// tokens. `build()` fails with `invalid_input` for 0 attempts, more than 10, or a zero
-/// timeout (rule 32). `Debug` is written by hand (it shows the model's `info()`).
+/// Defaults: temperature 0, 2 attempts per step, 60 s timeout per attempt, a 1 s retry
+/// backoff that doubles, 4,096 output tokens. `build()` fails with `invalid_input` for 0
+/// attempts, more than 10, a zero timeout, or a negative or non-finite temperature
+/// (rule 32). `Debug` is written by hand (it shows the model's `info()`).
 #[derive(Clone)]
 pub struct JudgeConfig {
     model: Arc<dyn ModelProvider>,
@@ -402,6 +406,8 @@ pub struct JudgeConfig {
     settings: ModelSettings,
     max_attempts: u8,
     timeout: Duration,
+    /// First wait before a retry after `rate_limited` or `timeout` (`.backoff(..)`).
+    backoff: Duration,
 }
 
 /// An anchored scale for rubric-style judges: the judge answers a number in `[min, max]`

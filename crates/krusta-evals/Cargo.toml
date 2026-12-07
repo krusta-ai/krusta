@@ -1,0 +1,27 @@
+[package]
+name = "krusta-evals"
+description = "Scorers and evals for Krusta agents: checks, LLM judges and evals that run under cargo test."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["ai", "agents", "evals", "llm", "testing"]
+categories = ["development-tools::testing", "asynchronous"]
+
+[dependencies]
+krusta-core.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# `time`: the judge's per-attempt timeout and retry backoff. Not the workspace entry,
+# which also turns on the multi-threaded runtime and macros.
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -232,6 +232,11 @@ pub use krusta_laravel as laravel;
 #[cfg_attr(docsrs, doc(cfg(feature = "sandbox")))]
 pub use krusta_sandbox as sandbox;
 
+/// Scorers, LLM judges and evals that run under `cargo test` (RFC 0016). Feature `evals`.
+#[cfg(feature = "evals")]
+#[cfg_attr(docsrs, doc(cfg(feature = "evals")))]
+pub use krusta_evals as evals;
+
 /// Built-in agent tools: `http_fetch`, a `GET` of public URLs with SSRF protection, and
 /// `ask_user`, a question to a person answered through tool approval. Feature `tools`.
 #[cfg(feature = "tools")]
