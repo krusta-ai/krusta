@@ -50,6 +50,10 @@ impl RedisCache {
     }
 
     /// Replaces the key prefix (default `krusta:cache:`).
+    ///
+    /// Do not use the prefix of a [`RedisStore`](crate::RedisStore): cache keys would
+    /// share the store's key space, so a cache key could name a store record. See the
+    /// [crate docs](crate#deployment-notes).
     #[must_use]
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
