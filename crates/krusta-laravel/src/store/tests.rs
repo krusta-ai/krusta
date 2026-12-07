@@ -91,14 +91,22 @@ enum Tables {
     Current,
     /// The migrations before tenants (RFC 0011).
     BeforeTenants,
+    /// No tables.
+    None,
 }
 
 async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
-    schema::create_tables(&connection).await.unwrap();
-    schema::create_queued_runs_table(&connection).await.unwrap();
     match tables {
-        Tables::Current => schema::add_tenants(&connection).await.unwrap(),
-        Tables::BeforeTenants => {}
+        Tables::Current => {
+            schema::create_tables(&connection).await.unwrap();
+            schema::create_queued_runs_table(&connection).await.unwrap();
+            schema::add_tenants(&connection).await.unwrap();
+        }
+        Tables::BeforeTenants => {
+            schema::create_tables(&connection).await.unwrap();
+            schema::create_queued_runs_table(&connection).await.unwrap();
+        }
+        Tables::None => {}
     }
     LaravelStore::new(connection)
 }
