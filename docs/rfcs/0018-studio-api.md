@@ -314,8 +314,10 @@ pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
 - Ranges differ by provider. `ModelProvider` gains a provided
   `check_settings(&ModelSettings) -> Result<()>` (default `Ok`), and `accept_settings`
   calls it, so a bad choice is `invalid_input` before a run exists. `RigModel` checks that
-  the values are finite and in range and, through rig's model catalog, that the model
-  takes them (for example `temperature` and `top_p` together). Nothing is clamped. An
+  the values are finite and in range, then builds the request as `convert` does and calls
+  rig's `DynModel::check` (a dry run of the wire that sends nothing and applies the
+  catalog's sampling rules and the wire's own, such as Claude's "`temperature` or `top_p`,
+  not both"), mapping `CheckError::Unsupported` to `invalid_input`. Nothing is clamped. An
   agent's own configured settings that a model refuses still answer `unsupported` at send
   time, as today.
 - `AgentBuilder::allow_model(model: impl ModelProvider + 'static)` adds a model a client
