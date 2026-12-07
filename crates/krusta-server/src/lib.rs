@@ -17,7 +17,8 @@
 //!
 //! What it gives you:
 //!
-//! - JSON routes for agents, runs, threads, traces and datasets under `/v1`.
+//! - JSON routes for agents, runs, threads, traces, datasets, feedback and scores under
+//!   `/v1`.
 //! - Runs that outlive the request, streamed as Server-Sent Events. A client that loses
 //!   the connection reconnects to `/v1/runs/{id}/events` with `Last-Event-ID` and gets
 //!   exactly the events it missed ([`StreamConfig`] bounds what is kept).
@@ -37,6 +38,7 @@ mod recovery;
 mod routes;
 mod runs;
 mod scoped;
+mod scores;
 mod state;
 mod traces;
 
@@ -54,7 +56,7 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::{AuditSink, DatasetStore, Store, TraceStore};
+use krusta_core::connector::{AuditSink, DatasetStore, ScoreStore, Store, TraceStore};
 use krusta_core::memory::MemoryStore;
 use krusta_core::observe::RetentionPolicy;
 use krusta_core::runner::AgentRunner;
@@ -122,7 +124,7 @@ pub struct ServerBuilder {
     trace_retention: Option<RetentionPolicy>,
     trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
-    datasets: Option<Arc<dyn DatasetStore>>,
+    evals: state::EvalStores,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
@@ -230,7 +232,23 @@ impl ServerBuilder {
     /// write body is at most 64 MiB, parsed off the runtime; other bodies keep Axum's
     /// default limit (2 MiB).
     pub fn datasets(mut self, datasets: Arc<dyn DatasetStore>) -> Self {
-        self.datasets = Some(datasets);
+        self.evals.datasets = Some(datasets);
+        self
+    }
+
+    /// Serves feedback and scores from `scores` (RFC 0017): `POST /v1/feedback`,
+    /// `GET /v1/runs/{id}/scores`, `GET /v1/traces/{id}/scores`, `GET /v1/scores` and
+    /// `GET, DELETE /v1/scores/{id}`. Without it those routes answer `unsupported`.
+    ///
+    /// With authentication on, a caller sends feedback on the runs and traces it may read
+    /// and becomes its author. Listing every score of the tenant needs the `owner` role at
+    /// the tenant level (`policy_denied` otherwise); the scores of one run or trace show a
+    /// tenant owner every record and any other reader only the feedback it wrote. A
+    /// feedback or review record can be read and deleted by its author, every record by a
+    /// tenant owner. Feedback by trace id alone needs the trace store
+    /// ([`trace_store`](Self::trace_store)).
+    pub fn scores(mut self, scores: Arc<dyn ScoreStore>) -> Self {
+        self.evals.scores = Some(scores);
         self
     }
 
@@ -398,7 +416,7 @@ impl ServerBuilder {
                 timeout: self.trace_timeout,
             },
             self.audit,
-            self.datasets,
+            self.evals,
         );
 
         let auth_state = auth::AuthState {
@@ -510,7 +528,7 @@ impl Server {
             trace_retention: None,
             trace_timeout: traces::DEFAULT_QUERY_TIMEOUT,
             audit: None,
-            datasets: None,
+            evals: state::EvalStores::default(),
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),

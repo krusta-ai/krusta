@@ -140,6 +140,7 @@ pub(crate) fn protected() -> Router<ServerState> {
                 .route_layer(axum::middleware::from_fn(access::tenant_owner_only)),
         )
         .merge(crate::datasets::routes())
+        .merge(crate::scores::routes())
 }
 
 /// The public routes under `/v1`.

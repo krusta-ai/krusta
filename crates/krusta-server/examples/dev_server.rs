@@ -7,8 +7,8 @@
 //! - Agent `echo` answers with the text of the user's last message. When that text is
 //!   `suspend`, the run suspends instead; resuming it finishes with `resumed`.
 //! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`). Its user is the tenant's
-//!   owner, so the dataset routes, which need that role, answer too.
-//! - Datasets in memory, empty at start.
+//!   owner, so the dataset and score routes, which need that role, answer too.
+//! - Datasets and scores in memory, empty at start.
 //! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`, for a
 //!   finished run owned by the token's user (traces are visible to their run's owner).
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
@@ -26,7 +26,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::connector::{Store, StoreExporter, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
-use krusta_core::memory::{MemoryDatasetStore, MemoryStore, MemoryTraceStore};
+use krusta_core::memory::{MemoryDatasetStore, MemoryScoreStore, MemoryStore, MemoryTraceStore};
 use krusta_core::message::{Message, Role};
 use krusta_core::principal::Principal;
 use krusta_core::principal::ProjectRole;
@@ -232,6 +232,7 @@ async fn main() -> Result<()> {
         .store(store)
         .trace_store(traces)
         .datasets(Arc::new(MemoryDatasetStore::default()))
+        .scores(Arc::new(MemoryScoreStore::default()))
         .auth(Arc::new(OwnerAuth(SimpleAuth::new().token(token, USER)?)))
         .build()?;
 
