@@ -21,6 +21,15 @@
       "$ref": "#/$defs/Timestamp",
       "description": "Creation time."
     },
+    "journal_seq": {
+      "description": "The highest journal `seq` such that every record at or below it is finished and\nincluded in `state` (RFC 0012). `None` before the first effect finishes. With\nparallel calls that finish out of order, it stays below the first one still running.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "run_id": {
       "$ref": "#/$defs/RunId",
       "description": "Run the checkpoint belongs to."
@@ -33,6 +42,13 @@
     },
     "state": {
       "description": "Opaque state, owned by the agent or workflow engine."
+    },
+    "state_version": {
+      "default": 0,
+      "description": "Version of the shape of `state`, owned by the engine. An engine that reads a newer\nversion than it knows fails with `backend`; an older one is migrated by the engine.\nCheckpoints written before this field existed read as 0.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
     }
   },
   "required": [

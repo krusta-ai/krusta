@@ -345,6 +345,8 @@ async fn concurrent_checkpoints_with_the_same_seq_let_exactly_one_win() {
                 seq,
                 state: serde_json::json!({ "seq": seq }),
                 created_at: Timestamp::now(),
+                journal_seq: None,
+                state_version: 0,
             };
             let local = TenantId::local();
             let (a, b) = tokio::join!(
@@ -516,9 +518,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(5));
+    assert_eq!(schema_version(&db, "store").await, Some(6));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(5));
+    assert_eq!(schema_version(&db, "store").await, Some(6));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -549,7 +551,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(5));
+    assert_eq!(schema_version(&db, "store").await, Some(6));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(
         store

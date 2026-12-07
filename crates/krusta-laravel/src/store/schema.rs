@@ -2,7 +2,8 @@
 //! resources, run claims and named leases.
 //!
 //! The package migrations in `database/migrations` call [`create_tables`],
-//! [`create_queued_runs_table`], [`add_tenants`] and [`create_run_claims_tables`]; tests call
+//! [`create_queued_runs_table`], [`add_tenants`], [`create_run_claims_tables`] and
+//! [`add_checkpoint_journal_fields`]; tests call
 //! them directly on a connection made without an app. A released migration never changes,
 //! so a table added later gets its own statements and its own migration.
 //!
@@ -215,6 +216,82 @@ pub(crate) async fn create_run_claims_tables(connection: &AnyConnection) -> lara
                 .await
         }
         Driver::MySql | Driver::MariaDb => run(connection, MYSQL_RUN_CLAIMS).await,
+    }
+}
+
+/// Checkpoint journal fields (RFC 0012) on PostgreSQL: the columns of `krusta-postgres`
+/// store schema 6, which it also records in `krusta_schema_versions`.
+const POSTGRES_CHECKPOINT_JOURNAL: &str = include_str!("sql/postgres_checkpoint_journal.sql");
+
+/// Checkpoint journal fields on SQLite: the columns of `krusta-sqlite` (schema 7).
+const SQLITE_CHECKPOINT_JOURNAL: [&str; 2] = [
+    "ALTER TABLE krusta_checkpoints ADD COLUMN journal_seq INTEGER CHECK (journal_seq >= 0)",
+    "ALTER TABLE krusta_checkpoints ADD COLUMN state_version INTEGER NOT NULL DEFAULT 0
+        CHECK (state_version BETWEEN 0 AND 4294967295)",
+];
+
+/// Checkpoint journal fields on MySQL and MariaDB: each column with the statement that adds
+/// it.
+pub(super) const MYSQL_CHECKPOINT_JOURNAL: [(&str, &str); 2] = [
+    (
+        "journal_seq",
+        "ALTER TABLE krusta_checkpoints ADD COLUMN journal_seq BIGINT NULL \
+         CHECK (journal_seq >= 0)",
+    ),
+    (
+        "state_version",
+        "ALTER TABLE krusta_checkpoints ADD COLUMN state_version BIGINT NOT NULL DEFAULT 0 \
+         CHECK (state_version BETWEEN 0 AND 4294967295)",
+    ),
+];
+
+/// Adds `journal_seq` and `state_version` to `krusta_checkpoints` for the connection's
+/// driver, unless they exist. Existing checkpoints get no journal position and state
+/// version 0.
+pub(crate) async fn add_checkpoint_journal_fields(
+    connection: &AnyConnection,
+) -> laravel::Result<()> {
+    match connection.driver() {
+        Driver::Postgres => {
+            connection
+                .transaction(async |tx| {
+                    // The lock `krusta-postgres` holds while it migrates, as in
+                    // [`add_tenants`].
+                    tx.query("SELECT pg_advisory_xact_lock(118139340944481)")
+                        .statement()
+                        .await?;
+                    tx.query(POSTGRES_CHECKPOINT_JOURNAL).unprepared().await?;
+                    Ok(())
+                })
+                .await
+        }
+        Driver::Sqlite => {
+            connection
+                .transaction(async |tx| {
+                    let found = tx
+                        .query(
+                            "SELECT 1 FROM pragma_table_info('krusta_checkpoints') \
+                             WHERE name = 'journal_seq'",
+                        )
+                        .select_one()
+                        .await?;
+                    if found.is_none() {
+                        for statement in SQLITE_CHECKPOINT_JOURNAL {
+                            tx.query(statement).statement().await?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+        }
+        Driver::MySql | Driver::MariaDb => {
+            for (column, statement) in MYSQL_CHECKPOINT_JOURNAL {
+                if !mysql_has_column(connection, "krusta_checkpoints", column).await? {
+                    connection.query(statement).statement().await?;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -641,10 +718,19 @@ async fn mysql_key_by_tenant(connection: &AnyConnection) -> laravel::Result<()> 
 }
 
 async fn mysql_has_tenant_column(connection: &AnyConnection, table: &str) -> laravel::Result<bool> {
+    mysql_has_column(connection, table, "tenant_id").await
+}
+
+/// Whether `table` has `column` on MySQL or MariaDB.
+async fn mysql_has_column(
+    connection: &AnyConnection,
+    table: &str,
+    column: &str,
+) -> laravel::Result<bool> {
     let found = db::query!(
         connection,
         "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() \
-         AND table_name = {table} AND column_name = 'tenant_id'"
+         AND table_name = {table} AND column_name = {column}"
     )
     .select_one()
     .await?;

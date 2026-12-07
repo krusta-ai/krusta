@@ -53,6 +53,8 @@ fn checkpoint(run_id: &RunId, seq: u64) -> Checkpoint {
         seq,
         state: serde_json::json!({ "seq": seq }),
         created_at: Timestamp::now(),
+        journal_seq: None,
+        state_version: 0,
     }
 }
 
