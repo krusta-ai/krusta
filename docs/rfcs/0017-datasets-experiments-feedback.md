@@ -1311,12 +1311,12 @@ pub trait DatasetStore: Send + Sync {
     /// below.
     async fn write_items(&self, tenant: &TenantId, dataset: &DatasetId, write: &ItemWrite)
         -> Result<DatasetVersion>;
-    /// Writes `items` into a dataset that has no version yet, keeping their ids, as
-    /// version 1. `conflict` when the dataset already has a version; at most 100 000
+    /// Writes `items` into a dataset that has no version yet, keeping their ids (an item
+    /// without one gets a new id), as version 1. `conflict` when the dataset already has a version; at most 100 000
     /// items; atomic. Backends may write in chunks inside one transaction.
     async fn import_items(&self, tenant: &TenantId, dataset: &DatasetId, items: &[NewItem])
         -> Result<DatasetVersion>;
-    /// The item as of `version` (latest when `None`); `None` when absent or deleted then.
+    /// The item as of `version` (latest when `None`); `None` when absent, deleted or hidden then.
     async fn get_item(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         version: Option<DatasetVersion>) -> Result<Option<DatasetItem>>;
     /// Items as of `version` (latest when `None`), by item id in byte order (SQL stores
@@ -1324,7 +1324,10 @@ pub trait DatasetStore: Send + Sync {
     async fn list_items(&self, tenant: &TenantId, dataset: &DatasetId,
         version: Option<DatasetVersion>, filter: &ItemFilter, page: &PageRequest)
         -> Result<Page<DatasetItem>>;
-    /// Every revision of an item, oldest first.
+    /// Every revision of an item, oldest first; empty for an item that is missing,
+    /// purged or hidden. Cursors of `list_datasets` (a name), `list_items` (an item id),
+    /// `item_history` and `list_versions` (a version) are parsed by helpers in
+    /// `krusta_core::dataset`, so every backend reads the same cursors.
     async fn item_history(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         page: &PageRequest) -> Result<Page<ItemRevision>>;
     /// Versions of a dataset, newest first.
@@ -1386,10 +1389,12 @@ pub struct VersionInfo { pub version: DatasetVersion, pub created_at: Timestamp,
 - An empty write (no upsert, no delete) is `invalid_input`; so is an id that appears twice
   in `upsert`, twice in `delete`, or in both.
 - A `NewItem` without `id` creates an item with a new id. With an `id`, it updates that
-  item; an id the dataset never had, or one deleted at the latest version, is
+  item; an id the dataset never had, or one deleted or hidden at the latest version, is
   `not_found` (`import_items` is the only way to choose ids; a deleted item is not
   revived, write a new one).
-- Deleting an id that is absent or already deleted at the latest version is `not_found`.
+- Deleting an id that is absent, already deleted or hidden at the latest version is
+  `not_found`.
+- Without `expected_version`, concurrent writes all succeed, as consecutive versions.
 - A schema set on the dataset is checked for every upserted item; a failure is
   `invalid_input` naming the item's index, and nothing is written.
 - Any error writes nothing and creates no version.
@@ -1551,7 +1556,7 @@ the same database as the trace store of RFC 0013, so a trace and its scores are 
 connection away; the traits stay separate so that a ClickHouse trace store (#60) can sit
 next to a Postgres score store.
 
-`krusta_testkit::{dataset, experiment, score}::run_all` check the contract: versions and
+`krusta_testkit::{dataset_store, experiment_store, score_store}::run_all` check the contract: versions and
 history, `expected_version` conflicts, delete versus purge, reading old versions, two
 tenants with the same ids, atomic batches, paging, joins of results and scores, the
 review rules.

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use krusta_core::connector::{Cache, Store};
 use krusta_core::memory::{
-    MemoryAuditSink, MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryTraceStore,
-    MemoryVectorStore,
+    MemoryAuditSink, MemoryBlobStore, MemoryCache, MemoryDatasetStore, MemoryQueue, MemoryStore,
+    MemoryTraceStore, MemoryVectorStore,
 };
 
 #[tokio::test]
@@ -258,4 +258,53 @@ async fn store_exporter_conforms() {
     use std::sync::Arc;
     krusta_testkit::trace::run_all(|| StoreExporter::new(Arc::new(MemoryTraceStore::default())))
         .await;
+}
+
+#[tokio::test]
+async fn memory_dataset_store_conforms() {
+    krusta_testkit::dataset_store::run_all(MemoryDatasetStore::new).await;
+    let shared: Arc<dyn krusta_core::connector::DatasetStore> = Arc::new(MemoryDatasetStore::new());
+    krusta_testkit::dataset_store::run_all(|| shared.clone()).await;
+}
+
+/// Writes from several threads at once: the writer gate gives each the next version,
+/// where two writers that read the same latest version would otherwise collide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_dataset_writes_from_many_threads_get_consecutive_versions() {
+    use krusta_core::connector::DatasetStore;
+    use krusta_core::dataset::{ItemWrite, NewDataset, NewItem};
+    use krusta_core::id::{DatasetName, TenantId};
+
+    let store = Arc::new(MemoryDatasetStore::new());
+    let tenant = TenantId::local();
+    let dataset = store
+        .create_dataset(
+            &tenant,
+            &NewDataset::new(DatasetName::try_from("many").unwrap()),
+        )
+        .await
+        .unwrap();
+    let tasks: Vec<_> = (0..32)
+        .map(|n| {
+            let store = store.clone();
+            let tenant = tenant.clone();
+            let id = dataset.id.clone();
+            tokio::spawn(async move {
+                let items = (0..200)
+                    .map(|i| {
+                        NewItem::new(serde_json::json!(format!("{n}-{i}-{}", "x".repeat(512))))
+                    })
+                    .collect();
+                store
+                    .write_items(&tenant, &id, &ItemWrite::default().with_upsert(items))
+                    .await
+            })
+        })
+        .collect();
+    let mut versions = Vec::new();
+    for task in tasks {
+        versions.push(task.await.unwrap().expect("every write succeeds").get());
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (1..=32).collect::<Vec<_>>());
 }
