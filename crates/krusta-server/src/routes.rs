@@ -127,13 +127,14 @@ pub(crate) fn protected() -> Router<ServerState> {
         )
         .route("/threads/{thread_id}/messages", get(list_messages))
         .route("/traces", get(list_traces))
-        .route("/traces/query", post(query_traces))
         .route("/traces/{trace_id}", get(get_trace))
         .merge(
-            // Span queries and aggregations look inside traces the caller may not own
-            // (RFC 0013, "HTTP routes"). The layer refuses other callers before the body
-            // is read.
+            // Trace and span queries and aggregations look inside traces the caller may
+            // not own (RFC 0013, "HTTP routes"): a `has_span` or attribute condition
+            // matches on any span. The layer refuses other callers before the body is
+            // read.
             Router::new()
+                .route("/traces/query", post(query_traces))
                 .route("/spans/query", post(query_spans))
                 .route("/traces/aggregate", post(aggregate_traces))
                 .route_layer(axum::middleware::from_fn(access::tenant_owner_only)),
@@ -468,6 +469,7 @@ async fn query_traces(
     CallerContext(context): CallerContext,
     ApiJson(body): ApiJson<TraceQueryRequest>,
 ) -> ApiResult<Json<Page<TraceSummary>>> {
+    access::require_tenant_owner(&context)?;
     let page = page(body.limit, body.cursor)?;
     body.filter.check()?;
     let store = traces(&state)?;

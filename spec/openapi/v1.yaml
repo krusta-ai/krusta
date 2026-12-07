@@ -298,8 +298,10 @@ paths:
       summary: Query traces
       description: >
         Traces whose root matches `filter.root` and, when set, with some span matching
-        `filter.has_span`, newest first by root span start. Only traces whose runs the
-        caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than
+        `filter.has_span`, newest first by root span start. The filter looks inside
+        traces the caller may not own, so with authentication on it needs the `owner`
+        role at the tenant level (403 policy_denied otherwise). Only traces whose runs
+        the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than
         `limit` items, even none while `next_cursor` is set; keep paging. Answers 501
         unsupported when the server keeps no trace store.
       requestBody:
@@ -319,6 +321,7 @@ paths:
                   items: { type: array, items: { $ref: "../schemas/TraceSummary.schema.json" } }
                   next_cursor: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
         default: { $ref: "#/components/responses/Error" }
   /v1/traces/aggregate:
     post:

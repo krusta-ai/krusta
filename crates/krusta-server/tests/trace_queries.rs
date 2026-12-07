@@ -239,22 +239,26 @@ async fn span_queries_and_aggregations_read_the_callers_tenant() {
     );
 }
 
-/// With authentication on, span queries and aggregations need the `owner` role at the
-/// tenant level; anyone else is `403 policy_denied`, before the body is read.
+/// With authentication on, trace and span queries and aggregations need the `owner` role
+/// at the tenant level; anyone else is `403 policy_denied`, before the body is read.
 #[tokio::test]
-async fn span_queries_and_aggregations_need_a_tenant_owner() {
+async fn trace_queries_and_aggregations_need_a_tenant_owner() {
     let router = router(true, Some(store("acme").await));
     for token in ["acme:member", "acme:project-owner"] {
-        for uri in ["/v1/spans/query", "/v1/traces/aggregate"] {
+        for uri in [
+            "/v1/traces/query",
+            "/v1/spans/query",
+            "/v1/traces/aggregate",
+        ] {
             // The body is not even valid: the role check comes first.
             let (status, answer) = post(&router, Some(token), uri, json!("not a query")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{token} {uri}");
             assert_eq!(answer["error"]["code"], "policy_denied", "{token} {uri}");
         }
     }
-    // Trace queries filter by ownership instead: a member sees no trace (none names a
-    // run of theirs), and is not refused.
-    let (status, page) = post(&router, Some("acme:member"), "/v1/traces/query", json!({})).await;
+    // A tenant owner may query traces, and still sees only those whose runs they own
+    // (RFC 0006, "Traces"): here none.
+    let (status, page) = post(&router, Some("acme:owner"), "/v1/traces/query", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(trace_ids(&page), Vec::<String>::new());
     let (status, _) = post(&router, None, "/v1/spans/query", json!({})).await;

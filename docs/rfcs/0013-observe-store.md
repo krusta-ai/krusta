@@ -600,8 +600,10 @@ runs the store call under a 10 second timeout (`timeout` error code), configurab
 `ServerBuilder`. The ownership rules of RFC 0006 ("Traces") still apply to listings and
 reads, using `TraceSummary.run_ids` instead of reading each trace when `run_ids_complete`
 is `true`, and reading the trace otherwise. When that read comes back `truncated`, the
-trace is refused: runs beyond the 10 000th span would never be checked. Aggregations and span
-queries look inside traces the caller may not own, so with authentication on they need
+trace is refused: runs beyond the 10 000th span would never be checked. Trace queries
+(`POST /v1/traces/query`), span queries and aggregations look inside traces the caller
+may not own (a `has_span` or attribute condition matches on any span, and whether a
+page continues says whether some trace matched), so with authentication on they need
 a caller with `ProjectRole::Owner` at the tenant level (`scope.project_id` is `None`, so
 the role covers every project of the tenant; RFC 0011) and answer `policy_denied` (HTTP 403)
 otherwise. An owner of one project cannot aggregate another project's spans. The spans

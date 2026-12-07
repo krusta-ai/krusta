@@ -252,7 +252,7 @@ export interface paths {
         put?: never;
         /**
          * Query traces
-         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. Only traces whose runs the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. Answers 501 unsupported when the server keeps no trace store.
+         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. The filter looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). Only traces whose runs the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. Answers 501 unsupported when the server keeps no trace store.
          */
         post: operations["queryTraces"];
         delete?: never;
@@ -2645,6 +2645,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
             default: components["responses"]["Error"];
         };
     };

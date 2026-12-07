@@ -2671,13 +2671,39 @@ async fn require_store_fails_without_an_explicit_store() {
     assert!(Arc::ptr_eq(after.state().store(), &store));
 }
 
-/// RFC 0013: `POST /v1/traces/query` lists only the traces whose runs the caller owns,
-/// as `GET /v1/traces` does.
+/// [`SimpleAuth`] whose callers are owners at the tenant level, as trace queries need.
+struct OwnerAuth(SimpleAuth);
+
+#[async_trait::async_trait]
+impl krusta_server::Authenticator for OwnerAuth {
+    async fn authenticate(&self, headers: &axum::http::HeaderMap) -> Result<RequestContext> {
+        let mut context = self.0.authenticate(headers).await?;
+        context.caller = context
+            .caller
+            .with_roles(vec![krusta_core::principal::ProjectRole::Owner]);
+        Ok(context)
+    }
+}
+
+/// RFC 0013: `POST /v1/traces/query` needs a tenant owner, and lists only the traces
+/// whose runs the caller owns, as `GET /v1/traces` does.
 #[tokio::test]
 async fn trace_queries_list_only_owned_traces() {
     use krusta_core::connector::{StoreExporter, TraceExporter};
 
-    let (router, traces) = traced_server();
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(100).unwrap());
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let router = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .auth(Arc::new(OwnerAuth(auth)))
+        .trace_store(traces.clone())
+        .build()
+        .unwrap()
+        .router();
     let mine = start_runs(&router, &["hello"]).await.remove(0);
     let (owned, orphan) = ("a".repeat(32), "b".repeat(32));
     StoreExporter::new(traces)
@@ -2704,4 +2730,9 @@ async fn trace_queries_list_only_owned_traces() {
             .collect();
         assert_eq!(ids, expected, "{token}");
     }
+
+    // A caller who is not a tenant owner is refused.
+    let (plain, _) = traced_server();
+    let res = send(&plain, query(TOKEN)).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
