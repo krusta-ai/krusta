@@ -350,26 +350,10 @@ pub fn summarize(spans: &[SpanRecord]) -> Option<TraceSummary> {
 fn group_value(value: Option<&Value>) -> Option<GroupValue> {
     match value? {
         Value::Bool(b) => Some(GroupValue::Bool(*b)),
-        Value::Number(n) => Some(GroupValue::Number(normalize_number(n))),
+        // `as_f64` is always `Some` without serde_json's `arbitrary_precision`.
+        Value::Number(n) => n.as_f64().and_then(GroupValue::number),
         Value::String(s) => Some(GroupValue::String(s.clone())),
         _ => None,
-    }
-}
-
-/// A number as SQL groups it: by its `f64` value, so `1` and `1.0` are one group (written
-/// `1`), and so are integers too large for an `f64` to tell apart (written as that `f64`).
-fn normalize_number(n: &serde_json::Number) -> serde_json::Number {
-    match n.as_f64() {
-        Some(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "integral and below 2^53, so exact"
-            )]
-            let i = f as i64;
-            i.into()
-        }
-        Some(f) => serde_json::Number::from_f64(f).unwrap_or_else(|| n.clone()),
-        None => n.clone(),
     }
 }
 

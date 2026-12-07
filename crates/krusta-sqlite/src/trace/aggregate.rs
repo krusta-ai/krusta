@@ -282,7 +282,7 @@ fn decode_key(text: &str) -> Result<Vec<Option<GroupValue>>> {
             }
             if let Some(n) = part.strip_prefix("n:") {
                 let f: f64 = n.parse().map_err(|err| bad().with_source(err))?;
-                return Ok(Some(GroupValue::Number(number_value(f).ok_or_else(bad)?)));
+                return GroupValue::number(f).map(Some).ok_or_else(bad);
             }
             match part.as_str() {
                 "b:true" => Ok(Some(GroupValue::Bool(true))),
@@ -291,20 +291,6 @@ fn decode_key(text: &str) -> Result<Vec<Option<GroupValue>>> {
             }
         })
         .collect()
-}
-
-/// A number as groups carry it: an integer when it is integral and exact in an `f64`
-/// (`1`, not `1.0`), as `krusta_core::observe::aggregate` writes it.
-fn number_value(f: f64) -> Option<serde_json::Number> {
-    if f.fract() == 0.0 && f.abs() < 9.0e15 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "integral and below 2^53, so exact"
-        )]
-        let i = f as i64;
-        return Some(i.into());
-    }
-    serde_json::Number::from_f64(f)
 }
 
 /// Highest first measure first, `null` last, then by key text (an order among ties that

@@ -481,7 +481,9 @@ Buckets and groups multiply: a query that could produce more than 10 000 rows (b
 times `limit`) answers `invalid_input` before running.
 
 Groups are formed by value: numbers that are equal as `f64` (`1` and `1.0`) are one
-group, while a number and a string (`1` and `"1"`) are two. Among groups tied on the
+group, while a number and a string (`1` and `"1"`) are two. A number group is written as
+an integer when it is integral and below 9e15 in magnitude, and as its `f64` otherwise
+(`GroupValue::number`, which every backend uses). Among groups tied on the
 first measure the order is up to the backend, including which tied groups make the
 `limit`; the conformance suite compares tied rows without regard to their order.
 

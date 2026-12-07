@@ -504,6 +504,36 @@ pub enum GroupValue {
     String(String),
 }
 
+impl GroupValue {
+    /// The group of a number (RFC 0013): numbers that are equal as `f64` are one group,
+    /// written as an integer when the value is integral and below 9e15 in magnitude (so
+    /// `1.0` is written `1`), and as the `f64` otherwise. `None` for NaN and infinities,
+    /// which JSON cannot hold. Every backend writes number groups with this function, so
+    /// their answers agree.
+    ///
+    /// ```
+    /// use krusta_core::observe::GroupValue;
+    ///
+    /// assert_eq!(GroupValue::number(1.0), Some(GroupValue::Number(1.into())));
+    /// assert_eq!(GroupValue::number(-0.0), GroupValue::number(0.0));
+    /// let large = GroupValue::number(9_007_199_254_740_993_u64 as f64);
+    /// assert_eq!(large, GroupValue::number(9_007_199_254_740_992.0));
+    /// assert_eq!(GroupValue::number(f64::NAN), None);
+    /// ```
+    #[must_use]
+    pub fn number(value: f64) -> Option<Self> {
+        if value.fract() == 0.0 && value.abs() < 9.0e15 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "integral and below 2^53, so exact"
+            )]
+            let integer = value as i64;
+            return Some(Self::Number(integer.into()));
+        }
+        serde_json::Number::from_f64(value).map(Self::Number)
+    }
+}
+
 /// A condition on an attribute value. Tagged with `type`.
 ///
 /// ```
