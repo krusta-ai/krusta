@@ -223,16 +223,43 @@ The engine side, in `krusta-agent` and the workflow crate:
   worker stops writing. That clock counts from when the worker sent the claim or renew
   request, not from the answer, so it always stops before the store's expiry; this is
   what "an effect runs only while the worker holds the run's lease" means above.
-- **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, with a grace period
-  after expiry, one worker lists the runs whose claim lapsed while the run was active and
-  restarts them with `claim_run`; a workflow opts out with `auto_restart_active_runs:
-  false`. A restart that takes a lapsed claim (`takeovers > 0`) renews it with the TTL
-  doubled per takeover, at most 8 times the base, and logs a warning: a run that keeps
-  losing its workers gets more time instead of looping.
-- **Leader.** Workers that share a store elect the recovery worker with a lease row
-  named instead of keyed by run; only the leader lists runs. Its type (not `RunClaim`,
-  which is keyed by tenant and run), the listing of lapsed claims across tenants and the
-  leader lease are added with the recovery loop, in their own PR.
+- **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, one worker lists the
+  runs whose claim lapsed at least a grace period ago (default 30 s) while the run was
+  active, with `list_lapsed_claims`, and restarts each with `claim_run`; a workflow opts
+  out with `auto_restart_active_runs: false`. A restart that takes a lapsed claim
+  (`takeovers > 0`) renews it with the TTL doubled per takeover, at most 8 times the
+  base, and logs a warning: a run that keeps losing its workers gets more time instead
+  of looping.
+- **Leader.** Workers that share a store elect the recovery worker with a `NamedLease`
+  (`run_recovery`), taken and kept with `hold_lease` every tick; only the holder lists
+  runs. Two workers that both believe they lead for a moment are harmless, since each
+  restart goes through `claim_run` and only one claim wins.
+
+```rust
+/// Name of a lease held by one worker at a time; same rules as `ToolName`.
+pub struct LeaseName(String);
+
+#[non_exhaustive]
+pub struct NamedLease { pub name: LeaseName, pub owner: WorkerId, pub expires_at: Timestamp }
+
+#[async_trait]
+pub trait RunStore: Send + Sync {
+    /* ... */
+    /// Claims of any tenant, not released, that expired at least `grace` ago while their
+    /// run was active; oldest first.
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>>;
+    /// Takes the lease when free or already held by `owner`; `None` while another holds it.
+    async fn hold_lease(&self, name: &LeaseName, owner: &WorkerId, ttl: ClaimTtl)
+        -> Result<Option<NamedLease>>;
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()>;
+}
+```
+
+  These three are provided (`unsupported`) and come with run claims. `list_lapsed_claims`
+  and the lease are the only store methods that span tenants (RFC 0011 keeps every other
+  call in one tenant): the recovery worker is part of the deployment and serves every
+  tenant of its store. It never reads a tenant's records, only claims, and restarts each
+  run in that run's own tenant. A `grace` over 24 hours is `invalid_input`.
 - Because a step can run twice (a worker loses its claim after the effect but before its
   record), tools with an effect use the record's `EffectKey` (tenant, run and `seq`) as
   their idempotency key.

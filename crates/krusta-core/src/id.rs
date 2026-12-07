@@ -638,6 +638,22 @@ macro_rules! define_name {
 }
 
 define_name!(
+    /// Name of a lease that workers sharing a store hold one at a time, such as
+    /// `run_recovery` for the worker that restarts lapsed runs (RFC 0012). Same rules as
+    /// [`ToolName`].
+    ///
+    /// ```
+    /// use krusta_core::id::LeaseName;
+    ///
+    /// assert_eq!(LeaseName::try_from("run_recovery")?.as_str(), "run_recovery");
+    /// assert!(LeaseName::try_from("run recovery").is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    LeaseName,
+    "lease name",
+    "Name of a lease held by one worker at a time."
+);
+define_name!(
     /// Name of an external event a run can wait for (a durable wait, RFC 0012), such as
     /// `payment_received`. Same rules as [`ToolName`]: 1 to 64 characters among
     /// `A-Z a-z 0-9 _ -`.
