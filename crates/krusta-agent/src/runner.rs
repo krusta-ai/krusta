@@ -47,6 +47,11 @@ impl AgentRunner for Agent {
         Agent::tools(self)
     }
 
+    /// `true`: the tool loop serves [`RunInput::tool_mocks`] (RFC 0017).
+    fn supports_tool_mocks(&self) -> bool {
+        true
+    }
+
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>> {
         let RunInput {
             run_id,
@@ -54,6 +59,8 @@ impl AgentRunner for Agent {
             resource_id,
             messages,
             context,
+            tool_mocks,
+            experiment,
             ..
         } = input;
         let mut options = GenerateOptions::default().with_context(context);
@@ -66,6 +73,7 @@ impl AgentRunner for Agent {
             options,
             None,
         )?;
+        state.serve_experiment(tool_mocks, experiment);
         if let Err(err) = state.load_history().await {
             end_trace(state.tracer(), Some(SpanError::Run(&err))).await;
             return Err(err);

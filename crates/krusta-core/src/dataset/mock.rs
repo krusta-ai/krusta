@@ -180,6 +180,35 @@ impl MockSet {
         state.fail(ItemFailureKind::MockMismatch, message)
     }
 
+    /// Records that a call of `tool` would make the run wait (an approval) while the run
+    /// belongs to an experiment, which never waits (RFC 0017): the set fails with
+    /// `wait_in_experiment` unless it already failed, and returns its first failure. The
+    /// runner that serves mocks then fails the run.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{MockSet, UnmockedToolPolicy};
+    /// use krusta_core::experiment::ItemFailureKind;
+    /// use krusta_core::id::ToolName;
+    ///
+    /// let mocks = MockSet::new(Vec::new(), UnmockedToolPolicy::Allow);
+    /// let failure = mocks.refuse_wait(&ToolName::try_from("refund")?);
+    /// assert_eq!(failure.kind, ItemFailureKind::WaitInExperiment);
+    /// assert_eq!(mocks.failure(), Some(failure));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn refuse_wait(&self, tool: &ToolName) -> ItemFailure {
+        let mut state = self.lock();
+        state
+            .failure
+            .get_or_insert_with(|| {
+                ItemFailure::new(
+                    ItemFailureKind::WaitInExperiment,
+                    format!("`{tool}` needs approval, and an experiment run never waits"),
+                )
+            })
+            .clone()
+    }
+
     /// Which mocks were used, which were left, and which calls ran for real.
     pub fn report(&self) -> ToolMockReport {
         let state = self.lock();
@@ -582,6 +611,16 @@ mod tests {
         assert!(failed(mocks.take(&search, &json!({}))).is_some());
         assert_eq!(mocks.report().used, Vec::<u32>::new());
         assert_eq!(mocks.report().unused, vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_wait_keeps_an_earlier_failure() -> Result<()> {
+        let mocks = MockSet::new(Vec::new(), UnmockedToolPolicy::Deny);
+        assert!(failed(mocks.take(&tool("search")?, &json!({}))).is_some());
+        let failure = mocks.refuse_wait(&tool("refund")?);
+        assert_eq!(failure.kind, ItemFailureKind::ToolNotMocked);
+        assert_eq!(mocks.failure(), Some(failure));
         Ok(())
     }
 
