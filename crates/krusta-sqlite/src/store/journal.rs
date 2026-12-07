@@ -8,7 +8,7 @@
 
 use krusta_core::claim::Fence;
 use krusta_core::id::{RunId, TenantId};
-use krusta_core::journal::{StepRecord, StepState};
+use krusta_core::journal::StepRecord;
 use krusta_core::page::{MessageCursor, Page, PageRequest};
 use krusta_core::run::Run;
 use krusta_core::time::Timestamp;
@@ -17,19 +17,15 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::{collect_rows, ensure_current, from_json, get, stored_number, to_json};
 
+/// The `type` of [`StepState::Started`](krusta_core::journal::StepState::Started) in the `state` JSON column.
+const STARTED: &str = "started";
+
 /// The columns of a [`StepRecord`] in the order every `SELECT` here reads them.
 const COLUMNS: &str = "seq, kind, state, attempt, started_at, finished_at, usage";
 
-/// A `seq` as an `INTEGER` column; `invalid_input` above `i64::MAX`.
-pub(super) fn seq_column(seq: u64) -> Result<i64> {
-    i64::try_from(seq).map_err(|err| {
-        Error::invalid_input(format!("step seq {seq} is too large")).with_source(err)
-    })
-}
-
 /// The columns `begin_step` writes, converted before the transaction starts.
 pub(super) struct StartedRow {
-    seq: i64,
+    seq: u64,
     kind: String,
     state: String,
     started_at: i64,
@@ -39,7 +35,7 @@ impl StartedRow {
     /// The columns of `record`, a `started` record at attempt 1 (checked by the caller).
     pub(super) fn new(record: &StepRecord) -> Result<Self> {
         Ok(Self {
-            seq: seq_column(record.seq)?,
+            seq: record.seq,
             kind: to_json(&record.kind)?,
             state: to_json(&record.state)?,
             started_at: record.started_at.as_millis(),
@@ -49,7 +45,7 @@ impl StartedRow {
 
 /// The columns `finish_step` writes, converted before the transaction starts.
 pub(super) struct OutcomeRow {
-    seq: i64,
+    seq: u64,
     attempt: i64,
     state: String,
     finished_at: Option<i64>,
@@ -61,7 +57,7 @@ impl OutcomeRow {
     /// The outcome of `record` and the body of `run`.
     pub(super) fn new(record: &StepRecord, run: &Run) -> Result<Self> {
         Ok(Self {
-            seq: seq_column(record.seq)?,
+            seq: record.seq,
             attempt: i64::from(record.attempt),
             state: to_json(&record.state)?,
             finished_at: record.finished_at.map(Timestamp::as_millis),
@@ -88,7 +84,8 @@ pub(super) fn begin(
         )
         .and_then(|mut stmt| stmt.query_row([tenant.as_str(), run.as_str()], |r| r.get(0)))
         .map_err(Error::backend)?;
-    if row.seq != next {
+    // A `seq` above `i64::MAX` is never the next one: the column holds no larger value.
+    if i64::try_from(row.seq).ok() != Some(next) {
         return Err(Error::conflict(format!(
             "step seq {} for run `{run}`, expected {next}",
             row.seq
@@ -103,7 +100,7 @@ pub(super) fn begin(
         stmt.execute(params![
             tenant.as_str(),
             run.as_str(),
-            row.seq,
+            next,
             row.kind,
             row.state,
             row.started_at
@@ -119,12 +116,12 @@ pub(super) fn retry(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     fence: &Fence,
-    seq: i64,
+    seq: u64,
     expected_attempt: u32,
 ) -> Result<()> {
     ensure_current(tx, tenant, fence)?;
     let run = fence.run_id();
-    ensure_started_at(tx, tenant, run, seq, i64::from(expected_attempt))?;
+    let seq = ensure_started_at(tx, tenant, run, seq, i64::from(expected_attempt))?;
     let attempt = expected_attempt.checked_add(1).ok_or_else(|| {
         Error::conflict(format!("step {seq} of run `{run}` has no attempts left"))
     })?;
@@ -155,7 +152,7 @@ pub(super) fn finish(
 ) -> Result<()> {
     ensure_current(tx, tenant, fence)?;
     let run = fence.run_id();
-    ensure_started_at(tx, tenant, run, row.seq, row.attempt)?;
+    let seq = ensure_started_at(tx, tenant, run, row.seq, row.attempt)?;
     tx.prepare_cached(
         "UPDATE krusta_steps SET state = ?4, finished_at = ?5, usage = ?6 \
          WHERE tenant_id = ?1 AND run_id = ?2 AND seq = ?3",
@@ -164,7 +161,7 @@ pub(super) fn finish(
         stmt.execute(params![
             tenant.as_str(),
             run.as_str(),
-            row.seq,
+            seq,
             row.state,
             row.finished_at,
             row.usage
@@ -178,37 +175,40 @@ pub(super) fn finish(
     Ok(())
 }
 
-/// `not_found` when record `seq` is missing; `conflict` unless it is `started` at
-/// `attempt`.
+/// The `seq` column of record `seq` when it is `started` at `attempt`: `not_found` when
+/// the record is missing (always above `i64::MAX`), `conflict` when it is not `started` or
+/// at another attempt. Only the state's `type` is read, so an outcome that no longer
+/// decodes is still a `conflict`.
 fn ensure_started_at(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     run: &RunId,
-    seq: i64,
+    seq: u64,
     attempt: i64,
-) -> Result<()> {
+) -> Result<i64> {
+    let missing = || Error::not_found("step", format!("{run}/{seq}"));
+    let column = i64::try_from(seq).map_err(|_| missing())?;
     let stored = tx
         .prepare_cached(
-            "SELECT state, attempt FROM krusta_steps \
+            "SELECT json_extract(state, '$.type'), attempt FROM krusta_steps \
              WHERE tenant_id = ?1 AND run_id = ?2 AND seq = ?3",
         )
         .and_then(|mut stmt| {
-            stmt.query_row(params![tenant.as_str(), run.as_str(), seq], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            stmt.query_row(params![tenant.as_str(), run.as_str(), column], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
             })
             .optional()
         })
         .map_err(Error::backend)?;
     let Some((state, stored_attempt)) = stored else {
-        return Err(Error::not_found("step", format!("{run}/{seq}")));
+        return Err(missing());
     };
-    let state: StepState = from_json(&state, "step state")?;
-    if state != StepState::Started || stored_attempt != attempt {
+    if state.as_deref() != Some(STARTED) || stored_attempt != attempt {
         return Err(Error::conflict(format!(
             "step {seq} of run `{run}` is no longer started at attempt {attempt}"
         )));
     }
-    Ok(())
+    Ok(column)
 }
 
 /// Reads record `seq` of run `run`.

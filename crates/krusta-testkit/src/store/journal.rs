@@ -28,6 +28,7 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     mismatched_arguments_write_no_steps(make()).await;
     journals_stay_in_their_tenant(make()).await;
     steps_read_back_and_page_in_order(make()).await;
+    seqs_past_the_end_are_missing(make()).await;
 }
 
 /// For a backend's own tests: panics unless `store` keeps run claims and a journal, so the
@@ -197,6 +198,43 @@ pub async fn steps_read_back_and_page_in_order(store: impl Store) {
     );
 }
 
+/// A `seq` no record can have, `u64::MAX`, is never the next one and never found, even
+/// where storage holds smaller numbers only: `begin_step` is `conflict`, `retry_step` and
+/// `finish_step` are `not_found`.
+pub async fn seqs_past_the_end_are_missing(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    assert_code(
+        store
+            .begin_step(&local(), &step(&run.id, u64::MAX), &fence)
+            .await,
+        ErrorCode::Conflict,
+        "begin_step (seq u64::MAX)",
+    );
+    assert_code(
+        store
+            .retry_step(&local(), &run.id, u64::MAX, 1, &fence)
+            .await,
+        ErrorCode::NotFound,
+        "retry_step (seq u64::MAX)",
+    );
+    assert_code(
+        store
+            .finish_step(
+                &local(),
+                &completed(step(&run.id, u64::MAX), 1),
+                &run,
+                &fence,
+            )
+            .await,
+        ErrorCode::NotFound,
+        "finish_step (seq u64::MAX)",
+    );
+    assert_untouched(&store, &run, "a seq past the end").await;
+}
+
 /// Adds tool calls 1 to 4 after the model call 0 of `journaled_run`, finishes step 2, and
 /// returns the five records as stored.
 async fn write_tool_steps(store: &impl Store, run: &Run, claim: &RunClaim) -> Vec<StepRecord> {
@@ -241,7 +279,8 @@ async fn list_two_at_a_time(
 ) -> Vec<StepRecord> {
     let mut read = Vec::new();
     let mut page = PageRequest::first(2);
-    loop {
+    // Five records take three pages; a backend that ignores the cursor fails, not hangs.
+    for _ in 0..4 {
         let listed = store
             .list_steps(&local(), run, after, &page)
             .await
@@ -253,6 +292,7 @@ async fn list_two_at_a_time(
             None => return read,
         }
     }
+    panic!("list_steps kept returning a next cursor: {read:?}");
 }
 
 /// `begin_step` takes only the run's next `seq`: 0 first, then the highest plus one, so
