@@ -838,26 +838,35 @@ async fn prune_deletes_the_oldest(store: impl ScoreStore) {
         Err(err) if err.code() == ErrorCode::Unsupported => return,
         result => assert!(result.expect("prune_scores") <= 1, "at most `limit`"),
     }
+    // Oldest first, whoever prunes: the record at 2 never goes while the one at 1 stays.
+    // `second` is read before `first`, so a concurrent prune between the reads cannot
+    // fake a violation.
     for _ in 0..1000 {
-        if get(&store, &t, &first.id).await.is_none() {
-            break;
-        }
         store
             .prune_scores(Timestamp(3), 1)
             .await
             .expect("prune_scores");
+        let second_gone = get(&store, &t, &second.id).await.is_none();
+        let first_gone = get(&store, &t, &first.id).await.is_none();
+        assert!(
+            !second_gone || first_gone,
+            "oldest first: the record at 2 went before the one at 1"
+        );
+        if first_gone {
+            break;
+        }
     }
     assert_eq!(get(&store, &t, &first.id).await, None);
-    assert!(
-        get(&store, &t, &second.id).await.is_some(),
-        "oldest first: the record at 2 outlives the one at 1"
-    );
-    while store
-        .prune_scores(Timestamp(3), 1000)
-        .await
-        .expect("prune again")
-        == 1000
-    {}
+    for _ in 0..1000 {
+        if store
+            .prune_scores(Timestamp(3), 1000)
+            .await
+            .expect("prune again")
+            < 1000
+        {
+            break;
+        }
+    }
     assert_eq!(get(&store, &t, &second.id).await, None);
     assert_eq!(
         get(&store, &t, &kept.id).await,
