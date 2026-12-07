@@ -15,6 +15,10 @@ use krusta_core::api::{
 use krusta_core::app::{AppConfig, AppManifest};
 use krusta_core::audit::AuditEvent;
 use krusta_core::connector::{Checkpoint, Thread};
+use krusta_core::dataset::{
+    Dataset, DatasetItem, DatasetPatch, ItemFilter, ItemRevision, ItemWrite, NewDataset, NewItem,
+    SnapshotHeader, VersionInfo,
+};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::observe::{AggregateQuery, AggregateResult, SpanFilter, TraceFilter};
@@ -94,6 +98,16 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         SpanFilter,
         AggregateQuery,
         AggregateResult,
+        Dataset,
+        NewDataset,
+        DatasetPatch,
+        DatasetItem,
+        NewItem,
+        ItemRevision,
+        ItemWrite,
+        ItemFilter,
+        VersionInfo,
+        SnapshotHeader,
     );
     Ok(files)
 }

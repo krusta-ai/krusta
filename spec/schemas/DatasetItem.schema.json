@@ -1,0 +1,348 @@
+{
+  "$defs": {
+    "DatasetId": {
+      "description": "Identifier of a dataset.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetItemId": {
+      "description": "Identifier of a dataset item.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetVersion": {
+      "description": "Version of a dataset, from 1.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ItemSource": {
+      "description": "Where an item came from.",
+      "oneOf": [
+        {
+          "description": "Written through the API or the SDK.",
+          "properties": {
+            "type": {
+              "const": "manual",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Copied from a stored trace (\"add to dataset\").",
+          "properties": {
+            "span_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpanId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The span the item was built from, when not the root agent span."
+            },
+            "trace_id": {
+              "$ref": "#/$defs/TraceId",
+              "description": "The trace."
+            },
+            "type": {
+              "const": "trace",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "trace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Imported from a file (CSV, JSON, JSON Lines, a snapshot).",
+          "properties": {
+            "file_name": {
+              "description": "Name of the file, when known.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "import",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A source added by a newer version. Accepted when read back, refused in a write.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MockMatcher": {
+      "description": "How a tool call is matched to a [`ToolMock`].",
+      "oneOf": [
+        {
+          "description": "Arguments equal to these as JSON values: object key order is ignored, arrays\ncompare in order, and numbers compare by type and value as `serde_json::Value`\ndoes (`1` and `1.0` differ).",
+          "properties": {
+            "arguments": {
+              "description": "The expected arguments."
+            },
+            "type": {
+              "const": "arguments",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Any arguments.",
+          "properties": {
+            "type": {
+              "const": "any",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A matcher added by a newer version: the item fails with `mock_mismatch` before its\ntarget runs.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MockResult": {
+      "description": "What a mocked tool call returns.",
+      "oneOf": [
+        {
+          "description": "The tool succeeded with this output.",
+          "properties": {
+            "output": {
+              "description": "The output."
+            },
+            "type": {
+              "const": "output",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The tool failed with this message; the model sees an error result.",
+          "properties": {
+            "message": {
+              "description": "The error message.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A result added by a newer version: the item fails with `mock_mismatch` before its\ntarget runs.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "ToolMock": {
+      "description": "A recorded output of one tool call.",
+      "properties": {
+        "matcher": {
+          "$ref": "#/$defs/MockMatcher",
+          "description": "How a call is matched to this mock."
+        },
+        "result": {
+          "$ref": "#/$defs/MockResult",
+          "description": "What the call returns."
+        },
+        "tool": {
+          "$ref": "#/$defs/ToolName",
+          "description": "The tool the mock answers for."
+        }
+      },
+      "required": [
+        "tool",
+        "matcher",
+        "result"
+      ],
+      "type": "object"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "UnmockedToolPolicy": {
+      "description": "What happens to a tool call that no mock covers.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The real tool runs. Only for read-only tools you trust.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "The item fails with `tool_not_mocked` before the tool runs.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A policy added by a newer version, read back from storage: acts as `Deny`.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/DatasetItem.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One item of a dataset, as of one version.",
+  "properties": {
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "When this revision was written."
+    },
+    "dataset_id": {
+      "$ref": "#/$defs/DatasetId",
+      "description": "Dataset the item belongs to."
+    },
+    "ground_truth": {
+      "description": "The expected answer, given to scorers as `ScoreInput::expected`."
+    },
+    "id": {
+      "$ref": "#/$defs/DatasetItemId",
+      "description": "The item's id, unique in its dataset."
+    },
+    "input": {
+      "description": "What the target receives. For an agent: a string (one user message), or an array\nof messages (a conversation, the last one from the user)."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "Free-form data of the application.",
+      "type": "object"
+    },
+    "scorers": {
+      "description": "Scorers that score this item. Empty: every scorer of the experiment.",
+      "items": {
+        "$ref": "#/$defs/ScorerName"
+      },
+      "type": "array"
+    },
+    "source": {
+      "$ref": "#/$defs/ItemSource",
+      "description": "Where the item came from."
+    },
+    "tool_mocks": {
+      "description": "Outputs of the tools the target will call.",
+      "items": {
+        "$ref": "#/$defs/ToolMock"
+      },
+      "type": "array"
+    },
+    "unmocked_tool_policy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UnmockedToolPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Overrides the experiment's policy for calls without a mock."
+    },
+    "version": {
+      "$ref": "#/$defs/DatasetVersion",
+      "description": "Version at which this revision was written."
+    }
+  },
+  "required": [
+    "id",
+    "dataset_id",
+    "version",
+    "input",
+    "source",
+    "created_at"
+  ],
+  "title": "DatasetItem",
+  "type": "object"
+}

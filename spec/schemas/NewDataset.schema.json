@@ -1,0 +1,43 @@
+{
+  "$defs": {
+    "DatasetName": {
+      "description": "Name of a dataset, unique in its tenant.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/NewDataset.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `create_dataset` takes: the fields a caller chooses.",
+  "properties": {
+    "description": {
+      "description": "What the dataset is for, at most 4096 characters.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ground_truth_schema": {
+      "description": "JSON Schema for item ground truths."
+    },
+    "input_schema": {
+      "description": "JSON Schema for item inputs."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "Free-form data of the application.",
+      "type": "object"
+    },
+    "name": {
+      "$ref": "#/$defs/DatasetName",
+      "description": "Name, unique in the tenant."
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "NewDataset",
+  "type": "object"
+}

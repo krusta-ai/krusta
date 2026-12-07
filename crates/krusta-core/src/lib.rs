@@ -20,6 +20,7 @@ pub mod audit;
 pub mod cancel;
 pub mod claim;
 pub mod connector;
+pub mod dataset;
 pub mod error;
 pub mod event;
 pub mod factory;

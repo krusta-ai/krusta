@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "DatasetVersion": {
+      "description": "Version of a dataset, from 1.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/VersionInfo.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One version of a dataset.",
+  "properties": {
+    "changed": {
+      "description": "Items it created, updated or deleted.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "created_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "When it was written."
+    },
+    "version": {
+      "$ref": "#/$defs/DatasetVersion",
+      "description": "The version."
+    }
+  },
+  "required": [
+    "version",
+    "created_at",
+    "changed"
+  ],
+  "title": "VersionInfo",
+  "type": "object"
+}
