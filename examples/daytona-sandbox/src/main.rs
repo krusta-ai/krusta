@@ -12,6 +12,7 @@
 //!
 //! Before the model's code runs, the example prints it and asks `Run it? [y/N]`.
 //! Anything but `y` declines the call: the model is told why and can answer without it.
+//! No answer within 5 minutes declines it too, so the sandbox does not wait forever.
 
 use std::sync::Arc;
 
@@ -19,13 +20,19 @@ use krusta::daytona::DaytonaProvider;
 use krusta::prelude::*;
 use krusta::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_example_common::model_from_env;
-use krusta_example_daytona_sandbox::{Approver, coder, run_task, workspace};
+use krusta_example_daytona_sandbox::{
+    ANSWER_TIME_LIMIT, AnswerLines, Approver, coder, run_task, workspace,
+};
 
 const SAMPLE: &str = "What is the sum of the prime numbers below 1000?";
 
-/// Asks the person at the terminal about each call.
+/// Asks the person at the terminal about each call, and declines the calls when no answer
+/// comes within [`ANSWER_TIME_LIMIT`].
 #[derive(Debug)]
-struct Terminal;
+struct Terminal {
+    /// The lines typed on stdin.
+    answers: AnswerLines,
+}
 
 #[async_trait]
 impl Approver for Terminal {
@@ -39,29 +46,11 @@ impl Approver for Terminal {
                 call.name
             );
         }
-        println!("approve> Run it? [y/N]");
-        // Reading stdin blocks: keep it off the async runtime's threads.
-        let answer = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).map(|_| line)
-        })
-        .await
-        .map_err(|err| Error::internal("the stdin reader panicked").with_source(err))?
-        .map_err(|err| {
-            // Text that is not UTF-8 is the person's input; any other failure means no
-            // one can answer, so the run is cancelled rather than approved.
-            let code = if err.kind() == std::io::ErrorKind::InvalidData {
-                ErrorCode::InvalidInput
-            } else {
-                ErrorCode::Cancelled
-            };
-            Error::new(code, "cannot read the answer from stdin").with_source(err)
-        })?;
-        Ok(if answer.trim().eq_ignore_ascii_case("y") {
-            ToolApprovalResponse::approve_all()
-        } else {
-            ToolApprovalResponse::decline_all(Some("the user declined to run this code".into()))
-        })
+        println!(
+            "approve> Run it? [y/N] (declined after {} minutes without an answer)",
+            ANSWER_TIME_LIMIT.as_secs() / 60
+        );
+        self.answers.decide(ANSWER_TIME_LIMIT).await
     }
 }
 
@@ -79,7 +68,15 @@ async fn main() -> Result<()> {
     let agent = coder(model_from_env()?, &workspace)?;
 
     println!("task> {task}");
-    let result = run_task(&agent, &workspace, Arc::new(Terminal), &task).await;
+    let result = run_task(
+        &agent,
+        &workspace,
+        Arc::new(Terminal {
+            answers: AnswerLines::spawn(std::io::BufReader::new(std::io::stdin())),
+        }),
+        &task,
+    )
+    .await;
     // Destroy any sandbox left behind; the task's error wins.
     let shutdown = workspace.shutdown().await;
     let output = result?;

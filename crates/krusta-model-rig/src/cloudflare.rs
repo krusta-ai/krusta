@@ -66,7 +66,8 @@ use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::serde_json;
 use rig_core::wasm_compat::WasmBoxedFuture;
 
-use crate::providers::{header_secret, shared_http};
+use crate::providers::header_secret;
+use crate::transport::{self, HttpLimits};
 use crate::{RigEmbedding, RigModel};
 
 /// [`ModelInfo::provider`](krusta_core::connector::ModelInfo::provider) for Workers AI models
@@ -466,6 +467,7 @@ fn connect(
 pub struct WorkersAi {
     config: OpenAIConfig,
     headers: Vec<(&'static str, HeaderValue)>,
+    limits: HttpLimits,
 }
 
 impl WorkersAi {
@@ -475,6 +477,7 @@ impl WorkersAi {
         Self {
             config: Self::config(account, token),
             headers: Vec::new(),
+            limits: HttpLimits::default(),
         }
     }
 
@@ -485,6 +488,7 @@ impl WorkersAi {
             token,
             gateway: None,
             options: GatewayOptions::default(),
+            limits: HttpLimits::default(),
         }
     }
 
@@ -503,7 +507,7 @@ impl WorkersAi {
     /// [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) when `model` is
     /// neither form.
     pub fn chat(&self, model: &str) -> Result<RigModel> {
-        let (model, info) = self.chat_model(model, shared_http()?)?;
+        let (model, info) = self.chat_model(model, transport::http_client(self.limits)?)?;
         Ok(RigModel::new(model, info))
     }
 
@@ -515,7 +519,7 @@ impl WorkersAi {
     /// [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) when `model` is not a
     /// valid id or `dimensions` is zero.
     pub fn embedding(&self, model: &str, dimensions: usize) -> Result<RigEmbedding> {
-        let (model, info) = self.embedding_model(model, shared_http()?)?;
+        let (model, info) = self.embedding_model(model, transport::http_client(self.limits)?)?;
         RigEmbedding::new(model, info, dimensions)
     }
 
@@ -557,6 +561,7 @@ pub struct WorkersAiBuilder {
     token: ApiToken,
     gateway: Option<GatewayId>,
     options: GatewayOptions,
+    limits: HttpLimits,
 }
 
 impl WorkersAiBuilder {
@@ -584,6 +589,15 @@ impl WorkersAiBuilder {
         self
     }
 
+    /// Limits on every HTTP call of the models built from it. Default:
+    /// [`HttpLimits::default()`], a unary call taking at most 10 minutes and reading at
+    /// most 64 MiB; see [`transport`].
+    #[must_use]
+    pub fn http_limits(mut self, limits: HttpLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// The configured endpoint.
     ///
     /// # Errors
@@ -601,6 +615,7 @@ impl WorkersAiBuilder {
         Ok(WorkersAi {
             config: WorkersAi::config(self.account, self.token),
             headers,
+            limits: self.limits,
         })
     }
 }
@@ -612,6 +627,7 @@ impl WorkersAiBuilder {
 pub struct AiGateway {
     config: OpenAIConfig,
     headers: Vec<(&'static str, HeaderValue)>,
+    limits: HttpLimits,
 }
 
 impl AiGateway {
@@ -623,6 +639,7 @@ impl AiGateway {
             provider_key: None,
             gateway_token: None,
             options: GatewayOptions::default(),
+            limits: HttpLimits::default(),
         }
     }
 
@@ -634,7 +651,7 @@ impl AiGateway {
     /// [`ErrorCode::InvalidInput`](krusta_core::ErrorCode::InvalidInput) when `model` is not
     /// `{provider}/{model}`.
     pub fn chat(&self, model: &str) -> Result<RigModel> {
-        let (model, info) = self.chat_model(model, shared_http()?)?;
+        let (model, info) = self.chat_model(model, transport::http_client(self.limits)?)?;
         Ok(RigModel::new(model, info))
     }
 
@@ -672,6 +689,7 @@ pub struct AiGatewayBuilder {
     provider_key: Option<ApiToken>,
     gateway_token: Option<ApiToken>,
     options: GatewayOptions,
+    limits: HttpLimits,
 }
 
 impl AiGatewayBuilder {
@@ -705,6 +723,15 @@ impl AiGatewayBuilder {
         self
     }
 
+    /// Limits on every HTTP call of the models built from it. Default:
+    /// [`HttpLimits::default()`], a unary call taking at most 10 minutes and reading at
+    /// most 64 MiB; see [`transport`].
+    #[must_use]
+    pub fn http_limits(mut self, limits: HttpLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// The configured endpoint.
     ///
     /// # Errors
@@ -730,7 +757,11 @@ impl AiGatewayBuilder {
             "{GATEWAY_BASE}/{}/{}/compat",
             self.account, self.gateway
         ));
-        Ok(AiGateway { config, headers })
+        Ok(AiGateway {
+            config,
+            headers,
+            limits: self.limits,
+        })
     }
 }
 
@@ -1433,5 +1464,30 @@ mod tests {
         let (name, value) = &headers[0];
         assert_eq!(*name, "cf-aig-metadata");
         assert_eq!(value.as_bytes(), "{\"name\":\"Zoë\\n\"}".as_bytes());
+    }
+
+    #[test]
+    fn http_limits_default_and_can_be_set() {
+        let limits = HttpLimits::new(
+            std::time::Duration::from_secs(5),
+            std::num::NonZeroUsize::MIN,
+        )
+        .unwrap();
+        assert_eq!(
+            WorkersAi::new(account(), token("t")).limits,
+            HttpLimits::default()
+        );
+        let workers = WorkersAi::builder(account(), token("t"))
+            .http_limits(limits)
+            .build()
+            .unwrap();
+        assert_eq!(workers.limits, limits);
+        let ai_gateway = AiGateway::builder(account(), gateway())
+            .http_limits(limits)
+            .build()
+            .unwrap();
+        assert_eq!(ai_gateway.limits, limits);
+        let default = AiGateway::builder(account(), gateway()).build().unwrap();
+        assert_eq!(default.limits, HttpLimits::default());
     }
 }

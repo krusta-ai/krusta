@@ -1,6 +1,7 @@
 //! [`R2BlobStore`]: files in a Cloudflare R2 bucket, over R2's S3-compatible API.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,7 +17,8 @@ use serde::Deserialize;
 
 use crate::client::{
     CloudflareClient, DEFAULT_REQUEST_TIMEOUT, ENV_ACCOUNT_ID, check_account_id, env_var,
-    http_client, network_error, read_body, read_error_body, status_error, truncate,
+    http_client, network_error, read_body, read_body_capped, read_error_body, status_error,
+    truncate,
 };
 use crate::sigv4::{
     EMPTY_SHA256, SignRequest, SigningKey, canonical_query, encode_path, sha256_hex, sign,
@@ -27,6 +29,14 @@ use crate::sigv4::{
 pub const ENV_R2_ACCESS_KEY_ID: &str = "CLOUDFLARE_R2_ACCESS_KEY_ID";
 /// Environment variable holding the R2 secret access key.
 pub const ENV_R2_SECRET_ACCESS_KEY: &str = "CLOUDFLARE_R2_SECRET_ACCESS_KEY";
+
+/// Largest object body [`R2BlobStore::get`](BlobStore::get) reads by default: 64 MiB. A
+/// larger object fails with `backend` without being buffered past this size. Change it with
+/// [`R2BlobStore::with_max_object_bytes`].
+pub const DEFAULT_MAX_OBJECT_BYTES: NonZeroUsize = match NonZeroUsize::new(64 * 1024 * 1024) {
+    Some(bytes) => bytes,
+    None => NonZeroUsize::MIN,
+};
 
 /// An R2 API token's S3 credentials (access key id and secret). `Debug` hides the secret.
 #[derive(Clone)]
@@ -117,6 +127,8 @@ pub struct R2BlobStore {
     host: String,
     bucket: String,
     key: SigningKey,
+    /// Largest object body `get` reads.
+    max_object_bytes: NonZeroUsize,
 }
 
 impl fmt::Debug for R2BlobStore {
@@ -216,6 +228,15 @@ impl R2BlobStore {
         Ok(self)
     }
 
+    /// Replaces the largest object body `get` reads (default [`DEFAULT_MAX_OBJECT_BYTES`]).
+    /// A larger object fails with `backend`, checked against `Content-Length` before
+    /// reading and while reading, so no more than `max` bytes are buffered.
+    #[must_use]
+    pub fn with_max_object_bytes(mut self, max: NonZeroUsize) -> Self {
+        self.max_object_bytes = max;
+        self
+    }
+
     fn build(
         http: reqwest::Client,
         endpoint: &str,
@@ -252,6 +273,7 @@ impl R2BlobStore {
                 secret_access_key: credentials.secret_access_key,
                 region: region.into(),
             },
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
         })
     }
 
@@ -413,7 +435,7 @@ impl BlobStore for R2BlobStore {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let updated_at = last_modified(response.headers())?;
-        let bytes = response.bytes().await.map_err(network_error)?.to_vec();
+        let bytes = read_body_capped(response, self.max_object_bytes.get()).await?;
         Ok(Some(Blob {
             meta: BlobMeta {
                 key: key.clone(),

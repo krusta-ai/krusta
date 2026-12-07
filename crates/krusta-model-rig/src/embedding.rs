@@ -46,7 +46,7 @@ use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
 
 use crate::convert;
-use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, env_key, non_empty};
+use crate::providers::{GEMINI, OLLAMA, OPENAI, env_error, env_key, non_empty, shared_http};
 
 /// Any Rig embedding model, used as a Krusta
 /// [`EmbeddingModel`].
@@ -122,7 +122,11 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         let api_key = non_empty("OpenAI API key", api_key.into())?;
-        Self::openai_on(&OpenAIConfig::new(api_key).client(), model, dimensions)
+        Self::openai_on(
+            &OpenAIConfig::new(api_key).connect(shared_http()?),
+            model,
+            dimensions,
+        )
     }
 
     /// An OpenAI embedding model from `OPENAI_API_KEY` and the optional
@@ -149,7 +153,7 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         config.api_key = env_key("OPENAI_API_KEY", &config.api_key)?;
-        Self::openai_on(&config.client(), model, dimensions)
+        Self::openai_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     /// A Gemini API embedding model with `api_key`.
@@ -169,7 +173,11 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         let api_key = non_empty("Gemini API key", api_key.into())?;
-        Self::gemini_on(&GeminiConfig::new(api_key).client(), model, dimensions)
+        Self::gemini_on(
+            &GeminiConfig::new(api_key).connect(shared_http()?),
+            model,
+            dimensions,
+        )
     }
 
     /// A Gemini API embedding model from `GEMINI_API_KEY`.
@@ -195,7 +203,7 @@ impl RigEmbedding {
         dimensions: Option<usize>,
     ) -> Result<Self> {
         config.api_key = env_key("GEMINI_API_KEY", &config.api_key)?;
-        Self::gemini_on(&config.client(), model, dimensions)
+        Self::gemini_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     /// An Ollama embedding model served at `base_url` (for example
@@ -217,7 +225,7 @@ impl RigEmbedding {
     ) -> Result<Self> {
         let base_url = non_empty("Ollama base URL", base_url.into())?;
         let config = OllamaConfig::new().with_base_url(base_url);
-        Self::ollama_on(&config.client(), model, dimensions)
+        Self::ollama_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     /// An Ollama embedding model at `OLLAMA_API_BASE_URL` (default: the local daemon),
@@ -235,7 +243,7 @@ impl RigEmbedding {
     /// ```
     pub fn ollama_from_env(model: impl Into<String>, dimensions: Option<usize>) -> Result<Self> {
         let config = OllamaConfig::from_env().map_err(env_error)?;
-        Self::ollama_on(&config.client(), model, dimensions)
+        Self::ollama_on(&config.connect(shared_http()?), model, dimensions)
     }
 
     fn openai_on(
