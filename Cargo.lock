@@ -2178,6 +2178,7 @@ version = "0.0.0"
 dependencies = [
  "krusta",
  "krusta-example-common",
+ "krusta-testkit",
  "tokio",
 ]
 

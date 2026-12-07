@@ -21,9 +21,11 @@ use serde::{Deserialize, Serialize};
 /// not answer.
 ///
 /// The arguments come from the model: a client shows them as plain text, never as markup.
-/// They are not checked before the run suspends (#521), so a client must handle a
-/// malformed question (missing `question`, unknown `selection_mode`, ...), for example by
-/// declining the call with a reason the model can act on.
+/// They are checked before the run suspends
+/// ([`Tool::check_input`](krusta_core::tool::Tool::check_input)): a malformed question
+/// (an empty question or label, a repeated label, `multi_select` without options, an
+/// unknown `selection_mode`) goes back to the model as `invalid_input` and is never shown
+/// to a person.
 ///
 /// When the tool runs without an answer (approved without an `output`, or called outside
 /// a run), it returns a readable fallback with the question and options, so the model can
@@ -119,15 +121,19 @@ impl TypedTool for AskUser {
         `multi_select`, and may be an option the user wrote themselves.";
     const REQUIRES_APPROVAL: bool = true;
 
+    /// Refuses questions a person could not answer.
+    fn validate(&self, input: &AskUserInput) -> Result<()> {
+        check_question(input)
+    }
+
     async fn run(&self, _ctx: &ToolContext, input: AskUserInput) -> Result<AskUserAnswer> {
-        validate(&input)?;
         Ok(AskUserAnswer::Text(fallback(&input)))
     }
 }
 
-/// Refuses questions a person could not answer. Only reached when the tool runs: a
-/// suspended call hands the model's arguments to the client as they are.
-fn validate(input: &AskUserInput) -> Result<()> {
+/// Refuses questions a person could not answer: an empty question or label, a repeated
+/// label, or `multi_select` without options.
+fn check_question(input: &AskUserInput) -> Result<()> {
     if input.question.trim().is_empty() {
         return Err(Error::invalid_input(
             "ask_user needs a non-empty `question`",
