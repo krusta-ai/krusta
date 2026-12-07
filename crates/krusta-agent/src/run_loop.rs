@@ -480,51 +480,7 @@ impl RunState {
         let request = self.approval_request().ok_or_else(|| {
             Error::conflict(format!("run `{}` is not waiting for approval", self.run.id))
         })?;
-        let mut seen = std::collections::HashSet::new();
-        let mut edited = None;
-        for entry in &response.calls {
-            if !request
-                .calls
-                .iter()
-                .any(|call| call.call_id == entry.call_id)
-            {
-                return Err(Error::invalid_input(format!(
-                    "run `{}` has no call `{}` waiting for approval",
-                    self.run.id, entry.call_id
-                )));
-            }
-            if !seen.insert(&entry.call_id) {
-                return Err(Error::invalid_input(format!(
-                    "call `{}` is decided twice",
-                    entry.call_id
-                )));
-            }
-            if !entry.approved && entry.output.is_some() {
-                return Err(Error::invalid_input(format!(
-                    "call `{}` is declined, so it cannot have an output",
-                    entry.call_id
-                )));
-            }
-            if entry.arguments.is_some() {
-                if !entry.approved || entry.output.is_some() {
-                    return Err(Error::invalid_input(format!(
-                        "call `{}` has edited arguments, so it must be approved and have no \
-                         output",
-                        entry.call_id
-                    )));
-                }
-                edited.get_or_insert(&entry.call_id);
-            }
-        }
-        // Refused, never ignored: running the model's arguments after a person approved
-        // others would run what nobody approved (RFC 0004). Checked after every entry, so
-        // an invalid response is reported as such first.
-        if let Some(call_id) = edited {
-            return Err(Error::unsupported(format!(
-                "call `{call_id}`: approving with edited arguments is not supported yet"
-            )));
-        }
-        Ok(())
+        response.check(&request)
     }
 
     /// Marks the run `suspended`. Call after [`run_steps`](Self::run_steps) or
