@@ -164,50 +164,20 @@ user set. Processors can treat them differently, and the store indexes them diff
 
 ### `SpanStart`
 
-The part of a span known when it starts. RFC 0015 sends it as its `SpanStarted` event;
-processors see it (see "Span processors").
-
-```rust
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[non_exhaustive]
-pub struct SpanStart {
-    pub trace_id: TraceId,
-    pub span_id: SpanId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_span_id: Option<SpanId>,
-    #[serde(default, skip_serializing_if = "ParentKind::is_local")]
-    pub parent_kind: ParentKind,
-    pub name: String,
-    pub kind: SpanKind,
-    pub start_time_unix_nano: UnixNanos,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub attributes: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<SpanTag>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub metadata: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<Value>,
-}
-
-impl SpanStart {
-    /// Same rule as `SpanRecord::is_run_root`.
-    pub fn is_run_root(&self) -> bool;
-    /// A starting span with the required fields, like `SpanRecord::new`, and the same
-    /// `with_*` setters for the optional ones.
-    pub fn new(
-        trace_id: TraceId,
-        span_id: SpanId,
-        name: impl Into<String>,
-        kind: SpanKind,
-        start: UnixNanos,
-    ) -> Self;
-}
-```
+`krusta_core::observe::SpanStart` (RFC 0015, with its `tenant_id`) is the part of a span
+known when it starts; RFC 0015 sends it as its `SpanStarted` event, and processors see it
+(see "Span processors"). As RFC 0015 asks, the types PR of this RFC adds to it, as
+optional fields with the same serde attributes as on `SpanRecord`, the new fields known
+at the start: `parent_kind`, `tags`, `metadata` and `input`. It also gets
+`SpanStart::is_run_root` (the same rule as `SpanRecord::is_run_root`) and the matching
+`with_*` setters.
 
 `end_time_unix_nano`, `status`, `outcome`, `stop_reason`, `stop_reason_context` and
-`output` are known only at the end. Attributes added later (usage, for example) arrive in
-the final `SpanRecord`.
+`output` are known only at the end, so `SpanRecord::end_time_unix_nano` stays required;
+RFC 0015's provisional records (`krusta.span.in_progress`) stay as they are. Attributes
+added later (usage, for example) arrive in RFC 0015's `SpanUpdate` and in the final
+`SpanRecord`. Span events and links stay attributes (`otel.events`, `otel.links`, as RFC
+0015 ingests them); first-class fields are an open question.
 
 ### `SpanKind`
 
@@ -679,6 +649,18 @@ pub trait SpanProcessor: Send + Sync + fmt::Debug {
         let _ = span;
         SpanAction::Keep
     }
+    /// Attributes added to an open span (RFC 0015 `SpanUpdate`). Default: unchanged.
+    /// Cannot drop: a span is dropped at start or at end.
+    fn on_update(&self, update: &mut SpanUpdate) {
+        let _ = update;
+    }
+    /// A log record (RFC 0015 `LogRecord`): its body and attributes. Default: `Keep`,
+    /// unchanged. `SensitiveDataFilter` redacts both and `SpanLimits` limits both;
+    /// `SpanExclusion` does not see logs.
+    fn on_log(&self, log: &mut LogRecord) -> SpanAction {
+        let _ = log;
+        SpanAction::Keep
+    }
 }
 
 /// An ordered chain of processors, cheap to clone.
@@ -702,6 +684,11 @@ impl SpanProcessors {
     pub fn process(&self, spans: Vec<SpanRecord>) -> Result<Vec<SpanRecord>>;
     /// Runs the chain over one starting span; `Ok(None)` when it is dropped.
     pub fn process_start(&self, span: SpanStart) -> Result<Option<SpanStart>>;
+    /// Runs `on_update` of each processor, then the limits.
+    pub fn process_update(&self, update: SpanUpdate) -> Result<SpanUpdate>;
+    /// Runs `on_log` of each processor, then the limits; `Ok(None)` when dropped. RFC
+    /// 0015's log pipeline calls it before any exporter.
+    pub fn process_log(&self, log: LogRecord) -> Result<Option<LogRecord>>;
 }
 ```
 
@@ -1048,8 +1035,9 @@ lock file. Nothing else can read the OpenTelemetry context of a
 
 **Correlation for logs.** The agent runs the work of each Krusta span inside a `tracing`
 span (with `.instrument(..)`, never an entered guard held across `.await`), with the
-fields `krusta.trace.id` and `krusta.span.id`. RFC 0015's log layer (#438) reads them from
-the current `tracing` span; `krusta-core` gets no task-local.
+fields `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id` and `krusta.run.id`. RFC
+0015's log layer (#438) reads them from the nearest such span through the registry's span
+extensions; `krusta-core` gets no task-local.
 
 ### `tracing` spans on public async operations (#492)
 
@@ -1232,6 +1220,8 @@ Pull requests, one concern each:
 
 ## Open questions
 
+- Span events and links: first-class fields on `SpanRecord`, or attributes as RFC 0015
+  ingests them today?
 - `tracestate`: pass it through unchanged on outgoing MCP calls?
 - Parent-based sampling: should a parent with `sampled=0` drop the run's spans, as the
   OpenTelemetry `parentbased_*` samplers do?
