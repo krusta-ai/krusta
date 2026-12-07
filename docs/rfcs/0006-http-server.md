@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Phase: 1
-- Issues: #31, #32, #33, #34, #35, #36, #18, #531, #547, #552
+- Issues: #31, #32, #33, #34, #35, #36, #18, #531, #547, #552, #447
 
 ## Summary
 
@@ -105,8 +105,9 @@ panics, the `RunManager` appends `RunFinished { status: failed, error: internal 
 Request and response bodies are wire types in `krusta-core` (AGENTS.md rule 17), exported
 to `spec/schemas/` and referenced by the OpenAPI document instead of inline schemas:
 `HealthResponse`, `AgentInfo`, `InputMessage`, `CreateRunRequest`, `RunResult`,
-`ResumeRunRequest`, `RunInfo`, `Suspension`, `TraceSummary`, `TraceDetail`. Lists use the
-existing `Page<T>` shape.
+`ResumeRunRequest`, `RunInfo`, `Suspension`, `TraceSummary`, `TraceDetail`, and for the
+Studio API (RFC 0018) `ToolCallRequest`, `ToolCallResult` and the types `AgentInfo` and
+`CreateRunRequest` gain there. Lists use the existing `Page<T>` shape.
 
 ### Public API of `krusta-server`
 
@@ -147,6 +148,12 @@ impl ServerBuilder {
     pub fn tenancy(self, mode: TenancyMode) -> Self;
     pub fn streams(self, config: StreamConfig) -> Self;
     pub fn cors(self, cors: CorsConfig) -> Self;
+    /// Whether `GET /v1/agents` adds model, tool sources and settings (RFC 0018).
+    /// Default: `AgentDetails::Hidden`.
+    pub fn agent_details(self, mode: AgentDetails) -> Self;
+    /// Whether `POST /v1/agents/{agent_id}/tools/{tool_name}/calls` is served (RFC 0018).
+    /// Default: `ToolCalls::Disabled`.
+    pub fn tool_calls(self, mode: ToolCalls) -> Self;
     /// Custom routes with access to ServerState; behind auth, outside /v1.
     pub fn routes(self, router: axum::Router<ServerState>) -> Self;
     /// Routes merged as-is, public (no auth), for example the Studio's static assets.
@@ -511,6 +518,28 @@ Trace storage and queries are specified in RFC 0013: the `TraceStore` trait,
 `GET /v1/traces` (with filters), `POST /v1/traces/query`, `GET /v1/traces/{trace_id}`,
 `POST /v1/spans/query` and `POST /v1/traces/aggregate`. The earlier `TraceQuery` trait,
 which took no tenant, is removed.
+
+### Studio API (issue #447)
+
+RFC 0018 extends this RFC, additively on the wire; the details are there:
+
+- `AgentRunner` gains four provided methods, so existing runners compile unchanged:
+  `details()` (model, tool sources, processors, context schema, allowed settings; default
+  empty), `call_tool(ToolCallInput)` (default `unsupported`), `accept_context(&Map)` and
+  `accept_settings(&RunSettings)` (both refuse anything non-empty with `invalid_input` by
+  default).
+- `RunInput` gains `settings: RunSettings`; `RequestContext` gains `client_values`, which
+  holds the values a client sent and the agent accepted, and is never mixed into `values`
+  (which only authentication and middleware set).
+- `CreateRunRequest` gains optional `context` and `settings`. The server caps `context` at
+  64 KiB and calls `accept_context` and `accept_settings` when it stores the pending run
+  and again when the run starts.
+- `POST /v1/agents/{agent_id}/tools/{tool_name}/calls` runs one tool, only when
+  `ServerBuilder::tool_calls` enabled it (otherwise `route_not_found`). Authentication and
+  ownership are those of creating a run; the call is stored as a run of the caller, so the
+  trace visibility rule under Ownership applies unchanged. Error messages are redacted as
+  under Errors.
+- `GET /v1/agents` adds the details only with `AgentDetails::Shown`.
 
 ### Studio and custom routes (issue #35)
 
