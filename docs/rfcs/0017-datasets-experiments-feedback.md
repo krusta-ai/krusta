@@ -1056,7 +1056,8 @@ earlier segment's `trace_id` reaches that segment.
 
 Scores are exported as they are written: the `ObserveEvent` of RFC 0015 gets a
 `Score(ScoreRecord)` variant, and exporters that understand feedback (Langfuse, Datadog,
-PostHog) forward the records whose source is `Feedback` or `Annotation`.
+PostHog) forward the records whose source is `Feedback` or `Annotation`: those route to
+`Signal::Feedback`, every other source to `Signal::Scores`.
 
 #### Analytics
 

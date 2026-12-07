@@ -25,9 +25,11 @@ pub enum Signal {
     Logs,
     /// Metric measurements and windows.
     Metrics,
-    /// Scores (RFC 0016, RFC 0017).
+    /// Machine scores (RFC 0016, RFC 0017): score events whose source is `experiment`,
+    /// `online`, or one this version does not know.
     Scores,
-    /// Feedback (RFC 0017).
+    /// The judgments of people (RFC 0017): score events whose source is `feedback` (an
+    /// application's users) or `annotation` (a reviewer).
     Feedback,
 }
 

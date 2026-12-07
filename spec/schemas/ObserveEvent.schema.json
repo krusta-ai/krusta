@@ -718,7 +718,7 @@
     },
     {
       "$ref": "#/$defs/ScoreRecord",
-      "description": "A score was written or replaced (RFC 0017): by an experiment, online scoring, an\napplication's feedback or a reviewer. Feedback (source `feedback`) routes to\n[`Signal::Feedback`], every other source to [`Signal::Scores`]. A replaced record is\nsent again whole, with the same `id`. Boxed: a record is much larger than\nthe other events.",
+      "description": "A score was written or replaced (RFC 0017): by an experiment, online scoring, an\napplication's feedback or a reviewer. The judgments of people (sources `feedback`\nand `annotation`) route to [`Signal::Feedback`], machine scores (`experiment`,\n`online`, and a source this version does not know) to [`Signal::Scores`]. A replaced record is\nsent again whole, with the same `id`. Boxed: a record is much larger than\nthe other events.",
       "properties": {
         "type": {
           "const": "score",
