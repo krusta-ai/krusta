@@ -721,11 +721,15 @@ Dropping:
   it are re-parented at start already (to a `local` parent), so start events and the
   final batch agree. A span
   kept at start may still be dropped at end. If its start event was sent, the tracer
-  still sends a minimal `SpanEnded` (ids, parent, name, kind, times, outcome, the
-  reserved attributes and `krusta.span.dropped=true`; no other attributes, tags,
-  metadata or content), so RFC 0015's provisional record does not show as running
-  forever; RFC 0013 hides spans with `krusta.span.dropped`. The same holds for every span
-  of a run dropped at end and for a batch dropped after a processor panic.
+  still sends a minimal `SpanEnded` (ids, parent, name, kind, times, status `unset`,
+  the outcome, the reserved attributes and `krusta.span.dropped=true`; no other
+  attributes, tags, metadata or content), so RFC 0015's provisional record does not show
+  as running forever. Only consumers that hold provisional records get it (RFC 0015's
+  storage exporter with the `Realtime`, `Batched` or `EventSourced` strategy); every
+  other exporter (OTLP, `TraceExporterAdapter`, `InsertOnly` stores) skips spans with
+  `krusta.span.dropped`, so a dropped span or run never reaches a vendor backend. RFC
+  0013 hides such spans (see "Impact"). The same holds for every span of a run dropped
+  at end and for a batch dropped after a processor panic.
 - Updates (`SpanUpdate`) of a span dropped at start, or of a run whose root was dropped
   at start, are not sent.
 
@@ -738,9 +742,10 @@ the restore.
 
 - Spans (`process`, `process_start`): the attributes `krusta.tenant.id`, `krusta.run.id`,
   `krusta.run.top_id` and `krusta.span.kind` (`attr::RESERVED`), the fields
-  `parent_span_id` and `parent_kind`, and on `SpanStart` also `tenant_id`.
+  `trace_id`, `span_id`, `parent_span_id` and `parent_kind`, and on `SpanStart` also
+  `tenant_id`.
 - Updates (`process_update`): the fields `tenant_id`, `trace_id` and `span_id`.
-- Logs (`process_log`): every `krusta.*` attribute. RFC 0015 drops `krusta.*` fields from
+- Logs (`process_log`): the trace and span ids, and every `krusta.*` attribute. RFC 0015 drops `krusta.*` fields from
   `tracing` events and strips them on ingestion, so any `krusta.*` key on a log was set
   by Krusta (tenant, run, `krusta.ingest.source`, `krusta.log.truncated`).
 
@@ -768,11 +773,15 @@ Where the chain runs:
   consumer. The end-of-run batch waits for that queue to drain.
 - Logs go through the chain of the `KrustaLogLayer`, set with
   `KrustaLogLayer::processors(SpanProcessors)` (default `SpanProcessors::default()`),
-  because the layer is global and does not know which agent a log belongs to; logs
-  ingested over OTLP go through the server's ingestion chain (the one its
-  `ProcessedExporter` uses). The layer calls `process_log` synchronously in `on_event`
-  (a log is small: body at most 16 KiB, at most 32 fields), under `catch_unwind`; a panic
-  drops the log.
+  because the layer is global and does not know which agent a log belongs to. The layer
+  calls `process_log` synchronously in `on_event` (one log is small: body at most
+  16 KiB, at most 32 fields), under `catch_unwind`; a panic drops the log. While it runs
+  `process_log`, the layer ignores events emitted on the same thread (a thread-local
+  guard), so a processor that logs, or the chain's own panic report, cannot recurse.
+- The server has one chain, `ServerBuilder::span_processors(SpanProcessors)` (default
+  `SpanProcessors::default()`). `Server::log_layer()` returns a layer with that chain,
+  and RFC 0015's OTLP ingestion route runs `process` and `process_log` over each request
+  in `spawn_blocking` before emitting to the pipeline (a request can hold 1000 logs).
 - `krusta_otlp::ProcessedExporter::export` always runs the chain in `spawn_blocking`: it cannot know
   how large ingested spans are.
 - Each processor call runs under `std::panic::catch_unwind`. A panic drops the whole
@@ -1064,7 +1073,10 @@ lock file. Nothing else can read the OpenTelemetry context of a
 span (with `.instrument(..)`, never an entered guard held across `.await`), with the
 fields `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id` and `krusta.run.id`. RFC
 0015's log layer (#438) reads them from the nearest such span through the registry's span
-extensions; `krusta-core` gets no task-local.
+extensions; `krusta-core` gets no task-local. The layer trusts only spans that carry the
+`CurrentSpan` extension the agent inserts into the registry when it creates the span
+(through `Span::with_subscriber`), never field names, so an application span with a
+`krusta.tenant.id` field cannot move logs to another tenant.
 
 ### `tracing` spans on public async operations (#492)
 
@@ -1165,11 +1177,14 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   `ServerBuilder::accept_trace_context(true)` is set; a short amendment PR.
 - **RFC 0013**: stores the new fields; `tags`, `metadata`, `outcome` and `stop_reason` are
   filter fields and aggregation dimensions there. Metadata keys reuse its `AttributeKey`.
-  An amendment PR (rule 36, RFC 0013 is Proposed) changes three things there: a trace's
+  An amendment PR (rule 36, RFC 0013 is Proposed) changes four things there: a trace's
   root is the earliest span for which `SpanRecord::is_run_root` holds, not the earliest
   span without a parent; a trace's summary name is `krusta.trace.name` when its root has
-  it, otherwise the root's name; and trace visibility counts top-level runs only (see
-  below).
+  it, otherwise the root's name; trace visibility counts top-level runs only (see
+  below); and spans with `krusta.span.dropped` are hidden: left out of span queries,
+  aggregations, the summary (name, counts, `running`, `run_ids`, `top_run_ids`), and a
+  trace whose spans are all dropped is not listed, as RFC 0015 does for
+  `krusta.span.in_progress`.
 - **Visibility of traces with nested runs** (RFC 0006 and RFC 0013 amendments). Today a
   trace is visible only to a caller who owns every run named by `krusta.run.id` in it,
   and a run the server cannot read back counts as not owned. A run nested under a Krusta
@@ -1200,12 +1215,16 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   chain. The current-span bridge carries tenant and run as well as trace and span ids.
   Span processors take no context argument, so RFC 0015's mention of a "processor
   context" with `metrics()` is dropped in its metrics PR.
+  RFC 0015's exporter contract gains one rule, in an amendment PR: only provisional-record
+  store strategies receive spans with `krusta.span.dropped`; every other exporter skips
+  them. Its ingestion route and `Server::log_layer()` use the server's chain
+  (`ServerBuilder::span_processors`).
 - **RFC 0012**: the engine sets `interrupted`/`shutdown` and the pause reasons.
 
 Pull requests, one concern each:
 
 1. This RFC.
-2. RFC 0004, RFC 0006 and RFC 0013 amendments.
+2. RFC 0004, RFC 0006, RFC 0013 and RFC 0015 amendments.
 3. `krusta-core` types: `SpanRecord` constructor and new fields, the new optional fields
    of `observe::SpanStart` (after RFC 0015's types PR), kinds,
    outcome, stop reason, tags, `ContextKeyPath`, `TraceParent`, `SpanContext`, id
