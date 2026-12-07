@@ -316,7 +316,8 @@ impl ServerBuilder {
         self
     }
 
-    /// Sets how the server restarts runs whose worker died ([`RecoveryConfig`]).
+    /// Sets how the server restarts runs whose worker died and ends experiments whose
+    /// server stopped ([`RecoveryConfig`]).
     pub fn recovery(mut self, config: RecoveryConfig) -> Self {
         self.recovery = config;
         self

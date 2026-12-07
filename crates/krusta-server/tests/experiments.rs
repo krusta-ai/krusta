@@ -16,7 +16,8 @@ use krusta_core::connector::{ExperimentStore, ScoreStore};
 use krusta_core::dataset::DatasetVersion;
 use krusta_core::experiment::{
     CreateExperimentRequest, Experiment, ExperimentClaimOutcome, ExperimentError, ExperimentStatus,
-    ExperimentSummary, ExperimentTarget, ItemResult, ItemStatus, PurgedResults,
+    ExperimentSummary, ExperimentTarget, ItemResult, ItemStatus, MAX_EXPERIMENT_BATCH,
+    PurgedResults,
 };
 use krusta_core::feedback::{ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
 use krusta_core::id::{
@@ -1215,4 +1216,21 @@ async fn a_serving_server_recovers_experiments_at_boot() {
     }
     serving.abort();
     assert_eq!(status, ExperimentStatus::Failed);
+}
+
+#[tokio::test]
+async fn recovery_reads_experiments_in_pages_a_store_accepts() {
+    let store = Arc::new(MemoryExperimentStore::new());
+    let experiment = seed(
+        &store,
+        &TenantId::local(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    abandon(&store, &experiment).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // A batch fit for runs but above what an experiment store lists at once.
+    let server = recovering(&store, MAX_EXPERIMENT_BATCH + 1);
+    assert_eq!(server.recover_lapsed_experiments().await.unwrap(), 1);
 }
