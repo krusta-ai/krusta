@@ -26,6 +26,7 @@
     reason = "this crate only runs inside tests, where a failed check panics"
 )]
 
+pub mod audit;
 pub mod blob;
 pub mod cache;
 pub mod embedding;

@@ -1,12 +1,14 @@
 # Contributing to Krusta
 
 Thanks for helping. This page is the whole workflow, from picking an issue to the merge.
-The detailed rules live in three companion pages:
+The detailed rules live in companion pages:
 
 - [Rust style guide](docs/contributing/rust-style.md): how code in this repository is written.
 - [Library policy](docs/contributing/library-policy.md): public API, RFCs, semver, MSRV,
   features and dependencies.
 - [Labels](docs/contributing/labels.md): how issues and pull requests are labelled.
+- [Releasing](docs/contributing/releasing.md): the checklist maintainers follow to cut a
+  release.
 
 [`AGENTS.md`](AGENTS.md) is the short version of all of this, for coding agents and for
 reviewers who want a checklist. If anything here disagrees with an RFC in [`docs/rfcs/`](docs/rfcs)
