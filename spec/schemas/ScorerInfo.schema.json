@@ -1,0 +1,85 @@
+{
+  "$defs": {
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerKind": {
+      "description": "Who produced a score: code (checks, text metrics), an LLM judge, or a person.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Deterministic code.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "A language model acting as a judge.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "A person (feedback, annotation queues).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ScorerInfo.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Static facts about a scorer, for reports and stored scores.",
+  "properties": {
+    "description": {
+      "description": "One line, for reports and the Studio.",
+      "type": "string"
+    },
+    "direction": {
+      "$ref": "#/$defs/ScoreDirection",
+      "description": "Which way is better."
+    },
+    "kind": {
+      "$ref": "#/$defs/ScorerKind",
+      "description": "Who produces the scores."
+    },
+    "name": {
+      "$ref": "#/$defs/ScorerName",
+      "description": "Stable name."
+    }
+  },
+  "required": [
+    "name",
+    "direction",
+    "kind",
+    "description"
+  ],
+  "title": "ScorerInfo",
+  "type": "object"
+}

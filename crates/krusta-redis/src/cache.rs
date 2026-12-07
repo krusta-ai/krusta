@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use krusta_core::Result;
 use krusta_core::connector::Cache;
-use krusta_core::{Error, Result};
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 
@@ -50,6 +50,10 @@ impl RedisCache {
     }
 
     /// Replaces the key prefix (default `krusta:cache:`).
+    ///
+    /// Do not use the prefix of a [`RedisStore`](crate::RedisStore): cache keys would
+    /// share the store's key space, so a cache key could name a store record. See the
+    /// [crate docs](crate#deployment-notes).
     #[must_use]
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
@@ -65,7 +69,7 @@ impl RedisCache {
 impl Cache for RedisCache {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let mut conn = self.conn.clone();
-        conn.get(self.key(key)).await.map_err(Error::backend)
+        conn.get(self.key(key)).await.map_err(crate::redis_error)
     }
 
     async fn set(&self, key: &str, value: Vec<u8>, ttl: Option<Duration>) -> Result<()> {
@@ -77,12 +81,12 @@ impl Cache for RedisCache {
             Some(Ok(millis)) if millis <= MAX_TTL_MILLIS => conn.pset_ex(key, value, millis).await,
             Some(_) | None => conn.set(key, value).await,
         };
-        result.map_err(Error::backend)
+        result.map_err(crate::redis_error)
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
         let mut conn = self.conn.clone();
         let result: redis::RedisResult<()> = conn.del(self.key(key)).await;
-        result.map_err(Error::backend)
+        result.map_err(crate::redis_error)
     }
 }

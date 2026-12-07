@@ -5,8 +5,9 @@
 //! This is the crate applications depend on. It re-exports the stable surface of the
 //! internal crates, so the internal layout can change without breaking users.
 //!
-//! **Status: phase 1 in progress.** The core contracts exist (types, errors, connector
-//! traits, in-memory backends), the agent runtime (feature `agent`, on by default),
+//! **Status: 0.1.0-alpha.1, the pre-release that closes phase 1.** Pre-releases may break
+//! anything: pin the exact version, `krusta = "=0.1.0-alpha.1"`. It has the core contracts
+//! (types, errors, connector traits, in-memory backends), the agent runtime (feature `agent`, on by default),
 //! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
 //! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history
 //! memory for agents ([`history`]), agent tools for code execution and workspace files on
@@ -83,7 +84,8 @@
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
 pub use krusta_core::{
-    api, app, connector, event, id, message, page, principal, run, runner, scope, time, tool, trace,
+    api, app, audit, cancel, claim, connector, event, factory, id, journal, limits, message, page,
+    policy, principal, run, runner, scope, score, time, tool, trace,
 };
 
 /// The `schemars` crate (1.x) Krusta derives JSON Schemas with. See

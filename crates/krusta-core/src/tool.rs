@@ -320,7 +320,19 @@ pub trait Tool: Send + Sync {
     /// Name, description and schemas.
     fn spec(&self) -> ToolSpec;
 
-    /// Runs the tool. `input` has not been validated against the schema yet.
+    /// Checks `input` without running the tool, with the same error `call` would return
+    /// (normally `invalid_input`). The agent calls it before it asks a person to approve a
+    /// call, so a call the tool would refuse is sent back to the model instead (RFC 0004).
+    ///
+    /// Must be pure and cheap: the same input always gives the same answer, with no I/O
+    /// and no state. The default accepts everything, for tools whose input is only known
+    /// at runtime; a tool that wraps another forwards it.
+    fn check_input(&self, _input: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Runs the tool. `input` comes from the model: `check_input` may not have run on it,
+    /// so `call` checks it again.
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value>;
 }
 
@@ -385,8 +397,25 @@ pub trait TypedTool: Send + Sync {
     /// Default [`ToolEffect::NonIdempotent`].
     const EFFECT: ToolEffect = ToolEffect::NonIdempotent;
 
+    /// Checks parsed arguments beyond their type (an empty question, a duplicate label),
+    /// with `invalid_input`. Runs in [`Tool::check_input`] and in [`Tool::call`], before
+    /// [`run`](Self::run), so it must be pure: no I/O, no state. Default `Ok(())`.
+    fn validate(&self, _input: &Self::Input) -> Result<()> {
+        Ok(())
+    }
+
     /// Runs the tool.
     async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
+}
+
+/// Parses and validates the arguments of a typed tool: the shared part of `check_input`
+/// and `call`.
+fn parse_input<T: TypedTool>(tool: &T, input: &Value) -> Result<T::Input> {
+    let input = T::Input::deserialize(input).map_err(|err| {
+        Error::invalid_input(format!("invalid arguments for `{}`: {err}", T::NAME)).with_source(err)
+    })?;
+    tool.validate(&input)?;
+    Ok(input)
 }
 
 #[async_trait]
@@ -402,11 +431,12 @@ impl<T: TypedTool> Tool for T {
         .with_effect(T::EFFECT)
     }
 
+    fn check_input(&self, input: &Value) -> Result<()> {
+        parse_input(self, input).map(drop)
+    }
+
     async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value> {
-        let input: T::Input = serde_json::from_value(input).map_err(|err| {
-            Error::invalid_input(format!("invalid arguments for `{}`: {err}", T::NAME))
-                .with_source(err)
-        })?;
+        let input = parse_input(self, &input)?;
         let output = self.run(ctx, input).await?;
         serde_json::to_value(output).map_err(|err| {
             Error::tool(format!("`{}` returned unserializable output", T::NAME)).with_source(err)
@@ -481,6 +511,100 @@ pub struct ToolApprovalResponse {
 }
 
 impl ToolApprovalResponse {
+    /// Checks that this response decides the calls of `request`, without deciding
+    /// anything: `invalid_input` when an entry of `calls` names a call that does not wait
+    /// for approval, names a call twice, declines a call and gives its output, or gives
+    /// edited arguments with an output or a decline; `unsupported` for edited arguments
+    /// (RFC 0012, Phase 4). Agents run it before acting on a response, and servers before
+    /// recording one, so both agree on which responses take effect.
+    ///
+    /// ```
+    /// use krusta_core::tool::{ToolApprovalRequest, ToolApprovalResponse};
+    ///
+    /// let request: ToolApprovalRequest = serde_json::from_value(serde_json::json!({
+    ///     "calls": [{"call_id": "c1", "name": "refund", "arguments": {}}],
+    /// }))?;
+    /// assert!(ToolApprovalResponse::approve_all().check(&request).is_ok());
+    /// let unknown: ToolApprovalResponse = serde_json::from_value(serde_json::json!({
+    ///     "approved": true, "calls": [{"call_id": "c9", "approved": false}],
+    /// }))?;
+    /// assert!(unknown.check(&request).is_err());
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` or `unsupported` as above.
+    pub fn check(&self, request: &ToolApprovalRequest) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut edited = None;
+        for entry in &self.calls {
+            if !request
+                .calls
+                .iter()
+                .any(|call| call.call_id == entry.call_id)
+            {
+                return Err(Error::invalid_input(format!(
+                    "no call `{}` waits for approval",
+                    entry.call_id
+                )));
+            }
+            if !seen.insert(&entry.call_id) {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is decided twice",
+                    entry.call_id
+                )));
+            }
+            if !entry.approved && entry.output.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is declined, so it cannot have an output",
+                    entry.call_id
+                )));
+            }
+            if entry.arguments.is_some() {
+                if !entry.approved || entry.output.is_some() {
+                    return Err(Error::invalid_input(format!(
+                        "call `{}` has edited arguments, so it must be approved and have no \
+                         output",
+                        entry.call_id
+                    )));
+                }
+                edited.get_or_insert(&entry.call_id);
+            }
+        }
+        // Refused, never ignored: running the model's arguments after a person approved
+        // others would run what nobody approved (RFC 0004). Checked after every entry, so
+        // an invalid response is reported as such first.
+        if let Some(call_id) = edited {
+            return Err(Error::unsupported(format!(
+                "call `{call_id}`: approving with edited arguments is not supported yet"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the call `call_id` is approved: its entry in `calls`, or else
+    /// [`approved`](Self::approved).
+    ///
+    /// ```
+    /// use krusta_core::id::ToolCallId;
+    /// use krusta_core::tool::ToolApprovalResponse;
+    ///
+    /// let response: ToolApprovalResponse = serde_json::from_value(serde_json::json!({
+    ///     "approved": false, "calls": [{"call_id": "c1", "approved": true}],
+    /// }))?;
+    /// assert!(response.approves(&ToolCallId::try_from("c1")?));
+    /// assert!(!response.approves(&ToolCallId::try_from("c2")?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn approves(&self, call_id: &ToolCallId) -> bool {
+        self.calls
+            .iter()
+            .find(|entry| entry.call_id == *call_id)
+            .map_or(self.approved, |entry| entry.approved)
+    }
+
     /// Approves every pending call.
     #[must_use]
     pub fn approve_all() -> Self {
@@ -560,6 +684,40 @@ mod tests {
 
     fn ctx() -> ToolContext {
         ToolContext::new(RunId::generate(), ToolCallId::generate())
+    }
+
+    /// Refuses `a == b`, to test `validate`.
+    struct Distinct;
+
+    #[async_trait]
+    impl TypedTool for Distinct {
+        type Input = AddInput;
+        type Output = i64;
+        const NAME: ToolName = ToolName::from_static("distinct");
+        const DESCRIPTION: &'static str = "Adds two different integers.";
+
+        fn validate(&self, input: &AddInput) -> Result<()> {
+            if input.a == input.b {
+                return Err(Error::invalid_input("`a` and `b` must differ"));
+            }
+            Ok(())
+        }
+
+        async fn run(&self, _ctx: &ToolContext, input: AddInput) -> Result<i64> {
+            Ok(input.a + input.b)
+        }
+    }
+
+    #[tokio::test]
+    async fn check_input_parses_and_validates_like_call() {
+        let tool: std::sync::Arc<dyn Tool> = std::sync::Arc::new(Distinct);
+        assert!(tool.check_input(&json!({"a": 1, "b": 2})).is_ok());
+        for bad in [json!({"a": "x"}), json!(null), json!({"a": 1, "b": 1})] {
+            let checked = tool.check_input(&bad).unwrap_err();
+            let called = tool.call(&ctx(), bad.clone()).await.unwrap_err();
+            assert_eq!(checked.code(), ErrorCode::InvalidInput, "{bad}");
+            assert_eq!(checked.message(), called.message(), "{bad}");
+        }
     }
 
     #[tokio::test]

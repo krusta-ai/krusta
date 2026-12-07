@@ -62,6 +62,34 @@ async fn in_memory_store_conforms() {
     krusta_testkit::store::run_all(|| store.clone()).await;
 }
 
+/// Run claims are implemented: the first claim of a run is taken, not `unsupported`, so
+/// the claim suite below checks every rule instead of skipping.
+#[tokio::test]
+async fn run_claims_conform() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::{AgentId, TenantId, WorkerId};
+    use krusta_core::run::Run;
+
+    let store = SqliteStore::in_memory().unwrap();
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let outcome = store
+        .claim_run(
+            &TenantId::local(),
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)), "{outcome:?}");
+    krusta_testkit::store::claims::run_all(|| store.clone(), tokio::time::sleep).await;
+
+    let db = TempDb::new();
+    let file = SqliteStore::open(&db.path).await.unwrap();
+    krusta_testkit::store::claims::run_all(|| file.clone(), tokio::time::sleep).await;
+}
+
 #[tokio::test]
 async fn file_store_conforms() {
     let db = TempDb::new();
@@ -204,6 +232,20 @@ async fn opening_an_up_to_date_database_does_not_take_the_write_lock() {
             .unwrap(),
         None
     );
+    writer.execute_batch("COMMIT").unwrap();
+}
+
+#[tokio::test]
+async fn a_write_that_waits_out_the_busy_timeout_fails_with_timeout() {
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.path).await.unwrap();
+    // Another connection holds the write lock past the 5 second busy timeout.
+    let writer = rusqlite::Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let thread = Thread::new(ResourceId::try_from("r1").unwrap());
+    let err = store.create_thread(&thread).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+    assert!(std::error::Error::source(&err).is_some());
     writer.execute_batch("COMMIT").unwrap();
 }
 

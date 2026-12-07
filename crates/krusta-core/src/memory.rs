@@ -1,9 +1,9 @@
 //! In-process reference backends.
 //!
-//! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`] and
-//! [`MemoryQueue`] keep everything in the process memory. They are the
-//! default for `krusta dev` and tests, and the reference the conformance suite is written
-//! against: a new backend should behave exactly like them.
+//! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`],
+//! [`MemoryQueue`] and [`MemoryAuditSink`] keep everything in the process memory. They are
+//! the default for `krusta dev` and tests, and the reference the conformance suite is
+//! written against: a new backend should behave exactly like them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -14,14 +14,18 @@ use async_trait::async_trait;
 
 use serde_json::{Map, Value};
 
+use crate::audit::AuditEvent;
+use crate::claim::{
+    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+};
 use crate::connector::{
-    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
-    Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
+    AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease,
+    NewJob, Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
     VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
 };
 use crate::error::{Error, Result};
-use crate::id::{JobId, ResourceId, RunId, TenantId, ThreadId};
-use crate::message::Message;
+use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
@@ -70,6 +74,81 @@ struct StoreState {
     queued_runs: HashMap<Key<RunId>, QueuedRun>,
     /// Resources by `(tenant, owner key, id)`; the owner key is empty for no owner.
     resources: HashMap<(TenantId, String, ResourceId), Resource>,
+    /// The latest claim of each run; kept after a release so generations keep growing.
+    claims: HashMap<Key<RunId>, StoredClaim>,
+    /// Named leases that are held or were held; a released one is removed.
+    leases: HashMap<LeaseName, NamedLease>,
+}
+
+/// A run's latest claim.
+struct StoredClaim {
+    claim: RunClaim,
+    released: bool,
+}
+
+impl StoredClaim {
+    /// Whether `fence` may write: the claim has its generation and was not released.
+    fn is_current(&self, fence: &Fence) -> bool {
+        !self.released && self.claim.generation == fence.generation()
+    }
+}
+
+impl StoreState {
+    /// `conflict` unless `fence` is current for its run in `tenant`.
+    fn ensure_current(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        match self.claims.get(&key(tenant, fence.run_id())) {
+            Some(stored) if stored.is_current(fence) => Ok(()),
+            _ => Err(stale(fence)),
+        }
+    }
+
+    /// The checkpoint rule of `put_checkpoint`: `seq` must be the next one.
+    fn put_checkpoint(&mut self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        let history = self
+            .checkpoints
+            .entry(key(tenant, &checkpoint.run_id))
+            .or_default();
+        let expected = history.last_key_value().map_or(0, |(seq, _)| seq + 1);
+        if checkpoint.seq != expected {
+            return Err(Error::conflict(format!(
+                "checkpoint seq {} for run `{}`, expected {expected}",
+                checkpoint.seq, checkpoint.run_id
+            )));
+        }
+        history.insert(checkpoint.seq, checkpoint.clone());
+        Ok(())
+    }
+
+    /// The rule of `transition_run`, after its checks.
+    fn transition(&mut self, tenant: &TenantId, id: &RunId, from: RunStatus, to: &Run) -> bool {
+        match self.runs.get_mut(&key(tenant, id)) {
+            Some(run) if run.status() == from => {
+                *run = to.clone();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
+fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
+    if to.id != *id {
+        return Err(Error::invalid_input(format!(
+            "transition_run: run `{}` given for id `{id}`",
+            to.id
+        )));
+    }
+    ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+/// The error for a fence that is no longer current.
+fn stale(fence: &Fence) -> Error {
+    Error::conflict(format!("the claim {fence} is no longer held"))
+}
+
+fn run_not_found(id: &RunId) -> Error {
+    Error::not_found("run", id.as_str())
 }
 
 /// A [`Store`](crate::connector::Store) in process memory. Data is lost on exit. Every
@@ -231,20 +310,7 @@ impl RunStore for MemoryStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let mut state = lock(&self.state)?;
-        let history = state
-            .checkpoints
-            .entry(key(tenant, &checkpoint.run_id))
-            .or_default();
-        let expected = history.last_key_value().map_or(0, |(seq, _)| seq + 1);
-        if checkpoint.seq != expected {
-            return Err(Error::conflict(format!(
-                "checkpoint seq {} for run `{}`, expected {expected}",
-                checkpoint.seq, checkpoint.run_id
-            )));
-        }
-        history.insert(checkpoint.seq, checkpoint.clone());
-        Ok(())
+        lock(&self.state)?.put_checkpoint(tenant, checkpoint)
     }
 
     async fn latest_checkpoint(
@@ -267,21 +333,8 @@ impl RunStore for MemoryStore {
         from: RunStatus,
         to: &Run,
     ) -> Result<bool> {
-        if to.id != *id {
-            return Err(Error::invalid_input(format!(
-                "transition_run: run `{}` given for id `{id}`",
-                to.id
-            )));
-        }
-        ensure_same_tenant(tenant, &to.tenant_id)?;
-        let mut state = lock(&self.state)?;
-        match state.runs.get_mut(&key(tenant, id)) {
-            Some(run) if run.status() == from => {
-                *run = to.clone();
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        check_transition(tenant, id, to)?;
+        Ok(lock(&self.state)?.transition(tenant, id, from, to))
     }
 
     async fn put_queued_run(
@@ -306,6 +359,162 @@ impl RunStore for MemoryStore {
 
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
         lock(&self.state)?.queued_runs.remove(&key(tenant, id));
+        Ok(())
+    }
+
+    async fn claim_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<ClaimOutcome> {
+        let mut state = lock(&self.state)?;
+        let run_key = key(tenant, id);
+        let run = state.runs.get(&run_key).ok_or_else(|| run_not_found(id))?;
+        if run.status().is_terminal() {
+            return Ok(ClaimOutcome::Finished);
+        }
+        let now = Timestamp::now();
+        let (generation, takeovers) = match state.claims.get(&run_key) {
+            None => (1, 0),
+            Some(stored) if stored.released => (stored.claim.generation + 1, 0),
+            Some(stored) if now < stored.claim.expires_at => {
+                return Ok(ClaimOutcome::Held(stored.claim.clone()));
+            }
+            Some(stored) => (
+                stored.claim.generation + 1,
+                stored.claim.takeovers.saturating_add(1),
+            ),
+        };
+        let claim = RunClaim::new(
+            tenant.clone(),
+            id.clone(),
+            owner.clone(),
+            generation,
+            ttl.expires_at(now),
+            takeovers,
+        );
+        state.claims.insert(
+            run_key,
+            StoredClaim {
+                claim: claim.clone(),
+                released: false,
+            },
+        );
+        Ok(ClaimOutcome::Claimed(claim))
+    }
+
+    async fn renew_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &Fence,
+        ttl: ClaimTtl,
+    ) -> Result<RunClaim> {
+        let mut state = lock(&self.state)?;
+        let run_key = key(tenant, fence.run_id());
+        if !state.runs.contains_key(&run_key) {
+            return Err(run_not_found(fence.run_id()));
+        }
+        let stored = match state.claims.get_mut(&run_key) {
+            Some(stored) if stored.is_current(fence) => stored,
+            _ => return Err(stale(fence)),
+        };
+        stored.claim.expires_at = ttl.expires_at(Timestamp::now());
+        Ok(stored.claim.clone())
+    }
+
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        let mut state = lock(&self.state)?;
+        if let Some(stored) = state.claims.get_mut(&key(tenant, fence.run_id()))
+            && stored.is_current(fence)
+        {
+            stored.released = true;
+            stored.claim.takeovers = 0;
+        }
+        Ok(())
+    }
+
+    async fn put_fenced_checkpoint(
+        &self,
+        tenant: &TenantId,
+        checkpoint: &Checkpoint,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, &checkpoint.run_id)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        state.put_checkpoint(tenant, checkpoint)
+    }
+
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &Fence,
+    ) -> Result<bool> {
+        check_transition(tenant, id, to)?;
+        ensure_fence_for(fence, id)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        Ok(state.transition(tenant, id, from, to))
+    }
+
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let grace = lapse_grace(grace)?;
+        let state = lock(&self.state)?;
+        let now = Timestamp::now().as_millis();
+        let mut lapsed: Vec<RunClaim> = state
+            .claims
+            .iter()
+            .filter(|(_, stored)| {
+                !stored.released && stored.claim.expires_at.as_millis().saturating_add(grace) <= now
+            })
+            .filter(|(run_key, _)| {
+                state
+                    .runs
+                    .get(*run_key)
+                    .is_some_and(|run| !run.status().is_terminal())
+            })
+            .map(|(_, stored)| stored.claim.clone())
+            .collect();
+        lapsed.sort_by(|a, b| {
+            (a.expires_at, &a.tenant_id, &a.run_id).cmp(&(b.expires_at, &b.tenant_id, &b.run_id))
+        });
+        lapsed.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(lapsed)
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let mut state = lock(&self.state)?;
+        let now = Timestamp::now();
+        if let Some(held) = state.leases.get(name)
+            && held.owner != *owner
+            && now < held.expires_at
+        {
+            return Ok(None);
+        }
+        let lease = NamedLease::new(name.clone(), owner.clone(), ttl.expires_at(now));
+        state.leases.insert(name.clone(), lease.clone());
+        Ok(Some(lease))
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let mut state = lock(&self.state)?;
+        if state
+            .leases
+            .get(name)
+            .is_some_and(|held| held.owner == *owner)
+        {
+            state.leases.remove(name);
+        }
         Ok(())
     }
 }
@@ -542,12 +751,12 @@ impl BlobStore for MemoryBlobStore {
     async fn put(
         &self,
         tenant: &TenantId,
-        key: &str,
+        key: &BlobKey,
         bytes: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<BlobMeta> {
         let meta = BlobMeta {
-            key: key.to_owned(),
+            key: key.clone(),
             size: bytes.len() as u64,
             content_type: content_type.map(str::to_owned),
             updated_at: Timestamp::now(),
@@ -556,18 +765,19 @@ impl BlobStore for MemoryBlobStore {
             meta: meta.clone(),
             bytes,
         };
-        lock(&self.blobs)?.insert((tenant.clone(), key.to_owned()), blob);
+        // The map keys by `String`, not `BlobKey`, so `list` can range over a plain prefix.
+        lock(&self.blobs)?.insert((tenant.clone(), key.as_str().to_owned()), blob);
         Ok(meta)
     }
 
-    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+    async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
         Ok(lock(&self.blobs)?
-            .get(&(tenant.clone(), key.to_owned()))
+            .get(&(tenant.clone(), key.as_str().to_owned()))
             .cloned())
     }
 
-    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
-        lock(&self.blobs)?.remove(&(tenant.clone(), key.to_owned()));
+    async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
+        lock(&self.blobs)?.remove(&(tenant.clone(), key.as_str().to_owned()));
         Ok(())
     }
 
@@ -701,6 +911,77 @@ impl Queue for MemoryQueue {
     }
 }
 
+/// An [`AuditSink`] in process memory. Events are lost on exit, so it suits tests and
+/// `krusta dev`, not an audit trail that must outlive the process.
+///
+/// ```
+/// use krusta_core::audit::{AuditAction, AccessDecision, AuditEvent, AuditTarget};
+/// use krusta_core::connector::AuditSink;
+/// use krusta_core::id::{TenantId, UserId};
+/// use krusta_core::memory::MemoryAuditSink;
+/// use krusta_core::page::PageRequest;
+/// use krusta_core::principal::Principal;
+///
+/// # let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+/// # runtime.block_on(async {
+/// let sink = MemoryAuditSink::new();
+/// let acme = TenantId::try_from("acme")?;
+/// let event = AuditEvent::new(
+///     acme.clone(),
+///     Principal::User { user_id: UserId::try_from("ana")? },
+///     AuditAction::ChangePolicy,
+///     AuditTarget::Tenant,
+///     AccessDecision::Allow,
+/// );
+/// sink.record(&event).await?;
+/// let page = sink.list(&acme, &PageRequest::first(10)).await?;
+/// assert_eq!(page.items, vec![event]);
+/// # Ok::<(), krusta_core::Error>(())
+/// # })?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Default)]
+pub struct MemoryAuditSink {
+    events: Mutex<HashMap<TenantId, Vec<AuditEvent>>>,
+}
+
+impl fmt::Debug for MemoryAuditSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryAuditSink").finish_non_exhaustive()
+    }
+}
+
+impl MemoryAuditSink {
+    /// An empty sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl AuditSink for MemoryAuditSink {
+    async fn record(&self, event: &AuditEvent) -> Result<()> {
+        event.validate()?;
+        lock(&self.events)?
+            .entry(event.tenant_id.clone())
+            .or_default()
+            .push(event.clone());
+        Ok(())
+    }
+
+    async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>> {
+        let events = lock(&self.events)?;
+        let events = events.get(tenant).map(Vec::as_slice).unwrap_or_default();
+        paginate(events, page)
+    }
+}
+
+// Shared handles are `Send + Sync` (rule 35).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MemoryAuditSink>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,10 +994,11 @@ mod tests {
         let a = TenantId::try_from("a").unwrap();
         let ab = TenantId::try_from("ab").unwrap();
         for (tenant, key) in [(&a, "x"), (&ab, "x"), (&ab, "y"), (&a, "z")] {
-            store.put(tenant, key, Vec::new(), None).await.unwrap();
+            let key = BlobKey::try_from(key).unwrap();
+            store.put(tenant, &key, Vec::new(), None).await.unwrap();
         }
         let keys = |page: Page<BlobMeta>| -> Vec<String> {
-            page.items.into_iter().map(|meta| meta.key).collect()
+            page.items.into_iter().map(|meta| meta.key.into()).collect()
         };
         let all = PageRequest::first(10);
         assert_eq!(keys(store.list(&a, "", &all).await.unwrap()), ["x", "z"]);

@@ -388,3 +388,237 @@ fn dev_restarts_without_rebuilding_on_instructions_and_rebuilds_on_rust() {
         "{output}"
     );
 }
+
+/// Code added to `MAIN_RS` so the app appends `term` to `term.log` when it gets SIGTERM.
+/// std-only: the handler only calls `write` and `_exit`, which are async-signal-safe.
+#[cfg(unix)]
+const TRAP_SIGTERM_RS: &str = r#"
+static TERM_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" {
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn _exit(status: i32) -> !;
+}
+
+extern "C" fn on_sigterm(_: i32) {
+    let fd = TERM_FD.load(std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        write(fd, b"term\n".as_ptr().cast(), 5);
+        _exit(0);
+    }
+}
+
+fn trap_sigterm(dir: &str) {
+    use std::os::fd::IntoRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{dir}/term.log"))
+        .unwrap();
+    TERM_FD.store(file.into_raw_fd(), std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        signal(15, on_sigterm);
+    }
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn dev_stops_the_app_with_sigterm_before_restarting_it() {
+    let project = Fixture::new("dev-sigterm");
+    let pid_line =
+        r#"std::fs::write(format!("{dir}/app.pid"), std::process::id().to_string()).unwrap();"#;
+    assert!(MAIN_RS.contains(pid_line));
+    let main_rs = MAIN_RS.replace(pid_line, &format!("{pid_line}\n    trap_sigterm(&dir);"))
+        + TRAP_SIGTERM_RS;
+    fs::write(project.dir.join("src/main.rs"), main_rs).unwrap();
+    let addr: SocketAddr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let log = project.dir.join("dev.log");
+    let dev = project
+        .krusta(&["dev", "--addr", &addr.to_string()])
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+
+    let result = std::panic::catch_unwind(|| {
+        wait_for_body(addr, "one|dev|Be brief.", Duration::from_secs(180));
+        fs::write(project.dir.join("agents/a.md"), "Be kind.\n").unwrap();
+        wait_for_body(addr, "one|dev|Be kind.", Duration::from_secs(20));
+        let term = fs::read_to_string(project.dir.join("term.log")).unwrap_or_default();
+        assert_eq!(term, "term\n", "the old app did not get SIGTERM");
+    });
+    let output = stop(dev, addr, &log);
+    if let Err(panic) = result {
+        eprintln!("krusta dev output:\n{output}");
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A `krusta studio` process, killed when dropped so a failing test leaves nothing running.
+struct Studio(Child);
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `krusta studio` on a free port with `args` and returns it with the address it
+/// prints, waiting at most 30 s for that line.
+fn start_studio(args: &[&str]) -> (Studio, SocketAddr) {
+    let mut child = Command::new(KRUSTA)
+        .args(["studio", "--addr", "127.0.0.1:0"])
+        .args(args)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let studio = Studio(child);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while !line.ends_with(b"\n") && stderr.read(&mut byte).unwrap_or(0) == 1 {
+            line.push(byte[0]);
+        }
+        let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+        // Keep draining, so later lines never block the process on a full pipe.
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    });
+    let line = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let url = line
+        .split_whitespace()
+        .find(|word| word.starts_with("http://"))
+        .unwrap_or_else(|| panic!("no URL in {line:?}"));
+    let addr = url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (studio, addr)
+}
+
+/// The whole response (status line, headers and body) to `GET path`.
+fn get_raw(addr: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn studio_serves_the_ui_for_remote_servers() {
+    let (_studio, addr) = start_studio(&["--server", "https://agents.example.com"]);
+    let index = get_raw(addr, "/traces/abc");
+    let lower = index.to_ascii_lowercase();
+    // 200 with the built UI, 503 with the "not built" page; both carry the policy.
+    assert!(
+        index.starts_with("HTTP/1.1 200") || index.starts_with("HTTP/1.1 503"),
+        "{index}"
+    );
+    assert!(
+        lower.contains("connect-src 'self' https://agents.example.com;"),
+        "{index}"
+    );
+    if index.starts_with("HTTP/1.1 200") {
+        assert!(
+            index.contains(r#"content="https://agents.example.com/v1""#),
+            "{index}"
+        );
+    }
+    let missing = get_raw(addr, "/v1/agents");
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+}
+
+#[test]
+fn studio_serves_under_a_base_path() {
+    let (_studio, addr) = start_studio(&["--base-path", "/tools/studio"]);
+    let index = get_raw(addr, "/tools/studio/traces");
+    assert!(
+        index.starts_with("HTTP/1.1 200") || index.starts_with("HTTP/1.1 503"),
+        "{index}"
+    );
+    let outside = get_raw(addr, "/traces");
+    assert!(outside.starts_with("HTTP/1.1 404"), "{outside}");
+}
+
+#[test]
+fn studio_rejects_a_bad_server_url_as_usage_error() {
+    let output = Command::new(KRUSTA)
+        .args(["studio", "--server", "ftp://agents.example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("server URL"), "{stderr}");
+}
+
+/// Waits up to `limit` for the process to exit and returns its status.
+fn wait_exit(studio: &mut Studio, limit: Duration) -> std::process::ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = studio.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            started.elapsed() < limit,
+            "krusta studio still runs after {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn sigterm(studio: &Studio) {
+    let status = Command::new("kill")
+        .args(["-TERM", &studio.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Without a handler `SIGTERM` kills the process by signal, which is not a success.
+#[cfg(unix)]
+#[test]
+fn studio_stops_on_sigterm() {
+    let (mut studio, _) = start_studio(&[]);
+    sigterm(&studio);
+    let status = wait_exit(&mut studio, Duration::from_secs(5));
+    assert!(status.success(), "{status:?}");
+}
+
+/// A client that never finishes its request cannot keep Studio from stopping.
+#[cfg(unix)]
+#[test]
+fn studio_stops_despite_a_stuck_connection() {
+    let (mut studio, addr) = start_studio(&[]);
+    let mut stuck = TcpStream::connect(addr).unwrap();
+    stuck.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // A request that reaches the server proves it accepted the stuck connection's peer.
+    assert!(get_raw(addr, "/").starts_with("HTTP/1.1"));
+    let started = Instant::now();
+    sigterm(&studio);
+    // The grace period is 5 s: the stuck connection holds the server that long, no longer.
+    let status = wait_exit(&mut studio, Duration::from_secs(9));
+    assert!(status.success(), "{status:?}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "stopped after {:?}: the stuck connection was not open",
+        started.elapsed()
+    );
+    drop(stuck);
+}

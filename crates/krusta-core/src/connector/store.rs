@@ -1,12 +1,14 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::CreateRunRequest;
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::{ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use crate::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::journal::StepRecord;
 use crate::message::Message;
 use crate::page::{Page, PageRequest};
@@ -109,6 +111,38 @@ pub fn ensure_same_tenant(tenant: &TenantId, record: &TenantId) -> Result<()> {
         ErrorCode::Internal,
         format!("a write in tenant `{tenant}` carries a record of tenant `{record}`"),
     ))
+}
+
+/// Re-validates a value read back from storage (an id, for example) through its newtype.
+/// A value the newtype rejects is corrupt or incompatible stored data, not the caller's
+/// input, so the newtype's `invalid_input` becomes [`ErrorCode::Backend`] (named after
+/// `what` and `backend`), with the original error as its source.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::connector::decode_stored;
+/// use krusta_core::id::ThreadId;
+///
+/// let id: ThreadId = decode_stored("thr_1".to_owned(), "thread id", "SQLite")?;
+/// assert_eq!(id.as_str(), "thr_1");
+///
+/// let err = decode_stored::<ThreadId>("not an id".to_owned(), "thread id", "SQLite").unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::Backend);
+/// assert!(err.message().starts_with("corrupt thread id in SQLite: "));
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn decode_stored<T: TryFrom<String, Error = Error>>(
+    value: String,
+    what: &str,
+    backend: &str,
+) -> Result<T> {
+    T::try_from(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("corrupt {what} in {backend}: {}", err.message()),
+        )
+        .with_source(err)
+    })
 }
 
 /// Where a subthread hangs in its tree (RFC 0011): a subagent's conversation, a workflow
@@ -414,6 +448,22 @@ pub trait ThreadStore: Send + Sync {
 ///     `transition_fenced_run` checks `to.id` first, like `transition_run`.
 ///   - `put_run` and `transition_run` do not touch a run's claim. A worker that holds a
 ///     claim writes the run only through the fenced methods.
+/// - Recovery (RFC 0012) is optional too: `list_lapsed_claims`, `hold_lease` and
+///   `release_lease` come together or not at all, and only with run claims. They are the
+///   only methods that span tenants: the worker that restarts lapsed runs serves every
+///   tenant of the store.
+///   - `list_lapsed_claims` returns up to `limit` claims, of any tenant, that were not
+///     released and expired at least `grace` ago by the store's clock, and whose run
+///     exists and is not terminal; oldest `expires_at` first. A claim taken again since
+///     is no longer lapsed, so a recovery worker that claims what it read never reads it
+///     twice. `limit` 0 returns nothing; `grace` beyond [`ClaimTtl::MAX`] is
+///     `invalid_input`.
+///   - `hold_lease` takes lease `name` for `owner`, expiring `ttl` from now, when it is
+///     free (never held, released, or expired) or already held by `owner`, and returns
+///     it; while another owner holds it live, it returns `Ok(None)` and changes nothing.
+///     Calling it again before expiry keeps the lease.
+///   - `release_lease` frees lease `name` when `owner` holds it, and does nothing
+///     otherwise.
 /// - The run journal (RFC 0012, [`crate::journal`]) is optional too, and needs run claims:
 ///   `begin_step`, `retry_step`, `finish_step`, `get_step` and `list_steps` come together
 ///   or not at all. A run that needs the journal on a store without it fails before its
@@ -650,6 +700,37 @@ pub trait RunStore: Send + Sync {
         let _ = (tenant, run, after, page);
         Err(Error::unsupported("this store cannot keep a run journal"))
     }
+
+    /// Up to `limit` claims of any tenant that lapsed at least `grace` ago while their run
+    /// was active, oldest first: the runs a recovery worker restarts.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let _ = (grace, limit);
+        Err(Error::unsupported("this store cannot recover runs"))
+    }
+
+    /// Takes or keeps lease `name` for `owner` until `ttl` from now. `Ok(None)` while
+    /// another owner holds it.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let _ = (name, owner, ttl);
+        Err(Error::unsupported("this store cannot recover runs"))
+    }
+
+    /// Frees lease `name` if `owner` holds it.
+    ///
+    /// Provided: answers `unsupported`.
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let _ = (name, owner);
+        Err(Error::unsupported("this store cannot recover runs"))
+    }
 }
 
 /// Everything the agent runtime persists. Implemented automatically for any type that
@@ -696,6 +777,30 @@ mod tenancy_tests {
 
         let kind: SubthreadKind = serde_json::from_value(json!("branch")).unwrap();
         assert_eq!(kind, SubthreadKind::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_value_the_newtype_rejects_is_a_backend_error_with_a_source() {
+        let err = decode_stored::<ThreadId>("a/b".to_owned(), "thread id", "Postgres").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(
+            err.message().starts_with("corrupt thread id in Postgres: "),
+            "{err}"
+        );
+        let source = std::error::Error::source(&err).expect("the newtype's error is kept");
+        let source = source.downcast_ref::<Error>().expect("a krusta error");
+        assert_eq!(source.code(), ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn a_valid_stored_value_decodes() {
+        let id: ResourceId = decode_stored("user_1".to_owned(), "resource id", "Redis").unwrap();
+        assert_eq!(id.as_str(), "user_1");
     }
 }
 

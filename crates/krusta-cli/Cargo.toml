@@ -20,6 +20,10 @@ doc = false
 
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
+# `krusta studio` serves the Studio router; the only command with an async runtime.
+axum = { workspace = true, features = ["http1", "tokio"] }
+krusta-studio.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

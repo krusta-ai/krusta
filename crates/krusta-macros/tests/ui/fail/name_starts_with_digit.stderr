@@ -1,0 +1,5 @@
+error: `#[tool]` cannot build a struct name from `_2fa_check` (got `2faCheck`); name the function in `snake_case`, starting with a letter
+ --> tests/ui/fail/name_starts_with_digit.rs:7:10
+  |
+7 | async fn _2fa_check(_ctx: &ToolContext, input: u32) -> Result<u32> {
+  |          ^^^^^^^^^^

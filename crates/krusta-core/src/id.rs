@@ -35,6 +35,10 @@ fn generate_raw(prefix: &str) -> String {
     format!("{prefix}_{millis:011x}{:04x}{random:016x}", count & 0xffff)
 }
 
+/// JSON Schema pattern of the ids [`validate_id`] accepts: allowed characters, at least one
+/// of them not a dot. No look-around, so it works in ECMAScript and in Go (RE2).
+const ID_PATTERN: &str = "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$";
+
 fn validate_id(kind: &str, value: &str) -> Result<(), Error> {
     if value.is_empty() || value.len() > MAX_ID_LEN {
         return Err(Error::invalid_input(format!(
@@ -131,7 +135,7 @@ macro_rules! define_id {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_ID_LEN,
-                    "pattern": "^[A-Za-z0-9_.:-]+$",
+                    "pattern": ID_PATTERN,
                     "description": concat!("Identifier of a ", $kind, ".")
                 })
             }
@@ -531,10 +535,131 @@ impl fmt::Display for ToolName {
     }
 }
 
+/// Stable name of a scorer (RFC 0016), such as `faithfulness` or `called_tool`. Same rules
+/// as [`ToolName`]: 1 to 64 characters among `A-Z a-z 0-9 _ -`.
+///
+/// Stored scores are grouped by it, so a built-in scorer never changes its name. Names
+/// known at compile time use [`ScorerName::from_static`], a `const fn`.
+///
+/// ```
+/// use krusta_core::id::ScorerName;
+///
+/// const RELEVANCY: ScorerName = ScorerName::from_static("answer_relevancy");
+/// assert_eq!(RELEVANCY.as_str(), "answer_relevancy");
+/// assert!(ScorerName::try_from("answer relevancy").is_err());
+/// ```
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct ScorerName(Cow<'static, str>);
+
+impl ScorerName {
+    /// Builds a scorer name from a string literal, checked at compile time in `const`
+    /// context.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is invalid. In a `const` item this panic becomes a compile error,
+    /// which is the intended use.
+    pub const fn from_static(name: &'static str) -> Self {
+        assert!(
+            is_valid_tool_name(name),
+            "invalid scorer name: use 1 to 64 characters among A-Z a-z 0-9 _ -"
+        );
+        Self(Cow::Borrowed(name))
+    }
+
+    /// The name as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl schemars::JsonSchema for ScorerName {
+    fn schema_name() -> Cow<'static, str> {
+        "ScorerName".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_TOOL_NAME_LEN,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "Stable name of a scorer."
+        })
+    }
+}
+
+impl TryFrom<String> for ScorerName {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self, Error> {
+        if is_valid_tool_name(&value) {
+            Ok(Self(Cow::Owned(value)))
+        } else {
+            Err(Error::invalid_input(format!(
+                "scorer name {value:?} must have 1 to {MAX_TOOL_NAME_LEN} characters among A-Z a-z 0-9 _ -"
+            )))
+        }
+    }
+}
+
+impl TryFrom<&str> for ScorerName {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self, Error> {
+        Self::try_from(value.to_owned())
+    }
+}
+
+impl std::str::FromStr for ScorerName {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        Self::try_from(value)
+    }
+}
+
+impl AsRef<str> for ScorerName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<ScorerName> for String {
+    fn from(name: ScorerName) -> String {
+        name.0.into_owned()
+    }
+}
+
+impl fmt::Display for ScorerName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Defines a name with the rules of [`ToolName`]: 1 to 64 characters among
-/// `A-Z a-z 0-9 _ -`, built through `TryFrom` and checked on deserialization.
+/// `A-Z a-z 0-9 _ -`, built through `TryFrom` and checked on deserialization. The long form
+/// takes another validator, the rule it states in errors and the matching JSON Schema
+/// pattern.
 macro_rules! define_name {
     ($(#[$meta:meta])* $name:ident, $kind:literal, $schema_description:literal) => {
+        define_name!(
+            $(#[$meta])* $name,
+            $kind,
+            $schema_description,
+            is_valid_tool_name,
+            "A-Z a-z 0-9 _ -",
+            "^[A-Za-z0-9_-]+$"
+        );
+    };
+    (
+        $(#[$meta:meta])* $name:ident,
+        $kind:literal,
+        $schema_description:literal,
+        $is_valid:path,
+        $rule:literal,
+        $pattern:literal
+    ) => {
         $(#[$meta])*
         #[derive(
             Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize,
@@ -560,7 +685,7 @@ macro_rules! define_name {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_TOOL_NAME_LEN,
-                    "pattern": "^[A-Za-z0-9_-]+$",
+                    "pattern": $pattern,
                     "description": $schema_description
                 })
             }
@@ -569,11 +694,11 @@ macro_rules! define_name {
         impl TryFrom<String> for $name {
             type Error = Error;
             fn try_from(value: String) -> Result<Self, Error> {
-                if is_valid_tool_name(&value) {
+                if $is_valid(&value) {
                     Ok(Self(value))
                 } else {
                     Err(Error::invalid_input(format!(
-                        concat!($kind, " {:?} must have 1 to {} characters among A-Z a-z 0-9 _ -"),
+                        concat!($kind, " {:?} must have 1 to {} characters among ", $rule),
                         value, MAX_TOOL_NAME_LEN
                     )))
                 }
@@ -615,6 +740,22 @@ macro_rules! define_name {
 }
 
 define_name!(
+    /// Name of a lease that workers sharing a store hold one at a time, such as
+    /// `run_recovery` for the worker that restarts lapsed runs (RFC 0012). Same rules as
+    /// [`ToolName`].
+    ///
+    /// ```
+    /// use krusta_core::id::LeaseName;
+    ///
+    /// assert_eq!(LeaseName::try_from("run_recovery")?.as_str(), "run_recovery");
+    /// assert!(LeaseName::try_from("run recovery").is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    LeaseName,
+    "lease name",
+    "Name of a lease held by one worker at a time."
+);
+define_name!(
     /// Name of an external event a run can wait for (a durable wait, RFC 0012), such as
     /// `payment_received`. Same rules as [`ToolName`]: 1 to 64 characters among
     /// `A-Z a-z 0-9 _ -`.
@@ -630,19 +771,38 @@ define_name!(
     "Name of an external event a run waits for."
 );
 
+/// Whether `name` is a valid [`ProviderName`]: 1 to 64 characters among
+/// `A-Z a-z 0-9 _ - .`, not only dots.
+fn is_valid_provider_name(name: &str) -> bool {
+    (1..=MAX_TOOL_NAME_LEN).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !name.bytes().all(|b| b == b'.')
+}
+
 define_name!(
-    /// Name of a model provider, such as `anthropic` or `openai`. Same rules as
-    /// [`ToolName`].
+    /// Name of a model provider, as in OpenTelemetry's `gen_ai.provider.name`, such as
+    /// `anthropic`, `openai` or `gcp.gemini`: 1 to 64 characters among
+    /// `A-Z a-z 0-9 _ - .`, not only dots. [`ModelInfo::provider_name`] builds one from
+    /// the name a model provider reports.
+    ///
+    /// [`ModelInfo::provider_name`]: crate::connector::ModelInfo::provider_name
     ///
     /// ```
     /// use krusta_core::id::ProviderName;
     ///
     /// assert_eq!(ProviderName::try_from("anthropic")?.as_str(), "anthropic");
+    /// assert!(ProviderName::try_from("azure.ai.openai").is_ok());
+    /// assert!(ProviderName::try_from("..").is_err());
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
     ProviderName,
     "provider name",
-    "Name of a model provider."
+    "Name of a model provider, as in OpenTelemetry's gen_ai.provider.name.",
+    is_valid_provider_name,
+    "A-Z a-z 0-9 _ - . (not only dots)",
+    "^[A-Za-z0-9_.-]*[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
 );
 
 define_name!(
@@ -672,6 +832,17 @@ mod tests {
         assert!(super::validate_id("id", ".hidden").is_ok());
     }
     use super::*;
+
+    #[test]
+    fn id_schema_requires_a_character_that_is_not_a_dot() {
+        let schema = schemars::schema_for!(ThreadId);
+        assert_eq!(schema.get("pattern").unwrap(), ID_PATTERN);
+        // The middle class is the allowed set without `.`, so `.` and `..` cannot match.
+        assert_eq!(
+            ID_PATTERN,
+            "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$"
+        );
+    }
 
     #[test]
     fn accepts_valid_ids() {
@@ -715,6 +886,27 @@ mod tests {
         assert!(ToolName::try_from("get_weather").is_ok());
         assert!(ToolName::try_from("get.weather").is_err());
         assert!(ToolName::try_from("x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn provider_names_accept_otel_names() {
+        for ok in ["anthropic", "gcp.gemini", "azure.ai.openai", "aws.bedrock"] {
+            let name = ProviderName::try_from(ok).unwrap();
+            let json = serde_json::to_string(&name).unwrap();
+            assert_eq!(serde_json::from_str::<ProviderName>(&json).unwrap(), name);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "has space",
+            "a/b",
+            &"x".repeat(MAX_TOOL_NAME_LEN + 1),
+        ] {
+            let err = ProviderName::try_from(bad).unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput, "{bad:?}");
+        }
+        assert!(serde_json::from_str::<ProviderName>("\"..\"").is_err());
     }
 
     #[test]

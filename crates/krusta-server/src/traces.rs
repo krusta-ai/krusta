@@ -1,5 +1,6 @@
 //! Reading traces for `GET /v1/traces`: the [`TraceQuery`] trait and [`MemoryTraces`].
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -8,7 +9,7 @@ use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::TraceExporter;
 use krusta_core::id::{AgentId, RunId};
 use krusta_core::page::{Page, PageRequest};
-use krusta_core::trace::{SpanRecord, TraceId, attr};
+use krusta_core::trace::{SpanRecord, TraceId, UnixNanos, attr};
 use krusta_core::{Error, Result};
 
 /// Reads stored traces.
@@ -33,10 +34,15 @@ pub trait TraceQuery: Send + Sync {
 /// In-process trace buffer: a [`TraceExporter`] that keeps the latest traces and a
 /// [`TraceQuery`] that reads them. For `krusta dev` and the Studio.
 ///
+/// A listing cursor names the last trace listed (`<start_time_unix_nano>:<trace id>`), so
+/// traces that arrive or are evicted between two pages do not shift the next one.
+///
 /// ```
 /// use krusta_server::MemoryTraces;
 ///
-/// let traces = MemoryTraces::new(1000);
+/// let traces = MemoryTraces::new(1000)?;
+/// assert!(MemoryTraces::new(0).is_err());
+/// # Ok::<(), krusta_core::Error>(())
 /// ```
 pub struct MemoryTraces {
     capacity: usize,
@@ -73,6 +79,13 @@ impl StoredTrace {
                 span_count: 0,
                 agent_id: None,
                 run_id: None,
+                // This buffer does not collect run ids; the server reads each trace.
+                run_ids: Vec::new(),
+                run_ids_complete: false,
+                thread_id: None,
+                error_count: 0,
+                input_tokens: 0,
+                output_tokens: 0,
             },
             root_has_parent: first.parent_span_id.is_some(),
         };
@@ -120,10 +133,24 @@ impl std::fmt::Debug for MemoryTraces {
 }
 
 impl MemoryTraces {
-    /// Keeps at most `capacity` traces (at least 1).
-    pub fn new(capacity: usize) -> Self {
+    /// Keeps at most `capacity` traces.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` when `capacity` is zero.
+    pub fn new(capacity: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err(Error::invalid_input(
+                "the trace capacity must be at least 1",
+            ));
+        }
+        Ok(Self::with_capacity(capacity))
+    }
+
+    /// Keeps at most `capacity` traces; `capacity` is not zero.
+    fn with_capacity(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
+            capacity,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -134,8 +161,9 @@ impl MemoryTraces {
 }
 
 impl Default for MemoryTraces {
+    /// Keeps at most 1000 traces.
     fn default() -> Self {
-        Self::new(1000)
+        Self::with_capacity(1000)
     }
 }
 
@@ -165,6 +193,39 @@ impl TraceExporter for MemoryTraces {
     }
 }
 
+/// The listing order: newest root span first, then by trace id.
+fn sort_key(trace: &TraceSummary) -> (Reverse<UnixNanos>, &TraceId) {
+    (Reverse(trace.start_time_unix_nano), &trace.trace_id)
+}
+
+/// A `GET /v1/traces` cursor: the sort key of the last trace listed. The next page lists
+/// the traces strictly after it, so traces that arrive or are evicted between two pages
+/// do not shift the next one.
+struct TraceCursor {
+    start: UnixNanos,
+    trace_id: TraceId,
+}
+
+impl TraceCursor {
+    fn as_key(&self) -> (Reverse<UnixNanos>, &TraceId) {
+        (Reverse(self.start), &self.trace_id)
+    }
+}
+
+/// Parses a cursor written as `<start_time_unix_nano>:<trace id>`.
+fn parse_trace_cursor(cursor: &str) -> Result<TraceCursor> {
+    let invalid = || Error::invalid_input("invalid cursor");
+    let (start, trace_id) = cursor.split_once(':').ok_or_else(invalid)?;
+    let start = start
+        .parse::<u64>()
+        .map_err(|err| invalid().with_source(err))?;
+    let trace_id = TraceId::try_from(trace_id).map_err(|err| invalid().with_source(err))?;
+    Ok(TraceCursor {
+        start: UnixNanos(start),
+        trace_id,
+    })
+}
+
 fn attr_str<'a>(span: &'a SpanRecord, key: &str) -> Option<&'a str> {
     span.attributes.get(key).and_then(serde_json::Value::as_str)
 }
@@ -176,12 +237,7 @@ impl TraceQuery for MemoryTraces {
         agent: Option<&AgentId>,
         page: &PageRequest,
     ) -> Result<Page<TraceSummary>> {
-        let offset = match &page.cursor {
-            Some(cursor) => cursor
-                .parse::<usize>()
-                .map_err(|err| Error::invalid_input("invalid cursor").with_source(err))?,
-            None => 0,
-        };
+        let after = page.cursor.as_deref().map(parse_trace_cursor).transpose()?;
         // Only the cheap summary clones happen under the lock; sorting happens after it.
         let mut all: Vec<TraceSummary> = self
             .lock()
@@ -189,19 +245,25 @@ impl TraceQuery for MemoryTraces {
             .values()
             .map(|t| &t.summary)
             .filter(|t| agent.is_none_or(|a| t.agent_id.as_ref() == Some(a)))
+            .filter(|t| {
+                after
+                    .as_ref()
+                    .is_none_or(|after| sort_key(t) > after.as_key())
+            })
             .cloned()
             .collect();
-        all.sort_by(|a, b| {
-            b.start_time_unix_nano
-                .cmp(&a.start_time_unix_nano)
-                .then_with(|| a.trace_id.cmp(&b.trace_id))
-        });
+        all.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
         let limit = page.effective_limit();
-        let total = all.len();
-        let items: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
-        let end = offset.saturating_add(items.len());
-        let next_cursor = (end < total).then(|| end.to_string());
-        Ok(Page { items, next_cursor })
+        let more = all.len() > limit;
+        all.truncate(limit);
+        let next_cursor = more
+            .then(|| all.last())
+            .flatten()
+            .map(|last| format!("{}:{}", last.start_time_unix_nano, last.trace_id));
+        Ok(Page {
+            items: all,
+            next_cursor,
+        })
     }
 
     async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
@@ -212,6 +274,7 @@ impl TraceQuery for MemoryTraces {
         Ok(Some(TraceDetail {
             trace_id: trace_id.clone(),
             spans,
+            truncated: false,
         }))
     }
 }
@@ -245,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_newest_first_and_evicts_oldest() {
-        let traces = MemoryTraces::new(2);
+        let traces = MemoryTraces::new(2).unwrap();
         let a = TraceId::from_u128(0xa);
         let b = TraceId::from_u128(0xb);
         let c = TraceId::from_u128(0xc);
@@ -274,6 +337,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(none.items, vec![]);
+    }
+
+    #[test]
+    fn a_zero_capacity_is_invalid_input() {
+        let err = MemoryTraces::new(0).unwrap_err();
+        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn new_and_evicted_traces_do_not_shift_the_next_page() {
+        let traces = MemoryTraces::new(3).unwrap();
+        for n in 1..=3 {
+            traces
+                .export(&[span(&TraceId::from_u128(u128::from(n)), 1, None, n)])
+                .await
+                .unwrap();
+        }
+        let first = traces
+            .list_traces(None, &PageRequest::first(1))
+            .await
+            .unwrap();
+        assert_eq!(first.items[0].trace_id, TraceId::from_u128(3));
+
+        // A newer trace arrives, and evicts the oldest one.
+        traces
+            .export(&[span(&TraceId::from_u128(4), 1, None, 4)])
+            .await
+            .unwrap();
+        let next = PageRequest {
+            limit: 10,
+            cursor: first.next_cursor,
+        };
+        let rest = traces.list_traces(None, &next).await.unwrap();
+        let ids: Vec<_> = rest.items.iter().map(|t| t.trace_id.clone()).collect();
+        assert_eq!(ids, vec![TraceId::from_u128(2)]);
+        assert_eq!(rest.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn invalid_trace_cursors_are_invalid_input() {
+        let traces = MemoryTraces::default();
+        for cursor in ["3", "soon:00000000000000000000000000000001", "3:nope"] {
+            let page = PageRequest {
+                limit: 10,
+                cursor: Some(cursor.into()),
+            };
+            let err = traces.list_traces(None, &page).await.unwrap_err();
+            assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput, "{cursor}");
+        }
     }
 
     #[tokio::test]

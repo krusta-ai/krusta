@@ -11,16 +11,18 @@ use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 
 use super::{
-    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
-    ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
-    Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
-    ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel,
+    ExecOutput, ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
+    ModelResponse, NewJob, Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider,
+    SandboxSpec, Thread, ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord,
+    VectorStore,
 };
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
+use crate::audit::AuditEvent;
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
 use crate::error::Result;
-use crate::id::{JobId, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
+use crate::id::{JobId, LeaseName, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
 use crate::journal::StepRecord;
-use crate::message::Message;
+use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
@@ -199,6 +201,20 @@ macro_rules! forward {
             ) -> Result<Page<StepRecord>> {
                 (**self).list_steps(tenant, run, after, page).await
             }
+            async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+                (**self).list_lapsed_claims(grace, limit).await
+            }
+            async fn hold_lease(
+                &self,
+                name: &LeaseName,
+                owner: &WorkerId,
+                ttl: ClaimTtl,
+            ) -> Result<Option<NamedLease>> {
+                (**self).hold_lease(name, owner, ttl).await
+            }
+            async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+                (**self).release_lease(name, owner).await
+            }
         }
 
         #[async_trait]
@@ -251,16 +267,16 @@ macro_rules! forward {
             async fn put(
                 &self,
                 tenant: &TenantId,
-                key: &str,
+                key: &BlobKey,
                 bytes: Vec<u8>,
                 content_type: Option<&str>,
             ) -> Result<BlobMeta> {
                 (**self).put(tenant, key, bytes, content_type).await
             }
-            async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+            async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
                 (**self).get(tenant, key).await
             }
-            async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+            async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
                 (**self).delete(tenant, key).await
             }
             async fn list(
@@ -351,6 +367,20 @@ macro_rules! forward {
             }
             async fn shutdown(&self) -> Result<()> {
                 (**self).shutdown().await
+            }
+        }
+
+        #[async_trait]
+        impl<T: AuditSink + ?Sized> AuditSink for $wrapper<T> {
+            async fn record(&self, event: &AuditEvent) -> Result<()> {
+                (**self).record(event).await
+            }
+            async fn list(
+                &self,
+                tenant: &TenantId,
+                page: &PageRequest,
+            ) -> Result<Page<AuditEvent>> {
+                (**self).list(tenant, page).await
             }
         }
     )*};

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use krusta_core::Error;
 use krusta_core::connector::{ModelInfo, TraceExporter};
-use krusta_core::id::{AgentId, ToolCallId, ToolName};
+use krusta_core::id::{AgentId, TenantId, ToolCallId, ToolName};
 use krusta_core::run::{Run, Usage};
 use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use serde_json::{Map, Value};
@@ -100,6 +100,8 @@ pub(crate) struct RunTracer {
     exporter: Arc<dyn TraceExporter>,
     trace_id: TraceId,
     root: SpanId,
+    /// The run's tenant, put on every span so that trace readers can filter by it.
+    tenant: TenantId,
     spans: Mutex<Spans>,
 }
 
@@ -110,6 +112,7 @@ impl RunTracer {
         let mut attributes = base_attributes("invoke_agent", SpanKind::Agent);
         attributes.insert(attr::GEN_AI_AGENT_NAME.into(), agent.as_str().into());
         attributes.insert(attr::KRUSTA_RUN_ID.into(), run.id.as_str().into());
+        attributes.insert(attr::KRUSTA_TENANT_ID.into(), run.tenant_id.as_str().into());
         if let Some(thread) = &run.thread_id {
             attributes.insert(attr::GEN_AI_CONVERSATION_ID.into(), thread.as_str().into());
         }
@@ -125,6 +128,7 @@ impl RunTracer {
             exporter,
             trace_id: trace_id(),
             root,
+            tenant: run.tenant_id.clone(),
             spans: Mutex::new(Spans {
                 open: vec![open],
                 ..Spans::default()
@@ -142,7 +146,8 @@ impl RunTracer {
     }
 
     /// Opens a child of the root span.
-    fn open(&self, name: String, kind: SpanKind, attributes: Map<String, Value>) -> SpanId {
+    fn open(&self, name: String, kind: SpanKind, mut attributes: Map<String, Value>) -> SpanId {
+        attributes.insert(attr::KRUSTA_TENANT_ID.into(), self.tenant.as_str().into());
         let span_id = span_id();
         self.lock().open.push(OpenSpan {
             span_id: span_id.clone(),

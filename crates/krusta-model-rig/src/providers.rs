@@ -12,7 +12,10 @@
 //! [`from_env`] picks the constructor from a [`ModelInfo`], for example the `model` of an
 //! agent in `krusta.json`, so the model can change without recompiling.
 //!
-//! Requests go through a shared HTTP client (reqwest with rustls), built once per process.
+//! Requests go through a shared HTTP client (reqwest with rustls), built once per process,
+//! with the default [`HttpLimits`]: a unary call that takes
+//! longer than 10 minutes fails with `timeout`, a reply body over 64 MiB with `model`. See
+//! [`transport`] for the limits on streams and how to change them.
 //! API keys are kept in Rig's redacted secret type: they never appear in `Debug` output or
 //! errors.
 //!
@@ -38,7 +41,6 @@
 
 use krusta_core::connector::ModelInfo;
 use krusta_core::{Error, Result};
-use rig_core::catalog::Transport;
 use rig_core::client::env::EnvError;
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::{Anthropic, AnthropicConfig};
@@ -48,6 +50,7 @@ use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::wire::Secret;
 
 use crate::RigModel;
+use crate::transport::{self, HttpLimits};
 
 /// `gen_ai.provider.name` of Anthropic's own API.
 pub const ANTHROPIC: &str = "anthropic";
@@ -98,7 +101,10 @@ pub fn from_env(info: &ModelInfo) -> Result<RigModel> {
 /// Fails with `invalid_input` when `api_key` or `model` is empty.
 pub fn anthropic(api_key: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
     let api_key = non_empty("Anthropic API key", api_key.into())?;
-    anthropic_on(&AnthropicConfig::new(api_key).client(), model.into())
+    anthropic_on(
+        &AnthropicConfig::new(api_key).connect(shared_http()?),
+        model.into(),
+    )
 }
 
 /// Anthropic's Messages API configured from the environment: `ANTHROPIC_API_KEY`
@@ -113,7 +119,7 @@ pub fn anthropic_from_env(model: impl Into<String>) -> Result<RigModel> {
 /// [`anthropic_from_env`] once the environment is read.
 fn anthropic_from_env_config(mut config: AnthropicConfig, model: String) -> Result<RigModel> {
     config.api_key = env_key("ANTHROPIC_API_KEY", &config.api_key)?;
-    anthropic_on(&config.client(), model)
+    anthropic_on(&config.connect(shared_http()?), model)
 }
 
 pub(crate) fn anthropic_on(client: &Anthropic, model: String) -> Result<RigModel> {
@@ -130,7 +136,10 @@ pub(crate) fn anthropic_on(client: &Anthropic, model: String) -> Result<RigModel
 /// Fails with `invalid_input` when `api_key` or `model` is empty.
 pub fn openai(api_key: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
     let api_key = non_empty("OpenAI API key", api_key.into())?;
-    openai_on(&OpenAIConfig::new(api_key).client(), model.into())
+    openai_on(
+        &OpenAIConfig::new(api_key).connect(shared_http()?),
+        model.into(),
+    )
 }
 
 /// OpenAI configured from the environment: `OPENAI_API_KEY` (required) and
@@ -145,7 +154,7 @@ pub fn openai_from_env(model: impl Into<String>) -> Result<RigModel> {
 /// [`openai_from_env`] once the environment is read.
 fn openai_from_env_config(mut config: OpenAIConfig, model: String) -> Result<RigModel> {
     config.api_key = env_key("OPENAI_API_KEY", &config.api_key)?;
-    openai_on(&config.client(), model)
+    openai_on(&config.connect(shared_http()?), model)
 }
 
 pub(crate) fn openai_on(client: &OpenAI, model: String) -> Result<RigModel> {
@@ -159,7 +168,10 @@ pub(crate) fn openai_on(client: &OpenAI, model: String) -> Result<RigModel> {
 /// Fails with `invalid_input` when `api_key` or `model` is empty.
 pub fn gemini(api_key: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
     let api_key = non_empty("Gemini API key", api_key.into())?;
-    gemini_on(&GeminiConfig::new(api_key).client(), model.into())
+    gemini_on(
+        &GeminiConfig::new(api_key).connect(shared_http()?),
+        model.into(),
+    )
 }
 
 /// Google's Gemini API configured from the environment: `GEMINI_API_KEY` (required).
@@ -173,7 +185,7 @@ pub fn gemini_from_env(model: impl Into<String>) -> Result<RigModel> {
 /// [`gemini_from_env`] once the environment is read.
 fn gemini_from_env_config(mut config: GeminiConfig, model: String) -> Result<RigModel> {
     config.api_key = env_key("GEMINI_API_KEY", &config.api_key)?;
-    gemini_on(&config.client(), model)
+    gemini_on(&config.connect(shared_http()?), model)
 }
 
 pub(crate) fn gemini_on(client: &Gemini, model: String) -> Result<RigModel> {
@@ -189,7 +201,9 @@ pub(crate) fn gemini_on(client: &Gemini, model: String) -> Result<RigModel> {
 pub fn ollama(base_url: impl Into<String>, model: impl Into<String>) -> Result<RigModel> {
     let base_url = non_empty("Ollama base URL", base_url.into())?;
     ollama_on(
-        &OllamaConfig::new().with_base_url(base_url).client(),
+        &OllamaConfig::new()
+            .with_base_url(base_url)
+            .connect(shared_http()?),
         model.into(),
     )
 }
@@ -202,7 +216,7 @@ pub fn ollama(base_url: impl Into<String>, model: impl Into<String>) -> Result<R
 /// empty.
 pub fn ollama_from_env(model: impl Into<String>) -> Result<RigModel> {
     let config = OllamaConfig::from_env().map_err(env_error)?;
-    ollama_on(&config.client(), model.into())
+    ollama_on(&config.connect(shared_http()?), model.into())
 }
 
 pub(crate) fn ollama_on(client: &Ollama, model: String) -> Result<RigModel> {
@@ -263,13 +277,12 @@ pub(crate) fn env_error(err: EnvError) -> Error {
     Error::invalid_input(err.to_string()).with_source(err)
 }
 
-/// Rig's process-wide reqwest client, shared by the Foundry and Cloudflare providers.
+/// Rig's process-wide reqwest client with the default [`HttpLimits`], shared by every
+/// provider of this crate.
 ///
 /// Fails with `unsupported` when rig-core is built without its `reqwest` feature.
 pub(crate) fn shared_http() -> Result<DynHttpClient> {
-    Transport::default()
-        .shared()
-        .ok_or_else(|| Error::unsupported("no HTTP client: rig-core's `reqwest` feature is off"))
+    transport::http_client(HttpLimits::default())
 }
 
 #[cfg(test)]

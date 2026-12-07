@@ -9,16 +9,16 @@
 //! makes under the claim carries the claim's [`Fence`]; once another worker claimed the
 //! run, the store refuses the old fence with `conflict`.
 //!
-//! These are the types only. The memory store, the conformance suite and the backends
-//! implement them in their own changes.
+//! The in-memory store implements claims, and `krusta_testkit::store::claims` checks a
+//! store against this contract.
 
 use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
-use crate::id::{RunId, TenantId, WorkerId};
+use crate::error::{Error, ErrorCode, Result};
+use crate::id::{LeaseName, RunId, TenantId, WorkerId};
 use crate::time::Timestamp;
 
 /// How long a claim lasts unless renewed: whole milliseconds, from [`ClaimTtl::MIN`] to
@@ -55,6 +55,18 @@ impl ClaimTtl {
     pub fn as_millis(self) -> i64 {
         // At most `MAX`, which fits: checked in `try_from`.
         i64::try_from(self.0.as_millis()).unwrap_or(i64::MAX)
+    }
+
+    /// When a claim taken or renewed at `now` expires.
+    ///
+    /// ```
+    /// use krusta_core::claim::ClaimTtl;
+    /// use krusta_core::time::Timestamp;
+    ///
+    /// assert_eq!(ClaimTtl::DEFAULT.expires_at(Timestamp(1_000)), Timestamp(16_000));
+    /// ```
+    pub fn expires_at(self, now: Timestamp) -> Timestamp {
+        Timestamp(now.as_millis().saturating_add(self.as_millis()))
     }
 }
 
@@ -138,6 +150,30 @@ impl fmt::Display for Fence {
     }
 }
 
+/// The `internal` error of a fenced write whose `fence` is for another run than `run`, the
+/// run it writes (a bug in the caller): `Ok` when they match. Backends call it before
+/// changing anything.
+///
+/// ```
+/// use krusta_core::claim::{Fence, ensure_fence_for};
+/// use krusta_core::id::RunId;
+/// use krusta_core::ErrorCode;
+///
+/// let run = RunId::generate();
+/// assert!(ensure_fence_for(&Fence::new(run.clone(), 1), &run).is_ok());
+/// let err = ensure_fence_for(&Fence::new(RunId::generate(), 1), &run).unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::Internal);
+/// ```
+pub fn ensure_fence_for(fence: &Fence, run: &RunId) -> Result<()> {
+    if fence.run_id() == run {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Internal,
+        format!("a write to run `{run}` carries the fence {fence}"),
+    ))
+}
+
 /// A worker's claim on a run, as the store returns it.
 ///
 /// A store-only record, not a wire type of the HTTP API. A store that keeps it as JSON
@@ -218,6 +254,68 @@ pub enum ClaimOutcome {
     Finished,
 }
 
+/// The `grace` of [`RunStore::list_lapsed_claims`](crate::connector::RunStore::list_lapsed_claims)
+/// in milliseconds: `invalid_input` beyond [`ClaimTtl::MAX`]. Backends call it before
+/// reading anything.
+///
+/// ```
+/// use std::time::Duration;
+/// use krusta_core::claim::lapse_grace;
+///
+/// assert_eq!(lapse_grace(Duration::from_secs(30))?, 30_000);
+/// assert!(lapse_grace(Duration::from_secs(90_000)).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn lapse_grace(grace: Duration) -> Result<i64> {
+    if grace > ClaimTtl::MAX.0 {
+        return Err(Error::invalid_input(format!(
+            "a lapse grace must be at most 24 h, not {grace:?}"
+        )));
+    }
+    Ok(i64::try_from(grace.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// A named lease held by one worker at a time, such as the leadership of the recovery loop
+/// (RFC 0012). Not tied to a tenant or a run: it coordinates the workers that share a
+/// store.
+///
+/// A store-only record, not a wire type of the HTTP API.
+///
+/// ```
+/// use krusta_core::claim::NamedLease;
+/// use krusta_core::id::{LeaseName, WorkerId};
+/// use krusta_core::time::Timestamp;
+///
+/// let lease = NamedLease::new(
+///     LeaseName::try_from("run_recovery")?,
+///     WorkerId::generate(),
+///     Timestamp(1_700_000_015_000),
+/// );
+/// assert_eq!(lease.name.as_str(), "run_recovery");
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct NamedLease {
+    /// The lease.
+    pub name: LeaseName,
+    /// The worker that holds it.
+    pub owner: WorkerId,
+    /// When it lapses unless held again, by the store's clock.
+    pub expires_at: Timestamp,
+}
+
+impl NamedLease {
+    /// A lease with every field given. Stores build it from what they wrote.
+    pub fn new(name: LeaseName, owner: WorkerId, expires_at: Timestamp) -> Self {
+        Self {
+            name,
+            owner,
+            expires_at,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +324,8 @@ mod tests {
     const _: () = assert_send_sync::<Fence>();
     const _: () = assert_send_sync::<RunClaim>();
     const _: () = assert_send_sync::<ClaimOutcome>();
+    const _: () = assert_send_sync::<NamedLease>();
+    const _: () = assert_send_sync::<ClaimTtl>();
 
     #[test]
     fn claim_ttls_are_whole_milliseconds_within_bounds() {

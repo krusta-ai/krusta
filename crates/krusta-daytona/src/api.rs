@@ -130,9 +130,7 @@ pub(crate) struct Api {
 
 impl Api {
     pub(crate) fn new(config: &DaytonaConfig) -> Result<Self> {
-        if config.max_response_bytes == 0 {
-            return Err(Error::invalid_input("max_response_bytes must be positive"));
-        }
+        config.validate()?;
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", config.api_key))
             // `InvalidHeaderValue` never quotes the value, so the key stays out.
             .map_err(|err| {
@@ -144,6 +142,7 @@ impl Api {
         headers.insert("X-Daytona-Source", HeaderValue::from_static("krusta"));
         let http = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(config.connect_timeout.min(config.request_timeout))
             .timeout(config.request_timeout)
             .build()
             .map_err(Error::backend)?;
@@ -167,25 +166,20 @@ impl Api {
     }
 
     pub(crate) async fn get_sandbox(&self, id: &str) -> Result<SandboxDto> {
-        self.json(
-            self.send(self.http.get(self.api(&format!("/sandbox/{id}"))))
-                .await?,
-        )
-        .await
+        let url = self.api(&format!("/sandbox/{}", path_segment(id)?));
+        self.json(self.send(self.http.get(url)).await?).await
     }
 
     pub(crate) async fn toolbox_proxy_url(&self, id: &str) -> Result<String> {
-        let url = self.api(&format!("/sandbox/{id}/toolbox-proxy-url"));
+        let url = self.api(&format!("/sandbox/{}/toolbox-proxy-url", path_segment(id)?));
         let body: ProxyUrl = self.json(self.send(self.http.get(url)).await?).await?;
         Ok(body.url)
     }
 
     /// Deletes a sandbox; a missing one is fine.
     pub(crate) async fn delete_sandbox(&self, id: &str) -> Result<()> {
-        match self
-            .send(self.http.delete(self.api(&format!("/sandbox/{id}"))))
-            .await
-        {
+        let url = self.api(&format!("/sandbox/{}", path_segment(id)?));
+        match self.send(self.http.delete(url)).await {
             Ok(_) => Ok(()),
             Err(e) if e.code() == ErrorCode::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -241,6 +235,29 @@ impl Api {
         )
         .await
     }
+}
+
+/// Percent-encodes an id that Daytona returned so it stays one URL path segment.
+///
+/// Everything but ASCII letters, digits, `-`, `_` and `.` is encoded. Fails with `backend`
+/// for an empty id, `.` or `..`, which no encoding keeps from changing the path.
+pub(crate) fn path_segment(raw: &str) -> Result<String> {
+    use std::fmt::Write;
+    if matches!(raw, "" | "." | "..") {
+        return Err(Error::new(
+            ErrorCode::Backend,
+            format!("Daytona returned an id that cannot be used in a URL: {raw:?}"),
+        ));
+    }
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    Ok(out)
 }
 
 /// Daytona SDK version whose command-logs format this crate expects, sent as
@@ -317,6 +334,15 @@ pub(crate) fn status_error(status: StatusCode, body: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_segments_are_encoded_and_dot_segments_refused() {
+        assert_eq!(path_segment("sbx-1_a.b").unwrap(), "sbx-1_a.b");
+        assert_eq!(path_segment("../x?y#z").unwrap(), "..%2Fx%3Fy%23z");
+        for raw in ["", ".", ".."] {
+            assert_eq!(path_segment(raw).unwrap_err().code(), ErrorCode::Backend);
+        }
+    }
 
     fn code(status: u16, body: &str) -> ErrorCode {
         status_error(StatusCode::from_u16(status).unwrap(), body).code()

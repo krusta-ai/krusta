@@ -197,6 +197,9 @@ impl RunState {
                 config.id
             )));
         }
+        // Lost content would reach the model and only fail when memory saves it, after the
+        // tools ran (rule 15: no state changes on invalid input).
+        conversation.iter().try_for_each(Message::check_not_lost)?;
         if let Some(validate) = &config.context_check {
             validate(&options.context)?;
         }
@@ -477,51 +480,7 @@ impl RunState {
         let request = self.approval_request().ok_or_else(|| {
             Error::conflict(format!("run `{}` is not waiting for approval", self.run.id))
         })?;
-        let mut seen = std::collections::HashSet::new();
-        let mut edited = None;
-        for entry in &response.calls {
-            if !request
-                .calls
-                .iter()
-                .any(|call| call.call_id == entry.call_id)
-            {
-                return Err(Error::invalid_input(format!(
-                    "run `{}` has no call `{}` waiting for approval",
-                    self.run.id, entry.call_id
-                )));
-            }
-            if !seen.insert(&entry.call_id) {
-                return Err(Error::invalid_input(format!(
-                    "call `{}` is decided twice",
-                    entry.call_id
-                )));
-            }
-            if !entry.approved && entry.output.is_some() {
-                return Err(Error::invalid_input(format!(
-                    "call `{}` is declined, so it cannot have an output",
-                    entry.call_id
-                )));
-            }
-            if entry.arguments.is_some() {
-                if !entry.approved || entry.output.is_some() {
-                    return Err(Error::invalid_input(format!(
-                        "call `{}` has edited arguments, so it must be approved and have no \
-                         output",
-                        entry.call_id
-                    )));
-                }
-                edited.get_or_insert(&entry.call_id);
-            }
-        }
-        // Refused, never ignored: running the model's arguments after a person approved
-        // others would run what nobody approved (RFC 0004). Checked after every entry, so
-        // an invalid response is reported as such first.
-        if let Some(call_id) = edited {
-            return Err(Error::unsupported(format!(
-                "call `{call_id}`: approving with edited arguments is not supported yet"
-            )));
-        }
-        Ok(())
+        response.check(&request)
     }
 
     /// Marks the run `suspended`. Call after [`run_steps`](Self::run_steps) or
@@ -759,6 +718,10 @@ impl RunState {
             ));
         };
         if tool.spec.requires_approval {
+            // Never ask a person about a call the tool would refuse (RFC 0004, #521).
+            if let Err(err) = tool.tool.check_input(&call.arguments) {
+                return CallDecision::Reject(err);
+            }
             CallDecision::NeedsApproval(Arc::clone(&tool.tool))
         } else {
             CallDecision::Allow(Arc::clone(&tool.tool))
