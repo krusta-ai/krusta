@@ -254,8 +254,8 @@ impl RunState {
     }
 
     /// Serves the run's tool calls from `mocks` and records the experiment item the run
-    /// belongs to (RFC 0017, "Tool mocks"). An experiment run never suspends: a call that
-    /// needs approval fails it instead.
+    /// belongs to (RFC 0017, "Tool mocks"). A run with either never suspends: a call that
+    /// needs approval fails it instead, since a resumed run carries no mocks.
     pub(crate) fn serve_experiment(
         &mut self,
         mocks: Option<Arc<MockSet>>,
@@ -732,7 +732,8 @@ impl RunState {
     }
 
     /// Decides every call of one model response, in order, before any runs: checks it,
-    /// serves it from the run's mocks, and fails an experiment run that would wait.
+    /// serves it from the run's mocks, and fails a run with mocks or an experiment that
+    /// would wait.
     fn decide(&self, calls: Vec<Call>) -> Result<Vec<(Call, CallDecision)>> {
         let decided = calls
             .into_iter()
@@ -742,7 +743,7 @@ impl RunState {
             })
             .collect();
         let decided = self.serve_mocks(decided)?;
-        if self.run.experiment.is_some()
+        if (self.mocks.is_some() || self.run.experiment.is_some())
             && let Some((call, _)) = decided
                 .iter()
                 .find(|(_, decision)| matches!(decision, CallDecision::NeedsApproval(_)))
@@ -798,8 +799,8 @@ impl RunState {
             .collect()
     }
 
-    /// The error that fails an experiment run whose call of `tool` needs approval: an
-    /// experiment run never waits (RFC 0017). Recorded in the mocks, when the run has
+    /// The error that fails a run with mocks or an experiment whose call of `tool` needs
+    /// approval: such a run never waits (RFC 0017). Recorded in the mocks, when the run has
     /// them, so the experiment sees `wait_in_experiment`.
     fn refuse_wait(&self, tool: &ToolName) -> Error {
         let message = match &self.mocks {

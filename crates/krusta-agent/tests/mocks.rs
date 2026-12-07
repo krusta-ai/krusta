@@ -298,6 +298,42 @@ async fn an_experiment_run_fails_instead_of_waiting_for_approval() {
     );
 }
 
+#[tokio::test]
+async fn a_run_with_mocks_never_waits_even_outside_an_experiment() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "search", json!({})), ("c2", "refund", json!({}))]),
+        text("never"),
+    ]);
+    let search = Echo::new("search");
+    let refund = Echo::new("refund");
+    let agent = builder(&model, &[&search, &refund])
+        .require_approval("search")
+        .require_approval("refund")
+        .build()
+        .unwrap();
+    let mocks = Arc::new(MockSet::new(
+        vec![output_mock("search", None, json!("mocked"))],
+        UnmockedToolPolicy::Allow,
+    ));
+    let input = RunInput::new(RunId::generate(), vec![Message::user("Go")])
+        .with_tool_mocks(Arc::clone(&mocks));
+    let events: Vec<RunEvent> = AgentRunner::start(&agent, input)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(
+        outcome(&events),
+        (RunStatus::Failed, Some(ErrorCode::Unsupported))
+    );
+    assert_eq!(
+        mocks.failure().map(|failure| failure.kind),
+        Some(ItemFailureKind::WaitInExperiment)
+    );
+    assert!(search.contexts.lock().unwrap().is_empty());
+    assert!(refund.contexts.lock().unwrap().is_empty());
+}
+
 /// Accepts only an object with a string `q`.
 struct Strict;
 

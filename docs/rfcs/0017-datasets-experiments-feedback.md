@@ -444,7 +444,7 @@ Experiment runs must never continue without their mocks:
   restarted by the recovery worker of RFC 0012: a lapsed experiment run is failed, and
   the item fails with `Timeout`.
 - An experiment run never waits. In `krusta-agent`, a run with `RunInput::experiment`
-  set fails instead of suspending when a live call (policy `allow`) needs approval or
+  or `RunInput::tool_mocks` set (a resumed run carries no mocks) fails instead of suspending when a live call (policy `allow`) needs approval or
   any other durable wait starts: the run fails with `unsupported`, and
   `MockSet::refuse_wait` records `WaitInExperiment` as the set's failure. For any other
   runner, `AgentTarget` cancels a run that

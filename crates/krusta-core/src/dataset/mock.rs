@@ -180,8 +180,8 @@ impl MockSet {
         state.fail(ItemFailureKind::MockMismatch, message)
     }
 
-    /// Records that a call of `tool` would make the run wait (an approval) while the run
-    /// belongs to an experiment, which never waits (RFC 0017): the set fails with
+    /// Records that a call of `tool` would make the run wait (an approval). A run served
+    /// from mocks never waits, since a resumed run carries no mocks (RFC 0017): the set fails with
     /// `wait_in_experiment` unless it already failed, and returns its first failure. The
     /// runner that serves mocks then fails the run.
     ///
