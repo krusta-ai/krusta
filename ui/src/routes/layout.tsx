@@ -1,9 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useMatchRoute } from "@tanstack/react-router";
 import { Activity, Bot, MessageSquare, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import { health } from "@/api/client";
-import { useSuspendedRuns } from "@/api/queries";
+import { ApiError, getServer } from "@/api/client";
+import { useHealth, useSuspendedRuns } from "@/api/queries";
+import { ConnectPanel } from "@/components/connect";
+import { serverHost } from "@/lib/servers";
 import { cn, serverLabel } from "@/lib/utils";
 
 function NavLink({
@@ -46,12 +47,7 @@ function SectionLabel({ children }: { children: ReactNode }) {
 }
 
 function ServerStatus() {
-  const { isSuccess, isError } = useQuery({
-    queryKey: ["health"],
-    queryFn: ({ signal }) => health(signal),
-    refetchInterval: 10_000,
-    retry: false,
-  });
+  const { isSuccess, isError } = useHealth();
   const state = isSuccess ? "up" : isError ? "down" : "unknown";
   return (
     <div className="mt-1.5 flex items-center gap-2.5 rounded-[10px] border border-border bg-[#131316] p-2.5" role="status">
@@ -68,7 +64,7 @@ function ServerStatus() {
         <span className="text-xs font-medium">
           {{ up: "Server connected", down: "Server unreachable", unknown: "Connecting…" }[state]}
         </span>
-        <span className="text-[11px] text-subtle">{window.location.host}</span>
+        <span className="truncate text-[11px] text-subtle">{serverHost(getServer(), window.location.host)}</span>
       </span>
     </div>
   );
@@ -81,6 +77,12 @@ export function Layout() {
   // Count of runs waiting for a decision, for the Approvals badge. Quietly absent when the
   // server cannot list runs.
   const waiting = useSuspendedRuns(10_000);
+  // A network failure (not an error answer) before any successful check means no server:
+  // offer the connect form. Once the server answered, a failed poll (for example while
+  // `krusta dev` restarts it) only turns the status dot red and keeps the page mounted.
+  const { error, data } = useHealth();
+  const unreachable = data === undefined && error instanceof ApiError && error.code === "network";
+  const host = serverHost(getServer(), window.location.host);
 
   return (
     <div className="flex h-full max-md:flex-col">
@@ -96,7 +98,7 @@ export function Layout() {
           </span>
           <span className="flex min-w-0 flex-col">
             <span className="text-sm font-semibold">krusta studio</span>
-            <span className="truncate text-xs text-subtle">{serverLabel(window.location.host, window.location.hostname)}</span>
+            <span className="truncate text-xs text-subtle">{serverLabel(host, host.replace(/:\d+$/, ""))}</span>
           </span>
         </Link>
         <SectionLabel>Build</SectionLabel>
@@ -122,7 +124,7 @@ export function Layout() {
         </div>
       </nav>
       <main className="flex min-w-0 grow flex-col overflow-auto">
-        <Outlet />
+        {unreachable ? <ConnectPanel /> : <Outlet />}
       </main>
     </div>
   );
