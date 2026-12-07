@@ -208,7 +208,6 @@ async fn a_fenced_transition_racing_a_takeover_is_a_conflict() {
     db.drop().await;
 }
 
-/// A small queued-run record for `user`.
 /// A transactional write that Postgres cancels on `statement_timeout` fails with
 /// `timeout`, not `backend` (AGENTS.md rule 31): `claim_run` and the journal's
 /// `begin_step` both wait on a run row that another transaction has locked.
@@ -319,6 +318,7 @@ async fn a_transactional_write_that_waits_too_long_for_a_connection_fails_with_t
     db.drop().await;
 }
 
+/// A small queued-run record for `user`.
 fn queued_run(user: &str) -> QueuedRun {
     QueuedRun::new(
         CreateRunRequest {
