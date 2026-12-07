@@ -771,9 +771,14 @@ pub enum RunsOnly {
 ```
 
 The trace and span ids come from the **current Krusta span**, which RFC 0014 (#437)
-defines as the bridge between Krusta spans and `tracing` spans: the agent enters a
-`tracing` span carrying the Krusta trace and span ids around each model call, tool call
-and run, and the layer reads the nearest one through the registry's span extensions.
+defines as the bridge between Krusta spans and `tracing` spans: the agent runs each
+run segment, model call and tool call inside one of three `tracing` spans of its own
+(target `krusta_agent`; `krusta.agent.run`, `krusta.agent.model_call`,
+`krusta.agent.tool_call`) with the fields `tenant_id`, `run_id`, `trace_id` and
+`span_id`. The layer trusts only those spans, stores their ids as a `CurrentSpan`
+extension, and for each event uses the nearest one whose tenant and run are set (see RFC
+0014, "Correlation for logs"). Its rustdoc, and `Server::log_layer()`'s, say the
+subscriber's filter must enable `krusta_agent=info`.
 Until RFC 0014 lands, the layer records logs without trace ids. The tenant comes from
 the current Krusta span too; a log outside any (or before the bridge exists) goes under
 the layer's `tenant(TenantId)` setting, default `default`. In a multi-tenant server those
