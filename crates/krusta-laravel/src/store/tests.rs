@@ -22,6 +22,7 @@ use laravel::db::{AnyConnection, DatabaseManager};
 
 use super::{LaravelStore, MESSAGE_CHUNK, schema};
 
+mod journal;
 mod tenants;
 
 const POSTGRES_ENV: &str = "KRUSTA_TEST_POSTGRES_URL";
@@ -106,6 +107,7 @@ async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
             schema::add_checkpoint_journal_fields(&connection)
                 .await
                 .unwrap();
+            schema::create_run_journal_table(&connection).await.unwrap();
         }
         Tables::BeforeTenants => {
             schema::create_tables(&connection).await.unwrap();
@@ -288,7 +290,7 @@ async fn mariadb_leases_do_not_depend_on_assignment_order() {
 }
 
 #[test]
-fn postgres_claims_tables_match_krusta_postgres() {
+fn postgres_tables_match_krusta_postgres() {
     // Statements without comments or blank lines, so only the SQL is compared.
     fn statements(sql: &str) -> String {
         sql.lines()
@@ -296,11 +298,19 @@ fn postgres_claims_tables_match_krusta_postgres() {
             .collect::<Vec<_>>()
             .join("\n")
     }
-    let ours = statements(include_str!("sql/postgres_run_claims.sql"));
-    let theirs = statements(include_str!(
-        "../../../krusta-postgres/src/sql/store_0005_run_claims.sql"
-    ));
-    assert!(ours.starts_with(&theirs), "{ours}\n---\n{theirs}");
+    for (ours, theirs) in [
+        (
+            include_str!("sql/postgres_run_claims.sql"),
+            include_str!("../../../krusta-postgres/src/sql/store_0005_run_claims.sql"),
+        ),
+        (
+            include_str!("sql/postgres_run_journal.sql"),
+            include_str!("../../../krusta-postgres/src/sql/store_0007_run_journal.sql"),
+        ),
+    ] {
+        let (ours, theirs) = (statements(ours), statements(theirs));
+        assert!(ours.starts_with(&theirs), "{ours}\n---\n{theirs}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -356,8 +366,8 @@ async fn postgres_tables_without_owner_are_adopted() {
     let conn = &db.store.connection;
     // `krusta_threads` as a `krusta-postgres` release before owners created it.
     conn.query(
-        "DROP TABLE krusta_run_claims, krusta_leases, krusta_messages, krusta_threads, \
-         krusta_runs, krusta_checkpoints, krusta_queued_runs, krusta_resources, \
+        "DROP TABLE krusta_steps, krusta_run_claims, krusta_leases, krusta_messages, \
+         krusta_threads, krusta_runs, krusta_checkpoints, krusta_queued_runs, krusta_resources, \
          krusta_schema_versions",
     )
     .statement()
@@ -779,6 +789,7 @@ fn the_package_ships_its_migrations_in_order() {
             "2026_12_07_000000_add_tenant_to_krusta_tables",
             "2026_12_07_000100_create_krusta_run_claims_tables",
             "2026_12_07_000200_add_journal_fields_to_krusta_checkpoints",
+            "2026_12_07_000300_create_krusta_steps_table",
         ]
     );
 }

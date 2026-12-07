@@ -10,6 +10,7 @@ use krusta_core::connector::{
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::journal::StepRecord;
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -54,7 +55,22 @@ macro_rules! transition_query {
     }};
 }
 
+/// Returns the `Err` of a domain check from a transaction callback, which answers
+/// `laravel::Result<Result<T>>`: the outer error is the database's (it rolls back and may
+/// retry), the inner one the store's answer. Each callback writes only after its last check,
+/// so committing after an inner error writes nothing. Defined before `mod claims;` and
+/// `mod journal;`, which use it.
+macro_rules! check {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => return Ok(Err(error)),
+        }
+    };
+}
+
 mod claims;
+mod journal;
 pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
@@ -74,9 +90,9 @@ const MESSAGE_CHUNK: usize = 500;
 ///
 /// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
 /// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs`,
-/// `krusta_checkpoints`, `krusta_queued_runs`, `krusta_resources`, `krusta_run_claims` and
-/// `krusta_leases`. On PostgreSQL they match the tables of `krusta-postgres`, so an app can
-/// switch between the two stores on one database.
+/// `krusta_checkpoints`, `krusta_queued_runs`, `krusta_resources`, `krusta_run_claims`,
+/// `krusta_leases` and `krusta_steps`. On PostgreSQL they match the tables of
+/// `krusta-postgres`, so an app can switch between the two stores on one database.
 ///
 /// - Every table is keyed by tenant first (RFC 0011): each method works in one tenant, and
 ///   the same id in two tenants names two records.
@@ -104,6 +120,14 @@ const MESSAGE_CHUNK: usize = 500;
 ///   row locks: there the transaction takes the database's write lock first. Expiry is read
 ///   from the database clock on PostgreSQL, MySQL and MariaDB, and from the process clock
 ///   on SQLite. Named leases are rows of `krusta_leases`.
+/// - The run journal (RFC 0012) is one row per record in `krusta_steps`, which references
+///   its run. Each journal write runs in one transaction (retried like checkpoints) that holds
+///   the claim row of its fence with a shared lock until it commits; `begin_step` and
+///   `finish_step` lock the run row first, in the order of `claim_run`, which also
+///   serializes the writers of one run's journal. `retry_step` and `finish_step` update a
+///   record only while it is `started` at the expected attempt, so of two writers racing on
+///   one `seq` or attempt exactly one wins. `retry_step` starts the new attempt at the
+///   database clock (the process clock on SQLite).
 /// - Queued-run records (`put_queued_run`, ...) are one JSON document per run id in
 ///   `krusta_queued_runs`, independent of `krusta_runs` (no foreign key): like checkpoints,
 ///   they are never deleted with a run, only by `delete_queued_run`.
@@ -641,13 +665,13 @@ impl RunStore for LaravelStore {
             let journal_seq: Option<i64> = get(&row, 3)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: stored_number(get(&row, 0)?, "seq")?,
+                seq: stored_number(get(&row, 0)?, "checkpoint seq")?,
                 state,
                 created_at: Timestamp(get(&row, 2)?),
                 journal_seq: journal_seq
-                    .map(|seq| stored_number(seq, "journal_seq"))
+                    .map(|seq| stored_number(seq, "checkpoint journal_seq"))
                     .transpose()?,
-                state_version: stored_number(get(&row, 4)?, "state_version")?,
+                state_version: stored_number(get(&row, 4)?, "checkpoint state_version")?,
             })
         })
         .transpose()
@@ -796,6 +820,55 @@ impl RunStore for LaravelStore {
     async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
         self.free_lease(name, owner).await
     }
+
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        self.begin(tenant, record, fence).await
+    }
+
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        self.retry(tenant, run, seq, expected_attempt, fence).await
+    }
+
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        self.finish(tenant, record, run, fence).await
+    }
+
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        self.step(tenant, run, seq).await
+    }
+
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        self.steps(tenant, run, after, page).await
+    }
 }
 
 /// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
@@ -877,7 +950,7 @@ fn checkpoint_numbers(checkpoint: &Checkpoint) -> Result<CheckpointNumbers> {
     })
 }
 
-/// A checkpoint number column read back from storage, which must fit `T`; `backend`
+/// A number column read back from storage, which must fit `T`; `backend`
 /// otherwise.
 fn stored_number<T: TryFrom<i64>>(value: i64, what: &str) -> Result<T>
 where
@@ -886,7 +959,7 @@ where
     T::try_from(value).map_err(|err| {
         Error::new(
             ErrorCode::Backend,
-            format!("stored checkpoint {what} {value} is out of range"),
+            format!("stored {what} {value} is out of range"),
         )
         .with_source(err)
     })

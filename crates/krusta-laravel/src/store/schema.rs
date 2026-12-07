@@ -1,16 +1,17 @@
 //! Tables of `LaravelStore`: threads, messages, runs, checkpoints, queued-run records,
-//! resources, run claims and named leases.
+//! resources, run claims, named leases and the run journal.
 //!
 //! The package migrations in `database/migrations` call [`create_tables`],
-//! [`create_queued_runs_table`], [`add_tenants`], [`create_run_claims_tables`] and
-//! [`add_checkpoint_journal_fields`]; tests call
-//! them directly on a connection made without an app. A released migration never changes,
-//! so a table added later gets its own statements and its own migration.
+//! [`create_queued_runs_table`], [`add_tenants`], [`create_run_claims_tables`],
+//! [`add_checkpoint_journal_fields`] and [`create_run_journal_table`]; tests call them
+//! directly on a connection made without an app. A released migration never changes, so a
+//! table added later gets its own statements and its own migration.
 //!
-//! [`create_tables`], [`create_queued_runs_table`] and [`create_run_claims_tables`] use
-//! `IF NOT EXISTS` and [`add_tenants`] skips tables that already have tenants, so the
-//! migrations also run on a PostgreSQL database where `krusta-postgres` already created the
-//! same tables. Timestamps are integer milliseconds everywhere.
+//! [`create_tables`], [`create_queued_runs_table`], [`create_run_claims_tables`] and
+//! [`create_run_journal_table`] use `IF NOT EXISTS` and [`add_tenants`] skips tables that
+//! already have tenants, so the migrations also run on a PostgreSQL database where
+//! `krusta-postgres` already created the same tables. Timestamps are integer milliseconds
+//! everywhere.
 
 use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode};
@@ -292,6 +293,64 @@ pub(crate) async fn add_checkpoint_journal_fields(
             }
             Ok(())
         }
+    }
+}
+
+/// The run journal (RFC 0012) on PostgreSQL: the table of `krusta-postgres` store schema 7,
+/// which it also records in `krusta_schema_versions`.
+const POSTGRES_RUN_JOURNAL: &str = include_str!("sql/postgres_run_journal.sql");
+
+/// The run journal on MySQL and MariaDB. Ids and tenants have the types of the
+/// `krusta_runs` key they reference. `usage` is a reserved word there, so it is quoted.
+const MYSQL_RUN_JOURNAL: &str = "CREATE TABLE IF NOT EXISTS krusta_steps (
+        tenant_id   VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        run_id      VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        seq         BIGINT NOT NULL CHECK (seq >= 0),
+        kind        JSON NOT NULL,
+        state       JSON NOT NULL,
+        attempt     BIGINT NOT NULL CHECK (attempt BETWEEN 1 AND 4294967295),
+        started_at  BIGINT NOT NULL,
+        finished_at BIGINT NULL,
+        `usage`     JSON NULL,
+        PRIMARY KEY (tenant_id, run_id, seq),
+        CONSTRAINT krusta_steps_run_fk FOREIGN KEY (tenant_id, run_id)
+            REFERENCES krusta_runs (tenant_id, id) ON DELETE CASCADE
+    ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4";
+
+/// The run journal on SQLite: the table of `krusta-sqlite` (schema 9), JSON as `TEXT`.
+const SQLITE_RUN_JOURNAL: &str = "CREATE TABLE IF NOT EXISTS krusta_steps (
+        tenant_id   TEXT NOT NULL,
+        run_id      TEXT NOT NULL,
+        seq         INTEGER NOT NULL CHECK (seq >= 0),
+        kind        TEXT NOT NULL,
+        state       TEXT NOT NULL,
+        attempt     INTEGER NOT NULL CHECK (attempt BETWEEN 1 AND 4294967295),
+        started_at  INTEGER NOT NULL,
+        finished_at INTEGER,
+        usage       TEXT,
+        PRIMARY KEY (tenant_id, run_id, seq),
+        FOREIGN KEY (tenant_id, run_id) REFERENCES krusta_runs (tenant_id, id) ON DELETE CASCADE
+    ) STRICT";
+
+/// Creates `krusta_steps`, the run journal, for the connection's driver, unless it exists.
+/// Needs the tenant keys of [`add_tenants`], which the steps reference.
+pub(crate) async fn create_run_journal_table(connection: &AnyConnection) -> laravel::Result<()> {
+    match connection.driver() {
+        Driver::Postgres => {
+            connection
+                .transaction(async |tx| {
+                    // The lock `krusta-postgres` holds while it migrates, as in
+                    // [`add_tenants`].
+                    tx.query("SELECT pg_advisory_xact_lock(118139340944481)")
+                        .statement()
+                        .await?;
+                    tx.query(POSTGRES_RUN_JOURNAL).unprepared().await?;
+                    Ok(())
+                })
+                .await
+        }
+        Driver::Sqlite => run(connection, &[SQLITE_RUN_JOURNAL]).await,
+        Driver::MySql | Driver::MariaDb => run(connection, &[MYSQL_RUN_JOURNAL]).await,
     }
 }
 
