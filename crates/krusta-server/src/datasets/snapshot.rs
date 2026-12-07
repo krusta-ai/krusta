@@ -232,6 +232,7 @@ fn write_snapshot(
         tracing::warn!(
             dataset_id = %header.dataset.id,
             version = %header.version,
+            error = %err,
             "a dataset snapshot export stopped: the client left or stopped reading"
         );
         return;
@@ -347,4 +348,36 @@ fn require_json_lines(headers: &HeaderMap) -> ApiResult<()> {
     super::require_media_type(headers, SNAPSHOT_CONTENT_TYPE, |mime| {
         mime == SNAPSHOT_CONTENT_TYPE || mime == "application/jsonl"
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    /// Once a send failed, the next ones fail at once instead of waiting another
+    /// [`EXPORT_IDLE_TIMEOUT`] on a client that stopped reading.
+    #[tokio::test]
+    async fn a_sender_that_failed_fails_at_once() {
+        let (chunks, _unread) = mpsc::channel(1);
+        assert!(
+            chunks.try_send(Ok(Bytes::new())).is_ok(),
+            "the channel is full now"
+        );
+        let sender = ChunkSender {
+            chunks,
+            handle: Handle::current(),
+            client_gone: Cell::new(true),
+        };
+        let (kind, waited) = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let kind = sender.send(Ok(Bytes::new())).err().map(|err| err.kind());
+            (kind, start.elapsed())
+        })
+        .await
+        .unwrap_or_else(|err| panic!("the blocking task failed: {err}"));
+        assert_eq!(kind, Some(io::ErrorKind::BrokenPipe));
+        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+    }
 }
