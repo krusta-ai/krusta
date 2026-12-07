@@ -49,9 +49,13 @@ async fn main() -> Result<()> {
         println!("bot> {}", output.text);
     }
     for ticket in desk.tickets()? {
+        let customer = ticket
+            .customer
+            .as_ref()
+            .map_or("anonymous", ResourceId::as_str);
         println!(
-            "ticket {} for {} ({:?}): {}",
-            ticket.id, ticket.customer, ticket.priority, ticket.summary
+            "ticket {} for {customer} ({:?}): {}",
+            ticket.id, ticket.priority, ticket.summary
         );
     }
     Ok(())

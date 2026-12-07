@@ -63,8 +63,8 @@ with a literal; adding a variant to an enum that is not `#[non_exhaustive]`; tig
 generic bounds; raising the MSRV in a patch release; removing a Cargo feature. Pull requests
 that break the public API or the wire format carry the `semver:breaking` label and say so in
 their description. `cargo xtask quality` runs `cargo-semver-checks` against the latest
-`vX.Y.Z` tag (the last published version); it is skipped, with that reason, until the first
-release.
+`vX.Y.Z` tag (the last stable release); pre-release tags such as `v0.1.0-alpha.1` are not
+baselines, so it is skipped, with that reason, until the first `vX.Y.Z` release (0.1.0).
 
 ### Deprecation
 
@@ -130,4 +130,5 @@ missing toolchains.
 
 Releases are cut by maintainers from `main`. A release updates the workspace version,
 writes the changelog from merged pull requests (grouped by `type:*` label, breaking changes
-first), tags `vX.Y.Z` (`vX.Y.Z-alpha.N` for a pre-release) and publishes the crates in dependency order.
+first), publishes the crates in dependency order and tags `vX.Y.Z` (`vX.Y.Z-alpha.N` for a
+pre-release). The step-by-step checklist is in [Releasing](releasing.md).

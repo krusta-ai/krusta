@@ -20,5 +20,11 @@ fn assert_send<T: Send>(_: &T) {}
 fn store_futures_are_send(d1: &D1Store, r2: &R2BlobStore, vectorize: &VectorizeStore) {
     assert_send(&d1.migrate());
     assert_send(&r2.ensure_bucket());
-    assert_send(&vectorize.create_metadata_index("index", "property", MetadataIndexType::String));
+    let tenant = krusta_core::id::TenantId::local();
+    assert_send(&vectorize.create_metadata_index(
+        &tenant,
+        "index",
+        "property",
+        MetadataIndexType::String,
+    ));
 }

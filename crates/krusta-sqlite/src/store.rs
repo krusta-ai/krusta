@@ -3,11 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
-    resource_owner_key,
+use krusta_core::claim::{
+    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
 };
-use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    ensure_same_tenant, resource_owner_key,
+};
+use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -24,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0002_thread_owner.sql"),
     include_str!("sql/0003_queued_runs.sql"),
     include_str!("sql/0004_tenant.sql"),
+    include_str!("sql/0005_run_claims.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -47,6 +51,13 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   way round). Like checkpoints, they are only removed explicitly, by `delete_queued_run`.
 /// - Resources are JSON documents keyed by `(tenant_id, owner key, id)`, the owner key
 ///   empty for a resource with no owner.
+/// - Run claims (RFC 0012) are one row per run in `krusta_run_claims`, keyed by tenant and
+///   run id and kept after a release so generations keep growing. Every claim method
+///   reads and writes in one `BEGIN IMMEDIATE` transaction, so a claim and a fenced write
+///   never interleave; of several workers claiming one run, exactly one wins. Expiry is
+///   measured by the process clock: processes that share the file should keep their
+///   clocks in sync (NTP). `list_lapsed_claims` reads `krusta_run_claims` through an index
+///   on unreleased claims by expiry, and named leases are rows of `krusta_leases`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
@@ -181,7 +192,8 @@ impl SqliteStore {
     }
 
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
-    /// back otherwise.
+    /// back otherwise. Waiting longer than [`BUSY_TIMEOUT`] for another connection's write
+    /// lock fails with [`ErrorCode::Timeout`].
     async fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -190,12 +202,27 @@ impl SqliteStore {
         self.call(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(Error::backend)?;
+                .map_err(busy_error)?;
             let value = f(&tx)?;
-            tx.commit().map_err(Error::backend)?;
+            tx.commit().map_err(busy_error)?;
             Ok(value)
         })
         .await
+    }
+}
+
+/// Maps an error from `SQLite`: a database still locked by another connection after
+/// [`BUSY_TIMEOUT`] (`SQLITE_BUSY`) is [`ErrorCode::Timeout`], anything else
+/// [`ErrorCode::Backend`].
+fn busy_error(err: rusqlite::Error) -> Error {
+    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+        Error::new(
+            ErrorCode::Timeout,
+            "timed out waiting for another SQLite connection to release the database",
+        )
+        .with_source(err)
+    } else {
+        Error::backend(err)
     }
 }
 
@@ -380,23 +407,6 @@ fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T
     })
 }
 
-/// Re-validates an id read back from column `what`. An id that the newtype rejects is
-/// corrupt stored data, so the error is [`ErrorCode::Backend`], not
-/// [`ErrorCode::InvalidInput`].
-fn stored_id<T: TryFrom<String, Error = Error>>(
-    row: &Row<'_>,
-    idx: usize,
-    what: &str,
-) -> Result<T> {
-    T::try_from(get::<String>(row, idx)?).map_err(|err| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("corrupt {what} in SQLite: {}", err.message()),
-        )
-        .with_source(err)
-    })
-}
-
 /// First page of `list_messages`: `?1` tenant, `?2` thread id, `?3` limit.
 const FIRST_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
      WHERE tenant_id = ?1 AND thread_id = ?2 ORDER BY position LIMIT ?3";
@@ -416,9 +426,9 @@ fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
         .transpose()?
         .and_then(|StoredOwner(owner)| owner);
     Ok(Thread {
-        id: stored_id::<ThreadId>(row, 0, "thread id")?,
-        tenant_id: stored_id::<TenantId>(row, 6, "tenant id")?,
-        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
+        id: decode_stored::<ThreadId>(get(row, 0)?, "thread id", "SQLite")?,
+        tenant_id: decode_stored::<TenantId>(get(row, 6)?, "tenant id", "SQLite")?,
+        resource_id: decode_stored::<ResourceId>(get(row, 1)?, "resource id", "SQLite")?,
         title: get(row, 2)?,
         metadata,
         owner,
@@ -506,9 +516,8 @@ impl ThreadStore for SqliteStore {
             .transpose()?;
         let tenant = tenant.clone();
         let resource = resource.clone();
-        let limit = page.effective_limit();
         let fetch = page.limit_plus_one();
-        let mut items = self
+        let threads = self
             .call(move |conn| {
                 // Newest first, the id breaks ties (same order as `MemoryStore`). The first
                 // page and the following ones use separate statements, so the keyset bound
@@ -542,14 +551,8 @@ impl ThreadStore for SqliteStore {
                 collect_rows(&mut rows, thread_from_row)
             })
             .await?;
-        let next_cursor = if items.len() > limit {
-            items.truncate(limit);
-            items
-                .last()
-                .map(|thread| ThreadCursor::after(thread).to_string())
-        } else {
-            None
-        };
+        let (items, next_cursor) =
+            page.split_overfetch(threads, |thread| ThreadCursor::after(thread).to_string());
         Ok(Page { items, next_cursor })
     }
 
@@ -631,7 +634,6 @@ impl ThreadStore for SqliteStore {
             .transpose()?;
         let tenant = tenant.clone();
         let thread = thread.clone();
-        let limit = page.effective_limit();
         let fetch = page.limit_plus_one();
         let rows = self
             .call(move |conn| {
@@ -656,15 +658,10 @@ impl ThreadStore for SqliteStore {
                 })
             })
             .await?;
-        let next_cursor = if rows.len() > limit {
-            rows.get(limit - 1)
-                .map(|(position, _)| MessageCursor(*position).to_string())
-        } else {
-            None
-        };
+        let (rows, next_cursor) =
+            page.split_overfetch(rows, |(position, _)| MessageCursor(*position).to_string());
         let items = rows
             .iter()
-            .take(limit)
             .map(|(_, body)| from_json(body, "message"))
             .collect::<Result<_>>()?;
         Ok(Page { items, next_cursor })
@@ -755,43 +752,11 @@ impl RunStore for SqliteStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let seq = i64::try_from(checkpoint.seq).map_err(|err| {
-            Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
-                .with_source(err)
-        })?;
-        let state = to_json(&checkpoint.state)?;
+        let (seq, state, created_at) = checkpoint_row(checkpoint)?;
         let tenant = tenant.clone();
         let run_id = checkpoint.run_id.clone();
-        let created_at = checkpoint.created_at.as_millis();
-        self.write(move |tx| {
-            // Inserts only when `seq` is the next one. The write transaction serializes
-            // writers, and the primary key backs the check up (`DO NOTHING`).
-            let inserted = tx
-                .prepare_cached(
-                    "INSERT INTO krusta_checkpoints (tenant_id, run_id, seq, state, created_at) \
-                     SELECT ?1, ?2, ?3, ?4, ?5 \
-                     WHERE ?3 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
-                                 WHERE tenant_id = ?1 AND run_id = ?2) \
-                     ON CONFLICT (tenant_id, run_id, seq) DO NOTHING",
-                )
-                .and_then(|mut stmt| {
-                    stmt.execute(params![
-                        tenant.as_str(),
-                        run_id.as_str(),
-                        seq,
-                        state,
-                        created_at
-                    ])
-                })
-                .map_err(Error::backend)?;
-            if inserted == 0 {
-                return Err(Error::conflict(format!(
-                    "checkpoint seq {seq} for run `{run_id}` is not the next one"
-                )));
-            }
-            Ok(())
-        })
-        .await
+        self.write(move |tx| insert_checkpoint(tx, &tenant, &run_id, seq, &state, created_at))
+            .await
     }
 
     async fn latest_checkpoint(
@@ -841,42 +806,12 @@ impl RunStore for SqliteStore {
         from: RunStatus,
         to: &Run,
     ) -> Result<bool> {
-        if to.id != *id {
-            return Err(Error::invalid_input(format!(
-                "transition_run: run `{}` given for id `{id}`",
-                to.id
-            )));
-        }
-        ensure_same_tenant(tenant, &to.tenant_id)?;
+        check_transition(tenant, id, to)?;
         let tenant = tenant.clone();
         let id = id.clone();
         let body = to_json(to)?;
-        self.write(move |tx| {
-            // The immediate transaction holds the write lock from this read to the commit,
-            // so no other writer can change the run in between.
-            let stored = tx
-                .prepare_cached("SELECT body FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2")
-                .and_then(|mut stmt| {
-                    stmt.query_row([tenant.as_str(), id.as_str()], |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .optional()
-                })
-                .map_err(Error::backend)?;
-            let Some(stored) = stored else {
-                return Ok(false);
-            };
-            // Decoded like `get_run`, so the status compared is the one it would return.
-            let current: Run = from_json(&stored, "run")?;
-            if current.status() != from {
-                return Ok(false);
-            }
-            tx.prepare_cached("UPDATE krusta_runs SET body = ?3 WHERE tenant_id = ?1 AND id = ?2")
-                .and_then(|mut stmt| stmt.execute(params![tenant.as_str(), id.as_str(), body]))
-                .map_err(Error::backend)?;
-            Ok(true)
-        })
-        .await
+        self.write(move |tx| transition_in(tx, &tenant, &id, from, &body))
+            .await
     }
 
     async fn put_queued_run(
@@ -933,6 +868,457 @@ impl RunStore for SqliteStore {
             Ok(())
         })
         .await
+    }
+
+    async fn claim_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<ClaimOutcome> {
+        let tenant = tenant.clone();
+        let id = id.clone();
+        let owner = owner.clone();
+        self.write(move |tx| {
+            let stored = tx
+                .prepare_cached("SELECT body FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2")
+                .and_then(|mut stmt| {
+                    stmt.query_row([tenant.as_str(), id.as_str()], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                })
+                .map_err(Error::backend)?
+                .ok_or_else(|| Error::not_found("run", &id))?;
+            let run: Run = from_json(&stored, "run")?;
+            if run.status().is_terminal() {
+                return Ok(ClaimOutcome::Finished);
+            }
+            let now = Timestamp::now();
+            let (generation, takeovers) = match read_claim(tx, &tenant, &id)? {
+                None => (1, 0),
+                Some(stored) if stored.released => (stored.claim.generation + 1, 0),
+                Some(stored) if now < stored.claim.expires_at => {
+                    return Ok(ClaimOutcome::Held(stored.claim));
+                }
+                Some(stored) => (
+                    stored.claim.generation + 1,
+                    stored.claim.takeovers.saturating_add(1),
+                ),
+            };
+            let claim = RunClaim::new(
+                tenant.clone(),
+                id.clone(),
+                owner,
+                generation,
+                ttl.expires_at(now),
+                takeovers,
+            );
+            tx.prepare_cached(
+                "INSERT INTO krusta_run_claims \
+                 (tenant_id, run_id, owner, generation, expires_at, takeovers, released) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \
+                 ON CONFLICT (tenant_id, run_id) DO UPDATE SET owner = excluded.owner, \
+                 generation = excluded.generation, expires_at = excluded.expires_at, \
+                 takeovers = excluded.takeovers, released = 0",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    tenant.as_str(),
+                    id.as_str(),
+                    claim.owner.as_str(),
+                    generation_column(claim.generation)?,
+                    claim.expires_at.as_millis(),
+                    claim.takeovers,
+                ])
+            })
+            .map_err(Error::backend)?;
+            Ok(ClaimOutcome::Claimed(claim))
+        })
+        .await
+    }
+
+    async fn renew_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &Fence,
+        ttl: ClaimTtl,
+    ) -> Result<RunClaim> {
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| {
+            let exists = tx
+                .prepare_cached("SELECT 1 FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2")
+                .and_then(|mut stmt| stmt.exists([tenant.as_str(), fence.run_id().as_str()]))
+                .map_err(Error::backend)?;
+            if !exists {
+                return Err(Error::not_found("run", fence.run_id()));
+            }
+            let mut claim = ensure_current(tx, &tenant, &fence)?;
+            claim.expires_at = ttl.expires_at(Timestamp::now());
+            tx.prepare_cached(
+                "UPDATE krusta_run_claims SET expires_at = ?3 \
+                 WHERE tenant_id = ?1 AND run_id = ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    tenant.as_str(),
+                    fence.run_id().as_str(),
+                    claim.expires_at.as_millis()
+                ])
+            })
+            .map_err(Error::backend)?;
+            Ok(claim)
+        })
+        .await
+    }
+
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        let generation = generation_column(fence.generation()).map_err(Error::backend)?;
+        self.write(move |tx| {
+            tx.prepare_cached(
+                "UPDATE krusta_run_claims SET released = 1, takeovers = 0 \
+                 WHERE tenant_id = ?1 AND run_id = ?2 AND generation = ?3 AND released = 0",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    tenant.as_str(),
+                    fence.run_id().as_str(),
+                    generation
+                ])
+            })
+            .map_err(Error::backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn put_fenced_checkpoint(
+        &self,
+        tenant: &TenantId,
+        checkpoint: &Checkpoint,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, &checkpoint.run_id)?;
+        let (seq, state, created_at) = checkpoint_row(checkpoint)?;
+        let tenant = tenant.clone();
+        let fence = fence.clone();
+        self.write(move |tx| {
+            ensure_current(tx, &tenant, &fence)?;
+            insert_checkpoint(tx, &tenant, fence.run_id(), seq, &state, created_at)
+        })
+        .await
+    }
+
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &Fence,
+    ) -> Result<bool> {
+        check_transition(tenant, id, to)?;
+        ensure_fence_for(fence, id)?;
+        let tenant = tenant.clone();
+        let id = id.clone();
+        let fence = fence.clone();
+        let body = to_json(to)?;
+        self.write(move |tx| {
+            ensure_current(tx, &tenant, &fence)?;
+            transition_in(tx, &tenant, &id, from, &body)
+        })
+        .await
+    }
+
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let grace = lapse_grace(grace)?;
+        let now = Timestamp::now().as_millis();
+        let limit = i64::from(limit);
+        let rows = self
+            .call(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT c.tenant_id, c.run_id, c.owner, c.generation, c.expires_at, \
+                         c.takeovers, c.released \
+                         FROM krusta_run_claims AS c \
+                         JOIN krusta_runs AS r ON r.tenant_id = c.tenant_id AND r.id = c.run_id \
+                         WHERE c.released = 0 AND c.expires_at <= ?1 - ?2 \
+                         AND json_extract(r.body, '$.status') NOT IN (?4, ?5, ?6) \
+                         ORDER BY c.expires_at, c.tenant_id, c.run_id LIMIT ?3",
+                    )
+                    .map_err(Error::backend)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            now,
+                            grace,
+                            limit,
+                            TERMINAL[0].as_str(),
+                            TERMINAL[1].as_str(),
+                            TERMINAL[2].as_str()
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                ClaimRow::read(row, 2)?,
+                            ))
+                        },
+                    )
+                    .map_err(Error::backend)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Error::backend)?;
+                Ok(rows)
+            })
+            .await?;
+        rows.into_iter()
+            .map(|(tenant, run_id, row)| {
+                let tenant = decode_stored::<TenantId>(tenant, "tenant id", "SQLite")?;
+                let run_id = decode_stored::<RunId>(run_id, "run id", "SQLite")?;
+                Ok(row.into_claim(tenant, run_id)?.claim)
+            })
+            .collect()
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let name = name.clone();
+        let owner = owner.clone();
+        self.write(move |tx| {
+            let now = Timestamp::now();
+            let lease = NamedLease::new(name.clone(), owner.clone(), ttl.expires_at(now));
+            // Takes a free or expired lease, or keeps one `owner` holds; changes nothing
+            // while another owner holds it live.
+            let written = tx
+                .prepare_cached(
+                    "INSERT INTO krusta_leases (name, owner, expires_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, \
+                     expires_at = excluded.expires_at \
+                     WHERE krusta_leases.owner = excluded.owner OR krusta_leases.expires_at <= ?4",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        name.as_str(),
+                        owner.as_str(),
+                        lease.expires_at.as_millis(),
+                        now.as_millis()
+                    ])
+                })
+                .map_err(Error::backend)?;
+            Ok((written > 0).then_some(lease))
+        })
+        .await
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let name = name.clone();
+        let owner = owner.clone();
+        self.write(move |tx| {
+            tx.execute(
+                "DELETE FROM krusta_leases WHERE name = ?1 AND owner = ?2",
+                [name.as_str(), owner.as_str()],
+            )
+            .map_err(Error::backend)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
+fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
+    if to.id != *id {
+        return Err(Error::invalid_input(format!(
+            "transition_run: run `{}` given for id `{id}`",
+            to.id
+        )));
+    }
+    ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+/// The columns of `checkpoint`: `seq`, the state as JSON text and `created_at`.
+fn checkpoint_row(checkpoint: &Checkpoint) -> Result<(i64, String, i64)> {
+    let seq = i64::try_from(checkpoint.seq).map_err(|err| {
+        Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
+            .with_source(err)
+    })?;
+    Ok((
+        seq,
+        to_json(&checkpoint.state)?,
+        checkpoint.created_at.as_millis(),
+    ))
+}
+
+/// Inserts a checkpoint only when `seq` is the next one of its run; `conflict` otherwise.
+fn insert_checkpoint(
+    tx: &Transaction<'_>,
+    tenant: &TenantId,
+    run_id: &RunId,
+    seq: i64,
+    state: &str,
+    created_at: i64,
+) -> Result<()> {
+    // The write transaction serializes writers, and the primary key backs the check up
+    // (`DO NOTHING`).
+    let inserted = tx
+        .prepare_cached(
+            "INSERT INTO krusta_checkpoints (tenant_id, run_id, seq, state, created_at) \
+             SELECT ?1, ?2, ?3, ?4, ?5 \
+             WHERE ?3 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
+                         WHERE tenant_id = ?1 AND run_id = ?2) \
+             ON CONFLICT (tenant_id, run_id, seq) DO NOTHING",
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
+                tenant.as_str(),
+                run_id.as_str(),
+                seq,
+                state,
+                created_at
+            ])
+        })
+        .map_err(Error::backend)?;
+    if inserted == 0 {
+        return Err(Error::conflict(format!(
+            "checkpoint seq {seq} for run `{run_id}` is not the next one"
+        )));
+    }
+    Ok(())
+}
+
+/// Replaces run `id` with `body` if its stored status is `from`. Runs inside an immediate
+/// transaction, which holds the write lock from the read to the commit, so no other
+/// writer can change the run in between.
+fn transition_in(
+    tx: &Transaction<'_>,
+    tenant: &TenantId,
+    id: &RunId,
+    from: RunStatus,
+    body: &str,
+) -> Result<bool> {
+    let stored = tx
+        .prepare_cached("SELECT body FROM krusta_runs WHERE tenant_id = ?1 AND id = ?2")
+        .and_then(|mut stmt| {
+            stmt.query_row([tenant.as_str(), id.as_str()], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+        })
+        .map_err(Error::backend)?;
+    let Some(stored) = stored else {
+        return Ok(false);
+    };
+    // Decoded like `get_run`, so the status compared is the one it would return.
+    let current: Run = from_json(&stored, "run")?;
+    if current.status() != from {
+        return Ok(false);
+    }
+    tx.prepare_cached("UPDATE krusta_runs SET body = ?3 WHERE tenant_id = ?1 AND id = ?2")
+        .and_then(|mut stmt| stmt.execute(params![tenant.as_str(), id.as_str(), body]))
+        .map_err(Error::backend)?;
+    Ok(true)
+}
+
+/// A run's latest claim and whether it was released.
+struct StoredClaim {
+    claim: RunClaim,
+    released: bool,
+}
+
+/// A claim generation as an `INTEGER` column.
+fn generation_column(generation: u64) -> rusqlite::Result<i64> {
+    i64::try_from(generation).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
+}
+
+/// The statuses for which [`RunStatus::is_terminal`] holds, for SQL that filters on the
+/// stored status (checked by `terminal_statuses_match_is_terminal`).
+const TERMINAL: [RunStatus; 3] = [
+    RunStatus::Completed,
+    RunStatus::Failed,
+    RunStatus::Cancelled,
+];
+
+/// The claim columns `owner, generation, expires_at, takeovers, released`, as read.
+struct ClaimRow {
+    owner: String,
+    generation: i64,
+    expires_at: i64,
+    takeovers: i64,
+    released: i64,
+}
+
+impl ClaimRow {
+    /// Reads the five claim columns of `row` from column `first` on.
+    fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            owner: row.get(first)?,
+            generation: row.get(first + 1)?,
+            expires_at: row.get(first + 2)?,
+            takeovers: row.get(first + 3)?,
+            released: row.get(first + 4)?,
+        })
+    }
+
+    /// The claim of run `id` in `tenant`; a value out of range is corrupt stored data.
+    fn into_claim(self, tenant: TenantId, id: RunId) -> Result<StoredClaim> {
+        let corrupt = |what: &str, err: std::num::TryFromIntError| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("corrupt claim {what} of run `{id}` in SQLite"),
+            )
+            .with_source(err)
+        };
+        let owner = decode_stored::<WorkerId>(self.owner, "claim owner", "SQLite")?;
+        let generation =
+            u64::try_from(self.generation).map_err(|err| corrupt("generation", err))?;
+        let takeovers = u32::try_from(self.takeovers).map_err(|err| corrupt("takeovers", err))?;
+        Ok(StoredClaim {
+            claim: RunClaim::new(
+                tenant,
+                id,
+                owner,
+                generation,
+                Timestamp(self.expires_at),
+                takeovers,
+            ),
+            released: self.released != 0,
+        })
+    }
+}
+
+/// Reads the latest claim of run `id`, released or not.
+fn read_claim(tx: &Transaction<'_>, tenant: &TenantId, id: &RunId) -> Result<Option<StoredClaim>> {
+    tx.prepare_cached(
+        "SELECT owner, generation, expires_at, takeovers, released FROM krusta_run_claims \
+         WHERE tenant_id = ?1 AND run_id = ?2",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row([tenant.as_str(), id.as_str()], |row| ClaimRow::read(row, 0))
+            .optional()
+    })
+    .map_err(Error::backend)?
+    .map(|row| row.into_claim(tenant.clone(), id.clone()))
+    .transpose()
+}
+
+/// The run's claim when `fence` is current (its generation, not released); `conflict`
+/// otherwise.
+fn ensure_current(tx: &Transaction<'_>, tenant: &TenantId, fence: &Fence) -> Result<RunClaim> {
+    match read_claim(tx, tenant, fence.run_id())? {
+        Some(stored) if !stored.released && stored.claim.generation == fence.generation() => {
+            Ok(stored.claim)
+        }
+        _ => Err(Error::conflict(format!(
+            "the claim {fence} is no longer held"
+        ))),
     }
 }
 
@@ -1349,6 +1735,94 @@ mod tests {
             .unwrap();
         let read = store.get_queued_run(&TenantId::local(), &id).await.unwrap();
         assert_eq!(read, Some(queued));
+    }
+
+    #[test]
+    fn terminal_statuses_match_is_terminal() {
+        let all = [
+            RunStatus::Pending,
+            RunStatus::Running,
+            RunStatus::Suspended,
+            RunStatus::Completed,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+        ];
+        for status in all {
+            assert_eq!(
+                status.is_terminal(),
+                super::TERMINAL.contains(&status),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// A database at schema version 4 (before run claims) holding a run gets the claims
+    /// table on open, and the run can be claimed.
+    #[tokio::test]
+    async fn a_version_4_database_gets_run_claims() {
+        use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+        use krusta_core::id::WorkerId;
+
+        let conn = database_at(4);
+        let run = Run::for_agent(AgentId::try_from("a").unwrap());
+        conn.execute(
+            "INSERT INTO krusta_runs (tenant_id, id, body) VALUES ('default', ?1, ?2)",
+            [run.id.as_str(), &serde_json::to_string(&run).unwrap()],
+        )
+        .unwrap();
+        let mut conn = conn;
+        super::configure(&mut conn).unwrap();
+        assert_eq!(super::user_version(&conn).unwrap(), 5);
+        let store = SqliteStore::from_connection(conn);
+        let outcome = store
+            .claim_run(
+                &TenantId::local(),
+                &run.id,
+                &WorkerId::generate(),
+                ClaimTtl::DEFAULT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ClaimOutcome::Claimed(claim) if claim.generation == 1));
+    }
+
+    /// Corrupt claim rows are `backend` errors that keep their cause.
+    #[tokio::test]
+    async fn corrupt_stored_claims_are_backend_errors() {
+        use krusta_core::claim::{ClaimTtl, Fence};
+        use krusta_core::id::WorkerId;
+
+        let store = SqliteStore::in_memory().unwrap();
+        let run = Run::for_agent(AgentId::try_from("a").unwrap());
+        store.put_run(&run).await.unwrap();
+        store
+            .claim_run(
+                &TenantId::local(),
+                &run.id,
+                &WorkerId::generate(),
+                ClaimTtl::DEFAULT,
+            )
+            .await
+            .unwrap();
+        for corruption in [
+            "UPDATE krusta_run_claims SET owner = 'not an id'",
+            "UPDATE krusta_run_claims SET owner = 'wrk_a', takeovers = 5000000000",
+        ] {
+            store
+                .call(move |conn| conn.execute(corruption, []).map_err(Error::backend))
+                .await
+                .unwrap();
+            let err = store
+                .renew_claim(
+                    &TenantId::local(),
+                    &Fence::new(run.id.clone(), 1),
+                    ClaimTtl::DEFAULT,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Backend, "{corruption}");
+            assert!(std::error::Error::source(&err).is_some(), "{corruption}");
+        }
     }
 
     /// The `detail` column of `EXPLAIN QUERY PLAN sql`, one line per step.

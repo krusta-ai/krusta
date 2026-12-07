@@ -5,12 +5,38 @@ use std::time::Duration;
 
 use krusta_core::connector::{Cache, Store};
 use krusta_core::memory::{
-    MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
+    MemoryAuditSink, MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
 };
 
 #[tokio::test]
 async fn memory_store_conforms() {
     krusta_testkit::store::run_all(MemoryStore::new).await;
+}
+
+/// Run claims, also through `Arc<dyn Store>`, so a forwarding gap would show up as a
+/// claim that answers `unsupported`.
+#[tokio::test]
+async fn memory_store_claims_conform() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::{TenantId, WorkerId};
+    use krusta_core::run::Run;
+
+    krusta_testkit::store::claims::run_all(MemoryStore::new, tokio::time::sleep).await;
+    let shared: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    krusta_testkit::store::claims::run_all(|| shared.clone(), tokio::time::sleep).await;
+
+    let run = Run::for_agent("support".try_into().unwrap());
+    shared.put_run(&run).await.unwrap();
+    let outcome = shared
+        .claim_run(
+            &TenantId::local(),
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)), "{outcome:?}");
 }
 
 #[tokio::test]
@@ -72,6 +98,39 @@ async fn memory_blob_store_conforms() {
 }
 
 #[tokio::test]
+async fn memory_audit_sink_conforms() {
+    krusta_testkit::audit::run_all(MemoryAuditSink::new).await;
+}
+
+/// A write-only sink (its `list` answers `unsupported`) passes the audit suite too.
+#[tokio::test]
+async fn a_write_only_audit_sink_conforms() {
+    use krusta_core::audit::AuditEvent;
+    use krusta_core::connector::AuditSink;
+    use krusta_core::id::TenantId;
+    use krusta_core::page::{Page, PageRequest};
+
+    #[derive(Debug, Default)]
+    struct WriteOnly(MemoryAuditSink);
+
+    #[krusta_core::async_trait]
+    impl AuditSink for WriteOnly {
+        async fn record(&self, event: &AuditEvent) -> krusta_core::Result<()> {
+            self.0.record(event).await
+        }
+        async fn list(
+            &self,
+            _: &TenantId,
+            _: &PageRequest,
+        ) -> krusta_core::Result<Page<AuditEvent>> {
+            Err(krusta_core::Error::unsupported("write-only"))
+        }
+    }
+
+    krusta_testkit::audit::run_all(WriteOnly::default).await;
+}
+
+#[tokio::test]
 async fn memory_queue_conforms() {
     krusta_testkit::queue::run_all(MemoryQueue::new, tokio::time::sleep).await;
 }
@@ -125,10 +184,12 @@ async fn suites_pass_twice_on_one_shared_backend() {
     let vectors = Arc::new(MemoryVectorStore::new());
     let blobs = Arc::new(MemoryBlobStore::new());
     let queue = Arc::new(MemoryQueue::new());
+    let audit = Arc::new(MemoryAuditSink::new());
     for _ in 0..2 {
         krusta_testkit::store::run_all(|| Arc::clone(&store)).await;
         krusta_testkit::vector::run_all(|| Arc::clone(&vectors)).await;
         krusta_testkit::blob::run_all(|| Arc::clone(&blobs)).await;
         krusta_testkit::queue::run_all(|| Arc::clone(&queue), tokio::time::sleep).await;
+        krusta_testkit::audit::run_all(|| Arc::clone(&audit)).await;
     }
 }

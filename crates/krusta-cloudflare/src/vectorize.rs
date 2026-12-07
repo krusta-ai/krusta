@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use krusta_core::connector::{
     DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
-    ensure_local_tenant,
 };
 use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode, Result};
@@ -32,6 +31,78 @@ const MAX_FILTER_STRING_BYTES: usize = 64;
 const UPSERT_CHUNK: usize = 5000;
 /// Pause between two polls of a mutation.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Longest Vectorize index name, in bytes (Vectorize limit).
+const MAX_INDEX_NAME_BYTES: usize = 64;
+/// Joins an index name to the tenant hash in the Vectorize index of a tenant other than
+/// `default`: `<index>__t<hash>`.
+const TENANT_MARK: &str = "__t";
+/// Hex digits of the tenant hash (96 bits of SHA-256).
+const TENANT_HASH_HEX: usize = 24;
+
+/// The Vectorize index that holds `index` for `tenant` (RFC 0011: an index name is unique
+/// per tenant).
+///
+/// `default` keeps the name as given, so indexes created before tenants existed stay in
+/// `default`. Every other tenant gets `<index>__t<hash>`, `<hash>` being the first 24 hex
+/// digits of the SHA-256 of the tenant id: Vectorize names allow only lowercase letters,
+/// digits, `_` and `-`, which tenant ids are not limited to. No index name may end like
+/// that (`invalid_input`), so a name of one tenant is never the Vectorize index of another.
+/// A name must also match Vectorize's pattern (`^[a-z][a-z0-9_-]*[a-z0-9]$`), checked here
+/// (`invalid_input`) so that no other spelling, such as upper case, can reach the index of
+/// another tenant should Vectorize ever match names without regard to case.
+/// A name that gets longer than Vectorize's 64 bytes fails with `unsupported`.
+fn vectorize_index(tenant: &TenantId, index: &str) -> Result<String> {
+    if !is_valid_index_name(index) {
+        return Err(Error::invalid_input(format!(
+            "Vectorize index names start with a lowercase letter, end with a lowercase letter \
+             or digit, and hold only lowercase letters, digits, `_` and `-`: `{index}`"
+        )));
+    }
+    if is_tenant_index(index) {
+        return Err(Error::invalid_input(format!(
+            "index names cannot end with `{TENANT_MARK}` and {TENANT_HASH_HEX} hex digits, \
+             as the Vectorize indexes of tenants do: `{index}`"
+        )));
+    }
+    let name = if tenant.is_local() {
+        index.to_owned()
+    } else {
+        let hash = crate::sigv4::sha256_hex(tenant.as_str().as_bytes());
+        format!("{index}{TENANT_MARK}{}", &hash[..TENANT_HASH_HEX])
+    };
+    if name.len() > MAX_INDEX_NAME_BYTES {
+        return Err(Error::unsupported(format!(
+            "Vectorize index names have at most {MAX_INDEX_NAME_BYTES} bytes, and in a tenant \
+             other than `default` the name takes {} more: `{index}`",
+            TENANT_MARK.len() + TENANT_HASH_HEX
+        )));
+    }
+    Ok(name)
+}
+
+/// Whether `name` matches Vectorize's index name pattern `^[a-z][a-z0-9_-]*[a-z0-9]$`.
+fn is_valid_index_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    bytes.len() >= 2
+        && first.is_ascii_lowercase()
+        && (last.is_ascii_lowercase() || last.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Whether `name` ends like the Vectorize index of a tenant other than `default`.
+fn is_tenant_index(name: &str) -> bool {
+    name.rsplit_once(TENANT_MARK).is_some_and(|(_, hash)| {
+        hash.len() == TENANT_HASH_HEX
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
 
 /// Type of a Vectorize metadata index.
 ///
@@ -81,7 +152,8 @@ struct IndexInfo {
 ///   as Vectorize accepted the mutation, so a query right after may not see it. With
 ///   [`with_mutation_wait`](Self::with_mutation_wait) it polls the index `info` endpoint
 ///   until `processedUpToMutation` reaches the mutation (or the timeout passes, which is a
-///   `timeout` error).
+///   `timeout` error). Even then a query may still miss the write for a while: `info` and
+///   `query` are not read from one consistent view, so re-read when you need to see it.
 /// - **Filters need metadata indexes**, created *before* the vectors are written. By
 ///   default `upsert` creates a metadata index for every top-level string, number or
 ///   boolean field it has not seen yet, up to Vectorize's limit of
@@ -98,6 +170,13 @@ struct IndexInfo {
 /// - **Scores**: Vectorize returns cosine similarity for `cosine`, the L2 distance for
 ///   `euclidean` and the negated dot product for `dot-product`. The latter two are negated
 ///   so that higher is more similar, as the trait requires.
+/// - **Tenants** (RFC 0011): each tenant has its own Vectorize index per index name, so
+///   tenants never share vectors, ids, settings or metadata indexes. The `default` tenant
+///   uses the name as given, so indexes created before tenants existed stay in `default`
+///   without a migration; another tenant's `docs` is the Vectorize index
+///   `docs__t<hash>`, where `<hash>` is the first 24 hex digits of the SHA-256 of the
+///   tenant id. Index names that end like that fail with `invalid_input`, and in a tenant
+///   other than `default` index names can have at most 37 bytes (Vectorize allows 64).
 /// - **Limits**: `top_k` above [`MAX_TOP_K`] fails with `unsupported` (Vectorize caps
 ///   queries that return metadata at 50); ids are 1 to 64 bytes; an index has 32 to 1536
 ///   dimensions (`create_index` fails with `unsupported` outside that range); an upsert of
@@ -111,9 +190,9 @@ struct IndexInfo {
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// let store = VectorizeStore::new(CloudflareClient::from_env()?)
-///     .with_mutation_wait(Duration::from_secs(300));
-/// // Indexes are kept per tenant; this store keeps `default` only for now.
-/// let tenant = TenantId::local();
+///     .with_mutation_wait(Duration::from_secs(300))?;
+/// // Indexes are kept per tenant: `docs` of `acme` is not `docs` of another tenant.
+/// let tenant = TenantId::try_from("acme")?;
 /// store.create_index(&tenant, "docs", 32, DistanceMetric::Cosine).await?;
 /// let record = VectorRecord { id: "a".into(), vector: vec![0.5; 32], metadata: Default::default() };
 /// store.upsert(&tenant, "docs", &[record]).await?;
@@ -368,10 +447,28 @@ impl VectorizeStore {
 
     /// After every upsert or delete, waits up to `timeout` until Vectorize has applied the
     /// mutation, so that the next query sees it.
-    #[must_use]
-    pub fn with_mutation_wait(mut self, timeout: Duration) -> Self {
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero: the write would then report
+    /// `timeout` for a mutation Vectorize accepted.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use krusta_cloudflare::{CloudflareClient, VectorizeStore};
+    /// use krusta_core::ErrorCode;
+    ///
+    /// let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token")?;
+    /// let store = VectorizeStore::new(client.clone()).with_mutation_wait(Duration::from_secs(60))?;
+    /// let zero = VectorizeStore::new(client).with_mutation_wait(Duration::ZERO);
+    /// assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+    /// # let _ = store;
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_mutation_wait(mut self, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::invalid_input("the mutation wait must not be zero"));
+        }
         self.mutation_wait = Some(timeout);
-        self
+        Ok(self)
     }
 
     /// Stops `upsert` from creating metadata indexes on its own.
@@ -467,14 +564,16 @@ impl VectorizeStore {
         }
     }
 
-    /// Creates a metadata index on `property`, so filters can use it. Only vectors written
-    /// afterwards are indexed.
+    /// Creates a metadata index on `property` of `tenant`'s index `index`, so filters can
+    /// use it. Only vectors written afterwards are indexed.
     pub async fn create_metadata_index(
         &self,
+        tenant: &TenantId,
         index: &str,
         property: &str,
         index_type: MetadataIndexType,
     ) -> Result<()> {
+        let index = &vectorize_index(tenant, index)?;
         let mutation: MutationResponse = self
             .call(
                 Method::POST,
@@ -581,7 +680,6 @@ impl VectorStore for VectorizeStore {
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
-        ensure_local_tenant(tenant, "VectorizeStore")?;
         if !DIMENSION_RANGE.contains(&dimensions) {
             return Err(Error::unsupported(format!(
                 "Vectorize indexes have {} to {} dimensions, asked for {dimensions}",
@@ -589,6 +687,7 @@ impl VectorStore for VectorizeStore {
                 DIMENSION_RANGE.end()
             )));
         }
+        let name = vectorize_index(tenant, index)?;
         let compare = |info: IndexInfo| {
             if info.dimensions == dimensions && info.metric == metric {
                 Ok(info)
@@ -599,11 +698,11 @@ impl VectorStore for VectorizeStore {
                 )))
             }
         };
-        let info = match self.fetch_index(index).await {
+        let info = match self.fetch_index(&name).await {
             Ok(existing) => compare(existing)?,
             Err(err) if err.code() == ErrorCode::NotFound => {
                 let body = json!({
-                    "name": index,
+                    "name": name,
                     "config": { "dimensions": dimensions, "metric": metric_name(metric) },
                 });
                 let created: Result<Value> = self
@@ -617,20 +716,20 @@ impl VectorStore for VectorizeStore {
                     },
                     // Someone else created it in between: compare with theirs.
                     Err(err) if err.code() == ErrorCode::Conflict => {
-                        compare(self.fetch_index(index).await?)?
+                        compare(self.fetch_index(&name).await?)?
                     }
                     Err(err) => return Err(err),
                 }
             }
             Err(err) => return Err(err),
         };
-        self.cache()?.insert(index.to_owned(), info);
+        self.cache()?.insert(name, info);
         Ok(())
     }
 
     async fn upsert(&self, tenant: &TenantId, index: &str, records: &[VectorRecord]) -> Result<()> {
-        ensure_local_tenant(tenant, "VectorizeStore")?;
-        let info = self.index_info(index).await?;
+        let name = vectorize_index(tenant, index)?;
+        let info = self.index_info(&name).await?;
         for record in records {
             check_dimensions(index, info.dimensions, &record.vector)?;
             if record.id.is_empty() || record.id.len() > MAX_ID_BYTES {
@@ -644,17 +743,17 @@ impl VectorStore for VectorizeStore {
             return Ok(());
         }
         if self.auto_metadata_indexes {
-            self.ensure_metadata_indexes(index, records).await?;
+            self.ensure_metadata_indexes(&name, records).await?;
         }
         for chunk in records.chunks(UPSERT_CHUNK) {
             let request = self
                 .client
-                .account_request(Method::POST, &Self::path(index, "upsert"))
+                .account_request(Method::POST, &Self::path(&name, "upsert"))
                 .header(CONTENT_TYPE, "application/x-ndjson")
                 .body(ndjson(chunk)?);
             let mutation: MutationResponse =
                 self.client.send_with(request, vectorize_error).await?;
-            self.after_mutation(index, &mutation).await?;
+            self.after_mutation(&name, &mutation).await?;
         }
         Ok(())
     }
@@ -665,10 +764,8 @@ impl VectorStore for VectorizeStore {
         index: &str,
         query: &VectorQuery,
     ) -> Result<Vec<VectorMatch>> {
-        if !tenant.is_local() {
-            return Err(Error::not_found("index", index));
-        }
-        let info = self.index_info(index).await?;
+        let name = vectorize_index(tenant, index)?;
+        let info = self.index_info(&name).await?;
         check_dimensions(index, info.dimensions, &query.vector)?;
         if query.top_k > MAX_TOP_K {
             return Err(Error::unsupported(format!(
@@ -690,7 +787,7 @@ impl VectorStore for VectorizeStore {
             object.insert("filter".to_owned(), Value::Object(filter));
         }
         let response: QueryResponse = self
-            .call(Method::POST, &Self::path(index, "query"), Some(body))
+            .call(Method::POST, &Self::path(&name, "query"), Some(body))
             .await?;
         let mut matches = to_matches(info.metric, response.matches);
         matches.truncate(query.top_k as usize);
@@ -698,19 +795,19 @@ impl VectorStore for VectorizeStore {
     }
 
     async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
-        ensure_local_tenant(tenant, "VectorizeStore")?;
-        self.index_info(index).await?;
+        let name = vectorize_index(tenant, index)?;
+        self.index_info(&name).await?;
         if ids.is_empty() {
             return Ok(());
         }
         let mutation: MutationResponse = self
             .call(
                 Method::POST,
-                &Self::path(index, "delete_by_ids"),
+                &Self::path(&name, "delete_by_ids"),
                 Some(json!({ "ids": ids })),
             )
             .await?;
-        self.after_mutation(index, &mutation).await
+        self.after_mutation(&name, &mutation).await
     }
 }
 
@@ -726,6 +823,18 @@ mod tests {
             .unwrap()
             .with_api_base("http://127.0.0.1:9");
         VectorizeStore::new(client)
+    }
+
+    #[test]
+    fn a_zero_mutation_wait_is_invalid_input() {
+        let err = offline_store()
+            .with_mutation_wait(Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let store = offline_store()
+            .with_mutation_wait(Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(store.mutation_wait, Some(Duration::from_millis(1)));
     }
 
     #[tokio::test]
@@ -749,6 +858,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_ne!(err.code(), ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn each_tenant_has_its_own_vectorize_index() {
+        let acme = TenantId::try_from("acme").unwrap();
+        let other = TenantId::try_from("Acme").unwrap();
+        assert_eq!(vectorize_index(&TenantId::local(), "docs").unwrap(), "docs");
+        let theirs = vectorize_index(&acme, "docs").unwrap();
+        assert_eq!(theirs, "docs__t822b33ad87c148a0a20a5ba7");
+        assert_ne!(vectorize_index(&other, "docs").unwrap(), theirs);
+        for tenant in [TenantId::local(), acme] {
+            let err = vectorize_index(&tenant, &theirs).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+        }
+        // Only the exact shape is reserved.
+        assert!(!is_tenant_index("docs__t822b33ad87c148a0a20a5ba"));
+        assert!(!is_tenant_index("docs__x822b33ad87c148a0a20a5ba7"));
+        // Another spelling of a tenant index is no way around it: upper case, as any name
+        // outside Vectorize's pattern, fails before any request.
+        for tenant in [TenantId::local(), TenantId::try_from("acme").unwrap()] {
+            for name in [
+                "docs__t822B33ad87c148a0a20a5ba7",
+                "DOCS__t822b33ad87c148a0a20a5ba7",
+            ] {
+                let err = vectorize_index(&tenant, name).unwrap_err();
+                assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_names_follow_the_vectorize_pattern() {
+        for name in ["docs", "kt-idem-123-0", "my_index-2", "a1"] {
+            assert!(is_valid_index_name(name), "{name}");
+        }
+        for name in [
+            "", "d", "Docs", "docS", "1docs", "-docs", "_docs", "docs-", "docs_", "do cs", "dócs",
+        ] {
+            assert!(!is_valid_index_name(name), "{name}");
+            let err = vectorize_index(&TenantId::local(), name).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}");
+        }
     }
 
     fn eq(field: &str, value: Value) -> Filter {

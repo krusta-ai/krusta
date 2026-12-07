@@ -302,7 +302,7 @@ Every tool call passes through one private method before it runs:
 ```rust
 enum CallDecision {
     Allow(Arc<dyn Tool>),
-    Reject(Error),                 // unknown tool, declined call
+    Reject(Error),                 // unknown tool, declined call, arguments that fail check_input
     NeedsApproval(Arc<dyn Tool>),  // spec.requires_approval
     Provided(Value),               // approved with a client-supplied output
 }
@@ -315,6 +315,56 @@ execution" below), right after the policy chain, whose decision becomes its inpu
 of `requires_approval` alone; unknown tools are then rejected earlier, at the parse
 step. A `Deny` is fed back like `Reject`, with code
 `policy_denied` (RFC 0010). `CallDecision` stays private.
+
+**Arguments are checked before approval (#521).** Ahead of the Phase 4 pipeline, its
+validate step already runs for calls that need approval: before `check_call` returns
+`NeedsApproval`, it passes the arguments to `Tool::check_input`, and an error becomes
+`Reject`: the model receives it as the call's result (normally `invalid_input`). Each tool decides
+what it accepts, exactly as its `call` would: every `TypedTool` parses its `Input`, and an
+MCP tool accepts a JSON object or `null` (no arguments), as `McpTool::call` does. A tool
+that keeps the default accepts everything, so only tools that implement the check are
+guaranteed never to reach a person with arguments they would refuse.
+
+```rust
+// krusta_core::tool
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    /// Checks arguments without running the tool. Default: accepts everything (MCP and
+    /// other runtime tools, whose schema is not known as a Rust type). A tool that wraps
+    /// another forwards it.
+    fn check_input(&self, _input: &Value) -> Result<()> { Ok(()) }
+    async fn call(&self, ctx: &ToolContext, input: Value) -> Result<Value>;
+}
+pub trait TypedTool: Send + Sync {
+    // ... Input, Output, NAME, DESCRIPTION, REQUIRES_APPROVAL ...
+    /// Checks parsed arguments beyond their type (an empty question, a duplicate label),
+    /// with `invalid_input`. Default `Ok(())`. Runs in `check_input` and in `call`, before
+    /// `run`.
+    fn validate(&self, _input: &Self::Input) -> Result<()> { Ok(()) }
+    async fn run(&self, ctx: &ToolContext, input: Self::Input) -> Result<Self::Output>;
+}
+```
+
+- The blanket `Tool` impl of a `TypedTool` implements `check_input` as parsing `Input`
+  plus `validate`, with the same `invalid_input` error as `call`. An error from `validate`
+  with another code reaches the model unchanged.
+- `check_input` and `validate` are pure: the same arguments always give the same answer,
+  with no I/O and no state. `check_call` runs more than once for a suspended call (when
+  the step is decided, for `pending_approval`, and on resume), and must decide the same way
+  each time.
+- In a step with several calls, a rejected call does not stop the others: if another call
+  still needs approval, the run suspends as before; the rejected call is not in the
+  `ToolApprovalRequest` (naming it in a response is `invalid_input`, as for any call that
+  does not wait for approval) and gets its error result in call order when the step
+  finishes. If no call needs approval any more, the step runs without suspending.
+- Calls that need no approval are checked by `call` alone today (parsing twice buys
+  nothing), and today's early rejections count toward nothing but `max_steps`. In Phase 4,
+  steps 1 and 2 of RFC 0012 (the JSON parse and `check_input`) run for every call, and the
+  calls they reject count against `max_invalid_tool_calls`; the early check for approval
+  calls is the interim behaviour. Step 2 is what `check_input` does: no JSON Schema
+  validator is added, so a tool with the default only gets step 1.
+- Tools written with `#[tool]` get the default `validate`; an attribute for it is an open
+  question.
 
 #### Tool approval (#19)
 
@@ -384,7 +434,7 @@ impl AgentBuilder {
    names one twice, or declines a call and gives it an `output`, is `invalid_input`. So is
    an entry with `arguments` that also has an `output` or declines the call. Both leave the
    run suspended. Edited `arguments` are accepted here and then go through the pipeline's
-   validation and policy chain like the model's: a schema failure is an `invalid_input`
+   validation and policy chain like the model's: a `check_input` failure is an `invalid_input`
    result the model sees, a `Deny` is a `policy_denied` result, and a policy that rewrites
    them sends the call back for approval, so a person approves what actually runs (RFC
    0012, "Approval with edited arguments"). Until the engine of Phase 4, an entry with
@@ -430,7 +480,7 @@ in this crate uses them in Phase 4. What changes here:
   person with the permission to approve tool calls says whether it happened.
 - **Pipeline.** Every tool call is parsed, validated, checked by the `ToolPolicy` chain,
   approved when a policy asks, passed through before hooks, journaled and run, then passed
-  through after hooks. Arguments that are not valid JSON, or that fail the input schema,
+  through after hooks. Arguments that are not valid JSON, or that the tool's `check_input` rejects,
   give the model an `invalid_input` result instead of failing the run; more than
   `max_invalid_tool_calls` of them (default 3 per run) fail the run with `model`. The
   default chain reproduces today's behaviour: `requires_approval` asks, everything else
@@ -871,7 +921,33 @@ Rules of `http_fetch`:
   refused DNS answer does not name the address, so a model cannot map a private network
   through refused names.
 
-`ask_user` is not in this crate yet; it will build on tool approval (#19).
+`ask_user` asks a person a question through tool approval (#19) and the client-provided
+result of #516:
+
+```rust
+pub struct AskUser;   // TypedTool, REQUIRES_APPROVAL = true
+pub struct AskUserInput {
+    pub question: String,
+    pub options: Vec<AskUserOption>,      // empty: free text
+    pub selection_mode: SelectionMode,    // default single_select
+}
+pub struct AskUserOption { pub label: String, pub description: Option<String>, pub recommended: bool }
+pub enum SelectionMode { SingleSelect, MultiSelect }   // "single_select" | "multi_select"
+#[serde(untagged)]
+pub enum AskUserAnswer { Text(String), Choices(Vec<String>) }   // a string or a list
+```
+
+- A call suspends the run (`tool_approval`); the pending call's `arguments` are the
+  `AskUserInput`, so the suspend payload carries the structured question. `AskUser`
+  implements `TypedTool::validate` (an empty question or label, a repeated label,
+  `multi_select` without options), so a malformed question returns `invalid_input` to the
+  model and is never shown to a person.
+- The client resumes with the answer as the call's `output`: a string (free text or single
+  select) or a list of strings (multi select). Answers are not checked against the options,
+  so a custom ("other") answer is allowed. Declining tells the model nobody answered.
+- When the tool runs without an answer (approved without `output`, or outside a run) it
+  returns a readable fallback with the question and options, so the model can ask in its
+  reply instead.
 
 ### Facade
 
@@ -921,6 +997,8 @@ Rules of `http_fetch`:
   that survive a restart, and conditional approval through a `ToolPolicy`, are RFC
   0012), suspension from inside a tool with typed resume data, a `tool_call_resumed`
   event, `generate_as` suspension, and approvals of subagent tools.
+- **`validate` for `#[tool]`**: tools written with the attribute get the default
+  `TypedTool::validate`; an attribute argument that names a check function is possible.
 - **Resumable streams** (#18) are the server's job (RFC 0006); the agent only needs to be
   drainable from a detached task, which it is.
 - **Saving on failure**: a failed or cancelled run saves nothing (see Memory). Saving the

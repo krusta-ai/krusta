@@ -388,3 +388,73 @@ fn dev_restarts_without_rebuilding_on_instructions_and_rebuilds_on_rust() {
         "{output}"
     );
 }
+
+/// Code added to `MAIN_RS` so the app appends `term` to `term.log` when it gets SIGTERM.
+/// std-only: the handler only calls `write` and `_exit`, which are async-signal-safe.
+#[cfg(unix)]
+const TRAP_SIGTERM_RS: &str = r#"
+static TERM_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" {
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn _exit(status: i32) -> !;
+}
+
+extern "C" fn on_sigterm(_: i32) {
+    let fd = TERM_FD.load(std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        write(fd, b"term\n".as_ptr().cast(), 5);
+        _exit(0);
+    }
+}
+
+fn trap_sigterm(dir: &str) {
+    use std::os::fd::IntoRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{dir}/term.log"))
+        .unwrap();
+    TERM_FD.store(file.into_raw_fd(), std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        signal(15, on_sigterm);
+    }
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn dev_stops_the_app_with_sigterm_before_restarting_it() {
+    let project = Fixture::new("dev-sigterm");
+    let pid_line =
+        r#"std::fs::write(format!("{dir}/app.pid"), std::process::id().to_string()).unwrap();"#;
+    assert!(MAIN_RS.contains(pid_line));
+    let main_rs = MAIN_RS.replace(pid_line, &format!("{pid_line}\n    trap_sigterm(&dir);"))
+        + TRAP_SIGTERM_RS;
+    fs::write(project.dir.join("src/main.rs"), main_rs).unwrap();
+    let addr: SocketAddr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let log = project.dir.join("dev.log");
+    let dev = project
+        .krusta(&["dev", "--addr", &addr.to_string()])
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+
+    let result = std::panic::catch_unwind(|| {
+        wait_for_body(addr, "one|dev|Be brief.", Duration::from_secs(180));
+        fs::write(project.dir.join("agents/a.md"), "Be kind.\n").unwrap();
+        wait_for_body(addr, "one|dev|Be kind.", Duration::from_secs(20));
+        let term = fs::read_to_string(project.dir.join("term.log")).unwrap_or_default();
+        assert_eq!(term, "term\n", "the old app did not get SIGTERM");
+    });
+    let output = stop(dev, addr, &log);
+    if let Err(panic) = result {
+        eprintln!("krusta dev output:\n{output}");
+        std::panic::resume_unwind(panic);
+    }
+}

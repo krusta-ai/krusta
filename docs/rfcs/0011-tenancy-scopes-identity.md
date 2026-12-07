@@ -250,7 +250,7 @@ has moved its rows (order of work, step 4), `{user_id}` reads as `User` as it is
 owner or a stored `RequestContext` that names a tenant fails with `backend`, so nothing
 lands silently in `default`. A backend without a tenant column yet answers
 `create_thread` of any tenant but `default` with `unsupported`
-(`connector::ensure_local_tenant`), and the server, single-tenant until `TenancyMode`,
+(`connector::ensure_local_tenant`), and the server, single-tenant by default (`TenancyMode::Single`),
 answers a caller of another tenant with `unauthorized`.
 
 ### Threads, subthreads and runs (`krusta_core::connector::store`, `krusta_core::run`)
@@ -491,7 +491,8 @@ pub enum Target {
     Unknown,
 }
 
-/// `Unknown` is treated as `Deny` (fail closed).
+/// `Unknown` is treated as `Deny` (fail closed). Defined in `krusta_core::audit` with the
+/// audit types (Phase 4); the `Authorizer` reuses it.
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
@@ -529,8 +530,26 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
 - **Idempotency.** Idempotency keys for creating runs are unique per tenant.
 - **Audit.** An append-only `AuditEvent { tenant_id, principal, action, target, decision,
   at }` records approvals, promotions, project moves, policy changes and denied accesses.
-  It is written through `AuditSink { async fn record(&self, event: &AuditEvent) -> Result<()> }`,
-  whose contract is append-only (no update, no delete). Phase 4 adds both.
+  It is written through `AuditSink`, whose contract is append-only (no update, no delete):
+
+  ```rust
+  #[async_trait]
+  pub trait AuditSink: Send + Sync {
+      async fn record(&self, event: &AuditEvent) -> Result<()>;
+      /// Oldest first, only `tenant`'s events; `unsupported` for a write-only sink.
+      async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>>;
+  }
+  ```
+
+  `action` is an open enum with the names of `Action` (Authorization, above) plus `reject` and
+  `change_policy`, so a denied access records the action that was tried (`delete` with
+  `deny`), and an approver's answer is `approve` or `reject` with `allow`; `target` is a
+  tagged union (`tenant`, `project`, `thread`, `run`, `tool_call`, `resource`, `source`);
+  `decision` is the `AccessDecision` above (`allow` or `deny`), defined with the audit
+  types and reused by the `Authorizer`. Each reads an unknown value as
+  `unknown`, and a sink refuses to record an event with an `unknown` value
+  (`invalid_input`). `at` is the producer's clock; a sink lists in record order. Phase 4
+  adds both, in `krusta_core::audit` and `krusta_core::connector`.
 
 ### Tenancy mode (`krusta-server`)
 
@@ -556,7 +575,7 @@ pub enum TenancyMode {
 | Embedded SDK (an `Agent` in code, tests) | One: `default` | Nobody: `Scope::local()` | Nothing new |
 | `krusta dev` and Studio | One: `default` | No auth | Nothing new |
 | `krusta-server` | One or many (`TenancyMode::Single` default, or `Multi`) | The app's `Authenticator` | An authenticator that also returns the tenant |
-| `krusta-laravel` | One per app team, or one | `LaravelAuth`: user, and the relation that is the tenant | One line naming that relation |
+| `krusta-laravel` | One per app team, or one | `LaravelAuth`, from `caller`: user, and the relation that is the tenant (`KrustaUser::tenant`, RFC 0007) | One line naming that relation |
 | Hosted control plane | Many per app | Its gateway | Nothing: same binary |
 
 ### The simple path
@@ -623,7 +642,7 @@ All in unpublished v1 code:
 | 0001 (Proposed) | New wire types; `Owner` becomes `Principal`, a tagged union instead of an untagged object (a wire shape change, allowed because v1 is unpublished); `tenant_id` on stored records | In the types PR |
 | 0003 (Proposed) | Storage traits take the tenant; `Cache`/`Queue` prefixes; isolation suite | In the storage traits PR |
 | 0006 (Accepted) | Ownership: tenant in the key, ids unique per tenant, stored resources, traces filtered by tenant, `Caller` from the `Authenticator`, `TenancyMode` | Its own PR before the server code |
-| 0007 (Accepted) | `LaravelAuth` names the tenant relation | Additive, its own PR |
+| 0007 (Accepted) | `KrustaUser::tenant` names the tenant relation, read by `caller` for `LaravelAuth` | Additive, its own PR |
 | 0010 (Accepted) | Task in a project, repository as a `Source`, stages as subthreads, `approver` role together with the forge check, tenant budget ceiling | Its own PR when the factory code starts |
 
 Order of PRs, each small and with a test that fails without it:
@@ -672,6 +691,11 @@ Order of PRs, each small and with a test that fails without it:
   operators can come later.
 
 ## Open questions
+
+- **Audit details.** An `AuditEvent` names one target. A `move_project` does not yet say
+  which project the target left or joined, a `promote` which scope it reached, and events
+  carry no id, so a retried `record` cannot be told from a second decision. Each can be
+  an optional field (additive in `v1`) once the server records these actions.
 
 - **Leaving `default`.** Should there be an operator command that moves a single-tenant
   deployment's data into a named tenant? It must cover every store (checkpoints, queued

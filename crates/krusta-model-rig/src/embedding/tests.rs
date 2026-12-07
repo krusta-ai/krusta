@@ -75,6 +75,17 @@ fn openai_reports_info_and_known_width() {
 }
 
 #[test]
+fn a_zero_width_is_invalid_input() {
+    let info = ModelInfo {
+        provider: "mock".to_owned(),
+        model: "mock".to_owned(),
+    };
+    let err = RigEmbedding::new(MockEmbeddings::model(), info, 0).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert!(err.message().contains("`mock`"), "{err}");
+}
+
+#[test]
 fn unknown_width_must_be_given() {
     let http = RecordingHttpClient::new("{}");
     let err = RigEmbedding::ollama_on(&OllamaConfig::new().connect(http.clone()), "my-model", None)
@@ -105,7 +116,7 @@ async fn wrong_width_is_an_error() {
 
     let err = model.embed(&texts(&["first"])).await.unwrap_err();
 
-    assert_eq!(err.code(), ErrorCode::Backend);
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
     assert!(err.message().contains("expected 1536"), "{err}");
 }
 
@@ -119,9 +130,10 @@ async fn wrong_width_from_any_rig_model_is_an_error() {
             model: "mock".to_owned(),
         },
         8,
-    );
+    )
+    .unwrap();
     let err = model.embed(&texts(&["a"])).await.unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Backend);
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
 }
 
 #[tokio::test]

@@ -19,8 +19,10 @@ use crate::error::ApiError;
 ///
 /// Return `Ok(context)` to let the request in, or an error with code `unauthorized` to
 /// answer `401`. A context without a principal (`context.caller.principal` is `None`) is
-/// also answered `401`, and so is one in any tenant but `default`: the server is
-/// single-tenant until `TenancyMode` (RFC 0006). Any other error code is answered with its own status.
+/// also answered `401`, and so is one whose tenant does not fit the server's
+/// [`TenancyMode`]: under [`TenancyMode::Single`] (the default) any tenant but `default`,
+/// under [`TenancyMode::Multi`] the tenant `default`. Any other error code is answered with
+/// its own status.
 ///
 /// The server calls [`authenticate_parts`](Self::authenticate_parts), which by default
 /// calls [`authenticate`](Self::authenticate) with the headers. Override it to read
@@ -200,37 +202,93 @@ impl<S: Send + Sync> FromRequestParts<S> for CallerContext {
     }
 }
 
+/// How a server maps callers to tenants (RFC 0006, "Ownership"; RFC 0011). Set it with
+/// [`ServerBuilder::tenancy`](crate::ServerBuilder::tenancy). The `/v1` routes are the
+/// same in both modes: the tenant comes from the [`Authenticator`], never from the URL or
+/// the body.
+///
+/// ```
+/// use std::sync::Arc;
+/// use krusta_server::{Server, SimpleAuth, TenancyMode};
+///
+/// let server = Server::builder()
+///     .auth(Arc::new(SimpleAuth::new().token("change-me", "admin")?))
+///     .tenancy(TenancyMode::Multi)
+///     .build()?;
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TenancyMode {
+    /// Every caller is in the tenant `default` ([`TenantId::local`]). A caller whose
+    /// authenticator set another tenant is answered `401`, so a misconfigured server fails
+    /// loudly instead of mixing tenants.
+    #[default]
+    Single,
+    /// The authenticator sets the tenant of each caller. A caller left in `default` is
+    /// answered `401` (unless authentication is off), so an authenticator that forgets the
+    /// tenant fails loudly; an app that wants a real tenant named `default` picks another
+    /// name.
+    Multi,
+}
+
+impl TenancyMode {
+    /// Checks the tenant of an authenticated caller: `Ok` when the mode accepts it, else
+    /// the `unauthorized` error the server answers.
+    fn admit(self, tenant: &TenantId) -> Result<()> {
+        let local = *tenant == TenantId::local();
+        match self {
+            Self::Single if !local => Err(Error::unauthorized(
+                "this server serves the `default` tenant only",
+            )),
+            Self::Multi if local => Err(Error::unauthorized(
+                "the authenticator named no tenant, and this server is multi-tenant",
+            )),
+            Self::Single | Self::Multi => Ok(()),
+        }
+    }
+}
+
+/// What the authentication middleware needs: the authenticator, if any, and the mode.
+#[derive(Clone)]
+pub(crate) struct AuthState {
+    pub(crate) auth: Option<Arc<dyn Authenticator>>,
+    pub(crate) tenancy: TenancyMode,
+}
+
 /// Middleware: authenticates the request and stores the [`CallerContext`] in its extensions.
 pub(crate) async fn require_auth(
-    State(auth): State<Option<Arc<dyn Authenticator>>>,
+    State(state): State<AuthState>,
     request: Request,
     next: Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    let context = match &auth {
-        Some(auth) => match auth.authenticate_parts(&parts).await {
-            // A context without a principal would share the ownerless data of callers
-            // with authentication off (RFC 0006, "Ownership"): fail loudly instead.
-            Ok(context) if context.caller.principal.is_none() => {
-                return ApiError(Error::unauthorized("the authenticator named no caller"))
-                    .into_response();
-            }
-            // Single-tenant mode, the only one until `TenancyMode` (RFC 0006, "Ownership"):
-            // a caller of another tenant fails loudly instead of reaching stores that keep
-            // only `default`.
-            Ok(context) if context.caller.scope.tenant_id != TenantId::local() => {
-                return ApiError(Error::unauthorized(
-                    "this server serves the `default` tenant only",
-                ))
-                .into_response();
-            }
+    let context = match &state.auth {
+        Some(auth) => match authenticate(auth.as_ref(), state.tenancy, &parts).await {
             Ok(context) => context,
             Err(err) => return ApiError(err).into_response(),
         },
+        // Authentication off: every caller is anonymous, in `default`, in both modes.
         None => RequestContext::default(),
     };
     parts.extensions.insert(CallerContext(context));
     next.run(Request::from_parts(parts, body)).await
+}
+
+/// Runs `auth` and checks what it returned against `tenancy`.
+async fn authenticate(
+    auth: &dyn Authenticator,
+    tenancy: TenancyMode,
+    parts: &Parts,
+) -> Result<RequestContext> {
+    let context = auth.authenticate_parts(parts).await?;
+    // A context without a principal would share the ownerless data of callers with
+    // authentication off (RFC 0006, "Ownership"): fail loudly instead.
+    if context.caller.principal.is_none() {
+        return Err(Error::unauthorized("the authenticator named no caller"));
+    }
+    tenancy.admit(&context.caller.scope.tenant_id)?;
+    Ok(context)
 }
 
 #[cfg(test)]
@@ -302,6 +360,19 @@ mod tests {
             let err = SimpleAuth::new().token(bad, "x").unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidInput, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn each_mode_admits_only_its_tenants() {
+        let local = TenantId::local();
+        let acme = TenantId::try_from("acme").unwrap();
+        assert!(TenancyMode::Single.admit(&local).is_ok());
+        assert!(TenancyMode::Multi.admit(&acme).is_ok());
+        for (mode, tenant) in [(TenancyMode::Single, &acme), (TenancyMode::Multi, &local)] {
+            let err = mode.admit(tenant).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Unauthorized, "{mode:?} {tenant}");
+        }
+        assert_eq!(TenancyMode::default(), TenancyMode::Single);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! Every check generates its own thread, resource and run ids, so the factory may return
 //! one shared store.
 
+pub mod claims;
+
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, Resource, Store, Thread};
@@ -15,7 +17,8 @@ use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
 use krusta_core::time::Timestamp;
 
-/// Runs every check against stores from `make` (fresh or shared).
+/// Runs every check against stores from `make` (fresh or shared). Run claims have their
+/// own suite, [`claims::run_all`], which needs a way to wait.
 pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     create_and_get_thread(make()).await;
     threads_keep_their_tenant(make()).await;

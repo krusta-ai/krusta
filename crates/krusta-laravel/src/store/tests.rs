@@ -21,6 +21,8 @@ use laravel::db::{AnyConnection, DatabaseManager};
 
 use super::{LaravelStore, MESSAGE_CHUNK, schema};
 
+mod tenants;
+
 const POSTGRES_ENV: &str = "KRUSTA_TEST_POSTGRES_URL";
 const MYSQL_ENV: &str = "KRUSTA_TEST_MYSQL_URL";
 const MARIADB_ENV: &str = "KRUSTA_TEST_MARIADB_URL";
@@ -82,24 +84,53 @@ fn manager() -> DatabaseManager {
     DatabaseManager::new(&Database::default(), std::env::temp_dir())
 }
 
-async fn store_on(connection: AnyConnection) -> LaravelStore {
-    schema::create_tables(&connection).await.unwrap();
-    schema::create_queued_runs_table(&connection).await.unwrap();
+/// The tables a test database starts with.
+#[derive(Clone, Copy)]
+enum Tables {
+    /// Every package migration.
+    Current,
+    /// The migrations before tenants (RFC 0011).
+    BeforeTenants,
+    /// No tables.
+    None,
+}
+
+async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
+    match tables {
+        Tables::Current => {
+            schema::create_tables(&connection).await.unwrap();
+            schema::create_queued_runs_table(&connection).await.unwrap();
+            schema::add_tenants(&connection).await.unwrap();
+        }
+        Tables::BeforeTenants => {
+            schema::create_tables(&connection).await.unwrap();
+            schema::create_queued_runs_table(&connection).await.unwrap();
+        }
+        Tables::None => {}
+    }
     LaravelStore::new(connection)
 }
 
 async fn sqlite() -> TestDb {
+    sqlite_with(Tables::Current).await
+}
+
+async fn sqlite_with(tables: Tables) -> TestDb {
     let path = std::env::temp_dir().join(format!("{}.sqlite", unique_name()));
     let url = format!("sqlite://{}?mode=rwc", path.display());
     let connection = manager().connect(ConnectionConfig::new(url)).unwrap();
     TestDb {
-        store: store_on(connection).await,
+        store: store_on(connection, tables).await,
         cleanup: Cleanup::File(path),
     }
 }
 
-#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
 async fn postgres() -> Option<TestDb> {
+    postgres_with(Tables::Current).await
+}
+
+#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+async fn postgres_with(tables: Tables) -> Option<TestDb> {
     let Ok(url) = std::env::var(POSTGRES_ENV) else {
         eprintln!("skipped PostgreSQL: set {POSTGRES_ENV} to run it");
         return None;
@@ -118,7 +149,7 @@ async fn postgres() -> Option<TestDb> {
     let url = format!("{url}{separator}options=-c%20search_path%3D{schema}");
     let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
     Some(TestDb {
-        store: store_on(connection).await,
+        store: store_on(connection, tables).await,
         cleanup: Cleanup::Sql {
             admin,
             statement: format!("DROP SCHEMA {schema} CASCADE"),
@@ -127,7 +158,7 @@ async fn postgres() -> Option<TestDb> {
 }
 
 #[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
-async fn mysql(env: &str) -> Option<TestDb> {
+async fn mysql(env: &str, tables: Tables) -> Option<TestDb> {
     let Ok(url) = std::env::var(env) else {
         eprintln!("skipped: set {env} to run it");
         return None;
@@ -154,7 +185,7 @@ async fn mysql(env: &str) -> Option<TestDb> {
     };
     let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
     Some(TestDb {
-        store: store_on(connection).await,
+        store: store_on(connection, tables).await,
         cleanup: Cleanup::Sql {
             admin,
             statement: format!("DROP DATABASE {database}"),
@@ -164,10 +195,15 @@ async fn mysql(env: &str) -> Option<TestDb> {
 
 /// Every database this run can reach: SQLite, then the configured servers.
 async fn databases() -> Vec<TestDb> {
-    let mut databases = vec![sqlite().await];
-    databases.extend(postgres().await);
-    databases.extend(mysql(MYSQL_ENV).await);
-    databases.extend(mysql(MARIADB_ENV).await);
+    databases_with(Tables::Current).await
+}
+
+/// Every database this run can reach, starting with `tables`.
+async fn databases_with(tables: Tables) -> Vec<TestDb> {
+    let mut databases = vec![sqlite_with(tables).await];
+    databases.extend(postgres_with(tables).await);
+    databases.extend(mysql(MYSQL_ENV, tables).await);
+    databases.extend(mysql(MARIADB_ENV, tables).await);
     databases
 }
 
@@ -204,10 +240,13 @@ async fn postgres_tables_without_owner_are_adopted() {
     };
     let conn = &db.store.connection;
     // `krusta_threads` as a `krusta-postgres` release before owners created it.
-    conn.query("DROP TABLE krusta_messages, krusta_threads")
-        .statement()
-        .await
-        .unwrap();
+    conn.query(
+        "DROP TABLE krusta_messages, krusta_threads, krusta_runs, krusta_checkpoints, \
+         krusta_queued_runs, krusta_resources, krusta_schema_versions",
+    )
+    .statement()
+    .await
+    .unwrap();
     conn.query(
         "CREATE TABLE krusta_threads (id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, \
          title TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at BIGINT NOT NULL, \
@@ -217,6 +256,8 @@ async fn postgres_tables_without_owner_are_adopted() {
     .await
     .unwrap();
     schema::create_tables(conn).await.unwrap();
+    schema::create_queued_runs_table(conn).await.unwrap();
+    schema::add_tenants(conn).await.unwrap();
     let mut thread = Thread::new(ResourceId::try_from("r1").unwrap());
     thread.owner = Some(krusta_core::principal::Principal::User {
         user_id: "user:5".try_into().expect("a valid id"),
@@ -445,7 +486,10 @@ async fn corrupt_rows_are_backend_errors() {
     let db = sqlite().await;
     db.store
         .connection
-        .query("INSERT INTO krusta_runs (id, body) VALUES ('broken', '{\"not\": \"a run\"}')")
+        .query(
+            "INSERT INTO krusta_runs (tenant_id, id, body) \
+             VALUES ('default', 'broken', '{\"not\": \"a run\"}')",
+        )
         .statement()
         .await
         .unwrap();
@@ -563,7 +607,8 @@ async fn corrupt_queued_runs_are_backend_errors() {
         db.store
             .connection
             .query(
-                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ('broken', '{\"not\": 1}')",
+                "INSERT INTO krusta_queued_runs (tenant_id, run_id, body) \
+                 VALUES ('default', 'broken', '{\"not\": 1}')",
             )
             .statement()
             .await
@@ -613,6 +658,7 @@ fn the_package_ships_its_migrations_in_order() {
         [
             "2026_12_06_000000_create_krusta_tables",
             "2026_12_06_000100_create_krusta_queued_runs_table",
+            "2026_12_07_000000_add_tenant_to_krusta_tables",
         ]
     );
 }
