@@ -458,3 +458,82 @@ fn dev_stops_the_app_with_sigterm_before_restarting_it() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// The whole response (status line, headers and body) to `GET path`.
+fn get_raw(addr: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn studio_serves_the_ui_for_remote_servers() {
+    let mut studio = Command::new(KRUSTA)
+        .args([
+            "studio",
+            "--addr",
+            "127.0.0.1:0",
+            "--server",
+            "https://agents.example.com",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The first line names the URL, with the port the OS picked.
+    let mut stderr = studio.stderr.take().unwrap();
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\n") && stderr.read(&mut byte).unwrap() == 1 {
+        line.push(byte[0]);
+    }
+    let line = String::from_utf8(line).unwrap();
+    let url = line
+        .split_whitespace()
+        .find(|word| word.starts_with("http://"))
+        .unwrap_or_else(|| panic!("no URL in {line:?}"));
+    let addr: SocketAddr = url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+
+    let index = get_raw(addr, "/traces/abc");
+    let lower = index.to_ascii_lowercase();
+    // 200 with the built UI, 503 with the "not built" page; both carry the policy.
+    assert!(
+        index.starts_with("HTTP/1.1 200") || index.starts_with("HTTP/1.1 503"),
+        "{index}"
+    );
+    assert!(
+        lower.contains("connect-src 'self' https://agents.example.com;"),
+        "{index}"
+    );
+    if index.starts_with("HTTP/1.1 200") {
+        assert!(
+            index.contains(r#"content="https://agents.example.com/v1""#),
+            "{index}"
+        );
+    }
+    let missing = get_raw(addr, "/v1/agents");
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+    studio.kill().unwrap();
+    studio.wait().unwrap();
+}
+
+#[test]
+fn studio_rejects_a_bad_server_url_as_usage_error() {
+    let output = Command::new(KRUSTA)
+        .args(["studio", "--server", "ftp://agents.example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("server URL"), "{stderr}");
+}

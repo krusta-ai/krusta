@@ -135,14 +135,15 @@ let agent = Agent::builder(support.id.clone())
 
 ### The `krusta` binary (`krusta-cli`)
 
-No async runtime and no new dependencies: argument parsing is hand-written (three
-commands, a few flags), file watching polls modification times every 300 ms, and child
+No async runtime outside `krusta studio` (see below) and no new dependencies: argument
+parsing is hand-written (four commands, a few flags), file watching polls modification times every 300 ms, and child
 processes use `std::process`. Hashing uses the existing `sha2` workspace dependency.
 
 ```text
 krusta new <name> [--template basic|mcp|daytona] [--krusta-git | --krusta-path <dir>]
 krusta dev [--addr <host:port>] [--open] [--release]
 krusta build [--out <dir>] [--target <triple>]
+krusta studio [--server <url>]... [--addr <host:port>] [--base-path <path>] [--api-prefix <path>] [--asset-url <url>] [--open]
 ```
 
 The subcommand name `factory` is reserved for future use.
@@ -233,9 +234,10 @@ impl StudioBuilder {
   (`CorsConfig::allow_origin` in `krusta-server`), and lets the user pick another server.
 
 `krusta studio [--addr <host:port>] [--base-path <path>] [--server <url>]... [--api-prefix <path>] [--asset-url <url>]`
-serves this router on its own (default address `127.0.0.1:4200`, base path `/`). It is the one command that needs an async
-runtime, so the CLI depends on `krusta-studio`, `tokio` and `axum` (all already in the
-workspace) for it.
+serves this router on its own (default address `127.0.0.1:4200`, base path `/`) until
+Ctrl-C, and prints its URL and the API URLs. `--open` opens the browser. A bad flag value
+is a usage error (exit code 2). It is the one command that needs an async runtime, so the
+CLI depends on `krusta-studio`, `tokio` and `axum` (all already in the workspace) for it.
 
 ### Dev-loop budget
 

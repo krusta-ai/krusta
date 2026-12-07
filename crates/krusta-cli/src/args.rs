@@ -8,6 +8,10 @@ use std::path::PathBuf;
 
 use krusta_core::app::{AppName, DEFAULT_ADDR};
 use krusta_core::{Error, Result};
+use krusta_studio::Studio;
+
+/// Address `krusta studio` serves on by default: next to the app's `127.0.0.1:4111`.
+pub(crate) const DEFAULT_STUDIO_ADDR: &str = "127.0.0.1:4200";
 
 /// Help text for `krusta help`.
 pub(crate) const USAGE: &str = "\
@@ -17,6 +21,8 @@ Usage:
   krusta new <name> [--template basic|mcp|daytona] [--krusta-git | --krusta-path <dir>]
   krusta dev [--addr <host:port>] [--open] [--release]
   krusta build [--out <dir>] [--target <triple>]
+  krusta studio [--server <url>]... [--addr <host:port>] [--base-path <path>]
+                [--api-prefix <path>] [--asset-url <url>] [--open]
   krusta help | --help | -h      (also: krusta <command> --help)
   krusta version | --version
 
@@ -29,8 +35,16 @@ Commands:
            instructions files restart the binary without recompiling.
   build    Build a release bundle: binary, krusta.json, instructions files and
            krusta-manifest.json (default: target/krusta/bundle).
+  studio   Serve Studio on its own (default http://127.0.0.1:4200/) for the
+           Krusta servers given with --server (repeatable; the first is the
+           default, the others are offered in Settings). Each server must allow
+           this Studio's origin in its CORS settings. Without --server, Studio
+           calls its own origin. --base-path serves it under a path behind a
+           proxy, --api-prefix changes the API path (default /v1), --asset-url
+           loads the built files from a CDN copy.
 
-Run inside a Krusta project (a directory with krusta.json and Cargo.toml).
+Run dev and build inside a Krusta project (a directory with krusta.json and
+Cargo.toml).
 ";
 
 /// A parsed command line.
@@ -42,6 +56,8 @@ pub(crate) enum Command {
     Dev(DevArgs),
     /// `krusta build`.
     Build(BuildArgs),
+    /// `krusta studio`.
+    Studio(StudioArgs),
     /// `krusta help`, or `-h`/`--help` after any command.
     Help,
     /// No command at all: a usage error.
@@ -135,6 +151,17 @@ pub(crate) struct BuildArgs {
     pub(crate) target: Option<String>,
 }
 
+/// Options of `krusta studio`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StudioArgs {
+    /// Address to serve on.
+    pub(crate) addr: SocketAddr,
+    /// Base path, servers, API prefix and asset URL, already validated.
+    pub(crate) studio: Studio,
+    /// Open Studio in the browser once it listens.
+    pub(crate) open: Open,
+}
+
 /// Parses the arguments after the program name.
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let mut args = args.into_iter();
@@ -144,7 +171,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let args: Vec<String> = args.collect();
     let known = matches!(
         command.as_str(),
-        "new" | "dev" | "build" | "help" | "version"
+        "new" | "dev" | "build" | "studio" | "help" | "version"
     );
     if known && args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Ok(Command::Help);
@@ -161,6 +188,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     match command.as_str() {
         "dev" => parse_dev(flags),
         "build" => parse_build(flags),
+        "studio" => parse_studio(flags),
         "help" | "--help" | "-h" => flags.none_left().map(|()| Command::Help),
         "version" | "--version" | "-V" => flags.none_left().map(|()| Command::Version),
         "factory" => Err(Error::unsupported(
@@ -203,18 +231,26 @@ fn parse_new(name: &str, mut flags: Flags) -> Result<Command> {
     }))
 }
 
-fn parse_dev(mut flags: Flags) -> Result<Command> {
-    let addr = flags
-        .value("--addr")
-        .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
-    let addr = addr.parse().map_err(|err: std::net::AddrParseError| {
+/// `--addr`, or `default`, as a socket address.
+fn parse_addr(flags: &mut Flags, default: &str) -> Result<SocketAddr> {
+    let addr = flags.value("--addr").unwrap_or_else(|| default.to_owned());
+    addr.parse().map_err(|err: std::net::AddrParseError| {
         Error::invalid_input(format!("--addr {addr:?} is not a host:port address")).with_source(err)
-    })?;
-    let open = if flags.switch("--open") {
+    })
+}
+
+/// `--open` as an [`Open`].
+fn parse_open(flags: &mut Flags) -> Open {
+    if flags.switch("--open") {
         Open::Browser
     } else {
         Open::No
-    };
+    }
+}
+
+fn parse_dev(mut flags: Flags) -> Result<Command> {
+    let addr = parse_addr(&mut flags, DEFAULT_ADDR)?;
+    let open = parse_open(&mut flags);
     let profile = if flags.switch("--release") {
         Profile::Release
     } else {
@@ -246,13 +282,46 @@ fn parse_build(mut flags: Flags) -> Result<Command> {
     Ok(Command::Build(BuildArgs { out, target }))
 }
 
+fn parse_studio(mut flags: Flags) -> Result<Command> {
+    let addr = parse_addr(&mut flags, DEFAULT_STUDIO_ADDR)?;
+    let open = parse_open(&mut flags);
+    // Standalone, the Studio owns its host: serve it at the root unless told otherwise.
+    let mut builder =
+        Studio::builder().base_path(flags.value("--base-path").unwrap_or_else(|| "/".to_owned()));
+    if let Some(prefix) = flags.value("--api-prefix") {
+        builder = builder.api_prefix(prefix);
+    }
+    if let Some(url) = flags.value("--asset-url") {
+        builder = builder.asset_url(url);
+    }
+    // `--server` repeats; `value` takes the first one left, so the order is kept.
+    while let Some(url) = flags.value("--server") {
+        builder = builder.server_url(url);
+    }
+    flags.none_left()?;
+    Ok(Command::Studio(StudioArgs {
+        addr,
+        studio: builder.build()?,
+        open,
+    }))
+}
+
 /// Flags of one command, consumed as they are read so leftovers can be reported.
 struct Flags(Vec<(String, Option<String>)>);
 
 impl Flags {
     /// Known flags that take a value.
-    const WITH_VALUE: [&'static str; 5] =
-        ["--addr", "--out", "--target", "--template", "--krusta-path"];
+    const WITH_VALUE: [&'static str; 9] = [
+        "--addr",
+        "--out",
+        "--target",
+        "--template",
+        "--krusta-path",
+        "--server",
+        "--base-path",
+        "--api-prefix",
+        "--asset-url",
+    ];
 
     fn split(args: impl Iterator<Item = String>) -> Result<Self> {
         let mut flags = Vec::new();
@@ -352,6 +421,48 @@ mod tests {
                 target: Some("x86_64-unknown-linux-musl".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn studio_command() {
+        let Command::Studio(studio) = parse_str("studio").unwrap() else {
+            panic!("not studio")
+        };
+        assert_eq!(studio.addr, DEFAULT_STUDIO_ADDR.parse().unwrap());
+        assert_eq!(studio.open, Open::No);
+        assert_eq!(studio.studio.base_path(), "/");
+        assert_eq!(studio.studio.api_urls(), ["/v1"]);
+
+        let line = "studio --server https://a.example.com --addr 0.0.0.0:9000 --open \
+                    --server=https://b.example.com/krusta --base-path /tools/studio \
+                    --api-prefix /api --asset-url https://cdn.example.com/s";
+        let Command::Studio(studio) = parse_str(line).unwrap() else {
+            panic!("not studio")
+        };
+        assert_eq!(studio.addr, "0.0.0.0:9000".parse().unwrap());
+        assert_eq!(studio.open, Open::Browser);
+        assert_eq!(studio.studio.base_path(), "/tools/studio");
+        assert_eq!(
+            studio.studio.api_urls(),
+            [
+                "https://a.example.com/api",
+                "https://b.example.com/krusta/api"
+            ]
+        );
+        for bad in [
+            "studio --server",
+            "studio --server ftp://a.example.com",
+            "studio --base-path tools",
+            "studio --api-prefix /",
+            "studio --asset-url cdn.example.com",
+            "studio --base-path /a --base-path /b",
+            "studio x",
+            "studio --release",
+        ] {
+            let err = parse_str(bad).unwrap_err();
+            assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput, "{bad}");
+        }
+        assert_eq!(parse_str("studio --help").unwrap(), Command::Help);
     }
 
     #[test]

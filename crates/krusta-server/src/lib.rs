@@ -75,7 +75,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Origins allowed to call the API from a browser on another origin.
 ///
 /// The default allows none: browsers can only call the API from the same origin (for
-/// example the Studio served by the same server).
+/// example the Studio served by the same server). A Studio served elsewhere
+/// (`krusta studio --server <this server>`, or `krusta_studio::Studio` with a server URL)
+/// needs its origin here, for example `http://127.0.0.1:4200`.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct CorsConfig {
