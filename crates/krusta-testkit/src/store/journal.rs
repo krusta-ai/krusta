@@ -31,6 +31,7 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     journal_writes_stay_in_their_tenant(make()).await;
     steps_read_back_and_page_in_order(make()).await;
     seqs_past_the_end_are_missing(make()).await;
+    cursors_at_the_edges_list_what_follows_them(make()).await;
 }
 
 /// For a backend's own tests: panics unless `store` keeps run claims and a journal, so the
@@ -235,6 +236,53 @@ pub async fn seqs_past_the_end_are_missing(store: impl Store) {
         "finish_step (seq u64::MAX)",
     );
     assert_untouched(&store, &run, "a seq past the end").await;
+}
+
+/// `list_steps` reads a page's cursor as the last `seq` listed: a negative one lists from
+/// the start (or from `after`), the cursor of `i64::MAX` and an `after` of `u64::MAX` list
+/// nothing, and a cursor that is not a number is `invalid_input`.
+pub async fn cursors_at_the_edges_list_what_follows_them(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    store
+        .begin_step(&local(), &step(&run.id, 1), &claim.fence())
+        .await
+        .expect("begin_step (seq 1)");
+    let listed = |after: Option<u64>, cursor: &str| {
+        let page = PageRequest {
+            cursor: Some(cursor.to_owned()),
+            ..PageRequest::default()
+        };
+        let (store, run) = (&store, &run.id);
+        async move {
+            store
+                .list_steps(&local(), run, after, &page)
+                .await
+                .map(|page| page.items.iter().map(|step| step.seq).collect::<Vec<_>>())
+        }
+    };
+    assert_eq!(listed(None, "-5").await.expect("negative cursor"), [0, 1]);
+    assert_eq!(
+        listed(Some(0), "-5").await.expect("negative cursor, after"),
+        [1]
+    );
+    assert_eq!(listed(None, "0").await.expect("cursor 0"), [1]);
+    assert_eq!(
+        listed(None, &i64::MAX.to_string())
+            .await
+            .expect("cursor i64::MAX"),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        listed(Some(u64::MAX), "-1").await.expect("after u64::MAX"),
+        Vec::<u64>::new()
+    );
+    assert_code(
+        listed(None, "not a cursor").await,
+        ErrorCode::InvalidInput,
+        "list_steps (bad cursor)",
+    );
 }
 
 /// Adds tool calls 1 to 4 after the model call 0 of `journaled_run`, finishes step 2

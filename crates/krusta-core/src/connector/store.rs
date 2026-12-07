@@ -145,6 +145,37 @@ pub fn decode_stored<T: TryFrom<String, Error = Error>>(
     })
 }
 
+/// An integer read back from storage as `T` (a `seq`, an attempt, a version): `backend`
+/// when it does not fit, since only a corrupt row holds such a value. `what` names it in
+/// the message.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::connector::stored_number;
+///
+/// assert_eq!(stored_number::<u32>(3, "step attempt")?, 3);
+/// let err = stored_number::<u64>(-1, "step seq").unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::Backend);
+/// assert_eq!(err.message(), "stored step seq -1 is out of range");
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// `backend` when `value` does not fit `T`.
+pub fn stored_number<T: TryFrom<i64>>(value: i64, what: &str) -> Result<T>
+where
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    T::try_from(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("stored {what} {value} is out of range"),
+        )
+        .with_source(err)
+    })
+}
+
 /// Where a subthread hangs in its tree (RFC 0011): a subagent's conversation, a workflow
 /// step, a fork. A subthread has its root's tenant and project.
 ///
@@ -504,7 +535,8 @@ pub trait ThreadStore: Send + Sync {
 ///     `attempt` becomes `expected_attempt + 1` and its `started_at` the store's clock (the
 ///     database's where it has one); nothing else changes. `not_found` for a missing record;
 ///     `conflict` when it is not `started` or its attempt is not `expected_attempt`, so
-///     only one of two workers retrying the same attempt succeeds.
+///     only one of two workers retrying the same attempt succeeds, and when
+///     `expected_attempt` is `u32::MAX`, which has no next attempt.
 ///   - `finish_step` writes the `state`, `finished_at` and `usage` of `record`, whose state
 ///     is no longer `started`, into the `started` record of the same `seq`, keeping its
 ///     stored `kind`, `attempt` and `started_at`, and replaces the run with `run` (usage,

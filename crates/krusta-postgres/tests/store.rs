@@ -404,6 +404,93 @@ async fn corrupt_stored_steps_are_backend_errors() {
     db.drop().await;
 }
 
+/// A record at the last attempt (`u32::MAX`) is not retried: `conflict` saying it has no
+/// attempts left, like every backend, and the record stays as it was. A missing record at
+/// that attempt is `not_found`. A `seq` that is not the next one names the expected one.
+#[tokio::test]
+async fn journal_errors_match_the_other_backends() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    use krusta_core::journal::{StepKind, StepRecord};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let local = TenantId::local();
+    let run = Run::for_agent(AgentId::try_from("a").unwrap());
+    store.put_run(&run).await.unwrap();
+    let ClaimOutcome::Claimed(claim) = store
+        .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap()
+    else {
+        panic!("the first claim was not taken");
+    };
+    let fence = claim.fence();
+    let record = |seq| {
+        StepRecord::started(
+            local.clone(),
+            run.id.clone(),
+            seq,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp::now(),
+        )
+    };
+    store.begin_step(&local, &record(0), &fence).await.unwrap();
+    let err = store
+        .begin_step(&local, &record(3), &fence)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    assert_eq!(
+        err.message(),
+        format!("step seq 3 for run `{}`, expected 1", run.id)
+    );
+    let client = db.pool.get().await.unwrap();
+    client
+        .batch_execute("UPDATE krusta_steps SET attempt = 4294967295")
+        .await
+        .unwrap();
+    drop(client);
+    let before = store.get_step(&local, &run.id, 0).await.unwrap();
+    let err = store
+        .retry_step(&local, &run.id, 0, u32::MAX, &fence)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    assert_eq!(
+        err.message(),
+        format!("step 0 of run `{}` has no attempts left", run.id)
+    );
+    assert_eq!(store.get_step(&local, &run.id, 0).await.unwrap(), before);
+    let err = store
+        .retry_step(&local, &run.id, 1, u32::MAX, &fence)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound, "{err}");
+    // A finished record at that attempt is no longer started, like on every backend.
+    let mut finished = store.get_step(&local, &run.id, 0).await.unwrap().unwrap();
+    finished.state = krusta_core::journal::StepState::Cancelled;
+    finished.finished_at = Some(Timestamp::now());
+    store
+        .finish_step(&local, &finished, &run, &fence)
+        .await
+        .unwrap();
+    let err = store
+        .retry_step(&local, &run.id, 0, u32::MAX, &fence)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.message(),
+        format!(
+            "step 0 of run `{}` is no longer started at attempt 4294967295",
+            run.id
+        )
+    );
+    db.drop().await;
+}
+
 /// A worker whose claim expired begins a step while another worker takes the run over:
 /// the two lock the run row and the claim row in the same order, so neither deadlocks
 /// (which Postgres would report as an error). The step is written before the takeover

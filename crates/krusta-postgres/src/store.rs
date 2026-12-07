@@ -8,7 +8,7 @@ use krusta_core::claim::{
 };
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
-    ensure_same_tenant, resource_owner_key,
+    ensure_same_tenant, resource_owner_key, stored_number,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::journal::{StepRecord, check_begin_step, check_finish_step};
@@ -876,20 +876,6 @@ fn checkpoint_numbers(checkpoint: &Checkpoint) -> Result<(i64, Option<i64>, i64)
             .transpose()?,
         i64::from(checkpoint.state_version),
     ))
-}
-
-/// A number column read back from storage, which must fit `T`; `backend` otherwise.
-fn stored_number<T: TryFrom<i64>>(value: i64, what: &str) -> Result<T>
-where
-    T::Error: std::error::Error + Send + Sync + 'static,
-{
-    T::try_from(value).map_err(|err| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("stored {what} {value} is out of range"),
-        )
-        .with_source(err)
-    })
 }
 
 /// The `conflict` of a checkpoint insert that changed no row.

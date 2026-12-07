@@ -13,7 +13,10 @@ use krusta_core::connector::{
     resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
-use krusta_core::journal::{StepRecord, check_begin_step, check_finish_step};
+use krusta_core::journal::{
+    StepRecord, check_begin_step, check_finish_step, no_attempts_left, step_not_found,
+    step_not_started, unexpected_step_seq,
+};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::PrincipalKey;
@@ -281,13 +284,9 @@ fn step_written(answer: &str, fence: &Fence, run: &RunId, seq: u64, attempt: u32
     match answer {
         "ok" => Ok(()),
         "stale" => Err(stale(fence)),
-        "missing" => Err(Error::not_found("step", format!("{run}/{seq}"))),
-        "conflict" => Err(Error::conflict(format!(
-            "step {seq} of run `{run}` is no longer started at attempt {attempt}"
-        ))),
-        "exhausted" => Err(Error::conflict(format!(
-            "step {seq} of run `{run}` has no attempts left"
-        ))),
+        "missing" => Err(step_not_found(run, seq)),
+        "conflict" => Err(step_not_started(run, seq, attempt)),
+        "exhausted" => Err(no_attempts_left(run, seq)),
         other => Err(Error::new(
             ErrorCode::Backend,
             format!("an unexpected answer `{other}` from a Redis journal script"),
@@ -790,10 +789,14 @@ impl RunStore for RedisStore {
         match answer.as_str() {
             "ok" => Ok(()),
             "stale" => Err(stale(fence)),
-            expected => Err(Error::conflict(format!(
-                "step seq {} for run `{}`, expected {expected}",
-                record.seq, record.run_id
-            ))),
+            expected => match expected.parse() {
+                Ok(expected) => Err(unexpected_step_seq(&record.run_id, record.seq, expected)),
+                Err(err) => Err(Error::new(
+                    ErrorCode::Backend,
+                    format!("an unexpected answer `{expected}` from the Redis begin_step script"),
+                )
+                .with_source(err)),
+            },
         }
     }
 
