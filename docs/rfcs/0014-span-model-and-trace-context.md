@@ -271,7 +271,8 @@ pub enum SpanOutcome {
     Limit,
     /// A guardrail, processor or policy refused it.
     Blocked,
-    /// An outcome added by a newer version. Never written by this version.
+    /// An outcome added by a newer version. Never written by Krusta's own code;
+    /// `ActiveSpan::end(Unknown)` records outcome `error`.
     #[serde(other)]
     Unknown,
 }
@@ -503,7 +504,7 @@ impl ActiveSpan {
     /// Ends the span. Status follows the outcome, with fixed messages: `success`,
     /// `suspend` and `limit` give `ok`; `error` gives `error` `failed`, `abort`
     /// `cancelled`, `blocked` `blocked`, `interrupted` `interrupted`. Use
-    /// `end_with_error` to report an error code.
+    /// `end_with_error` to report an error code. `Unknown` is recorded as `error`.
     pub fn end(self, outcome: SpanOutcome);
     pub fn end_with_error(self, error: &crate::Error);
 }
@@ -725,10 +726,12 @@ Dropping:
   runs, and its rustdoc says so. The same rule holds for `ProcessedExporter` batches
   with several runs and traces.
 - A run root dropped at start (`SpanStart::is_run_root`, same rule as `SpanRecord`'s)
-  suppresses every later start event of that run.
-- A span dropped at start stays dropped at end: the tracer keeps the ids dropped by
-  `on_start` and drops those spans without calling `on_end`. Children that start after
-  it are re-parented at start already, so start events and the final batch agree. A span
+  drops the whole run: every later start event of that run is suppressed, and the
+  tracer drops the run's entire end-of-run batch. Its children are never re-parented.
+- Any other span dropped at start stays dropped at end: the tracer keeps the ids dropped
+  by `on_start` and drops those spans without calling `on_end`. Children that start after
+  it are re-parented at start already (to a `local` parent), so start events and the
+  final batch agree. A span
   kept at start may still be dropped at end; RFC 0015 then sends no `SpanEnded` for it.
 
 Reserved values: the attributes `krusta.tenant.id`, `krusta.run.id`, `krusta.run.top_id`
@@ -1186,17 +1189,22 @@ Pull requests, one concern each:
 2. RFC 0004, RFC 0006 and RFC 0013 amendments.
 3. `krusta-core` types: `SpanRecord` constructor and new fields, `SpanStart`, kinds,
    outcome, stop reason, tags, `ContextKeyPath`, `TraceParent`, `SpanContext`, id
-   generation; `cargo xtask schema` (types first, rule 2).
+   generation, `TraceSummary` `#[non_exhaustive]` with `top_run_ids` and the wider
+   `run_ids_complete`; `cargo xtask schema` (types first, rule 2).
 4. OTLP mapping, with tests that tags and metadata survive the local exporter
    (`MemoryTraces`) and OTLP encoding (#434).
 5. Agent: outcome and stop reason on every path, model step and memory spans (#436).
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
 7. `ActiveSpan`, `SpanSink`, `ToolContext::start_span` (#434).
 8. `SpanProcessor`, built-ins, `ProcessedExporter`, content capture and hide flags (#435).
-9. Trace parents in run options and `RequestContext`, Krusta parents, the server header
+9. Trace visibility by top-level run: the agent stamps `krusta.run.id` and
+   `krusta.run.top_id` on every span, and `krusta-server` (`access.rs`, `MemoryTraces`)
+   and the trace stores check ownership with `krusta.run.top_id`. It lands before Krusta
+   parents, so no trace with a nested run is ever hidden from its owner.
+10. Trace parents in run options and `RequestContext`, Krusta parents, the server header
    behind `accept_trace_context`, MCP `_meta` (#437).
-10. `tracing` bridge (after the dependency approval) (#437).
-11. `tracing` spans on public async operations (after the dependency approval), then the
+11. `tracing` bridge (after the dependency approval) (#437).
+12. `tracing` spans on public async operations (after the dependency approval), then the
     lint (#492).
 
 ## Alternatives considered
