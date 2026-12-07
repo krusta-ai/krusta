@@ -2,8 +2,9 @@
 //! `put_fenced_checkpoint` and `transition_fenced_run`.
 //!
 //! Each check passes without checking more when the store answers `unsupported`: claims
-//! are optional. Checks that wait for a claim to expire use a 100 ms TTL and wait 350 ms,
-//! through the `wait` the caller gives, so the suite does not depend on an async runtime.
+//! are optional. Checks that wait for a claim to expire mostly use a 100 ms TTL and wait
+//! 350 ms (a check that orders two expiries uses longer ones), through the `wait` the caller
+//! gives, so the suite does not depend on an async runtime.
 
 use std::future::Future;
 use std::time::Duration;
