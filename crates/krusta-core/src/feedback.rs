@@ -38,6 +38,9 @@ use crate::trace::{SpanId, TraceId};
 pub const MAX_TEXT_CHARS: usize = 4096;
 /// Most feedback entries in one `POST /v1/feedback`.
 pub const MAX_FEEDBACK_BATCH: usize = 100;
+/// Most records in one [`ScoreStore::put_scores`](crate::connector::ScoreStore::put_scores),
+/// experiments in one `delete_item_scores`, and records one `prune_scores` deletes.
+pub const MAX_SCORE_BATCH: usize = 1000;
 
 /// A stored score: one [`Score`] of RFC 0016, what it is about and who gave it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -337,6 +340,113 @@ pub fn score_id(
     }
     let digest = hasher.finalize();
     ScoreId::try_from(format!("sc_{}", crate::journal::hex(&digest[..16])))
+}
+
+/// Keyset cursor of [`ScoreStore::list_scores`](crate::connector::ScoreStore::list_scores):
+/// the `created_at` and id of the last record of a page. Records are listed newest first,
+/// then by id. Encoded as `<created_at millis>:<score id>`.
+///
+/// ```
+/// use krusta_core::feedback::ScoreCursor;
+/// use krusta_core::id::ScoreId;
+/// use krusta_core::time::Timestamp;
+///
+/// let cursor = ScoreCursor { created_at: Timestamp(42), id: ScoreId::try_from("sc_1")? };
+/// assert_eq!(cursor.to_string(), "42:sc_1");
+/// assert_eq!(ScoreCursor::try_from("42:sc_1")?, cursor);
+/// assert!(ScoreCursor::try_from("sc_1").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreCursor {
+    /// `created_at` of the last record of the previous page.
+    pub created_at: Timestamp,
+    /// Id of the last record of the previous page.
+    pub id: ScoreId,
+}
+
+impl ScoreCursor {
+    /// The cursor that continues after `record`.
+    pub fn after(record: &ScoreRecord) -> Self {
+        Self {
+            created_at: record.created_at,
+            id: record.id.clone(),
+        }
+    }
+
+    /// Whether a record with this `created_at` and id comes after the cursor in listing
+    /// order (newest first, then by id).
+    #[must_use]
+    pub fn is_before(&self, created_at: Timestamp, id: &ScoreId) -> bool {
+        created_at < self.created_at || (created_at == self.created_at && *id > self.id)
+    }
+}
+
+impl TryFrom<&str> for ScoreCursor {
+    type Error = Error;
+
+    /// Parses `<created_at millis>:<score id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid score cursor");
+        let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            created_at: Timestamp(millis.parse().map_err(|_| invalid())?),
+            id: ScoreId::try_from(id).map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl std::fmt::Display for ScoreCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.created_at.as_millis(), self.id)
+    }
+}
+
+/// The checks of [`ScoreStore::put_scores`](crate::connector::ScoreStore::put_scores) that
+/// need no store, so every backend applies the same ones (rule 34): at most
+/// [`MAX_SCORE_BATCH`] records, every record valid ([`ScoreRecord::validate`]) and no id
+/// twice (`invalid_input`), every record of `tenant` (`internal`: a caller's bug).
+pub fn check_score_batch(tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()> {
+    if scores.len() > MAX_SCORE_BATCH {
+        return Err(Error::invalid_input(format!(
+            "at most {MAX_SCORE_BATCH} scores in one write, got {}",
+            scores.len()
+        )));
+    }
+    let mut ids = std::collections::HashSet::with_capacity(scores.len());
+    for score in scores {
+        crate::connector::ensure_same_tenant(tenant, &score.tenant_id)?;
+        score.validate()?;
+        if !ids.insert(&score.id) {
+            return Err(Error::invalid_input(format!(
+                "score `{}` is twice in one write",
+                score.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `invalid_input` unless `limit` is 1 to [`MAX_SCORE_BATCH`], for `prune_scores`.
+pub fn check_prune_limit(limit: u32) -> Result<()> {
+    if limit == 0 || usize::try_from(limit).map_or(true, |limit| limit > MAX_SCORE_BATCH) {
+        return Err(Error::invalid_input(format!(
+            "a prune deletes 1 to {MAX_SCORE_BATCH} scores, got {limit}"
+        )));
+    }
+    Ok(())
+}
+
+/// `invalid_input` for more than [`MAX_SCORE_BATCH`] experiments, for
+/// `delete_item_scores`.
+pub fn check_experiment_batch(experiments: &[ExperimentId]) -> Result<()> {
+    if experiments.len() > MAX_SCORE_BATCH {
+        return Err(Error::invalid_input(format!(
+            "at most {MAX_SCORE_BATCH} experiments, got {}",
+            experiments.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Which scores to list. Every field set must match.

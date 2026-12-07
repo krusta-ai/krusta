@@ -20,22 +20,25 @@ use super::{
 use crate::api::{TraceDetail, TraceSummary};
 use crate::audit::AuditEvent;
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
-use crate::connector::DatasetStore;
+use crate::connector::{DatasetStore, ScoreStore};
 use crate::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
     NewDataset, NewItem, PurgedSources, VersionInfo,
 };
 use crate::error::Result;
+use crate::feedback::{ScoreFilter, ScoreRecord};
 use crate::id::{
     DatasetId, DatasetItemId, DatasetName, JobId, LeaseName, ResourceId, RunId, SandboxId,
     TenantId, ThreadId, WorkerId,
 };
+use crate::id::{ExperimentId, ScoreId};
 use crate::journal::StepRecord;
 use crate::message::{BlobKey, Message};
 use crate::observe::{AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, TraceFilter};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
+use crate::time::Timestamp;
 use crate::trace::{SpanRecord, TraceId, UnixNanos};
 
 macro_rules! forward {
@@ -515,6 +518,48 @@ macro_rules! forward {
                 id: &DatasetItemId,
             ) -> Result<PurgedSources> {
                 (**self).purge_item(tenant, dataset, id).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: ScoreStore + ?Sized> ScoreStore for $wrapper<T> {
+            async fn put_scores(&self, tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()> {
+                (**self).put_scores(tenant, scores).await
+            }
+            async fn get_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<Option<ScoreRecord>> {
+                (**self).get_score(tenant, id).await
+            }
+            async fn list_scores(
+                &self,
+                tenant: &TenantId,
+                filter: &ScoreFilter,
+                page: &PageRequest,
+            ) -> Result<Page<ScoreRecord>> {
+                (**self).list_scores(tenant, filter, page).await
+            }
+            async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {
+                (**self).replace_score(score).await
+            }
+            async fn delete_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<()> {
+                (**self).delete_score(tenant, id).await
+            }
+            async fn delete_experiment_scores(
+                &self,
+                tenant: &TenantId,
+                experiment: &ExperimentId,
+            ) -> Result<()> {
+                (**self).delete_experiment_scores(tenant, experiment).await
+            }
+            async fn delete_item_scores(
+                &self,
+                tenant: &TenantId,
+                experiments: &[ExperimentId],
+                item: &DatasetItemId,
+            ) -> Result<()> {
+                (**self).delete_item_scores(tenant, experiments, item).await
+            }
+            async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
+                (**self).prune_scores(before, limit).await
             }
         }
 

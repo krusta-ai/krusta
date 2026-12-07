@@ -984,8 +984,8 @@ their earlier feedback instead of adding a second record (feedback sent by run i
 traced run resolves to the `Trace` target with the run's root span, so it hashes the
 same as feedback sent with that trace and span id), and a reviewer who submits
 again replaces each field. Sources never replace each other's records. `put_scores`
-inserts or replaces by id within the tenant, keeping the stored `created_at` and setting
-`updated_at`. A test in the suite checks fixed ids for fixed parts.
+inserts or replaces by id within the tenant, keeping the stored `created_at` and taking
+`updated_at` (like every other field) from the new record. A test in the suite checks fixed ids for fixed parts.
 
 Feedback is a `ScoreRecord` with source `Feedback` and `score.kind = human`. The feedback
 name (`thumbs`, `stars`, `correct`) is the `ScorerName`, and the value is normalized to
@@ -1503,13 +1503,16 @@ pub struct PurgedSources { pub trace_ids: Vec<TraceId>, pub truncated: bool }
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
     /// Inserts or replaces (by id) up to 1000 records, atomically. A record whose
-    /// `tenant_id` is not `tenant` is `internal`, nothing written.
+    /// `tenant_id` is not `tenant` is `internal`; an invalid record (`ScoreRecord::validate`:
+    /// an id that is not its `score_id`, text over the caps) or an id twice is
+    /// `invalid_input`; nothing is written on any error.
     async fn put_scores(&self, tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()>;
     async fn get_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<Option<ScoreRecord>>;
     /// Newest first.
     async fn list_scores(&self, tenant: &TenantId, filter: &ScoreFilter, page: &PageRequest)
         -> Result<Page<ScoreRecord>>;
-    /// Replaces the record with the same id (`not_found` when absent).
+    /// Replaces the record with the same id, keeping its `created_at` (`not_found` when
+    /// absent).
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()>;
     /// Idempotent.
     async fn delete_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<()>;
