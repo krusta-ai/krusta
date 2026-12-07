@@ -17,10 +17,13 @@
 //!   keyword coverage, tone consistency).
 //! - [`eval`]: evals that run an agent on cases, score every run and give a verdict, in
 //!   `cargo test`.
+//! - [`experiment`]: experiments (RFC 0017) that run a target on every item of a dataset
+//!   version and score each output.
 
 pub mod checks;
 mod distance;
 pub mod eval;
+pub mod experiment;
 pub mod judge;
 pub mod judges;
 pub mod pipeline;
