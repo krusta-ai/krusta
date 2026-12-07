@@ -4,11 +4,12 @@
 //! This module holds the contracts of the experiment runner: what an experiment runs
 //! ([`EvalTarget`]), what it gets and returns ([`TargetContext`], [`TargetOutput`]), the
 //! hooks around it ([`ExperimentHooks`]), who watches it ([`ExperimentObserver`]) and what
-//! it reports ([`ExperimentReport`]). [`FnTarget`] makes a closure a target, for
-//! `cargo test`.
+//! it reports ([`ExperimentReport`]). [`ExperimentRunner`] runs it. [`AgentTarget`] runs an
+//! agent, [`ScorerTarget`] calibrates a scorer and [`FnTarget`] makes a closure a target,
+//! for `cargo test`.
 //!
-//! These are different from the [`eval`](crate::eval) module's `EvalTarget` and
-//! `FnTarget`, which run the hand-written cases of an eval turn by turn: an experiment
+//! These are different from the [`eval`](crate::eval) module's `EvalTarget`, `FnTarget`
+//! and `AgentTarget`, which run the hand-written cases of an eval turn by turn: an experiment
 //! target runs one dataset item and returns its output as JSON, and the experiment's
 //! results are stored. The names are the same on purpose (RFC 0017), one per module: name
 //! the module when you use both, as in `experiment::EvalTarget`.
@@ -17,6 +18,8 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+#[cfg(doc)]
+use krusta_core::Error;
 use krusta_core::cancel::CancellationToken;
 use krusta_core::dataset::{DatasetItem, MockSet};
 use krusta_core::experiment::{Experiment, ExperimentEvent, ExperimentTarget, ItemResult};
@@ -29,14 +32,16 @@ use krusta_core::{Result, async_trait};
 use serde_json::Value;
 
 mod runner;
+mod targets;
 
 pub use runner::{ExperimentRunner, ExperimentRunnerBuilder, MAX_RUN_ITEMS};
+pub use targets::{AgentTarget, ScorerTarget};
 
 /// What an experiment runs on each item.
 ///
 /// Implemented by wrappers rather than a blanket impl for closures, which would conflict
-/// with the impls for `Arc<_>`: [`FnTarget`] for a closure; an agent and a scorer target
-/// follow with the runner.
+/// with the impls for `Arc<_>`: [`AgentTarget`] for an agent, [`ScorerTarget`] for a
+/// scorer under calibration and [`FnTarget`] for a closure.
 #[async_trait]
 pub trait EvalTarget: Send + Sync {
     /// What the experiment record says it ran.
@@ -55,8 +60,9 @@ pub trait EvalTarget: Send + Sync {
     }
 
     /// Runs the target on `item`. An error fails the attempt. The runner retries an
-    /// attempt whose error is retryable (`ErrorCode::is_retryable`) up to the
-    /// experiment's `max_retries`, each time with a fresh [`MockSet`]; it never retries a
+    /// attempt whose error is retryable ([`Error::is_retryable`], which honours
+    /// [`Error::never_retry`]) up to the experiment's `max_retries`, each time with a
+    /// fresh [`MockSet`]; it never retries a
     /// mock failure, an attempt that ran past `item_timeout_ms`, a cancellation, or an
     /// attempt that made a live tool call (its side effects would repeat).
     ///

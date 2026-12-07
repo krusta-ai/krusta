@@ -197,15 +197,36 @@ impl MockSet {
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
     pub fn refuse_wait(&self, tool: &ToolName) -> ItemFailure {
+        self.refuse(format!(
+            "`{tool}` needs approval, and an experiment run never waits"
+        ))
+    }
+
+    /// Records that the run suspended for `reason` with no tool call known to wait for:
+    /// like [`refuse_wait`](Self::refuse_wait), for a runner whose suspension names no
+    /// tool.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{MockSet, UnmockedToolPolicy};
+    /// use krusta_core::experiment::ItemFailureKind;
+    ///
+    /// let mocks = MockSet::new(Vec::new(), UnmockedToolPolicy::Deny);
+    /// let failure = mocks.refuse_suspension("rate limited");
+    /// assert_eq!(failure.kind, ItemFailureKind::WaitInExperiment);
+    /// assert!(failure.message.contains("rate limited"));
+    /// ```
+    pub fn refuse_suspension(&self, reason: &str) -> ItemFailure {
+        self.refuse(format!(
+            "the run suspended ({reason}), and an experiment run never waits"
+        ))
+    }
+
+    /// Fails the set with `wait_in_experiment` unless it already failed; its first failure.
+    fn refuse(&self, message: String) -> ItemFailure {
         let mut state = self.lock();
         state
             .failure
-            .get_or_insert_with(|| {
-                ItemFailure::new(
-                    ItemFailureKind::WaitInExperiment,
-                    format!("`{tool}` needs approval, and an experiment run never waits"),
-                )
-            })
+            .get_or_insert_with(|| ItemFailure::new(ItemFailureKind::WaitInExperiment, message))
             .clone()
     }
 
