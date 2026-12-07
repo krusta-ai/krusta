@@ -675,14 +675,13 @@ mod tests {
             query: &VectorQuery,
         ) -> Result<Vec<VectorMatch>> {
             let mut matches = self.inner.query(tenant, index, query).await?;
-            let stale = self
-                .stale
-                .fetch_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |left| left.checked_sub(1),
-                )
-                .is_ok();
+            // The checks query one at a time, so a load and a store are enough here.
+            let left = self.stale.load(std::sync::atomic::Ordering::SeqCst);
+            let stale = left > 0;
+            if stale {
+                self.stale
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+            }
             if stale {
                 matches.clear();
             }
