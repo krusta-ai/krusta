@@ -3,7 +3,7 @@
 //! tenant.
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -696,6 +696,9 @@ struct Faulty {
     failed_deletes: AtomicUsize,
     failed_score_deletes: AtomicUsize,
     claim_error: Mutex<Option<ErrorCode>>,
+    /// Completes a running experiment just before a claim, as if it finished between the
+    /// route's read and its claim.
+    finish_on_claim: AtomicBool,
 }
 
 fn injected() -> Error {
@@ -754,6 +757,17 @@ impl ExperimentStore for Faulty {
         let code = *self.claim_error.lock().unwrap();
         if let Some(code) = code {
             return Err(Error::new(code, "injected claim error"));
+        }
+        if self.finish_on_claim.load(Ordering::SeqCst) {
+            self.experiments
+                .transition_experiment(
+                    tenant,
+                    id,
+                    ExperimentStatus::Running,
+                    ExperimentStatus::Completed,
+                    None,
+                )
+                .await?;
         }
         self.experiments
             .claim_experiment(tenant, id, owner, ttl)
@@ -1041,4 +1055,22 @@ async fn a_delete_does_not_claim_a_terminal_experiment() {
     let uri = format!("/v1/experiments/{}", experiment.id);
     let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn an_experiment_that_finishes_before_the_claim_is_deleted() {
+    let (router, stores) = faulty();
+    let experiment = seed(
+        &stores.experiments,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    stores.finish_on_claim.store(true, Ordering::SeqCst);
+    let uri = format!("/v1/experiments/{}", experiment.id);
+    let (status, body) = call(&router, OWNER, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

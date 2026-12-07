@@ -211,9 +211,10 @@ async fn take_lease(
 /// bytes of the SHA-256 of both ids, in hex.
 fn deleting_worker(tenant: &TenantId, experiment_id: &ExperimentId) -> ApiResult<WorkerId> {
     let mut hasher = Sha256::new();
-    // The length prefix keeps `("a", "bc")` and `("ab", "c")` apart.
-    hasher.update(tenant.as_str().len().to_le_bytes());
+    // A `/` (which no id contains) keeps `("a", "bc")` and `("ab", "c")` apart, the same
+    // on every architecture.
     hasher.update(tenant.as_str());
+    hasher.update(b"/");
     hasher.update(experiment_id.as_str());
     let digest: [u8; 32] = hasher.finalize().into();
     let mut first = [0; 16];

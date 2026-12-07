@@ -699,7 +699,8 @@ paths:
       description: >
         Deletes the experiment, the results of its items and their score records. An
         experiment that is still pending or running is 409 conflict while a live server
-        runs it (cancel it first); one whose server stopped is deleted.
+        runs it (cancel it first); one whose server stopped is deleted. Retrying a delete
+        that failed finishes it, score records included.
       responses:
         "204": { description: "Deleted (also when it did not exist)." }
         "401": { $ref: "#/components/responses/Unauthorized" }
