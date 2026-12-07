@@ -12,7 +12,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::id::{AgentId, RunId, ServiceAccountId, TenantId, UserId};
+use crate::id::{
+    AgentId, ID_PATTERN, MAX_ID_LEN, MAX_USER_ID_LEN, RunId, ServiceAccountId, TenantId,
+    USER_ID_PATTERN, UserId,
+};
 use crate::scope::Scope;
 
 /// The deepest `on_behalf_of` chain a [`Principal`] may have: an agent acting for an agent
@@ -197,9 +200,92 @@ impl TryFrom<PrincipalRepr> for Principal {
 }
 
 /// The subject of a principal as one string, `user:<id>` or `service_account:<id>`, for
-/// storage keys and indexes. Built only by [`Principal::key`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// storage keys, indexes and the records that name an author (RFC 0017). Built by
+/// [`Principal::key`], or read with `TryFrom<String>`, which checks the id.
+///
+/// ```
+/// use krusta_core::id::UserId;
+/// use krusta_core::principal::{Principal, PrincipalKey};
+///
+/// let ana = Principal::User { user_id: UserId::try_from("ana")? };
+/// let key: PrincipalKey = "user:ana".parse()?;
+/// assert_eq!(ana.key(), Some(key));
+/// assert!(PrincipalKey::try_from("agent:x").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PrincipalKey(String);
+
+const USER_PREFIX: &str = "user:";
+const SERVICE_ACCOUNT_PREFIX: &str = "service_account:";
+
+/// `pattern` (an anchored id pattern) with `prefix` after its `^`, so the key's schema
+/// follows the id's.
+fn with_prefix(prefix: &str, pattern: &str) -> String {
+    format!("^{prefix}{}", pattern.trim_start_matches('^'))
+}
+
+impl TryFrom<&str> for PrincipalKey {
+    type Error = Error;
+
+    /// See `TryFrom<String>`.
+    fn try_from(key: &str) -> Result<Self> {
+        Self::try_from(key.to_owned())
+    }
+}
+
+impl std::str::FromStr for PrincipalKey {
+    type Err = Error;
+
+    fn from_str(key: &str) -> Result<Self> {
+        Self::try_from(key)
+    }
+}
+
+impl TryFrom<String> for PrincipalKey {
+    type Error = Error;
+
+    /// `invalid_input` unless the key is `user:<id>` with a valid [`UserId`] or
+    /// `service_account:<id>` with a valid [`ServiceAccountId`].
+    fn try_from(key: String) -> Result<Self> {
+        let valid = match key.split_once(':') {
+            Some(("user", id)) => UserId::try_from(id).is_ok(),
+            Some(("service_account", id)) => ServiceAccountId::try_from(id).is_ok(),
+            _ => false,
+        };
+        if valid {
+            Ok(Self(key))
+        } else {
+            Err(Error::invalid_input(
+                "a principal key is `user:<id>` or `service_account:<id>`",
+            ))
+        }
+    }
+}
+
+impl JsonSchema for PrincipalKey {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PrincipalKey".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
+            "type": "string",
+            "anyOf": [
+                {
+                    "maxLength": USER_PREFIX.len() + MAX_USER_ID_LEN,
+                    "pattern": with_prefix(USER_PREFIX, USER_ID_PATTERN),
+                },
+                {
+                    "maxLength": SERVICE_ACCOUNT_PREFIX.len() + MAX_ID_LEN,
+                    "pattern": with_prefix(SERVICE_ACCOUNT_PREFIX, ID_PATTERN),
+                },
+            ],
+        })
+    }
+}
 
 impl PrincipalKey {
     /// The key as a string slice.
@@ -403,6 +489,42 @@ mod tests {
         Principal::User {
             user_id: UserId::try_from("ana").unwrap(),
         }
+    }
+
+    /// The wire form is the key string, read back through the same check.
+    #[test]
+    fn principal_keys_go_on_the_wire_checked() {
+        let key: PrincipalKey = "service_account:svc:x".parse().unwrap();
+        let wire = serde_json::to_value(&key).unwrap();
+        assert_eq!(wire, json!("service_account:svc:x"));
+        assert_eq!(serde_json::from_value::<PrincipalKey>(wire).unwrap(), key);
+        for bad in [
+            "agent:x",
+            "user:",
+            "service_account:a b",
+            "user:a\u{1}",
+            "ana",
+        ] {
+            assert!(
+                serde_json::from_value::<PrincipalKey>(json!(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let longest = format!("user:{}", "a".repeat(MAX_USER_ID_LEN));
+        assert!(PrincipalKey::try_from(longest).is_ok());
+        let too_long = format!("service_account:{}", "a".repeat(MAX_ID_LEN + 1));
+        assert!(PrincipalKey::try_from(too_long).is_err());
+        let schema = serde_json::to_value(schemars::schema_for!(PrincipalKey)).unwrap();
+        assert_eq!(
+            schema["anyOf"][0]["pattern"],
+            json!(format!("^user:{}", &USER_ID_PATTERN[1..]))
+        );
+        assert_eq!(schema["anyOf"][0]["maxLength"], json!(5 + MAX_USER_ID_LEN));
+        assert_eq!(
+            schema["anyOf"][1]["pattern"],
+            json!(format!("^service_account:{}", &ID_PATTERN[1..]))
+        );
+        assert_eq!(schema["anyOf"][1]["maxLength"], json!(16 + MAX_ID_LEN));
     }
 
     fn chain(depth: usize) -> Principal {

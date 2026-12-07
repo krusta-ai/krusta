@@ -972,8 +972,9 @@ depends on `sha2`):
 ///   online:     ["online", scorer, ..target parts]
 ///   feedback:   ["feedback", name, author, ..target parts]
 ///   annotation: ["annotation", field name, queue_id, reviewer, ..target parts]
+/// `invalid_input` for an `Unknown` source or target, which is never written.
 pub fn score_id(source: &ScoreSource, scorer: &ScorerName, author: Option<&PrincipalKey>,
-    target: &ScoreTarget) -> ScoreId;
+    target: &ScoreTarget) -> Result<ScoreId>;
 ```
 
 Only the stable identity is hashed, never the attempt's `run_id` or a field a second
@@ -1026,7 +1027,9 @@ pub enum FeedbackValue {
 ```
 
 The server sets `author` to the caller's principal key and `source` to `Feedback`; neither
-is a field of the request. A request holds 1 to 100 feedback entries. The target is
+is a field of the request. A request holds 1 to 100 feedback entries. A comment, a
+label or a text is at most 4096 characters, a label is not empty, and `Text` goes without
+`comment` (its text is the comment). The target is
 resolved and checked before anything is written:
 
 - With `run_id`: the run must exist in the caller's tenant and the caller may read it
