@@ -194,7 +194,9 @@ impl ObserveEvent {
 /// - Exporting an empty batch succeeds.
 /// - Only events whose signal `accepts` returns `true` for are passed in.
 /// - The events of one span may arrive over several batches; `SpanEnded` may arrive
-///   without `SpanStarted`.
+///   without `SpanStarted`, and `SpanUpdated` may arrive for a span whose start was
+///   never received (a `QueueFull` drop, a pipeline started late); exporters skip such
+///   updates or keep them until `SpanEnded`, never fail.
 /// - `ObserveEvent::Unknown` and variants the exporter does not handle are skipped, not
 ///   errors.
 /// - One `export` call makes one attempt, bounded by the exporter's own timeouts
@@ -856,11 +858,12 @@ and `metrics_max_age` (default: the same as traces). Studio gets a Logs page lin
 
 ```rust
 /// A metric name: 1 to 255 bytes, starting with an ASCII letter, then `[A-Za-z0-9_./-]`
-/// (the OpenTelemetry instrument name rule). The `krusta.` and `gen_ai.` prefixes are
-/// reserved for Krusta's own metrics (`krusta.metrics.overflow`, `krusta.metrics.dropped`,
-/// `krusta.ingest.dropped_attributes`), which the pipeline records through an internal
-/// constructor under the tenant whose event caused them. Built with `TryFrom<&str>` / `TryFrom<String>`;
-/// derives and schema like `ToolName`.
+/// (the OpenTelemetry instrument name rule). Built with `TryFrom<&str>` /
+/// `TryFrom<String>`; derives and schema like `ToolName`. Any valid name parses, so
+/// Krusta's own metrics (`krusta.metrics.overflow`, `krusta.metrics.dropped`,
+/// `krusta.ingest.dropped_attributes`, recorded by the pipeline under the tenant whose
+/// event caused them) round-trip through JSON and can be queried. The `krusta.` and
+/// `gen_ai.` prefixes are reserved only for recording: `MetricsContext` rejects them.
 pub struct MetricName(String);
 
 /// Identifies who aggregated a window: one pipeline (random when it starts) and one of
@@ -934,7 +937,8 @@ impl MetricsContext {
     pub fn histogram(&self, name: &MetricName, value: f64, labels: &[(&str, &str)])
         -> Result<()>;
     /// The general form behind the three above.
-    /// `MetricKind::Unknown` answers `invalid_input`. (#439 sketches
+    /// `MetricKind::Unknown`, or a name starting with `krusta.` or `gen_ai.` (reserved
+    /// for Krusta), answers `invalid_input`. (#439 sketches
     /// `emit(name, value, labels)`; the kind is added because a value alone does not say
     /// how to aggregate it.)
     pub fn emit(&self, kind: MetricKind, name: &MetricName, value: f64,
@@ -1095,12 +1099,11 @@ across writers:
 ///   it (a retried write).
 /// - `query_metrics` combines the windows of every writer: `sum` and `count` add, `min`
 ///   and `max` take the extreme, `avg` is total sum over total count, `last` adds the
-///   `last` of each writer whose latest window ends within the final `window` interval
-///   of the bucket (a writer that stopped earlier, such as a process before a restart
-///   or a finished CLI run, no longer counts), `approx_percentile` merges bucket counts
-///   of windows with the same bounds as the newest window (others are left out and the
-///   row's value is marked approximate in the docs), `approx_percentile` merges bucket counts (windows without
-///   buckets are left out). Rows follow `AggregateResult`'s order (RFC 0013).
+///   `last` of each writer whose latest window ends within the bucket's final 60
+///   seconds (the longest window; a writer that stopped earlier, such as a process
+///   before a restart or a finished CLI run, no longer counts), `approx_percentile`
+///   merges the bucket counts of windows whose bounds equal the newest window's
+///   (windows without buckets or with other bounds are left out). Rows follow `AggregateResult`'s order (RFC 0013).
 /// - An invalid `MetricQuery` (see its limits) answers `invalid_input` before reading.
 /// - `prune_metrics` deletes up to `limit` windows of any tenant that ended before
 ///   `before` and returns how many.
@@ -1311,7 +1314,8 @@ exit gate) sets `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
   its spans to another user's run (`krusta.run.id`, which RFC 0013 uses for ownership),
   fake a running span (`krusta.span.in_progress`) or pass as a Krusta span. Within its
   own tenant, a caller with `observe:write` may still overwrite a span with the same
-  ids; that scope is meant for collectors and admins, and the docs say so.
+  ids, or attach logs to any trace id of its tenant (OTLP logs keep their own trace id);
+  that scope is meant for collectors and admins, and the docs say so.
 - **Limits (rule 30), enforced while decoding, for protobuf and JSON alike.** Request
   body at most 4 MiB as received (configurable on `ServerBuilder`, `413` above; the OTLP
   specification suggests larger limits, and Collectors that batch more should lower
