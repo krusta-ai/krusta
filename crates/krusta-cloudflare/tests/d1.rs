@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use krusta_cloudflare::{CloudflareClient, D1Store};
 use krusta_core::ErrorCode;
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -33,9 +33,28 @@ const TOKEN: &str = "test-token";
 #[derive(Clone, Default)]
 struct FakeD1 {
     databases: Arc<Mutex<HashMap<String, rusqlite::Connection>>>,
+    /// Requests answered so far, over every database.
+    requests: Arc<Mutex<usize>>,
+    /// Changes to make to a database just before the request with the given number
+    /// (from 1) runs, as another process could between two requests of the store.
+    before_request: Arc<Mutex<Vec<(usize, BeforeRequest)>>>,
 }
 
+type BeforeRequest = Box<dyn FnOnce(&rusqlite::Connection) + Send>;
+
 impl FakeD1 {
+    /// Runs `change` on the database just before request number `request` (from 1).
+    fn before_request(
+        &self,
+        request: usize,
+        change: impl FnOnce(&rusqlite::Connection) + Send + 'static,
+    ) {
+        self.before_request
+            .lock()
+            .unwrap()
+            .push((request, Box::new(change)));
+    }
+
     fn create_database(&self, id: &str) {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
@@ -155,14 +174,45 @@ async fn query(
     let Some(conn) = databases.get(&database) else {
         return envelope_error(StatusCode::NOT_FOUND, 7404, "Database not found");
     };
+    let request = {
+        let mut requests = fake.requests.lock().unwrap();
+        *requests += 1;
+        *requests
+    };
+    let changes: Vec<_> = {
+        let mut hooks = fake.before_request.lock().unwrap();
+        let (now, later) = std::mem::take(&mut *hooks)
+            .into_iter()
+            .partition(|(at, _)| *at == request);
+        *hooks = later;
+        now
+    };
+    for (_, change) in changes {
+        change(conn);
+    }
+    // A batch runs as one SQL transaction here: if a statement fails, none is kept. This
+    // is an assumption about the REST `/query` endpoint, whose docs do not promise it
+    // (Cloudflare documents it for the Workers binding's `db.batch()`). The tenant
+    // migration depends on it, and only the live test `a_failed_batch_changes_nothing_live`
+    // in `d1_live.rs` checks it against real D1; these offline tests cannot.
+    let batch = body.get("batch").is_some();
+    if batch {
+        conn.execute_batch("BEGIN").unwrap();
+    }
     let mut results = Vec::new();
     for (sql, params) in statements {
         match execute(conn, &sql, &params) {
             Ok(result) => results.push(result),
             Err(err) => {
+                if batch {
+                    conn.execute_batch("ROLLBACK").unwrap();
+                }
                 return envelope_error(StatusCode::BAD_REQUEST, 7500, &sqlite_error_message(&err));
             }
         }
+    }
+    if batch {
+        conn.execute_batch("COMMIT").unwrap();
     }
     Json(json!({ "success": true, "errors": [], "messages": [], "result": results }))
         .into_response()
@@ -301,7 +351,8 @@ async fn corrupt_queued_runs_are_backend_errors() {
     let id = RunId::generate();
     fake.databases.lock().unwrap()["corrupt"]
         .execute(
-            "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, 'not json')",
+            "INSERT INTO krusta_queued_runs (tenant_id, run_id, body) \
+             VALUES ('default', ?1, 'not json')",
             [id.to_string()],
         )
         .unwrap();
@@ -436,4 +487,637 @@ async fn stalled_requests_fail_with_timeout() {
 
     let zero = client(addr, TOKEN).with_request_timeout(Duration::ZERO);
     assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+}
+
+/// The conformance checks for tenants and resources skip a store answering
+/// `unsupported`; this proves `D1Store` writes in any tenant and keeps resources, so the
+/// checks really run.
+#[tokio::test]
+async fn tenants_and_resources_are_supported() {
+    use krusta_core::connector::Resource;
+    use krusta_core::principal::Principal;
+
+    let (fake, addr) = start_fake().await;
+    let store = fresh_store(&fake, addr, "tenants").await;
+    let acme = TenantId::try_from("acme").unwrap();
+
+    let mut thread = Thread::new(ResourceId::try_from("r").unwrap());
+    thread.tenant_id = acme.clone();
+    store.create_thread(&thread).await.unwrap();
+    assert_eq!(
+        store.get_thread(&acme, &thread.id).await.unwrap(),
+        Some(thread.clone())
+    );
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &thread.id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let mut run = Run::for_agent(AgentId::try_from("agent").unwrap());
+    run.tenant_id = acme.clone();
+    store.put_run(&run).await.unwrap();
+    assert_eq!(
+        store.get_run(&acme, &run.id).await.unwrap(),
+        Some(run.clone())
+    );
+
+    let mut queued = queued_run("ana");
+    queued.context.caller.scope.tenant_id = acme.clone();
+    store.put_queued_run(&acme, &run.id, &queued).await.unwrap();
+    assert_eq!(
+        store.get_queued_run(&acme, &run.id).await.unwrap(),
+        Some(queued)
+    );
+
+    let ana = Principal::User {
+        user_id: "ana".try_into().unwrap(),
+    };
+    let resource = Resource::new(
+        acme.clone(),
+        ResourceId::try_from("notes").unwrap(),
+        Some(&ana),
+    );
+    store.put_resource(&resource).await.unwrap();
+    assert_eq!(
+        store
+            .get_resource(&acme, ana.key().as_ref(), &resource.id)
+            .await
+            .unwrap(),
+        Some(resource)
+    );
+}
+
+fn queued_run(user: &str) -> krusta_core::connector::QueuedRun {
+    use krusta_core::api::{CreateRunRequest, InputMessage};
+    use krusta_core::runner::RequestContext;
+
+    krusta_core::connector::QueuedRun::new(
+        CreateRunRequest {
+            messages: vec![InputMessage::user("Oi")],
+            thread_id: None,
+            resource_id: None,
+        },
+        RequestContext::for_user(user.try_into().unwrap()),
+    )
+}
+
+/// The message stored in the database of an earlier release.
+fn oi() -> Message {
+    static OI: std::sync::OnceLock<Message> = std::sync::OnceLock::new();
+    OI.get_or_init(|| Message::user("Oi")).clone()
+}
+
+/// The tables of earlier releases (schema version 1, no `krusta_schema`).
+const SCHEMA_V1: &str = "
+    CREATE TABLE krusta_threads (
+        id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+        body TEXT NOT NULL);
+    CREATE INDEX krusta_threads_by_resource
+        ON krusta_threads (resource_id, created_at DESC, id);
+    CREATE TABLE krusta_messages (
+        thread_id TEXT NOT NULL REFERENCES krusta_threads (id) ON DELETE CASCADE,
+        pos INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (thread_id, pos));
+    CREATE TABLE krusta_runs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+    CREATE TABLE krusta_checkpoints (
+        run_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY (run_id, seq));
+    CREATE TABLE krusta_queued_runs (run_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+";
+
+/// A database with the tables of schema version 1 and records of earlier releases:
+/// owners `{user_id?, tenant_id?}` without `type`, bodies without `tenant_id`, and queued
+/// runs whose context has `user_id` and `tenant_id` instead of `caller`.
+fn database_before_tenants(fake: &FakeD1, id: &str) {
+    fake.create_database(id);
+    let databases = fake.databases.lock().unwrap();
+    let conn = &databases[id];
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    threads_before_tenants(conn);
+    runs_before_tenants(conn);
+    queued_runs_before_tenants(conn);
+}
+
+fn threads_before_tenants(conn: &rusqlite::Connection) {
+    let thread = |id: &str, owner: Option<Value>| {
+        let mut body =
+            serde_json::to_value(Thread::new(ResourceId::try_from("r").unwrap())).unwrap();
+        body["id"] = json!(id);
+        body.as_object_mut().unwrap().remove("tenant_id");
+        if let Some(owner) = owner {
+            body["owner"] = owner;
+        }
+        conn.execute(
+            "INSERT INTO krusta_threads (id, resource_id, created_at, body) \
+             VALUES (?1, 'r', 1, ?2)",
+            [id, &body.to_string()],
+        )
+        .unwrap();
+    };
+    thread(
+        "t_acme",
+        Some(json!({ "user_id": "ana", "tenant_id": "acme" })),
+    );
+    thread("t_user", Some(json!({ "user_id": "bia" })));
+    thread("t_tenant", Some(json!({ "tenant_id": "globex" })));
+    thread("t_new", Some(json!({ "type": "user", "user_id": "caio" })));
+    thread("t_none", None);
+    conn.execute_batch(
+        "INSERT INTO krusta_threads (id, resource_id, created_at, body) \
+             VALUES ('t_corrupt', 'r', 1, 'not json');
+         PRAGMA foreign_keys = OFF;
+         INSERT INTO krusta_messages (thread_id, pos, body) VALUES ('t_gone', 0, '{}');
+         PRAGMA foreign_keys = ON;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO krusta_messages (thread_id, pos, body) VALUES ('t_acme', 0, ?1)",
+        [serde_json::to_string(&oi()).unwrap()],
+    )
+    .unwrap();
+}
+
+fn runs_before_tenants(conn: &rusqlite::Connection) {
+    let run = |id: &str, owner: Value| {
+        let mut body =
+            serde_json::to_value(Run::for_agent(AgentId::try_from("agent").unwrap())).unwrap();
+        body["id"] = json!(id);
+        body["owner"] = owner;
+        body.as_object_mut().unwrap().remove("tenant_id");
+        conn.execute(
+            "INSERT INTO krusta_runs (id, body) VALUES (?1, ?2)",
+            [id, &body.to_string()],
+        )
+        .unwrap();
+    };
+    run("run_acme", json!({ "user_id": "ana", "tenant_id": "acme" }));
+    run("run_user", json!({ "user_id": "bia" }));
+    run("run_tenant", json!({ "tenant_id": "globex" }));
+    for run_id in ["run_acme", "run_gone"] {
+        let checkpoint = Checkpoint {
+            run_id: RunId::try_from(run_id).unwrap(),
+            seq: 0,
+            state: json!({}),
+            created_at: Timestamp(1),
+        };
+        conn.execute(
+            "INSERT INTO krusta_checkpoints (run_id, seq, body) VALUES (?1, 0, ?2)",
+            [run_id, &serde_json::to_string(&checkpoint).unwrap()],
+        )
+        .unwrap();
+    }
+}
+
+fn queued_runs_before_tenants(conn: &rusqlite::Connection) {
+    let queued = |id: &str, context: Value| {
+        let mut body = serde_json::to_value(queued_run("x")).unwrap();
+        body["context"] = context;
+        conn.execute(
+            "INSERT INTO krusta_queued_runs (run_id, body) VALUES (?1, ?2)",
+            [id, &body.to_string()],
+        )
+        .unwrap();
+    };
+    queued(
+        "q_acme",
+        json!({ "user_id": "ana", "tenant_id": "acme", "values": {} }),
+    );
+    queued("q_user", json!({ "user_id": "bia", "values": {} }));
+    queued("q_tenant", json!({ "tenant_id": "globex", "values": {} }));
+}
+
+/// A store over a database of an earlier release ([`database_before_tenants`]), migrated
+/// twice (the second run finds nothing to do).
+async fn migrated_before_tenants(fake: &FakeD1, addr: SocketAddr) -> D1Store {
+    database_before_tenants(fake, "v1");
+    let store = D1Store::new(client(addr, TOKEN), "v1").unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap(); // idempotent
+    store
+}
+
+/// The tenant migration moves every thread of an earlier release, with its messages, to
+/// the tenant its owner names, or `default`, and rewrites earlier owners so they read
+/// back. A corrupt thread still fails only where it is read.
+#[tokio::test]
+async fn the_tenant_migration_moves_threads_to_their_owners_tenant() {
+    use krusta_core::principal::Principal;
+
+    let (fake, addr) = start_fake().await;
+    let store = migrated_before_tenants(&fake, addr).await;
+    let tenant = |id: &str| TenantId::try_from(id).unwrap();
+    let user = |id: &str| Principal::User {
+        user_id: id.try_into().unwrap(),
+    };
+    let local = TenantId::local();
+    let thread = |id: &str| ThreadId::try_from(id).unwrap();
+
+    let read = store
+        .get_thread(&tenant("acme"), &thread("t_acme"))
+        .await
+        .unwrap();
+    let read = read.expect("moved to acme");
+    assert_eq!(
+        (read.tenant_id, read.owner),
+        (tenant("acme"), Some(user("ana")))
+    );
+    assert_eq!(
+        store.get_thread(&local, &thread("t_acme")).await.unwrap(),
+        None
+    );
+    let messages = store
+        .list_messages(&tenant("acme"), &thread("t_acme"), &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(messages.items, vec![oi()]);
+    let read = store
+        .get_thread(&tenant("globex"), &thread("t_tenant"))
+        .await
+        .unwrap();
+    let read = read.expect("moved to globex");
+    assert_eq!((read.tenant_id, read.owner), (tenant("globex"), None));
+    for (id, owner) in [
+        ("t_user", Some(user("bia"))),
+        ("t_new", Some(user("caio"))),
+        ("t_none", None),
+    ] {
+        let read = store.get_thread(&local, &thread(id)).await.unwrap();
+        assert_eq!(read.expect(id).owner, owner, "{id}");
+    }
+    let listed = store
+        .list_threads(
+            &local,
+            &ResourceId::try_from("r").unwrap(),
+            &PageRequest::first(10),
+        )
+        .await;
+    assert_eq!(
+        listed.unwrap_err().code(),
+        ErrorCode::Backend,
+        "the corrupt thread still fails only where it is read"
+    );
+    let err = store
+        .get_thread(&local, &thread("t_corrupt"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+
+    // The migrated database keeps working, in any tenant.
+    store
+        .append_messages(&tenant("acme"), &thread("t_acme"), &[Message::user("2")])
+        .await
+        .unwrap();
+    let mut thread_in_acme = Thread::new(ResourceId::try_from("r").unwrap());
+    thread_in_acme.id = thread("t_user");
+    thread_in_acme.tenant_id = tenant("acme");
+    store.create_thread(&thread_in_acme).await.unwrap();
+}
+
+/// The tenant migration moves every run of an earlier release to the tenant its owner
+/// names, or `default`; checkpoints follow their run.
+#[tokio::test]
+async fn the_tenant_migration_moves_runs_to_their_owners_tenant() {
+    use krusta_core::principal::Principal;
+
+    let (fake, addr) = start_fake().await;
+    let store = migrated_before_tenants(&fake, addr).await;
+    let tenant = |id: &str| TenantId::try_from(id).unwrap();
+    let user = |id: &str| Principal::User {
+        user_id: id.try_into().unwrap(),
+    };
+    let local = TenantId::local();
+    let run_id = |id: &str| RunId::try_from(id).unwrap();
+
+    let read = store
+        .get_run(&tenant("acme"), &run_id("run_acme"))
+        .await
+        .unwrap();
+    let read = read.expect("run moved to acme");
+    assert_eq!(
+        (read.tenant_id, read.owner),
+        (tenant("acme"), Some(user("ana")))
+    );
+    assert_eq!(
+        store.get_run(&local, &run_id("run_acme")).await.unwrap(),
+        None
+    );
+    let read = store.get_run(&local, &run_id("run_user")).await.unwrap();
+    assert_eq!(read.expect("run_user").owner, Some(user("bia")));
+    let read = store
+        .get_run(&tenant("globex"), &run_id("run_tenant"))
+        .await
+        .unwrap();
+    let read = read.expect("run moved to globex");
+    assert_eq!((read.tenant_id, read.owner), (tenant("globex"), None));
+    for (tenant, run, seq) in [
+        (tenant("acme"), "run_acme", Some(0)),
+        (local.clone(), "run_acme", None),
+        (local.clone(), "run_gone", Some(0)),
+    ] {
+        let checkpoint = store
+            .latest_checkpoint(&tenant, &run_id(run))
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.map(|c| c.seq), seq, "{run} in {tenant}");
+    }
+}
+
+/// The tenant migration moves a queued run of an earlier release to the tenant its
+/// context names, and gives it a `caller` that reads back.
+#[tokio::test]
+async fn the_tenant_migration_moves_queued_runs_to_their_contexts_tenant() {
+    use krusta_core::principal::Principal;
+
+    let (fake, addr) = start_fake().await;
+    let store = migrated_before_tenants(&fake, addr).await;
+    let tenant = |id: &str| TenantId::try_from(id).unwrap();
+    let user = |id: &str| Principal::User {
+        user_id: id.try_into().unwrap(),
+    };
+    let local = TenantId::local();
+    let run_id = |id: &str| RunId::try_from(id).unwrap();
+
+    let queued = store
+        .get_queued_run(&tenant("acme"), &run_id("q_acme"))
+        .await
+        .unwrap();
+    let queued = queued.expect("queued run moved to acme");
+    assert_eq!(queued.context.caller.scope.tenant_id, tenant("acme"));
+    assert_eq!(queued.context.caller.principal, Some(user("ana")));
+    let queued = store
+        .get_queued_run(&local, &run_id("q_user"))
+        .await
+        .unwrap();
+    assert_eq!(
+        queued.expect("q_user").context.caller.principal,
+        Some(user("bia"))
+    );
+    let queued = store
+        .get_queued_run(&tenant("globex"), &run_id("q_tenant"))
+        .await
+        .unwrap();
+    assert_eq!(queued.expect("q_tenant").context.caller.principal, None);
+}
+
+/// Whether the `krusta_threads` table has a `tenant_id` column.
+fn keyed_by_tenant(fake: &FakeD1, id: &str) -> bool {
+    fake.databases.lock().unwrap()[id]
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('krusta_threads') WHERE name = 'tenant_id'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        == 1
+}
+
+/// An earlier owner whose tenant `TenantId` rejects fails the migration before it
+/// changes anything: the database stays before tenants, nothing moved out of reach.
+#[tokio::test]
+async fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "bad");
+    fake.databases.lock().unwrap()["bad"]
+        .execute(
+            "UPDATE krusta_threads SET body = json_set(body, '$.owner', \
+             json('{\"user_id\": \"bia\", \"tenant_id\": \"a@b.com\"}')) WHERE id = 't_user'",
+            [],
+        )
+        .unwrap();
+    let store = D1Store::new(client(addr, TOKEN), "bad").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("a@b.com"), "{}", err.message());
+    assert!(std::error::Error::source(&err).is_some());
+    assert!(!keyed_by_tenant(&fake, "bad"), "nothing changed");
+}
+
+/// A failing statement in the migration batch leaves the database as it was: D1 runs the
+/// batch as one transaction. The fake assumes that (see `query`); the live test
+/// `a_failed_batch_changes_nothing_live` checks it on real D1.
+#[tokio::test]
+async fn a_failed_tenant_migration_changes_nothing() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "fails");
+    // Makes `CREATE TABLE krusta_resources`, late in the batch, fail.
+    fake.databases.lock().unwrap()["fails"]
+        .execute_batch("CREATE VIEW krusta_resources AS SELECT 1")
+        .unwrap();
+    let store = D1Store::new(client(addr, TOKEN), "fails").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(!keyed_by_tenant(&fake, "fails"), "the batch rolled back");
+    let tables: i64 = fake.databases.lock().unwrap()["fails"]
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%\\_v2' ESCAPE '\\' \
+             OR name = 'krusta_schema'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+}
+
+/// The schema a migrated database has (tables and indexes), as SQL statements in an
+/// order that recreates it.
+async fn migrated_schema() -> Vec<String> {
+    let (fake, addr) = start_fake().await;
+    fresh_store(&fake, addr, "reference").await;
+    let databases = fake.databases.lock().unwrap();
+    let mut stmt = databases["reference"]
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL \
+             ORDER BY type = 'index', rowid",
+        )
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Names of the indexes on `krusta_threads`.
+fn thread_indexes(fake: &FakeD1, id: &str) -> Vec<String> {
+    let databases = fake.databases.lock().unwrap();
+    let mut stmt = databases[id]
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'krusta_threads' AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Another process migrates between the version read and the checks: the checks only
+/// read, so the index of schema version 1 never lands on the new tables, and the
+/// migration finds the other one's version and succeeds.
+#[tokio::test]
+async fn a_migration_racing_the_tenant_checks_leaves_the_new_schema_alone() {
+    let schema = migrated_schema().await;
+    let (fake, addr) = start_fake().await;
+    fake.create_database("raced");
+    fake.databases.lock().unwrap()["raced"]
+        .execute_batch(
+            "CREATE TABLE krusta_threads (id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, body TEXT NOT NULL)",
+        )
+        .unwrap();
+    // Request 1 reads the version (1: an earlier release); request 2 is the first check.
+    fake.before_request(2, move |conn| {
+        conn.execute_batch("DROP TABLE krusta_threads").unwrap();
+        for sql in &schema {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("INSERT INTO krusta_schema (id, version) VALUES (0, 2)")
+            .unwrap();
+    });
+    let store = D1Store::new(client(addr, TOKEN), "raced").unwrap();
+    store.migrate().await.unwrap();
+    assert!(keyed_by_tenant(&fake, "raced"));
+    assert_eq!(
+        thread_indexes(&fake, "raced"),
+        ["krusta_threads_by_tenant_resource"],
+        "no index of schema version 1 on the new table"
+    );
+}
+
+/// The checks of a failed tenant migration create nothing: a database of an earlier
+/// release that had only some of the tables keeps only those.
+#[tokio::test]
+async fn failed_tenant_checks_create_no_tables() {
+    let (fake, addr) = start_fake().await;
+    fake.create_database("partial");
+    fake.databases.lock().unwrap()["partial"]
+        .execute_batch(
+            "CREATE TABLE krusta_threads (id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, body TEXT NOT NULL);
+             INSERT INTO krusta_threads VALUES ('t', 'r', 1, \
+             '{\"owner\": {\"tenant_id\": \"a@b.com\"}}');",
+        )
+        .unwrap();
+    let store = D1Store::new(client(addr, TOKEN), "partial").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("a@b.com"), "{}", err.message());
+    let tables: i64 = fake.databases.lock().unwrap()["partial"]
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tables, 2, "krusta_threads and its primary key index only");
+}
+
+/// A process of an earlier release that writes a row with a tenant the checks did not see,
+/// between the checks and the migration, fails the migration, which changes nothing.
+#[tokio::test]
+async fn a_tenant_written_after_the_checks_fails_the_migration() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "late");
+    // Requests: 1 reads the version, 2 and 3 check, 4 migrates.
+    fake.before_request(4, |conn| {
+        conn.execute_batch(
+            "INSERT INTO krusta_runs (id, body) \
+             VALUES ('run_late', '{\"owner\": {\"tenant_id\": \"a@b.com\"}}')",
+        )
+        .unwrap();
+    });
+    let store = D1Store::new(client(addr, TOKEN), "late").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("rolled back"), "{}", err.message());
+    assert!(!keyed_by_tenant(&fake, "late"), "the batch rolled back");
+    let err = store.migrate().await.unwrap_err();
+    assert!(err.message().contains("a@b.com"), "the checks now see it");
+}
+
+/// A foreign key into the store created between the checks and the migration rolls the
+/// migration back, and the error does not blame a late tenant.
+#[tokio::test]
+async fn a_foreign_key_created_after_the_checks_rolls_the_migration_back() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "late-fk");
+    // Requests: 1 reads the version, 2 and 3 check, 4 migrates.
+    fake.before_request(4, |conn| {
+        conn.execute_batch(
+            "CREATE TABLE app_notes (thread_id TEXT REFERENCES krusta_threads (id)); \
+             INSERT INTO app_notes VALUES ('t_user');",
+        )
+        .unwrap();
+    });
+    let store = D1Store::new(client(addr, TOKEN), "late-fk").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("rolled back"), "{}", err.message());
+    assert!(
+        !err.message().contains("tenant they did not see"),
+        "{}",
+        err.message()
+    );
+    assert!(!keyed_by_tenant(&fake, "late-fk"), "the batch rolled back");
+}
+
+/// A foreign key from an application table into the store stops the tenant migration
+/// before it changes anything, so no application row is deleted.
+#[tokio::test]
+async fn a_foreign_key_into_store_tables_stops_the_tenant_migration() {
+    let (fake, addr) = start_fake().await;
+    database_before_tenants(&fake, "fk");
+    fake.databases.lock().unwrap()["fk"]
+        .execute_batch(
+            "CREATE TABLE app_notes (thread_id TEXT REFERENCES krusta_threads (id) \
+             ON DELETE CASCADE); INSERT INTO app_notes VALUES ('t_user');",
+        )
+        .unwrap();
+    let store = D1Store::new(client(addr, TOKEN), "fk").unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("app_notes"), "{}", err.message());
+    assert!(!keyed_by_tenant(&fake, "fk"));
+    let notes: i64 = fake.databases.lock().unwrap()["fk"]
+        .query_row("SELECT COUNT(*) FROM app_notes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(notes, 1);
+}
+
+#[tokio::test]
+async fn migrate_rejects_a_newer_schema_version() {
+    let (fake, addr) = start_fake().await;
+    let store = fresh_store(&fake, addr, "newer").await;
+    fake.databases.lock().unwrap()["newer"]
+        .execute("UPDATE krusta_schema SET version = 99", [])
+        .unwrap();
+    let err = store.migrate().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(err.message().contains("99"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn concurrent_migrations_both_succeed() {
+    let (fake, addr) = start_fake().await;
+    for id in ["fresh", "earlier"] {
+        if id == "fresh" {
+            fake.create_database(id);
+        } else {
+            database_before_tenants(&fake, id);
+        }
+        let store = D1Store::new(client(addr, TOKEN), id).unwrap();
+        let (a, b) = tokio::join!(store.migrate(), store.migrate());
+        a.unwrap();
+        b.unwrap();
+        assert!(keyed_by_tenant(&fake, id), "{id}");
+    }
+    let store = D1Store::new(client(addr, TOKEN), "earlier").unwrap();
+    assert!(
+        store
+            .get_thread(
+                &TenantId::try_from("acme").unwrap(),
+                &ThreadId::try_from("t_acme").unwrap()
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
