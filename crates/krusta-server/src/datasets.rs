@@ -5,11 +5,14 @@
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::Router;
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use krusta_core::Error;
 use krusta_core::connector::DatasetStore;
 use krusta_core::dataset::{
@@ -25,6 +28,10 @@ use crate::access::require_tenant_owner;
 use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+
+/// Largest body of a batch write (`POST /v1/datasets/{id}/items`): 64 MiB (RFC 0017).
+/// Other dataset routes keep Axum's default limit (2 MiB).
+const MAX_WRITE_BODY_BYTES: usize = 64 * 1024 * 1024;
 use crate::state::ServerState;
 
 /// The dataset routes, under `/v1`.
@@ -40,13 +47,32 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route("/datasets/{dataset_id}/versions", get(list_versions))
         .route(
             "/datasets/{dataset_id}/items",
-            get(list_items).post(write_items),
+            get(list_items)
+                .merge(post(write_items).layer(DefaultBodyLimit::max(MAX_WRITE_BODY_BYTES))),
         )
         .route("/datasets/{dataset_id}/items/{item_id}", get(get_item))
         .route(
             "/datasets/{dataset_id}/items/{item_id}/history",
             get(item_history),
         )
+        // Runs before any extractor, so a caller without the role is refused before its
+        // body or query is read, and learns nothing, not even whether the server keeps
+        // datasets.
+        .route_layer(middleware::from_fn(tenant_owner_only))
+}
+
+/// Middleware: refuses callers who may not use datasets
+/// ([`require_tenant_owner`]). The authentication layer, outside it, has already stored
+/// the [`CallerContext`].
+async fn tenant_owner_only(
+    CallerContext(context): CallerContext,
+    request: Request,
+    next: Next,
+) -> Response {
+    match require_tenant_owner(&context) {
+        Ok(()) => next.run(request).await,
+        Err(err) => ApiError(err).into_response(),
+    }
 }
 
 /// The dataset store and the caller's tenant, once the caller may use datasets. The
@@ -165,7 +191,7 @@ async fn list_items(
     if let Some(source) = query.source {
         filter = filter.with_source(source);
     }
-    filter.validate()?;
+    // The store validates the filter, after its `not_found` check.
     let items = store
         .list_items(&tenant, &dataset_id, query.version, &filter, &page)
         .await?;
@@ -176,10 +202,11 @@ async fn write_items(
     State(state): State<ServerState>,
     ApiPath(dataset_id): ApiPath<String>,
     CallerContext(context): CallerContext,
-    ApiJson(write): ApiJson<ItemWrite>,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<ItemWriteResult>> {
     let (store, tenant) = datasets(&state, &context)?;
     let dataset_id: DatasetId = id(dataset_id)?;
+    let write = parse_write(body).await?;
     // The store validates the write (`ItemWrite::validate`), off the runtime where it can.
     let version = store.write_items(&tenant, &dataset_id, &write).await?;
     Ok(Json(ItemWriteResult::new(version)))
@@ -220,4 +247,19 @@ async fn item_history(
         .item_history(&tenant, &dataset_id, &item_id, &page)
         .await?;
     Ok(Json(history))
+}
+
+/// Parses a batch write. Up to 64 MiB of JSON is long CPU work, so it runs off the
+/// runtime (AGENTS.md rule 13). A body over the limit or that does not parse is
+/// `invalid_input`.
+async fn parse_write(body: Result<Bytes, BytesRejection>) -> ApiResult<ItemWrite> {
+    let bytes = body.map_err(|rejection| {
+        ApiError(Error::invalid_input(rejection.body_text()).with_source(rejection))
+    })?;
+    tokio::task::spawn_blocking(move || serde_json::from_slice::<ItemWrite>(&bytes))
+        .await
+        .map_err(|err| Error::internal("parsing a dataset write failed").with_source(err))?
+        .map_err(|err| {
+            ApiError(Error::invalid_input(format!("invalid write: {err}")).with_source(err))
+        })
 }

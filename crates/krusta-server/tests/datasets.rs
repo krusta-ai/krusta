@@ -378,6 +378,20 @@ async fn only_tenant_owners_may_use_datasets() {
             );
         }
     }
+    // Refused before the body or query is read: a malformed one is still 403.
+    let uri = format!("/v1/datasets/{id}/items?source=webhook");
+    let (status, _) = call(&router, Some("acme:member"), Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let uri = format!("/v1/datasets/{id}/items");
+    let (status, _) = call(
+        &router,
+        Some("acme:member"),
+        Method::POST,
+        &uri,
+        Some(json!([1])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     // Nothing changed.
     let (status, body) = call(
         &router,
@@ -419,6 +433,22 @@ async fn tenants_do_not_see_each_others_datasets() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let uri = format!("/v1/datasets/{id}");
+    let (status, _) = call(
+        &router,
+        other,
+        Method::PATCH,
+        &uri,
+        Some(json!({"name": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A delete is idempotent, so it answers 204, and deletes nothing.
+    let (status, _) = call(&router, other, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "faq");
     // The same name is free in another tenant.
     let (status, _) = call(
         &router,
@@ -471,4 +501,36 @@ async fn a_server_without_a_dataset_store_answers_unsupported() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_write_may_be_larger_than_the_default_body_limit() {
+    let router = server();
+    let id = create(&router, "large").await;
+    let text = "a".repeat(900 * 1024);
+    let upsert: Vec<Value> = (0..4).map(|_| json!({"input": text})).collect();
+    let uri = format!("/v1/datasets/{id}/items");
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        &uri,
+        Some(json!({"upsert": upsert})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"version": 1}));
+    // Other routes keep the default limit.
+    let metadata = json!({"text": "a".repeat(3 * 1024 * 1024)});
+    let uri = format!("/v1/datasets/{id}");
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::PATCH,
+        &uri,
+        Some(json!({"metadata": metadata})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_input");
 }

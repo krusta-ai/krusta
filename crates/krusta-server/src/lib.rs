@@ -185,8 +185,9 @@ impl ServerBuilder {
     /// Serves `/v1/datasets` from `datasets` (RFC 0017). Without it those routes answer
     /// `unsupported`. With authentication on, the routes need a caller with the `owner`
     /// role at the tenant level and answer `policy_denied` to anyone else: datasets are a
-    /// tenant-wide tool. Request bodies are capped by Axum's default limit (2 MiB): split
-    /// larger writes into several.
+    /// tenant-wide tool, and the role is checked before the request body is read. A batch
+    /// write body is at most 64 MiB, parsed off the runtime; other bodies keep Axum's
+    /// default limit (2 MiB).
     pub fn datasets(mut self, datasets: Arc<dyn DatasetStore>) -> Self {
         self.datasets = Some(datasets);
         self

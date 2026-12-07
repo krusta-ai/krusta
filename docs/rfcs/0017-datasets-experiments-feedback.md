@@ -1563,15 +1563,24 @@ review rules.
 
 ### HTTP routes (`krusta-server`)
 
-All under `/v1`, bound to the caller's tenant (`ServerState::scoped`, RFC 0011), with the
-usual error body. Lists take `limit` and `cursor`.
+All under `/v1`, bound to the caller's tenant (RFC 0011: the stores of this RFC take the
+tenant on every call, and the routes pass the caller's), with the usual error body. Lists
+take `limit` and `cursor`. The write answers the version it created:
+
+```rust
+/// Response of `POST /v1/datasets/{id}/items`.
+#[non_exhaustive]
+pub struct ItemWriteResult {
+    pub version: DatasetVersion,
+}
+```
 
 | Method and path | Does |
 |---|---|
 | `GET, POST /datasets` | list, create |
 | `GET, PATCH, DELETE /datasets/{id}` | read, update, delete |
 | `GET /datasets/{id}/versions` | list versions |
-| `GET, POST /datasets/{id}/items` | list (`version`, `q`, `source`), batch write (creates a version; answers `ItemWriteResult { version }`) |
+| `GET, POST /datasets/{id}/items` | list (`version`, `q`, `source`), batch write (creates a version; answers `ItemWriteResult`) |
 | `GET /datasets/{id}/items/{item}` | read (`version`) |
 | `GET /datasets/{id}/items/{item}/history` | item history |
 | `POST /datasets/{id}/items/{item}/purge` | purge (delete goes through the batch write) |

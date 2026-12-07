@@ -457,7 +457,7 @@ paths:
         Applies the write as one new version, atomically. An `expected_version` that
         differs from the dataset's (`0` for no version yet) is 409 conflict; updating or
         deleting an item the latest version does not have is 404 not_found. Any error
-        writes nothing. Bodies are capped at 2 MiB: split larger writes.
+        writes nothing. The body is at most 64 MiB (400 invalid_input above).
       requestBody:
         required: true
         content:
