@@ -166,10 +166,9 @@ fn code<T: std::fmt::Debug>(result: krusta_core::Result<T>) -> ErrorCode {
 async fn empty_write_is_accepted<S: TraceStore>(store: S) {
     let tenant = tenant("ts-empty");
     write(&store, &tenant, &[]).await;
-    assert!(
-        traces(&store, &tenant, &TraceFilter::default())
-            .await
-            .is_empty()
+    assert_eq!(
+        traces(&store, &tenant, &TraceFilter::default()).await,
+        Vec::<TraceId>::new()
     );
 }
 
@@ -261,10 +260,9 @@ async fn write_limits_are_invalid_input<S: TraceStore>(store: S) {
         code(store.write_spans(&tenant, &[late]).await),
         ErrorCode::InvalidInput
     );
-    assert!(
-        traces(&store, &tenant, &TraceFilter::default())
-            .await
-            .is_empty()
+    assert_eq!(
+        traces(&store, &tenant, &TraceFilter::default()).await,
+        Vec::<TraceId>::new()
     );
 }
 
@@ -550,7 +548,10 @@ async fn trace_filters_match<S: TraceStore>(store: S) {
         model: Some(text("large")),
         ..SpanFilter::default()
     });
-    assert!(traces(&store, &tenant, &model_on_root).await.is_empty());
+    assert_eq!(
+        traces(&store, &tenant, &model_on_root).await,
+        Vec::<TraceId>::new()
+    );
     let model_anywhere = TraceFilter {
         root: SpanFilter::default(),
         has_span: Some(SpanFilter {
