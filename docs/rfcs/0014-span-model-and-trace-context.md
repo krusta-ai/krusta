@@ -30,8 +30,8 @@ exactly as recorded. This RFC extends the span model and the way spans are made:
 - **`tracing` spans on public async operations**, with fixed names and fields, enforced by
   a Krusta lint.
 
-Every wire change is additive in `v1` (rule 20). One Rust change is breaking:
-`SpanRecord` becomes `#[non_exhaustive]` and is built with a constructor.
+Every wire change is additive in `v1` (rule 20). Two Rust changes are breaking:
+`SpanRecord` and `TraceSummary` become `#[non_exhaustive]`, built with constructors.
 
 ## Motivation
 
@@ -148,8 +148,8 @@ impl ParentKind {
 
 Fields stay `pub`, so processors and exporters read and change them in place.
 `#[non_exhaustive]` stops struct literals outside `krusta-core`, so later fields are not
-breaking. This is the only breaking change of the RFC (`semver:breaking`); no `vX.Y.Z`
-tag exists yet, and the callers in the workspace move to `SpanRecord::new`: the
+breaking. This and `TraceSummary` (see "Impact", visibility) are the breaking changes of
+the RFC (`semver:breaking`); no `vX.Y.Z` tag exists yet, and the callers in the workspace move to `SpanRecord::new`: the
 `krusta-agent` tracer and tests, `krusta-server` (`src/traces.rs`, `examples/dev_server.rs`,
 tests), `krusta-laravel` tests, `krusta-otlp`, `krusta-testkit` and the tests of
 `connector/trace.rs`. Code that finds roots by "no parent" moves to `is_run_root`: the
@@ -1166,8 +1166,14 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   wire field, keeps its meaning (every `krusta.run.id`); the summary gets a new optional
   field `top_run_ids` (every `krusta.run.top_id`, or `krusta.run.id` for spans without
   it), with the same completeness flag, and the fast ownership check of RFC 0013 moves to
-  `top_run_ids` (additive, rule 20). The RFC 0013 amendment covers this too, with the
-  shared `trace_root` and `summarize` functions and the testkit summary test.
+  `top_run_ids` (additive on the wire, rule 20). In Rust, `TraceSummary` has public
+  fields and no `#[non_exhaustive]`, so a new field breaks struct literals: it becomes
+  `#[non_exhaustive]` with a constructor in the same PR (`semver:breaking`), and its
+  builders move to it (`MemoryTraces` in `krusta-server/src/traces.rs`,
+  `MemoryTraceStore`, the SQL backends, the testkit). `run_ids_complete` becomes `false`
+  when either list is incomplete or holds an invalid id, so an incomplete `top_run_ids`
+  never passes the fast check. The RFC 0013 amendment covers this too, with the shared
+  `trace_root` and `summarize` functions and the testkit summary test.
   Its query filter is `observe::SpanFilter`, so the exclusion processor here is named
   `SpanExclusion`.
 - **RFC 0015**: uses `SpanStart`, runs its event exporters after the processor chain, and
