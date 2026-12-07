@@ -22,7 +22,7 @@ use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::time::Timestamp;
-use krusta_core::tool::{ToolApprovalRequest, ToolApprovalResponse};
+use krusta_core::tool::{TOOL_APPROVAL_REASON, ToolApprovalRequest, ToolApprovalResponse};
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -369,7 +369,7 @@ pub struct RunManager {
 }
 
 /// How long the server waits for an [`AuditSink`] to record one event.
-pub(crate) const AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
+const AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl std::fmt::Debug for RunManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -452,19 +452,23 @@ impl RunManager {
         );
         let sink = Arc::clone(sink);
         spawn_in_span(async move {
-            if let Err(err) = record_bounded(sink.as_ref(), &event).await {
+            if let Err(err) = record_bounded(sink.as_ref(), &event, AUDIT_TIMEOUT).await {
                 tracing::warn!(code = %err.code(), error = %err, "could not record a denied access");
             }
         });
     }
 
     /// Records the approver's answer to each pending tool call of a suspended run, before
-    /// the agent resumes: no approval takes effect without its audit event.
+    /// the agent resumes: no approval takes effect without its audit event. An event
+    /// records the answer given, not that the agent acted on it: a resume that fails later
+    /// (or fails after some of its events) leaves them recorded, and a retry records them
+    /// again.
     ///
-    /// Only an approval resume is recorded: `suspension` holds a [`ToolApprovalRequest`]
-    /// and `payload` a [`ToolApprovalResponse`] whose `calls` each name a pending call
-    /// once. Anything else is left to the agent, which rejects it. Without a sink or a
-    /// principal (authentication off) nothing is recorded.
+    /// Only an approval resume is recorded: the suspension is a tool approval
+    /// ([`TOOL_APPROVAL_REASON`]) and `payload` a [`ToolApprovalResponse`] that passes
+    /// [`ToolApprovalResponse::check`]. Anything else is left to the agent, which
+    /// rejects it. Without a sink or a principal (authentication off) nothing is
+    /// recorded. A sink error other than a timeout is `backend`.
     async fn audit_approvals(
         &self,
         run_id: &RunId,
@@ -476,7 +480,14 @@ impl RunManager {
             return Ok(());
         };
         for event in approval_events(run_id, suspension, payload, principal, caller) {
-            record_bounded(sink.as_ref(), &event).await?;
+            record_bounded(sink.as_ref(), &event, AUDIT_TIMEOUT)
+                .await
+                // Any failure but a timeout is the sink's (`backend`), never ours, so it
+                // leaves the run suspended instead of failing it like an `internal` error.
+                .map_err(|err| match err.code() {
+                    ErrorCode::Timeout | ErrorCode::Backend => err,
+                    _ => Error::backend(err),
+                })?;
         }
         Ok(())
     }
@@ -935,10 +946,11 @@ impl RunManager {
         // Catch a panic here, not in the caller: the caller may be gone. A cancel requested
         // meanwhile stops waiting for the audit sink and the agent.
         let mut cancel = entry.cancel.subscribe();
-        let resumed = async {
-            self.audit_approvals(run_id, suspension.as_ref(), &payload, &context)
+        let this = &self;
+        let resumed = async move {
+            this.audit_approvals(run_id, suspension.as_ref(), &payload, &context)
                 .await?;
-            AssertUnwindSafe(agent.resume(run_id, payload.clone(), context.clone()))
+            AssertUnwindSafe(agent.resume(run_id, payload, context))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_panic| Err(Error::internal("the agent panicked while resuming")))
@@ -1589,7 +1601,7 @@ fn approval_events(
     principal: &Principal,
     caller: &RequestContext,
 ) -> Vec<AuditEvent> {
-    let Some(suspension) = suspension else {
+    let Some(suspension) = suspension.filter(|s| s.reason == TOOL_APPROVAL_REASON) else {
         return Vec::new();
     };
     let (Ok(request), Ok(response)) = (
@@ -1624,15 +1636,16 @@ fn approval_events(
         .collect()
 }
 
-/// Records `event` in `sink` within [`AUDIT_TIMEOUT`]; a panicking sink is `backend`.
-async fn record_bounded(sink: &dyn AuditSink, event: &AuditEvent) -> Result<()> {
+/// Records `event` in `sink` within `limit` ([`AUDIT_TIMEOUT`]); a panicking sink is
+/// `backend`, a slow one `timeout`.
+async fn record_bounded(sink: &dyn AuditSink, event: &AuditEvent, limit: Duration) -> Result<()> {
     let record = AssertUnwindSafe(sink.record(event)).catch_unwind();
-    match tokio::time::timeout(AUDIT_TIMEOUT, record).await {
+    match tokio::time::timeout(limit, record).await {
         Ok(Ok(result)) => result,
-        Ok(Err(_panic)) => Err(Error::backend("the audit sink panicked")),
+        Ok(Err(_panic)) => Err(Error::new(ErrorCode::Backend, "the audit sink panicked")),
         Err(elapsed) => Err(Error::new(
             ErrorCode::Timeout,
-            format!("the audit sink did not record within {AUDIT_TIMEOUT:?}"),
+            format!("the audit sink did not record within {limit:?}"),
         )
         .with_source(elapsed)),
     }
@@ -1711,6 +1724,48 @@ fn parse_run_cursor(cursor: &str) -> Result<(Timestamp, RunId)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krusta_core::id::UserId;
+
+    /// A sink that hangs or panics, as told.
+    struct Faulty {
+        panics: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditSink for Faulty {
+        async fn record(&self, _event: &AuditEvent) -> Result<()> {
+            assert!(!self.panics, "sink bug");
+            std::future::pending().await
+        }
+        async fn list(&self, _: &TenantId, _: &PageRequest) -> Result<Page<AuditEvent>> {
+            Err(Error::unsupported("write-only"))
+        }
+    }
+
+    fn event() -> AuditEvent {
+        AuditEvent::new(
+            TenantId::local(),
+            Principal::User {
+                user_id: UserId::try_from("ana").unwrap(),
+            },
+            AuditAction::Read,
+            AuditTarget::Tenant,
+            AccessDecision::Deny,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_slow_sink_is_a_timeout_and_a_panicking_one_backend() {
+        let limit = Duration::from_millis(20);
+        let err = record_bounded(&Faulty { panics: false }, &event(), limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Timeout);
+        let err = record_bounded(&Faulty { panics: true }, &event(), limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+    }
 
     #[test]
     fn invalid_run_cursors_keep_the_parse_error_as_source() {

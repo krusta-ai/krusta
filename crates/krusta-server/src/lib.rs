@@ -26,7 +26,7 @@
 //! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
 //!   and the authenticated [`CallerContext`]; and any Tower middleware ([`ServerBuilder::layer`]).
 //! - An audit log ([`ServerBuilder::audit`]): approvals of tool calls and accesses denied
-//!   to other callers' runs, in any `AuditSink`.
+//!   to other callers' runs and threads, in any `AuditSink`.
 
 mod access;
 mod auth;
@@ -177,9 +177,11 @@ impl ServerBuilder {
     /// Records audit events in `sink` (RFC 0011). Without a sink nothing is recorded.
     ///
     /// - Each approval or rejection of a pending tool call, before the agent resumes: a
-    ///   resume whose events cannot be recorded fails and the run stays suspended. A
-    ///   response the agent would refuse ([`ToolApprovalResponse::check`]) records
-    ///   nothing.
+    ///   resume whose events cannot be recorded fails with `backend` or `timeout` and the
+    ///   run stays suspended. A response the agent would refuse
+    ///   ([`ToolApprovalResponse::check`]) records nothing. An event records the answer
+    ///   given, not that it ran: a resume that fails afterwards keeps its events, and a
+    ///   retry records them again.
     /// - Each access denied to another caller's run (`read`, `resume`, `cancel`) and each
     ///   run started in another caller's thread (`run`). The caller is answered like for an
     ///   unknown id, so these are recorded in a spawned task and a failure is only logged.

@@ -552,7 +552,8 @@ pub enum AccessDecision { Allow, Deny, #[serde(other)] Unknown }
   adds both, in `krusta_core::audit` and `krusta_core::connector`.
   `krusta-server` records through the sink given to `ServerBuilder::audit`: each answer to
   a pending tool call (`approve` or `reject` with `allow`), before the agent resumes, so
-  an answer whose event cannot be recorded does not take effect; and each access denied
+  an answer whose event cannot be recorded does not take effect (an event records the
+  answer given, so a resume that fails afterwards, or is retried, keeps or repeats it); and each access denied
   to another caller's run (`read`, `resume`, `cancel` with `deny`) or run started in
   another caller's thread (`run` with `deny`), recorded in a spawned task and only logged
   on failure, because the caller is answered like for an unknown id either way. Each

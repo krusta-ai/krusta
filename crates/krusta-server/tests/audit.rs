@@ -21,7 +21,7 @@ use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::Principal;
 use krusta_core::run::{RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
-use krusta_core::tool::ToolSpec;
+use krusta_core::tool::{TOOL_APPROVAL_REASON, ToolSpec};
 use krusta_core::{Error, ErrorCode, Result};
 use krusta_server::{Server, SimpleAuth};
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ impl AgentRunner for Agent {
         let events = vec![
             RunEvent::RunStarted,
             RunEvent::Suspended {
-                reason: "approve tool".into(),
+                reason: TOOL_APPROVAL_REASON.into(),
                 payload: self.suspension.clone(),
             },
         ];
@@ -88,14 +88,14 @@ impl AgentRunner for Agent {
     }
 }
 
-/// A sink whose `record` always fails.
+/// A sink whose `record` always fails with `code`.
 #[derive(Debug)]
-struct Broken;
+struct Broken(ErrorCode);
 
 #[async_trait::async_trait]
 impl AuditSink for Broken {
     async fn record(&self, _event: &AuditEvent) -> Result<()> {
-        Err(Error::backend("the audit log is down"))
+        Err(Error::new(self.0, "the audit log is down"))
     }
     async fn list(&self, _: &TenantId, _: &PageRequest) -> Result<Page<AuditEvent>> {
         Err(Error::unsupported("write-only"))
@@ -294,36 +294,39 @@ async fn a_resume_that_is_not_an_approval_records_nothing() {
 }
 
 /// An approval whose audit event cannot be recorded does not take effect: the agent is
-/// not called and the run stays suspended.
+/// not called and the run stays suspended, answered as `backend` even when the sink says
+/// `internal` (the sink's failure, never the run's).
 #[tokio::test]
 async fn an_approval_that_cannot_be_recorded_does_not_resume_the_run() {
-    let agent = Agent::new(two_calls());
-    let router = router(Arc::clone(&agent), Arc::new(Broken), true);
-    let run_id = suspended_run(&router, Some(TOKEN), run_body()).await;
-    let (status, body) = send(
-        &router,
-        request(
-            Some(TOKEN),
-            Method::POST,
-            &format!("/v1/runs/{run_id}/resume"),
-            Some(json!({"payload": {"approved": true}})),
-        ),
-    )
-    .await;
-    assert!(status.is_server_error(), "{status} {body}");
-    assert_eq!(body["error"]["code"], json!(ErrorCode::Backend.as_str()));
-    assert_eq!(agent.resumes.load(Ordering::SeqCst), 0);
-    let (_, run) = send(
-        &router,
-        request(
-            Some(TOKEN),
-            Method::GET,
-            &format!("/v1/runs/{run_id}"),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(run["status"], json!("suspended"));
+    for code in [ErrorCode::Backend, ErrorCode::Internal] {
+        let agent = Agent::new(two_calls());
+        let router = router(Arc::clone(&agent), Arc::new(Broken(code)), true);
+        let run_id = suspended_run(&router, Some(TOKEN), run_body()).await;
+        let (status, body) = send(
+            &router,
+            request(
+                Some(TOKEN),
+                Method::POST,
+                &format!("/v1/runs/{run_id}/resume"),
+                Some(json!({"payload": {"approved": true}})),
+            ),
+        )
+        .await;
+        assert!(status.is_server_error(), "{status} {body}");
+        assert_eq!(body["error"]["code"], json!(ErrorCode::Backend.as_str()));
+        assert_eq!(agent.resumes.load(Ordering::SeqCst), 0);
+        let (_, run) = send(
+            &router,
+            request(
+                Some(TOKEN),
+                Method::GET,
+                &format!("/v1/runs/{run_id}"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(run["status"], json!("suspended"), "sink answered {code}");
+    }
 }
 
 #[tokio::test]
@@ -531,4 +534,66 @@ async fn a_hanging_sink_does_not_block_a_cancel() {
         .unwrap();
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(agent.resumes.load(Ordering::SeqCst), 0);
+}
+
+/// Listing and reading traces only checks whose runs they name: it records no denial the
+/// caller did not ask for.
+#[tokio::test]
+async fn trace_reads_record_nothing() {
+    use krusta_core::connector::TraceExporter;
+    use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
+
+    let sink = Arc::new(MemoryAuditSink::new());
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let router = Server::builder()
+        .agent(Agent::new(two_calls()))
+        .auth(Arc::new(auth))
+        .audit(sink.clone())
+        .traces(traces.clone())
+        .build()
+        .unwrap()
+        .router();
+    let mine = suspended_run(&router, Some(TOKEN), run_body()).await;
+    let trace = "a".repeat(32);
+    let mut attributes = serde_json::Map::new();
+    attributes.insert(attr::KRUSTA_RUN_ID.into(), mine.as_str().into());
+    traces
+        .export(&[SpanRecord {
+            trace_id: TraceId::try_from(trace.as_str()).unwrap(),
+            span_id: SpanId::try_from("0000000000000001").unwrap(),
+            parent_span_id: None,
+            name: "run".into(),
+            kind: SpanKind::Agent,
+            start_time_unix_nano: UnixNanos(1),
+            end_time_unix_nano: UnixNanos(2),
+            status: SpanStatus::Ok,
+            attributes,
+        }])
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &router,
+        request(Some(OTHER_TOKEN), Method::GET, "/v1/traces", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(
+        &router,
+        request(
+            Some(OTHER_TOKEN),
+            Method::GET,
+            &format!("/v1/traces/{trace}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Denials are recorded by spawned tasks: give them time to show up.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(events(&sink, 0).await, Vec::<AuditEvent>::new());
 }

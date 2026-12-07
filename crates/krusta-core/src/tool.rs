@@ -585,6 +585,19 @@ impl ToolApprovalResponse {
 
     /// Whether the call `call_id` is approved: its entry in `calls`, or else
     /// [`approved`](Self::approved).
+    ///
+    /// ```
+    /// use krusta_core::id::ToolCallId;
+    /// use krusta_core::tool::ToolApprovalResponse;
+    ///
+    /// let response: ToolApprovalResponse = serde_json::from_value(serde_json::json!({
+    ///     "approved": false, "calls": [{"call_id": "c1", "approved": true}],
+    /// }))?;
+    /// assert!(response.approves(&ToolCallId::try_from("c1")?));
+    /// assert!(!response.approves(&ToolCallId::try_from("c2")?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
     pub fn approves(&self, call_id: &ToolCallId) -> bool {
         self.calls
             .iter()
