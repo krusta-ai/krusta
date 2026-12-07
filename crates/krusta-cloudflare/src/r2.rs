@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{Blob, BlobMeta, BlobStore, ensure_local_tenant};
+use krusta_core::connector::{Blob, BlobMeta, BlobStore};
 use krusta_core::id::TenantId;
 use krusta_core::message::BlobKey;
 use krusta_core::page::{Page, PageRequest};
@@ -37,6 +37,19 @@ pub const DEFAULT_MAX_OBJECT_BYTES: NonZeroUsize = match NonZeroUsize::new(64 * 
     Some(bytes) => bytes,
     None => NonZeroUsize::MIN,
 };
+
+/// Longest object key S3 and R2 accept, in bytes, tenant prefix included.
+const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+/// Where the files of every tenant but `default` live: `_krusta/tenants/<tenant>/<key>`.
+/// `default` keeps the bucket root, so files written before tenants existed stay in
+/// `default` without a migration, and `default` cannot use keys under this prefix.
+const TENANT_ROOT: &str = "_krusta/tenants/";
+
+/// Sorts after every key under [`TENANT_ROOT`]: tenant ids are ASCII letters, digits and
+/// `_ - . :`, all below `{`. A `default` listing that reaches the tenants' files continues
+/// after it.
+const AFTER_TENANT_ROOT: &str = "_krusta/tenants/{";
 
 /// An R2 API token's S3 credentials (access key id and secret). `Debug` hides the secret.
 #[derive(Clone)]
@@ -90,15 +103,22 @@ impl R2Credentials {
 ///
 /// Behaviour worth knowing:
 ///
-/// - `list` uses `ListObjectsV2`; cursors are S3 continuation tokens. `ListObjectsV2` does
-///   not return content types, so listed [`BlobMeta`]s have `content_type: None` (use
+/// - `list` uses `ListObjectsV2`; a cursor is the last key of its page, sent as
+///   `start-after`. `ListObjectsV2` does not return content types, so listed [`BlobMeta`]s have `content_type: None` (use
 ///   `get` for it).
 /// - `put` without a content type lets the service pick its default (S3 uses
 ///   `binary/octet-stream`), and `get` returns what the service reports, so it may be
 ///   `Some` even though none was given.
+/// - **Tenants** (RFC 0011): the `default` tenant keeps its files at the bucket root, as
+///   before tenants existed, so earlier files belong to `default` with no migration. Every
+///   other tenant keeps them under `_krusta/tenants/<tenant>/`, a prefix that `default`
+///   cannot use: its keys starting with `_krusta/tenants/` fail with `invalid_input`, and
+///   its listings skip that prefix. Returned keys never include the tenant.
 /// - Keys are [`BlobKey`]s, so they never hold a `.` or `..` segment that a URL would
-///   normalize away. A listed object whose key is not a valid `BlobKey` (written by
-///   another client) fails the listing with `backend`.
+///   normalize away. Once stored they must also fit R2's 1024-byte limit with the tenant
+///   prefix (for a tenant other than `default`); a longer one fails with `invalid_input`.
+///   A listed object whose key is not a valid `BlobKey` (written by another client) fails
+///   the listing with `backend`.
 ///
 /// ```no_run
 /// use krusta_cloudflare::R2BlobStore;
@@ -109,12 +129,13 @@ impl R2Credentials {
 /// # async fn demo() -> krusta_core::Result<()> {
 /// // CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY_ID, CLOUDFLARE_R2_SECRET_ACCESS_KEY.
 /// let blobs = R2BlobStore::from_env("my-bucket")?;
-/// // Files are kept per tenant; this store keeps `default` only for now.
-/// let tenant = TenantId::local();
+/// // Files are kept per tenant: the same key in two tenants names two files.
+/// let tenant = TenantId::try_from("acme")?;
 /// let key = BlobKey::try_from("reports/1.txt")?;
 /// blobs.put(&tenant, &key, b"hello".to_vec(), Some("text/plain")).await?;
 /// let blob = blobs.get(&tenant, &key).await?;
 /// assert_eq!(blob.map(|b| b.bytes), Some(b"hello".to_vec()));
+/// assert!(blobs.get(&TenantId::local(), &key).await?.is_none());
 /// # Ok(())
 /// # }
 /// ```
@@ -149,8 +170,6 @@ struct ListBucketResult {
     contents: Vec<ListedObject>,
     #[serde(default)]
     is_truncated: bool,
-    #[serde(default)]
-    next_continuation_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +316,33 @@ impl R2BlobStore {
         }
     }
 
+    /// One `ListObjectsV2` request: object keys under `prefix`, after `start_after`.
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: &PageRequest,
+        start_after: Option<&str>,
+    ) -> Result<ListBucketResult> {
+        let mut query = vec![
+            ("list-type", "2".to_owned()),
+            ("max-keys", page.effective_limit().to_string()),
+            ("prefix", prefix.to_owned()),
+        ];
+        if let Some(start_after) = start_after {
+            query.push(("start-after", start_after.to_owned()));
+        }
+        let response = self
+            .send(Method::GET, None, &query, Vec::new(), None)
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(s3_error(status, &read_error(response).await));
+        }
+        let body = read_body(response).await?;
+        let text = String::from_utf8(body).map_err(invalid_listing)?;
+        quick_xml::de::from_str(&text).map_err(invalid_listing)
+    }
+
     /// Signs and sends one request. `key: None` addresses the bucket itself.
     async fn send(
         &self,
@@ -346,6 +392,36 @@ impl R2BlobStore {
     }
 }
 
+/// The prefix of `tenant`'s objects: empty for `default`, `_krusta/tenants/<tenant>/` for
+/// every other tenant (a tenant id never contains `/`).
+fn tenant_root(tenant: &TenantId) -> String {
+    if tenant.is_local() {
+        String::new()
+    } else {
+        format!("{TENANT_ROOT}{tenant}/")
+    }
+}
+
+/// The object key that stores `key` for `tenant`. The [`BlobKey`] already rules out `.`
+/// and `..` segments; this checks what the tenant adds: `default` keys stay out of
+/// [`TENANT_ROOT`], and the prefixed key fits [`MAX_OBJECT_KEY_BYTES`].
+fn object_key(tenant: &TenantId, key: &BlobKey) -> Result<String> {
+    let key = key.as_str();
+    if tenant.is_local() && key.starts_with(TENANT_ROOT) {
+        return Err(Error::invalid_input(format!(
+            "blob keys of the `default` tenant cannot start with `{TENANT_ROOT}`, where \
+             other tenants keep their files"
+        )));
+    }
+    let object = format!("{}{key}", tenant_root(tenant));
+    if object.len() > MAX_OBJECT_KEY_BYTES {
+        return Err(Error::invalid_input(format!(
+            "blob keys must have at most {MAX_OBJECT_KEY_BYTES} bytes with the tenant prefix"
+        )));
+    }
+    Ok(object)
+}
+
 /// Reads an S3 XML error body; unknown bodies keep their text as the message.
 async fn read_error(response: Response) -> S3Error {
     let body = read_error_body(response).await;
@@ -378,6 +454,34 @@ fn last_modified(headers: &HeaderMap) -> Result<Timestamp> {
         })
 }
 
+/// A listed object as the tenant sees it: its key without the tenant prefix `root`.
+fn listed_meta(root: &str, object: &ListedObject) -> Result<BlobMeta> {
+    let updated_at = crate::sigv4::parse_iso8601_millis(&object.last_modified)
+        .map(Timestamp)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("invalid LastModified `{}`", object.last_modified),
+            )
+        })?;
+    let key = object.key.strip_prefix(root).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("listed key `{}` is outside the tenant prefix", object.key),
+        )
+    })?;
+    // An object that another client wrote may have a key Krusta never builds.
+    let key = BlobKey::try_from(key).map_err(|err| {
+        Error::new(ErrorCode::Backend, "the bucket lists an invalid blob key").with_source(err)
+    })?;
+    Ok(BlobMeta {
+        key,
+        size: object.size,
+        content_type: None,
+        updated_at,
+    })
+}
+
 /// A `ListObjectsV2` body that is not UTF-8 or not the expected XML.
 fn invalid_listing(err: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::new(
@@ -396,10 +500,10 @@ impl BlobStore for R2BlobStore {
         bytes: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<BlobMeta> {
-        ensure_local_tenant(tenant, "R2BlobStore")?;
+        let object = object_key(tenant, key)?;
         let size = bytes.len() as u64;
         let response = self
-            .send(Method::PUT, Some(key.as_str()), &[], bytes, content_type)
+            .send(Method::PUT, Some(&object), &[], bytes, content_type)
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -414,11 +518,9 @@ impl BlobStore for R2BlobStore {
     }
 
     async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
+        let object = object_key(tenant, key)?;
         let response = self
-            .send(Method::GET, Some(key.as_str()), &[], Vec::new(), None)
+            .send(Method::GET, Some(&object), &[], Vec::new(), None)
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -448,9 +550,9 @@ impl BlobStore for R2BlobStore {
     }
 
     async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
-        ensure_local_tenant(tenant, "R2BlobStore")?;
+        let object = object_key(tenant, key)?;
         let response = self
-            .send(Method::DELETE, Some(key.as_str()), &[], Vec::new(), None)
+            .send(Method::DELETE, Some(&object), &[], Vec::new(), None)
             .await?;
         let status = response.status();
         if status.is_success() {
@@ -469,61 +571,60 @@ impl BlobStore for R2BlobStore {
         prefix: &str,
         page: &PageRequest,
     ) -> Result<Page<BlobMeta>> {
-        if !tenant.is_local() {
+        let root = tenant_root(tenant);
+        if tenant.is_local() && prefix.starts_with(TENANT_ROOT) {
+            // Other tenants' files: `default` has none there.
             return Ok(Page {
                 items: Vec::new(),
                 next_cursor: None,
             });
         }
-        let mut query = vec![
-            ("list-type", "2".to_owned()),
-            ("max-keys", page.effective_limit().to_string()),
-            ("prefix", prefix.to_owned()),
-        ];
-        if let Some(cursor) = &page.cursor {
-            query.push(("continuation-token", cursor.clone()));
+        let mut start_after = page.cursor.as_ref().map(|key| format!("{root}{key}"));
+        loop {
+            let listing = self
+                .list_objects(&format!("{root}{prefix}"), page, start_after.as_deref())
+                .await?;
+            let last = listing.contents.last().map(|object| object.key.clone());
+            let mut items = Vec::with_capacity(listing.contents.len());
+            for object in listing.contents {
+                // A `default` listing skips the other tenants' files.
+                if root.is_empty() && object.key.starts_with(TENANT_ROOT) {
+                    continue;
+                }
+                items.push(listed_meta(&root, &object)?);
+            }
+            let next = match last {
+                Some(last) if listing.is_truncated => {
+                    if root.is_empty() && last.starts_with(TENANT_ROOT) {
+                        AFTER_TENANT_ROOT.to_owned()
+                    } else {
+                        last
+                    }
+                }
+                _ => {
+                    return Ok(Page {
+                        items,
+                        next_cursor: None,
+                    });
+                }
+            };
+            if items.is_empty() {
+                // The page held only other tenants' files: read on rather than answer
+                // with an empty page. `next` is past the last key read, so this ends.
+                start_after = Some(next);
+                continue;
+            }
+            let next_cursor = next.strip_prefix(&root).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Backend,
+                    format!("listed key `{next}` is outside the tenant prefix"),
+                )
+            })?;
+            return Ok(Page {
+                items,
+                next_cursor: Some(next_cursor.to_owned()),
+            });
         }
-        let response = self
-            .send(Method::GET, None, &query, Vec::new(), None)
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(s3_error(status, &read_error(response).await));
-        }
-        let body = read_body(response).await?;
-        let text = String::from_utf8(body).map_err(invalid_listing)?;
-        let listing: ListBucketResult = quick_xml::de::from_str(&text).map_err(invalid_listing)?;
-        let items = listing
-            .contents
-            .into_iter()
-            .map(|object| {
-                let updated_at = crate::sigv4::parse_iso8601_millis(&object.last_modified)
-                    .map(Timestamp)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Backend,
-                            format!("invalid LastModified `{}`", object.last_modified),
-                        )
-                    })?;
-                // An object that another client wrote may have a key Krusta never builds.
-                let key = BlobKey::try_from(object.key).map_err(|err| {
-                    Error::new(ErrorCode::Backend, "the bucket lists an invalid blob key")
-                        .with_source(err)
-                })?;
-                Ok(BlobMeta {
-                    key,
-                    size: object.size,
-                    content_type: None,
-                    updated_at,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let next_cursor = if listing.is_truncated {
-            listing.next_continuation_token
-        } else {
-            None
-        };
-        Ok(Page { items, next_cursor })
     }
 }
 
@@ -561,7 +662,6 @@ mod tests {
         assert_eq!(listing.contents[1].key, "a/2");
         assert_eq!(listing.contents[1].size, 6);
         assert!(listing.is_truncated);
-        assert!(listing.next_continuation_token.is_some());
 
         let empty: ListBucketResult = quick_xml::de::from_str(
             "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
@@ -577,6 +677,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(error.code, "NoSuchKey");
+    }
+
+    #[test]
+    fn object_keys_carry_the_tenant_except_in_default() {
+        let acme = TenantId::try_from("acme").unwrap();
+        let key = |k: &str| BlobKey::try_from(k).unwrap();
+        assert_eq!(object_key(&TenantId::local(), &key("a/b")).unwrap(), "a/b");
+        assert_eq!(
+            object_key(&acme, &key("a/b")).unwrap(),
+            "_krusta/tenants/acme/a/b"
+        );
+        // `default` cannot reach into other tenants' files; other tenants are confined to
+        // their prefix already.
+        let theirs = key("_krusta/tenants/acme/a/b");
+        let err = object_key(&TenantId::local(), &theirs).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        assert_eq!(
+            object_key(&acme, &theirs).unwrap(),
+            "_krusta/tenants/acme/_krusta/tenants/acme/a/b"
+        );
+        assert!(object_key(&TenantId::local(), &key("_krusta/tenants")).is_ok());
+        // Every key under the tenant root sorts before the point listings skip to.
+        assert!("_krusta/tenants/zzz/~" < AFTER_TENANT_ROOT);
+    }
+
+    #[test]
+    fn the_tenant_prefix_counts_toward_the_key_limit() {
+        let acme = TenantId::try_from("acme").unwrap();
+        let longest = BlobKey::try_from("k".repeat(MAX_OBJECT_KEY_BYTES)).unwrap();
+        assert!(object_key(&TenantId::local(), &longest).is_ok());
+        let err = object_key(&acme, &longest).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
     }
 
     #[test]

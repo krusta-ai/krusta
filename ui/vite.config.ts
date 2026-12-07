@@ -5,8 +5,10 @@ import { defineConfig } from "vitest/config";
 
 // The Studio is served by the Krusta binary under `/studio/` (see crates/krusta-studio).
 // `pnpm dev` proxies the API to a running `krusta dev` (KRUSTA_URL, default port 4111).
-export default defineConfig(({ mode }) => ({
-  base: "/studio/",
+export default defineConfig(({ command, mode }) => ({
+  // Built links are relative (`./assets/...`): the server rewrites them for its base path
+  // or CDN (crates/krusta-studio). `pnpm dev` serves under `/studio/`.
+  base: command === "build" ? "./" : "/studio/",
   plugins: [react(), tailwindcss()],
   resolve: {
     // Decoded so that a checkout path with spaces or non-ASCII characters still resolves.

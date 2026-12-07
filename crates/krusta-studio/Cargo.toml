@@ -17,6 +17,8 @@ include = ["src/**", "assets/**", "build.rs", "Cargo.toml", "README.md"]
 
 [dependencies]
 axum.workspace = true
+# Errors of `StudioBuilder::build` (AGENTS.md rule 10).
+krusta-core.workspace = true
 rust-embed.workspace = true
 # `spawn_blocking` for embedded-file reads, which touch the disk in debug builds.
 tokio.workspace = true

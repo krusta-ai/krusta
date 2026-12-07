@@ -1,19 +1,30 @@
 //! [`ThreadStore`] and [`RunStore`] on Redis.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
+use krusta_core::claim::{
+    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
 };
-use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
+    resource_owner_key,
+};
+use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
+use krusta_core::principal::PrincipalKey;
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::{Error, ErrorCode, Result};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, RedisResult, Script};
 
+use crate::claims::{
+    CLAIM_RUN, HOLD_LEASE, LIST_LAPSED_CLAIMS, PUT_FENCED_CHECKPOINT, RELEASE_CLAIM, RELEASE_LEASE,
+    RENEW_CLAIM, TRANSITION_FENCED_RUN, claim_from, lapsed_from, lapsed_member, lease_from,
+    terminal,
+};
 use crate::{ORDER_DIGITS, decode, encode};
 
 /// Default key prefix of [`RedisStore`].
@@ -118,17 +129,34 @@ return 1
 /// A [`Store`](krusta_core::connector::Store) on Redis: threads, messages, runs,
 /// checkpoints and queued-run records.
 ///
-/// Key layout, under the store prefix `P` (default `krusta:`):
+/// Every key starts with the tenant (RFC 0011): the same id in two tenants names two
+/// records, and every method works under one tenant's keys. Key layout, under the store
+/// prefix `P` (default `krusta:`) and the tenant `T`:
 ///
 /// | Key | Type | Holds |
 /// |---|---|---|
-/// | `P thread:<thread_id>` | string | the thread, as JSON |
-/// | `P messages:<thread_id>` | list | the thread's messages, as JSON, oldest first |
-/// | `P threads:<resource_id>` | sorted set | index of the resource's threads (see below) |
-/// | `P thread_index:<thread_id>` | hash | the thread's index key (`index`) and member (`member`) |
-/// | `P run:<run_id>` | string | the run, as JSON |
-/// | `P checkpoints:<run_id>` | list | the run's checkpoints, as JSON; index = `seq` |
-/// | `P queued_run:<run_id>` | string | the run's [`QueuedRun`] record, as JSON |
+/// | `P t/T/thread:<thread_id>` | string | the thread, as JSON |
+/// | `P t/T/messages:<thread_id>` | list | the thread's messages, as JSON, oldest first |
+/// | `P t/T/threads:<resource_id>` | sorted set | index of the resource's threads (see below) |
+/// | `P t/T/thread_index:<thread_id>` | hash | the thread's index key (`index`) and member (`member`) |
+/// | `P t/T/run:<run_id>` | string | the run, as JSON |
+/// | `P t/T/checkpoints:<run_id>` | list | the run's checkpoints, as JSON; index = `seq` |
+/// | `P t/T/queued_run:<run_id>` | string | the run's [`QueuedRun`] record, as JSON |
+/// | `P t/T/resources:<resource_id>` | hash | the [`Resource`]s of that id, as JSON, by owner key (empty for no owner) |
+/// | `P t/T/run_claim:<run_id>` | hash | the run's latest claim (RFC 0012): `owner`, `generation`, `expires_at`, `takeovers`, `released` |
+/// | `P run_claims` | sorted set | unreleased claims of every tenant by `expires_at`, as `<tenant>/<run_id>`, for recovery |
+/// | `P lease:<name>` | hash | a named lease: `owner`, `expires_at` |
+/// | `P store_version` | string | the version of this layout ([`migrate`](Self::migrate)) |
+///
+/// Neither ids nor tenants hold `/`, so the tenant segment is unambiguous; the fixed `t/`
+/// keeps a tenant id from spelling the keys of [`RedisCache`](crate::RedisCache) or
+/// [`RedisQueue`](crate::RedisQueue) (`P cache:`, `P queue:`) under a shared prefix.
+///
+/// Run claims (RFC 0012) and named leases are Lua scripts too: each checks the fence, the
+/// expiry or the holder and writes in one atomic step, by the Redis server's clock
+/// (`TIME`), so workers' clocks never have to agree. A claim is kept after a release so its
+/// generation keeps growing; the `run_claims` index holds only unreleased claims, and the
+/// recovery listing skips runs that are gone or finished.
 ///
 /// A queued-run record is independent of the run key: writing, replacing or deleting one
 /// never touches the other. `transition_run` is a Lua script that compares the stored
@@ -168,36 +196,108 @@ impl RedisStore {
         }
     }
 
-    /// Connects to `url` (see [`crate::connect`]).
+    /// Connects to `url` (see [`crate::connect`]) and runs [`migrate`](Self::migrate) under
+    /// the default prefix. A store with another prefix calls `migrate` itself after
+    /// [`with_prefix`](Self::with_prefix).
     pub async fn connect(url: &str) -> Result<Self> {
-        Ok(Self::new(crate::connect(url).await?))
+        let store = Self::new(crate::connect(url).await?);
+        store.migrate().await?;
+        Ok(store)
     }
 
-    /// Replaces the key prefix (default `krusta:`).
+    /// Brings the keys under the store prefix to the layout of this release, and records
+    /// its version in `<prefix>store_version`. Idempotent, and safe to run from several
+    /// processes at once; see the [crate docs](crate#migrations).
+    ///
+    /// [`new`](Self::new) does not call it; [`connect`](Self::connect) does. Fails with
+    /// `backend` when an earlier record names a tenant that is not a valid
+    /// [`TenantId`], before moving anything, or when the store was written by a newer
+    /// release.
+    pub async fn migrate(&self) -> Result<()> {
+        crate::migrate::migrate(&self.conn, &self.prefix).await
+    }
+
+    /// Replaces the key prefix (default `krusta:`). A [`RedisCache`](crate::RedisCache)
+    /// must not use the same prefix; see the [crate docs](crate#deployment-notes).
     #[must_use]
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
         self
     }
 
-    fn key(&self, kind: &str, id: &str) -> String {
-        format!("{}{kind}:{id}", self.prefix)
+    /// The key `<prefix>t/<tenant>/<kind>:<id>`. Ids and tenants never hold `/`, so a
+    /// tenant can never make the key of another tenant.
+    fn key(&self, tenant: &TenantId, kind: &str, id: &str) -> String {
+        format!("{}t/{tenant}/{kind}:{id}", self.prefix)
     }
 
-    fn thread_key(&self, id: &ThreadId) -> String {
-        self.key("thread", id.as_str())
+    fn thread_key(&self, tenant: &TenantId, id: &ThreadId) -> String {
+        self.key(tenant, "thread", id.as_str())
     }
 
-    fn messages_key(&self, id: &ThreadId) -> String {
-        self.key("messages", id.as_str())
+    fn messages_key(&self, tenant: &TenantId, id: &ThreadId) -> String {
+        self.key(tenant, "messages", id.as_str())
     }
 
-    fn index_entry_key(&self, id: &ThreadId) -> String {
-        self.key("thread_index", id.as_str())
+    fn index_entry_key(&self, tenant: &TenantId, id: &ThreadId) -> String {
+        self.key(tenant, "thread_index", id.as_str())
     }
 
-    fn index_key(&self, resource: &ResourceId) -> String {
-        self.key("threads", resource.as_str())
+    fn index_key(&self, tenant: &TenantId, resource: &ResourceId) -> String {
+        self.key(tenant, "threads", resource.as_str())
+    }
+
+    fn claim_key(&self, tenant: &TenantId, run: &RunId) -> String {
+        self.key(tenant, "run_claim", run.as_str())
+    }
+
+    /// The index of unreleased claims by expiry, across tenants (RFC 0012 recovery).
+    fn lapsed_index_key(&self) -> String {
+        format!("{}run_claims", self.prefix)
+    }
+
+    fn lease_key(&self, name: &LeaseName) -> String {
+        format!("{}lease:{name}", self.prefix)
+    }
+}
+
+/// The `conflict` of a fence that is no longer current.
+fn stale(fence: &Fence) -> Error {
+    Error::conflict(format!("the claim {fence} is no longer held"))
+}
+
+/// The answer of a checkpoint script: -1 on success, otherwise the expected seq.
+fn checkpoint_written(expected: i64, checkpoint: &Checkpoint) -> Result<()> {
+    if expected < 0 {
+        Ok(())
+    } else {
+        Err(Error::conflict(format!(
+            "checkpoint seq {} for run `{}`, expected {expected}",
+            checkpoint.seq, checkpoint.run_id
+        )))
+    }
+}
+
+/// The checks of `transition_run` on its arguments.
+fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
+    if to.id != *id {
+        return Err(Error::invalid_input(format!(
+            "transition_run: run `{}` given for id `{id}`",
+            to.id
+        )));
+    }
+    ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+/// The answer of a transition script: 1 replaced, 0 not, -1 unreadable status.
+fn transitioned(replaced: i64, id: &RunId) -> Result<bool> {
+    match replaced {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(Error::new(
+            ErrorCode::Backend,
+            format!("run `{id}` stored in redis has no readable status"),
+        )),
     }
 }
 
@@ -239,14 +339,12 @@ fn to_isize(n: usize) -> Result<isize> {
 #[async_trait]
 impl ThreadStore for RedisStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
-        // No tenant in the keys until the backend keys by tenant (RFC 0011).
-        ensure_local_tenant(&thread.tenant_id, "RedisStore")?;
         let json = encode(thread)?;
         let mut conn = self.conn.clone();
         let created: i64 = CREATE_THREAD
-            .key(self.thread_key(&thread.id))
-            .key(self.index_key(&thread.resource_id))
-            .key(self.index_entry_key(&thread.id))
+            .key(self.thread_key(&thread.tenant_id, &thread.id))
+            .key(self.index_key(&thread.tenant_id, &thread.resource_id))
+            .key(self.index_entry_key(&thread.tenant_id, &thread.id))
             .arg(json)
             .arg(index_member(thread))
             .invoke_async(&mut conn)
@@ -263,12 +361,9 @@ impl ThreadStore for RedisStore {
     }
 
     async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
-            .get(self.thread_key(id))
+            .get(self.thread_key(tenant, id))
             .await
             .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
@@ -280,12 +375,6 @@ impl ThreadStore for RedisStore {
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         let start = match &page.cursor {
             Some(cursor) => {
                 check_thread_cursor(cursor)?;
@@ -293,29 +382,23 @@ impl ThreadStore for RedisStore {
             }
             None => "-".to_owned(),
         };
-        let limit = page.effective_limit();
         let mut conn = self.conn.clone();
-        let mut members: Vec<String> = redis::cmd("ZRANGE")
-            .arg(self.index_key(resource))
+        let members: Vec<String> = redis::cmd("ZRANGE")
+            .arg(self.index_key(tenant, resource))
             .arg(start)
             .arg("+")
             .arg("BYLEX")
             .arg("LIMIT")
             .arg(0)
-            .arg(limit + 1)
+            .arg(page.limit_plus_one())
             .query_async(&mut conn)
             .await
             .map_err(crate::redis_error)?;
-        let next_cursor = if members.len() > limit {
-            members.truncate(limit);
-            members.last().cloned()
-        } else {
-            None
-        };
+        let (members, next_cursor) = page.split_overfetch(members, Clone::clone);
         let keys: Vec<String> = members
             .iter()
             .filter_map(|member| member.get(ORDER_DIGITS + 1..))
-            .map(|id| self.key("thread", id))
+            .map(|id| self.key(tenant, "thread", id))
             .collect();
         let items = if keys.is_empty() {
             Vec::new()
@@ -336,12 +419,11 @@ impl ThreadStore for RedisStore {
     }
 
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
-        ensure_local_tenant(tenant, "RedisStore")?;
         let mut conn = self.conn.clone();
         let _: i64 = DELETE_THREAD
-            .key(self.thread_key(id))
-            .key(self.messages_key(id))
-            .key(self.index_entry_key(id))
+            .key(self.thread_key(tenant, id))
+            .key(self.messages_key(tenant, id))
+            .key(self.index_entry_key(tenant, id))
             .invoke_async(&mut conn)
             .await
             .map_err(crate::redis_error)?;
@@ -354,15 +436,14 @@ impl ThreadStore for RedisStore {
         thread: &ThreadId,
         messages: &[Message],
     ) -> Result<()> {
-        ensure_local_tenant(tenant, "RedisStore")?;
         let jsons = messages
             .iter()
             .map(encode)
             .collect::<Result<Vec<String>>>()?;
         let mut conn = self.conn.clone();
         let appended: i64 = APPEND_MESSAGES
-            .key(self.thread_key(thread))
-            .key(self.messages_key(thread))
+            .key(self.thread_key(tenant, thread))
+            .key(self.messages_key(tenant, thread))
             .arg(jsons)
             .invoke_async(&mut conn)
             .await
@@ -380,75 +461,89 @@ impl ThreadStore for RedisStore {
         thread: &ThreadId,
         page: &PageRequest,
     ) -> Result<Page<Message>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         let start = parse_offset(page.cursor.as_deref())?;
         let limit = page.effective_limit();
         let mut conn = self.conn.clone();
         // One extra item tells whether there is a next page.
-        let mut jsons: Vec<String> = conn
+        let jsons: Vec<String> = conn
             .lrange(
-                self.messages_key(thread),
+                self.messages_key(tenant, thread),
                 to_isize(start)?,
                 to_isize(start.saturating_add(limit))?,
             )
             .await
             .map_err(crate::redis_error)?;
-        let next_cursor = (jsons.len() > limit).then(|| (start + limit).to_string());
-        jsons.truncate(limit);
+        let (jsons, next_cursor) = page.split_overfetch(jsons, |_| (start + limit).to_string());
         let items = jsons
             .iter()
             .map(|json| decode(json))
             .collect::<Result<Vec<Message>>>()?;
         Ok(Page { items, next_cursor })
     }
+
+    async fn put_resource(&self, resource: &Resource) -> Result<()> {
+        let owner_key = resource.owner_key()?;
+        let json = encode(resource)?;
+        let mut conn = self.conn.clone();
+        let result: RedisResult<i64> = conn
+            .hset(
+                self.key(&resource.tenant_id, "resources", resource.id.as_str()),
+                owner_key,
+                json,
+            )
+            .await;
+        result.map(|_| ()).map_err(crate::redis_error)
+    }
+
+    async fn get_resource(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&PrincipalKey>,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>> {
+        let mut conn = self.conn.clone();
+        let json: Option<String> = conn
+            .hget(
+                self.key(tenant, "resources", id.as_str()),
+                resource_owner_key(owner),
+            )
+            .await
+            .map_err(crate::redis_error)?;
+        json.map(|json| decode(&json)).transpose()
+    }
 }
 
 #[async_trait]
 impl RunStore for RedisStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        ensure_local_tenant(&run.tenant_id, "RedisStore")?;
         let json = encode(run)?;
         let mut conn = self.conn.clone();
-        let result: RedisResult<()> = conn.set(self.key("run", run.id.as_str()), json).await;
+        let result: RedisResult<()> = conn
+            .set(self.key(&run.tenant_id, "run", run.id.as_str()), json)
+            .await;
         result.map_err(crate::redis_error)
     }
 
     async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
-            .get(self.key("run", id.as_str()))
+            .get(self.key(tenant, "run", id.as_str()))
             .await
             .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        ensure_local_tenant(tenant, "RedisStore")?;
         let json = encode(checkpoint)?;
         let mut conn = self.conn.clone();
         let expected: i64 = PUT_CHECKPOINT
-            .key(self.key("checkpoints", checkpoint.run_id.as_str()))
+            .key(self.key(tenant, "checkpoints", checkpoint.run_id.as_str()))
             .arg(checkpoint.seq)
             .arg(json)
             .invoke_async(&mut conn)
             .await
             .map_err(crate::redis_error)?;
-        if expected < 0 {
-            Ok(())
-        } else {
-            Err(Error::conflict(format!(
-                "checkpoint seq {} for run `{}`, expected {expected}",
-                checkpoint.seq, checkpoint.run_id
-            )))
-        }
+        checkpoint_written(expected, checkpoint)
     }
 
     async fn latest_checkpoint(
@@ -456,12 +551,9 @@ impl RunStore for RedisStore {
         tenant: &TenantId,
         run: &RunId,
     ) -> Result<Option<Checkpoint>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
-            .lindex(self.key("checkpoints", run.as_str()), -1)
+            .lindex(self.key(tenant, "checkpoints", run.as_str()), -1)
             .await
             .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
@@ -474,31 +566,17 @@ impl RunStore for RedisStore {
         from: RunStatus,
         to: &Run,
     ) -> Result<bool> {
-        if to.id != *id {
-            return Err(Error::invalid_input(format!(
-                "transition_run: run `{}` given for id `{id}`",
-                to.id
-            )));
-        }
-        ensure_same_tenant(tenant, &to.tenant_id)?;
-        ensure_local_tenant(tenant, "RedisStore")?;
+        check_transition(tenant, id, to)?;
         let json = encode(to)?;
         let mut conn = self.conn.clone();
         let replaced: i64 = TRANSITION_RUN
-            .key(self.key("run", id.as_str()))
+            .key(self.key(tenant, "run", id.as_str()))
             .arg(from.as_str())
             .arg(json)
             .invoke_async(&mut conn)
             .await
             .map_err(crate::redis_error)?;
-        match replaced {
-            1 => Ok(true),
-            0 => Ok(false),
-            _ => Err(Error::new(
-                ErrorCode::Backend,
-                format!("run `{id}` stored in redis has no readable status"),
-            )),
-        }
+        transitioned(replaced, id)
     }
 
     async fn put_queued_run(
@@ -508,30 +586,200 @@ impl RunStore for RedisStore {
         queued: &QueuedRun,
     ) -> Result<()> {
         ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
-        ensure_local_tenant(tenant, "RedisStore")?;
         let json = encode(queued)?;
         let mut conn = self.conn.clone();
-        let result: RedisResult<()> = conn.set(self.key("queued_run", id.as_str()), json).await;
+        let result: RedisResult<()> = conn
+            .set(self.key(tenant, "queued_run", id.as_str()), json)
+            .await;
         result.map_err(crate::redis_error)
     }
 
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let mut conn = self.conn.clone();
         let json: Option<String> = conn
-            .get(self.key("queued_run", id.as_str()))
+            .get(self.key(tenant, "queued_run", id.as_str()))
             .await
             .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
-        ensure_local_tenant(tenant, "RedisStore")?;
         let mut conn = self.conn.clone();
-        let result: RedisResult<i64> = conn.del(self.key("queued_run", id.as_str())).await;
+        let result: RedisResult<i64> = conn.del(self.key(tenant, "queued_run", id.as_str())).await;
         result.map(|_| ()).map_err(crate::redis_error)
+    }
+
+    async fn claim_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<ClaimOutcome> {
+        let mut conn = self.conn.clone();
+        let reply: Vec<String> = CLAIM_RUN
+            .key(self.key(tenant, "run", id.as_str()))
+            .key(self.claim_key(tenant, id))
+            .key(self.lapsed_index_key())
+            .arg(owner.as_str())
+            .arg(ttl.as_millis())
+            .arg(lapsed_member(tenant, id))
+            .arg(&terminal()[..])
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        match reply.split_first() {
+            Some((outcome, fields)) => match outcome.as_str() {
+                "claimed" => Ok(ClaimOutcome::Claimed(claim_from(tenant, id, fields)?)),
+                "held" => Ok(ClaimOutcome::Held(claim_from(tenant, id, fields)?)),
+                "finished" => Ok(ClaimOutcome::Finished),
+                "missing" => Err(Error::not_found("run", id.as_str())),
+                _ => Err(Error::new(
+                    ErrorCode::Backend,
+                    format!("run `{id}` stored in redis has no readable status"),
+                )),
+            },
+            None => Err(Error::new(
+                ErrorCode::Backend,
+                "an empty claim reply from Redis",
+            )),
+        }
+    }
+
+    async fn renew_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &Fence,
+        ttl: ClaimTtl,
+    ) -> Result<RunClaim> {
+        let id = fence.run_id();
+        let mut conn = self.conn.clone();
+        let reply: Vec<String> = RENEW_CLAIM
+            .key(self.key(tenant, "run", id.as_str()))
+            .key(self.claim_key(tenant, id))
+            .key(self.lapsed_index_key())
+            .arg(fence.generation())
+            .arg(ttl.as_millis())
+            .arg(lapsed_member(tenant, id))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        match reply.split_first() {
+            Some((outcome, fields)) if outcome == "renewed" => claim_from(tenant, id, fields),
+            Some((outcome, _)) if outcome == "missing" => Err(Error::not_found("run", id.as_str())),
+            _ => Err(stale(fence)),
+        }
+    }
+
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        let id = fence.run_id();
+        let mut conn = self.conn.clone();
+        let _: i64 = RELEASE_CLAIM
+            .key(self.claim_key(tenant, id))
+            .key(self.lapsed_index_key())
+            .arg(fence.generation())
+            .arg(lapsed_member(tenant, id))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        Ok(())
+    }
+
+    async fn put_fenced_checkpoint(
+        &self,
+        tenant: &TenantId,
+        checkpoint: &Checkpoint,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, &checkpoint.run_id)?;
+        let json = encode(checkpoint)?;
+        let mut conn = self.conn.clone();
+        let expected: i64 = PUT_FENCED_CHECKPOINT
+            .key(self.claim_key(tenant, &checkpoint.run_id))
+            .key(self.key(tenant, "checkpoints", checkpoint.run_id.as_str()))
+            .arg(fence.generation())
+            .arg(checkpoint.seq)
+            .arg(json)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        if expected == -2 {
+            return Err(stale(fence));
+        }
+        checkpoint_written(expected, checkpoint)
+    }
+
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &Fence,
+    ) -> Result<bool> {
+        check_transition(tenant, id, to)?;
+        ensure_fence_for(fence, id)?;
+        let json = encode(to)?;
+        let mut conn = self.conn.clone();
+        let replaced: i64 = TRANSITION_FENCED_RUN
+            .key(self.key(tenant, "run", id.as_str()))
+            .key(self.claim_key(tenant, id))
+            .arg(fence.generation())
+            .arg(from.as_str())
+            .arg(json)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        if replaced == -2 {
+            return Err(stale(fence));
+        }
+        transitioned(replaced, id)
+    }
+
+    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+        let grace = lapse_grace(grace)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.clone();
+        let rows: Vec<Vec<String>> = LIST_LAPSED_CLAIMS
+            .key(self.lapsed_index_key())
+            .arg(grace)
+            .arg(limit)
+            .arg(&self.prefix)
+            .arg(&terminal()[..])
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        rows.iter().map(|row| lapsed_from(row)).collect()
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        let mut conn = self.conn.clone();
+        let reply: Vec<String> = HOLD_LEASE
+            .key(self.lease_key(name))
+            .arg(owner.as_str())
+            .arg(ttl.as_millis())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        lease_from(name, owner, &reply)
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let _: i64 = RELEASE_LEASE
+            .key(self.lease_key(name))
+            .arg(owner.as_str())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        Ok(())
     }
 }
 
