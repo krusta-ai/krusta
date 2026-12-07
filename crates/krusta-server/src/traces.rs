@@ -79,6 +79,13 @@ impl StoredTrace {
                 span_count: 0,
                 agent_id: None,
                 run_id: None,
+                // This buffer does not collect run ids; the server reads each trace.
+                run_ids: Vec::new(),
+                run_ids_complete: false,
+                thread_id: None,
+                error_count: 0,
+                input_tokens: 0,
+                output_tokens: 0,
             },
             root_has_parent: first.parent_span_id.is_some(),
         };
@@ -267,6 +274,7 @@ impl TraceQuery for MemoryTraces {
         Ok(Some(TraceDetail {
             trace_id: trace_id.clone(),
             spans,
+            truncated: false,
         }))
     }
 }

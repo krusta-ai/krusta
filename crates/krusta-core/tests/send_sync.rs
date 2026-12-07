@@ -2,6 +2,8 @@
 //! 12 and 35). This file only has to compile.
 
 use krusta_core::cancel::{CancelOnDrop, CancellationToken, Cancelled};
+use krusta_core::connector::TraceStore;
+use krusta_core::observe::{AggregateQuery, RetentionPolicy, SpanFilter, TraceFilter};
 use krusta_core::runner::{Extensions, RequestContext};
 use krusta_core::tool::ToolContext;
 
@@ -13,6 +15,11 @@ const _: () = {
     assert_send_sync::<Extensions>();
     assert_send_sync::<RequestContext>();
     assert_send_sync::<ToolContext>();
+    assert_send_sync::<SpanFilter>();
+    assert_send_sync::<TraceFilter>();
+    assert_send_sync::<AggregateQuery>();
+    assert_send_sync::<RetentionPolicy>();
+    assert_send_sync::<std::sync::Arc<dyn TraceStore>>();
 };
 
 #[cfg(feature = "memory")]

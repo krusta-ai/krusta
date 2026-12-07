@@ -155,11 +155,11 @@ pub enum StatusFilter { Unset, Ok, Error }
 pub struct SpanFilter {
     #[serde(default)]
     pub time: TimeRange,
-    /// Any of these kinds; empty means any kind. A kind name the server does not know is
-    /// rejected with `invalid_input` while the filter is built; `custom` itself is
-    /// accepted. Because `SpanKind` reads unknown names as `Custom`, the wire form of the
-    /// filter holds the kind names as strings (`Vec<String>` in its JSON Schema) and
-    /// `TryFrom` maps them with `SpanKind::as_str`, rejecting any other name.
+    /// Any of up to 16 kinds; empty means any kind. A kind name the server does not
+    /// know is rejected with `invalid_input` while the filter is read; `custom` itself is
+    /// accepted. `SpanKind` reads unknown names as `Custom`, so the field is read with a
+    /// `deserialize_with` function that reads each name through serde and refuses one
+    /// that comes back as a different kind; the JSON Schema lists the known kinds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<SpanKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +210,11 @@ pub struct TraceFilter {
 }
 ```
 
-Filters validate once, in `TryFrom` of their wire form (rule 32): too many attribute
+Filters validate once, in `TryFrom` of their wire form (rule 32), through small
+validated types: `FilterText` (1 to 256 bytes) for every string in a filter,
+`BoundedVec<T, MIN, MAX>` for every list with a length limit, `Percentile` (1 to 99),
+`TimeRange::new` for the order of its ends, and `AggregateQuery` (private fields, built
+with `new` and `with_*` setters or read from JSON) for the limits that span fields: too many attribute
 conditions, an empty `In`, an inverted time range or an unknown key format answer
 `invalid_input` before the store is called.
 
@@ -446,7 +450,8 @@ pub struct AggregateRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_start_ms: Option<i64>,
     /// One value per `group_by` entry, in order; `null` when the span has no value.
-    pub group: Vec<Option<ScalarValue>>,
+    /// `GroupValue` is `ScalarValue` without the 256-byte cap of filter strings.
+    pub group: Vec<Option<GroupValue>>,
     /// One value per measure, in order; `null` when no span had a value.
     pub values: Vec<Option<f64>>,
 }
@@ -514,7 +519,8 @@ Two tables, created by a new migration in each backend, `tenant_id` first in eve
 
 `write_spans` upserts the spans and recomputes the summary of each touched trace in the
 same transaction. Times are stored as signed 64-bit integers (Postgres has no unsigned);
-a span time above `i64::MAX` nanoseconds (year 2262) answers `invalid_input`.
+a span time above `i64::MAX` nanoseconds (year 2262) answers `invalid_input`, and
+`TimeRange` and `DurationNanos` refuse values above it, so queries agree on every backend.
 
 A `has_span` filter is an `EXISTS` subquery on `krusta_spans` for the same tenant and
 trace.
