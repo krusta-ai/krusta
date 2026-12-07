@@ -38,6 +38,8 @@ pub struct Studio {
     /// The API URLs the UI may call; the first is the default. Same-origin
     /// (`/v1`) when no server was given.
     api_urls: Vec<String>,
+    /// The API prefix (`/v1`), so a Studio at the root leaves those paths to the API.
+    api_prefix: String,
     /// Where `assets/` and the other built files are fetched from, without a trailing
     /// slash: the base path, or the asset URL.
     asset_base: String,
@@ -51,6 +53,7 @@ impl Default for Studio {
         Self {
             base_path: DEFAULT_BASE_PATH.to_owned(),
             api_urls,
+            api_prefix: DEFAULT_API_PREFIX.to_owned(),
             asset_base: DEFAULT_BASE_PATH.to_owned(),
             csp: content_security_policy(&[], None),
         }
@@ -83,6 +86,11 @@ impl Studio {
     /// The base path as a route prefix: `""` for the root.
     pub(crate) fn route_prefix(&self) -> &str {
         &self.base_path
+    }
+
+    /// The API prefix, `/v1` by default.
+    pub(crate) fn api_prefix(&self) -> &str {
+        &self.api_prefix
     }
 
     /// Where the built files are fetched from, without a trailing slash.
@@ -170,7 +178,7 @@ impl StudioBuilder {
             .transpose()?;
 
         let api_urls = if servers.is_empty() {
-            vec![api_prefix]
+            vec![api_prefix.clone()]
         } else {
             servers
                 .iter()
@@ -184,6 +192,7 @@ impl StudioBuilder {
         Ok(Studio {
             base_path,
             api_urls,
+            api_prefix,
             asset_base,
             csp,
         })
@@ -267,10 +276,34 @@ impl HttpUrl {
         if authority.as_str().contains('@') {
             return Err(invalid("must not hold a user name or password"));
         }
+        // `Uri` accepts sub-delimiters (`;`, `,`, `'`) in a host, which would break the
+        // Content-Security-Policy the origin goes into: allow only DNS names, IPv4 and
+        // bracketed IPv6 literals, and a numeric port.
+        let host = authority.host();
+        let host_ok = if let Some(ip) = host.strip_prefix('[') {
+            ip.strip_suffix(']').is_some_and(|ip| {
+                !ip.is_empty()
+                    && ip
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            })
+        } else {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        };
+        if !host_ok {
+            return Err(invalid("has an invalid host"));
+        }
+        if authority.as_str().ends_with(':') {
+            return Err(invalid("has an empty port"));
+        }
         if uri.query().is_some() {
             return Err(invalid("must not have a query"));
         }
-        let path = parse_path(what, uri.path(), Root::Allowed)?;
+        let path = parse_path(what, uri.path(), Root::Allowed)
+            .map_err(|err| invalid("has an invalid path").with_source(err))?;
         let origin = format!("{scheme}://{}", authority.as_str().to_ascii_lowercase());
         Ok(Self {
             url: format!("{origin}{path}"),
@@ -410,6 +443,12 @@ mod tests {
             "https://agents.example.com/#top",
             "https://agents.example.com/a/../b",
             "https://agents example.com",
+            "https://a;b.example.com",
+            "https://a,b.example.com",
+            "https://a'b",
+            "https://x.com:",
+            "https://cdn;script-src",
+            "https://[zz]",
             "javascript:alert(1)",
         ] {
             let err = Studio::builder().server_url(input).build().unwrap_err();
@@ -417,6 +456,38 @@ mod tests {
             let err = Studio::builder().asset_url(input).build().unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidInput, "{input}");
         }
+    }
+
+    #[test]
+    fn accepts_ip_hosts_and_ports() {
+        let studio = Studio::builder()
+            .server_url("http://[::1]:4111")
+            .server_url("http://127.0.0.1:4111/")
+            .build()
+            .unwrap();
+        assert_eq!(
+            studio.api_urls(),
+            ["http://[::1]:4111/v1", "http://127.0.0.1:4111/v1"]
+        );
+    }
+
+    #[test]
+    fn url_errors_name_the_whole_url() {
+        let err = Studio::builder()
+            .server_url("https://a.example.com/a%20b")
+            .build()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("https://a.example.com/a%20b"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn studio_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Studio>();
+        assert_send_sync::<StudioBuilder>();
     }
 
     #[test]

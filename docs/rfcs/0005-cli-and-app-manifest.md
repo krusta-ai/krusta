@@ -224,7 +224,9 @@ impl StudioBuilder {
 - The `Content-Security-Policy` adds each server origin to `connect-src` and the asset
   origin to `default-src`, `script-src`, `style-src` and `img-src`. The UI can only call the
   servers the Studio was started with.
-- The UI keeps the chosen server and one access token per server in local storage. When
+- The UI keeps the chosen server and one access token per server in local storage. A
+  `?token=` link stores its token for the server named by `?server=`, or the default,
+  never for the server picked earlier. When
   the server in use does not answer, a connect form replaces the page: it names the URL,
   says that a remote server must allow the Studio's origin in its CORS settings
   (`CorsConfig::allow_origin` in `krusta-server`), and lets the user pick another server.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { apiPath, chooseServer, DEFAULT_CONFIG, parseConfig, serverHost, tokenKey } from "./servers";
+import { apiPath, chooseServer, DEFAULT_CONFIG, linkServer, parseConfig, serverHost, serverKey, tokenKey } from "./servers";
 
 describe("parseConfig", () => {
   it("reads the meta values", () => {
@@ -50,5 +50,27 @@ describe("tokenKey", () => {
     expect(tokenKey("/v1")).toBe("krusta.studio.token");
     expect(tokenKey("https://a.example.com/v1")).toBe("krusta.studio.token@https://a.example.com/v1");
     expect(tokenKey("https://a.example.com/v1")).not.toBe(tokenKey("https://b.example.com/v1"));
+  });
+});
+
+describe("serverKey", () => {
+  it("keys per server", () => {
+    expect(serverKey("krusta.studio.lastAgent", "/v1")).toBe("krusta.studio.lastAgent");
+    expect(serverKey("krusta.studio.lastAgent", "https://a.example.com/v1")).toBe(
+      "krusta.studio.lastAgent@https://a.example.com/v1",
+    );
+  });
+});
+
+describe("linkServer", () => {
+  const urls = ["https://a.example.com/v1", "https://b.example.com/v1"];
+
+  it("is the server the link names, if offered", () => {
+    expect(linkServer(urls, "https://b.example.com/v1")).toBe("https://b.example.com/v1");
+  });
+
+  it("is the default otherwise, whatever was picked before", () => {
+    expect(linkServer(urls, null)).toBe("https://a.example.com/v1");
+    expect(linkServer(urls, "https://evil.example.com/v1")).toBe("https://a.example.com/v1");
   });
 });

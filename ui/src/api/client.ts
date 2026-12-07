@@ -4,7 +4,7 @@
 // `?token=` in the URL (then removed from the address bar) or from the Settings form.
 
 import { parseEnvelope, type StreamEvent } from "../lib/events";
-import { apiPath, chooseServer, parseConfig, tokenKey, type StudioConfig } from "../lib/servers";
+import { apiPath, chooseServer, linkServer, parseConfig, tokenKey, type StudioConfig } from "../lib/servers";
 import { SseParser } from "../lib/sse";
 import type {
   AgentInfo,
@@ -31,23 +31,39 @@ function readConfig(): StudioConfig {
 /** The settings the server wrote into the page: base path and API URLs. */
 export const studioConfig: StudioConfig = readConfig();
 
+// Read once per page: another tab switching server must not move this tab, whose cached
+// data belongs to the server it started with.
+let currentServer: string | undefined;
+
 /** The API URL in use: the one picked in this browser, or the server's default. */
 export function getServer(): string {
-  return chooseServer(studioConfig.apiUrls, window.localStorage.getItem(SERVER_KEY));
+  currentServer ??= chooseServer(
+    studioConfig.apiUrls,
+    typeof window === "undefined" ? null : window.localStorage.getItem(SERVER_KEY),
+  );
+  return currentServer;
 }
 
 /** Switches to another of the offered API URLs; an unknown one is ignored. */
 export function setServer(apiUrl: string): void {
-  if (studioConfig.apiUrls.includes(apiUrl)) window.localStorage.setItem(SERVER_KEY, apiUrl);
+  if (!studioConfig.apiUrls.includes(apiUrl)) return;
+  currentServer = apiUrl;
+  window.localStorage.setItem(SERVER_KEY, apiUrl);
 }
 
-/** Reads `?token=` once, stores it and removes it from the address bar. */
+/**
+ * Reads `?token=` (and `?server=`) once, stores the token for that server (the default
+ * when `?server=` is absent or not offered), switches to it and removes both from the
+ * address bar.
+ */
 export function captureTokenFromUrl(): void {
   const url = new URL(window.location.href);
   const token = url.searchParams.get("token");
   if (token === null) return;
+  setServer(linkServer(studioConfig.apiUrls, url.searchParams.get("server")));
   setToken(token);
   url.searchParams.delete("token");
+  url.searchParams.delete("server");
   window.history.replaceState(window.history.state, "", url);
 }
 

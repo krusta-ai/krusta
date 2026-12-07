@@ -131,8 +131,9 @@ impl Studio {
     /// The router that serves this Studio under its base path.
     ///
     /// With a base path other than `/` it registers no fallback, like [`router`]. With
-    /// `/` every path that no other merged route claims is the Studio's: unknown paths
-    /// answer `index.html`, for the client-side router.
+    /// `/` every `GET` path that no other merged route claims is the Studio's and answers
+    /// `index.html`, for the client-side router, except paths under the API prefix
+    /// (`/v1/...`), which answer `404`; other methods answer `404` too.
     pub fn router<S>(&self) -> Router<S>
     where
         S: Clone + Send + Sync + 'static,
@@ -157,9 +158,15 @@ where
     };
     let on_path =
         move |Path(path): Path<String>| async move { serve_path::<E>(&studio, path).await };
+    let mut on_path = get(on_path);
+    if prefix.is_empty() {
+        // At the root the wildcard sees every path no other route claims: answer other
+        // methods `404`, like a router without the Studio, rather than `405`.
+        on_path = on_path.fallback(|| async { StatusCode::NOT_FOUND });
+    }
     let mut router = Router::new()
         .route(&index, get(on_index))
-        .route(&wildcard, get(on_path));
+        .route(&wildcard, on_path);
     if !prefix.is_empty() {
         let redirect = Redirect::permanent(&index);
         router = router.route(&prefix, get(move || async move { redirect }));
@@ -176,6 +183,15 @@ async fn serve_path<E: RustEmbed + 'static>(studio: &Studio, path: String) -> Re
             "text/plain; charset=utf-8",
             CACHE_REVALIDATE,
             Body::from("invalid path"),
+        );
+    }
+    if is_api_path(studio, &path) {
+        return respond(
+            studio,
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            CACHE_REVALIDATE,
+            Body::from("not found"),
         );
     }
     let is_asset = path.starts_with("assets/");
@@ -206,6 +222,17 @@ async fn serve_path<E: RustEmbed + 'static>(studio: &Studio, path: String) -> Re
         );
     }
     index_response::<E>(studio).await
+}
+
+/// Whether a Studio at the root got a path under the API prefix (`v1`, `v1/nope`): the
+/// API did not claim it, so it is a missing API route, never a client-side route.
+fn is_api_path(studio: &Studio, path: &str) -> bool {
+    if !studio.route_prefix().is_empty() {
+        return false;
+    }
+    let prefix = studio.api_prefix().trim_start_matches('/');
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
 /// Reads an embedded file. In debug builds `rust-embed` reads it from disk, which is
@@ -583,6 +610,40 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let response = get_with::<Fixture>(&studio, "/assets/app-abc123.js").await;
         assert!(header_of(&response, header::CONTENT_TYPE).contains("javascript"));
+    }
+
+    #[tokio::test]
+    async fn root_studio_leaves_api_paths_missing() {
+        use axum::routing::{get as route_get, post};
+        let studio = Studio::builder().base_path("/").build().unwrap();
+        let api: Router = Router::new().route("/health", route_get(|| async { "ok" }));
+        let app: Router = Router::new()
+            .route("/hook", post(|| async { "hook" }))
+            .nest("/v1", api)
+            .merge(router_for::<Fixture, ()>(&studio));
+        let call = |method: Method, uri: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        assert_eq!(
+            call(Method::GET, "/v1/health").await.unwrap().status(),
+            StatusCode::OK
+        );
+        for uri in ["/v1", "/v1/", "/v1/nope", "/v1/a/b"] {
+            let response = call(Method::GET, uri).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        let response = call(Method::POST, "/v1/nope").await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = call(Method::POST, "/hook").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Paths that only start like the prefix are client routes.
+        let response = call(Method::GET, "/v1x").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

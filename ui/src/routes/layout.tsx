@@ -77,9 +77,11 @@ export function Layout() {
   // Count of runs waiting for a decision, for the Approvals badge. Quietly absent when the
   // server cannot list runs.
   const waiting = useSuspendedRuns(10_000);
-  // A network failure (not an error answer) means no server: offer the connect form.
-  const { error } = useHealth();
-  const unreachable = error instanceof ApiError && error.code === "network";
+  // A network failure (not an error answer) before any successful check means no server:
+  // offer the connect form. Once the server answered, a failed poll (for example while
+  // `krusta dev` restarts it) only turns the status dot red and keeps the page mounted.
+  const { error, data } = useHealth();
+  const unreachable = data === undefined && error instanceof ApiError && error.code === "network";
   const host = serverHost(getServer(), window.location.host);
 
   return (

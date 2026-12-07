@@ -48,9 +48,23 @@ export function serverHost(apiUrl: string, ownHost: string): string {
 }
 
 /**
- * Local-storage key of a server's access token. The Studio's own origin keeps the key it
- * always had; every other server gets its own, so tokens never cross servers.
+ * Local-storage key of a per-server value: the Studio's own origin keeps the plain key it
+ * always had; every other server gets its own, so values never cross servers.
  */
+export function serverKey(key: string, apiUrl: string): string {
+  return apiUrl.startsWith("/") ? key : `${key}@${apiUrl}`;
+}
+
+/** Local-storage key of a server's access token. */
 export function tokenKey(apiUrl: string): string {
-  return apiUrl.startsWith("/") ? "krusta.studio.token" : `krusta.studio.token@${apiUrl}`;
+  return serverKey("krusta.studio.token", apiUrl);
+}
+
+/**
+ * The server a `?token=` link is for: the one named by `?server=` when the Studio offers
+ * it, else the default. Never the server last picked in this browser, so a link's token
+ * cannot reach a server it was not issued for.
+ */
+export function linkServer(apiUrls: readonly string[], serverParam: string | null): string {
+  return chooseServer(apiUrls, serverParam);
 }
