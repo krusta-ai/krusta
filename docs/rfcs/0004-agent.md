@@ -507,7 +507,8 @@ and `resource_id` are set:
 1. **Recall** before any model call: `Memory::recall(thread, resource)` returns an
    already-trimmed, model-valid window (empty for a missing thread). A thread of another
    resource fails the run with `not_found` before the model is called (`generate`
-   returns it, `stream` ends with `RunFinished { failed }` right after `RunStarted`,
+   returns it, `stream` ends with `RunFinished { failed }` right after `RunStarted` (and
+   `TraceStarted` when traced),
    `AgentRunner::start` returns `Err`).
 2. Requests send **history + input + new messages**. Instructions are never part of the
    history.
@@ -850,9 +851,16 @@ One trace per run (new random trace id), all children parented to the root:
 run's trace, so callers can link to it; `None` without an exporter. A run resumed after
 approval opens a new trace for the resumed segment (same `krusta.run.id`), and the output of
 `resume` carries that segment's id. Streams carry it in `RunEvent::TraceStarted {
-trace_id, root_span_id }` (RFC 0017), sent right after `RunStarted` and first in a
-resumed stream, only when the run is traced; `Run.trace_id` and `Run.root_span_id` name
-the latest segment's trace and root span.
+trace_id, root_span_id }` (RFC 0017), on the wire `{"type": "trace_started", "trace_id":
+"<32 hex>", "root_span_id": "<16 hex>"}`. A run is traced when the agent has a trace
+exporter (`AgentOutput::trace_id` is `Some`): the event is then sent right after
+`RunStarted`, and first in the stream of a run resumed after approval; `stream_as` passes
+it through as `Run(TraceStarted)`. Sampling decides at export (below), so a sampled-out
+run still announces its ids, and a score attached to them names a trace the store never
+received. The run record (`AgentOutput::run`, and the server's copy) names the latest
+segment in `Run.trace_id` and `Run.root_span_id`. Recovery of a durable run after a crash
+(RFC 0012) is not a resume after approval; whether a recovered attempt opens a new trace,
+and so sends `TraceStarted` again, is left to RFC 0012's engine.
 
 **Export.** Finished spans are buffered per run (a `Mutex<Vec<_>>`, never held across an
 `.await`) and exported in **one batch when the run ends**: awaited inline at the end of
