@@ -1045,8 +1045,8 @@ needs the trace store to build the score id. The agent sets both on the run reco
 returns (`AgentOutput::run`) when it opens the root span, and announces them with an
 additive `RunEvent::TraceStarted { trace_id, root_span_id }`, right after `RunStarted`
 (RFC 0004, RFC 0006); the server copies them to the `Run` it stores when the event
-arrives, as it does with `Usage`. A run resumed after approval opens a new trace for the
-resumed segment (RFC 0004), and its stream starts with a new `TraceStarted`: the fields
+arrives, as it does with `Usage`. A run resumed after approval opens a new root span for
+the resumed segment, in a new trace unless an RFC 0014 trace parent applies (RFC 0004), and its stream starts with a new `TraceStarted`: the fields
 always name the latest segment, the one that holds the answer a user reacts to. So
 feedback by `run_id` always lands on the latest segment; only feedback sent with an
 earlier segment's `trace_id` reaches that segment.
@@ -1730,7 +1730,7 @@ for traces and RFC 0013 for anything that looks across traces:
 | 0015 | `ObserveEvent::Score(ScoreRecord)` | With the scores PR |
 | 0014 | Input and output attributes on agent and tool spans, needed by "add to dataset" and mocks from a trace | Before those two PRs |
 | 0012 (Proposed) | `RunInput::tool_mocks`, `AgentRunner::supports_tool_mocks`, `ErrorCode::MockFailed`; the tool pipeline serves mocks after validation and before the policy chain; `RunInput::experiment` and the additive `Run.experiment`; recovery never restarts an experiment run, and such a run fails instead of waiting | In the tool mocks and experiment PRs |
-| 0012 (Proposed) | The additive `Run.trace_id` and `Run.root_span_id` | In step 5, before the score store |
+| 0012 (Proposed) | The additive `Run.trace_id` and `Run.root_span_id`; an open question on the traces of attempts recovered after a crash | The question in the docs PR of `TraceStarted`, the fields in step 5, before the score store |
 | 0011 (Proposed) | Its rule that every index starts with `tenant_id` gets an exception for retention indexes that span tenants (RFC 0013's `(start_ns)`, this RFC's `(created_at)`) | In the scores PR |
 | 0011 (Proposed) | Three more stores bound by `Scoped`; `Target` variants for datasets, experiments, scores and queues; `PrincipalKey` becomes a wire type | In the stores and routes PRs |
 

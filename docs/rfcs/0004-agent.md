@@ -431,7 +431,7 @@ impl AgentBuilder {
    `max_steps` budget (none left → `StopReason::MaxSteps`). An approved entry of `calls`
    with an `output` does not run its tool: the model receives `output` as a successful
    result (how `ask_user` returns a person's answer; JSON `null` counts as absent). The resumed stream starts with
-   `TraceStarted` for the segment's new trace (when traced, RFC 0017), then the step's
+   `TraceStarted` for the segment's new root span (when traced, RFC 0017), then the step's
    `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
@@ -535,6 +535,7 @@ Events, in order:
 
 ```text
 run_started
+trace_started { trace_id, root_span_id }                 (only when traced, RFC 0017)
   per step:  text_delta / reasoning_delta / tool_call   (as the model streams them)
              usage { usage }                             (once, that model call's tokens)
              message (assistant)
@@ -544,6 +545,9 @@ run_finished { status, usage, error }                    (exactly once, always l
                                                           a suspended run ends with
                                                           `suspended` instead)
 ```
+
+A stream resumed after approval starts with `trace_started` for its segment (when traced),
+before any other event, then the step's `tool_result` events.
 
 `Usage` is sent once per successful model call, right after the call's deltas and tool
 calls and before its assistant `Message`, so a consumer that drops the stream after it
@@ -854,7 +858,10 @@ approval opens a new trace for the resumed segment (same `krusta.run.id`), and t
 trace_id, root_span_id }` (RFC 0017), on the wire `{"type": "trace_started", "trace_id":
 "<32 hex>", "root_span_id": "<16 hex>"}`. A run is traced when the agent has a trace
 exporter (`AgentOutput::trace_id` is `Some`): the event is then sent right after
-`RunStarted`, and first in the stream of a run resumed after approval; `stream_as` passes
+`RunStarted`, and first in the stream of a run resumed after approval, before
+`AgentVersionChanged` and any `StepStarted` (RFC 0012). A resumed segment has a new root
+span, in a new trace unless an RFC 0014 trace parent applies. Any runner that opens a
+root span for a run (the tool runs of RFC 0018 included) follows the same rule; `stream_as` passes
 it through as `Run(TraceStarted)`. Sampling decides at export (below), so a sampled-out
 run still announces its ids, and a score attached to them names a trace the store never
 received. The run record (`AgentOutput::run`, and the server's copy) names the latest
