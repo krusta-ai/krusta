@@ -2174,6 +2174,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "futures-util",
  "krusta-core",
+ "krusta-testkit",
  "regex",
  "schemars",
  "serde",
