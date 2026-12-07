@@ -252,8 +252,11 @@ pub struct TraceSummary {
 }
 ```
 
-The root is chosen as `MemoryTraces` does today: the earliest span without a parent, or
-the earliest span when every span has one; on a tie the first span written stays.
+The root is the earliest span for which `SpanRecord::is_run_root` holds (RFC 0014: no
+parent, an external parent from `traceparent`, or `krusta.run.root = true` on a run
+nested under another run's tool), or the earliest span when none does; on a tie the
+first span written stays. A trace can hold several runs, so the root is the outermost
+run's span.
 
 ### `TraceStore`
 
