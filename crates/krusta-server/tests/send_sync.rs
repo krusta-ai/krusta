@@ -4,9 +4,12 @@
 use std::sync::Arc;
 
 use krusta_core::api::CreateRunRequest;
+use krusta_core::connector::Store;
+use krusta_core::id::ThreadId;
 use krusta_core::id::{RunId, TenantId};
+use krusta_core::principal::Caller;
 use krusta_core::runner::{AgentRunner, RequestContext};
-use krusta_server::{RunManager, Server, ServerBuilder, ServerState, StoredRunGuard};
+use krusta_server::{RunManager, Scoped, Server, ServerBuilder, ServerState, StoredRunGuard};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -15,6 +18,7 @@ const _: () = {
     assert_send_sync::<ServerState>();
     assert_send_sync::<RunManager>();
     assert_send_sync::<StoredRunGuard>();
+    assert_send_sync::<Scoped<'static, dyn Store>>();
     // A builder is moved, not shared: `Send` is enough (custom routes are `FnOnce + Send`).
     assert_send_type::<ServerBuilder>();
 };
@@ -38,4 +42,10 @@ fn stored_run_futures_are_send(
     assert_send(&runs.store_pending(&agent, request, caller));
     assert_send(&runs.start_stored(agent, &TenantId::local(), run_id));
     assert_send(&guard.wait());
+}
+
+#[expect(dead_code, reason = "compile-time check only")]
+fn scoped_futures_are_send(state: &ServerState, caller: &Caller, thread: &ThreadId) {
+    let store = state.scoped(caller);
+    assert_send(&store.get_thread(thread));
 }
