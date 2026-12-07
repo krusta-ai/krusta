@@ -13,15 +13,21 @@ use crate::connector::ExperimentStore;
 use crate::dataset::item_cursor;
 use crate::error::{Error, Result};
 use crate::experiment::{
-    Experiment, ExperimentClaimOutcome, ExperimentError, ExperimentLease, ExperimentStatus,
-    ExperimentSummary, ItemResult, PurgedResults, check_experiment_limit, check_transition,
+    Experiment, ExperimentClaimOutcome, ExperimentComparison, ExperimentError, ExperimentLease,
+    ExperimentStatus, ExperimentSummary, ItemResult, PurgedResults, check_compared,
+    check_experiment_limit, check_transition,
 };
 use crate::id::{DatasetId, DatasetItemId, ExperimentId, TenantId, WorkerId};
 use crate::page::{ExperimentCursor, Page, PageRequest};
 use crate::time::Timestamp;
 use crate::trace::TraceId;
 
-/// An [`ExperimentStore`] in process memory, with leases. Data is lost on exit.
+/// An [`ExperimentStore`] in process memory, with leases. Data is lost on exit. For
+/// `krusta dev`, tests and the Studio; production uses `krusta-sqlite` or `krusta-postgres`.
+///
+/// `compare_experiments` copies the results (without outputs) under the lock and computes
+/// the comparison after releasing it. `krusta-core` has no runtime, so that work runs on
+/// the calling task; the SQL backends move it to `spawn_blocking`.
 ///
 /// ```
 /// use krusta_core::connector::ExperimentStore;
@@ -419,10 +425,13 @@ impl ExperimentStore for MemoryExperimentStore {
             .filter_map(|(_, stored)| stored.results.remove(item))
             .filter_map(|result| result.trace_id)
             .collect();
-        let tombstone = state
-            .tombstones
-            .entry((tenant.clone(), dataset.clone(), item.clone()))
-            .or_default();
+        let key = (tenant.clone(), dataset.clone(), item.clone());
+        if removed.is_empty() {
+            // Nothing new: answer from the tombstone, without writing an empty one.
+            let kept = state.tombstones.get(&key).into_iter().flatten().cloned();
+            return Ok(PurgedResults::new(kept));
+        }
+        let tombstone = state.tombstones.entry(key).or_default();
         tombstone.extend(removed);
         tombstone.sort_unstable();
         tombstone.dedup();
@@ -439,5 +448,37 @@ impl ExperimentStore for MemoryExperimentStore {
             .tombstones
             .remove(&(tenant.clone(), dataset.clone(), item.clone()));
         Ok(())
+    }
+
+    async fn compare_experiments(
+        &self,
+        tenant: &TenantId,
+        baseline: &ExperimentId,
+        others: &[ExperimentId],
+        page: &PageRequest,
+    ) -> Result<ExperimentComparison> {
+        check_compared(baseline, others)?;
+        let (experiments, results) = {
+            let state = lock(&self.state)?;
+            std::iter::once(baseline)
+                .chain(others)
+                .map(|id| {
+                    let stored = state
+                        .experiments
+                        .get(&(tenant.clone(), id.clone()))
+                        .ok_or_else(|| Error::not_found("experiment", id))?;
+                    // Comparisons leave outputs out: never copy them.
+                    let results: Vec<ItemResult> = stored
+                        .results
+                        .values()
+                        .map(ItemResult::without_output)
+                        .collect();
+                    Ok((stored.experiment.clone(), results))
+                })
+                .collect::<Result<(Vec<_>, Vec<_>)>>()?
+        };
+        // Counting runs over every result: off the lock, on the calling task (see the
+        // type's docs).
+        ExperimentComparison::compute(experiments, &results, page)
     }
 }

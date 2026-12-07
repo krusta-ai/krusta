@@ -1072,10 +1072,10 @@
         },
         "direction": {
           "$ref": "#/$defs/ScoreDirection",
-          "description": "Which way is better; `unknown` counts no item as improved or regressed."
+          "description": "Which way is better, from the first score of the scorer found, baseline results\nfirst; `unknown` (or no score at all) counts no item as improved or regressed."
         },
         "improved": {
-          "description": "Items better than in the baseline.",
+          "description": "Items better than in the baseline. An item counts only where both the baseline and\nthe experiment have a value for the scorer (not `not_scorable`, not missing); the\nbaseline's own entry compares it with itself, so it counts each item with a value\nas unchanged.",
           "items": {
             "format": "uint64",
             "minimum": 0,

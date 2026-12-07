@@ -37,6 +37,10 @@ use crate::score::{ScoreDirection, ScoreResult};
 use crate::time::Timestamp;
 use crate::trace::TraceId;
 
+mod compare;
+
+pub use compare::check_compared;
+
 /// The experiment item a run belongs to. Stored on the run, so recovery skips it, online
 /// scoring ignores it, and the trace shows where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -723,6 +727,26 @@ impl ItemResult {
             duration_ms: 0,
         }
     }
+
+    /// A copy without `output`, which is never cloned (comparisons leave it out).
+    pub(crate) fn without_output(&self) -> Self {
+        Self {
+            experiment_id: self.experiment_id.clone(),
+            item_id: self.item_id.clone(),
+            item_version: self.item_version,
+            status: self.status,
+            output: None,
+            failure: self.failure.clone(),
+            scores: self.scores.clone(),
+            attempts: self.attempts,
+            seq: self.seq,
+            run_id: self.run_id.clone(),
+            trace_id: self.trace_id.clone(),
+            tool_mocks: self.tool_mocks.clone(),
+            usage: self.usage,
+            duration_ms: self.duration_ms,
+        }
+    }
 }
 
 /// How an item of an experiment ended.
@@ -875,18 +899,7 @@ impl CompareExperimentsRequest {
     /// `invalid_input` for 0 or more than 9 other experiments, one named twice or the
     /// baseline among them, or a limit outside 1 to 100.
     pub fn validate(&self) -> Result<()> {
-        let max_others = MAX_COMPARED_EXPERIMENTS - 1;
-        if !(1..=max_others).contains(&self.experiments.len()) {
-            return Err(Error::invalid_input(format!(
-                "a comparison names 1 to {max_others} experiments besides the baseline"
-            )));
-        }
-        let mut seen = BTreeSet::from([&self.baseline]);
-        if let Some(twice) = self.experiments.iter().find(|id| !seen.insert(*id)) {
-            return Err(Error::invalid_input(format!(
-                "experiment `{twice}` is named twice in the comparison"
-            )));
-        }
+        check_compared(&self.baseline, &self.experiments)?;
         if let Some(limit) = self.limit {
             check_range("limit", limit.into(), 1, MAX_COMPARISON_ITEMS.into())?;
         }
@@ -925,13 +938,17 @@ pub struct ExperimentComparison {
 pub struct ScorerComparison {
     /// The scorer.
     pub scorer: ScorerName,
-    /// Which way is better; `unknown` counts no item as improved or regressed.
+    /// Which way is better, from the first score of the scorer found, baseline results
+    /// first; `unknown` (or no score at all) counts no item as improved or regressed.
     pub direction: ScoreDirection,
     /// `None` when an experiment did not use the scorer.
     pub aggregates: Vec<Option<ScoreAggregate>>,
     /// Mean minus the baseline's mean; `None` when either mean is `None`.
     pub mean_delta: Vec<Option<f64>>,
-    /// Items better than in the baseline.
+    /// Items better than in the baseline. An item counts only where both the baseline and
+    /// the experiment have a value for the scorer (not `not_scorable`, not missing); the
+    /// baseline's own entry compares it with itself, so it counts each item with a value
+    /// as unchanged.
     pub improved: Vec<u64>,
     /// Items worse than in the baseline.
     pub regressed: Vec<u64>,
