@@ -168,8 +168,8 @@ struct IndexInfo {
 ///   or booleans, strings over 64 bytes (Vectorize only indexes their first 64 bytes, so
 ///   equality could match other values) and an empty `In`.
 /// - **Scores**: Vectorize returns cosine similarity for `cosine`, the L2 distance for
-///   `euclidean` and the negated dot product for `dot-product`. The latter two are negated
-///   so that higher is more similar, as the trait requires.
+///   `euclidean` and the dot product for `dot-product`. The distance is negated so that
+///   higher is more similar, as the trait requires; the other two are kept as they are.
 /// - **Tenants** (RFC 0011): each tenant has its own Vectorize index per index name, so
 ///   tenants never share vectors, ids, settings or metadata indexes. The `default` tenant
 ///   uses the name as given, so indexes created before tenants existed stay in `default`
@@ -307,10 +307,10 @@ fn parse_metric(name: &str) -> Result<DistanceMetric> {
 /// Turns a Vectorize score into the trait's "higher is more similar" score.
 pub(crate) fn trait_score(metric: DistanceMetric, raw: f32) -> f32 {
     match metric {
-        DistanceMetric::Cosine => raw,
+        // Cosine similarity and the dot product: higher is already more similar.
+        DistanceMetric::Cosine | DistanceMetric::DotProduct => raw,
         // Euclidean: the L2 distance, 0 for identical vectors, larger is further.
-        // Dot product: Vectorize returns the *negative* dot product (smaller is closer).
-        DistanceMetric::Euclidean | DistanceMetric::DotProduct => -raw,
+        DistanceMetric::Euclidean => -raw,
     }
 }
 
@@ -978,10 +978,11 @@ mod tests {
             trait_score(DistanceMetric::Euclidean, 0.5)
                 > trait_score(DistanceMetric::Euclidean, 2.0)
         );
-        // Dot product: Vectorize says -1000 is more similar than -500.
+        // Dot product: Vectorize sends the plain dot product (8 for [2, 2] · [2, 2]), kept.
+        assert!((trait_score(DistanceMetric::DotProduct, 8.0) - 8.0).abs() < f32::EPSILON);
         assert!(
-            trait_score(DistanceMetric::DotProduct, -1000.0)
-                > trait_score(DistanceMetric::DotProduct, -500.0)
+            trait_score(DistanceMetric::DotProduct, 8.0)
+                > trait_score(DistanceMetric::DotProduct, -4.0)
         );
     }
 

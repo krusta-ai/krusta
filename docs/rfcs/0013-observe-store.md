@@ -554,7 +554,7 @@ is `true`, and reading the trace otherwise. When that read comes back `truncated
 trace is refused: runs beyond the 10 000th span would never be checked. Aggregations and span
 queries look inside traces the caller may not own, so with authentication on they need
 a caller with `ProjectRole::Owner` at the tenant level (`scope.project_id` is `None`, so
-the role covers every project of the tenant; RFC 0011) and answer `403 forbidden`
+the role covers every project of the tenant; RFC 0011) and answer `policy_denied` (HTTP 403)
 otherwise. An owner of one project cannot aggregate another project's spans. The spans
 table keeps `project_id` (from `krusta.project.id`) as a column, so a later change can
 open these routes to project owners with a project filter. Finer permissions wait for roles and `resource:action` permissions (#161,
