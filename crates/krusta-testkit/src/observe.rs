@@ -57,8 +57,7 @@ fn started(span: &SpanRecord) -> ObserveEvent {
 }
 
 fn updated(span: &SpanRecord) -> ObserveEvent {
-    let attributes: Map<String, serde_json::Value> =
-        serde_json::from_value(json!({ "krusta.test.updated": true })).unwrap();
+    let attributes = Map::from_iter([("krusta.test.updated".to_owned(), json!(true))]);
     ObserveEvent::SpanUpdated(SpanUpdate::new(
         TenantId::local(),
         span.trace_id.clone(),
@@ -156,8 +155,8 @@ pub async fn flush_succeeds(exporter: impl EventExporter) {
     exporter.flush().await.expect("flush");
 }
 
-/// `shutdown` succeeds twice, and `export` afterwards fails with `conflict`, even for a
-/// batch with nothing the exporter accepts.
+/// `shutdown` succeeds twice, and `export` afterwards fails with `conflict`, for a run's
+/// events and for an empty batch.
 pub async fn shutdown_is_idempotent_and_final(exporter: impl EventExporter) {
     let events = routed(&exporter, run_events());
     exporter.export(&events).await.expect("export");
@@ -172,6 +171,15 @@ pub async fn shutdown_is_idempotent_and_final(exporter: impl EventExporter) {
         err.code(),
         ErrorCode::Conflict,
         "export after shutdown: {err}"
+    );
+    let err = exporter
+        .export(&[])
+        .await
+        .expect_err("export of an empty batch after shutdown must fail");
+    assert_eq!(
+        err.code(),
+        ErrorCode::Conflict,
+        "empty export after shutdown: {err}"
     );
 }
 

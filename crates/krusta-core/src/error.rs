@@ -352,7 +352,8 @@ impl Error {
     /// says. For an answer the code alone misjudges, such as an OTLP collector refusing a
     /// request with 400: a `backend` error, but sending it again is refused again.
     ///
-    /// The mark is not sent on the wire: [`ErrorBody`] keeps only the code and message.
+    /// The mark is not sent on the wire, and neither is [`Error::retry_after`]:
+    /// [`ErrorBody`] keeps only the code and message.
     #[must_use]
     pub const fn never_retry(mut self) -> Self {
         self.final_attempt = true;

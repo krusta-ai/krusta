@@ -68,12 +68,14 @@ impl fmt::Display for Signal {
 /// - [`ObserveEvent::Unknown`] and events the exporter does not handle are skipped, not
 ///   errors.
 /// - One `export` call makes one attempt, bounded by the exporter's own timeouts, and
-///   never retries. Errors carry the code that tells the pipeline whether a retry can help
+///   never retries. Errors carry the code that tells the pipeline whether a retry can help:
+///   `timeout`, `rate_limited` and `backend` are retried, every other code is not
 ///   ([`Error::is_retryable`]); an exporter marks an error of a retryable code as final
 ///   with [`Error::never_retry`] and passes a server's `Retry-After` with
 ///   [`Error::with_retry_after`].
 /// - A batch the destination accepted with some events rejected (OTLP partial success)
-///   returns `Ok`; the rejected events are not retried.
+///   returns `Ok`; the rejected events are logged at `warn` with their count and are not
+///   retried, since sending them again would be rejected again.
 /// - `export` is cancel-safe: the pipeline drops its future when its export timeout
 ///   expires, and the exporter must not leave state half-written.
 /// - `flush` returns once data handed to `export` is sent (for exporters that buffer
@@ -142,6 +144,8 @@ pub trait ObserveSink: Send + Sync {
 ///
 /// The adapter keeps its own shutdown state, so `export` after `shutdown` fails with
 /// `conflict` whatever the wrapped exporter does.
+/// The state is set before the wrapped exporter's `shutdown` runs: if that fails, the
+/// error is returned once and later calls succeed without calling it again.
 ///
 /// ```
 /// use std::sync::Arc;
