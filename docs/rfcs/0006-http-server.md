@@ -46,7 +46,7 @@ pub trait AgentRunner: Send + Sync {
     /// Default: unsupported.
     async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
         -> Result<BoxStream<'static, RunEvent>>;
-    // Studio API (RFC 0018), all provided:
+    // Studio API (RFC 0018), all provided (defaults in the comments):
     /// Model, tool sources, processors, context schema, allowed settings. Default: empty.
     fn details(&self) -> RunnerDetails { RunnerDetails::default() }
     /// A run that calls one tool through the agent's call check. Default: unsupported.
@@ -78,7 +78,8 @@ impl RequestContext {
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
                       pub context: RequestContext,
-                      /// Model and sampling the client chose, accepted by the agent (RFC 0018).
+                      /// Model and sampling the client chose, accepted by the agent (RFC 0018);
+                      /// set with `RunInput::with_settings`.
                       pub settings: RunSettings }
 ```
 

@@ -795,7 +795,8 @@ JsonSchema>()` (independent of `context_values::<T>()`, which checks middleware 
 `allow_model(impl ModelProvider + 'static)` (`build` fails with `invalid_input` on two
 models with the same `ModelInfo`, the agent's own included) and `adjustable_sampling()`.
 `ToolContext` and `RequestContext` gain `client_values_as::<T>()`. A run's `RunSettings` override the agent's
-`ModelSettings` field by field.
+`ModelSettings` field by field (`GenerateOptions::with_settings` still replaces them as a
+whole).
 
 **Persistence.** RFC 0006 makes the runner responsible for appending the input and every
 `RunEvent::Message` to the thread. With memory configured, `start` recalls the history
