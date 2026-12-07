@@ -3,13 +3,21 @@
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use krusta_core::id::{ProjectId, UserId};
+use krusta_core::connector::DatasetStore;
+use krusta_core::dataset::{
+    Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
+    NewDataset, NewItem, PurgedSources, VersionInfo,
+};
+use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, ProjectId, TenantId, UserId};
 use krusta_core::memory::MemoryDatasetStore;
+use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::{Caller, Principal, ProjectRole};
 use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
@@ -769,4 +777,211 @@ async fn invalid_snapshots_are_invalid_input() {
     let missing = "/v1/datasets/ds_missing/snapshot";
     let (status, _) = call(&router, OWNER, Method::GET, missing, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A [`MemoryDatasetStore`] that counts `list_items` calls and fails the call numbered
+/// `fail_at` (counting from 1; `0` never fails).
+struct CountingStore {
+    inner: MemoryDatasetStore,
+    list_calls: AtomicUsize,
+    fail_at: AtomicUsize,
+}
+
+impl CountingStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryDatasetStore::default(),
+            list_calls: AtomicUsize::new(0),
+            fail_at: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.list_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl DatasetStore for CountingStore {
+    async fn create_dataset(&self, tenant: &TenantId, new: &NewDataset) -> Result<Dataset> {
+        self.inner.create_dataset(tenant, new).await
+    }
+    async fn get_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<Option<Dataset>> {
+        self.inner.get_dataset(tenant, id).await
+    }
+    async fn get_dataset_by_name(
+        &self,
+        tenant: &TenantId,
+        name: &DatasetName,
+    ) -> Result<Option<Dataset>> {
+        self.inner.get_dataset_by_name(tenant, name).await
+    }
+    async fn list_datasets(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<Dataset>> {
+        self.inner.list_datasets(tenant, page).await
+    }
+    async fn update_dataset(
+        &self,
+        tenant: &TenantId,
+        id: &DatasetId,
+        patch: &DatasetPatch,
+    ) -> Result<Dataset> {
+        self.inner.update_dataset(tenant, id, patch).await
+    }
+    async fn delete_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<()> {
+        self.inner.delete_dataset(tenant, id).await
+    }
+    async fn write_items(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        write: &ItemWrite,
+    ) -> Result<DatasetVersion> {
+        self.inner.write_items(tenant, dataset, write).await
+    }
+    async fn import_items(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        items: &[NewItem],
+    ) -> Result<DatasetVersion> {
+        self.inner.import_items(tenant, dataset, items).await
+    }
+    async fn get_item(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        id: &DatasetItemId,
+        version: Option<DatasetVersion>,
+    ) -> Result<Option<DatasetItem>> {
+        self.inner.get_item(tenant, dataset, id, version).await
+    }
+    async fn list_items(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        version: Option<DatasetVersion>,
+        filter: &ItemFilter,
+        page: &PageRequest,
+    ) -> Result<Page<DatasetItem>> {
+        let call = self.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.fail_at.load(Ordering::SeqCst) {
+            return Err(Error::backend("the store went away"));
+        }
+        self.inner
+            .list_items(tenant, dataset, version, filter, page)
+            .await
+    }
+    async fn item_history(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        id: &DatasetItemId,
+        page: &PageRequest,
+    ) -> Result<Page<ItemRevision>> {
+        self.inner.item_history(tenant, dataset, id, page).await
+    }
+    async fn list_versions(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        page: &PageRequest,
+    ) -> Result<Page<VersionInfo>> {
+        self.inner.list_versions(tenant, dataset, page).await
+    }
+    async fn hide_item(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        id: &DatasetItemId,
+    ) -> Result<()> {
+        self.inner.hide_item(tenant, dataset, id).await
+    }
+    async fn purge_item(
+        &self,
+        tenant: &TenantId,
+        dataset: &DatasetId,
+        id: &DatasetItemId,
+    ) -> Result<PurgedSources> {
+        self.inner.purge_item(tenant, dataset, id).await
+    }
+}
+
+/// A server on `store` with a dataset of `pages` full pages of items of about `size`
+/// bytes each; returns the router and the export URI.
+async fn exporting(store: Arc<CountingStore>, pages: usize, size: usize) -> (Router, String) {
+    let router = Server::builder()
+        .auth(Arc::new(RoleAuth))
+        .tenancy(TenancyMode::Multi)
+        .datasets(store)
+        .build()
+        .unwrap()
+        .router();
+    let id = create(&router, "big").await;
+    let items = format!("/v1/datasets/{id}/items");
+    let text = "x".repeat(size);
+    for _ in 0..pages {
+        let upsert: Vec<Value> = (0..1000).map(|_| json!({"input": text})).collect();
+        let (status, body) = call(
+            &router,
+            OWNER,
+            Method::POST,
+            &items,
+            Some(json!({"upsert": upsert})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    (router, format!("/v1/datasets/{id}/snapshot"))
+}
+
+fn get_snapshot(uri: &str) -> Request<Body> {
+    request(OWNER, Method::GET, uri, None)
+}
+
+#[tokio::test]
+async fn a_store_error_while_streaming_cuts_the_body() {
+    let store = CountingStore::new();
+    let (router, uri) = exporting(Arc::clone(&store), 2, 10).await;
+    // The first page is read before answering; the second fails mid-stream.
+    store.fail_at.store(store.calls() + 2, Ordering::SeqCst);
+    let response = router.clone().oneshot(get_snapshot(&uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.into_body().collect().await.is_err());
+
+    // A store that fails at once gets an error status.
+    store.fail_at.store(store.calls() + 1, Ordering::SeqCst);
+    let response = router.clone().oneshot(get_snapshot(&uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn dropping_the_body_stops_the_export() {
+    let store = CountingStore::new();
+    // 5 pages of about 2 KiB items: far more than the channels hold.
+    let (router, uri) = exporting(Arc::clone(&store), 5, 2048).await;
+    let before = store.calls();
+    let response = router.clone().oneshot(get_snapshot(&uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap();
+    assert!(first.is_data());
+    drop(body);
+
+    // The pipeline stops: list_items is called no more, well short of the 5 pages.
+    let mut seen = store.calls();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = store.calls();
+        if now == seen {
+            break;
+        }
+        seen = now;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        store.calls(),
+        seen,
+        "the export kept reading after the client left"
+    );
+    assert!(seen - before < 5, "read {} pages", seen - before);
 }

@@ -410,7 +410,7 @@ export interface paths {
         };
         /**
          * Export a dataset version as a snapshot
-         * @description The dataset at `version` (default the latest) as JSON Lines: a SnapshotHeader line, then one DatasetItem per line in item id order. A dataset with no version yet, or a version above the latest, is 400 invalid_input. The body is streamed: an error after the first byte ends it early, so it holds fewer items than the header announces and a reader refuses it.
+         * @description The dataset at `version` (default the latest) as JSON Lines: a SnapshotHeader line, then one DatasetItem per line in item id order. A dataset with no version yet, or a version above the latest, is 400 invalid_input. The body is streamed, and stops when the client reads nothing for 60 seconds: an error after the first byte ends it early, so it holds fewer items than the header announces and a reader refuses it.
          */
         get: operations["exportDatasetSnapshot"];
         put?: never;
@@ -2503,6 +2503,7 @@ export interface operations {
         requestBody: {
             content: {
                 "application/x-ndjson": string;
+                "application/jsonl": string;
             };
         };
         responses: {

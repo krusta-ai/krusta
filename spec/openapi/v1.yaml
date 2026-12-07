@@ -531,7 +531,8 @@ paths:
       description: >
         The dataset at `version` (default the latest) as JSON Lines: a SnapshotHeader
         line, then one DatasetItem per line in item id order. A dataset with no version
-        yet, or a version above the latest, is 400 invalid_input. The body is streamed:
+        yet, or a version above the latest, is 400 invalid_input. The body is streamed, and
+        stops when the client reads nothing for 60 seconds:
         an error after the first byte ends it early, so it holds fewer items than the
         header announces and a reader refuses it.
       parameters:
@@ -559,6 +560,8 @@ paths:
         required: true
         content:
           application/x-ndjson:
+            schema: { type: string }
+          application/jsonl:
             schema: { type: string }
       responses:
         "200":

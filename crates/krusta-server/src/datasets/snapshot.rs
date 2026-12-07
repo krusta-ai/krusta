@@ -3,12 +3,14 @@
 //!
 //! Export streams: a task pages the items out of the store into a bounded channel, and a
 //! blocking thread writes them with [`Snapshot::write`] into another bounded channel that
-//! the response body reads. A client that hangs up drops the body, which stops both.
+//! the response body reads. A client that hangs up drops the body, which stops both; one
+//! that stops reading for [`EXPORT_IDLE_TIMEOUT`] stops them too.
 //! Import reads the whole body (an import is one atomic `import_items`), then parses it
 //! off the runtime.
 
 use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -21,9 +23,10 @@ use krusta_core::dataset::{
     DatasetItem, DatasetVersion, ItemFilter, ItemWriteResult, NewItem, Snapshot, SnapshotHeader,
 };
 use krusta_core::id::{DatasetId, TenantId};
-use krusta_core::page::{MAX_PAGE_SIZE, PageRequest};
+use krusta_core::page::{MAX_PAGE_SIZE, Page, PageRequest};
 use krusta_core::{Error, Result};
 use serde::Deserialize;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::datasets;
@@ -32,14 +35,18 @@ use crate::error::ApiError;
 use crate::routes::{ApiPath, ApiQuery, ApiResult, id};
 use crate::state::ServerState;
 
-pub(super) use krusta_core::dataset::MAX_SNAPSHOT_BYTES;
-
 /// Media type of a snapshot (JSON Lines).
 const SNAPSHOT_CONTENT_TYPE: &str = "application/x-ndjson";
 /// Bytes the writer gathers before it hands a chunk to the response body.
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Chunks waiting for the client: with [`CHUNK_BYTES`], at most 512 KiB.
 const CHUNKS_IN_FLIGHT: usize = 8;
+/// Items read ahead of the writer, besides the page being sent.
+const ITEMS_IN_FLIGHT: usize = 64;
+/// How long an export waits for a client that reads nothing before it gives up: 60 s.
+/// Without it, a client that keeps the connection open and stops reading would hold a
+/// blocking thread and the paging task forever.
+pub(super) const EXPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 pub(super) struct ExportQuery {
@@ -75,18 +82,42 @@ pub(super) async fn export_snapshot(
         Some(version) => version,
         None => latest,
     };
-    // The record gives the count at the latest version; an older one is counted.
+    // The record gives the count at the latest version; an older one is counted, which
+    // reads it once more (a count per version could spare that later).
     let count = if version == latest {
         dataset.item_count
     } else {
         count_items(store.as_ref(), &tenant, &dataset_id, version).await?
     };
     let header = SnapshotHeader::new(dataset, version, count);
+    // The first page is read before answering, so a store that fails at once gets a
+    // proper error status instead of a cut body.
+    let first = store
+        .list_items(
+            &tenant,
+            &dataset_id,
+            Some(version),
+            &ItemFilter::default(),
+            &PageRequest::first(MAX_PAGE_SIZE),
+        )
+        .await?;
 
-    let (items_tx, items_rx) = mpsc::channel(MAX_PAGE_SIZE as usize);
+    let (items_tx, items_rx) = mpsc::channel(ITEMS_IN_FLIGHT);
     let (chunks_tx, chunks_rx) = mpsc::channel(CHUNKS_IN_FLIGHT);
-    tokio::spawn(page_items(store, tenant, dataset_id, version, items_tx));
-    tokio::task::spawn_blocking(move || write_snapshot(&header, items_rx, &chunks_tx));
+    tokio::spawn(page_items(
+        store, tenant, dataset_id, version, first, items_tx,
+    ));
+    let handle = Handle::current();
+    tokio::task::spawn_blocking(move || {
+        write_snapshot(
+            &header,
+            items_rx,
+            &ChunkSender {
+                chunks: chunks_tx,
+                handle,
+            },
+        );
+    });
 
     let chunks = stream::unfold(chunks_rx, |mut rx| async move {
         rx.recv().await.map(|chunk| (chunk, rx))
@@ -126,18 +157,32 @@ async fn count_items(
     }
 }
 
-/// Sends the items of the dataset at `version` to `items`, page by page, in id order; on
-/// a store error, sends it and stops. Stops when the writer is gone.
+/// Sends the items of the dataset at `version` to `items`, from the page `first` on, in
+/// id order; on a store error, sends it and stops. Stops when the writer is gone.
 async fn page_items(
     store: Arc<dyn DatasetStore>,
     tenant: TenantId,
     dataset: DatasetId,
     version: DatasetVersion,
+    first: Page<DatasetItem>,
     items: mpsc::Sender<Result<DatasetItem>>,
 ) {
-    let mut page = PageRequest::first(MAX_PAGE_SIZE);
+    let mut listed = first;
     loop {
-        let listed = store
+        let next = listed.next_cursor.take();
+        for item in listed.items {
+            if items.send(Ok(item)).await.is_err() {
+                return;
+            }
+        }
+        let Some(cursor) = next else {
+            return;
+        };
+        let page = PageRequest {
+            limit: MAX_PAGE_SIZE,
+            cursor: Some(cursor),
+        };
+        listed = match store
             .list_items(
                 &tenant,
                 &dataset,
@@ -145,8 +190,8 @@ async fn page_items(
                 &ItemFilter::default(),
                 &page,
             )
-            .await;
-        let listed = match listed {
+            .await
+        {
             Ok(listed) => listed,
             Err(err) => {
                 // The writer reports it; if it is gone, nobody is listening.
@@ -154,15 +199,6 @@ async fn page_items(
                 return;
             }
         };
-        for item in listed.items {
-            if items.send(Ok(item)).await.is_err() {
-                return;
-            }
-        }
-        match listed.next_cursor {
-            Some(cursor) => page.cursor = Some(cursor),
-            None => return,
-        }
     }
 }
 
@@ -172,7 +208,7 @@ async fn page_items(
 fn write_snapshot(
     header: &SnapshotHeader,
     mut items: mpsc::Receiver<Result<DatasetItem>>,
-    chunks: &mpsc::Sender<io::Result<Bytes>>,
+    chunks: &ChunkSender,
 ) {
     let mut store_error = None;
     let received = std::iter::from_fn(|| match items.blocking_recv()? {
@@ -182,14 +218,14 @@ fn write_snapshot(
             None
         }
     });
-    let out = BufWriter::with_capacity(CHUNK_BYTES, ChunkWriter(chunks.clone()));
+    let out = BufWriter::with_capacity(CHUNK_BYTES, ChunkWriter(chunks));
     let written = Snapshot::write(header, received, out);
     // A store error ends the items early, so the writer also fails on the count: the
     // store error is the cause.
     let ((Some(err), _) | (None, Err(err))) = (store_error, written) else {
         return;
     };
-    if chunks.is_closed() {
+    if chunks.chunks.is_closed() {
         // The client hung up: nothing to report.
         return;
     }
@@ -199,17 +235,40 @@ fn write_snapshot(
         error = %err,
         "a dataset snapshot export stopped early"
     );
-    let _ = chunks.blocking_send(Err(io::Error::other(err)));
+    // Best effort: a client that stopped reading gets nothing more.
+    let _ = chunks.send(Err(io::Error::other(err)));
+}
+
+/// The response body's side of an export, seen from the blocking writer.
+struct ChunkSender {
+    chunks: mpsc::Sender<io::Result<Bytes>>,
+    handle: Handle,
+}
+
+impl ChunkSender {
+    /// Sends one chunk, waiting at most [`EXPORT_IDLE_TIMEOUT`] for room. Fails with
+    /// `BrokenPipe` when the client hung up and `TimedOut` when it stopped reading.
+    fn send(&self, chunk: io::Result<Bytes>) -> io::Result<()> {
+        self.handle
+            .block_on(self.chunks.send_timeout(chunk, EXPORT_IDLE_TIMEOUT))
+            .map_err(|err| match err {
+                mpsc::error::SendTimeoutError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "the client hung up")
+                }
+                mpsc::error::SendTimeoutError::Timeout(_) => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the client read nothing for the export idle timeout",
+                ),
+            })
+    }
 }
 
 /// Sends what is written to it, as chunks of the response body.
-struct ChunkWriter(mpsc::Sender<io::Result<Bytes>>);
+struct ChunkWriter<'a>(&'a ChunkSender);
 
-impl Write for ChunkWriter {
+impl Write for ChunkWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the client hung up"))?;
+        self.0.send(Ok(Bytes::copy_from_slice(buf)))?;
         Ok(buf.len())
     }
 
@@ -220,7 +279,8 @@ impl Write for ChunkWriter {
 
 /// `POST /v1/datasets/{id}/snapshot`: writes the items of a snapshot into a dataset with
 /// no version yet, as version 1, keeping their ids. The tenant, dataset and versions in
-/// the file are ignored. The body is at most [`MAX_SNAPSHOT_BYTES`] and must be declared
+/// the file are ignored. The body is at most
+/// [`MAX_SNAPSHOT_BYTES`](krusta_core::dataset::MAX_SNAPSHOT_BYTES) and must be declared
 /// as JSON Lines (`application/x-ndjson` or `application/jsonl`).
 pub(super) async fn import_snapshot(
     State(state): State<ServerState>,
@@ -232,6 +292,16 @@ pub(super) async fn import_snapshot(
     let dataset_id: DatasetId = id(dataset_id)?;
     // Checked before the body is read, so a refused request uploads nothing.
     require_json_lines(request.headers())?;
+    // A cheap answer for the common refusals; `import_items` stays the authority.
+    let dataset = store
+        .get_dataset(&tenant, &dataset_id)
+        .await?
+        .ok_or_else(|| Error::not_found("dataset", &dataset_id))?;
+    if dataset.latest_version.is_some() {
+        return Err(ApiError(Error::conflict(format!(
+            "dataset `{dataset_id}` already has items: import into an empty dataset"
+        ))));
+    }
     let body = Bytes::from_request(request, &())
         .await
         .map_err(|rejection| {
@@ -255,17 +325,7 @@ fn read_snapshot(body: &[u8]) -> Result<Vec<NewItem>> {
 /// Refuses a body that is not declared as JSON Lines, so a browser cannot send one
 /// cross-origin without a preflight (as `text/plain`). `invalid_input` otherwise.
 fn require_json_lines(headers: &HeaderMap) -> ApiResult<()> {
-    let is_json_lines = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(|mime| mime.trim().to_ascii_lowercase())
-        .is_some_and(|mime| mime == SNAPSHOT_CONTENT_TYPE || mime == "application/jsonl");
-    if is_json_lines {
-        Ok(())
-    } else {
-        Err(ApiError(Error::invalid_input(format!(
-            "expected request with `Content-Type: {SNAPSHOT_CONTENT_TYPE}`"
-        ))))
-    }
+    super::require_media_type(headers, SNAPSHOT_CONTENT_TYPE, |mime| {
+        mime == SNAPSHOT_CONTENT_TYPE || mime == "application/jsonl"
+    })
 }
