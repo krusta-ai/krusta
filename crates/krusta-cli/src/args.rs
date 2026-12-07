@@ -1,14 +1,22 @@
 //! Command-line arguments.
 //!
-//! Parsed by hand: four commands and a few flags do not justify a parser dependency
+//! Parsed by hand: a few commands and flags do not justify a parser dependency
 //! (RFC 0005). Every flag takes its value as the next argument or after `=`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use krusta_core::app::{AppName, DEFAULT_ADDR};
+use krusta_core::id::{AgentId, RunId, ThreadId};
+use krusta_core::observe::{
+    AggregateQuery, DEFAULT_QUERY_LIMIT, SpanFilter, StatusFilter, TimeRange, TraceFilter,
+    TraceQueryRequest,
+};
+use krusta_core::page::{MAX_PAGE_SIZE, PageRequest};
+use krusta_core::trace::{TraceId, UnixNanos};
 use krusta_core::{Error, Result};
 use krusta_studio::Studio;
+use serde::de::DeserializeOwned;
 
 /// Address `krusta studio` serves on by default: next to the app's `127.0.0.1:4111`.
 pub(crate) const DEFAULT_STUDIO_ADDR: &str = "127.0.0.1:4200";
@@ -23,6 +31,13 @@ Usage:
   krusta build [--out <dir>] [--target <triple>]
   krusta studio [--server <url>]... [--addr <host:port>] [--base-path <path>]
                 [--api-prefix <path>] [--asset-url <url>] [--open]
+  krusta traces list [--agent <id>] [--status ok|error|unset] [--run <id>]
+                     [--thread <id>] [--start <ns>] [--end <ns>]
+  krusta traces get <trace_id>
+  krusta traces query --filter <json|@file>
+  krusta traces aggregate --query <json|@file>
+                (each with [--server <url>] [--format table|json];
+                 list and query with [--limit <n>] [--cursor <c>])
   krusta help | --help | -h      (also: krusta <command> --help)
   krusta version | --version
 
@@ -44,12 +59,20 @@ Commands:
            proxy, --api-prefix changes the API path (default /v1), --asset-url
            loads the built files from a CDN copy.
 
+  traces   Read the traces of a running server (default http://127.0.0.1:4111, or
+           KRUSTA_URL), sending KRUSTA_API_KEY as the bearer token when set.
+           list filters on the root span of each trace (times in nanoseconds since
+           the epoch); query takes a TraceFilter, aggregate an AggregateQuery, as
+           JSON or @file (RFC 0013). query and aggregate need the tenant's owner
+           when the server checks tokens. --format defaults to table on a terminal
+           and json otherwise.
+
 Run dev and build inside a Krusta project (a directory with krusta.json and
 Cargo.toml).
 ";
 
 /// A parsed command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
     /// `krusta new`.
     New(NewArgs),
@@ -59,6 +82,8 @@ pub(crate) enum Command {
     Build(BuildArgs),
     /// `krusta studio`.
     Studio(StudioArgs),
+    /// `krusta traces` (boxed: its filters are much larger than the other commands).
+    Traces(Box<TracesArgs>),
     /// `krusta help`, or `-h`/`--help` after any command.
     Help,
     /// No command at all: a usage error.
@@ -152,6 +177,44 @@ pub(crate) struct BuildArgs {
     pub(crate) target: Option<String>,
 }
 
+/// Options of `krusta traces`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TracesArgs {
+    /// Base URL of the server, without `/v1`.
+    pub(crate) server: String,
+    /// How to print the answer; `None` picks by whether stdout is a terminal.
+    pub(crate) format: Option<Format>,
+    /// What to read.
+    pub(crate) action: TracesAction,
+}
+
+/// How `krusta traces` prints its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// Aligned columns for a person.
+    Table,
+    /// The server's JSON, pretty-printed, for scripts.
+    Json,
+}
+
+/// The subcommands of `krusta traces`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TracesAction {
+    /// `GET /v1/traces`: conditions on the root span.
+    List {
+        /// Conditions on the root span.
+        root: Box<SpanFilter>,
+        /// Which page.
+        page: PageRequest,
+    },
+    /// `GET /v1/traces/{trace_id}`.
+    Get(TraceId),
+    /// `POST /v1/traces/query`.
+    Query(Box<TraceQueryRequest>),
+    /// `POST /v1/traces/aggregate`.
+    Aggregate(Box<AggregateQuery>),
+}
+
 /// Options of `krusta studio`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StudioArgs {
@@ -172,7 +235,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let args: Vec<String> = args.collect();
     let known = matches!(
         command.as_str(),
-        "new" | "dev" | "build" | "studio" | "help" | "version"
+        "new" | "dev" | "build" | "studio" | "traces" | "help" | "version"
     );
     if known && args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Ok(Command::Help);
@@ -184,6 +247,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
             .filter(|name| !name.starts_with('-'))
             .ok_or_else(|| Error::invalid_input("`krusta new` needs a name: krusta new <name>"))?;
         return parse_new(&name, Flags::split(args)?);
+    }
+    if command == "traces" {
+        return parse_traces(args);
     }
     let flags = Flags::split(args)?;
     match command.as_str() {
@@ -307,12 +373,142 @@ fn parse_studio(mut flags: Flags) -> Result<Command> {
     }))
 }
 
+/// Server `krusta traces` reads by default: the app's address under `krusta dev`.
+pub(crate) const DEFAULT_SERVER: &str = "http://127.0.0.1:4111";
+
+fn parse_traces(mut args: impl Iterator<Item = String>) -> Result<Command> {
+    let sub = args.next().ok_or_else(|| {
+        Error::invalid_input("`krusta traces` needs list, get, query or aggregate")
+    })?;
+    let trace_id = if sub == "get" {
+        let id = args
+            .next()
+            .filter(|id| !id.starts_with('-'))
+            .ok_or_else(|| Error::invalid_input("`krusta traces get` needs a trace id"))?;
+        Some(TraceId::try_from(id)?)
+    } else {
+        None
+    };
+    let mut flags = Flags::split(args)?;
+    let server = flags
+        .value("--server")
+        .or_else(|| std::env::var("KRUSTA_URL").ok())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let format = match flags.value("--format").as_deref() {
+        None => None,
+        Some("table") => Some(Format::Table),
+        Some("json") => Some(Format::Json),
+        Some(other) => {
+            return Err(Error::invalid_input(format!(
+                "unknown format {other:?}; use table or json"
+            )));
+        }
+    };
+    let action = match (sub.as_str(), trace_id) {
+        ("list", _) => TracesAction::List {
+            root: Box::new(parse_root(&mut flags)?),
+            page: parse_page(&mut flags)?,
+        },
+        ("get", Some(id)) => TracesAction::Get(id),
+        ("query", _) => {
+            let filter = flags
+                .value("--filter")
+                .ok_or_else(|| Error::invalid_input("`krusta traces query` needs --filter"))?;
+            let filter: TraceFilter = json_arg("--filter", &filter)?;
+            let page = parse_page(&mut flags)?;
+            TracesAction::Query(Box::new(TraceQueryRequest {
+                filter,
+                limit: page.limit,
+                cursor: page.cursor,
+            }))
+        }
+        ("aggregate", _) => {
+            let query = flags
+                .value("--query")
+                .ok_or_else(|| Error::invalid_input("`krusta traces aggregate` needs --query"))?;
+            TracesAction::Aggregate(Box::new(json_arg("--query", &query)?))
+        }
+        (other, _) => {
+            return Err(Error::invalid_input(format!(
+                "unknown `krusta traces` command {other:?}; use list, get, query or aggregate"
+            )));
+        }
+    };
+    flags.none_left()?;
+    Ok(Command::Traces(Box::new(TracesArgs {
+        server,
+        format,
+        action,
+    })))
+}
+
+/// The root conditions of `krusta traces list`.
+fn parse_root(flags: &mut Flags) -> Result<SpanFilter> {
+    let status = match flags.value("--status").as_deref() {
+        None => None,
+        Some("ok") => Some(StatusFilter::Ok),
+        Some("error") => Some(StatusFilter::Error),
+        Some("unset") => Some(StatusFilter::Unset),
+        Some(other) => {
+            return Err(Error::invalid_input(format!(
+                "unknown status {other:?}; use ok, error or unset"
+            )));
+        }
+    };
+    let time =
+        |flag: &str, flags: &mut Flags| flags.value(flag).map(UnixNanos::try_from).transpose();
+    let (start, end) = (time("--start", flags)?, time("--end", flags)?);
+    Ok(SpanFilter {
+        time: TimeRange::new(start, end)?,
+        status,
+        agent_id: flags.value("--agent").map(AgentId::try_from).transpose()?,
+        run_id: flags.value("--run").map(RunId::try_from).transpose()?,
+        thread_id: flags
+            .value("--thread")
+            .map(ThreadId::try_from)
+            .transpose()?,
+        ..SpanFilter::default()
+    })
+}
+
+/// `--limit` (default 50, 1 to 1000) and `--cursor`.
+fn parse_page(flags: &mut Flags) -> Result<PageRequest> {
+    let limit = match flags.value("--limit") {
+        None => DEFAULT_QUERY_LIMIT,
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|limit| (1..=MAX_PAGE_SIZE).contains(limit))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "--limit must be a number from 1 to {MAX_PAGE_SIZE}, not {raw:?}"
+                ))
+            })?,
+    };
+    Ok(PageRequest {
+        limit,
+        cursor: flags.value("--cursor"),
+    })
+}
+
+/// A JSON value given inline or, after `@`, as a file to read.
+fn json_arg<T: DeserializeOwned>(flag: &str, raw: &str) -> Result<T> {
+    let text = match raw.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path).map_err(|err| {
+            Error::invalid_input(format!("{flag}: cannot read {path}: {err}")).with_source(err)
+        })?,
+        None => raw.to_owned(),
+    };
+    serde_json::from_str(&text)
+        .map_err(|err| Error::invalid_input(format!("{flag} is not valid: {err}")).with_source(err))
+}
+
 /// Flags of one command, consumed as they are read so leftovers can be reported.
 struct Flags(Vec<(String, Option<String>)>);
 
 impl Flags {
     /// Known flags that take a value.
-    const WITH_VALUE: [&'static str; 9] = [
+    const WITH_VALUE: [&'static str; 20] = [
         "--addr",
         "--out",
         "--target",
@@ -322,6 +518,17 @@ impl Flags {
         "--base-path",
         "--api-prefix",
         "--asset-url",
+        "--format",
+        "--agent",
+        "--status",
+        "--run",
+        "--thread",
+        "--start",
+        "--end",
+        "--limit",
+        "--cursor",
+        "--filter",
+        "--query",
     ];
 
     fn split(args: impl Iterator<Item = String>) -> Result<Self> {
@@ -534,5 +741,107 @@ mod tests {
         ] {
             assert!(parse_str(bad).is_err(), "{bad}");
         }
+    }
+
+    fn traces(line: &str) -> TracesArgs {
+        match parse_str(line).unwrap() {
+            Command::Traces(args) => *args,
+            other => panic!("not traces: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn traces_list_filters_on_the_root() {
+        let args = traces(
+            "traces list --agent echo --status error --run r-1 --thread t1 --start 10 --end 20 \
+             --limit 5 --cursor c --server http://example.test --format json",
+        );
+        assert_eq!(args.server, "http://example.test");
+        assert_eq!(args.format, Some(Format::Json));
+        let TracesAction::List { root, page } = args.action else {
+            panic!("not list")
+        };
+        assert_eq!(root.agent_id.unwrap().as_str(), "echo");
+        assert_eq!(root.status, Some(StatusFilter::Error));
+        assert_eq!(root.run_id.unwrap().as_str(), "r-1");
+        assert_eq!(root.thread_id.unwrap().as_str(), "t1");
+        assert_eq!(
+            root.time,
+            TimeRange::new(Some(UnixNanos(10)), Some(UnixNanos(20))).unwrap()
+        );
+        assert_eq!(
+            page,
+            PageRequest {
+                limit: 5,
+                cursor: Some("c".into())
+            }
+        );
+
+        let args = traces("traces list");
+        assert_eq!(args.format, None);
+        let TracesAction::List { root, page } = args.action else {
+            panic!("not list")
+        };
+        assert_eq!(*root, SpanFilter::default());
+        assert_eq!(page.limit, DEFAULT_QUERY_LIMIT);
+    }
+
+    #[test]
+    fn traces_get_query_and_aggregate() {
+        let id = "a".repeat(32);
+        let args = traces(&format!("traces get {id}"));
+        assert_eq!(
+            args.action,
+            TracesAction::Get(TraceId::try_from(id).unwrap())
+        );
+
+        let filter = r#"{"has_span":{"kinds":["tool"]}}"#;
+        let TracesAction::Query(request) =
+            traces(&format!("traces query --filter {filter} --limit 7")).action
+        else {
+            panic!("not query")
+        };
+        assert_eq!(request.limit, 7);
+        assert!(request.filter.has_span.is_some());
+
+        let dir = std::env::temp_dir().join(format!("krusta-traces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("query.json");
+        std::fs::write(
+            &file,
+            r#"{"time":{"start_unix_nano":"0","end_unix_nano":"100"},"measures":[{"type":"count"}]}"#,
+        )
+        .unwrap();
+        let TracesAction::Aggregate(query) =
+            traces(&format!("traces aggregate --query @{}", file.display())).action
+        else {
+            panic!("not aggregate")
+        };
+        assert_eq!(query.measures().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn traces_rejects_mistakes() {
+        for bad in [
+            "traces",
+            "traces show",
+            "traces get",
+            "traces get nope",
+            "traces list --status maybe",
+            "traces list --start soon",
+            "traces list --start 20 --end 10",
+            "traces list --limit 0",
+            "traces list --limit 1001",
+            "traces list --format yaml",
+            "traces list --filter {}",
+            "traces query",
+            "traces query --filter nope",
+            "traces query --filter @/no/such/file.json",
+            "traces aggregate --query {}",
+        ] {
+            assert!(parse_str(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_str("traces list --help").unwrap(), Command::Help);
     }
 }

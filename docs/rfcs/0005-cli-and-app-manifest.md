@@ -136,9 +136,10 @@ let agent = Agent::builder(support.id.clone())
 
 ### The `krusta` binary (`krusta-cli`)
 
-No async runtime outside `krusta studio`, and no dependencies beyond the workspace's
-(`krusta studio` adds `krusta-studio`, `tokio` and `axum`, see below): argument parsing is
-hand-written (four commands, a few flags), file watching polls modification times every 300 ms, and child
+No async runtime outside `krusta studio` and `krusta traces`, and no dependencies beyond
+the workspace's (`krusta studio` adds `krusta-studio`, `tokio` and `axum`, see below;
+`krusta traces`, specified in RFC 0013, adds `krusta-client`): argument parsing is
+hand-written (a few commands and flags), file watching polls modification times every 300 ms, and child
 processes use `std::process`. Hashing uses the existing `sha2` workspace dependency.
 
 ```text

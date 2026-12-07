@@ -2099,7 +2099,9 @@ name = "krusta-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
+ "krusta-client",
  "krusta-core",
+ "krusta-server",
  "krusta-studio",
  "serde",
  "serde_json",
