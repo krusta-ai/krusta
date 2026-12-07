@@ -170,13 +170,16 @@ fn compare_scorer(
         .flat_map(|result| result.scores.iter().filter_map(ScoreResult::score))
         .find(|score| &score.scorer == scorer)
         .map_or(ScoreDirection::Unknown, |score| score.direction);
+    // From `by_item`, so a result replaced in its list counts once, like in the items.
     let aggregates: Vec<Option<ScoreAggregate>> = experiments
         .iter()
-        .zip(results)
-        .map(|(experiment, list)| {
+        .enumerate()
+        .map(|(position, experiment)| {
             experiment.scorers.contains(scorer).then(|| {
                 ScoreAggregate::of(
-                    list.iter()
+                    by_item
+                        .values()
+                        .filter_map(|row| row[position])
                         .flat_map(|result| &result.scores)
                         .filter(|score| score.scorer() == Some(scorer)),
                 )
@@ -491,6 +494,28 @@ mod tests {
         };
         let err = compute(&malformed).expect_err("a malformed cursor");
         assert_eq!(err.code(), ErrorCode::InvalidInput);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_result_counts_once() -> Result<()> {
+        let experiments = vec![
+            experiment("exp_a", "ds_1", &[EXACT]),
+            experiment("exp_b", "ds_1", &[EXACT]),
+        ];
+        let results = vec![
+            vec![
+                result("exp_a", "dsi_1", vec![score(EXACT, 0.0)]),
+                result("exp_a", "dsi_1", vec![score(EXACT, 1.0)]),
+            ],
+            vec![result("exp_b", "dsi_1", vec![score(EXACT, 1.0)])],
+        ];
+        let comparison =
+            ExperimentComparison::compute(experiments, &results, &PageRequest::first(10))?;
+        let exact = &comparison.scorers[0];
+        let baseline = exact.aggregates[0].as_ref().expect("baseline aggregate");
+        assert_eq!((baseline.count, baseline.mean), (1, Some(1.0)));
+        assert_eq!(exact.unchanged, [1, 1]);
         Ok(())
     }
 
