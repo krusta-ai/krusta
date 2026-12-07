@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connector::Thread;
 use crate::time::Timestamp;
+use crate::trace::{SpanId, TraceId, UnixNanos};
 use crate::{Error, Result};
 
 /// Largest page any backend must return.
@@ -230,8 +231,177 @@ impl fmt::Display for MessageCursor {
     }
 }
 
+/// The start time in a trace or span cursor: decimal nanoseconds up to `i64::MAX`, the
+/// largest time a store keeps.
+fn cursor_start(start: &str) -> Option<UnixNanos> {
+    UnixNanos::try_from(start.to_owned())
+        .ok()
+        .filter(|t| t.0 <= crate::observe::MAX_NANOS)
+}
+
+/// Keyset cursor of `TraceStore::query_traces` (RFC 0013): the root start time and id of
+/// the last trace of a page.
+///
+/// Traces are listed newest root first with the trace id breaking ties, so the next page
+/// holds the traces with `start < cursor.start`, or the same `start` and
+/// `trace_id > cursor.trace_id`. Encoded as `t:<start ns>:<trace id>`; the `t:` prefix
+/// tells it apart from a [`SpanCursor`].
+///
+/// ```
+/// use krusta_core::page::TraceCursor;
+/// use krusta_core::trace::{TraceId, UnixNanos};
+///
+/// let cursor = TraceCursor { start: UnixNanos(42), trace_id: TraceId::from_u128(1) };
+/// let text = cursor.to_string();
+/// assert_eq!(text, "t:42:00000000000000000000000000000001");
+/// assert_eq!(TraceCursor::try_from(text.as_str())?, cursor);
+/// assert!(TraceCursor::try_from("s:42:00000000000000000000000000000001:0000000000000001").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceCursor {
+    /// Root start time of the last trace of the previous page.
+    pub start: UnixNanos,
+    /// Id of the last trace of the previous page.
+    pub trace_id: TraceId,
+}
+
+impl TraceCursor {
+    /// Whether a trace with this root start and id comes after the cursor in listing
+    /// order (newest first, then by id).
+    #[must_use]
+    pub fn is_before(&self, start: UnixNanos, trace_id: &TraceId) -> bool {
+        start < self.start || (start == self.start && *trace_id > self.trace_id)
+    }
+}
+
+impl TryFrom<&str> for TraceCursor {
+    type Error = Error;
+
+    /// Parses `t:<start ns>:<trace id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid trace cursor");
+        let rest = cursor.strip_prefix("t:").ok_or_else(invalid)?;
+        let (start, trace_id) = rest.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            start: cursor_start(start).ok_or_else(invalid)?,
+            trace_id: trace_id.parse().map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl fmt::Display for TraceCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "t:{}:{}", self.start, self.trace_id)
+    }
+}
+
+/// Keyset cursor of `TraceStore::query_spans` (RFC 0013): the start time, trace id and
+/// span id of the last span of a page.
+///
+/// Spans are listed newest first, then by trace id and span id. Encoded as
+/// `s:<start ns>:<trace id>:<span id>`.
+///
+/// ```
+/// use krusta_core::page::SpanCursor;
+/// use krusta_core::trace::{SpanId, TraceId, UnixNanos};
+///
+/// let cursor = SpanCursor {
+///     start: UnixNanos(7),
+///     trace_id: TraceId::from_u128(1),
+///     span_id: SpanId::from_u64(2),
+/// };
+/// assert_eq!(SpanCursor::try_from(cursor.to_string().as_str())?, cursor);
+/// assert!(SpanCursor::try_from("t:7:00000000000000000000000000000001").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanCursor {
+    /// Start time of the last span of the previous page.
+    pub start: UnixNanos,
+    /// Trace of the last span of the previous page.
+    pub trace_id: TraceId,
+    /// Id of the last span of the previous page.
+    pub span_id: SpanId,
+}
+
+impl SpanCursor {
+    /// Whether a span with this start and ids comes after the cursor in listing order.
+    #[must_use]
+    pub fn is_before(&self, start: UnixNanos, trace_id: &TraceId, span_id: &SpanId) -> bool {
+        start < self.start
+            || (start == self.start && (trace_id, span_id) > (&self.trace_id, &self.span_id))
+    }
+}
+
+impl TryFrom<&str> for SpanCursor {
+    type Error = Error;
+
+    /// Parses `s:<start ns>:<trace id>:<span id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid span cursor");
+        let rest = cursor.strip_prefix("s:").ok_or_else(invalid)?;
+        let mut parts = rest.splitn(3, ':');
+        let (Some(start), Some(trace_id), Some(span_id)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid());
+        };
+        Ok(Self {
+            start: cursor_start(start).ok_or_else(invalid)?,
+            trace_id: trace_id.parse().map_err(|_| invalid())?,
+            span_id: span_id.parse().map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl fmt::Display for SpanCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "s:{}:{}:{}", self.start, self.trace_id, self.span_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_times_above_i64_are_refused() {
+        let id = "00000000000000000000000000000001";
+        assert!(TraceCursor::try_from(format!("t:{}:{id}", i64::MAX).as_str()).is_ok());
+        let late = format!("t:{}:{id}", i64::MAX as u64 + 1);
+        assert!(TraceCursor::try_from(late.as_str()).is_err());
+    }
+
+    #[test]
+    fn trace_cursor_breaks_ties_by_id() {
+        use crate::trace::{TraceId, UnixNanos};
+        let cursor = TraceCursor {
+            start: UnixNanos(10),
+            trace_id: TraceId::from_u128(5),
+        };
+        assert!(cursor.is_before(UnixNanos(9), &TraceId::from_u128(1)));
+        assert!(cursor.is_before(UnixNanos(10), &TraceId::from_u128(6)));
+        assert!(!cursor.is_before(UnixNanos(10), &TraceId::from_u128(5)));
+        assert!(!cursor.is_before(UnixNanos(10), &TraceId::from_u128(4)));
+        assert!(!cursor.is_before(UnixNanos(11), &TraceId::from_u128(9)));
+    }
+
+    #[test]
+    fn span_cursor_breaks_ties_by_trace_then_span() {
+        use crate::trace::{SpanId, TraceId, UnixNanos};
+        let cursor = SpanCursor {
+            start: UnixNanos(10),
+            trace_id: TraceId::from_u128(5),
+            span_id: SpanId::from_u64(5),
+        };
+        let t = TraceId::from_u128;
+        let s = SpanId::from_u64;
+        assert!(cursor.is_before(UnixNanos(10), &t(5), &s(6)));
+        assert!(cursor.is_before(UnixNanos(10), &t(6), &s(1)));
+        assert!(!cursor.is_before(UnixNanos(10), &t(5), &s(5)));
+        assert!(!cursor.is_before(UnixNanos(10), &t(4), &s(9)));
+        assert!(cursor.is_before(UnixNanos(9), &t(1), &s(1)));
+    }
+
     use super::*;
     use crate::ErrorCode;
 
