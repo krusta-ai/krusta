@@ -818,10 +818,13 @@ Execution rules:
 1. Items run in item id order with at most `concurrency` at once; the report lists them
    in item id order, so the same dataset gives the same report layout whatever finished
    first. `run_items` checks that every item has the builder's `dataset_id` and a
-   `version` at most the builder's version (`invalid_input` otherwise).
+   `version` at most the builder's version, that no id repeats and that there are at
+   most 10 000 items (`invalid_input` otherwise).
 2. Each attempt runs the target under `item_timeout_ms`, then the item's scorers
    concurrently, each under its own `scorer_timeout_ms`; a scorer past it gives
-   `not_scorable`. A retry starts a fresh `MockSet`.
+   `not_scorable`. A retry starts a fresh `MockSet`. A panic in user code counts as its
+   failure: a target's fails the attempt with `internal` (not retried), a scorer's gives
+   `not_scorable` and a hook's is a failure of that hook.
 3. `cancel` stops scheduling new items and cancels the running ones (their status is
    `cancelled`); the experiment ends `Cancelled`.
 4. Hooks: each call runs under `hook_timeout_ms`; running past it is a failure of that
@@ -830,7 +833,9 @@ Execution rules:
    `before_each` fails that item with kind `Hook` without running the target, and
    `after_each` still runs. `after_each` gets the result once the attempts and scorers
    are done (cancelled items too) and before it is stored; when it fails, the stored
-   result is turned `Failed` with kind `Hook`. Hook failures are not retried. The
+   result is turned `Failed` with kind `Hook`. Hook failures are not retried. An item
+   that had not started when the experiment was cancelled ends `cancelled` with no hook
+   run. The
    runner fills a target's empty `ScoreInput::expected` with the item's `ground_truth`.
    The runner's `EvalTarget`, `FnTarget` and `AgentTarget` live in
    `krusta_evals::experiment`, next to RFC 0016's same-named eval types in

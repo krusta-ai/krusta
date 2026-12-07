@@ -28,6 +28,10 @@ use krusta_core::trace::TraceId;
 use krusta_core::{Result, async_trait};
 use serde_json::Value;
 
+mod runner;
+
+pub use runner::{ExperimentRunner, ExperimentRunnerBuilder, MAX_RUN_ITEMS};
+
 /// What an experiment runs on each item.
 ///
 /// Implemented by wrappers rather than a blanket impl for closures, which would conflict
@@ -56,10 +60,12 @@ pub trait EvalTarget: Send + Sync {
     /// mock failure, an attempt that ran past `item_timeout_ms`, a cancellation, or an
     /// attempt that made a live tool call (its side effects would repeat).
     ///
-    /// Stop promptly when `ctx.cancel` fires. The runner drops this future when the
-    /// attempt runs out of time or the experiment is cancelled, so work that must be
-    /// cleaned up (a remote session, a child process) belongs in a spawned task or a
-    /// guard (AGENTS.md rule 33).
+    /// The runner drops this future when the attempt runs out of time or the experiment
+    /// is cancelled, then cancels `ctx.cancel`: work the target started outside this
+    /// future (a spawned task, a run on a server) should stop when it fires, and cleanup
+    /// that must happen (a remote session, a child process) belongs in a spawned task or
+    /// a guard (AGENTS.md rule 33). A panic in the target fails the attempt with
+    /// `internal`, never retried.
     async fn run(&self, item: &DatasetItem, ctx: TargetContext) -> Result<TargetOutput>;
 }
 
@@ -92,7 +98,9 @@ pub struct TargetContext {
     pub request: RequestContext,
     /// The item's tool mocks for this attempt, none used yet.
     pub tool_mocks: Arc<MockSet>,
-    /// Cancelled when the experiment is cancelled or the attempt runs out of time.
+    /// Cancelled once the attempt is over, whatever ended it (an answer, an error, the
+    /// item timeout, the experiment's cancellation), so work the target started outside
+    /// its future stops.
     pub cancel: CancellationToken,
 }
 
@@ -161,8 +169,8 @@ impl TargetOutput {
 }
 
 /// Runs before and after the experiment and each item. Every call runs under the
-/// experiment's `hook_timeout_ms`; running past it is a failure of that hook, and its
-/// future is dropped.
+/// experiment's `hook_timeout_ms`; running past it, or panicking, is a failure of that
+/// hook, and its future is dropped.
 ///
 /// - A failing `before_all` ends the experiment `failed` before any item runs.
 /// - `before_each` and `after_each` run once per item, around all its attempts.
@@ -170,7 +178,8 @@ impl TargetOutput {
 ///   `after_each` still runs. `after_each` gets the item's result once its attempts and
 ///   scorers are done, cancelled items included, before it is stored; when it fails, the
 ///   stored result is that result turned `failed` with kind `hook`. A hook failure is
-///   never retried.
+///   never retried. An item that had not started when the experiment was cancelled ends
+///   `cancelled` with no hook run.
 /// - `after_all` runs on every exit path, after a failed `before_all` and when the future
 ///   of the run is dropped too. Its error turns a `completed` experiment `failed`; it
 ///   never replaces an earlier error.
