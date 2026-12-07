@@ -101,7 +101,7 @@ breaks nothing.
 
 ```rust
 /// Version of a dataset: 1 for the first write, then one more for every write
-/// (an item added, changed, deleted or purged; a batch is one write). Built with
+/// (an item added, changed or deleted; a batch is one write; a purge creates none). Built with
 /// `TryFrom<u64>`; 0 is invalid. At most 2^53 - 1, like every wire integer.
 pub struct DatasetVersion(u64);
 ```
@@ -255,8 +255,12 @@ Delete and purge differ on purpose:
   The response lists both sets of trace ids (each capped at 10 000, with `truncated`),
   so an operator can delete those traces too; they otherwise follow trace retention
   (RFC 0013). Until step 6 succeeds, a call again re-runs every step and still finds
-  the revisions, so a purge that stopped half-way loses no answer. A call after a
-  finished purge finds nothing and returns empty lists.
+  the revisions and their source trace ids. The run trace ids come only from the call
+  whose step 5 deleted the results: if a later step of that call fails, its error
+  message lists them, and the route test makes step 6 fail after step 5 to check it.
+  A call after a finished purge finds nothing and returns empty lists. Traces whose
+  `TraceSummary.run_ids` is incomplete (RFC 0013 keeps at most 64) are not involved:
+  purge reads results, not traces.
 
 #### Snapshots, import and export
 
@@ -1252,9 +1256,11 @@ Rules:
 9. A queued job may arrive before the run's spans reach the trace store. The worker
    retries a job whose content is missing twice, 10 and 60 seconds later, before it
    counts the run as without content.
-10. Backfill has no `RequestContext` (it is not stored), so a scorer with an
-    `EligibilityFilter` that reads `context.*` cannot be backfilled: `invalid_input`.
-    Filters on stored ids (tenant, project, agent, thread, resource, user) are applied.
+10. Backfill has no `RequestContext` (it is not stored). Runs of an agent whose filter
+    for this scorer reads `context.*` are skipped and counted, like the other skips of
+    rule 6; filters on stored ids (tenant, project, agent, thread, resource, user) are
+    applied. A trace whose `TraceSummary.run_ids` is incomplete (RFC 0013 keeps at most
+    64) is backfilled for the runs listed and counted as partial.
 
 ### Store traits (`krusta_core::connector`)
 
