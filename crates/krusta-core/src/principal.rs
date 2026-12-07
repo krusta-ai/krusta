@@ -516,9 +516,15 @@ mod tests {
         assert!(PrincipalKey::try_from(too_long).is_err());
         let schema = serde_json::to_value(schemars::schema_for!(PrincipalKey)).unwrap();
         assert_eq!(
+            schema["anyOf"][0]["pattern"],
+            json!(format!("^user:{}", &USER_ID_PATTERN[1..]))
+        );
+        assert_eq!(schema["anyOf"][0]["maxLength"], json!(5 + MAX_USER_ID_LEN));
+        assert_eq!(
             schema["anyOf"][1]["pattern"],
             json!(format!("^service_account:{}", &ID_PATTERN[1..]))
         );
+        assert_eq!(schema["anyOf"][1]["maxLength"], json!(16 + MAX_ID_LEN));
     }
 
     fn chain(depth: usize) -> Principal {

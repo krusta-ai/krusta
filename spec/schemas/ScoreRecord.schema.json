@@ -25,7 +25,7 @@
       "anyOf": [
         {
           "maxLength": 261,
-          "pattern": "^user:[^\u0000-\u001f-]+$"
+          "pattern": "^user:[^\\x00-\\x1f\\x7f-\\x9f]+$"
         },
         {
           "maxLength": 144,

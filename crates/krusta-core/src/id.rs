@@ -301,10 +301,9 @@ impl TenantId {
 /// Maximum length of a [`UserId`], in characters.
 pub const MAX_USER_ID_LEN: usize = 256;
 
-/// JSON Schema pattern of the user ids [`UserId`] accepts: no control characters. The
-/// class holds the characters themselves, which JSON escapes as `\u0000`, not regex
-/// `\u` escapes, which Go's RE2 does not take.
-pub(crate) const USER_ID_PATTERN: &str = "^[^\u{0}-\u{1f}\u{7f}-\u{9f}]+$";
+/// JSON Schema pattern of the user ids [`UserId`] accepts: no control characters. Written
+/// with `\x` escapes, which ECMAScript and Go's RE2 both take (RE2 refuses `\u`).
+pub(crate) const USER_ID_PATTERN: &str = r"^[^\x00-\x1f\x7f-\x9f]+$";
 
 /// A user, as the application's authenticator names it (RFC 0011).
 ///
