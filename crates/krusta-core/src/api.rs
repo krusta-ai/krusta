@@ -224,6 +224,45 @@ pub struct TraceSummary {
     /// Run that produced the trace, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    /// Every run named by a `krusta.run.id` attribute in the trace, root run first, at
+    /// most [`MAX_SUMMARY_RUN_IDS`]. Lets the server check ownership without reading the
+    /// spans (RFC 0013).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_ids: Vec<RunId>,
+    /// `false` when `run_ids` is not the full list: more runs than fit, or a
+    /// `krusta.run.id` that is not a valid run id. A partial list never grants access.
+    /// Absent on the wire means `true`.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub run_ids_complete: bool,
+    /// Thread of the root span (`gen_ai.conversation.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    /// Spans with status `error`.
+    #[serde(default)]
+    pub error_count: u32,
+    /// Input tokens summed over the `model` spans (agent spans repeat their run's total).
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Output tokens summed over the `model` spans.
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+/// Most run ids a [`TraceSummary`] lists.
+pub const MAX_SUMMARY_RUN_IDS: usize = 64;
+
+/// Serde default of `run_ids_complete`.
+const fn yes() -> bool {
+    true
+}
+
+/// Serde skip test of `run_ids_complete`.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde `skip_serializing_if` passes a reference"
+)]
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Body of `GET /v1/traces/{trace_id}`: every span of one trace, ordered by start time.
@@ -233,6 +272,10 @@ pub struct TraceDetail {
     pub trace_id: TraceId,
     /// The spans.
     pub spans: Vec<SpanRecord>,
+    /// Whether the trace has more spans than were returned (a store returns at most
+    /// 10 000, RFC 0013).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[cfg(test)]

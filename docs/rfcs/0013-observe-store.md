@@ -210,7 +210,11 @@ pub struct TraceFilter {
 }
 ```
 
-Filters validate once, in `TryFrom` of their wire form (rule 32): too many attribute
+Filters validate once, in `TryFrom` of their wire form (rule 32), through small
+validated types: `FilterText` (1 to 256 bytes) for every string in a filter,
+`BoundedVec<T, MIN, MAX>` for every list with a length limit, `Percentile` (1 to 99),
+`TimeRange::new` for the order of its ends, and `AggregateQuery` (private fields, built
+with `new` and `with_*` setters or read from JSON) for the limits that span fields: too many attribute
 conditions, an empty `In`, an inverted time range or an unknown key format answer
 `invalid_input` before the store is called.
 
@@ -446,7 +450,8 @@ pub struct AggregateRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_start_ms: Option<i64>,
     /// One value per `group_by` entry, in order; `null` when the span has no value.
-    pub group: Vec<Option<ScalarValue>>,
+    /// `GroupValue` is `ScalarValue` without the 256-byte cap of filter strings.
+    pub group: Vec<Option<GroupValue>>,
     /// One value per measure, in order; `null` when no span had a value.
     pub values: Vec<Option<f64>>,
 }

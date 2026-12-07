@@ -63,6 +63,13 @@
         }
       ]
     },
+    "ThreadId": {
+      "description": "Identifier of a thread.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
     "TraceId": {
       "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
       "pattern": "^[0-9a-f]{32}$",
@@ -93,9 +100,30 @@
       "$ref": "#/$defs/UnixNanos",
       "description": "End of the root span."
     },
+    "error_count": {
+      "default": 0,
+      "description": "Spans with status `error`.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "input_tokens": {
+      "default": 0,
+      "description": "Input tokens summed over the `model` spans (agent spans repeat their run's total).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
     "name": {
       "description": "Name of the root span.",
       "type": "string"
+    },
+    "output_tokens": {
+      "default": 0,
+      "description": "Output tokens summed over the `model` spans.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
     },
     "run_id": {
       "anyOf": [
@@ -107,6 +135,17 @@
         }
       ],
       "description": "Run that produced the trace, when known."
+    },
+    "run_ids": {
+      "description": "Every run named by a `krusta.run.id` attribute in the trace, root run first, at\nmost [`MAX_SUMMARY_RUN_IDS`]. Lets the server check ownership without reading the\nspans (RFC 0013).",
+      "items": {
+        "$ref": "#/$defs/RunId"
+      },
+      "type": "array"
+    },
+    "run_ids_complete": {
+      "description": "`false` when `run_ids` is not the full list: more runs than fit, or a\n`krusta.run.id` that is not a valid run id. A partial list never grants access.\nAbsent on the wire means `true`.",
+      "type": "boolean"
     },
     "span_count": {
       "description": "Number of spans in the trace.",
@@ -121,6 +160,17 @@
     "status": {
       "$ref": "#/$defs/SpanStatus",
       "description": "Status of the root span."
+    },
+    "thread_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ThreadId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Thread of the root span (`gen_ai.conversation.id`)."
     },
     "trace_id": {
       "$ref": "#/$defs/TraceId",
