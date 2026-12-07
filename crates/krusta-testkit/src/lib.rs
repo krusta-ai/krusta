@@ -31,6 +31,7 @@ pub mod blob;
 pub mod cache;
 pub mod dataset_store;
 pub mod embedding;
+pub mod experiment_store;
 pub mod model;
 pub mod observe;
 pub mod queue;

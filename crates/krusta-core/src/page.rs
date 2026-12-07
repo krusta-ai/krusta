@@ -11,8 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::connector::Thread;
+use crate::experiment::Experiment;
 use crate::feedback::ScoreRecord;
-use crate::id::ScoreId;
+use crate::id::{ExperimentId, ScoreId};
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId, UnixNanos};
 use crate::{Error, Result};
@@ -428,6 +429,68 @@ impl FromStr for ScoreCursor {
 }
 
 impl fmt::Display for ScoreCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.created_at.as_millis(), self.id)
+    }
+}
+
+/// Keyset cursor of
+/// [`ExperimentStore::list_experiments`](crate::connector::ExperimentStore::list_experiments):
+/// the `created_at` and id of the last experiment of a page. Experiments are listed newest
+/// first, then by id. Encoded as `<created_at millis>:<experiment id>`.
+///
+/// ```
+/// use krusta_core::page::ExperimentCursor;
+/// use krusta_core::id::ExperimentId;
+/// use krusta_core::time::Timestamp;
+///
+/// let cursor = ExperimentCursor { created_at: Timestamp(42), id: ExperimentId::try_from("exp_1")? };
+/// assert_eq!(cursor.to_string(), "42:exp_1");
+/// assert_eq!(ExperimentCursor::try_from("42:exp_1")?, cursor);
+/// assert!(ExperimentCursor::try_from("exp_1").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExperimentCursor {
+    /// `created_at` of the last experiment of the previous page.
+    pub created_at: Timestamp,
+    /// Id of the last experiment of the previous page.
+    pub id: ExperimentId,
+}
+
+impl ExperimentCursor {
+    /// The cursor that continues after `experiment`.
+    #[must_use]
+    pub fn after(experiment: &Experiment) -> Self {
+        Self {
+            created_at: experiment.created_at,
+            id: experiment.id.clone(),
+        }
+    }
+
+    /// Whether an experiment with this `created_at` and id is listed after the cursor
+    /// (newest first, then by id), so on the next page.
+    #[must_use]
+    pub fn is_before(&self, created_at: Timestamp, id: &ExperimentId) -> bool {
+        created_at < self.created_at || (created_at == self.created_at && *id > self.id)
+    }
+}
+
+impl TryFrom<&str> for ExperimentCursor {
+    type Error = Error;
+
+    /// Parses `<created_at millis>:<experiment id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid experiment cursor");
+        let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            created_at: Timestamp(millis.parse().map_err(|_| invalid())?),
+            id: ExperimentId::try_from(id).map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl fmt::Display for ExperimentCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.created_at.as_millis(), self.id)
     }
