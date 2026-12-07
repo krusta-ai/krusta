@@ -1628,6 +1628,8 @@ enum Renewals {
     Stall,
     /// Answer `not_found`.
     NotFound,
+    /// Fail at once with `backend`.
+    Fail,
 }
 
 /// A memory store whose renewals and fenced run writes can be made to fail.
@@ -1750,6 +1752,7 @@ impl RunStore for FaultyClaims {
             Renewals::Work => self.inner.renew_claim(tenant, fence, ttl).await,
             Renewals::Stall => std::future::pending().await,
             Renewals::NotFound => Err(Error::not_found("run", fence.run_id())),
+            Renewals::Fail => Err(Error::backend(std::io::Error::other("the store is down"))),
         }
     }
     async fn release_claim(
@@ -1796,9 +1799,10 @@ impl RunStore for FaultyClaims {
     }
 }
 
-/// A started run on `store` with a 300 ms claim, its id, and the sender of its events.
+/// A started run on `store` with a claim of `ttl`, its id, and the sender of its events.
 async fn claimed_run_on(
     store: &Arc<FaultyClaims>,
+    ttl: Duration,
 ) -> (
     Server,
     krusta_server::StoredRunGuard,
@@ -1807,7 +1811,7 @@ async fn claimed_run_on(
 ) {
     let (server, runs) = manager_with_claims(
         Arc::clone(store) as Arc<dyn krusta_core::connector::Store>,
-        Duration::from_millis(300),
+        ttl,
     );
     let (agent, events) = FakeAgent::channel();
     let id = runs
@@ -1827,7 +1831,7 @@ async fn claimed_run_on(
 #[tokio::test]
 async fn a_run_whose_renewals_stall_stops_by_its_own_clock() {
     let store = FaultyClaims::new();
-    let (_server, guard, id, events) = claimed_run_on(&store).await;
+    let (_server, guard, id, events) = claimed_run_on(&store, Duration::from_millis(300)).await;
     store.renewals(Renewals::Stall);
 
     let err = tokio::time::timeout(Duration::from_secs(5), guard.wait())
@@ -1844,16 +1848,17 @@ async fn a_run_whose_renewals_stall_stops_by_its_own_clock() {
     drop(events);
 }
 
-/// A renewal answered `not_found` means the claim is gone: the run stops at once.
+/// A renewal answered `not_found` means the claim is gone: the run stops at the first
+/// renewal (a third of the TTL), not at its own deadline (four fifths of it).
 #[tokio::test]
 async fn a_renewal_answered_not_found_stops_the_run() {
     let store = FaultyClaims::new();
-    let (_server, guard, _id, events) = claimed_run_on(&store).await;
     store.renewals(Renewals::NotFound);
+    let (_server, guard, _id, events) = claimed_run_on(&store, Duration::from_secs(3)).await;
 
-    let err = tokio::time::timeout(Duration::from_secs(5), guard.wait())
+    let err = tokio::time::timeout(Duration::from_millis(2_000), guard.wait())
         .await
-        .expect("the run stops when its claim is gone")
+        .expect("the run stops at the first renewal")
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
     drop(events);
@@ -1864,7 +1869,7 @@ async fn a_renewal_answered_not_found_stops_the_run() {
 #[tokio::test]
 async fn a_run_whose_final_write_fails_keeps_its_claim_for_recovery() {
     let store = FaultyClaims::new();
-    let (_server, guard, id, events) = claimed_run_on(&store).await;
+    let (_server, guard, id, events) = claimed_run_on(&store, Duration::from_millis(300)).await;
     store
         .fenced_writes_fail
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1886,4 +1891,27 @@ async fn a_run_whose_final_write_fails_keeps_its_claim_for_recovery() {
         lapsed.iter().any(|claim| claim.run_id == id),
         "the claim of a run left running was released: {lapsed:?}"
     );
+}
+
+/// Renewals that fail at once (not with `conflict`) are retried, but the run still stops
+/// by its own deadline, before the store would let another worker in.
+#[tokio::test]
+async fn a_run_whose_renewals_keep_failing_stops_before_its_claim_expires() {
+    let store = FaultyClaims::new();
+    store.renewals(Renewals::Fail);
+    let ttl = Duration::from_secs(1);
+    let started = tokio::time::Instant::now();
+    let (_server, guard, _id, events) = claimed_run_on(&store, ttl).await;
+
+    let err = tokio::time::timeout(Duration::from_secs(5), guard.wait())
+        .await
+        .expect("the run stops when it cannot renew its claim")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    assert!(
+        started.elapsed() < ttl,
+        "the run stopped {:?} after its claim, past the TTL",
+        started.elapsed()
+    );
+    drop(events);
 }

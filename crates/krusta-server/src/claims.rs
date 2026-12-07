@@ -139,7 +139,9 @@ async fn renew(
     // Counted from when the claim (or the last renewal) was sent, not answered.
     let mut deadline = taken_at + lifetime(ttl);
     loop {
-        tokio::time::sleep(period).await;
+        // The next renewal, or the local deadline if it comes first: when renewals keep
+        // failing fast, the run still stops before the store's expiry.
+        tokio::time::sleep_until((Instant::now() + period).min(deadline)).await;
         let sent = Instant::now();
         let Some(left) = deadline.checked_duration_since(sent) else {
             break;
@@ -171,7 +173,7 @@ fn is_final(err: &krusta_core::Error) -> bool {
 /// The `conflict` a run reports when it stopped because it lost its claim.
 pub(crate) fn lost_error(fence: &Fence) -> krusta_core::Error {
     krusta_core::Error::conflict(format!(
-        "the run stopped: this server lost its claim {fence} to another worker"
+        "the run stopped: this server lost its claim {fence}"
     ))
 }
 

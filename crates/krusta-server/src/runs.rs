@@ -693,8 +693,10 @@ impl RunManager {
             .transition_stored(&tenant, &running, RunStatus::Pending, claim.as_ref())
             .await;
         if !matches!(moved, Ok(true)) {
+            // Not moved: the run is unchanged, so the claim is released. An error may hide
+            // a write that went through: the claim is left to lapse, for recovery.
             if let Some(held) = &claim {
-                held.release(self.store.as_ref()).await;
+                held.finish(self.store.as_ref(), moved.is_ok()).await;
             }
             return moved.map(|_| None);
         }
