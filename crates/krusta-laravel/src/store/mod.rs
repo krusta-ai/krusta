@@ -16,7 +16,7 @@ use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use laravel::db::{self, AnyConnection, AnyRow, AnyTransaction, Driver, Json, Value};
 use serde_json::Map;
 

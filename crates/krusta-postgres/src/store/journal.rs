@@ -113,7 +113,15 @@ pub(super) async fn retry(
     // A record at the last attempt cannot be retried: `not_found` when it is missing,
     // `conflict` otherwise.
     let Ok(attempt) = next_attempt(run, seq, expected_attempt) else {
-        return Err(missed(&tx, tenant, run, seq, column, expected_attempt).await);
+        return Err(missed(
+            &tx,
+            tenant,
+            run,
+            seq,
+            expected_attempt,
+            no_attempts_left(run, seq),
+        )
+        .await);
     };
     let updated = execute_tx(
         &tx,
@@ -131,7 +139,15 @@ pub(super) async fn retry(
     )
     .await?;
     if updated == 0 {
-        return Err(missed(&tx, tenant, run, seq, column, expected_attempt).await);
+        return Err(missed(
+            &tx,
+            tenant,
+            run,
+            seq,
+            expected_attempt,
+            step_not_started(run, seq, expected_attempt),
+        )
+        .await);
     }
     tx.commit().await.map_err(Error::backend)
 }
@@ -177,7 +193,15 @@ pub(super) async fn finish(
     )
     .await?;
     if updated == 0 {
-        return Err(missed(&tx, tenant, id, record.seq, column, record.attempt).await);
+        return Err(missed(
+            &tx,
+            tenant,
+            id,
+            record.seq,
+            record.attempt,
+            step_not_started(id, record.seq, record.attempt),
+        )
+        .await);
     }
     // The claim references the run, so a current fence means the run exists.
     execute_tx(
@@ -194,17 +218,21 @@ fn seq_column(run: &RunId, seq: u64) -> Result<i64> {
     i64::try_from(seq).map_err(|_| step_not_found(run, seq))
 }
 
-/// Why a conditional write of record `seq` at `attempt` did not happen: `not_found` when
-/// it is missing, `conflict` otherwise: no attempts left when it is still `started` at
-/// `attempt` (only a retry at `u32::MAX` gets there), no longer started else.
+/// Why a write of record `seq` at `attempt` did not happen: `not_found` when it is
+/// missing, `if_started` when it is still `started` at `attempt` (no attempts left, for a
+/// retry at `u32::MAX`; for an update that changed nothing, a `begin_step` that won a race
+/// since), `step_not_started` otherwise.
 async fn missed(
     tx: &deadpool_postgres::Transaction<'_>,
     tenant: &TenantId,
     run: &RunId,
     seq: u64,
-    column: i64,
     attempt: u32,
+    if_started: Error,
 ) -> Error {
+    let Ok(column) = i64::try_from(seq) else {
+        return step_not_found(run, seq);
+    };
     let found = query_tx(
         tx,
         "SELECT state->>'type' = 'started' AND attempt = $4::BIGINT FROM krusta_steps \
@@ -219,7 +247,7 @@ async fn missed(
     .await
     .and_then(|row| row.map(|row| get::<Option<bool>>(&row, 0)).transpose());
     match found {
-        Ok(Some(Some(true))) => no_attempts_left(run, seq),
+        Ok(Some(Some(true))) => if_started,
         Ok(Some(_)) => step_not_started(run, seq, attempt),
         Ok(None) => step_not_found(run, seq),
         Err(err) => err,

@@ -123,7 +123,14 @@ impl LaravelStore {
                     return Ok(Err(step_not_found(run, seq)));
                 };
                 let Ok(attempt) = next_attempt(run, seq, expected_attempt) else {
-                    let error = missed(tx, tenant, run, seq, column, expected_attempt);
+                    let error = missed(
+                        tx,
+                        tenant,
+                        run,
+                        seq,
+                        expected_attempt,
+                        no_attempts_left(run, seq),
+                    );
                     return Ok(Err(error.await?));
                 };
                 let attempt = i64::from(attempt);
@@ -152,7 +159,14 @@ impl LaravelStore {
                 .update()
                 .await?;
                 if updated == 0 {
-                    let error = missed(tx, tenant, run, seq, column, expected_attempt);
+                    let error = missed(
+                        tx,
+                        tenant,
+                        run,
+                        seq,
+                        expected_attempt,
+                        step_not_started(run, seq, expected_attempt),
+                    );
                     return Ok(Err(error.await?));
                 }
                 Ok(Ok(()))
@@ -214,7 +228,14 @@ impl LaravelStore {
                 .update()
                 .await?;
                 if updated == 0 {
-                    let error = missed(tx, tenant, id, record.seq, column, record.attempt);
+                    let error = missed(
+                        tx,
+                        tenant,
+                        id,
+                        record.seq,
+                        record.attempt,
+                        step_not_started(id, record.seq, record.attempt),
+                    );
                     return Ok(Err(error.await?));
                 }
                 // The claim references the run, so a current fence means the run exists.
@@ -317,17 +338,21 @@ impl LaravelStore {
     }
 }
 
-/// Why a write of record `seq` (in column `column`) at `attempt` did not happen:
-/// `not_found` when the record is missing, `conflict` otherwise: no attempts left when it
-/// is still `started` at `attempt`, no longer started else.
+/// Why a write of record `seq` at `attempt` did not happen: `not_found` when it is
+/// missing, `if_started` when it is still `started` at `attempt` (no attempts left, for a
+/// retry at `u32::MAX`; for an update that changed nothing, a `begin_step` that won a race
+/// since), `step_not_started` otherwise.
 async fn missed(
     tx: &mut AnyTransaction<'_>,
     tenant: &TenantId,
     run: &RunId,
     seq: u64,
-    column: i64,
     attempt: u32,
+    if_started: Error,
 ) -> laravel::Result<Error> {
+    let Ok(column) = i64::try_from(seq) else {
+        return Ok(step_not_found(run, seq));
+    };
     let (tenant_id, run_id) = (tenant.as_str(), run.as_str());
     let found = db::query!(
         tx,
@@ -344,8 +369,7 @@ async fn missed(
     let stored: i64 = row.try_get(1)?;
     let started = state.get("type").and_then(serde_json::Value::as_str) == Some("started");
     Ok(if started && stored == i64::from(attempt) {
-        // Still `started` at `attempt`: only a retry at `u32::MAX` gets here.
-        no_attempts_left(run, seq)
+        if_started
     } else {
         step_not_started(run, seq, attempt)
     })
