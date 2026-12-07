@@ -24,6 +24,7 @@ use super::{LaravelStore, MESSAGE_CHUNK, schema};
 
 mod journal;
 mod tenants;
+mod timeouts;
 
 const POSTGRES_ENV: &str = "KRUSTA_TEST_POSTGRES_URL";
 const MYSQL_ENV: &str = "KRUSTA_TEST_MYSQL_URL";
@@ -123,9 +124,19 @@ async fn sqlite() -> TestDb {
 }
 
 async fn sqlite_with(tables: Tables) -> TestDb {
+    sqlite_configured(tables, |config| config).await
+}
+
+/// A SQLite test database whose connection settings `configure` changes.
+async fn sqlite_configured(
+    tables: Tables,
+    configure: impl FnOnce(ConnectionConfig) -> ConnectionConfig,
+) -> TestDb {
     let path = std::env::temp_dir().join(format!("{}.sqlite", unique_name()));
     let url = format!("sqlite://{}?mode=rwc", path.display());
-    let connection = manager().connect(ConnectionConfig::new(url)).unwrap();
+    let connection = manager()
+        .connect(configure(ConnectionConfig::new(url)))
+        .unwrap();
     TestDb {
         store: store_on(connection, tables).await,
         cleanup: Cleanup::File(path),
@@ -136,8 +147,14 @@ async fn postgres() -> Option<TestDb> {
     postgres_with(Tables::Current).await
 }
 
-#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
 async fn postgres_with(tables: Tables) -> Option<TestDb> {
+    postgres_initialized(tables, None).await
+}
+
+/// A PostgreSQL test database whose connections first run `initialize` (a session
+/// setting), when given.
+#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+async fn postgres_initialized(tables: Tables, initialize: Option<&'static str>) -> Option<TestDb> {
     let Ok(url) = std::env::var(POSTGRES_ENV) else {
         eprintln!("skipped PostgreSQL: set {POSTGRES_ENV} to run it");
         return None;
@@ -154,7 +171,12 @@ async fn postgres_with(tables: Tables) -> Option<TestDb> {
         .unwrap();
     let separator = if url.contains('?') { '&' } else { '?' };
     let url = format!("{url}{separator}options=-c%20search_path%3D{schema}");
-    let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+    let config = ConnectionConfig::new(url);
+    let config = match initialize {
+        Some(sql) => config.initialize(laravel::db::sqlx::AssertSqlSafe(sql)),
+        None => config,
+    };
+    let connection = manager.connect(config).unwrap();
     Some(TestDb {
         store: store_on(connection, tables).await,
         cleanup: Cleanup::Sql {
