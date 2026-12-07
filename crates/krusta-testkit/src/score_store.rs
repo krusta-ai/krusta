@@ -841,11 +841,8 @@ async fn prune_deletes_the_oldest(store: impl ScoreStore) {
     // Oldest first, whoever prunes: the record at 2 never goes while the one at 1 stays.
     // `second` is read before `first`, so a concurrent prune between the reads cannot
     // fake a violation.
+    // Checked before each prune, so the state the first prune left is checked too.
     for _ in 0..1000 {
-        store
-            .prune_scores(Timestamp(3), 1)
-            .await
-            .expect("prune_scores");
         let second_gone = get(&store, &t, &second.id).await.is_none();
         let first_gone = get(&store, &t, &first.id).await.is_none();
         assert!(
@@ -855,6 +852,10 @@ async fn prune_deletes_the_oldest(store: impl ScoreStore) {
         if first_gone {
             break;
         }
+        store
+            .prune_scores(Timestamp(3), 1)
+            .await
+            .expect("prune_scores");
     }
     assert_eq!(get(&store, &t, &first.id).await, None);
     for _ in 0..1000 {
