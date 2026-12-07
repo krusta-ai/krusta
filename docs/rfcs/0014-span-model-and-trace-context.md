@@ -1092,9 +1092,10 @@ level alone (a global `warn`) keeps them. A filter that disables the target
 `krusta::current_span` (an `EnvFilter` naming only the application's targets) loses log
 correlation, and under `RunsOnly::Yes` drops logs inside runs. So: the rustdoc of
 `KrustaLogLayer` and `Server::log_layer()` says to add `krusta::current_span=error` to
-such filters; the agent, the first time it creates a bridge span that comes back
-disabled (`Span::is_disabled`) while a `KrustaLogLayer` is installed, emits one `warn`
-event at target `krusta` naming the missing directive; and a test shows a log inside a
+such filters; the layer checks once, outside its recursion guard's scope, with
+`tracing::enabled!(target: "krusta::current_span", tracing::Level::ERROR)`, and when the
+target is disabled writes one `warn` record of its own (not through `tracing`) naming
+the missing directive; and a test shows a log inside a
 run carrying its trace and span ids with that directive, and the warning without it.
 
 ### `tracing` spans on public async operations (#492)
