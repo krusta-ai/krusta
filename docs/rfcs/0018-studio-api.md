@@ -10,21 +10,22 @@ Studio shows agents, the playground, traces and approvals. To test an agent in p
 also needs to know where an agent's tools come from, to run one tool alone, to send
 request-context values and to try another model or sampling settings in the playground.
 This RFC adds that to the HTTP API v1. On the wire every change is additive (RFC 0001);
-in Rust two structs gain fields (see "Rust compatibility").
+in Rust some structs gain fields (see "Rust compatibility").
 
 - `AgentInfo` gains optional fields: the model, the tool sources (local or an MCP server,
   with its transport), the processors, the schema of the client context values the agent
   accepts and the run settings it lets a client change. The server only shows them when
   it is told to (`AgentDetails::Shown`; `krusta dev` does).
-- `POST /v1/agents/{agent_id}/tools/{tool_name}/calls` runs one tool and answers its output
-  or error, with the run and trace it recorded. It is off unless the server turns it on.
+- `POST /v1/agents/{agent_id}/tools/{tool_name}/runs` runs one tool as a run of its own
+  (stream, approval, cancel and trace as for chat runs). It is off unless the server turns
+  it on.
 - `CreateRunRequest` gains `context` (client values, kept apart from the values the
   server's middleware sets) and `settings` (model and sampling). The agent decides what it
   accepts; by default it refuses both, so an existing deployment does not change.
 
-Several of these touch what Accepted RFC 0006 fixes; "Changes to RFC 0006" lists them, and
-RFC 0006 is amended in its own pull request before this one is implemented (AGENTS.md
-rules 1 and 36).
+Several of these touch what Accepted RFCs 0004 and 0006 fix; "Changes to Accepted RFCs"
+lists them, and those RFCs are amended in their own pull request before this one is
+implemented (AGENTS.md rules 1 and 36).
 
 ## Motivation
 
@@ -99,6 +100,8 @@ How the agent knows a tool's source: `Tool` (RFC 0003) gains a provided method,
 /// Where the tool comes from, for display. The default is `None`: a local tool.
 fn source(&self) -> Option<ToolOrigin> { None }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToolOrigin { Mcp { name: McpServerName, transport: McpTransport } }
 ```
 
@@ -128,8 +131,10 @@ Model names and MCP hosts are internal details, so the server does not show them
 asked:
 
 ```rust
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AgentDetails {
     /// `GET /v1/agents` answers id, description and tools only (the default).
+    #[default]
     Hidden,
     /// It adds `RunnerDetails` for every caller allowed to see the agent.
     Shown,
@@ -139,80 +144,79 @@ impl ServerBuilder { pub fn agent_details(self, mode: AgentDetails) -> Self; }
 
 ### Running one tool
 
+A tool call from Studio is a run whose only step is that call: it goes through the same
+run manager, store, stream, cancel, approval and trace as a chat run, so none of that is
+specified twice.
+
 ```text
-POST /v1/agents/{agent_id}/tools/{tool_name}/calls
+POST /v1/agents/{agent_id}/tools/{tool_name}/runs
 {"input": {...}, "context": {...}, "thread_id": "...", "resource_id": "..."}
-200 {"output": {...}, "run_id": "...", "trace_id": "..."}
 ```
+
+The body is a `ToolRunRequest`; the response is that of `POST /v1/agents/{agent_id}/runs`
+(a `RunResult`, or the event stream with `Accept: text/event-stream`, with the
+`Krusta-Run-Id` header). The stream holds one `tool_call` event with the input, then the
+`tool_result` event (`output`, or the error description the model would have seen, with
+`is_error`), then the terminal run event. A tool that fails is a completed run whose
+`tool_result` has `is_error`, not a request error; non-2xx answers are for the request
+itself, as for runs.
 
 ```rust
-pub struct ToolCallRequest {
+#[non_exhaustive]
+pub struct ToolRunRequest {
     /// Must be a JSON object (or `null` for a tool without arguments), as from a model.
     pub input: Value,
-    pub context: Option<Map<String, Value>>,   // client values, as in runs
-    pub thread_id: Option<ThreadId>,           // same ownership checks as runs
+    pub context: Option<Map<String, Value>>,   // client values, as in runs (cap and check)
+    pub thread_id: Option<ThreadId>,           // same rules and ownership as runs
     pub resource_id: Option<ResourceId>,
 }
-pub struct ToolCallResult {
-    pub output: Value,
-    pub run_id: RunId,
-    pub trace_id: TraceId,
+
+pub enum RunTarget {
+    Agent { agent_id: AgentId },
+    /// New, additive: older readers already map unknown targets to `unknown`.
+    Tool { agent_id: AgentId, tool_name: ToolName },
+    #[serde(other)]
+    Unknown,
 }
 ```
 
-The server stores the call as a run (status `completed` or `failed`, no messages), owned by
-the caller and tagged with the caller's tenant, before it runs the tool. So the trace it
-records (one `tool` span with `krusta.run.id` and `krusta.tenant.id`) follows the existing
-visibility rule, and Studio links to it. The call is not added to the thread's history.
+The run goes `pending`, `running`, then terminal, holds a `max_live_runs` slot, is listed
+by `GET /v1/runs` and can be cancelled, exactly like a chat run; a process that dies
+mid-call leaves it to run recovery (RFC 0012) like any run. It adds no message to the
+thread. Its trace has the usual `invoke_agent` root with one `execute_tool` child and no
+`chat` span, so "one trace per run" and the visibility rule hold unchanged.
 
 `AgentRunner` gains
 
 ```rust
-/// Runs one tool outside a model turn. The default answers `unsupported`.
-async fn call_tool(&self, call: ToolCallInput) -> Result<Value>;
-
-#[non_exhaustive]
-pub struct ToolCallInput {
-    pub run_id: RunId,
-    pub name: ToolName,
-    pub input: Value,
-    pub thread_id: Option<ThreadId>,
-    pub resource_id: Option<ResourceId>,
-    pub context: RequestContext,
-}
+/// Starts a run that calls the tool `tool` with `arguments`, through the agent's call check and
+/// policies. The default answers `unsupported`.
+async fn start_tool(&self, input: RunInput, tool: ToolName, arguments: Value)
+    -> Result<BoxStream<'static, RunEvent>>;
 ```
 
-and `Agent` implements it with the same `check_input`, timeout and output cap as a call
-from the model. A client that disconnects drops the request; the call keeps running to its
-end in a spawned task (rule 33), like a run, and its result stays in the stored run and
-trace.
+and `Agent` implements it with the tool loop's own call check (RFC 0004, "The call
+check"): an unknown tool is `not_found`, an input that fails `check_input` gives an
+`is_error` result, a call that needs approval suspends the run with the usual
+`ToolApprovalRequest` (Studio's Approvals page resumes it), and a call a policy denies gives
+an `is_error` result. So nothing a model call would stop goes through this route.
 
-Errors: `route_not_found` when the route is off, `not_found` for an unknown agent or tool,
-`invalid_input` for a non-object input, and the tool's own error otherwise. The server's
-redaction of `tool`, `backend`, `model` and `internal` messages (RFC 0006, "Errors") stays:
-Studio shows the code, and the full message from the trace's span, which only the caller
-can read.
-
-Calling a tool directly skips the model and, for an approval-gated tool, the person who
-would approve it:
+The route is off unless the server enables it:
 
 ```rust
-pub enum ToolCalls {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolRuns {
     /// The route does not exist: `route_not_found` (the default).
+    #[default]
     Disabled,
-    /// Served to callers that may run the agent; a tool whose spec has `requires_approval`
-    /// (which includes `AgentBuilder::require_approval`) answers `policy_denied`.
+    /// Served to callers that may run the agent.
     Enabled,
-    /// Served, approval-gated tools included. For `krusta dev` and local test benches.
-    /// Once RFC 0011 authorization lands, it also needs `Action::Approve` on the agent.
-    EnabledWithApprovalTools,
 }
-impl ServerBuilder { pub fn tool_calls(self, mode: ToolCalls) -> Self; }
+impl ServerBuilder { pub fn tool_runs(self, mode: ToolRuns) -> Self; }
 ```
 
-The server checks `requires_approval` from `AgentRunner::tools()` before it calls the
-runner. The `krusta new` templates set `ToolCalls::EnabledWithApprovalTools` and
-`AgentDetails::Shown` in `RunMode::Dev` only, next to the Studio router.
+The `krusta new` templates set `ToolRuns::Enabled` and `AgentDetails::Shown` in
+`RunMode::Dev` only, next to the Studio router.
 
 ### Client context values
 
@@ -251,6 +255,10 @@ pub struct RequestContext {
   maps that parse as `T`; `T`'s schema is `context_schema`. It is independent of the
   existing `context_values::<T>()`, which checks middleware `values` and stays unchanged.
 - `ToolContext` gains `client_values_as::<T>()`, next to `values_as`.
+- `RequestContext` deserializes through `RequestContextRepr`, which gains `client_values`
+  (`#[serde(default)]`) and copies it in `TryFrom`, so stored runs keep it.
+- A failed `accept_context` or `accept_settings` when a stored run starts fails the run, as
+  an agent that fails to start does (RFC 0006, "Stored runs").
 
 ### Run settings
 
@@ -262,8 +270,9 @@ pub struct RunSettings {
     pub top_p: Option<f32>,
 }
 
+/// Present only when the agent allows at least one change.
 pub struct SettingsInfo {
-    /// Models a client may pick, the agent's own first. Empty: the model is fixed.
+    /// Models a client may pick, the agent's own first.
     pub models: Vec<ModelInfo>,
     pub sampling: SamplingAccess,
 }
@@ -278,7 +287,10 @@ pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
 - `AgentBuilder::allow_model(model: impl ModelProvider + 'static)` adds a model a client
   may pick, identified by its `ModelProvider::info()`; `build()` fails with
   `invalid_input` on two models with the same `ModelInfo`.
-  `AgentBuilder::adjustable_sampling()` allows `temperature` and `top_p`.
+  `AgentBuilder::adjustable_sampling()` allows `temperature` and `top_p`. The agent's own
+  model is always allowed; `allow_model` with its `ModelInfo` is the same duplicate error.
+- A run's settings override the agent's `ModelSettings` field by field: a field the client
+  leaves out keeps the agent's value.
 - `AgentRunner::accept_settings(&self, &RunSettings) -> Result<()>` (provided; refuses any
   non-empty settings with `invalid_input`) runs where `accept_context` runs. `RunInput`
   gains `settings: RunSettings`, kept with a suspended run for its resume and recorded on
@@ -288,17 +300,21 @@ pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
 ### Wire contract
 
 `AgentInfo`'s new fields, `ToolSource`, `McpTransport`, `ProcessorInfo`, `ProcessorKind`,
-`SettingsInfo`, `SamplingAccess`, `RunSettings`, `ToolCallRequest` and `ToolCallResult`
+`SettingsInfo`, `SamplingAccess`, `RunSettings`, `ToolRunRequest` and `RunTarget::Tool`
 derive `Serialize`, `Deserialize` and `JsonSchema`; `cargo xtask schema` regenerates
 `spec/schemas/`, and `spec/openapi/v1.yaml` gains the route and the fields.
 
 ### Rust compatibility
 
-`AgentInfo` and `CreateRunRequest` are built with struct literals (the `krusta-client`
-doctest, `krusta-laravel`, tests). Adding fields breaks those in Rust, not on the wire. The
-first implementation PR marks both `#[non_exhaustive]`, adds `CreateRunRequest::new(messages)`
-with `with_thread`/`with_resource`/`with_context`/`with_settings`, and moves the callers;
-it is labelled `semver:breaking`. No release is affected yet (`0.1.0-alpha.N`).
+`AgentInfo`, `CreateRunRequest` and `ModelSettings` are built with struct literals (the
+`krusta-client` doctest, `krusta-laravel`, `krusta-server`, the model adapters and tests).
+Adding fields breaks those in Rust, not on the wire. The first implementation PR marks
+them `#[non_exhaustive]` with constructors (`AgentInfo::new(id, tools)`,
+`CreateRunRequest::new(messages)` with `with_thread`, `with_resource`, `with_context`,
+`with_settings`, `ModelSettings::default()` with `with_temperature`, `with_top_p`, ...),
+moves the callers, and is labelled `semver:breaking`. The new structs (`RunSettings`,
+`SettingsInfo`, `ToolRunRequest`, `RunnerDetails`) are `#[non_exhaustive]` from the start.
+No release is affected yet (`0.1.0-alpha.N`).
 
 ### Studio
 
@@ -306,8 +322,9 @@ it is labelled `semver:breaking`. No release is affected yet (`0.1.0-alpha.N`).
   "MCP servers" view the issue asks for; a page that lists them across agents is built
   from the same data), processors once they exist.
 - Tools page: pick an agent and a tool, edit the input as JSON (prefilled from
-  `input_schema`), run, show the output or the error code, and link to the trace. Hidden
-  when the route answers `route_not_found` or `unsupported`, never for a `not_found` tool.
+  `input_schema`), run, show the output or the error the tool returned, and link to the
+  run's trace. A call that needs approval shows up in Approvals. Hidden when the route
+  answers `route_not_found` or `unsupported`.
 - Playground: a request-context panel (a form from `context_schema`, or raw JSON), kept per
   agent and server in local storage and sent with every chat; a settings panel (model,
   temperature, top-p) when the agent allows them.
@@ -316,17 +333,26 @@ it is labelled `semver:breaking`. No release is affected yet (`0.1.0-alpha.N`).
 - Each page gets UI tests for its data logic (`ui/src/lib`), like the existing pages. Server
   URL and API prefix are already in Settings (#716).
 
-## Changes to RFC 0006
+## Changes to Accepted RFCs
 
-Amended in its own pull request first:
+Amended in their own pull request first.
 
-- `AgentRunner` gains the provided methods `details`, `call_tool`, `accept_context` and
+RFC 0006 (HTTP server):
+
+- `AgentRunner` gains the provided methods `details`, `start_tool`, `accept_context` and
   `accept_settings`; `RunInput` gains `settings`; `RequestContext` gains `client_values`.
-- `ServerBuilder` gains `agent_details` and `tool_calls`.
-- The route list gains `POST /v1/agents/{agent_id}/tools/{tool_name}/calls`, and the wire
-  types list the new types.
-- Ownership: a tool call is stored as a run of the caller, so the trace rule applies
-  unchanged.
+- `CreateRunRequest` gains `context` and `settings`; `AgentInfo` gains the details;
+  `RunTarget` gains `Tool`.
+- `ServerBuilder` gains `agent_details` and `tool_runs`.
+- The route list gains `POST /v1/agents/{agent_id}/tools/{tool_name}/runs`, a run route
+  with the ownership, stream and stored-run rules of `POST /v1/agents/{agent_id}/runs`.
+
+RFC 0004 (agent):
+
+- `Agent` implements the new `AgentRunner` methods; `AgentBuilder` gains `client_context`,
+  `allow_model` and `adjustable_sampling`; `ToolContext` gains `client_values_as`.
+- A tool run's trace is an `invoke_agent` root with one `execute_tool` child.
+- `chat` spans gain `gen_ai.request.temperature` and `gen_ai.request.top_p` when set.
 
 ## Alternatives considered
 
@@ -334,10 +360,12 @@ Amended in its own pull request first:
   agent trusts into one a caller can set. Rejected.
 - **A JSON Schema validator on the server.** Needs a dependency (rule 5) and duplicates what
   `serde` already checks through `T`. Rejected.
-- **Tool calls always on, approval-gated tools refused.** A production server would still
-  expose every other tool through a second door. Off by default instead.
-- **Unredacted tool errors in dev mode.** The trace already holds the message for the caller
-  who may read it; a second path for error text is not worth a mode.
+- **A plain request/response route for tool calls** (`.../calls` answering the output).
+  It needed its own lifecycle, slot, cancel, approval, error and trace rules, and still
+  could not show a tool's error, which the server redacts in error envelopes. As a run, the
+  error is the `tool_result` the model would see, and everything else exists already.
+- **Tool runs always on.** A production server would expose every tool through a second
+  door. Off by default instead.
 - **A `"provider/name"` string for models.** Model ids contain `/`; `ModelInfo` is already
   a wire type.
 
