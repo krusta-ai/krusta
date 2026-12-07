@@ -487,7 +487,7 @@ pub struct ItemRevision {
 }
 
 impl ItemRevision {
-    /// The revision that wrote `item` (created or updated), at the item's version.
+    /// The revision that created `item`, at the item's version.
     ///
     /// ```
     /// use krusta_core::dataset::{DatasetItem, DatasetVersion, ItemChange, ItemRevision, NewItem};
@@ -497,16 +497,27 @@ impl ItemRevision {
     ///
     /// let item = DatasetItem::from_new(NewItem::new(json!("hi")), DatasetItemId::generate(),
     ///     DatasetId::generate(), DatasetVersion::FIRST, Timestamp(0))?;
-    /// let created = ItemRevision::written(ItemChange::Created, item);
+    /// let created = ItemRevision::created(item.clone());
+    /// assert_eq!(created.change, ItemChange::Created);
+    /// assert_eq!(ItemRevision::updated(item).change, ItemChange::Updated);
     /// assert_eq!(created.version, DatasetVersion::FIRST);
     /// let deleted = ItemRevision::deleted(DatasetVersion::FIRST.next()?);
     /// assert!(deleted.item.is_none());
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
-    pub fn written(change: ItemChange, item: DatasetItem) -> Self {
+    pub fn created(item: DatasetItem) -> Self {
         Self {
             version: item.version,
-            change,
+            change: ItemChange::Created,
+            item: Some(item),
+        }
+    }
+
+    /// The revision that updated its item to `item`, at the item's version.
+    pub fn updated(item: DatasetItem) -> Self {
+        Self {
+            version: item.version,
+            change: ItemChange::Updated,
             item: Some(item),
         }
     }
@@ -1100,9 +1111,13 @@ impl SnapshotHeader {
 pub struct Snapshot;
 
 impl Snapshot {
-    /// Writes the header and the items to `out`, one line each. Fails with
-    /// `invalid_input`, after writing what came before, when an item is larger than
-    /// [`MAX_ITEM_BYTES`] or the count differs from the header's `item_count`.
+    /// Writes the header and the items to `out`, one line each. Items must come in
+    /// strictly increasing id order (the order of `list_items`), which also rules out an
+    /// id twice. Fails with `invalid_input`, before writing anything, for a header a
+    /// reader would refuse (a format version other than [`SNAPSHOT_FORMAT_VERSION`], more
+    /// than [`MAX_ITEMS`] items); and, after writing what came before, for an item larger
+    /// than [`MAX_ITEM_BYTES`], an item out of order, or a count that differs from the
+    /// header's `item_count`.
     pub fn write(
         header: &SnapshotHeader,
         items: impl IntoIterator<Item = DatasetItem>,
@@ -1120,7 +1135,15 @@ impl Snapshot {
         }
         write_line(&mut out, header, MAX_DATASET_BYTES + HEADER_SLACK)?;
         let mut count = 0_u64;
+        let mut previous: Option<DatasetItemId> = None;
         for item in items {
+            if previous.as_ref().is_some_and(|id| *id >= item.id) {
+                return Err(Error::invalid_input(format!(
+                    "snapshot items come in increasing id order; `{}` is out of order",
+                    item.id
+                )));
+            }
+            previous = Some(item.id.clone());
             count += 1;
             if count > header.item_count {
                 return Err(Error::invalid_input(format!(
@@ -1860,5 +1883,16 @@ mod tests {
         let mut file = Vec::new();
         assert!(Snapshot::write(&header, [item(1), item(2), item(3)], &mut file).is_err());
         assert_eq!(file.split(|b| *b == b'\n').count(), 3);
+    }
+
+    #[test]
+    fn writers_refuse_items_out_of_order_or_twice() {
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 2);
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(2), item(1)], &mut file).is_err());
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(1), item(1)], &mut file).is_err());
+        let mut file = Vec::new();
+        Snapshot::write(&header, [item(1), item(2)], &mut file).unwrap();
     }
 }
