@@ -103,8 +103,17 @@ impl MockSet {
     /// The decision for one call of `tool` with `arguments`; uses the matched mock and
     /// records the call in the report. The tool loop calls it for every call of one model
     /// response in the order the response lists them, before running any.
+    ///
+    /// Once a call has failed, the run is over: every later call fails with the same
+    /// kind and uses no mock, so the report lists only calls that could have run.
     pub fn take(&self, tool: &ToolName, arguments: &Value) -> MockDecision {
         let mut state = self.lock();
+        if let Some(kind) = state.failure {
+            return MockDecision::Fail(ItemFailure::new(
+                kind,
+                format!("`{tool}` was not served: an earlier tool call already failed its mocks"),
+            ));
+        }
         let mut has_mocks = false;
         let mut has_unused = false;
         let mut by_arguments = None;
@@ -130,13 +139,13 @@ impl MockSet {
             }
         }
         if let Some(index) = by_arguments.or(any) {
-            state.used.push(index);
             return match &self.mocks[index].result {
                 MockResult::Unknown => state.fail(
                     ItemFailureKind::MockMismatch,
                     format!("mock {index} of `{tool}` has a result type this version cannot read"),
                 ),
                 result @ (MockResult::Output { .. } | MockResult::Error { .. }) => {
+                    state.used.push(index);
                     MockDecision::Mocked(result.clone())
                 }
             };
@@ -371,19 +380,22 @@ mod tests {
     #[test]
     fn arguments_compare_as_json_values() -> Result<()> {
         let search = tool("search")?;
-        let mocks = MockSet::new(
-            vec![with_arguments(
-                "search",
-                json!({"a": 1, "b": [1, 2]}),
-                json!("hit"),
-            )?],
-            UnmockedToolPolicy::Deny,
-        );
+        let take = |arguments: Value| -> Result<MockDecision> {
+            let mocks = MockSet::new(
+                vec![with_arguments(
+                    "search",
+                    json!({"a": 1, "b": [1, 2]}),
+                    json!("hit"),
+                )?],
+                UnmockedToolPolicy::Deny,
+            );
+            Ok(mocks.take(&search, &arguments))
+        };
         // Order of array items and number types matter; key order does not.
-        assert!(failed(mocks.take(&search, &json!({"a": 1, "b": [2, 1]}))).is_some());
-        assert!(failed(mocks.take(&search, &json!({"a": 1.0, "b": [1, 2]}))).is_some());
+        assert!(failed(take(json!({"a": 1, "b": [2, 1]}))?).is_some());
+        assert!(failed(take(json!({"a": 1.0, "b": [1, 2]}))?).is_some());
         assert_eq!(
-            mocked(mocks.take(&search, &json!({"b": [1, 2], "a": 1}))),
+            mocked(take(json!({"b": [1, 2], "a": 1}))?),
             Some(json!("hit"))
         );
         Ok(())
@@ -452,6 +464,7 @@ mod tests {
         );
         let failure = failed(unknown_result.take(&search, &json!({})));
         assert_eq!(failure.map(|f| f.kind), Some(ItemFailureKind::MockMismatch));
+        assert_eq!(unknown_result.report().unused, vec![0]);
 
         let unknown_matcher = MockSet::new(
             vec![ToolMock::new(
@@ -487,8 +500,64 @@ mod tests {
             })
         );
         assert!(failed(mocks.take(&tool("fetch")?, &json!({}))).is_some());
-        assert!(failed(mocks.take(&search, &json!({}))).is_some());
+        let later = failed(mocks.take(&search, &json!({})));
+        // A later call reports the first failure's kind, not its own (`mock_exhausted`).
+        assert_eq!(later.map(|f| f.kind), Some(ItemFailureKind::ToolNotMocked));
         assert_eq!(mocks.failure(), Some(ItemFailureKind::ToolNotMocked));
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_used_after_a_failure() -> Result<()> {
+        let search = tool("search")?;
+        let mocks = MockSet::new(
+            vec![with_arguments("search", json!({}), json!(1))?],
+            UnmockedToolPolicy::Deny,
+        );
+        assert!(failed(mocks.take(&tool("fetch")?, &json!({}))).is_some());
+        assert!(failed(mocks.take(&search, &json!({}))).is_some());
+        assert_eq!(mocks.report().used, Vec::<u32>::new());
+        assert_eq!(mocks.report().unused, vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_any_mock_serves_first() -> Result<()> {
+        let search = tool("search")?;
+        let mocks = MockSet::new(
+            vec![
+                ToolMock::new(search.clone(), MockMatcher::Any, output(json!("first"))),
+                ToolMock::new(search.clone(), MockMatcher::Any, output(json!("second"))),
+            ],
+            UnmockedToolPolicy::Deny,
+        );
+        assert_eq!(mocked(mocks.take(&search, &json!(1))), Some(json!("first")));
+        assert_eq!(
+            mocked(mocks.take(&search, &json!(2))),
+            Some(json!("second"))
+        );
+        assert_eq!(mocks.report().used, vec![0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mismatch_names_at_most_eight_keys() -> Result<()> {
+        let search = tool("search")?;
+        let expected: serde_json::Map<String, Value> =
+            (0..10).map(|n| (format!("k{n}"), json!(n))).collect();
+        let mocks = MockSet::new(
+            vec![with_arguments("search", Value::Object(expected), json!(1))?],
+            UnmockedToolPolicy::Deny,
+        );
+        let failure = failed(mocks.take(&search, &json!({})))
+            .ok_or_else(|| crate::Error::internal("expected a failure"))?;
+        assert!(
+            failure
+                .message
+                .ends_with("differs in k0, k1, k2, k3, k4, k5, k6, k7 and 2 more"),
+            "{}",
+            failure.message
+        );
         Ok(())
     }
 
