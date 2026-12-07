@@ -1619,6 +1619,28 @@ pub struct ItemWriteResult {
 `Annotation` records, the value; `source`, `target` and `author` never change. Who may change or delete a record is
 under "Who may do what" below.
 
+`POST /feedback` takes one `FeedbackRequest` or an array of 1 to 100, checks and resolves
+every request before writing, and answers `201` with the stored records in request order:
+
+```rust
+/// Response of `POST /v1/feedback`.
+#[non_exhaustive]
+pub struct FeedbackResult {
+    pub scores: Vec<ScoreRecord>,
+}
+```
+
+A record replaced by the write (the same feedback sent again) comes back with its first
+`created_at`. `GET /scores/{id}` follows the delete rule below: a record the caller may not
+change or delete answers `not_found`, like an unknown id, and `DELETE /scores/{id}` answers
+`204` without deleting anything, like `DELETE /threads/{id}`.
+Feedback by trace id on a run's root span has the id of the same feedback sent by run id
+(the id leaves the run out); when it replaces such a record, the record keeps its
+`run_id`, so it stays in the run's scores. An agent principal acting for a user has that
+user's key (RFC 0011), so feedback it sends is stored as the user's. A principal of a kind
+the server does not know has no key and gets `policy_denied`: its feedback would share
+ids with every other such caller's.
+
 #### Starting an experiment on the server
 
 ```rust
@@ -1711,7 +1733,7 @@ for traces and RFC 0013 for anything that looks across traces:
   widened. Other callers get `policy_denied` (HTTP 403), as RFC 0013 now says too (this PR names the code there).
   Reviewers are people with that role until Phase 6 adds a reviewer role.
 - **Scores of one trace or run** (`GET /traces/{id}/scores`, `GET /runs/{id}/scores`):
-  a tenant Owner sees every record. Any other caller who may read the trace or run sees
+  a tenant Owner sees every record, for any trace or run of the tenant. Any other caller who may read the trace or run sees
   only the `Feedback` records it authored: judge reasons, reviewer notes and reviewer
   keys are internal to the team.
 - **Changing a score** (`PUT`, `DELETE /scores/{id}`): a `Feedback` or `Annotation`

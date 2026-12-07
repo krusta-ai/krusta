@@ -1,0 +1,459 @@
+{
+  "$defs": {
+    "AnnotationQueueId": {
+      "description": "Identifier of a annotation queue.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetItemId": {
+      "description": "Identifier of a dataset item.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ExperimentId": {
+      "description": "Identifier of a experiment.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "PrincipalKey": {
+      "anyOf": [
+        {
+          "maxLength": 261,
+          "pattern": "^user:[^\\x00-\\x1f\\x7f-\\x9f]+$"
+        },
+        {
+          "maxLength": 144,
+          "pattern": "^service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$"
+        }
+      ],
+      "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Score": {
+      "description": "What a scorer says about one run.",
+      "properties": {
+        "details": {
+          "additionalProperties": true,
+          "description": "Scorer-specific data (raw judge value, per-statement verdicts, probabilities).",
+          "type": "object"
+        },
+        "direction": {
+          "$ref": "#/$defs/ScoreDirection",
+          "description": "Which way is better."
+        },
+        "kind": {
+          "$ref": "#/$defs/ScorerKind",
+          "description": "Who produced it."
+        },
+        "label": {
+          "description": "The categorical answer behind `value`, such as `positive`, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why, in a sentence or two.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scorer": {
+          "$ref": "#/$defs/ScorerName",
+          "description": "The scorer that produced it."
+        },
+        "value": {
+          "$ref": "#/$defs/ScoreValue",
+          "description": "The score, from 0 to 1."
+        }
+      },
+      "required": [
+        "scorer",
+        "value",
+        "direction",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScoreId": {
+      "description": "Identifier of a score.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ScoreRecord": {
+      "description": "A stored score: one [`Score`] of RFC 0016, what it is about and who gave it.",
+      "properties": {
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who gave it: the end user, the reviewer, or the service account that ran a scorer."
+        },
+        "comment": {
+          "description": "Free text from a person (a feedback comment, a reviewer's note), at most\n[`MAX_TEXT_CHARS`] characters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the score was first written."
+        },
+        "id": {
+          "$ref": "#/$defs/ScoreId",
+          "description": "The score's id, from [`score_id`]."
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "description": "Free-form data of the application.",
+          "type": "object"
+        },
+        "score": {
+          "$ref": "#/$defs/Score",
+          "description": "The score itself (scorer name, value in [0, 1], direction, kind, label, reason,\ndetails)."
+        },
+        "source": {
+          "$ref": "#/$defs/ScoreSource",
+          "description": "Where the score came from."
+        },
+        "target": {
+          "$ref": "#/$defs/ScoreTarget",
+          "description": "What the score is about."
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId",
+          "description": "Tenant the score belongs to (RFC 0011)."
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When it was last replaced."
+        }
+      },
+      "required": [
+        "tenant_id",
+        "id",
+        "target",
+        "source",
+        "score",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "ScoreSource": {
+      "description": "Where a score came from.",
+      "oneOf": [
+        {
+          "description": "An experiment's scorer.",
+          "properties": {
+            "type": {
+              "const": "experiment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Online scoring of a sampled production run.",
+          "properties": {
+            "type": {
+              "const": "online",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An application sent it through the feedback API (thumbs, stars, a correction).",
+          "properties": {
+            "type": {
+              "const": "feedback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A reviewer, through an annotation queue.",
+          "properties": {
+            "queue_id": {
+              "$ref": "#/$defs/AnnotationQueueId",
+              "description": "The queue."
+            },
+            "type": {
+              "const": "annotation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "queue_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A source added by a newer version.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScoreTarget": {
+      "description": "What a score is about. A trace when there is one, so the trace view shows it.",
+      "oneOf": [
+        {
+          "description": "A trace, or one span of it.",
+          "properties": {
+            "run_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The run the score is about, when known."
+            },
+            "span_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpanId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "One span of it; for a run, its root agent span."
+            },
+            "trace_id": {
+              "$ref": "#/$defs/TraceId",
+              "description": "The trace."
+            },
+            "type": {
+              "const": "trace",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "trace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A run without a trace (tracing off).",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "description": "The run."
+            },
+            "type": {
+              "const": "run",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "run_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An item of an experiment, with the trace and run of the attempt it scored.",
+          "properties": {
+            "experiment_id": {
+              "$ref": "#/$defs/ExperimentId",
+              "description": "The experiment."
+            },
+            "item_id": {
+              "$ref": "#/$defs/DatasetItemId",
+              "description": "The dataset item."
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The run of the attempt."
+            },
+            "trace_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TraceId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The trace of the attempt."
+            },
+            "type": {
+              "const": "experiment_item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "experiment_id",
+            "item_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target added by a newer version.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScoreValue": {
+      "description": "A score from 0 to 1.",
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "ScorerKind": {
+      "description": "Who produced a score: code (checks, text metrics), an LLM judge, or a person.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Deterministic code.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "A language model acting as a judge.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "A person (feedback, annotation queues).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/FeedbackResult.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `POST /v1/feedback` answers: the stored records, in the order of the requests.\n\n```\nuse krusta_core::feedback::FeedbackResult;\n\nlet result: FeedbackResult = serde_json::from_str(r#\"{\"scores\": []}\"#)?;\nassert!(result.scores.is_empty());\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "properties": {
+    "scores": {
+      "description": "One record per feedback request.",
+      "items": {
+        "$ref": "#/$defs/ScoreRecord"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "scores"
+  ],
+  "title": "FeedbackResult",
+  "type": "object"
+}

@@ -647,6 +647,29 @@ impl FeedbackRequest {
     }
 }
 
+/// What `POST /v1/feedback` answers: the stored records, in the order of the requests.
+///
+/// ```
+/// use krusta_core::feedback::FeedbackResult;
+///
+/// let result: FeedbackResult = serde_json::from_str(r#"{"scores": []}"#)?;
+/// assert!(result.scores.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct FeedbackResult {
+    /// One record per feedback request.
+    pub scores: Vec<ScoreRecord>,
+}
+
+impl FeedbackResult {
+    /// The answer for `scores`.
+    pub const fn new(scores: Vec<ScoreRecord>) -> Self {
+        Self { scores }
+    }
+}
+
 /// A feedback value as the application has it. Request-only: no fallback variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]

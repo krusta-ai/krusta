@@ -465,6 +465,116 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/feedback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send feedback on runs or traces
+         * @description One `FeedbackRequest` or an array of 1 to 100. Each names a run, a trace or both, which the caller must be able to read (404 not_found otherwise, like an unknown id). Feedback by run id lands on the run's latest trace and its root span when the run is traced; by trace id alone it needs the trace store (501 unsupported otherwise). The caller becomes the author. Every request is checked before anything is written. Sending the same feedback again (same name, author and target) replaces the earlier record, which keeps its `created_at`. Answers 501 unsupported when the server keeps no scores.
+         */
+        post: operations["sendFeedback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runs/{run_id}/scores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the scores of a run
+         * @description Newest first. A tenant owner sees every record of any run of the tenant; any other caller who may read the run sees only the feedback it wrote.
+         */
+        get: operations["listRunScores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/traces/{trace_id}/scores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trace_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List the scores of a trace
+         * @description Newest first. A tenant owner sees every record; any other caller who may read the trace sees only the feedback it wrote (checking that needs the trace store).
+         */
+        get: operations["listTraceScores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the tenant's scores
+         * @description Newest first, then by id. Needs the `owner` role at the tenant level when authentication is on (403 policy_denied otherwise). Every filter is optional; `from` must be before `to`.
+         */
+        get: operations["listScores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scores/{score_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: components["parameters"]["ScoreId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Get a score
+         * @description A feedback or review record to its author, any record to a tenant owner; anything else is 404 not_found, like an unknown id.
+         */
+        get: operations["getScore"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a score
+         * @description A feedback or review record by its author, any record by a tenant owner. A record the caller may not delete answers like a missing one.
+         */
+        delete: operations["deleteScore"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/spans/query": {
         parameters: {
             query?: never;
@@ -2225,6 +2335,236 @@ export interface components {
             /** @description Version the revision was written at. */
             version: components["schemas"]["DatasetVersion"];
         };
+        /** @description Which way is better. Hallucination, toxicity and bias are `lower_is_better`. */
+        ScoreDirection: "higher_is_better" | "lower_is_better" | "unknown";
+        /** @description A feedback value as the application has it. Request-only: no fallback variant. */
+        FeedbackValue: {
+            /** @constant */
+            type: "boolean";
+            /** @description Thumbs up (`true`) or down. */
+            value: boolean;
+        } | {
+            /**
+             * Format: double
+             * @description The highest value of the scale.
+             */
+            max: number;
+            /**
+             * Format: double
+             * @description The lowest value of the scale.
+             */
+            min: number;
+            /** @constant */
+            type: "scale";
+            /**
+             * Format: double
+             * @description The value given, between `min` and `max`.
+             */
+            value: number;
+        } | {
+            /** @description The category, 1 to [`MAX_TEXT_CHARS`] characters. */
+            label: string;
+            /** @constant */
+            type: "label";
+        } | {
+            /** @description The text, at most [`MAX_TEXT_CHARS`] characters. */
+            text: string;
+            /** @constant */
+            type: "text";
+        };
+        /**
+         * FeedbackRequest
+         * @description What an application sends to `POST /v1/feedback`. The server resolves the target,
+         *     sets the author to the caller and the source to [`ScoreSource::Feedback`], and stores
+         *     a [`ScoreRecord`].
+         */
+        "FeedbackRequest.schema": {
+            /** @description Free text, at most [`MAX_TEXT_CHARS`] characters. */
+            comment?: string | null;
+            /** @description Which way is better. Default: higher is better. */
+            direction?: components["schemas"]["ScoreDirection"] | null;
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description The feedback name (`thumbs`, `stars`, `correct`): the score's scorer. */
+            name: components["schemas"]["ScorerName"];
+            /**
+             * @description The run the feedback is about. With `trace_id` too, it must be a run of that
+             *     trace.
+             */
+            run_id?: components["schemas"]["RunId"] | null;
+            /**
+             * @description One span of the trace; only with `trace_id` and without `run_id` (a run resolves
+             *     to its root span).
+             */
+            span_id?: components["schemas"]["SpanId"] | null;
+            /** @description The trace the feedback is about. */
+            trace_id?: components["schemas"]["TraceId"] | null;
+            /** @description The value, as the application has it. */
+            value: components["schemas"]["FeedbackValue"];
+        };
+        /** @description Who produced a score: code (checks, text metrics), an LLM judge, or a person. */
+        ScorerKind: "code" | "judge" | "human" | "unknown";
+        /** @description A score from 0 to 1. */
+        ScoreValue: number;
+        /** @description The subject of a principal: `user:<id>` or `service_account:<id>`. */
+        PrincipalKey: string | unknown | unknown;
+        /** @description Identifier of a score. */
+        ScoreId: string;
+        /** @description What a scorer says about one run. */
+        Score: {
+            /** @description Scorer-specific data (raw judge value, per-statement verdicts, probabilities). */
+            details?: {
+                [key: string]: unknown;
+            };
+            /** @description Which way is better. */
+            direction: components["schemas"]["ScoreDirection"];
+            /** @description Who produced it. */
+            kind: components["schemas"]["ScorerKind"];
+            /** @description The categorical answer behind `value`, such as `positive`, when there is one. */
+            label?: string | null;
+            /** @description Why, in a sentence or two. */
+            reason?: string | null;
+            /** @description The scorer that produced it. */
+            scorer: components["schemas"]["ScorerName"];
+            /** @description The score, from 0 to 1. */
+            value: components["schemas"]["ScoreValue"];
+        };
+        /** @description Identifier of a annotation queue. */
+        AnnotationQueueId: string;
+        /** @description Where a score came from. */
+        ScoreSource: {
+            /** @constant */
+            type: "experiment";
+        } | {
+            /** @constant */
+            type: "online";
+        } | {
+            /** @constant */
+            type: "feedback";
+        } | {
+            /** @description The queue. */
+            queue_id: components["schemas"]["AnnotationQueueId"];
+            /** @constant */
+            type: "annotation";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description Identifier of a experiment. */
+        ExperimentId: string;
+        /** @description What a score is about. A trace when there is one, so the trace view shows it. */
+        ScoreTarget: {
+            /** @description The run the score is about, when known. */
+            run_id?: components["schemas"]["RunId"] | null;
+            /** @description One span of it; for a run, its root agent span. */
+            span_id?: components["schemas"]["SpanId"] | null;
+            /** @description The trace. */
+            trace_id: components["schemas"]["TraceId"];
+            /** @constant */
+            type: "trace";
+        } | {
+            /** @description The run. */
+            run_id: components["schemas"]["RunId"];
+            /** @constant */
+            type: "run";
+        } | {
+            /** @description The experiment. */
+            experiment_id: components["schemas"]["ExperimentId"];
+            /** @description The dataset item. */
+            item_id: components["schemas"]["DatasetItemId"];
+            /** @description The run of the attempt. */
+            run_id?: components["schemas"]["RunId"] | null;
+            /** @description The trace of the attempt. */
+            trace_id?: components["schemas"]["TraceId"] | null;
+            /** @constant */
+            type: "experiment_item";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description A stored score: one [`Score`] of RFC 0016, what it is about and who gave it. */
+        ScoreRecord: {
+            /** @description Who gave it: the end user, the reviewer, or the service account that ran a scorer. */
+            author?: components["schemas"]["PrincipalKey"] | null;
+            /**
+             * @description Free text from a person (a feedback comment, a reviewer's note), at most
+             *     [`MAX_TEXT_CHARS`] characters.
+             */
+            comment?: string | null;
+            /** @description When the score was first written. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description The score's id, from [`score_id`]. */
+            id: components["schemas"]["ScoreId"];
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description The score itself (scorer name, value in [0, 1], direction, kind, label, reason,
+             *     details).
+             */
+            score: components["schemas"]["Score"];
+            /** @description Where the score came from. */
+            source: components["schemas"]["ScoreSource"];
+            /** @description What the score is about. */
+            target: components["schemas"]["ScoreTarget"];
+            /** @description Tenant the score belongs to (RFC 0011). */
+            tenant_id: components["schemas"]["TenantId"];
+            /** @description When it was last replaced. */
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * FeedbackResult
+         * @description What `POST /v1/feedback` answers: the stored records, in the order of the requests.
+         *
+         *     ```
+         *     use krusta_core::feedback::FeedbackResult;
+         *
+         *     let result: FeedbackResult = serde_json::from_str(r#"{"scores": []}"#)?;
+         *     assert!(result.scores.is_empty());
+         *     # Ok::<(), Box<dyn std::error::Error>>(())
+         *     ```
+         */
+        "FeedbackResult.schema": {
+            /** @description One record per feedback request. */
+            scores: components["schemas"]["ScoreRecord"][];
+        };
+        /**
+         * ScoreRecord
+         * @description A stored score: one [`Score`] of RFC 0016, what it is about and who gave it.
+         */
+        "ScoreRecord.schema": {
+            /** @description Who gave it: the end user, the reviewer, or the service account that ran a scorer. */
+            author?: components["schemas"]["PrincipalKey"] | null;
+            /**
+             * @description Free text from a person (a feedback comment, a reviewer's note), at most
+             *     [`MAX_TEXT_CHARS`] characters.
+             */
+            comment?: string | null;
+            /** @description When the score was first written. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description The score's id, from [`score_id`]. */
+            id: components["schemas"]["ScoreId"];
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description The score itself (scorer name, value in [0, 1], direction, kind, label, reason,
+             *     details).
+             */
+            score: components["schemas"]["Score"];
+            /** @description Where the score came from. */
+            source: components["schemas"]["ScoreSource"];
+            /** @description What the score is about. */
+            target: components["schemas"]["ScoreTarget"];
+            /** @description Tenant the score belongs to (RFC 0011). */
+            tenant_id: components["schemas"]["TenantId"];
+            /** @description When it was last replaced. */
+            updated_at: components["schemas"]["Timestamp"];
+        };
         /**
          * SpanQueryRequest
          * @description The body of `POST /v1/spans/query` (RFC 0013, "HTTP routes"): the spans that match
@@ -2324,6 +2664,7 @@ export interface components {
         ThreadId: components["schemas"]["Id"];
         DatasetId: components["schemas"]["Id"];
         DatasetItemId: components["schemas"]["Id"];
+        ScoreId: components["schemas"]["Id"];
         /** @description A version of the dataset; default the latest. */
         DatasetVersion: number;
         Limit: number;
@@ -3115,6 +3456,179 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    sendFeedback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FeedbackRequest.schema"] | components["schemas"]["FeedbackRequest.schema"][];
+            };
+        };
+        responses: {
+            /** @description The stored records, in the order of the requests. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeedbackResult.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listRunScores: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                run_id: components["parameters"]["RunId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scores, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ScoreRecord.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listTraceScores: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                trace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scores, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ScoreRecord.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listScores: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+                scorer?: string;
+                source?: "experiment" | "online" | "feedback" | "annotation";
+                trace_id?: string;
+                run_id?: components["schemas"]["Id"];
+                experiment_id?: components["schemas"]["Id"];
+                queue_id?: components["schemas"]["Id"];
+                /** @description A principal key, `user:<id>` or `service_account:<id>`. */
+                author?: string;
+                /** @description `created_at` at or after, in milliseconds. */
+                from?: number;
+                /** @description `created_at` before, in milliseconds. */
+                to?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Scores, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ScoreRecord.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getScore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: components["parameters"]["ScoreId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The record. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScoreRecord.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteScore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: components["parameters"]["ScoreId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted (also when it did not exist or the caller may not delete it). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
             default: components["responses"]["Error"];
         };
     };

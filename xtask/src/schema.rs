@@ -20,7 +20,7 @@ use krusta_core::dataset::{
     NewDataset, NewItem, SnapshotHeader, VersionInfo,
 };
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::feedback::{FeedbackRequest, ScoreFilter, ScoreRecord};
+use krusta_core::feedback::{FeedbackRequest, FeedbackResult, ScoreFilter, ScoreRecord};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::observe::{
     AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, SpanQueryRequest, TraceFilter,
@@ -119,6 +119,7 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         ScoreRecord,
         ScoreFilter,
         FeedbackRequest,
+        FeedbackResult,
         ObserveEvent,
     );
     Ok(files)

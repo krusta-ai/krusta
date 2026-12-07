@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use krusta_core::connector::{AuditSink, DatasetStore, Store, TraceStore};
+use krusta_core::connector::{AuditSink, DatasetStore, ScoreStore, Store, TraceStore};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
@@ -16,6 +16,13 @@ use crate::scoped::Scoped;
 pub(crate) struct TraceConfig {
     pub(crate) store: Option<Arc<dyn TraceStore>>,
     pub(crate) timeout: Duration,
+}
+
+/// The stores of RFC 0017, each optional.
+#[derive(Default)]
+pub(crate) struct EvalStores {
+    pub(crate) datasets: Option<Arc<dyn DatasetStore>>,
+    pub(crate) scores: Option<Arc<dyn ScoreStore>>,
 }
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
@@ -36,6 +43,7 @@ struct Inner {
     trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
     datasets: Option<Arc<dyn DatasetStore>>,
+    scores: Option<Arc<dyn ScoreStore>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -53,8 +61,9 @@ impl ServerState {
         runs: Arc<RunManager>,
         traces: TraceConfig,
         audit: Option<Arc<dyn AuditSink>>,
-        datasets: Option<Arc<dyn DatasetStore>>,
+        evals: EvalStores,
     ) -> Self {
+        let EvalStores { datasets, scores } = evals;
         let TraceConfig {
             store: traces,
             timeout: trace_timeout,
@@ -68,6 +77,7 @@ impl ServerState {
                 trace_timeout,
                 audit,
                 datasets,
+                scores,
             }),
         }
     }
@@ -123,5 +133,12 @@ impl ServerState {
     /// (`caller.scope.tenant_id`) to every call.
     pub fn datasets(&self) -> Option<&Arc<dyn DatasetStore>> {
         self.inner.datasets.as_ref()
+    }
+
+    /// The score store given to [`ServerBuilder::scores`](crate::ServerBuilder::scores),
+    /// when configured. Not bound to a tenant: pass the caller's (`caller.scope.tenant_id`)
+    /// to every call.
+    pub fn scores(&self) -> Option<&Arc<dyn ScoreStore>> {
+        self.inner.scores.as_ref()
     }
 }

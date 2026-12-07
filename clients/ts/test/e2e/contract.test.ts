@@ -346,6 +346,40 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(counted.rows.length).toBeGreaterThan(0);
   });
 
+  it("feedback and scores: send, list, read, delete", async () => {
+    const raw = krusta.raw;
+    const result = await krusta.createRun("echo", input("hello"));
+    const runId = result.run.id;
+    const sent = await ok(
+      raw.POST("/v1/feedback", {
+        body: { run_id: runId, name: "thumbs", value: { type: "boolean", value: true }, comment: "Contract test." },
+      }),
+    );
+    const record = sent.scores[0]!;
+    expect(record.source).toEqual({ type: "feedback" });
+    expect(record.score.value).toBe(1);
+    const batch = await ok(
+      raw.POST("/v1/feedback", {
+        body: [{ run_id: runId, name: "stars", value: { type: "scale", value: 4, min: 1, max: 5 } }],
+      }),
+    );
+    expect(batch.scores[0]!.score.value).toBe(0.75);
+
+    const ofRun = await ok(raw.GET("/v1/runs/{run_id}/scores", { params: { path: { run_id: runId } } }));
+    expect(ofRun.items.map((s) => s.id).sort()).toEqual([record.id, batch.scores[0]!.id].sort());
+    const traces = await krusta.listTraces({ agentId: "echo", limit: 1 });
+    const tracePath = { trace_id: traces.items[0]!.trace_id };
+    const ofTrace = await ok(raw.GET("/v1/traces/{trace_id}/scores", { params: { path: tracePath } }));
+    expect(Array.isArray(ofTrace.items)).toBe(true);
+    const listed = await ok(raw.GET("/v1/scores", { params: { query: { run_id: runId, scorer: "thumbs" } } }));
+    expect(listed.items.map((s) => s.id)).toEqual([record.id]);
+    const path = { score_id: record.id };
+    expect((await ok(raw.GET("/v1/scores/{score_id}", { params: { path } }))).comment).toBe("Contract test.");
+    await ok(raw.DELETE("/v1/scores/{score_id}", { params: { path } }));
+    const gone = await raw.GET("/v1/scores/{score_id}", { params: { path } });
+    expect(gone.response.status).toBe(404);
+  });
+
   it("datasets: create, update, write items, read at a version, history, delete", async () => {
     const raw = krusta.raw;
     const dataset = await ok(raw.POST("/v1/datasets", { body: { name: `contract-${unique}` } }));
@@ -459,6 +493,16 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
             headers: { "Content-Type": "application/x-ndjson" },
           }),
         ),
+    );
+    const scorePath = { score_id: "no-such-score" };
+    const feedback = { run_id: run, name: "thumbs", value: { type: "boolean" as const, value: true } };
+    calls.push(
+      () => ok(raw.POST("/v1/feedback", { body: feedback })),
+      () => ok(raw.GET("/v1/runs/{run_id}/scores", { params: { path: { run_id: run } } })),
+      () => ok(raw.GET("/v1/traces/{trace_id}/scores", { params: { path: { trace_id: "0".repeat(32) } } })),
+      () => ok(raw.GET("/v1/scores")),
+      () => ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
+      () => ok(raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } })),
     );
     for (const call of calls) await rejects(call(), 401, "unauthorized");
   });
