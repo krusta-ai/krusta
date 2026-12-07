@@ -24,8 +24,8 @@ in Rust some structs gain fields (see "Rust compatibility").
   accepts; by default it refuses both, so an existing deployment does not change.
 
 Several of these touch what Accepted RFCs 0004 and 0006 fix; "Changes to Accepted RFCs"
-lists them, and those RFCs are amended in their own pull request before this one is
-implemented (AGENTS.md rules 1 and 36).
+lists them; those RFCs were amended first, in their own pull request (#730), as AGENTS.md
+rules 1 and 36 require.
 
 ## Motivation
 
@@ -313,13 +313,23 @@ pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
   it, and one that cannot take it refuses with `unsupported` (rule 22).
 - Ranges differ by provider. `ModelProvider` gains a provided
   `check_settings(&ModelSettings) -> Result<()>` (default `Ok`), and `accept_settings`
-  calls it, so a bad choice is `invalid_input` before a run exists. `RigModel` checks that
-  the values are finite and in range, then builds the request as `convert` does and calls
-  rig's `DynModel::check` (a dry run of the wire that sends nothing and applies the
-  catalog's sampling rules and the wire's own, such as Claude's "`temperature` or `top_p`,
-  not both"), mapping `CheckError::Unsupported` to `invalid_input`. Nothing is clamped. An
-  agent's own configured settings that a model refuses still answer `unsupported` at send
-  time, as today.
+  calls it on the chosen model (the agent's own or an `allow_model` one) with the settings
+  already merged field by field, so a bad choice is `invalid_input` before a run exists.
+  `RigModel` checks that `temperature` is finite and in `0.0..=2.0` and `top_p` in
+  `0.0..=1.0` (provider-neutral outer bounds; a tighter provider limit, such as Claude's
+  `temperature <= 1`, is reported by the provider at send time). It then applies the
+  settings part of `convert` (factored into a helper that both use) to a stand-in request
+  and calls rig's `DynModel::check`, a dry run of the wire that sends nothing and applies
+  the catalog's sampling rules and the wire's own, such as Claude's "`temperature` or
+  `top_p`, not both". rig applies catalog rules only when a request sets an option, and
+  `temperature` alone is not one, so `convert` always sets the policy
+  `on_unsupported = Error` (a set policy counts as an option, and rule 22 forbids dropping
+  a refused option silently): check and send then follow
+  the same rules. `CheckError::Unsupported` maps to `invalid_input` (the caller chose the
+  settings); `CheckError::Invalid` and any later variant go through the existing
+  `from_provider_error` mapping (rule 31). Nothing is clamped. An agent's own configured
+  settings that a model refuses still answer `unsupported` at send time, as today. The
+  implementation PR updates RFC 0003's `ModelProvider` row and the trait rustdoc (rule 36).
 - `AgentBuilder::allow_model(model: impl ModelProvider + 'static)` adds a model a client
   may pick, identified by its `ModelProvider::info()`; `build()` fails with
   `invalid_input` on two models with the same `ModelInfo`.
@@ -380,7 +390,7 @@ No release is affected yet (`0.1.0-alpha.N`).
 
 ## Changes to Accepted RFCs
 
-Amended in their own pull request first.
+Amended first, in their own pull request (#730).
 
 RFC 0006 (HTTP server):
 
