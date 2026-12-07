@@ -238,8 +238,10 @@ impl ScoreInput {
     /// `invalid_input` when `turns` is empty.
     pub fn from_turns(turns: Vec<ScoreTurn>) -> Result<Self>;
     /// A test builder: `ScoreInput::builder().user("hi").assistant("hello").build()?`,
-    /// with `.tool_call(name, args)`, `.tool_result(output)`, `.next_turn()`,
-    /// `.expected(..)`, `.context(..)`, `.system(..)`. Generates message ids and times.
+    /// with `.tool_call(name, args)`, `.tool_result(output)`, `.tool_error(output)`,
+    /// `.output_message(msg)`, `.next_turn()`, `.expected(..)`, `.context(..)`,
+    /// `.system(..)`. Generates message ids and times; `build()` is `invalid_input` for a
+    /// tool result with no pending call.
     pub fn builder() -> ScoreInputBuilder;
     #[must_use] pub fn with_expected(self, expected: impl Into<Value>) -> Self;
     #[must_use] pub fn with_context(self, context: Vec<String>) -> Self;
@@ -256,8 +258,8 @@ impl ScoreInput {
     pub fn assistant_messages(&self) -> impl Iterator<Item = &Message>;
     /// Text of the user messages of the first turn, joined with newlines.
     pub fn input_text(&self) -> String;
-    /// Text of the last assistant message of the last turn: "the answer". Empty when the
-    /// agent wrote no text.
+    /// Text of the last assistant message of the last turn that has text: "the answer".
+    /// Empty when the agent wrote no text.
     pub fn output_text(&self) -> String;
     /// Exposed reasoning of every assistant message, in order.
     pub fn reasoning(&self) -> Vec<&str>;
@@ -267,9 +269,9 @@ impl ScoreInput {
     pub fn trajectory(&self) -> Vec<&ToolName>;
     /// `expected` as text: the string itself, or `None` when it is absent or not a string.
     pub fn expected_text(&self) -> Option<&str>;
-    /// The first `n` turns (for per-turn scorers). `None` when `n` is 0 or more than the
-    /// number of turns.
-    pub fn first_turns(&self, n: usize) -> Option<ScoreInput>;
+    /// The first `n` turns (for per-turn scorers). `None` when `n` is more than the number
+    /// of turns.
+    pub fn first_turns(&self, n: NonZeroUsize) -> Option<ScoreInput>;
 }
 ```
 
