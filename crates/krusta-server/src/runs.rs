@@ -929,6 +929,15 @@ impl RunManager {
                 return Err(err);
             }
         };
+        if run.experiment.is_some() {
+            // A restart would run without the item's mocks (RFC 0017): the run fails, and
+            // its experiment records the item as timed out.
+            let err = Error::new(
+                ErrorCode::Timeout,
+                format!("experiment run `{run_id}` lapsed; experiment runs are never restarted"),
+            );
+            return self.fail_unrestartable(tenant, run, err, &held).await;
+        }
         let messages = queued
             .ok_or_else(|| {
                 Error::new(

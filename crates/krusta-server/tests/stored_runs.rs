@@ -2238,6 +2238,37 @@ async fn a_lapsed_run_without_its_record_is_failed() {
     assert_eq!(agent.starts(), 0);
 }
 
+/// An experiment run is never restarted, since a restart would run without its mocks
+/// (RFC 0017): recovery stores it as failed with `timeout` and gives up its claim.
+#[tokio::test]
+async fn a_lapsed_experiment_run_is_failed_not_restarted() {
+    use krusta_core::experiment::ExperimentRef;
+    use krusta_core::id::{DatasetItemId, ExperimentId};
+
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let server = recovering_server(store.clone(), &agent, ttl);
+    let id = orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+    let local = TenantId::local();
+    let mut run = store.get_run(&local, &id).await.unwrap().unwrap();
+    run.experiment = Some(ExperimentRef::new(
+        ExperimentId::try_from("exp_1").unwrap(),
+        DatasetItemId::try_from("dsi_1").unwrap(),
+    ));
+    store.put_run(&run).await.unwrap();
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 0);
+    let run = store.get_run(&local, &id).await.unwrap().unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert_eq!(run.error().unwrap().code, ErrorCode::Timeout);
+    assert!(run.experiment.is_some());
+    assert!(listed_lapsed(&store, &id).await.is_none());
+    assert!(store.get_queued_run(&local, &id).await.unwrap().is_none());
+    assert_eq!(agent.starts(), 0);
+}
+
 /// A leader without the agent of a lapsed run gives the lease up, so a server that has the
 /// agent leads the next round and restarts it.
 #[tokio::test]
