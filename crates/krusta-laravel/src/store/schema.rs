@@ -1,14 +1,15 @@
-//! Tables of `LaravelStore`: threads, messages, runs, checkpoints, queued-run records and
-//! resources.
+//! Tables of `LaravelStore`: threads, messages, runs, checkpoints, queued-run records,
+//! resources, run claims and named leases.
 //!
 //! The package migrations in `database/migrations` call [`create_tables`],
-//! [`create_queued_runs_table`] and [`add_tenants`]; tests call them directly on a connection
-//! made without an app. A released migration never changes, so a table added later gets its
-//! own statements and its own migration.
+//! [`create_queued_runs_table`], [`add_tenants`] and [`create_run_claims_tables`]; tests call
+//! them directly on a connection made without an app. A released migration never changes,
+//! so a table added later gets its own statements and its own migration.
 //!
-//! The first two use `IF NOT EXISTS` and [`add_tenants`] skips tables that already have
-//! tenants, so the migrations also run on a PostgreSQL database where `krusta-postgres`
-//! already created the same tables. Timestamps are integer milliseconds everywhere.
+//! [`create_tables`], [`create_queued_runs_table`] and [`create_run_claims_tables`] use
+//! `IF NOT EXISTS` and [`add_tenants`] skips tables that already have tenants, so the
+//! migrations also run on a PostgreSQL database where `krusta-postgres` already created the
+//! same tables. Timestamps are integer milliseconds everywhere.
 
 use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode};
@@ -134,6 +135,88 @@ const SQLITE_QUEUED_RUNS: &[&str] = &["CREATE TABLE IF NOT EXISTS krusta_queued_
         run_id TEXT PRIMARY KEY NOT NULL,
         body   TEXT NOT NULL
     ) STRICT"];
+
+/// Run claims and named leases (RFC 0012) on PostgreSQL: the tables of `krusta-postgres`
+/// store schema 5, recorded in `krusta_schema_versions`.
+const POSTGRES_RUN_CLAIMS: &str = include_str!("sql/postgres_run_claims.sql");
+
+/// Run claims and named leases on MySQL and MariaDB. Ids and tenants have the types of the
+/// `krusta_runs` key they reference. MySQL has no partial index, so the index that
+/// recovery reads leads with `released`; MySQL also has no `CREATE INDEX IF NOT EXISTS`,
+/// so it is part of the table.
+const MYSQL_RUN_CLAIMS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS krusta_run_claims (
+        tenant_id  VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        run_id     VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        owner      VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        generation BIGINT NOT NULL CHECK (generation >= 1),
+        expires_at BIGINT NOT NULL,
+        takeovers  BIGINT NOT NULL CHECK (takeovers >= 0),
+        released   BOOLEAN NOT NULL,
+        PRIMARY KEY (tenant_id, run_id),
+        INDEX krusta_run_claims_lapsed (released, expires_at),
+        CONSTRAINT krusta_run_claims_run_fk FOREIGN KEY (tenant_id, run_id)
+            REFERENCES krusta_runs (tenant_id, id) ON DELETE CASCADE
+    ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4",
+    "CREATE TABLE IF NOT EXISTS krusta_leases (
+        name       VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+        owner      VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        expires_at BIGINT NOT NULL
+    ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4",
+];
+
+/// Run claims and named leases on SQLite: the tables of `krusta-sqlite` (schema 5).
+const SQLITE_RUN_CLAIMS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS krusta_run_claims (
+        tenant_id  TEXT NOT NULL,
+        run_id     TEXT NOT NULL,
+        owner      TEXT NOT NULL,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        expires_at INTEGER NOT NULL,
+        takeovers  INTEGER NOT NULL CHECK (takeovers >= 0),
+        released   INTEGER NOT NULL CHECK (released IN (0, 1)),
+        PRIMARY KEY (tenant_id, run_id),
+        FOREIGN KEY (tenant_id, run_id) REFERENCES krusta_runs (tenant_id, id) ON DELETE CASCADE
+    ) STRICT",
+    "CREATE INDEX IF NOT EXISTS krusta_run_claims_lapsed ON krusta_run_claims (expires_at)
+        WHERE released = 0",
+    "CREATE TABLE IF NOT EXISTS krusta_leases (
+        name       TEXT NOT NULL PRIMARY KEY,
+        owner      TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    ) STRICT",
+];
+
+/// Creates `krusta_run_claims` and `krusta_leases` for the connection's driver, unless they
+/// exist. Needs the tenant keys of [`add_tenants`], which the claims reference.
+pub(crate) async fn create_run_claims_tables(connection: &AnyConnection) -> laravel::Result<()> {
+    match connection.driver() {
+        Driver::Postgres => {
+            connection
+                .transaction(async |tx| {
+                    // The lock `krusta-postgres` holds while it migrates, as in
+                    // [`add_tenants`].
+                    tx.query("SELECT pg_advisory_xact_lock(118139340944481)")
+                        .statement()
+                        .await?;
+                    tx.query(POSTGRES_RUN_CLAIMS).unprepared().await?;
+                    Ok(())
+                })
+                .await
+        }
+        Driver::Sqlite => {
+            connection
+                .transaction(async |tx| {
+                    for statement in SQLITE_RUN_CLAIMS {
+                        tx.query(*statement).statement().await?;
+                    }
+                    Ok(())
+                })
+                .await
+        }
+        Driver::MySql | Driver::MariaDb => run(connection, MYSQL_RUN_CLAIMS).await,
+    }
+}
 
 /// Creates the tables of the first migration (threads, messages, runs and checkpoints) for
 /// the connection's driver, unless they exist.

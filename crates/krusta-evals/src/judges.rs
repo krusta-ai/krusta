@@ -17,6 +17,13 @@
 //! | [`trajectory_accuracy_judge`] | higher | no tool call |
 //! | [`tool_call_accuracy`] (code) | higher | never |
 //! | [`trajectory_accuracy`] (code) | higher | never |
+//! | [`answer_similarity`] | higher | no `expected` text, the answer is empty, or the expected answer states no fact |
+//! | [`completeness`] | higher | the answer is empty, or the input makes no ask |
+//! | [`prompt_alignment`] | higher | the answer is empty, or no instruction |
+//! | [`bias`] | lower | the answer is empty or has no statement |
+//! | [`summarization`] | higher | no `context` (the source), the answer is empty, or the judge finds no claim or no key point |
+//! | [`multi_turn`] | higher | never |
+//! | [`classifier`] | given | never |
 //!
 //! ```
 //! # use std::sync::Arc;
@@ -70,6 +77,12 @@ use serde_json::json;
 use crate::judge::{JudgeConfig, JudgePrompt, ScoreScale, Step, data};
 use crate::pipeline::{AnalyzeInput, Graded, PipelineScorer, ScoreStepInput};
 use crate::prepare::Prepare;
+
+mod second;
+pub use second::{
+    Classifier, MultiTurn, Summarization, answer_similarity, bias, classifier, completeness,
+    multi_turn, prompt_alignment, summarization,
+};
 
 /// Checks a run before the judge is called: `Some(reason)` makes it `not_scorable`.
 type Requires = fn(&ScoreInput) -> Option<&'static str>;
@@ -794,6 +807,9 @@ const _: () = {
     assert_send_sync::<JudgeScorer>();
     assert_send_sync::<ToolCallAccuracy>();
     assert_send_sync::<TrajectoryAccuracy>();
+    assert_send_sync::<Summarization>();
+    assert_send_sync::<MultiTurn>();
+    assert_send_sync::<Classifier>();
 };
 
 #[cfg(test)]

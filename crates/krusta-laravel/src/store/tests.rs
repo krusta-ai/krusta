@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use krusta_core::ErrorCode;
+use krusta_core::claim::{ClaimOutcome, ClaimTtl};
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -101,6 +102,7 @@ async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
             schema::create_tables(&connection).await.unwrap();
             schema::create_queued_runs_table(&connection).await.unwrap();
             schema::add_tenants(&connection).await.unwrap();
+            schema::create_run_claims_tables(&connection).await.unwrap();
         }
         Tables::BeforeTenants => {
             schema::create_tables(&connection).await.unwrap();
@@ -157,8 +159,15 @@ async fn postgres_with(tables: Tables) -> Option<TestDb> {
     })
 }
 
-#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+/// A test database on the MySQL or MariaDB server of `env`.
 async fn mysql(env: &str, tables: Tables) -> Option<TestDb> {
+    mysql_with(env, tables, None).await
+}
+
+/// A test database on the MySQL or MariaDB server of `env`, whose connections first run
+/// `initialize` (a session setting), when given.
+#[expect(clippy::print_stderr, reason = "tells why a database is skipped")]
+async fn mysql_with(env: &str, tables: Tables, initialize: Option<&'static str>) -> Option<TestDb> {
     let Ok(url) = std::env::var(env) else {
         eprintln!("skipped: set {env} to run it");
         return None;
@@ -183,7 +192,12 @@ async fn mysql(env: &str, tables: Tables) -> Option<TestDb> {
     } else {
         format!("{base}/{database}?{query}")
     };
-    let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+    let config = ConnectionConfig::new(url);
+    let config = match initialize {
+        Some(sql) => config.initialize(laravel::db::sqlx::AssertSqlSafe(sql)),
+        None => config,
+    };
+    let connection = manager.connect(config).unwrap();
     Some(TestDb {
         store: store_on(connection, tables).await,
         cleanup: Cleanup::Sql {
@@ -217,6 +231,104 @@ async fn store_conforms() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_keeps_run_claims() {
+    for db in databases().await {
+        let store = db.store.clone();
+        krusta_testkit::store::claims::run_all(|| store.clone(), tokio::time::sleep).await;
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_claims_of_many_runs_all_win() {
+    for db in databases().await {
+        let tenant = TenantId::local();
+        let mut runs = Vec::new();
+        for _ in 0..32 {
+            let run = Run::for_agent(AgentId::try_from("agent").unwrap());
+            db.store.put_run(&run).await.unwrap();
+            runs.push(run.id);
+        }
+        let claims = runs.into_iter().enumerate().map(|(index, id)| {
+            let store = db.store.clone();
+            let tenant = tenant.clone();
+            tokio::spawn(async move {
+                let owner = WorkerId::try_from(format!("worker-{index}")).unwrap();
+                store
+                    .claim_run(&tenant, &id, &owner, ClaimTtl::DEFAULT)
+                    .await
+            })
+        });
+        for claim in futures_util::future::join_all(claims).await {
+            assert!(matches!(claim.unwrap(), Ok(ClaimOutcome::Claimed(_))));
+        }
+        db.drop().await;
+    }
+}
+
+#[tokio::test]
+async fn mariadb_leases_do_not_depend_on_assignment_order() {
+    // MariaDB's `SIMULTANEOUS_ASSIGNMENT` evaluates every assignment of an upsert on the
+    // old row; a taken-over lease must still store the new holder's expiry.
+    let Some(db) = mysql_with(
+        MARIADB_ENV,
+        Tables::Current,
+        Some("SET SESSION sql_mode = CONCAT(@@sql_mode, ',SIMULTANEOUS_ASSIGNMENT')"),
+    )
+    .await
+    else {
+        return;
+    };
+    let wait = tokio::time::sleep;
+    krusta_testkit::store::claims::an_expired_lease_is_free(db.store.clone(), &wait).await;
+    db.drop().await;
+}
+
+#[test]
+fn postgres_claims_tables_match_krusta_postgres() {
+    // Statements without comments or blank lines, so only the SQL is compared.
+    fn statements(sql: &str) -> String {
+        sql.lines()
+            .filter(|line| !line.trim_start().starts_with("--") && !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let ours = statements(include_str!("sql/postgres_run_claims.sql"));
+    let theirs = statements(include_str!(
+        "../../../krusta-postgres/src/sql/store_0005_run_claims.sql"
+    ));
+    assert!(ours.starts_with(&theirs), "{ours}\n---\n{theirs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creating_the_claims_tables_again_keeps_the_claims() {
+    for db in databases().await {
+        let tenant = TenantId::local();
+        let run = Run::for_agent(AgentId::try_from("agent").unwrap());
+        db.store.put_run(&run).await.unwrap();
+        let owner = WorkerId::try_from("worker-a").unwrap();
+        let ClaimOutcome::Claimed(claim) = db
+            .store
+            .claim_run(&tenant, &run.id, &owner, ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("a run never claimed is free");
+        };
+        schema::create_run_claims_tables(&db.store.connection)
+            .await
+            .unwrap();
+        let renewed = db
+            .store
+            .renew_claim(&tenant, &claim.fence(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap();
+        assert_eq!(renewed.generation, claim.generation);
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creating_the_tables_again_changes_nothing() {
     for db in databases().await {
         let thread = Thread::new(ResourceId::try_from("r1").unwrap());
@@ -241,8 +353,9 @@ async fn postgres_tables_without_owner_are_adopted() {
     let conn = &db.store.connection;
     // `krusta_threads` as a `krusta-postgres` release before owners created it.
     conn.query(
-        "DROP TABLE krusta_messages, krusta_threads, krusta_runs, krusta_checkpoints, \
-         krusta_queued_runs, krusta_resources, krusta_schema_versions",
+        "DROP TABLE krusta_run_claims, krusta_leases, krusta_messages, krusta_threads, \
+         krusta_runs, krusta_checkpoints, krusta_queued_runs, krusta_resources, \
+         krusta_schema_versions",
     )
     .statement()
     .await
@@ -659,6 +772,7 @@ fn the_package_ships_its_migrations_in_order() {
             "2026_12_06_000000_create_krusta_tables",
             "2026_12_06_000100_create_krusta_queued_runs_table",
             "2026_12_07_000000_add_tenant_to_krusta_tables",
+            "2026_12_07_000100_create_krusta_run_claims_tables",
         ]
     );
 }
