@@ -230,11 +230,13 @@ Delete and purge differ on purpose:
 - **Purge** removes every revision of the item (personal data copied from a trace, a
   legal request). Versions that contained it no longer do, and `item_count` drops by
   one if the item was present at the latest version. Purge also deletes the item's
-  results in every experiment and their scores (through `ExperimentStore` and
-  `ScoreStore`, called by the route), since outputs and judge reasons may quote the
-  input. The traces of those experiment runs, and the trace the item was copied from,
-  follow trace retention (RFC 0013); the response lists their trace ids so an operator
-  can delete them too. Purge does not create a
+  results in every experiment of this dataset (`ExperimentStore::purge_item_results`)
+  and their scores (`ScoreStore::delete_item_scores`), since outputs and judge reasons
+  may quote the input. The route calls the result store first, then the score store,
+  then `DatasetStore::purge_item`; each step is idempotent, so a purge that failed
+  half-way is completed by calling it again. The traces of those experiment runs, and
+  the trace the item was copied from, follow trace retention (RFC 0013); the response
+  lists their trace ids so an operator can delete them too. Purge does not create a
   version: it rewrites history, which is the point. The audit event of #541 records it.
 
 #### Snapshots, import and export
@@ -274,14 +276,16 @@ version 1, keeping their item ids; two items with the same id are `invalid_input
 
 Limits, the same on every path so that every export can be imported again: one item's
 JSON (input, ground truth, mocks and metadata together) is at most 1 MiB; a dataset holds
-at most 100 000 items at its latest version (`write_items` and `import_items` answer
-`invalid_input` above it); an HTTP batch write body is at most 64 MiB and an import body
+at most 100 000 items and 256 MiB of item JSON at its latest version (`write_items` and
+`import_items` answer `invalid_input` above either), so its snapshot always fits the
+import body; an HTTP batch write body is at most 64 MiB and an import body
 at most 256 MiB. Large inputs (files, images) are stored by reference in the `BlobStore`,
 as RFC 0012's content by reference.
 
 Snapshots are the export format and an import format: `import_items` writes all items
-of one snapshot into an empty dataset in one version, keeping their item ids (so
-experiment results of the source dataset can be matched). Studio also imports CSV
+of one snapshot into an empty dataset in one version, keeping their item ids, so
+restoring an export gives back the same dataset and the `ItemSource` links and item ids
+quoted elsewhere still match. Studio also imports CSV
 and plain JSON arrays: it maps columns to `input`, `ground_truth` and `metadata` in the
 browser and sends `NewItem` batches, so the server parses one format only. `Snapshot` is
 synchronous (`std::io`); async callers run it in `spawn_blocking` (rule 13).
@@ -408,9 +412,12 @@ Experiment runs must never continue without their mocks:
 - An item's run is started with `RunInput::experiment` set (below). Such a run is never
   restarted by the recovery worker of RFC 0012: a lapsed experiment run is failed, and
   the item fails with `Timeout`.
-- A run with mocks never waits. A live call (policy `allow`) that needs approval, or any
-  other durable wait, fails the item at once with `ItemFailureKind::WaitInExperiment`
-  instead of suspending; `resume`, which carries no mocks, is never called.
+- An experiment run never waits. In `krusta-agent`, a run with `RunInput::experiment`
+  set fails instead of suspending when a live call (policy `allow`) needs approval or
+  any other durable wait starts. For any other runner, `AgentTarget` cancels a run that
+  ends `suspended` and marks it failed. Either way the item fails with
+  `ItemFailureKind::WaitInExperiment`, and `resume`, which carries no mocks, is never
+  called.
 
 Mocks reach the tool loop through the `RunInput` (a field the agent reads, below), not
 through the model's view: the model sees the same tools with the same specs. Sub-agents
@@ -482,9 +489,13 @@ pub struct Experiment {
     pub scorers: Vec<ScorerName>,
     pub config: ExperimentConfig,
     pub status: ExperimentStatus,
-    /// Set by `POST /cancel`; the owning server stops at the next item.
+    /// Set by `POST /cancel`; the owning server then cancels the running items and
+    /// starts no new one (rule 3 of the runner).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancel_requested: bool,
+    /// Why it failed, with status `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExperimentError>,
     pub summary: ExperimentSummary,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
@@ -833,9 +844,8 @@ pub struct ItemComparison {
 }
 ```
 
-The counters (`improved`, `regressed`, `unchanged`) and aggregates are computed by the
-store in one query per scorer and cached on the comparison's first page; the route runs
-under a 10 second timeout (`timeout`), like RFC 0013's queries. The request body is
+The store computes the comparison (`ExperimentStore::compare_experiments`); the route runs
+it under a 10 second timeout (`timeout`), like RFC 0013's queries. The request body is
 `{ "baseline": id, "experiments": [ids], "limit": n, "cursor": c }`.
 The request names the baseline and 1 to 9 other experiments, all distinct (a repeated id
 or the baseline among the others is `invalid_input`). Experiments of different dataset
@@ -910,18 +920,27 @@ depends on `sha2`):
 
 ```rust
 /// `sc_` + the first 32 hex digits of the SHA-256 of the parts, each written as its
-/// UTF-8 length (8 bytes, big endian) followed by its bytes. Parts, by source:
-/// - experiment: "experiment", experiment_id, item_id, scorer
-/// - online:     "online", trace_id (or "run" + run_id without a trace), span_id or "", scorer
-/// - feedback:   "feedback", author, trace_id (or run_id), span_id or "", name
-/// - annotation: "annotation", queue_id, reviewer, trace_id, span_id or "", field name
-pub fn score_id(parts: &[&str]) -> ScoreId;
+/// UTF-8 length (8 bytes, big endian) followed by its bytes. Built from the resolved
+/// `ScoreTarget`, never from the request, as `target parts`:
+///   Trace { trace_id, span_id, .. }  -> ["trace", trace_id, span_id or ""]
+///   Run { run_id }                   -> ["run", run_id]
+///   ExperimentItem { experiment_id, item_id, .. } -> ["item", experiment_id, item_id]
+/// The `run_id` inside `Trace` and the attempt ids inside `ExperimentItem` are never
+/// hashed. The parts, by source (author and reviewer: the `PrincipalKey`, or ""):
+///   experiment: ["experiment", scorer, ..target parts]
+///   online:     ["online", scorer, ..target parts]
+///   feedback:   ["feedback", name, author, ..target parts]
+///   annotation: ["annotation", field name, queue_id, reviewer, ..target parts]
+pub fn score_id(source: &ScoreSource, scorer: &ScorerName, author: Option<&PrincipalKey>,
+    target: &ScoreTarget) -> ScoreId;
 ```
 
 Only the stable identity is hashed, never the attempt's `run_id` or a field a second
 writer may fill differently. So a backfill replaces the online score of the same trace,
 a retried item replaces its scores, a user who changes a thumb from down to up replaces
-their earlier feedback instead of adding a second record, and a reviewer who submits
+their earlier feedback instead of adding a second record (feedback sent by run id on a
+traced run resolves to the `Trace` target, so it hashes the same as feedback sent by
+trace id), and a reviewer who submits
 again replaces each field. Sources never replace each other's records. `put_scores`
 inserts or replaces by id within the tenant, keeping the stored `created_at` and setting
 `updated_at`. A test in the suite checks fixed ids for fixed parts.
@@ -999,6 +1018,9 @@ pub struct ScoreFilter {
     pub source: Option<ScoreSourceKind>,
     /// Matches every target that names this trace (`Trace` and `ExperimentItem`).
     pub trace_id: Option<TraceId>,
+    /// Matches every target that names this run (`Trace` with that `run_id`, `Run`,
+    /// `ExperimentItem` with that `run_id`).
+    pub run_id: Option<RunId>,
     pub experiment_id: Option<ExperimentId>,
     pub queue_id: Option<AnnotationQueueId>,
     pub author: Option<PrincipalKey>,
@@ -1302,20 +1324,37 @@ pub trait ExperimentStore: Send + Sync {
     async fn create_experiment(&self, experiment: &Experiment) -> Result<()>;
     /// Moves `id` from status `from` to `to`, setting `started_at` or `finished_at`;
     /// `Ok(false)` when its status is not `from` or it does not exist.
+    /// `error` is stored with the move (required when `to` is `Failed`, else
+    /// `invalid_input`; ignored otherwise).
     async fn transition_experiment(&self, tenant: &TenantId, id: &ExperimentId,
-        from: ExperimentStatus, to: ExperimentStatus) -> Result<bool>;
+        from: ExperimentStatus, to: ExperimentStatus, error: Option<&ExperimentError>)
+        -> Result<bool>;
     /// Replaces the summary of a `Running` experiment; `Ok(false)` otherwise.
     async fn update_experiment_summary(&self, tenant: &TenantId, id: &ExperimentId,
         summary: &ExperimentSummary) -> Result<bool>;
     /// Sets `cancel_requested` (a field of `Experiment`); `not_found` when absent.
     async fn request_cancel(&self, tenant: &TenantId, id: &ExperimentId) -> Result<()>;
-    // Leases for server experiments: same semantics as RFC 0012's run claims, keyed by
-    // experiment. Provided: `unsupported`; all three or none.
+    // Leases. Provided: `unsupported`; all three or none. A store-backed run needs
+    // them: `ExperimentRunner::run` and `POST /experiments` answer `unsupported` on a
+    // store without leases.
+    /// `not_found` for an experiment missing in the tenant. A terminal experiment:
+    /// `Finished`, nothing changed. A live lease (not expired by the store's clock) of
+    /// another owner: `Held` with it, nothing changed. Otherwise (none, expired, or the
+    /// caller's own) the lease is written for `owner`, expiring `ttl` from now:
+    /// `Claimed`.
     async fn claim_experiment(&self, tenant: &TenantId, id: &ExperimentId,
-        owner: &ExecutorId, ttl: ClaimTtl) -> Result<ExperimentClaim>;
+        owner: &WorkerId, ttl: ClaimTtl) -> Result<ExperimentClaimOutcome>;
+    /// Extends the lease when `owner` holds it live; `Ok(false)` otherwise (expired,
+    /// another owner, missing). By owner, not by fence: one runner per experiment, and
+    /// every write it makes is already conditional on `Running`.
     async fn renew_experiment_claim(&self, tenant: &TenantId, id: &ExperimentId,
-        owner: &ExecutorId, ttl: ClaimTtl) -> Result<bool>;
-    async fn list_lapsed_experiments(&self, grace: ClaimTtl, limit: u32)
+        owner: &WorkerId, ttl: ClaimTtl) -> Result<bool>;
+    /// Up to `limit` experiments of any tenant (the only method that spans tenants)
+    /// that are `Running` with a lease expired at least `grace` ago, or `Pending` with
+    /// no lease and created at least `grace` ago (a server that died between create and
+    /// claim); terminal ones never. Oldest first. `grace` beyond `ClaimTtl::MAX` is
+    /// `invalid_input`.
+    async fn list_lapsed_experiments(&self, grace: Duration, limit: u32)
         -> Result<Vec<(TenantId, ExperimentId)>>;
     async fn get_experiment(&self, tenant: &TenantId, id: &ExperimentId) -> Result<Option<Experiment>>;
     /// Newest first; optionally only one dataset's.
@@ -1331,7 +1370,32 @@ pub trait ExperimentStore: Send + Sync {
     /// Results by item id, with the `scores` stored on them.
     async fn list_item_results(&self, tenant: &TenantId, experiment: &ExperimentId,
         page: &PageRequest) -> Result<Page<ItemResult>>;
+    /// Results written after `after_seq`, by `seq` (each `put_item_result` gives the
+    /// result the experiment's next `seq`, a retry included), at most `limit` (1 to
+    /// 1000). What the SSE polling path reads.
+    async fn item_results_since(&self, tenant: &TenantId, experiment: &ExperimentId,
+        after_seq: u64, limit: u32) -> Result<Vec<ItemResult>>;
+    /// Deletes the results of `item` in every experiment of `dataset` and returns the
+    /// experiment ids and trace ids they referenced. Idempotent. Used by purge.
+    async fn purge_item_results(&self, tenant: &TenantId, dataset: &DatasetId,
+        item: &DatasetItemId) -> Result<PurgedResults>;
+    /// The comparison of `baseline` and `others` (1 to 9, distinct, same dataset), with
+    /// one page of items by item id over the union of their results (cursor: the last
+    /// item id), at most 100 per page, outputs left out. Aggregates and counters are
+    /// computed over every result in the same call, never cached, so comparing a
+    /// `Running` experiment shows its current state. Provided: `unsupported`.
+    async fn compare_experiments(&self, tenant: &TenantId, baseline: &ExperimentId,
+        others: &[ExperimentId], page: &PageRequest) -> Result<ExperimentComparison>;
 }
+
+/// Why an experiment failed (recovery: "server stopped"; a hook error; a target that
+/// cannot run).
+pub struct ExperimentError { pub code: ErrorCode, pub message: String }
+
+pub enum ExperimentClaimOutcome { Claimed(ExperimentLease), Held(ExperimentLease), Finished }
+pub struct ExperimentLease { pub experiment_id: ExperimentId, pub owner: WorkerId,
+    pub expires_at: Timestamp }
+pub struct PurgedResults { pub experiment_ids: Vec<ExperimentId>, pub trace_ids: Vec<TraceId> }
 
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
@@ -1349,6 +1413,10 @@ pub trait ScoreStore: Send + Sync {
     /// Deletes every record whose target is an item of `experiment`. Idempotent.
     async fn delete_experiment_scores(&self, tenant: &TenantId, experiment: &ExperimentId)
         -> Result<()>;
+    /// Deletes every record whose target is `item` in one of `experiments` (at most
+    /// 1000). Idempotent.
+    async fn delete_item_scores(&self, tenant: &TenantId, experiments: &[ExperimentId],
+        item: &DatasetItemId) -> Result<()>;
     /// Deletes records created before `before`, at most `limit` (1 to 1000); returns how
     /// many. Retention, as RFC 0013's `prune`. Provided: `unsupported`.
     async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64>;
@@ -1370,8 +1438,10 @@ pub trait ScoreStore: Send + Sync {
         to: Option<&PrincipalKey>) -> Result<()>;
     async fn list_queue_entries(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         status: Option<ReviewStatus>, page: &PageRequest) -> Result<Page<QueueEntry>>;
-    /// Writes (inserts or replaces by id) the scores and marks the entry reviewed by
-    /// `reviewer`, atomically. `not_found` when the entry is not in the queue.
+    /// In one atomic step: deletes the `Annotation` records of this queue, `reviewer`
+    /// and trace, writes `scores`, and marks the entry reviewed by `reviewer`. So a
+    /// field left out of a second review does not linger. `not_found` when the entry
+    /// is not in the queue.
     async fn submit_review(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         trace: &TraceId, reviewer: Option<&PrincipalKey>, scores: &[ScoreRecord]) -> Result<()>;
 }
@@ -1421,14 +1491,14 @@ usual error body. Lists take `limit` and `cursor`.
 | `POST /experiments/compare` | `{ "baseline": id, "experiments": [ids] }` |
 | `GET /scores`, `GET, PUT, DELETE /scores/{id}`, `POST /scores/stats` | scores (records are created by feedback, reviews, experiments and online scoring, never directly) |
 | `POST /feedback` | one or a batch of `FeedbackRequest` |
-| `GET /traces/{id}/scores` | the scores of a trace (the trace route itself does not change) |
+| `GET /traces/{id}/scores`, `GET /runs/{id}/scores` | the scores of a trace or a run (the trace and run routes themselves do not change) |
 | `GET /scorers`, `POST /scorers/{name}/backfill` | registered scorers, re-scoring |
 | `GET, POST /annotation-queues`, `GET, DELETE /annotation-queues/{id}` | queues |
 | `GET, POST /annotation-queues/{id}/entries`, `PUT /annotation-queues/{id}/entries/{trace}/assignee`, `POST /annotation-queues/{id}/entries/{trace}/review` | entries, assignment, review |
 
 `PUT /scores/{id}` changes only `comment`, `metadata` and, for `Feedback` and
-`Annotation` records, the value; `source`, `target` and `author` never change. Only the
-author may change or delete a `Feedback` or `Annotation` record (below).
+`Annotation` records, the value; `source`, `target` and `author` never change. Who may change or delete a record is
+under "Who may do what" below.
 
 #### Starting an experiment on the server
 
@@ -1454,7 +1524,9 @@ pub struct CreateExperimentRequest {
 
 Experiments started through the server run in the server process under the run
 execution limits of RFC 0012, one experiment's items counting against its tenant's live
-run limit.
+run limit. A tenant runs at most 4 experiments at once (configurable on
+`ServerBuilder`); one more answers `rate_limited`, whatever the target, so scorer-target
+experiments that start no runs are bounded too.
 
 RFC 0012's claims are keyed by run, so experiments get their own small lease in
 `ExperimentStore`, with the same semantics (generation, `ttl`, store clock):
@@ -1469,14 +1541,16 @@ only when its status is `from`, and says whether it did, like `transition_run`. 
 runner's progress writes (`update_experiment_summary`) apply only to a `Running`
 experiment. `POST /cancel` sets `cancel_requested` through the store; the owning server
 checks it between items and when it renews its claim, cancels its token, and moves the
-experiment from `Running` to `Cancelled`. `DELETE` of a running experiment answers
-`conflict`: cancel it first.
+experiment from `Running` to `Cancelled`. `DELETE` of a `Running` or `Pending` experiment
+answers `conflict` while it holds a live lease (cancel it first), and deletes it
+otherwise. The runner (`ExperimentRunner::run` in CI too) claims and renews the lease the
+same way, so an experiment whose process died is always found by recovery.
 
-`GET /experiments/{id}/events` streams from the owning server only; on another replica,
-or after the experiment finished, it sends the stored experiment as one
-`ExperimentFinished` or polls the store every 2 seconds and sends `ItemCompleted` for new
-results, until the experiment is terminal. A client gets the same events either way, in
-item id order on the polling path. `cargo test` experiments (#68) use the runner directly, with no server.
+`GET /experiments/{id}/events` streams every event from the owning server. On another
+replica it polls the store every 2 seconds with `item_results_since`, sends
+`ItemCompleted` for each result in `seq` order (a retried item appears again with its new
+result), and `ExperimentFinished` once the experiment is terminal; the polling path sends
+no `ItemStarted` and no `Dropped`. Clients must accept both shapes. `cargo test` experiments (#68) use the runner directly, with no server.
 
 #### Who may do what
 
@@ -1497,14 +1571,20 @@ pub enum Target {
 Until Phase 6 ships roles, the default `OwnerOnly` authorizer decides, following RFC 0006
 for traces and RFC 0013 for anything that looks across traces:
 
-- **Reading trace or run content** (`from-trace`, adding a trace to a queue, feedback,
-  `GET /traces/{id}/scores`) runs the same check as reading that trace or run: with
-  authentication on, a caller sees only runs it owns.
+- **Feedback** (`POST /feedback`) runs the same check as reading the run or trace
+  (RFC 0006): with authentication on, a caller sends feedback only on runs it owns.
 - **Tenant-wide tools** look inside traces the caller may not own: score lists and
-  analytics, backfill, datasets, experiments (their outputs quote agent answers) and
-  annotation queues. With authentication on, they need `ProjectRole::Owner` at the
-  tenant level, exactly as RFC 0013's aggregations, and answer `403 forbidden`
-  otherwise. Reviewers are people with that role until Phase 6 adds a reviewer role.
+  analytics, backfill, datasets (`from-trace` included), experiments (their outputs
+  quote agent answers) and annotation queues (adding traces and reviewing them). With
+  authentication on, they need `ProjectRole::Owner` at the tenant level, the same rule
+  under which RFC 0013 lets a caller query spans of any trace of the tenant; they read
+  trace content through RFC 0013's span queries, so RFC 0006's per-trace rule is not
+  widened. Other callers get `policy_denied` (HTTP 403; RFC 0013 answers the same way).
+  Reviewers are people with that role until Phase 6 adds a reviewer role.
+- **Scores of one trace or run** (`GET /traces/{id}/scores`, `GET /runs/{id}/scores`):
+  a tenant Owner sees every record. Any other caller who may read the trace or run sees
+  only the `Feedback` records it authored: judge reasons, reviewer notes and reviewer
+  keys are internal to the team.
 - **Changing a score** (`PUT`, `DELETE /scores/{id}`): a `Feedback` or `Annotation`
   record by its author or a tenant owner; machine records by a tenant owner.
 - With authentication off (`krusta dev`, a single developer), the routes answer as the
