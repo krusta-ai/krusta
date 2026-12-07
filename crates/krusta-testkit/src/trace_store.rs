@@ -1071,8 +1071,10 @@ async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
         json!(0.0),
         json!(0.1),
     ];
+    // Ten more `null`s make 25 spans, for the percentile ranks below.
     let spans: Vec<SpanRecord> = values
         .into_iter()
+        .chain(std::iter::repeat_n(Value::Null, 10))
         .zip(1_u64..)
         .map(|(value, id)| {
             let kind = if id % 2 == 0 {
@@ -1090,6 +1092,24 @@ async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
         Some(UnixNanos(BASE + 3_600_000 * MS)),
     )
     .expect("range");
+    let queries = value_type_queries(time);
+    for query in &queries {
+        let answer = match store.aggregate(&tenant, query).await {
+            Err(err) if err.code() == ErrorCode::Unsupported => return,
+            other => other.expect("aggregate"),
+        };
+        let expected = krusta_core::observe::aggregate(&spans, query);
+        assert_eq!(
+            tie_insensitive(answer),
+            tie_insensitive(expected),
+            "{query:?}"
+        );
+    }
+}
+
+/// Groups by a value of every JSON type, with and without a filter and on an empty
+/// range, and percentile ranks that need rounding up.
+fn value_type_queries(time: TimeRange) -> Vec<AggregateQuery> {
     let by_v = |time| {
         AggregateQuery::new(
             time,
@@ -1110,23 +1130,30 @@ async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
     };
     let empty =
         TimeRange::new(Some(UnixNanos(BASE - 10 * MS)), Some(UnixNanos(BASE))).expect("range");
-    let queries = [
+    // 25 spans lasting 1, 2, ... 25 ms; 13 of them (the odd ones) are tool spans. p77 of
+    // the tools is rank ceil(10.01) = 11 (21 ms): a rank that rounds 10.01 down gives
+    // 19 ms. p28 and p56 of all 25 are ranks 7 and 14, where `percentile_disc` (a `float8`
+    // fraction, so 0.28 * 25 lands just above 7) gives ranks 8 and 15.
+    let ranks = |time, group_by| {
+        AggregateQuery::new(
+            time,
+            vec![
+                Measure::Duration { agg: pct(77) },
+                Measure::Duration { agg: pct(28) },
+                Measure::Duration { agg: pct(56) },
+            ],
+        )
+        .expect("query")
+        .with_group_by(group_by)
+        .expect("group")
+    };
+    vec![
         by_v(time),
         by_v(time).with_filter(tools).expect("filter"),
         by_v(empty),
-    ];
-    for query in &queries {
-        let answer = match store.aggregate(&tenant, query).await {
-            Err(err) if err.code() == ErrorCode::Unsupported => return,
-            other => other.expect("aggregate"),
-        };
-        let expected = krusta_core::observe::aggregate(&spans, query);
-        assert_eq!(
-            tie_insensitive(answer),
-            tie_insensitive(expected),
-            "{query:?}"
-        );
-    }
+        ranks(time, vec![Dimension::Kind]),
+        ranks(time, Vec::new()),
+    ]
 }
 
 /// Writes three runs moved to `old_base` and returns their trace ids.

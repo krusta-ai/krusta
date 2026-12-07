@@ -503,7 +503,7 @@
           "type": "object"
         },
         {
-          "description": "Nearest-rank percentile (`percentile_disc` in SQL).",
+          "description": "Nearest-rank percentile: the smallest value with at least `p`% of the values at or\nbelow it.",
           "properties": {
             "p": {
               "$ref": "#/$defs/Percentile",

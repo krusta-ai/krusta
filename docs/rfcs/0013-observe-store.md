@@ -448,7 +448,7 @@ pub enum NumericAgg {
     Avg,
     Min,
     Max,
-    /// Nearest-rank percentile, 1 to 99 (`percentile_disc` in SQL).
+    /// Nearest-rank percentile, 1 to 99.
     Percentile { p: u8 },
 }
 
@@ -481,19 +481,24 @@ Buckets and groups multiply: a query that could produce more than 10 000 rows (b
 times `limit`) answers `invalid_input` before running.
 
 Groups are formed by value: numbers that are equal as `f64` (`1` and `1.0`) are one
-group, while a number and a string (`1` and `"1"`) are two. Among groups tied on the
+group, while a number and a string (`1` and `"1"`) are two. A number group is written as
+an integer when it is integral and below 9e15 in magnitude, and as its `f64` otherwise
+(`GroupValue::number`, which every backend uses). Among groups tied on the
 first measure the order is up to the backend, including which tied groups make the
 `limit`; the conformance suite compares tied rows without regard to their order.
 
 `limit` picks the top groups over the whole time range (by the first measure), then
 splits those groups into buckets, so a group is either in every bucket or in none. SQL
 backends do it in two passes: the top groups first, then the bucketed query restricted
-to them.
+to them. `krusta_core::observe::sql` runs the passes, reads the group keys back and
+orders the rows, so each backend only writes the query.
 
 Percentiles are nearest rank in every backend, never computed by loading spans into
-Rust: Postgres uses `percentile_disc`, SQLite ranks inside the query with
-`ROW_NUMBER()` and `COUNT(*) OVER (PARTITION BY group, bucket)` (SQLite 3.25 or later,
-which the bundled library is). `MemoryTraceStore` holds a bounded number of spans by
+Rust: Postgres and SQLite rank inside the query with `ROW_NUMBER()` and
+`COUNT(*) OVER (PARTITION BY group, bucket)` and take the value at the integer rank
+`(p * n + 99) / 100` (SQLite 3.25 or later, which the bundled library is). Postgres does
+not use `percentile_disc`: its fraction is a `float8`, so `0.07 * 100` is just above 7
+and picks the 8th value of 100. `MemoryTraceStore` holds a bounded number of spans by
 construction (its capacity), so sorting them in memory is bounded too. The suite checks
 that the three backends give the same numbers on the same fixture.
 

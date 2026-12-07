@@ -992,11 +992,22 @@ async fn a_foreign_key_into_store_tables_stops_the_tenant_migration() {
 
 #[tokio::test]
 async fn trace_store_conforms() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::observe::{AggregateQuery, Measure, TimeRange};
+    use krusta_core::trace::UnixNanos;
+
     let Some(db) = TestDb::new().await else {
         return;
     };
     let store = store(&db).await;
     krusta_testkit::trace_store::run_all(|| store.clone()).await;
+    // The suite skips its aggregation checks for a store that answers `unsupported`;
+    // this one must not.
+    let time = TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(1))).unwrap();
+    let query = AggregateQuery::new(time, vec![Measure::Count]).unwrap();
+    let tenant = TenantId::try_from("aggregates").unwrap();
+    let result = store.aggregate(&tenant, &query).await.unwrap();
+    assert_eq!(result.rows, Vec::new());
     db.drop().await;
 }
 
@@ -1308,5 +1319,55 @@ async fn corrupt_stored_datasets_are_backend_errors() {
     let err = store.get_dataset(&tenant, &dataset.id).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some());
+    db.drop().await;
+}
+
+/// Number groups read back exactly even when the server or role lowers
+/// `extra_float_digits`, which makes Postgres print `float8` with 15 digits.
+#[tokio::test]
+async fn number_groups_ignore_extra_float_digits() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::observe::{AggregateQuery, Dimension, Measure, TimeRange};
+    use krusta_core::trace::UnixNanos;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let url = std::env::var(common::ENV).unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{url}{separator}options=-c%20search_path%3D{}%2Cpublic%20-c%20extra_float_digits%3D0",
+        db.schema
+    );
+    let store = PostgresStore::connect(&url).await.unwrap();
+    let spans: Vec<_> = [0.3, 0.300_000_000_000_000_04, 1e300]
+        .into_iter()
+        .zip(1_u64..)
+        .map(|(v, id)| {
+            let mut span = trace_span(1, id, 1_000);
+            span.attributes.insert("v".to_owned(), serde_json::json!(v));
+            span
+        })
+        .collect();
+    let tenant = TenantId::local();
+    store.write_spans(&tenant, &spans).await.unwrap();
+    let time = TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(2_000))).unwrap();
+    let query = AggregateQuery::new(time, vec![Measure::Count])
+        .unwrap()
+        .with_group_by(vec![Dimension::Attribute {
+            key: "v".try_into().unwrap(),
+        }])
+        .unwrap();
+    let mut answer = store.aggregate(&tenant, &query).await.unwrap().rows;
+    let mut expected = krusta_core::observe::aggregate(&spans, &query).rows;
+    let by_group = |a: &krusta_core::observe::AggregateRow,
+                    b: &krusta_core::observe::AggregateRow| {
+        format!("{:?}", a.group).cmp(&format!("{:?}", b.group))
+    };
+    answer.sort_by(by_group);
+    expected.sort_by(by_group);
+    assert_eq!(answer, expected);
+    assert_eq!(answer.len(), 3);
+    store.pool().close();
     db.drop().await;
 }
