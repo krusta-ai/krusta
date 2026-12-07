@@ -4,8 +4,8 @@ use std::fmt;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
-    resource_owner_key,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -48,7 +48,7 @@ const MESSAGE_CHUNK: usize = 500;
 ///   locks the thread row, so it writes all messages or none and concurrent appends never
 ///   interleave.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
-///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
+///   `(tenant_id, run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
 ///   other gets `conflict`. On MySQL and MariaDB such a race can deadlock; the store
 ///   retries the insert (3 attempts) so the loser sees the winner's row.
 /// - `transition_run` is one conditional `UPDATE ... WHERE id = ? AND <stored status> = ?`
@@ -185,11 +185,6 @@ fn backend(error: laravel::Error) -> Error {
     Error::backend(error)
 }
 
-/// A value read back from the database that does not fit its Krusta type.
-fn corrupt(what: &str, error: impl Into<krusta_core::error::BoxError>) -> Error {
-    Error::new(ErrorCode::Backend, format!("stored {what} is invalid")).with_source(error)
-}
-
 fn get<T: db::Decode>(row: &AnyRow, index: usize) -> Result<T> {
     row.try_get(index).map_err(backend)
 }
@@ -205,23 +200,14 @@ fn to_i64(value: usize, what: &str) -> Result<i64> {
 fn thread_from_row(row: &AnyRow) -> Result<Thread> {
     let Json(metadata): Json<Map<String, serde_json::Value>> = get(row, 3)?;
     Ok(Thread {
-        id: ThreadId::try_from(get::<String>(row, 0)?).map_err(|e| corrupt("thread id", e))?,
-        tenant_id: TenantId::try_from(get::<String>(row, 6)?)
-            .map_err(|e| corrupt("tenant id", e))?,
-        resource_id: ResourceId::try_from(get::<String>(row, 1)?)
-            .map_err(|e| corrupt("resource id", e))?,
+        id: decode_stored::<ThreadId>(get(row, 0)?, "thread id", "LaravelStore")?,
+        tenant_id: decode_stored::<TenantId>(get(row, 6)?, "tenant id", "LaravelStore")?,
+        resource_id: decode_stored::<ResourceId>(get(row, 1)?, "resource id", "LaravelStore")?,
         title: get(row, 2)?,
         metadata,
         created_at: Timestamp(get(row, 4)?),
         owner: get::<Option<Json<StoredOwner>>>(row, 5)?.and_then(|Json(StoredOwner(owner))| owner),
     })
-}
-
-/// Splits a fetched page of `limit + 1` rows into the page and whether more follow.
-fn split_page<T>(mut items: Vec<T>, page: &PageRequest) -> (Vec<T>, bool) {
-    let has_more = items.len() > page.effective_limit();
-    items.truncate(page.effective_limit());
-    (items, has_more)
 }
 
 /// One row of `krusta_messages`, for the multi-row `INSERT` of `append_messages`.
@@ -341,14 +327,8 @@ impl ThreadStore for LaravelStore {
             .iter()
             .map(thread_from_row)
             .collect::<Result<Vec<_>>>()?;
-        let (items, has_more) = split_page(threads, page);
-        let next_cursor = has_more
-            .then(|| {
-                items
-                    .last()
-                    .map(|thread| ThreadCursor::after(thread).to_string())
-            })
-            .flatten();
+        let (items, next_cursor) =
+            page.split_overfetch(threads, |thread| ThreadCursor::after(thread).to_string());
         Ok(Page { items, next_cursor })
     }
 
@@ -482,13 +462,8 @@ impl ThreadStore for LaravelStore {
                 Ok((get::<i64>(row, 0)?, message))
             })
             .collect::<Result<Vec<_>>>()?;
-        let (rows, has_more) = split_page(rows, page);
-        let next_cursor = has_more
-            .then(|| {
-                rows.last()
-                    .map(|(position, _)| MessageCursor(*position).to_string())
-            })
-            .flatten();
+        let (rows, next_cursor) =
+            page.split_overfetch(rows, |(position, _)| MessageCursor(*position).to_string());
         let items = rows.into_iter().map(|(_, message)| message).collect();
         Ok(Page { items, next_cursor })
     }
@@ -659,7 +634,10 @@ impl RunStore for LaravelStore {
             let Json(state): Json<serde_json::Value> = get(&row, 1)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: u64::try_from(seq).map_err(|e| corrupt("checkpoint seq", e))?,
+                seq: u64::try_from(seq).map_err(|err| {
+                    Error::new(ErrorCode::Backend, "stored checkpoint seq is invalid")
+                        .with_source(err)
+                })?,
                 state,
                 created_at: Timestamp(get(&row, 2)?),
             })

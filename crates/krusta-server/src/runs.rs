@@ -468,7 +468,10 @@ impl RunManager {
             Ok(stream) => stream,
             Err(err) => {
                 run.fail(&Error::from(crate::error::public_body(&err)))?;
-                store.put_run(&run).await?;
+                // A cleanup error is logged and never hides the agent's error.
+                if let Err(store_err) = store.put_run(&run).await {
+                    log_store_error(&run.id, &store_err, "could not store the failed run");
+                }
                 return Err(err);
             }
         };

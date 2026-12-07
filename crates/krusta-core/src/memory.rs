@@ -24,7 +24,7 @@ use crate::connector::{
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
-use crate::message::Message;
+use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
@@ -750,12 +750,12 @@ impl BlobStore for MemoryBlobStore {
     async fn put(
         &self,
         tenant: &TenantId,
-        key: &str,
+        key: &BlobKey,
         bytes: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<BlobMeta> {
         let meta = BlobMeta {
-            key: key.to_owned(),
+            key: key.clone(),
             size: bytes.len() as u64,
             content_type: content_type.map(str::to_owned),
             updated_at: Timestamp::now(),
@@ -764,18 +764,19 @@ impl BlobStore for MemoryBlobStore {
             meta: meta.clone(),
             bytes,
         };
-        lock(&self.blobs)?.insert((tenant.clone(), key.to_owned()), blob);
+        // The map keys by `String`, not `BlobKey`, so `list` can range over a plain prefix.
+        lock(&self.blobs)?.insert((tenant.clone(), key.as_str().to_owned()), blob);
         Ok(meta)
     }
 
-    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+    async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
         Ok(lock(&self.blobs)?
-            .get(&(tenant.clone(), key.to_owned()))
+            .get(&(tenant.clone(), key.as_str().to_owned()))
             .cloned())
     }
 
-    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
-        lock(&self.blobs)?.remove(&(tenant.clone(), key.to_owned()));
+    async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
+        lock(&self.blobs)?.remove(&(tenant.clone(), key.as_str().to_owned()));
         Ok(())
     }
 
@@ -921,10 +922,11 @@ mod tests {
         let a = TenantId::try_from("a").unwrap();
         let ab = TenantId::try_from("ab").unwrap();
         for (tenant, key) in [(&a, "x"), (&ab, "x"), (&ab, "y"), (&a, "z")] {
-            store.put(tenant, key, Vec::new(), None).await.unwrap();
+            let key = BlobKey::try_from(key).unwrap();
+            store.put(tenant, &key, Vec::new(), None).await.unwrap();
         }
         let keys = |page: Page<BlobMeta>| -> Vec<String> {
-            page.items.into_iter().map(|meta| meta.key).collect()
+            page.items.into_iter().map(|meta| meta.key.into()).collect()
         };
         let all = PageRequest::first(10);
         assert_eq!(keys(store.list(&a, "", &all).await.unwrap()), ["x", "z"]);

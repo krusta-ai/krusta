@@ -19,7 +19,7 @@ use super::{
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
 use crate::error::Result;
 use crate::id::{JobId, LeaseName, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
-use crate::message::Message;
+use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
@@ -220,16 +220,16 @@ macro_rules! forward {
             async fn put(
                 &self,
                 tenant: &TenantId,
-                key: &str,
+                key: &BlobKey,
                 bytes: Vec<u8>,
                 content_type: Option<&str>,
             ) -> Result<BlobMeta> {
                 (**self).put(tenant, key, bytes, content_type).await
             }
-            async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+            async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
                 (**self).get(tenant, key).await
             }
-            async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+            async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
                 (**self).delete(tenant, key).await
             }
             async fn list(

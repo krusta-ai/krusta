@@ -1451,7 +1451,7 @@ mod tests {
             .embed(&["first".to_owned(), "second".to_owned()])
             .await
             .unwrap_err();
-        assert_eq!(error.code(), krusta_core::ErrorCode::Backend, "{error}");
+        assert_eq!(error.code(), krusta_core::ErrorCode::Model, "{error}");
     }
 
     #[test]

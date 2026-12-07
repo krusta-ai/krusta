@@ -10,6 +10,7 @@ use common::TestDb;
 use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
 use krusta_core::id::TenantId;
 use krusta_postgres::PostgresVectorStore;
+use krusta_postgres::tokio_postgres::Config;
 use serde_json::{Map, json};
 
 async fn store(db: &TestDb) -> PostgresVectorStore {
@@ -242,5 +243,48 @@ async fn the_tenant_migration_keeps_existing_indexes_in_default() {
         krusta_core::ErrorCode::Conflict,
         "default keeps its settings"
     );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_query_cancelled_by_the_statement_timeout_fails_with_timeout() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    store
+        .create_index(&TenantId::local(), "docs", 2, DistanceMetric::Cosine)
+        .await
+        .unwrap();
+
+    // A second store whose statements time out after 200 ms.
+    let mut config: Config = std::env::var(common::ENV).unwrap().parse().unwrap();
+    config.options(format!(
+        "-c search_path={},public -c statement_timeout=200",
+        db.schema
+    ));
+    let bounded = PostgresVectorStore::from_pool(common::pool(config, 1));
+
+    // Holding an exclusive lock on the records makes the query wait until it is cancelled.
+    let mut client = db.pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE krusta_vectors IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let err = bounded
+        .query(
+            &TenantId::local(),
+            "docs",
+            &VectorQuery {
+                vector: vec![1.0, 0.0],
+                top_k: 5,
+                filter: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), krusta_core::ErrorCode::Timeout, "{err}");
+    tx.rollback().await.unwrap();
+    drop(client);
     db.drop().await;
 }
