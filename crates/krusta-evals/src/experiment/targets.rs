@@ -265,7 +265,8 @@ impl Drive {
     }
 
     /// Stores the completed run and gives the attempt's output. A failure to store it
-    /// fails the attempt for good: the run happened, and a retry would run it again.
+    /// fails the attempt for good: the run happened, and a retry would run it again. The
+    /// record then stays `running` until recovery fails it.
     async fn completed(&self, mut run: Run, produced: &mut Produced) -> Result<TargetOutput> {
         run.transition(RunStatus::Completed)?;
         self.runs.put_run(&run).await.map_err(Error::never_retry)?;
@@ -274,14 +275,22 @@ impl Drive {
 
     /// Reads the run's events until it ends or the attempt is over (`ctx.cancel`, which
     /// drops the stream and so cancels the run). The cancellation is checked before each
-    /// event, so a stream that is always ready cannot delay it.
+    /// event, and the loop yields every 64 events, so a stream that is always ready cannot
+    /// delay it.
     async fn follow(
         &self,
         mut events: BoxStream<'static, RunEvent>,
         run: &mut Run,
         produced: &mut Produced,
     ) -> End {
+        let mut seen: u32 = 0;
         loop {
+            // Let other tasks (the item timeout on a single-threaded runtime) run now and
+            // then, even when the stream is always ready.
+            seen = seen.wrapping_add(1);
+            if seen.is_multiple_of(64) {
+                tokio::task::yield_now().await;
+            }
             let next = {
                 let cancelled = pin!(self.ctx.cancel.cancelled());
                 let event = pin!(events.next());
@@ -296,7 +305,12 @@ impl Drive {
                 None => return End::Cancelled,
             };
             match event {
-                RunEvent::Message { message } => produced.output.push(message),
+                RunEvent::Message { message } => {
+                    // A tool-results message means a tool ran, whether or not the
+                    // runner sent `tool_call` events.
+                    produced.called_tools |= message.role == Role::Tool;
+                    produced.output.push(message);
+                }
                 RunEvent::StepStarted { step_seq, .. } => {
                     produced.step_marks.insert(step_seq, produced.output.len());
                 }
@@ -318,7 +332,9 @@ impl Drive {
                     // delays it to the final write, which reports its own error.
                     let _ = self.runs.put_run(run).await;
                 }
-                RunEvent::ToolCall { .. } => produced.called_tools = true,
+                RunEvent::ToolCall { .. } | RunEvent::ToolResult { .. } => {
+                    produced.called_tools = true;
+                }
                 RunEvent::Suspended { reason, payload } => {
                     return End::Suspended { reason, payload };
                 }

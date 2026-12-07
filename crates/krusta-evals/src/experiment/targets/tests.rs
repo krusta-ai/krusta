@@ -28,14 +28,25 @@ const _: () = {
     assert_send_sync::<ScorerTarget>();
 };
 
+/// What a [`Scripted`] agent does besides its script.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Nothing: the stream ends after the script.
+    Nothing,
+    /// The stream never ends, and never sends another event.
+    Hang,
+    /// Events that never stop, always ready.
+    Flood,
+    /// `start` refuses the run.
+    Refuse,
+}
+
 /// An agent that plays back a script of events, or never ends.
 struct Scripted {
     id: AgentId,
     script: Vec<RunEvent>,
-    hang: bool,
+    after: After,
     mocks: bool,
-    /// Whether `start` refuses the run.
-    refuse: bool,
     /// Whether each start got mocks, and its run id.
     starts: Mutex<Vec<(bool, RunId)>>,
 }
@@ -45,9 +56,8 @@ impl Scripted {
         Self {
             id: AgentId::try_from("support").unwrap(),
             script,
-            hang: false,
+            after: After::Nothing,
             mocks: false,
-            refuse: false,
             starts: Mutex::default(),
         }
     }
@@ -73,14 +83,15 @@ impl AgentRunner for Scripted {
             .lock()
             .unwrap()
             .push((input.tool_mocks.is_some(), input.run_id.clone()));
-        if self.refuse {
+        if self.after == After::Refuse {
             return Err(Error::invalid_input("no such model"));
         }
         let events = stream::iter(self.script.clone());
-        if self.hang {
-            return Ok(events.chain(stream::pending()).boxed());
-        }
-        Ok(events.boxed())
+        Ok(match self.after {
+            After::Hang => events.chain(stream::pending()).boxed(),
+            After::Flood => events.chain(stream::repeat(RunEvent::RunStarted)).boxed(),
+            After::Nothing | After::Refuse => events.boxed(),
+        })
     }
 }
 
@@ -366,7 +377,7 @@ async fn runs_that_end_badly_are_stored_failed_or_cancelled() {
     // `start` refusing the run.
     let runs = Arc::new(MemoryStore::new());
     let mut refusing = Scripted::new(Vec::new());
-    refusing.refuse = true;
+    refusing.after = After::Refuse;
     let agent = Arc::new(refusing);
     let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
     let result = run(target, allow_live(), json!("hi")).await;
@@ -456,7 +467,7 @@ async fn scorers_see_the_input_and_every_message_of_the_run() {
 async fn cancelling_the_experiment_cancels_the_run() {
     let runs = Arc::new(MemoryStore::new());
     let mut scripted = Scripted::new(vec![RunEvent::RunStarted]);
-    scripted.hang = true;
+    scripted.after = After::Hang;
     let agent = Arc::new(scripted);
     let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
     let runner = ExperimentRunner::builder(target)
@@ -489,7 +500,7 @@ async fn cancelling_the_experiment_cancels_the_run() {
 async fn a_run_past_the_item_timeout_is_cancelled() {
     let runs = Arc::new(MemoryStore::new());
     let mut scripted = Scripted::new(vec![RunEvent::RunStarted]);
-    scripted.hang = true;
+    scripted.after = After::Hang;
     let agent = Arc::new(scripted);
     let target = Arc::new(AgentTarget::new(agent.clone(), runs.clone()));
     let config = ExperimentConfig::builder()
@@ -640,4 +651,45 @@ async fn a_scorer_is_calibrated_against_the_scores_people_gave() {
             code: ErrorCode::InvalidInput
         }
     );
+}
+
+/// On this single-threaded runtime, only the target's yielding lets the timeout fire.
+/// In real time: paused time only moves while the runtime is idle, which it never is here.
+#[tokio::test]
+async fn a_stream_that_never_stops_still_times_out() {
+    let runs = Arc::new(MemoryStore::new());
+    let mut scripted = Scripted::new(Vec::new());
+    scripted.after = After::Flood;
+    let target = Arc::new(AgentTarget::new(Arc::new(scripted), runs));
+    let config = ExperimentConfig::builder()
+        .item_timeout(Duration::from_secs(1))
+        .unmocked_tool_policy(krusta_core::dataset::UnmockedToolPolicy::Allow)
+        .build()
+        .unwrap();
+    let result = run(target, config, json!("hi")).await;
+    assert_eq!(result.failure.unwrap().kind, ItemFailureKind::Timeout);
+}
+
+#[tokio::test]
+async fn a_tool_result_alone_also_prevents_a_retry() {
+    let runs = Arc::new(MemoryStore::new());
+    let script = vec![
+        RunEvent::Message {
+            message: tool_message(),
+        },
+        RunEvent::RunFinished {
+            status: RunStatus::Failed,
+            usage: Usage::default(),
+            error: Some(Error::backend("down").to_body()),
+        },
+    ];
+    let agent = Arc::new(Scripted::new(script));
+    let target = Arc::new(AgentTarget::new(agent.clone(), runs));
+    let config = ExperimentConfig::builder()
+        .max_retries(3)
+        .unmocked_tool_policy(krusta_core::dataset::UnmockedToolPolicy::Allow)
+        .build()
+        .unwrap();
+    run(target, config, json!("hi")).await;
+    assert_eq!(agent.starts.lock().unwrap().len(), 1);
 }

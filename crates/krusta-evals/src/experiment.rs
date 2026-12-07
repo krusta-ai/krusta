@@ -18,6 +18,8 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+#[cfg(doc)]
+use krusta_core::Error;
 use krusta_core::cancel::CancellationToken;
 use krusta_core::dataset::{DatasetItem, MockSet};
 use krusta_core::experiment::{Experiment, ExperimentEvent, ExperimentTarget, ItemResult};
@@ -58,8 +60,9 @@ pub trait EvalTarget: Send + Sync {
     }
 
     /// Runs the target on `item`. An error fails the attempt. The runner retries an
-    /// attempt whose error is retryable (`ErrorCode::is_retryable`) up to the
-    /// experiment's `max_retries`, each time with a fresh [`MockSet`]; it never retries a
+    /// attempt whose error is retryable ([`Error::is_retryable`], which honours
+    /// [`Error::never_retry`]) up to the experiment's `max_retries`, each time with a
+    /// fresh [`MockSet`]; it never retries a
     /// mock failure, an attempt that ran past `item_timeout_ms`, a cancellation, or an
     /// attempt that made a live tool call (its side effects would repeat).
     ///

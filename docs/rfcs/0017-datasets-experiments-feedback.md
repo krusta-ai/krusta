@@ -746,7 +746,8 @@ scores; a threshold that turns scores into pass or fail is RFC 0016's `EvalVerdi
 ///   `ScoreResult` as JSON. The experiment's scorers then get a `ScoreInput` whose one
 ///   turn's output is that JSON as an assistant text message and whose `expected` is the
 ///   item's `ground_truth` (the score a person gave), so a distance or exact-match scorer
-///   compares the two.
+///   compares the two. The turn's input is the first turn's input of the item's
+///   `ScoreInput`, whose `system`, `context` and `metadata` are kept.
 /// - `FnTarget<F>`: a closure, for `cargo test`.
 #[async_trait]
 pub trait EvalTarget: Send + Sync {
