@@ -50,8 +50,10 @@ use crate::page::{Page, PageRequest};
 /// - `compare_experiments` checks the ids with
 ///   [`check_compared`](crate::experiment::check_compared) (`invalid_input`), answers
 ///   `not_found` for an experiment missing in the tenant, and builds its answer with
-///   [`ExperimentComparison::compute`] from every stored result of each experiment, read
-///   in the same call (never cached), so a `running` experiment shows its current state.
+///   [`ExperimentComparison::compute`] (off the runtime, in `spawn_blocking`, when it has
+///   one) from the stored result of each item of each experiment, read in the same call
+///   (never cached), so a `running` experiment shows its current state. Outputs need not
+///   be read.
 #[async_trait]
 pub trait ExperimentStore: Send + Sync {
     /// Creates `experiment` in its tenant. `conflict` when the id exists there.

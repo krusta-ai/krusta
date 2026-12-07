@@ -22,7 +22,12 @@ use crate::page::{ExperimentCursor, Page, PageRequest};
 use crate::time::Timestamp;
 use crate::trace::TraceId;
 
-/// An [`ExperimentStore`] in process memory, with leases. Data is lost on exit.
+/// An [`ExperimentStore`] in process memory, with leases. Data is lost on exit. For
+/// `krusta dev`, tests and the Studio; production uses `krusta-sqlite` or `krusta-postgres`.
+///
+/// `compare_experiments` copies the results (without outputs) under the lock and computes
+/// the comparison after releasing it. `krusta-core` has no runtime, so that work runs on
+/// the calling task; the SQL backends move it to `spawn_blocking`.
 ///
 /// ```
 /// use krusta_core::connector::ExperimentStore;
@@ -462,12 +467,18 @@ impl ExperimentStore for MemoryExperimentStore {
                         .experiments
                         .get(&(tenant.clone(), id.clone()))
                         .ok_or_else(|| Error::not_found("experiment", id))?;
-                    let results: Vec<ItemResult> = stored.results.values().cloned().collect();
+                    // Comparisons leave outputs out: never copy them.
+                    let results: Vec<ItemResult> = stored
+                        .results
+                        .values()
+                        .map(ItemResult::without_output)
+                        .collect();
                     Ok((stored.experiment.clone(), results))
                 })
                 .collect::<Result<(Vec<_>, Vec<_>)>>()?
         };
-        // Counting runs over every result: keep it off the lock.
+        // Counting runs over every result: off the lock, on the calling task (see the
+        // type's docs).
         ExperimentComparison::compute(experiments, &results, page)
     }
 }

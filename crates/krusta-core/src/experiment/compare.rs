@@ -53,9 +53,14 @@ impl ExperimentComparison {
     /// result of each experiment in the same order, with the page of items `page` asks
     /// for (by item id, at most [`MAX_COMPARISON_ITEMS`], cursor: the last item id).
     ///
-    /// `invalid_input` for experiments of different datasets or a malformed cursor;
-    /// `internal` when `results` does not have one list per experiment or the list counts
-    /// break [`check_compared`]. Results in the page carry no `output`.
+    /// Each list holds one result per item (the stored one, latest attempt); a second
+    /// result of the same item replaces the first. `invalid_input` for experiments of
+    /// different datasets or a malformed cursor; `internal` when `results` does not have
+    /// one list per experiment or the list counts break [`check_compared`]. Results in the
+    /// page carry no `output`, so callers may pass them without it.
+    ///
+    /// Synchronous CPU work over every result: async backends run it in `spawn_blocking`
+    /// (AGENTS.md rule 13).
     ///
     /// ```
     /// use krusta_core::dataset::DatasetVersion;
@@ -247,12 +252,7 @@ fn item_page(
             item_id: (*item).clone(),
             results: row
                 .iter()
-                .map(|result| {
-                    result.map(|result| ItemResult {
-                        output: None,
-                        ..result.clone()
-                    })
-                })
+                .map(|result| result.map(ItemResult::without_output))
                 .collect(),
         })
         .collect();

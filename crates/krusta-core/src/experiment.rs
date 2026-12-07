@@ -727,6 +727,26 @@ impl ItemResult {
             duration_ms: 0,
         }
     }
+
+    /// A copy without `output`, which is never cloned (comparisons leave it out).
+    pub(crate) fn without_output(&self) -> Self {
+        Self {
+            experiment_id: self.experiment_id.clone(),
+            item_id: self.item_id.clone(),
+            item_version: self.item_version,
+            status: self.status,
+            output: None,
+            failure: self.failure.clone(),
+            scores: self.scores.clone(),
+            attempts: self.attempts,
+            seq: self.seq,
+            run_id: self.run_id.clone(),
+            trace_id: self.trace_id.clone(),
+            tool_mocks: self.tool_mocks.clone(),
+            usage: self.usage,
+            duration_ms: self.duration_ms,
+        }
+    }
 }
 
 /// How an item of an experiment ended.
@@ -918,13 +938,17 @@ pub struct ExperimentComparison {
 pub struct ScorerComparison {
     /// The scorer.
     pub scorer: ScorerName,
-    /// Which way is better; `unknown` counts no item as improved or regressed.
+    /// Which way is better, from the first score of the scorer found, baseline results
+    /// first; `unknown` (or no score at all) counts no item as improved or regressed.
     pub direction: ScoreDirection,
     /// `None` when an experiment did not use the scorer.
     pub aggregates: Vec<Option<ScoreAggregate>>,
     /// Mean minus the baseline's mean; `None` when either mean is `None`.
     pub mean_delta: Vec<Option<f64>>,
-    /// Items better than in the baseline.
+    /// Items better than in the baseline. An item counts only where both the baseline and
+    /// the experiment have a value for the scorer (not `not_scorable`, not missing); the
+    /// baseline's own entry compares it with itself, so it counts each item with a value
+    /// as unchanged.
     pub improved: Vec<u64>,
     /// Items worse than in the baseline.
     pub regressed: Vec<u64>,
