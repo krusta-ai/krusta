@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use krusta_core::ErrorCode;
+use krusta_core::claim::{ClaimOutcome, ClaimTtl};
 use krusta_core::connector::{Checkpoint, RunStore, Thread, ThreadStore};
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{Run, RunStatus};
@@ -101,6 +102,7 @@ async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
             schema::create_tables(&connection).await.unwrap();
             schema::create_queued_runs_table(&connection).await.unwrap();
             schema::add_tenants(&connection).await.unwrap();
+            schema::create_run_claims_tables(&connection).await.unwrap();
         }
         Tables::BeforeTenants => {
             schema::create_tables(&connection).await.unwrap();
@@ -217,6 +219,43 @@ async fn store_conforms() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_keeps_run_claims() {
+    for db in databases().await {
+        let store = db.store.clone();
+        krusta_testkit::store::claims::run_all(|| store.clone(), tokio::time::sleep).await;
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creating_the_claims_tables_again_keeps_the_claims() {
+    for db in databases().await {
+        let tenant = TenantId::local();
+        let run = Run::for_agent(AgentId::try_from("agent").unwrap());
+        db.store.put_run(&run).await.unwrap();
+        let owner = WorkerId::try_from("worker-a").unwrap();
+        let ClaimOutcome::Claimed(claim) = db
+            .store
+            .claim_run(&tenant, &run.id, &owner, ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("a run never claimed is free");
+        };
+        schema::create_run_claims_tables(&db.store.connection)
+            .await
+            .unwrap();
+        let renewed = db
+            .store
+            .renew_claim(&tenant, &claim.fence(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap();
+        assert_eq!(renewed.generation, claim.generation);
+        db.drop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creating_the_tables_again_changes_nothing() {
     for db in databases().await {
         let thread = Thread::new(ResourceId::try_from("r1").unwrap());
@@ -241,8 +280,9 @@ async fn postgres_tables_without_owner_are_adopted() {
     let conn = &db.store.connection;
     // `krusta_threads` as a `krusta-postgres` release before owners created it.
     conn.query(
-        "DROP TABLE krusta_messages, krusta_threads, krusta_runs, krusta_checkpoints, \
-         krusta_queued_runs, krusta_resources, krusta_schema_versions",
+        "DROP TABLE krusta_run_claims, krusta_leases, krusta_messages, krusta_threads, \
+         krusta_runs, krusta_checkpoints, krusta_queued_runs, krusta_resources, \
+         krusta_schema_versions",
     )
     .statement()
     .await
@@ -659,6 +699,7 @@ fn the_package_ships_its_migrations_in_order() {
             "2026_12_06_000000_create_krusta_tables",
             "2026_12_06_000100_create_krusta_queued_runs_table",
             "2026_12_07_000000_add_tenant_to_krusta_tables",
+            "2026_12_07_000100_create_krusta_run_claims_tables",
         ]
     );
 }

@@ -1,13 +1,15 @@
 //! [`LaravelStore`]: a Krusta store on the app's own database connection.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
     ensure_same_tenant, resource_owner_key,
 };
-use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
 use krusta_core::principal::{PrincipalKey, StoredOwner};
@@ -17,6 +19,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use laravel::db::{self, AnyConnection, AnyRow, Driver, Json, Value};
 use serde_json::Map;
 
+mod claims;
 pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
@@ -36,9 +39,9 @@ const MESSAGE_CHUNK: usize = 500;
 ///
 /// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
 /// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs`,
-/// `krusta_checkpoints`, `krusta_queued_runs` and `krusta_resources`. On PostgreSQL all six
-/// match the tables of `krusta-postgres`, so an app can switch between the two stores on
-/// one database.
+/// `krusta_checkpoints`, `krusta_queued_runs`, `krusta_resources`, `krusta_run_claims` and
+/// `krusta_leases`. On PostgreSQL they match the tables of `krusta-postgres`, so an app can
+/// switch between the two stores on one database.
 ///
 /// - Every table is keyed by tenant first (RFC 0011): each method works in one tenant, and
 ///   the same id in two tenants names two records.
@@ -57,6 +60,14 @@ const MESSAGE_CHUNK: usize = 500;
 ///   is of matched rows, not changed ones (sqlx's `CLIENT_FOUND_ROWS`, on by default and
 ///   kept by Laravel Rust), so a transition that writes the same run again still answers
 ///   `true`. A connection built with `found_rows(false)` would answer `false` there.
+/// - Run claims (RFC 0012) are one row per run in `krusta_run_claims`, kept after a release
+///   so generations keep growing. Every claim method that reads before it writes runs in
+///   one transaction (retried like checkpoints) that locks the run row, then the claim row,
+///   so a takeover and a fenced write never interleave; of several workers claiming one
+///   run, exactly one wins. SQLite has no row locks: there the transaction takes the
+///   database's write lock first. Expiry is read from the database clock on PostgreSQL,
+///   MySQL and MariaDB, and from the process clock on SQLite. Named leases are rows of
+///   `krusta_leases`.
 /// - Queued-run records (`put_queued_run`, ...) are one JSON document per run id in
 ///   `krusta_queued_runs`, independent of `krusta_runs` (no foreign key): like checkpoints,
 ///   they are never deleted with a run, only by `delete_queued_run`.
@@ -557,59 +568,19 @@ impl RunStore for LaravelStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let (tenant, run_id) = (tenant.as_str(), checkpoint.run_id.as_str());
-        let seq = i64::try_from(checkpoint.seq).map_err(|err| {
-            Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
-                .with_source(err)
-        })?;
-        let state = Value::json(&checkpoint.state);
-        let created_at = checkpoint.created_at.as_millis();
-        // Inserts only when `seq` is the next one. Two writers racing on the same `seq` both
-        // pass the check, but the primary key lets only one insert: the other fails with a
-        // unique violation, which is the same `conflict`.
+        let seq = claims::checkpoint_seq(checkpoint)?;
         let dialect = self.dialect();
         // In a transaction only to retry it: on MySQL two writers racing on the same `seq`
         // can deadlock on the primary key, and the retry then sees the winner's row.
         let result = self
             .connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
-                match dialect {
-                    Dialect::Postgres | Dialect::Sqlite => db::query!(
-                        tx,
-                        "INSERT INTO krusta_checkpoints \
-                         (tenant_id, run_id, seq, state, created_at) \
-                         SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} \
-                         WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
-                                        FROM krusta_checkpoints \
-                                        WHERE tenant_id = {tenant} AND run_id = {run_id})"
-                    ),
-                    Dialect::MySql => db::query!(
-                        tx,
-                        "INSERT INTO krusta_checkpoints \
-                         (tenant_id, run_id, seq, state, created_at) \
-                         SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} FROM DUAL \
-                         WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
-                                        FROM krusta_checkpoints \
-                                        WHERE tenant_id = {tenant} AND run_id = {run_id})"
-                    ),
-                }
-                .insert()
-                .await
+                claims::insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, seq)
+                    .await
+                    .map(Ok)
             })
             .await;
-        let inserted = match result {
-            Ok(result) => result.rows_affected(),
-            Err(error) if db::is_unique_violation(&error) => 0,
-            Err(error) => return Err(backend(error)),
-        };
-        if inserted == 1 {
-            Ok(())
-        } else {
-            Err(Error::conflict(format!(
-                "checkpoint seq {} for run `{}` is not the next one",
-                checkpoint.seq, checkpoint.run_id
-            )))
-        }
+        claims::checkpoint_written(result, checkpoint)
     }
 
     async fn latest_checkpoint(
@@ -751,5 +722,70 @@ impl RunStore for LaravelStore {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn claim_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<ClaimOutcome> {
+        self.claim(tenant, id, owner, ttl).await
+    }
+
+    async fn renew_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &Fence,
+        ttl: ClaimTtl,
+    ) -> Result<RunClaim> {
+        self.renew(tenant, fence, ttl).await
+    }
+
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
+        self.release(tenant, fence).await
+    }
+
+    async fn put_fenced_checkpoint(
+        &self,
+        tenant: &TenantId,
+        checkpoint: &Checkpoint,
+        fence: &Fence,
+    ) -> Result<()> {
+        self.fenced_checkpoint(tenant, checkpoint, fence).await
+    }
+
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &Fence,
+    ) -> Result<bool> {
+        self.transition_fenced(tenant, id, from, to, fence).await
+    }
+
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
+        self.lapsed_claims(grace, after, limit).await
+    }
+
+    async fn hold_lease(
+        &self,
+        name: &LeaseName,
+        owner: &WorkerId,
+        ttl: ClaimTtl,
+    ) -> Result<Option<NamedLease>> {
+        self.hold(name, owner, ttl).await
+    }
+
+    async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+        self.release_lease_of(name, owner).await
     }
 }
