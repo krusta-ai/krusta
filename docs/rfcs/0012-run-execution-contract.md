@@ -406,11 +406,11 @@ pub trait RunStore: Send + Sync {
   changes nothing (the RFC 0011 rule). So does a `fence` of another run; a `run` of
   `finish_step` that is not the record's run is `invalid_input`, like `to.id` of
   `transition_run`.
-- `begin_step` takes a record that is `started` with `attempt` 1, or fails with
-  `invalid_input`. `retry_step` and `finish_step` answer `not_found` for a missing record;
+- `begin_step` takes a record that is `started` with `attempt` 1, without `finished_at`
+  or `usage`, and of a kind this version knows, or fails with `invalid_input`. `retry_step` and `finish_step` answer `not_found` for a missing record;
   `finish_step` also fails with `conflict` when the stored record has another `attempt`
   (a newer attempt took it over), and with `invalid_input` when `record` is still
-  `started`. It writes only the outcome (`state`, `finished_at`, `usage`) and keeps the
+  `started`, has no `finished_at`, or has a state this version does not know. It writes only the outcome (`state`, `finished_at`, `usage`) and keeps the
   stored `kind`, `attempt` and `started_at`, which `retry_step` sets to the store's clock. The full contract is in the `RunStore` rustdoc.
 - The five methods come together or not at all, and need the run claims of #453.
 - A redispatched run whose previous worker still runs an effect cannot record it twice:

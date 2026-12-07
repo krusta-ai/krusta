@@ -498,7 +498,8 @@ pub trait ThreadStore: Send + Sync {
 ///     not the run's next number (0 for the first, then the highest `seq + 1`, without
 ///     gaps), and with `invalid_input` when the record is not `started`, its `attempt` is
 ///     not 1, it carries a `finished_at` or a `usage` (an outcome's fields), or its `kind`
-///     is one this version does not know (`unknown`, here or in its arguments).
+///     is one this version does not know (`unknown`, here, in its arguments or in its
+///     wait).
 ///   - `retry_step` takes over the `started` record `seq` for another attempt: its
 ///     `attempt` becomes `expected_attempt + 1` and its `started_at` the store's clock (the
 ///     database's where it has one); nothing else changes. `not_found` for a missing record;

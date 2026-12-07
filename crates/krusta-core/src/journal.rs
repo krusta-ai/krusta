@@ -533,7 +533,7 @@ pub fn check_begin_step(tenant: &TenantId, record: &StepRecord, fence: &Fence) -
     }
     if record.finished_at.is_some() || record.usage.is_some() {
         return Err(Error::invalid_input(format!(
-            "begin_step: step {} of run `{}` is started, so it has no finished_at or usage",
+            "begin_step: step {} of run `{}` is started and must not carry finished_at or usage",
             record.seq, record.run_id
         )));
     }
@@ -807,7 +807,18 @@ mod tests {
             deadline: None,
             on_timeout: None,
         };
-        for kind in [StepKind::Unknown, wait(WaitKind::Unknown)] {
+        let unknown_arguments = StepKind::ToolCall {
+            call_id: ToolCallId::generate(),
+            name: ToolName::from_static("refund"),
+            arguments: Payload::Unknown,
+            arguments_hash: ArgumentsHash::of(&json!({})),
+            effect: ToolEffect::Idempotent,
+        };
+        for kind in [
+            StepKind::Unknown,
+            unknown_arguments,
+            wait(WaitKind::Unknown),
+        ] {
             let mut record = started.clone();
             record.kind = kind;
             assert!(invalid(check_begin_step(&tenant, &record, &fence)));
