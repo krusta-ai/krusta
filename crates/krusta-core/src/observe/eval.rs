@@ -663,6 +663,57 @@ mod tests {
     }
 
     #[test]
+    fn numbers_group_by_value_and_tokens_count_model_spans() {
+        let mut spans = Vec::new();
+        for (i, (retries, kind)) in [
+            (json!(1), SpanKind::Model),
+            (json!(1.0), SpanKind::Model),
+            (json!("1"), SpanKind::Tool),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut s = span(i as u64 + 1, None, 10, 20);
+            s.kind = kind;
+            s.attributes.insert("retries".into(), retries);
+            s.attributes
+                .insert(attr::GEN_AI_USAGE_INPUT_TOKENS.into(), json!(5));
+            spans.push(s);
+        }
+        let time = TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(100))).unwrap();
+        let query = AggregateQuery::new(
+            time,
+            vec![
+                Measure::Count,
+                Measure::InputTokens {
+                    agg: NumericAgg::Sum,
+                },
+            ],
+        )
+        .unwrap()
+        .with_group_by(vec![Dimension::Attribute {
+            key: crate::observe::AttributeKey::try_from("retries").unwrap(),
+        }])
+        .unwrap();
+        let rows = aggregate(&spans, &query).rows;
+        let row = |g: GroupValue| {
+            rows.iter()
+                .find(|r| r.group == vec![Some(g.clone())])
+                .map(|r| r.values.clone())
+        };
+        assert_eq!(rows.len(), 2, "1 and 1.0 are one group, \"1\" another");
+        assert_eq!(
+            row(GroupValue::Number(1.into())),
+            Some(vec![Some(2.0), Some(10.0)])
+        );
+        assert_eq!(
+            row(GroupValue::String("1".into())),
+            Some(vec![Some(1.0), None]),
+            "tool spans carry no token measure"
+        );
+    }
+
+    #[test]
     fn write_checks_tenant_and_times() {
         let tenant = TenantId::local();
         let mut s = span(1, None, 0, 1);

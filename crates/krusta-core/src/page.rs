@@ -231,6 +231,14 @@ impl fmt::Display for MessageCursor {
     }
 }
 
+/// The start time in a trace or span cursor: decimal nanoseconds up to `i64::MAX`, the
+/// largest time a store keeps.
+fn cursor_start(start: &str) -> Option<UnixNanos> {
+    UnixNanos::try_from(start.to_owned())
+        .ok()
+        .filter(|t| t.0 <= crate::observe::MAX_NANOS)
+}
+
 /// Keyset cursor of `TraceStore::query_traces` (RFC 0013): the root start time and id of
 /// the last trace of a page.
 ///
@@ -276,7 +284,7 @@ impl TryFrom<&str> for TraceCursor {
         let rest = cursor.strip_prefix("t:").ok_or_else(invalid)?;
         let (start, trace_id) = rest.split_once(':').ok_or_else(invalid)?;
         Ok(Self {
-            start: UnixNanos::try_from(start.to_owned()).map_err(|_| invalid())?,
+            start: cursor_start(start).ok_or_else(invalid)?,
             trace_id: trace_id.parse().map_err(|_| invalid())?,
         })
     }
@@ -340,7 +348,7 @@ impl TryFrom<&str> for SpanCursor {
             return Err(invalid());
         };
         Ok(Self {
-            start: UnixNanos::try_from(start.to_owned()).map_err(|_| invalid())?,
+            start: cursor_start(start).ok_or_else(invalid)?,
             trace_id: trace_id.parse().map_err(|_| invalid())?,
             span_id: span_id.parse().map_err(|_| invalid())?,
         })
@@ -355,6 +363,14 @@ impl fmt::Display for SpanCursor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_times_above_i64_are_refused() {
+        let id = "00000000000000000000000000000001";
+        assert!(TraceCursor::try_from(format!("t:{}:{id}", i64::MAX).as_str()).is_ok());
+        let late = format!("t:{}:{id}", i64::MAX as u64 + 1);
+        assert!(TraceCursor::try_from(late.as_str()).is_err());
+    }
+
     #[test]
     fn trace_cursor_breaks_ties_by_id() {
         use crate::trace::{TraceId, UnixNanos};

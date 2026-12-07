@@ -381,6 +381,11 @@ async fn summary_reads_the_root_first<S: TraceStore>(store: S) {
         summary.thread_id, None,
         "the thread comes from the root only"
     );
+    assert_eq!(
+        summary.run_id.as_ref().map(RunId::as_str),
+        Some("run_child"),
+        "falls back to the earliest span with a run"
+    );
     let runs: Vec<_> = summary.run_ids.iter().map(RunId::as_str).collect();
     assert_eq!(runs, ["run_child", "run_later"], "by start time");
 }
