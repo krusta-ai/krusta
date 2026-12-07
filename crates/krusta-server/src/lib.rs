@@ -200,8 +200,12 @@ impl ServerBuilder {
     }
 
     /// Deletes traces whose root started more than `policy.max_age()` ago (RFC 0013,
-    /// Retention): while [`Server::serve`] runs, at boot and then every 10 minutes, 1000
-    /// traces per store call until a call deletes fewer. Needs a
+    /// Retention): while [`Server::serve`] (or `serve_with_shutdown`, `serve_from_env`)
+    /// runs, at boot and then every 10 minutes, 1000 traces per store call until a call
+    /// deletes fewer. Each call waits at most the
+    /// [`trace_query_timeout`](Self::trace_query_timeout); a failed round is logged and
+    /// retried next round. An app that only embeds [`Server::router`] runs no retention:
+    /// it calls [`TraceStore::prune`] on [`ServerState::trace_store`] itself. Needs a
     /// [`trace_store`](Self::trace_store); without one, [`build`](Self::build) fails with
     /// `invalid_input`. Default: traces are kept.
     pub fn trace_retention(mut self, policy: RetentionPolicy) -> Self {
@@ -502,6 +506,8 @@ impl Server {
     }
 
     /// The complete Axum router, to embed in another app or test with `tower::ServiceExt`.
+    /// Serving it this way runs neither run recovery nor trace retention: see
+    /// [`Server::recover_lapsed_runs`] and [`ServerBuilder::trace_retention`].
     pub fn router(&self) -> Router {
         self.router.clone()
     }
@@ -579,7 +585,8 @@ impl Server {
             self.recovery.clone(),
             stop_rx.clone(),
         )));
-        // Aborted with the server: a round stopped midway resumes at the next boot.
+        // Stops when the shutdown starts, and is aborted with the server: a round stopped
+        // midway resumes at the next boot.
         let _retention_task =
             self.state
                 .trace_store()
@@ -588,6 +595,8 @@ impl Server {
                     AbortOnDrop(tokio::spawn(traces::run_retention(
                         Arc::clone(store),
                         policy,
+                        self.state.trace_timeout(),
+                        stop_rx.clone(),
                     )))
                 });
         let (state, recovering) = (self.state.clone(), self.recovery.enabled);

@@ -1947,59 +1947,125 @@ async fn traces_with_partial_run_lists_are_checked_span_by_span() {
     }
 }
 
-/// A trace store slower than the route's timeout answers `504 timeout`.
+/// A trace store whose reads never answer, except `query_traces` when it lists one trace
+/// with an incomplete run list (so the route reads that trace). Counts `prune` calls.
+#[derive(Default)]
+struct StalledTraces {
+    lists_one: bool,
+    prunes: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl krusta_core::connector::TraceStore for StalledTraces {
+    async fn write_spans(
+        &self,
+        _: &krusta_core::id::TenantId,
+        _: &[krusta_core::trace::SpanRecord],
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn get_trace(
+        &self,
+        _: &krusta_core::id::TenantId,
+        _: &krusta_core::trace::TraceId,
+    ) -> Result<Option<krusta_core::api::TraceDetail>> {
+        std::future::pending().await
+    }
+    async fn query_traces(
+        &self,
+        _: &krusta_core::id::TenantId,
+        _: &krusta_core::observe::TraceFilter,
+        _: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::api::TraceSummary>> {
+        use krusta_core::trace::{SpanStatus, TraceId, UnixNanos};
+        if !self.lists_one {
+            return std::future::pending().await;
+        }
+        let summary = krusta_core::api::TraceSummary {
+            trace_id: TraceId::from_u128(1),
+            name: "run".into(),
+            start_time_unix_nano: UnixNanos(1),
+            end_time_unix_nano: UnixNanos(2),
+            status: SpanStatus::Ok,
+            span_count: 1,
+            agent_id: None,
+            run_id: None,
+            run_ids: Vec::new(),
+            run_ids_complete: false,
+            thread_id: None,
+            error_count: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        Ok(Page {
+            items: vec![summary],
+            next_cursor: None,
+        })
+    }
+    async fn query_spans(
+        &self,
+        _: &krusta_core::id::TenantId,
+        _: &krusta_core::observe::SpanFilter,
+        _: &krusta_core::page::PageRequest,
+    ) -> Result<Page<krusta_core::trace::SpanRecord>> {
+        std::future::pending().await
+    }
+    async fn prune(&self, _: krusta_core::trace::UnixNanos, _: u32) -> Result<u64> {
+        self.prunes.notify_one();
+        Ok(0)
+    }
+}
+
+/// A trace store slower than the route's timeout answers `504 timeout`, for the listing,
+/// for a trace the listing must read to check its runs, and for a trace read.
 #[tokio::test]
 async fn slow_trace_stores_time_out() {
-    use krusta_core::api::{TraceDetail, TraceSummary};
-    use krusta_core::connector::TraceStore;
-    use krusta_core::id::TenantId;
-    use krusta_core::observe::{SpanFilter, TraceFilter};
-    use krusta_core::page::PageRequest;
-    use krusta_core::trace::{SpanRecord, TraceId, UnixNanos};
-
-    struct Slow;
-
-    #[async_trait::async_trait]
-    impl TraceStore for Slow {
-        async fn write_spans(&self, _: &TenantId, _: &[SpanRecord]) -> Result<()> {
-            Ok(())
-        }
-        async fn get_trace(&self, _: &TenantId, _: &TraceId) -> Result<Option<TraceDetail>> {
-            std::future::pending().await
-        }
-        async fn query_traces(
-            &self,
-            _: &TenantId,
-            _: &TraceFilter,
-            _: &PageRequest,
-        ) -> Result<Page<TraceSummary>> {
-            std::future::pending().await
-        }
-        async fn query_spans(
-            &self,
-            _: &TenantId,
-            _: &SpanFilter,
-            _: &PageRequest,
-        ) -> Result<Page<SpanRecord>> {
-            std::future::pending().await
-        }
-        async fn prune(&self, _: UnixNanos, _: u32) -> Result<u64> {
-            Ok(0)
-        }
-    }
-
-    let router = Server::builder()
-        .trace_store(Arc::new(Slow))
-        .trace_query_timeout(Duration::from_millis(20))
-        .build()
-        .unwrap()
-        .router();
     let trace = "a".repeat(32);
-    for uri in ["/v1/traces".to_owned(), format!("/v1/traces/{trace}")] {
+    for (lists_one, uri) in [
+        (false, "/v1/traces".to_owned()),
+        (true, "/v1/traces".to_owned()),
+        (false, format!("/v1/traces/{trace}")),
+    ] {
+        let store = StalledTraces {
+            lists_one,
+            ..StalledTraces::default()
+        };
+        let router = Server::builder()
+            .trace_store(Arc::new(store))
+            .trace_query_timeout(Duration::from_millis(20))
+            .build()
+            .unwrap()
+            .router();
         let res = send(&router, request(Method::GET, &uri, None)).await;
         assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT, "{uri}");
         assert_eq!(json_body(res).await["error"]["code"], "timeout", "{uri}");
     }
+}
+
+/// RFC 0013, Retention: a served server prunes at boot, and stops with the server.
+#[tokio::test]
+async fn serving_prunes_old_traces_at_boot() {
+    use krusta_core::observe::RetentionPolicy;
+
+    let store = Arc::new(StalledTraces::default());
+    let server = Server::builder()
+        .trace_store(store.clone())
+        .trace_retention(RetentionPolicy::new(Duration::from_secs(60)).unwrap())
+        .build()
+        .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve_with_shutdown("127.0.0.1:0", async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), store.prunes.notified())
+        .await
+        .expect("a prune at boot");
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), serving)
+        .await
+        .expect("the server stops")
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
