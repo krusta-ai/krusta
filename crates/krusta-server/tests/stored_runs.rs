@@ -1407,6 +1407,20 @@ async fn a_leftover_running_run_is_cancelled_without_conditional_writes() {
     );
 }
 
+/// A request run whose agent fails to start answers the agent's error, even when storing
+/// the failed run fails too.
+#[tokio::test]
+async fn a_failed_start_answers_the_agents_error_when_storing_fails() {
+    let (_server, runs) = manager_on(Arc::new(OddStore(MemoryStore::new(), Odd::Fails)));
+    let agent = FakeAgent::new("hello", Script::Fails);
+    let err = runs
+        .start(as_runner(&agent), request(), caller())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Model, "{err}");
+    assert_eq!(agent.starts(), 1);
+}
+
 /// Issue #539: run ids are unique per tenant only. Two tenants' live runs with the same id
 /// are two runs: each caller sees its own, and finishing one leaves the other live.
 #[tokio::test]
