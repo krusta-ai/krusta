@@ -11,12 +11,15 @@
 //! - [`prepare`]: narrowing a run before a scorer sees it.
 //! - [`checks`]: zero-model checks that return 0 or 1 with a reason (`includes`,
 //!   `called_tool`, `tool_order`, ...).
+//! - [`judges`]: built-in LLM-judge scorers (relevancy, faithfulness, hallucination,
+//!   toxicity, rubric, tool use) and their deterministic tool siblings.
 //! - [`text`]: deterministic text scorers (content similarity, textual difference,
 //!   keyword coverage, tone consistency).
 
 pub mod checks;
 mod distance;
 pub mod judge;
+pub mod judges;
 pub mod pipeline;
 pub mod prepare;
 pub mod text;

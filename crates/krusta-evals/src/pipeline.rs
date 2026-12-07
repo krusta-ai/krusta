@@ -107,14 +107,16 @@ type ScoreFn<P, A> = Arc<dyn Fn(&ScoreStepInput<P, A>) -> Result<Graded> + Send 
 
 /// A scorer made of steps. `P` and `A` are `()` when the step is absent.
 pub struct PipelineScorer<P = (), A = ()> {
-    info: ScorerInfo,
-    judge: Option<JudgeConfig>,
-    instructions: Option<String>,
-    prepare: Prepare,
-    preprocess: Step<ScoreInput, P>,
-    analyze: Step<AnalyzeInput<P>, A>,
-    generate_score: ScoreFn<P, A>,
-    generate_reason: Option<Step<ReasonInput<P, A>, Reason>>,
+    // Crate-visible so the built-in scorers are assembled directly, without the fallible
+    // builder (RFC 0016, "Pipeline scorers").
+    pub(crate) info: ScorerInfo,
+    pub(crate) judge: Option<JudgeConfig>,
+    pub(crate) instructions: Option<String>,
+    pub(crate) prepare: Prepare,
+    pub(crate) preprocess: Step<ScoreInput, P>,
+    pub(crate) analyze: Step<AnalyzeInput<P>, A>,
+    pub(crate) generate_score: ScoreFn<P, A>,
+    pub(crate) generate_reason: Option<Step<ReasonInput<P, A>, Reason>>,
 }
 
 impl<P, A> fmt::Debug for PipelineScorer<P, A> {
@@ -512,7 +514,10 @@ mod tests {
         );
         let requests = model.requests.lock().unwrap();
         assert!(requests[0].messages[0].text().contains("\"Sunny\""));
-        assert_eq!(requests[0].system.as_deref(), Some("You grade relevancy."));
+        assert_eq!(
+            requests[0].system.as_deref(),
+            Some(format!("You grade relevancy.\n\n{}", crate::judge::DATA_NOTE).as_str())
+        );
     }
 
     #[tokio::test]

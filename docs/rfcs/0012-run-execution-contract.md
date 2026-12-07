@@ -402,12 +402,20 @@ pub trait RunStore: Send + Sync {
 ```
 
 - A record whose `tenant_id` differs from the `tenant` argument fails with `internal` and
-  changes nothing (the RFC 0011 rule).
+  changes nothing (the RFC 0011 rule). So does a `fence` of another run; a `run` of
+  `finish_step` that is not the record's run is `invalid_input`, like `to.id` of
+  `transition_run`.
+- `begin_step` takes a record that is `started` with `attempt` 1, or fails with
+  `invalid_input`. `retry_step` and `finish_step` answer `not_found` for a missing record;
+  `finish_step` also fails with `conflict` when the stored record has another `attempt`
+  (a newer attempt took it over), and with `invalid_input` when `record` is still
+  `started`. It writes only the outcome (`state`, `finished_at`, `usage`) and keeps the
+  stored `kind`, `attempt` and `started_at`, which `retry_step` sets to the store's clock. The full contract is in the `RunStore` rustdoc.
+- The five methods come together or not at all, and need the run claims of #453.
 - A redispatched run whose previous worker still runs an effect cannot record it twice:
   the new worker first takes the lease (which makes the old fence stale), then calls
   `retry_step`, and only one `retry_step` per attempt succeeds.
-- Deleting a run deletes its journal. Retention of finished journals follows the run's
-  retention (#387).
+- Retention (#387) deletes a run's journal with the run.
 - `Run` gains `usage_through_seq: Option<u64>`: the highest `seq` such that every record
   at or below it is finished. `Run.usage` holds exactly the usage of those records; a
   record that finishes out of order is added when the finished prefix reaches it. On
