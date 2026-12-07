@@ -232,11 +232,15 @@ Delete and purge differ on purpose:
   one if the item was present at the latest version. Purge also deletes the item's
   results in every experiment of this dataset (`ExperimentStore::purge_item_results`)
   and their scores (`ScoreStore::delete_item_scores`), since outputs and judge reasons
-  may quote the input. The route, in this order: (1) `DatasetStore::purge_item`, so no
+  may quote the input. The route answers `conflict`, changing nothing, while an
+  experiment of the dataset is `Pending` or `Running`. Otherwise, in this order:
+  (1) `DatasetStore::purge_item`, which returns the source trace ids of the revisions it
+  removed (`ItemSource::Trace`), so no
   experiment created afterwards can read the item (runners write the experiment record
-  before reading items); (2) if an experiment of the dataset is `Pending` or `Running`,
-  answer `conflict` ("call again when they end"), since it may hold the item in memory
-  and write results for it; (3) list the dataset's experiments with `list_experiments`
+  before reading items); (2) check again for a `Pending` or `Running` experiment
+  (one created between the first check and step 1) and, if there is one, answer
+  `conflict` with the source trace ids in the error message ("call again when it
+  ends"), since it may hold the item in memory and write results for it; (3) list the dataset's experiments with `list_experiments`
   (paged, independent of the results) and delete the item's scores in chunks of 1000
   experiments; (4) last, `purge_item_results`, so the call that deletes the results is
   the one that returns their trace ids. Each step is idempotent and none takes its
@@ -1224,8 +1228,12 @@ Rules:
    is not registered is still shown, by name.
 6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a trace filter
    of RFC 0013 and a required `limit`, 1 to 10 000) enqueues the same jobs for the
-   matching traces, newest first, and returns the count enqueued. Scores already present
-   for the same scorer and trace are replaced (deterministic ids). Traces without stored
+   matching traces, newest first, and returns the count enqueued. Each job is built from
+   the trace's run (`TraceSummary.run_ids` of RFC 0013, one job per run of the agent the
+   scorer is attached to), with `trace_id` and `root_span_id` read from that stored
+   `Run`, never from the trace's own root span; runs without `root_span_id` are skipped
+   and counted. So the score ids match the online path, and scores already present for
+   the same scorer and run are replaced. Traces without stored
    content are skipped and counted. It needs a configured `Queue`; without one,
    `unsupported`.
 7. Scorers on workflow steps come with workflows (Phase 4), on the same worker.
@@ -1250,8 +1258,10 @@ lists take a `PageRequest` and return a `Page`.
 #[async_trait]
 /// Every method but `create_dataset`, `get_*`, `list_datasets` and `delete_dataset`
 /// names a dataset: for one missing in the tenant (the same id in another tenant
-/// included) they answer `not_found`, except `purge_item`, which answers `Ok(())` for a
-/// missing dataset or item (idempotent).
+/// included) they answer `not_found`, except `purge_item`, which answers `Ok` with no trace ids for a
+/// missing dataset or item (idempotent). A `version` above the dataset's
+/// `latest_version` (or any version of a dataset with no version yet) is
+/// `invalid_input` in `get_item` and `list_items`.
 pub trait DatasetStore: Send + Sync {
     /// Creates a dataset from `new` in `tenant` and returns it (id, timestamps,
     /// `latest_version: None`, `item_count: 0` set by the store). `conflict` when the
@@ -1294,8 +1304,10 @@ pub trait DatasetStore: Send + Sync {
         -> Result<Page<VersionInfo>>;
     /// Removes every revision of the item. Idempotent. Does not create a version, and the
     /// versions it was written in stay listed, with `changed` unchanged.
+    /// Returns the trace ids of `ItemSource::Trace` in the removed revisions (empty when
+    /// there was nothing to remove).
     async fn purge_item(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId)
-        -> Result<()>;
+        -> Result<Vec<TraceId>>;
 }
 
 /// What `create_dataset` takes: the fields a caller chooses.
@@ -1397,7 +1409,9 @@ pub trait ExperimentStore: Send + Sync {
     /// Inserts or replaces the result of `(experiment, item)`. Fails with `not_found`
     /// when the experiment does not exist in the tenant, and with `conflict` when it is
     /// terminal, so a late writer cannot recreate results of a deleted or finished one.
-    async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<()>;
+    /// Returns the `seq` it assigned (the `seq` field of `result` is ignored); the
+    /// suite checks that the returned values strictly increase per experiment.
+    async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<u64>;
     /// Results by item id, with the `scores` stored on them.
     async fn list_item_results(&self, tenant: &TenantId, experiment: &ExperimentId,
         page: &PageRequest) -> Result<Page<ItemResult>>;
@@ -1579,15 +1593,15 @@ answers `conflict` while it holds a live lease (cancel it first), and deletes it
 otherwise. The runner (`ExperimentRunner::run` in CI too) claims and renews the lease the
 same way, so an experiment whose process died is always found by recovery.
 
-`GET /experiments/{id}/events` streams every event from the owning server. On another
-replica it polls the store every 2 seconds with `item_results_since`, sends
-`ItemCompleted` for each result in `seq` order (a retried item appears again with its new
-result), and `ExperimentFinished` once the experiment is terminal; the polling path sends
-no `ItemStarted` and no `Dropped`. Clients must accept both shapes. On both paths
-`ItemCompleted` is sent after its result is stored and carries the SSE `id:` of its
-`seq`; other events carry no id. A request with `Last-Event-ID` first replays
-`item_results_since(that seq)` on either path, so a client that reconnects to any
-replica misses no result. `cargo test` experiments (#68) use the runner directly, with no server.
+`GET /experiments/{id}/events` reads results from the store on every replica, the owning
+one included, so it cannot reorder or drop them: it sends `ItemCompleted` for each
+result of `item_results_since(last seq)` in `seq` order, with the SSE `id:` set to that
+`seq`, and `ExperimentFinished` once the experiment is terminal. The owning server wakes
+the stream when it stores a result; other replicas poll every 2 seconds. A request with
+`Last-Event-ID` starts after that `seq`, so a client that reconnects to any replica
+misses no result; a retried item appears again with its new result. `ItemStarted` and
+`Dropped` exist only for in-process `ExperimentObserver`s, which may drop events as
+described there. `cargo test` experiments (#68) use the runner directly, with no server.
 
 #### Who may do what
 
@@ -1643,7 +1657,7 @@ for traces and RFC 0013 for anything that looks across traces:
 | 0006 (Accepted) | None: trace and run reads keep its ownership rules; the new tenant-wide routes follow RFC 0013's `ProjectRole::Owner` rule | — |
 | 0015 | `ObserveEvent::Score(ScoreRecord)` | With the scores PR |
 | 0014 | Input and output attributes on agent and tool spans, needed by "add to dataset" and mocks from a trace | Before those two PRs |
-| 0012 (Proposed) | `RunInput::tool_mocks`, `AgentRunner::supports_tool_mocks`, `ErrorCode::MockFailed`; the tool pipeline serves mocks after validation and before the policy chain; `RunInput::experiment` and `Run.experiment`; recovery never restarts an experiment run, and such a run fails instead of waiting | In the tool mocks and experiment PRs |
+| 0012 (Proposed) | `RunInput::tool_mocks`, `AgentRunner::supports_tool_mocks`, `ErrorCode::MockFailed`; the tool pipeline serves mocks after validation and before the policy chain; `RunInput::experiment`, and the additive `Run.experiment`, `Run.trace_id` and `Run.root_span_id`; recovery never restarts an experiment run, and such a run fails instead of waiting | In the tool mocks and experiment PRs |
 | 0011 (Proposed) | Three more stores bound by `Scoped`; `Target` variants for datasets, experiments, scores and queues; `PrincipalKey` becomes a wire type | In the stores and routes PRs |
 
 Order, one concern per PR:
@@ -1654,7 +1668,8 @@ Order, one concern per PR:
 3. `DatasetStore` with its suite and the memory backend, then SQLite, then Postgres.
 4. Dataset routes, client, snapshot import and export.
 5. Once RFC 0016's types are on `main`: `ScoreRecord`, `ScoreStore` (suite, memory,
-   SQLite, Postgres), feedback and score routes, `Run.trace_id`.
+   SQLite, Postgres), feedback and score routes, with `Run.trace_id` and
+   `Run.root_span_id` in the same PR (score ids depend on both).
 6. `MockSet` and the tool loop change (#445), then experiment types, `ExperimentStore`,
    the runner, routes, comparison (#67).
 7. Online scoring (#65), then backfill once RFC 0013's trace store exists.
