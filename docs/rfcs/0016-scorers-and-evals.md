@@ -306,9 +306,9 @@ impl ScorerInfo {
 /// - `not_scorable` only when the input lacks what the scorer needs; never for a failure.
 /// - Errors: the graded run is data, not caller input, so nothing in it ever causes
 ///   `invalid_input` (that code is only for a scorer built with bad settings, and the
-///   builders already reject those). A judge model that fails is `model` or `timeout`; a
-///   judge answer that does not parse or is out of range after the retries is `model`
-///   (rule 31).
+///   builders already reject those). A judge model that fails keeps the provider's code
+///   (`model`, `timeout`, `rate_limited`, `unauthorized`, ...); a judge answer that does
+///   not parse or is rejected after the retries is `model` (rule 31).
 /// - Deterministic scorers (`kind == Code`) return the same result for the same input.
 /// - The future is `Send` and cancel-safe: dropping it leaves nothing behind.
 #[async_trait]
@@ -330,7 +330,7 @@ built-in scorers.
 /// Bounds a scorer's average must stay in, on the raw value (not oriented): a minimum for
 /// higher-is-better scorers, a maximum for lower-is-better ones, both for a range. Fields
 /// are private: at least one bound and `min <= max`, checked by the constructors and on
-/// deserialization. A wire type: `{"min": 0.8}`, `{"max": 0.1}`, `{"min": 0.4, "max": 0.6}`.
+/// deserialization. Its JSON Schema is written by hand (`anyOf` requiring `min` or `max`). A wire type: `{"min": 0.8}`, `{"max": 0.1}`, `{"min": 0.4, "max": 0.6}`.
 #[non_exhaustive]
 pub struct ScoreThreshold { min: Option<ScoreValue>, max: Option<ScoreValue> }
 
@@ -348,11 +348,13 @@ impl ScoreThreshold {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EvalVerdict {
-    /// The pass rate was met and every threshold held, and every score was perfect.
+    /// The pass rate was met, every threshold held, and every gate and threshold scorer
+    /// was perfect (every gate passed every case; every threshold average is 1 for
+    /// higher-is-better, 0 for lower-is-better). Report-only scorers do not count.
     Passed,
-    /// The pass rate was met and every threshold held, but some threshold scorer's
-    /// average was not perfect (below 1 for higher-is-better, above 0 for
-    /// lower-is-better). Report-only scorers do not count. Informative only.
+    /// The pass rate was met and every threshold held, but some gate failed a case or
+    /// some threshold average was not perfect. Report-only scorers do not count.
+    /// Informative only.
     Scored,
     /// The pass rate was missed, a threshold failed, a gate had no scored result, or (in
     /// a report-only eval) a case failed.
@@ -364,7 +366,10 @@ pub enum EvalVerdict {
 
 The rules, in one place:
 
-- A **gate** is a scorer whose every scored result must be perfect (oriented value 1).
+- A **gate** is checked per case: it passes a case when its result there is perfect
+  (oriented value 1) or `not_scorable`. Its summary's `passed` says whether it passed every
+  case it scored; with a lowered `pass_rate` a gate may fail some cases and the eval still
+  pass, which is what the pass rate is for.
 - A **case passes** when its target and scorers did not fail and each gate (case-level and
   per-turn) is perfect or `not_scorable` on it. Thresholds do not decide whether one case
   passes: they apply to averages.
@@ -430,13 +435,20 @@ impl<I, O> Step<I, O> {
 /// A judge prompt and the check of its answer. `Debug` is written by hand.
 pub struct JudgePrompt<I, O> {
     prompt: Arc<dyn Fn(&I) -> String + Send + Sync>,
+    /// `schema_for!(O)`, captured by `new` (sent as `output_schema`).
+    schema: Value,
+    /// `serde_json::from_value::<O>`, captured by `new`, so the pipeline needs no serde
+    /// bound on `O` (function steps may output any type).
+    parse: fn(Value) -> serde_json::Result<O>,
     validate: Option<Arc<dyn Fn(&I, &O) -> std::result::Result<(), String> + Send + Sync>>,
 }
 impl<I, O: DeserializeOwned + JsonSchema> JudgePrompt<I, O> {
     pub fn new(prompt: impl Fn(&I) -> String + Send + Sync + 'static) -> Self;
     /// Rejects an answer that parsed but is not acceptable (a rubric value outside its
     /// scale, probabilities that do not sum to about 1). A rejected answer is retried like
-    /// one that did not parse; the message is the error's source after the last attempt.
+    /// one that did not parse; after the last attempt the step fails with
+    /// `Error::new(ErrorCode::Model, ..)` whose message includes the rejection text (a
+    /// parse failure keeps the `serde_json::Error` as its source instead).
     #[must_use]
     pub fn validate(self, check: impl Fn(&I, &O) -> std::result::Result<(), String> + Send + Sync + 'static) -> Self;
 }
@@ -451,9 +463,10 @@ message with the prompt, and `output_schema = schema_for!(O)`. `O` must be a JSO
 type, because structured output needs an object at the root; the builder checks the schema
 and returns `invalid_input` otherwise. An answer that does not parse as `O`, or that the
 prompt's `validate` rejects, is retried with the same request until `max_attempts`; then the step fails
-with `model`, keeping the last error as its source. A model error that is `rate_limited` or
-`timeout` is also retried, after a backoff of 1 s that doubles per attempt; other errors
-fail at once. Each attempt runs under the config's timeout; an attempt that runs out is
+with `model` (a parse failure keeps the `serde_json::Error` as its source). A model error
+that is `rate_limited` or `timeout` is also retried, after a backoff of 1 s that doubles
+per attempt; other errors fail at once. Provider errors keep their code: a `rate_limited`
+that outlasts the retries stays `rate_limited`, an `unauthorized` stays `unauthorized`. Each attempt runs under the config's timeout; an attempt that runs out is
 retried like a provider `timeout`, and the last one fails the step with `timeout`.
 
 ### Pipeline scorers (`krusta_evals::pipeline`)
@@ -497,6 +510,8 @@ impl<P, A> PipelineBuilder<P, A> {
     pub fn judge(self, config: JudgeConfig) -> Self;
     /// Filters the run before any step sees it (see "Preparing the run").
     pub fn prepare(self, prepare: Prepare) -> Self;
+    /// Renames the scorer (two instances in one eval), as `.named` on the built-ins.
+    pub fn named(self, name: ScorerName) -> Self;
     /// The scorer's own judge instructions, sent after the config's in `system`.
     pub fn instructions(self, text: impl Into<String>) -> Self;
 }
@@ -515,6 +530,7 @@ impl<P, A> PipelineBuilder<P, A> {
 }
 impl<P, A> PipelineReady<P, A> {
     /// Optional: explains the score. A judge reason step answers `{"reason": "..."}`.
+    /// Not run when `generate_score` returned `Graded::NotScorable`.
     pub fn generate_reason(self, step: Step<ReasonInput<P, A>, Reason>) -> Self;
     /// `invalid_input` for a judge step without a judge, or `info.kind` that is not
     /// `judge` while a step is a judge (and the reverse).
@@ -528,8 +544,8 @@ order (a step whose output type is itself `()` is the only way around it, and ha
 
 Error codes: the graded run never causes `invalid_input` (trait contract), so an
 `invalid_input` returned by any function step or by `Prepare::custom` is mapped by the
-scorer's kind: `model` for a judge scorer (the bad value came from the judge), `internal`
-for a code scorer (our bug). The source is kept. Scorers that check judge numbers do it in
+step: `model` from `generate_score` or `generate_reason` of a judge scorer (the bad value
+came from a judge), `internal` everywhere else (our bug). The source is kept. Scorers that check judge numbers do it in
 `JudgePrompt::validate`, so a bad number is retried before it reaches `generate_score`.
 
 Each built-in judge scorer is a `PipelineScorer` with its prompts. Their prompts are
@@ -540,20 +556,23 @@ return the scorer itself (see the next section for the few that validate an argu
 ### Preparing the run (`krusta_evals::prepare`)
 
 ```rust
-/// Narrows what a scorer sees, before its first step. `Debug` is written by hand.
-#[non_exhaustive]
+/// Narrows what a scorer sees, before its first step. Private fields, chained setters
+/// (RFC 0002 rule 13); nothing in it can be invalid, so there is no `build()`. `Debug` is
+/// written by hand.
 #[derive(Clone, Default)]
-pub struct Prepare {
-    /// Keep only these content part types; empty keeps all.
-    pub keep_parts: Vec<PartType>,
-    /// Keep only calls to (and results of) these tools; empty keeps all.
-    pub keep_tools: Vec<ToolName>,
+pub struct Prepare { /* keep_parts, keep_tools, last_turns, drop_metadata, custom */ }
+impl Prepare {
+    pub fn new() -> Self;
+    /// Keep only these content part types (default: all).
+    #[must_use] pub fn keep_parts(self, parts: impl IntoIterator<Item = PartType>) -> Self;
+    /// Keep only calls to (and results of) these tools (default: all).
+    #[must_use] pub fn keep_tools(self, tools: impl IntoIterator<Item = ToolName>) -> Self;
     /// Keep only the last `n` turns.
-    pub last_turns: Option<NonZeroUsize>,
+    #[must_use] pub fn last_turns(self, n: NonZeroUsize) -> Self;
     /// Drop message metadata, `spans` and `metadata`.
-    pub drop_metadata: bool,
+    #[must_use] pub fn drop_metadata(self) -> Self;
     /// Runs last, for anything else.
-    pub custom: Option<Arc<dyn Fn(ScoreInput) -> Result<ScoreInput> + Send + Sync>>,
+    #[must_use] pub fn custom(self, f: impl Fn(ScoreInput) -> Result<ScoreInput> + Send + Sync + 'static) -> Self;
 }
 
 /// Content part types, by their wire `type` name.
@@ -568,7 +587,7 @@ built-in scorer documents its direction, what makes it `not_scorable` and its `d
 keys, and has unit tests per check and per text scorer (#444). Names are stable (they
 group stored scores). Constructors return the scorer, except those that validate an
 argument and return `Result` (`invalid_input`): `matches` (the pattern compiles),
-`tool_order` (at least one name), `classifier` (at least two distinct labels). Every
+`tool_order` and `tool_call_accuracy` (at least one name), `classifier` (at least two distinct labels). Every
 constructor has
 `.named(ScorerName)` for a second instance of the same scorer in one eval; an eval with
 two scorers of the same name is `invalid_input` (see "Evals").
@@ -583,7 +602,7 @@ says what was found:
 | `equals(text)` | `equals` | the answer, trimmed, equals `text` |
 | `equals_expected()` | `equals_expected` | the answer equals `expected` (string), or parses as JSON equal to it; not scorable without `expected` |
 | `matches(pattern)` | `matches` | the answer matches the regular expression (see "Crate and features") |
-| `similarity(text, min)` | `similarity` | normalized edit similarity of the answer and `text` is at least `min` |
+| `similarity(text, min: ScoreValue)` | `similarity` | normalized edit similarity of the answer and `text` is at least `min` |
 | `called_tool(name)` | `called_tool` | some turn called `name` |
 | `did_not_call(name)` | `did_not_call` | no turn called `name` |
 | `tool_order(names)` | `tool_order` | `names` appear in this order (other calls may be between) |
@@ -618,14 +637,14 @@ comparison runs in `spawn_blocking` (rule 13).
 | `toxicity` | lower | — | judge per statement; share toxic |
 | `rubric(criteria, scale)` | higher | — | judge answers on the anchored `ScoreScale`; normalized, raw value in `details.raw` |
 | `tool_call_accuracy_judge(criteria)` | higher | tool calls | judge decides for each call whether it was appropriate for the input; share appropriate |
-| `trajectory_accuracy_judge(criteria)` | higher | tool calls | judge grades the path against `criteria` on a 0..1 verdict per step |
+| `trajectory_accuracy_judge(criteria)` | higher | tool calls | judge labels each step `good`, `unneeded` or `wrong` against `criteria`; share `good` |
 
 Their deterministic siblings (kind `code`, no judge, separate names so stored scores never
 mix):
 
 | Scorer | Direction | Not scorable when | How |
 |---|---|---|---|
-| `tool_call_accuracy(expected_tools)` | higher | never | share of `expected_tools` that were called; with `.strict()`, unexpected calls fail it |
+| `tool_call_accuracy(expected_tools)` | higher | never | share of `expected_tools` that were called; with `.strict()`, unexpected calls fail it. The list must not be empty (`invalid_input` from the constructor; use `used_no_tools` instead) |
 | `trajectory_accuracy(expected)` | higher | never | order-aware match of `trajectory()` against `expected`: exact, or the longest common subsequence over the longer length with `.relaxed()` |
 
 **LLM judges, second batch (#442)**:
@@ -855,8 +874,9 @@ hand; the rest derive it. Compile-time assertions: `Eval`, `PipelineScorer<P, A>
 
 ### Crate and features
 
-- `krusta-core`: `score` module (wire types and `Scorer`); `ScorerName` is defined in
-  `id.rs` with `define_name!`, next to `LeaseName`, and re-exported from `score`. No new
+- `krusta-core`: `score` module (wire types and `Scorer`); `ScorerName` is written by hand
+  in `id.rs` like `ToolName` (a `Cow<'static, str>` with `const fn from_static`, sharing
+  `is_valid_tool_name`), and re-exported from `score`. No new
   dependency.
 - `krusta-evals`: new crate, depends on `krusta-core`, `async-trait`, `futures-util`,
   `schemars`, `serde`, `serde_json`, `tokio` (`time`). `matches` needs a regular
