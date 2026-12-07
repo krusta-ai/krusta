@@ -13,7 +13,7 @@ use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
 use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
-use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+use krusta_core::claim::{ClaimOutcome, ClaimTtl, RunClaim};
 use krusta_core::connector::{AuditSink, QueuedRun, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, WorkerId};
@@ -426,6 +426,11 @@ impl RunManager {
         Scoped::new(self.store.as_ref(), tenant.clone())
     }
 
+    /// This server's identity when it claims runs.
+    pub(crate) fn worker(&self) -> &WorkerId {
+        &self.worker
+    }
+
     fn runs(&self) -> MutexGuard<'_, HashMap<LiveKey, Arc<Entry>>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -743,36 +748,44 @@ impl RunManager {
                 Some(_) => Ok(None),
             };
         };
-        let for_agent = match &run.target {
-            RunTarget::Agent { agent_id } => agent_id == agent.id(),
-            _ => false,
-        };
-        if !for_agent {
-            return Err(Error::invalid_input(format!(
-                "run `{run_id}` is not a run of agent `{}`",
-                agent.id()
-            )));
-        }
-        // The record was validated by `store_pending`: if it no longer is, the stored data
-        // is at fault, not the caller.
-        let messages = into_messages(queued.request.messages).map_err(|err| {
-            Error::new(ErrorCode::Backend, "the stored queued run is invalid").with_source(err)
-        })?;
+        let messages = stored_messages(&agent, &run, queued.request.messages)?;
         self.check_capacity()?;
 
         let Some(claim) = self.claim_stored(&tenant, &run_id).await? else {
             return Ok(None);
         };
+        let request = StoredRequest {
+            messages,
+            context: queued.context,
+        };
+        self.launch_stored(agent, tenant, run, request, claim).await
+    }
 
+    /// Moves a stored `pending` or `running` run to `running` (under `claim`'s fence when it
+    /// has one), starts `agent` on it and drives it like [`RunManager::start_stored`].
+    /// `Ok(None)` when the stored run changed meanwhile. The claim is released when the run
+    /// does not start. Every write is bound to `tenant`, the tenant the run was read in.
+    async fn launch_stored(
+        self: Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        tenant: TenantId,
+        run: Run,
+        request: StoredRequest,
+        claim: Option<HeldClaim>,
+    ) -> Result<Option<StoredRunGuard>> {
+        let StoredRequest { messages, context } = request;
+        let from = run.status();
         let mut running = run;
-        if let Err(err) = running.transition(RunStatus::Running) {
+        if from != RunStatus::Running
+            && let Err(err) = running.transition(RunStatus::Running)
+        {
             if let Some(held) = &claim {
                 held.release(self.store.as_ref()).await;
             }
             return Err(err);
         }
         let moved = self
-            .transition_stored(&tenant, &running, RunStatus::Pending, claim.as_ref())
+            .transition_stored(&tenant, &running, from, claim.as_ref())
             .await;
         if !matches!(moved, Ok(true)) {
             // Not moved: the run is unchanged, so the claim is released. An error may hide
@@ -783,10 +796,11 @@ impl RunManager {
             return moved.map(|_| None);
         }
 
+        let run_id = running.id.clone();
         let input = RunInput::new(run_id.clone(), messages)
             .with_thread(running.thread_id.clone())
             .with_resource(running.resource_id.clone())
-            .with_context(queued.context);
+            .with_context(context);
         let stream = match start_agent(agent.as_ref(), input).await {
             Ok(stream) => stream,
             Err(err) => {
@@ -841,6 +855,120 @@ impl RunManager {
             held.finish(self.store.as_ref(), stored).await;
         }
         err
+    }
+
+    /// Restarts the run of `lapsed`, a claim that lapsed while its run was active (RFC 0012,
+    /// recovery), with `agent`: takes the claim with a TTL doubled per takeover, so a run
+    /// that keeps losing its workers gets more time, and starts the run again from its
+    /// queued-run record, from the start. The growth counts from the listed claim's
+    /// takeovers. `Ok(None)` when another worker took it first or
+    /// it is no longer active. A run whose record is gone or corrupt can never restart: it
+    /// is stored as failed. `rate_limited` at capacity, before the claim is touched, so the
+    /// run stays listed for a later round.
+    pub(crate) async fn restart_lapsed(
+        self: Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        lapsed: RunClaim,
+    ) -> Result<Option<StoredRunGuard>> {
+        let (tenant, run_id) = (&lapsed.tenant_id, &lapsed.run_id);
+        self.check_capacity()?;
+        let ttl = claims::grown_ttl(self.config.claim_ttl, lapsed.takeovers.saturating_add(1));
+        let taken_at = tokio::time::Instant::now();
+        let ClaimOutcome::Claimed(claim) = self
+            .store
+            .claim_run(tenant, run_id, &self.worker, ttl)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let held = HeldClaim::keep(Arc::clone(&self.store), &claim, ttl, taken_at);
+        // Read under the claim: the run's last worker can no longer change it.
+        let read = async {
+            let run = self.store.get_run(tenant, run_id).await?;
+            let queued = self.store.get_queued_run(tenant, run_id).await?;
+            Ok::<_, Error>((run, queued))
+        }
+        .await;
+        let (run, queued) = match read {
+            // A claim that was released since it was listed is a fresh one (no takeover):
+            // its worker stored the run's last state, so there is nothing to restart.
+            Ok((Some(run), queued)) if claim.takeovers > 0 && is_restartable(&run) => (run, queued),
+            Ok(_) => {
+                held.release(self.store.as_ref()).await;
+                return Ok(None);
+            }
+            Err(err) => {
+                held.abandon();
+                return Err(err);
+            }
+        };
+        let messages = queued
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Backend,
+                    "the queued run of an active run is gone",
+                )
+            })
+            .and_then(|queued| {
+                let messages = stored_messages(&agent, &run, queued.request.messages)?;
+                Ok(StoredRequest {
+                    messages,
+                    context: queued.context,
+                })
+            });
+        let request = match messages {
+            Ok(request) => request,
+            Err(err) => return self.fail_unrestartable(tenant, run, err, &held).await,
+        };
+        let guard = self
+            .launch_stored(agent, tenant.clone(), run, request, Some(held))
+            .await?;
+        if guard.is_some() {
+            tracing::warn!(
+                run_id = %run_id,
+                takeovers = claim.takeovers,
+                ttl_ms = ttl.as_millis(),
+                "restarted a run whose worker let its claim lapse"
+            );
+        }
+        Ok(guard)
+    }
+
+    /// Stores `run`, which recovery cannot restart, as failed with `err` under `held`'s
+    /// fence, deletes its queued-run record, gives up the claim, and returns `err`.
+    /// `Ok(None)` when the run changed meanwhile (a cancel), which explains the missing
+    /// record. When the failed run cannot be stored, the claim is left to lapse.
+    async fn fail_unrestartable(
+        &self,
+        tenant: &TenantId,
+        run: Run,
+        err: Error,
+        held: &HeldClaim,
+    ) -> Result<Option<StoredRunGuard>> {
+        let from = run.status();
+        let mut failed = run;
+        if failed
+            .fail(&Error::from(crate::error::public_body(&err)))
+            .is_err()
+        {
+            held.abandon();
+            return Err(err);
+        }
+        let moved = self
+            .transition_stored(tenant, &failed, from, Some(held))
+            .await;
+        match &moved {
+            Ok(true) => self.delete_queued_run(tenant, &failed.id).await,
+            Ok(false) => {}
+            Err(store_err) => {
+                log_store_error(&failed.id, store_err, "could not store the failed run");
+            }
+        }
+        held.finish(self.store.as_ref(), moved.is_ok()).await;
+        match moved {
+            Ok(false) => Ok(None),
+            Ok(true) | Err(_) => Err(err),
+        }
     }
 
     /// Claims a stored run before it starts, so of two workers given the same job only one
@@ -1845,6 +1973,41 @@ enum Outcome {
     Cancelled,
     Failed(ErrorBody, Option<Usage>),
     Suspended { reason: String, payload: Value },
+}
+
+/// Whether recovery restarts a run in this state: one that was queued or running.
+fn is_restartable(run: &Run) -> bool {
+    matches!(run.status(), RunStatus::Pending | RunStatus::Running)
+}
+
+/// The request of a stored run, read from its queued-run record.
+struct StoredRequest {
+    messages: Vec<Message>,
+    context: RequestContext,
+}
+
+/// The messages of a stored run's request, after checking that the run is a run of
+/// `agent`: `invalid_input` otherwise. The record was validated by `store_pending`, so one
+/// that no longer is is corrupt stored data (`backend`).
+fn stored_messages(
+    agent: &Arc<dyn AgentRunner>,
+    run: &Run,
+    messages: Vec<InputMessage>,
+) -> Result<Vec<Message>> {
+    let for_agent = match &run.target {
+        RunTarget::Agent { agent_id } => agent_id == agent.id(),
+        _ => false,
+    };
+    if !for_agent {
+        return Err(Error::invalid_input(format!(
+            "run `{}` is not a run of agent `{}`",
+            run.id,
+            agent.id()
+        )));
+    }
+    into_messages(messages).map_err(|err| {
+        Error::new(ErrorCode::Backend, "the stored queued run is invalid").with_source(err)
+    })
 }
 
 /// Completes when the run's claim is lost; never for a run without a claim.
