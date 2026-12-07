@@ -23,6 +23,12 @@ fn run_items_is_send(runner: &ExperimentRunner) -> impl Send + '_ {
     runner.run_items(Vec::new(), CancellationToken::new())
 }
 
+/// So is the future of `run`.
+#[expect(dead_code, reason = "compile-time check only")]
+fn run_is_send(runner: &ExperimentRunner) -> impl Send + '_ {
+    runner.run(CancellationToken::new())
+}
+
 fn dataset() -> DatasetId {
     DatasetId::try_from("ds_1").unwrap()
 }
@@ -920,3 +926,5 @@ async fn invalid_runs_are_refused() {
         assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");
     }
 }
+
+mod store;

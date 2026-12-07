@@ -845,9 +845,20 @@ Execution rules:
    cancels but does not abort, and that task calls `after_all` last (rule 33). An
    `after_all` error turns a `Completed` experiment into `Failed`; it never replaces an
    earlier error.
-5. With a store, the experiment is written `Running` before the first item and in its
-   final status after `after_all`; each item result is written when the item finishes, so
-   a crashed experiment shows what ran.
+5. With a store, the experiment is created `Pending` and leased, written `Running`
+   before the first item and in its final status after `after_all`; each item result
+   (and its `scored` results, in `ScoreStore`) is written when the item finishes, so a
+   crashed experiment shows what ran. The summary is written at most once a second while
+   items run, and once at the end. The runner renews the lease every third of its TTL
+   and reads the experiment then: a `cancel_requested` flag, a lost lease or an
+   experiment ended or deleted by someone else cancels the run. The runner still tries
+   its final transition: transitions are conditional, so when recovery failed the
+   experiment first, it stays failed and the report holds it. Items not started when a stored run
+   is cancelled get no result, and its summary's `total` counts the items that got one. A store error while items run cancels the rest
+   and fails the experiment; one while creating or ending it is returned, and recovery
+   fails an experiment left behind. A store error that hides whether the experiment
+   turned `Running` fails it from whichever non-terminal status it has. When the final transition finds the experiment
+   already moved (cancel, recovery), the report holds the stored experiment.
 
 #### Lifecycle events
 
@@ -1714,7 +1725,7 @@ overwrite each other: `transition_experiment(tenant, id, from, to)` changes the 
 only when its status is `from`, and says whether it did, like `transition_run`. The
 runner's progress writes (`update_experiment_summary`) apply only to a `Running`
 experiment. `POST /cancel` sets `cancel_requested` through the store; the owning server
-checks it between items and when it renews its claim, cancels its token, and moves the
+checks it when it renews its claim (every third of the TTL), cancels its token, and moves the
 experiment from `Running` to `Cancelled`. `DELETE` of a `Running` or `Pending` experiment
 answers `conflict` while it holds a live lease (cancel it first), and deletes it
 otherwise. The runner (`ExperimentRunner::run` in CI too) claims and renews the lease the

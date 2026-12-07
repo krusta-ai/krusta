@@ -678,27 +678,67 @@ impl ScoreAggregate {
     /// # Ok::<(), krusta_core::Error>(())
     /// ```
     pub fn of<'a>(results: impl IntoIterator<Item = &'a ScoreResult>) -> Self {
-        let mut aggregate = Self::default();
-        let mut sum = 0.0;
+        let mut tally = ScoreTally::default();
         for result in results {
-            match result {
-                ScoreResult::Scored(score) => {
-                    let value = score.value.get();
-                    aggregate.count += 1;
-                    sum += value;
-                    aggregate.min = Some(aggregate.min.map_or(value, |min| min.min(value)));
-                    aggregate.max = Some(aggregate.max.map_or(value, |max| max.max(value)));
-                }
-                ScoreResult::NotScorable(_) | ScoreResult::Unknown => aggregate.not_scorable += 1,
-            }
+            tally.add(result);
         }
+        tally.aggregate()
+    }
+}
+
+/// A [`ScoreAggregate`] built one result at a time, for a runner that does not keep every
+/// result in memory: [`add`](Self::add) each result, read
+/// [`aggregate`](Self::aggregate) at any point.
+///
+/// ```
+/// use krusta_core::experiment::{ScoreAggregate, ScoreTally};
+/// use krusta_core::id::ScorerName;
+/// use krusta_core::score::{Score, ScoreDirection, ScoreResult, ScoreValue, ScorerKind};
+///
+/// let name = ScorerName::from_static("exact_match");
+/// let direction = ScoreDirection::HigherIsBetter;
+/// let results = [
+///     ScoreResult::Scored(Score::new(name.clone(), ScoreValue::ONE, direction, ScorerKind::Code)),
+///     ScoreResult::not_scorable(name, "no answer"),
+/// ];
+/// let mut tally = ScoreTally::default();
+/// results.iter().for_each(|result| tally.add(result));
+/// assert_eq!(tally.aggregate(), ScoreAggregate::of(&results));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ScoreTally {
+    aggregate: ScoreAggregate,
+    sum: f64,
+}
+
+impl ScoreTally {
+    /// Counts one result: a `scored` value counts, any other result counts as
+    /// `not_scorable`.
+    pub fn add(&mut self, result: &ScoreResult) {
+        let aggregate = &mut self.aggregate;
+        match result {
+            ScoreResult::Scored(score) => {
+                let value = score.value.get();
+                aggregate.count += 1;
+                self.sum += value;
+                aggregate.min = Some(aggregate.min.map_or(value, |min| min.min(value)));
+                aggregate.max = Some(aggregate.max.map_or(value, |max| max.max(value)));
+            }
+            ScoreResult::NotScorable(_) | ScoreResult::Unknown => aggregate.not_scorable += 1,
+        }
+    }
+
+    /// The aggregate of the results added so far.
+    pub fn aggregate(&self) -> ScoreAggregate {
+        let mut aggregate = self.aggregate.clone();
         if aggregate.count > 0 {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "an item count far below 2^52 converts exactly"
             )]
             let count = aggregate.count as f64;
-            aggregate.mean = Some(sum / count);
+            aggregate.mean = Some(self.sum / count);
         }
         aggregate
     }

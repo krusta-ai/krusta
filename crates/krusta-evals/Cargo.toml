@@ -19,11 +19,14 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `time`: the judge's per-attempt timeout and retry backoff; `rt`: `spawn_blocking` for
-# long text comparisons. Not the workspace entry, which also turns on the multi-threaded
+# long text comparisons and the experiment runner's task; `sync`: the runner's observer
+# queue. Not the workspace entry, which also turns on the multi-threaded
 # runtime and macros.
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+# `memory`: the memory stores, to test experiments run from stores.
+krusta-core = { workspace = true, features = ["memory"] }
 krusta-testkit.workspace = true
 # `test-util`: paused time, to test timeouts and backoff without waiting.
 tokio = { workspace = true, features = ["test-util"] }
