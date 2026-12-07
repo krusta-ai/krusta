@@ -163,24 +163,12 @@ impl ExperimentStore for MemoryExperimentStore {
         let Some(stored) = state.get_mut(tenant, id) else {
             return Ok(false);
         };
-        let experiment = &mut stored.experiment;
-        if experiment.status != from {
+        if stored.experiment.status != from {
             return Ok(false);
         }
-        let now = Timestamp::now();
-        experiment.status = to;
-        match to {
-            ExperimentStatus::Running => experiment.started_at = Some(now),
-            ExperimentStatus::Failed => {
-                experiment.error = error.cloned();
-                experiment.finished_at = Some(now);
-            }
-            ExperimentStatus::Completed | ExperimentStatus::Cancelled => {
-                experiment.finished_at = Some(now);
-            }
-            // `check_transition` admits no other target.
-            ExperimentStatus::Pending | ExperimentStatus::Unknown => {}
-        }
+        stored
+            .experiment
+            .apply_transition(to, error.cloned(), Timestamp::now());
         Ok(true)
     }
 

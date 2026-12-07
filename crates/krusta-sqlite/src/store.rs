@@ -37,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0008_datasets.sql"),
     include_str!("sql/0009_run_journal.sql"),
     include_str!("sql/0010_scores.sql"),
+    include_str!("sql/0011_experiments.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.

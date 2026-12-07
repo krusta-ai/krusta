@@ -239,6 +239,52 @@ impl Experiment {
     }
 }
 
+impl Experiment {
+    /// Applies a move to `to` at `now`, already checked with [`check_transition`]: sets
+    /// `started_at` on the move to `running`, `finished_at` on the move to a terminal
+    /// status, and `error` on the move to `failed` (ignored otherwise). Every
+    /// [`ExperimentStore`](crate::connector::ExperimentStore) changes the record with it.
+    ///
+    /// ```
+    /// # use krusta_core::dataset::DatasetVersion;
+    /// # use krusta_core::experiment::{CreateExperimentRequest, Experiment, ExperimentTarget};
+    /// # use krusta_core::id::{AgentId, DatasetId, ExperimentId, ScorerName, TenantId};
+    /// use krusta_core::experiment::ExperimentStatus;
+    /// use krusta_core::time::Timestamp;
+    ///
+    /// # let request = CreateExperimentRequest::new(
+    /// #     "baseline",
+    /// #     DatasetId::try_from("ds_1")?,
+    /// #     ExperimentTarget::agent(AgentId::try_from("support")?),
+    /// #     vec![ScorerName::try_from("exact_match")?],
+    /// # );
+    /// # let mut experiment = Experiment::from_request(TenantId::local(), ExperimentId::generate(), request, DatasetVersion::FIRST);
+    /// experiment.apply_transition(ExperimentStatus::Running, None, Timestamp(5));
+    /// assert_eq!((experiment.status, experiment.started_at), (ExperimentStatus::Running, Some(Timestamp(5))));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn apply_transition(
+        &mut self,
+        to: ExperimentStatus,
+        error: Option<ExperimentError>,
+        now: Timestamp,
+    ) {
+        self.status = to;
+        match to {
+            ExperimentStatus::Running => self.started_at = Some(now),
+            ExperimentStatus::Failed => {
+                self.error = error;
+                self.finished_at = Some(now);
+            }
+            ExperimentStatus::Completed | ExperimentStatus::Cancelled => {
+                self.finished_at = Some(now);
+            }
+            // `check_transition` admits no move to these.
+            ExperimentStatus::Pending | ExperimentStatus::Unknown => {}
+        }
+    }
+}
+
 /// What an experiment runs on each item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
