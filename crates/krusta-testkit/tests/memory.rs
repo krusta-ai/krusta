@@ -40,6 +40,56 @@ async fn memory_store_claims_conform() {
     assert!(matches!(outcome, ClaimOutcome::Claimed(_)), "{outcome:?}");
 }
 
+/// The run journal, also through `Arc<dyn Store>`, so a missing implementation or
+/// forwarding gap shows up as a `begin_step` that answers `unsupported` instead of the
+/// journal checks being skipped.
+#[tokio::test]
+async fn memory_store_keeps_a_journal() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::{TenantId, WorkerId};
+    use krusta_core::journal::{StepKind, StepRecord};
+    use krusta_core::run::Run;
+    use krusta_core::time::Timestamp;
+
+    for store in [
+        Arc::new(MemoryStore::new()) as Arc<dyn Store>,
+        Arc::new(Arc::new(MemoryStore::new()) as Arc<dyn Store>),
+    ] {
+        let run = Run::for_agent("support".try_into().unwrap());
+        store.put_run(&run).await.unwrap();
+        let ClaimOutcome::Claimed(claim) = store
+            .claim_run(
+                &TenantId::local(),
+                &run.id,
+                &WorkerId::generate(),
+                ClaimTtl::DEFAULT,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the first claim was not taken");
+        };
+        let step = StepRecord::started(
+            TenantId::local(),
+            run.id.clone(),
+            0,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp::now(),
+        );
+        store
+            .begin_step(&TenantId::local(), &step, &claim.fence())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_step(&TenantId::local(), &run.id, 0)
+                .await
+                .unwrap(),
+            Some(step)
+        );
+    }
+}
+
 #[tokio::test]
 async fn memory_cache_conforms() {
     let ttl = Duration::from_millis(50);

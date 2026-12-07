@@ -597,11 +597,12 @@ async fn the_postgres_migration_records_the_krusta_postgres_schema() {
 /// Store migrations of `krusta-postgres`, read from its sources (no dependency between
 /// the backends, rule 23), so this test sees the tables `PostgresStore::migrate` creates.
 /// A new store migration there is added here too (`Component::migrations` points here).
-const KRUSTA_POSTGRES_STORE: [&str; 4] = [
+const KRUSTA_POSTGRES_STORE: [&str; 5] = [
     include_str!("../../../../krusta-postgres/src/sql/store.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0002_thread_owner.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0003_queued_runs.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0004_tenant.sql"),
+    include_str!("../../../../krusta-postgres/src/sql/store_0005_run_claims.sql"),
 ];
 
 /// `LaravelStore` works on tables that `krusta-postgres` created and keyed by tenant: the
@@ -619,7 +620,7 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     conn.query(
         "CREATE TABLE krusta_schema_versions (component TEXT PRIMARY KEY, \
          version BIGINT NOT NULL CHECK (version >= 0)); \
-         INSERT INTO krusta_schema_versions VALUES ('store', 4)",
+         INSERT INTO krusta_schema_versions VALUES ('store', 5)",
     )
     .unprepared()
     .await
@@ -627,12 +628,13 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     schema::create_tables(conn).await.unwrap();
     schema::create_queued_runs_table(conn).await.unwrap();
     schema::add_tenants(conn).await.unwrap();
+    schema::create_run_claims_tables(conn).await.unwrap();
     let version: Option<i64> = conn
         .query("SELECT version FROM krusta_schema_versions WHERE component = 'store'")
         .scalar()
         .await
         .unwrap();
-    assert_eq!(version, Some(4));
+    assert_eq!(version, Some(5));
     let store = db.store.clone();
     krusta_testkit::store::run_all(|| store.clone()).await;
     db.drop().await;

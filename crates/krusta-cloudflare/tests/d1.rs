@@ -258,7 +258,7 @@ async fn d1_store_conforms() {
     // The suite's factory is synchronous: prepare one migrated database per check, with
     // room for checks the suite adds later (it calls the factory once per check).
     let mut stores = Vec::new();
-    for i in 0..32 {
+    for i in 0..48 {
         stores.push(fresh_store(&fake, addr, &format!("db-{i}")).await);
     }
     let stores = Mutex::new(stores);

@@ -4,6 +4,7 @@
 //! one shared store.
 
 pub mod claims;
+pub mod journal;
 
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
@@ -17,9 +18,15 @@ use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
 use krusta_core::time::Timestamp;
 
-/// Runs every check against stores from `make` (fresh or shared). Run claims have their
-/// own suite, [`claims::run_all`], which needs a way to wait.
+/// Runs every check against stores from `make` (fresh or shared), the run journal
+/// ([`journal::run_all`]) included. Run claims have their own suite, [`claims::run_all`],
+/// which needs a way to wait.
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "a flat list of independent checks; splitting it would only hide the list"
+)]
 pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
+    journal::run_all(&make).await;
     create_and_get_thread(make()).await;
     threads_keep_their_tenant(make()).await;
     duplicate_thread_is_conflict(make()).await;
