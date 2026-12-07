@@ -10,9 +10,10 @@ use krusta_core::connector::RunStore;
 use krusta_core::feedback::{
     FeedbackRequest, FeedbackValue, ScoreFilter, ScoreSourceKind, ScoreTarget,
 };
-use krusta_core::id::{AgentId, ScorerName};
+use krusta_core::id::{AgentId, AnnotationQueueId, ExperimentId, ScorerName};
 use krusta_core::memory::{MemoryScoreStore, MemoryStore};
 use krusta_core::page::PageRequest;
+use krusta_core::principal::PrincipalKey;
 use krusta_core::run::Run;
 use krusta_core::trace::{SpanId, TraceId};
 use krusta_server::{Server, axum};
@@ -113,4 +114,70 @@ async fn feedback_batches_are_checked() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
+}
+
+/// A change to a filter and whether the feedback then still matches.
+type Case = (fn(&mut ScoreFilter), bool);
+
+#[tokio::test]
+async fn every_score_filter_reaches_the_server() {
+    let (client, run) = start().await;
+    let sent = client
+        .send_feedback(&[thumbs(true).with_run(run.id.clone())])
+        .await
+        .unwrap();
+    let record = &sent.scores[0];
+
+    // Every filter reaches the server, by name and in its wire format.
+    let matches = |filter: ScoreFilter| {
+        let client = client.clone();
+        async move {
+            !client
+                .list_scores(&filter, &page())
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        }
+    };
+    let cases: [Case; 7] = [
+        (
+            |f| f.scorer = Some(ScorerName::try_from("thumbs").unwrap()),
+            true,
+        ),
+        (
+            |f| f.scorer = Some(ScorerName::try_from("stars").unwrap()),
+            false,
+        ),
+        (|f| f.trace_id = Some(TraceId::from_u128(0xabc)), true),
+        (|f| f.trace_id = Some(TraceId::from_u128(0xdef)), false),
+        (
+            |f| f.author = Some(PrincipalKey::try_from("user:x").unwrap()),
+            false,
+        ),
+        (
+            |f| f.experiment_id = Some(ExperimentId::try_from("exp_1").unwrap()),
+            false,
+        ),
+        (
+            |f| f.queue_id = Some(AnnotationQueueId::try_from("aq_1").unwrap()),
+            false,
+        ),
+    ];
+    for (set, expected) in cases {
+        let mut filter = ScoreFilter::default();
+        set(&mut filter);
+        assert_eq!(matches(filter.clone()).await, expected, "{filter:?}");
+    }
+    let mut from = ScoreFilter::default();
+    from.from = Some(record.created_at);
+    assert!(matches(from).await, "`from` is inclusive, in milliseconds");
+    let mut to = ScoreFilter::default();
+    to.to = Some(record.created_at);
+    assert!(!matches(to).await, "`to` is exclusive, in milliseconds");
+    let mut to = ScoreFilter::default();
+    to.to = Some(krusta_core::time::Timestamp(
+        record.created_at.as_millis() + 1,
+    ));
+    assert!(matches(to).await, "`to` is in milliseconds");
 }
