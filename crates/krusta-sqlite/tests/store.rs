@@ -612,3 +612,68 @@ async fn file_dataset_store_conforms() {
     let store = SqliteStore::open(&db.path).await.unwrap();
     krusta_testkit::dataset_store::run_all(|| store.clone()).await;
 }
+
+/// Two stores on one file (two connections) holding the same fence race to begin the same
+/// `seq`, then to retry it, then to finish it. Each journal write reads, then writes, so
+/// only `BEGIN IMMEDIATE` across connections keeps both from winning: each time exactly one
+/// wins and the other gets `conflict`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_journal_writes_across_connections_let_exactly_one_win() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::{AgentId, WorkerId};
+    use krusta_core::journal::{StepKind, StepRecord, StepState};
+
+    let db = TempDb::new();
+    let a = SqliteStore::open(&db.path).await.unwrap();
+    let b = SqliteStore::open(&db.path).await.unwrap();
+    let local = TenantId::local();
+    let one_winner = |results: [krusta_core::Result<()>; 2], what: &str| {
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let conflicts = results
+            .iter()
+            .filter(|r| r.as_ref().is_err_and(|e| e.code() == ErrorCode::Conflict))
+            .count();
+        assert_eq!((ok, conflicts), (1, 1), "{what}: {results:?}");
+    };
+    for _ in 0..5 {
+        let mut run = Run::for_agent(AgentId::try_from("a").unwrap());
+        run.transition(RunStatus::Running).unwrap();
+        a.put_run(&run).await.unwrap();
+        let ClaimOutcome::Claimed(claim) = a
+            .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("the first claim was not taken");
+        };
+        let fence = claim.fence();
+        for seq in 0..3 {
+            let record = StepRecord::started(
+                local.clone(),
+                run.id.clone(),
+                seq,
+                StepKind::ModelCall { model: "m".into() },
+                Timestamp::now(),
+            );
+            let (ra, rb) = tokio::join!(
+                a.begin_step(&local, &record, &fence),
+                b.begin_step(&local, &record, &fence)
+            );
+            one_winner([ra, rb], "begin_step");
+            let (ra, rb) = tokio::join!(
+                a.retry_step(&local, &run.id, seq, 1, &fence),
+                b.retry_step(&local, &run.id, seq, 1, &fence)
+            );
+            one_winner([ra, rb], "retry_step");
+            let mut finished = record;
+            finished.attempt = 2;
+            finished.state = StepState::Cancelled;
+            finished.finished_at = Some(Timestamp::now());
+            let (ra, rb) = tokio::join!(
+                a.finish_step(&local, &finished, &run, &fence),
+                b.finish_step(&local, &finished, &run, &fence)
+            );
+            one_winner([ra, rb], "finish_step");
+        }
+    }
+}

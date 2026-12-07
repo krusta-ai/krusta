@@ -465,6 +465,79 @@ async fn a_step_racing_a_takeover_never_deadlocks() {
     db.drop().await;
 }
 
+/// A worker whose claim expired finishes, or retries, a step while another worker takes the
+/// run over. `finish_step` locks the run row before the claim row, the order of
+/// `claim_run`, and `retry_step` never waits on the run row, so neither deadlocks (which
+/// Postgres would report as an error). The write lands before the takeover or is refused
+/// with `conflict` after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finish_or_retry_racing_a_takeover_never_deadlocks() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    use krusta_core::journal::{StepKind, StepRecord, StepState};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let local = TenantId::local();
+    let client = db.pool.get().await.unwrap();
+    for round in 0..30 {
+        let mut run = Run::for_agent(AgentId::try_from("a").unwrap());
+        run.transition(RunStatus::Running).unwrap();
+        store.put_run(&run).await.unwrap();
+        let ClaimOutcome::Claimed(claim) = store
+            .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+            .await
+            .unwrap()
+        else {
+            panic!("the first claim was not taken");
+        };
+        let fence = claim.fence();
+        let record = StepRecord::started(
+            local.clone(),
+            run.id.clone(),
+            0,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp::now(),
+        );
+        store.begin_step(&local, &record, &fence).await.unwrap();
+        client
+            .execute(
+                "UPDATE krusta_run_claims SET expires_at = 0 WHERE run_id = $1",
+                &[&run.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let mut finished = record;
+        finished.state = StepState::Cancelled;
+        finished.finished_at = Some(Timestamp::now());
+        let other_worker = WorkerId::generate();
+        let (written, taken) = tokio::join!(
+            async {
+                if round % 2 == 0 {
+                    store.finish_step(&local, &finished, &run, &fence).await
+                } else {
+                    store.retry_step(&local, &run.id, 0, 1, &fence).await
+                }
+            },
+            store.claim_run(&local, &run.id, &other_worker, ClaimTtl::DEFAULT)
+        );
+        assert!(
+            matches!(taken, Ok(ClaimOutcome::Claimed(_))),
+            "takeover: {taken:?}"
+        );
+        assert!(
+            written
+                .as_ref()
+                .map_or_else(|err| err.code() == ErrorCode::Conflict, |()| true),
+            "round {round}: {written:?}"
+        );
+    }
+    drop(client);
+    db.drop().await;
+}
+
 /// Two workers holding the same fence (a duplicated message, say) race to begin the same
 /// `seq`, then to retry it, then to finish it: each time exactly one wins and the other
 /// gets `conflict`.
