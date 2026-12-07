@@ -242,8 +242,8 @@ impl RunClaim {
 
 /// Where a page of [`RunStore::list_lapsed_claims`](crate::connector::RunStore::list_lapsed_claims)
 /// resumes: just after the claim it was made from, in the store's order (oldest expiry
-/// first, then tenant and run). A recovery round pages past the claims it cannot restart,
-/// so they never hide newer ones.
+/// first, then tenant and run in the store's order of ids). A recovery round pages past
+/// the claims it cannot restart, so they never hide newer ones.
 ///
 /// ```
 /// use krusta_core::claim::{LapsedCursor, RunClaim};

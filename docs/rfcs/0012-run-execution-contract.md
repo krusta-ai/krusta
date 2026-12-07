@@ -260,8 +260,8 @@ pub struct LapsedCursor { pub expires_at: Timestamp, pub tenant_id: TenantId, pu
 pub trait RunStore: Send + Sync {
     /* ... */
     /// Claims of any tenant, not released, that expired at least `grace` ago while their
-    /// run was active; oldest first (expiry, then tenant and run), starting just after
-    /// `after` when given.
+    /// run was active; oldest first (expiry, then tenant and run in the store's order of
+    /// ids), starting just after `after` when given.
     async fn list_lapsed_claims(&self, grace: Duration, after: Option<&LapsedCursor>,
         limit: u32) -> Result<Vec<RunClaim>>;
     /// Takes the lease when free or already held by `owner`; `None` while another holds it.

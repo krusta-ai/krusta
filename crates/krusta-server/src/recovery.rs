@@ -189,8 +189,9 @@ fn log_failed_round(err: &Error) {
 /// The round pages through every lapsed claim, so runs that this server cannot restart
 /// never hide the ones it can. A leader that skipped a run, for want of its agent or
 /// because it is at capacity (which ends the round), gives the lease up after the round,
-/// so that another server can lead the next one and restart it. Restarts run one after another: a round that outlasts the
-/// lease may overlap the next leader's, which is harmless since `claim_run` decides.
+/// so that another server can lead the next one and restart it. Restarts run one after
+/// another: a round that outlasts the lease may overlap the next leader's, which is
+/// harmless since `claim_run` decides.
 pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Result<usize> {
     let store = state.store();
     let runs = state.runs();
