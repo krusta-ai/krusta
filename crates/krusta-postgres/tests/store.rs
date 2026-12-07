@@ -987,3 +987,234 @@ async fn a_foreign_key_into_store_tables_stops_the_tenant_migration() {
     drop(client);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn trace_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::trace_store::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+/// Concurrent writers of one trace are serialized: every span is kept, with its own
+/// `seq`, and the summary counts them all.
+#[tokio::test]
+async fn concurrent_writes_to_one_trace_keep_every_span() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::observe::TraceFilter;
+    use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let trace = TraceId::from_u128(7);
+    let span = |id: u64| SpanRecord {
+        trace_id: trace.clone(),
+        span_id: SpanId::from_u64(id),
+        parent_span_id: (id > 1).then(|| SpanId::from_u64(1)),
+        name: format!("span {id}"),
+        kind: SpanKind::Custom,
+        start_time_unix_nano: UnixNanos(1_000 + id),
+        end_time_unix_nano: UnixNanos(2_000 + id),
+        status: SpanStatus::Unset,
+        attributes: serde_json::Map::new(),
+    };
+    let writers: Vec<_> = (1..=16)
+        .map(|id| {
+            let store = store.clone();
+            let tenant = tenant.clone();
+            let span = span(id);
+            tokio::spawn(async move { store.write_spans(&tenant, &[span]).await })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap().unwrap();
+    }
+    let detail = store.get_trace(&tenant, &trace).await.unwrap().unwrap();
+    assert_eq!(detail.spans.len(), 16);
+    let page = store
+        .query_traces(&tenant, &TraceFilter::default(), &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].span_count, 16);
+    let client = db.pool.get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT COUNT(DISTINCT seq), MIN(seq), MAX(seq) FROM krusta_spans",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (distinct, min, max): (i64, i64, i64) = (row.get(0), row.get(1), row.get(2));
+    assert_eq!((distinct, min, max), (16, 0, 15));
+    db.drop().await;
+}
+
+fn trace_span(trace: u128, id: u64, start: u64) -> krusta_core::trace::SpanRecord {
+    use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos};
+    SpanRecord {
+        trace_id: TraceId::from_u128(trace),
+        span_id: SpanId::from_u64(id),
+        parent_span_id: None,
+        name: format!("span {id}"),
+        kind: SpanKind::Custom,
+        start_time_unix_nano: UnixNanos(start),
+        end_time_unix_nano: UnixNanos(start + 1),
+        status: SpanStatus::Unset,
+        attributes: serde_json::Map::new(),
+    }
+}
+
+/// Writes of thousands of traces at once take row locks, not entries of the shared lock
+/// table (`max_locks_per_transaction`), so several run side by side.
+#[tokio::test]
+async fn concurrent_writes_of_many_traces_succeed() {
+    use krusta_core::connector::TraceStore;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let writers: Vec<_> = (0..3u128)
+        .map(|w| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let spans: Vec<_> = (0..2_000u128)
+                    .map(|t| trace_span(w * 10_000 + t + 1, 1, 1_000))
+                    .collect();
+                store.write_spans(&TenantId::local(), &spans).await
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.unwrap().unwrap();
+    }
+    let client = db.pool.get().await.unwrap();
+    let row = client
+        .query_one("SELECT COUNT(*) FROM krusta_traces", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 6_000);
+    db.drop().await;
+}
+
+/// `prune` skips a trace whose row a writer holds, instead of deleting under it.
+#[tokio::test]
+async fn prune_skips_a_trace_being_written() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::trace::UnixNanos;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    store
+        .write_spans(&tenant, &[trace_span(1, 1, 10), trace_span(2, 1, 20)])
+        .await
+        .unwrap();
+    // Holds trace 1's row as a writer does.
+    let mut client = db.pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.execute(
+        "SELECT 1 FROM krusta_traces WHERE trace_id = $1 FOR UPDATE",
+        &[&krusta_core::trace::TraceId::from_u128(1).as_str()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.prune(UnixNanos(u64::MAX), 10).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+    drop(client);
+    assert!(
+        store
+            .get_trace(&tenant, &krusta_core::trace::TraceId::from_u128(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.prune(UnixNanos(u64::MAX), 10).await.unwrap(), 1);
+    db.drop().await;
+}
+
+/// Postgres stores no NUL character: such a span is `unsupported`, and a filter value
+/// holding one matches nothing instead of failing.
+#[tokio::test]
+async fn nul_characters_are_unsupported_in_spans_and_match_nothing() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::observe::{
+        AttributeFilter, AttributeKey, FilterOp, FilterText, ScalarValue, SpanFilter,
+    };
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let mut span = trace_span(1, 1, 10);
+    span.attributes
+        .insert("note".to_owned(), serde_json::json!(["a\0b"]));
+    let err = store.write_spans(&tenant, &[span]).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    store
+        .write_spans(&tenant, &[trace_span(1, 1, 10)])
+        .await
+        .unwrap();
+    let nul = FilterText::try_from("span\0").unwrap();
+    let filters = [
+        SpanFilter {
+            name: Some(nul.clone()),
+            ..SpanFilter::default()
+        },
+        SpanFilter {
+            attributes: vec![AttributeFilter {
+                key: AttributeKey::try_from("note").unwrap(),
+                op: FilterOp::Contains { text: nul.clone() },
+            }]
+            .try_into()
+            .unwrap(),
+            ..SpanFilter::default()
+        },
+        SpanFilter {
+            attributes: vec![AttributeFilter {
+                key: AttributeKey::try_from("note").unwrap(),
+                op: FilterOp::Eq {
+                    value: ScalarValue::String(nul),
+                },
+            }]
+            .try_into()
+            .unwrap(),
+            ..SpanFilter::default()
+        },
+    ];
+    for filter in filters {
+        let page = store
+            .query_spans(&tenant, &filter, &PageRequest::first(10))
+            .await
+            .unwrap();
+        assert!(page.items.is_empty(), "{filter:?}");
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn migrate_records_the_trace_version() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let _store = store(&db).await;
+    let client = db.pool.get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT version FROM krusta_schema_versions WHERE component = 'trace'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+    db.drop().await;
+}
