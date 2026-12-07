@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use krusta_core::connector::{Blob, BlobMeta, BlobStore, ensure_local_tenant};
 use krusta_core::id::TenantId;
+use krusta_core::message::BlobKey;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -36,9 +37,6 @@ pub const DEFAULT_MAX_OBJECT_BYTES: NonZeroUsize = match NonZeroUsize::new(64 * 
     Some(bytes) => bytes,
     None => NonZeroUsize::MIN,
 };
-
-/// Longest object key S3 and R2 accept, in bytes.
-const MAX_KEY_BYTES: usize = 1024;
 
 /// An R2 API token's S3 credentials (access key id and secret). `Debug` hides the secret.
 #[derive(Clone)]
@@ -98,21 +96,24 @@ impl R2Credentials {
 /// - `put` without a content type lets the service pick its default (S3 uses
 ///   `binary/octet-stream`), and `get` returns what the service reports, so it may be
 ///   `Some` even though none was given.
-/// - Keys must be 1 to 1024 bytes and cannot contain `.` or `..` path segments (URLs
-///   would normalize them away); such keys fail with `invalid_input`.
+/// - Keys are [`BlobKey`]s, so they never hold a `.` or `..` segment that a URL would
+///   normalize away. A listed object whose key is not a valid `BlobKey` (written by
+///   another client) fails the listing with `backend`.
 ///
 /// ```no_run
 /// use krusta_cloudflare::R2BlobStore;
 /// use krusta_core::connector::BlobStore;
 /// use krusta_core::id::TenantId;
+/// use krusta_core::message::BlobKey;
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// // CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY_ID, CLOUDFLARE_R2_SECRET_ACCESS_KEY.
 /// let blobs = R2BlobStore::from_env("my-bucket")?;
 /// // Files are kept per tenant; this store keeps `default` only for now.
 /// let tenant = TenantId::local();
-/// blobs.put(&tenant, "reports/1.txt", b"hello".to_vec(), Some("text/plain")).await?;
-/// let blob = blobs.get(&tenant, "reports/1.txt").await?;
+/// let key = BlobKey::try_from("reports/1.txt")?;
+/// blobs.put(&tenant, &key, b"hello".to_vec(), Some("text/plain")).await?;
+/// let blob = blobs.get(&tenant, &key).await?;
 /// assert_eq!(blob.map(|b| b.bytes), Some(b"hello".to_vec()));
 /// # Ok(())
 /// # }
@@ -345,24 +346,6 @@ impl R2BlobStore {
     }
 }
 
-/// Rejects keys that cannot be sent unchanged in a URL path.
-fn check_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
-        return Err(Error::invalid_input(format!(
-            "blob keys must have 1 to {MAX_KEY_BYTES} bytes"
-        )));
-    }
-    if key
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-    {
-        return Err(Error::invalid_input(format!(
-            "blob key `{key}` has a `.` or `..` segment"
-        )));
-    }
-    Ok(())
-}
-
 /// Reads an S3 XML error body; unknown bodies keep their text as the message.
 async fn read_error(response: Response) -> S3Error {
     let body = read_error_body(response).await;
@@ -409,35 +392,33 @@ impl BlobStore for R2BlobStore {
     async fn put(
         &self,
         tenant: &TenantId,
-        key: &str,
+        key: &BlobKey,
         bytes: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<BlobMeta> {
         ensure_local_tenant(tenant, "R2BlobStore")?;
-        check_key(key)?;
         let size = bytes.len() as u64;
         let response = self
-            .send(Method::PUT, Some(key), &[], bytes, content_type)
+            .send(Method::PUT, Some(key.as_str()), &[], bytes, content_type)
             .await?;
         let status = response.status();
         if !status.is_success() {
             return Err(s3_error(status, &read_error(response).await));
         }
         Ok(BlobMeta {
-            key: key.to_owned(),
+            key: key.clone(),
             size,
             content_type: content_type.map(str::to_owned),
             updated_at: Timestamp::now(),
         })
     }
 
-    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+    async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
         if !tenant.is_local() {
             return Ok(None);
         }
-        check_key(key)?;
         let response = self
-            .send(Method::GET, Some(key), &[], Vec::new(), None)
+            .send(Method::GET, Some(key.as_str()), &[], Vec::new(), None)
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -457,7 +438,7 @@ impl BlobStore for R2BlobStore {
         let bytes = read_body_capped(response, self.max_object_bytes.get()).await?;
         Ok(Some(Blob {
             meta: BlobMeta {
-                key: key.to_owned(),
+                key: key.clone(),
                 size: bytes.len() as u64,
                 content_type,
                 updated_at,
@@ -466,11 +447,10 @@ impl BlobStore for R2BlobStore {
         }))
     }
 
-    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+    async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
         ensure_local_tenant(tenant, "R2BlobStore")?;
-        check_key(key)?;
         let response = self
-            .send(Method::DELETE, Some(key), &[], Vec::new(), None)
+            .send(Method::DELETE, Some(key.as_str()), &[], Vec::new(), None)
             .await?;
         let status = response.status();
         if status.is_success() {
@@ -525,8 +505,13 @@ impl BlobStore for R2BlobStore {
                             format!("invalid LastModified `{}`", object.last_modified),
                         )
                     })?;
+                // An object that another client wrote may have a key Krusta never builds.
+                let key = BlobKey::try_from(object.key).map_err(|err| {
+                    Error::new(ErrorCode::Backend, "the bucket lists an invalid blob key")
+                        .with_source(err)
+                })?;
                 Ok(BlobMeta {
-                    key: object.key,
+                    key,
                     size: object.size,
                     content_type: None,
                     updated_at,
@@ -592,14 +577,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(error.code, "NoSuchKey");
-    }
-
-    #[test]
-    fn rejects_keys_urls_would_change() {
-        for key in ["", "a/../b", "./a", "a/."] {
-            assert!(check_key(key).is_err(), "{key:?}");
-        }
-        assert!(check_key("a/.b/c..d").is_ok());
     }
 
     #[test]

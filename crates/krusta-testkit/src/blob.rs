@@ -6,6 +6,7 @@
 use krusta_core::ErrorCode;
 use krusta_core::connector::BlobStore;
 use krusta_core::id::TenantId;
+use krusta_core::message::BlobKey;
 use krusta_core::page::PageRequest;
 
 /// Runs every check against stores from `make` (fresh or shared).
@@ -18,6 +19,11 @@ pub async fn run_all<B: BlobStore, F: Fn() -> B>(make: F) {
     single_tenant_stores_fail_closed(make()).await;
 }
 
+/// `text` as a key. The suite builds only valid keys.
+fn key(text: String) -> BlobKey {
+    BlobKey::try_from(text).expect("BlobKey::try_from")
+}
+
 /// A unique folder, so checks never collide on a shared bucket.
 pub fn folder(check: &str) -> String {
     format!("krusta-test/{}/", crate::unique_name(check))
@@ -25,7 +31,7 @@ pub fn folder(check: &str) -> String {
 
 /// Write, read with metadata, delete twice.
 pub async fn put_get_delete(store: impl BlobStore) {
-    let key = format!("{}hello.txt", folder("basic"));
+    let key = key(format!("{}hello.txt", folder("basic")));
     assert_eq!(store.get(&local(), &key).await.expect("get"), None);
     let meta = store
         .put(&local(), &key, b"hello".to_vec(), Some("text/plain"))
@@ -48,7 +54,7 @@ pub async fn put_get_delete(store: impl BlobStore) {
 
 /// A second `put` replaces bytes and metadata.
 pub async fn put_replaces(store: impl BlobStore) {
-    let key = format!("{}f.bin", folder("replace"));
+    let key = key(format!("{}f.bin", folder("replace")));
     store
         .put(&local(), &key, vec![1, 2, 3], Some("text/plain"))
         .await
@@ -76,7 +82,7 @@ pub async fn list_by_prefix_in_key_order(store: impl BlobStore) {
     let root = folder("list");
     for name in ["b/2", "a/1", "b/1", "c"] {
         store
-            .put(&local(), &format!("{root}{name}"), b"x".to_vec(), None)
+            .put(&local(), &key(format!("{root}{name}")), b"x".to_vec(), None)
             .await
             .expect("put");
     }
@@ -84,7 +90,7 @@ pub async fn list_by_prefix_in_key_order(store: impl BlobStore) {
         .list(&local(), &format!("{root}b/"), &PageRequest::first(10))
         .await
         .expect("list");
-    let keys: Vec<_> = page.items.iter().map(|m| m.key.clone()).collect();
+    let keys: Vec<_> = page.items.iter().map(|m| m.key.as_str()).collect();
     assert_eq!(keys, [format!("{root}b/1"), format!("{root}b/2")]);
     assert_eq!(page.next_cursor, None);
 }
@@ -92,7 +98,7 @@ pub async fn list_by_prefix_in_key_order(store: impl BlobStore) {
 /// Cursors return every key exactly once, in order.
 pub async fn list_pages_walk_every_key_once(store: impl BlobStore) {
     let root = folder("pages");
-    let expected: Vec<String> = (0..5).map(|i| format!("{root}k{i}")).collect();
+    let expected: Vec<BlobKey> = (0..5).map(|i| key(format!("{root}k{i}"))).collect();
     for key in &expected {
         store
             .put(&local(), key, b"x".to_vec(), None)
@@ -134,7 +140,7 @@ fn unsupported<T: std::fmt::Debug>(result: &krusta_core::Result<T>) -> bool {
 /// answers `unsupported` for `acme`.
 pub async fn same_key_in_two_tenants_never_crosses(store: impl BlobStore) {
     let root = folder("tenants");
-    let key = format!("{root}f.txt");
+    let key = key(format!("{root}f.txt"));
     let put = store.put(&acme(), &key, b"acme".to_vec(), None).await;
     if unsupported(&put) {
         return;
@@ -180,7 +186,7 @@ pub async fn same_key_in_two_tenants_never_crosses(store: impl BlobStore) {
 /// Skipped (passes) for a store that keeps every tenant.
 pub async fn single_tenant_stores_fail_closed(store: impl BlobStore) {
     let root = folder("one-tenant");
-    let key = format!("{root}f.txt");
+    let key = key(format!("{root}f.txt"));
     if !unsupported(&store.put(&acme(), &key, b"acme".to_vec(), None).await) {
         return;
     }
@@ -221,7 +227,7 @@ mod tests {
         async fn put(
             &self,
             tenant: &TenantId,
-            key: &str,
+            key: &BlobKey,
             bytes: Vec<u8>,
             content_type: Option<&str>,
         ) -> Result<BlobMeta> {
@@ -232,11 +238,11 @@ mod tests {
             self.0.put(tenant, key, bytes, kept.or(content_type)).await
         }
 
-        async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+        async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
             self.0.get(tenant, key).await
         }
 
-        async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+        async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
             self.0.delete(tenant, key).await
         }
 
