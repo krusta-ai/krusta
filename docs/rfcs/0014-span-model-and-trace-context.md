@@ -983,11 +983,11 @@ precedence:
 3. `AgentBuilder::trace_parent_provider(impl TraceParentProvider + 'static)`, called when
    a run starts, in the caller's current `tracing` span and before the run's own
    `krusta.agent.run` span exists (see "Correlation for logs"). For the `async fn`s
-   (`generate`, `generate_as`, `resume_with`, and the `#[async_trait]` methods
+   (`generate`, `generate_as`, `resume(_with)`, and the `#[async_trait]` methods
    `AgentRunner::start` / `resume`) that is their first poll: an application that spawns
    such a future instruments it itself, as with any `tracing` code (`krusta-server`
-   already polls them in the request's span). For the calls that return a lazy stream
-   (`stream`, `stream_as`, `resume_stream_with`), it is the call itself, not the first
+   already polls them in the caller's span). For the calls that return a lazy stream
+   (`stream`, `stream_as`, `resume_stream(_with)`), it is the call itself, not the first
    poll, where the application's span may no longer be current. The builder's
    `Debug` shows the provider as `..`.
 4. None: a new trace, as today.
