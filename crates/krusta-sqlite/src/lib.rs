@@ -2,8 +2,9 @@
 //!
 //! [`SqliteStore`] keeps threads, messages, runs, checkpoints, queued-run records, run
 //! claims and the run journal ([`Store`](krusta_core::connector::Store)), traces
-//! ([`TraceStore`](krusta_core::connector::TraceStore)) and datasets
-//! ([`DatasetStore`](krusta_core::connector::DatasetStore)), in a single `SQLite` file, or in
+//! ([`TraceStore`](krusta_core::connector::TraceStore)), datasets
+//! ([`DatasetStore`](krusta_core::connector::DatasetStore)) and scores
+//! ([`ScoreStore`](krusta_core::connector::ScoreStore)), in a single `SQLite` file, or in
 //! memory. It suits local apps, CLIs, tests and single-node servers that want durable
 //! state without running a database server.
 //!
@@ -37,6 +38,8 @@
 //! ([`DatasetStore`](krusta_core::connector::DatasetStore)).
 //! Schema version 9 adds `krusta_steps`, the run journal of RFC 0012, deleted with its
 //! run.
+//! Schema version 10 adds `krusta_scores`, the score store of RFC 0017
+//! ([`ScoreStore`](krusta_core::connector::ScoreStore)).
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads
@@ -99,6 +102,7 @@
 //! ```
 
 mod dataset;
+mod score;
 mod store;
 mod trace;
 

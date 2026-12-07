@@ -276,6 +276,25 @@ pub enum ScoreSourceKind {
     Annotation,
 }
 
+impl ScoreSourceKind {
+    /// The wire name (`experiment`, `online`, `feedback`, `annotation`), for stores that
+    /// keep the kind in a column.
+    ///
+    /// ```
+    /// use krusta_core::feedback::ScoreSourceKind;
+    ///
+    /// assert_eq!(ScoreSourceKind::Annotation.as_str(), "annotation");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Experiment => "experiment",
+            Self::Online => "online",
+            Self::Feedback => "feedback",
+            Self::Annotation => "annotation",
+        }
+    }
+}
+
 /// The id of a score: `sc_` and the first 32 hex digits of the SHA-256 of its parts,
 /// each written as its UTF-8 length (8 bytes, big endian) followed by its bytes. The parts
 /// are the source's, then the target's ([`ScoreTarget`]: `trace`, trace id, span id or
@@ -714,6 +733,18 @@ mod tests {
                 "sc_fc4cbcc7b2c8c22d0268be314f83687b",
             ]
         );
+    }
+
+    #[test]
+    fn source_kind_names_are_the_wire_names() {
+        for kind in [
+            ScoreSourceKind::Experiment,
+            ScoreSourceKind::Online,
+            ScoreSourceKind::Feedback,
+            ScoreSourceKind::Annotation,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
     }
 
     #[test]
