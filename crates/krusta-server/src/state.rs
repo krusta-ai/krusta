@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use krusta_core::connector::{AuditSink, Store};
+use krusta_core::connector::{AuditSink, Store, TraceStore};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
 
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
-use crate::traces::TraceQuery;
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
 /// traces. Cheap to clone.
@@ -26,7 +26,8 @@ struct Inner {
     agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
     store: Arc<dyn Store>,
     runs: Arc<RunManager>,
-    traces: Option<Arc<dyn TraceQuery>>,
+    traces: Option<Arc<dyn TraceStore>>,
+    trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
 }
 
@@ -43,7 +44,8 @@ impl ServerState {
         agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
         store: Arc<dyn Store>,
         runs: Arc<RunManager>,
-        traces: Option<Arc<dyn TraceQuery>>,
+        traces: Option<Arc<dyn TraceStore>>,
+        trace_timeout: Duration,
         audit: Option<Arc<dyn AuditSink>>,
     ) -> Self {
         Self {
@@ -52,6 +54,7 @@ impl ServerState {
                 store,
                 runs,
                 traces,
+                trace_timeout,
                 audit,
             }),
         }
@@ -84,9 +87,17 @@ impl ServerState {
         &self.inner.runs
     }
 
-    /// Trace reader, when configured.
-    pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>> {
+    /// The trace store given to
+    /// [`ServerBuilder::trace_store`](crate::ServerBuilder::trace_store), if any. Every
+    /// read takes the caller's tenant (`caller.scope.tenant_id`); `prune` crosses tenants
+    /// and is for the retention task only, never for a route.
+    pub fn trace_store(&self) -> Option<&Arc<dyn TraceStore>> {
         self.inner.traces.as_ref()
+    }
+
+    /// How long a route waits for one trace store call.
+    pub(crate) fn trace_timeout(&self) -> Duration {
+        self.inner.trace_timeout
     }
 
     /// The audit sink given to [`ServerBuilder::audit`](crate::ServerBuilder::audit), when

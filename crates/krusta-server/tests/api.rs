@@ -1620,20 +1620,21 @@ fn run_span(trace: &str, span: u64, run: Option<&RunId>) -> krusta_core::trace::
     }
 }
 
-/// Issue #539: trace reads filter by the span's tenant before any other rule. A trace that
-/// names the caller's own run is still hidden when it was recorded in another tenant (or
-/// in `default`, for a span without `krusta.tenant.id`).
+/// Issue #539: trace reads stay in the caller's tenant before any other rule. Spans are
+/// stored under their `krusta.tenant.id` (`default` without one), so a trace that names
+/// the caller's own run is still hidden when it was recorded in another tenant, and a
+/// trace id used in two tenants shows each tenant only its own spans.
 #[tokio::test]
 async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
     use krusta_core::connector::TraceExporter;
     use krusta_core::trace::attr::KRUSTA_TENANT_ID;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(100).unwrap());
     let router = Server::builder()
         .auth(Arc::new(TenantAuth))
         .tenancy(krusta_server::TenancyMode::Multi)
         .agent(Arc::new(FakeAgent::new("hello", hello_script())))
-        .traces(traces.clone())
+        .trace_store(traces.clone())
         .build()
         .unwrap()
         .router();
@@ -1670,7 +1671,10 @@ async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
         }
         spans.push(record);
     }
-    traces.export(&spans).await.unwrap();
+    krusta_core::connector::StoreExporter::new(traces.clone())
+        .export(&spans)
+        .await
+        .unwrap();
 
     let res = send(&router, as_tenant("acme", Method::GET, "/v1/traces", None)).await;
     let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
@@ -1679,16 +1683,28 @@ async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
         .iter()
         .filter_map(|t| t["trace_id"].as_str())
         .collect();
-    assert_eq!(ids, [in_acme.as_str()]);
+    let mut ids = ids;
+    ids.sort_unstable();
+    assert_eq!(ids, [in_acme.as_str(), mixed.as_str()]);
     for (trace, status) in [
         (&in_acme, StatusCode::OK),
         (&in_globex, StatusCode::NOT_FOUND),
         (&untagged, StatusCode::NOT_FOUND),
-        (&mixed, StatusCode::NOT_FOUND),
+        (&mixed, StatusCode::OK),
     ] {
         let uri = format!("/v1/traces/{trace}");
         let res = send(&router, as_tenant("acme", Method::GET, &uri, None)).await;
         assert_eq!(res.status(), status, "{trace}");
+        if status == StatusCode::OK {
+            let detail = json_body(res).await;
+            let tenants: Vec<&str> = detail["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["attributes"][KRUSTA_TENANT_ID].as_str())
+                .collect();
+            assert_eq!(tenants, ["acme"], "{trace}");
+        }
     }
 }
 
@@ -1697,7 +1713,7 @@ async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
 async fn traces_are_visible_to_the_owner_of_their_runs() {
     use krusta_core::connector::TraceExporter;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(100).unwrap());
     let auth = SimpleAuth::new()
         .token(TOKEN, "tester")
         .unwrap()
@@ -1706,7 +1722,7 @@ async fn traces_are_visible_to_the_owner_of_their_runs() {
     let server = Server::builder()
         .agent(Arc::new(FakeAgent::new("hello", hello_script())))
         .auth(Arc::new(auth))
-        .traces(traces.clone())
+        .trace_store(traces.clone())
         .build()
         .unwrap();
     let router = server.router();
@@ -1723,7 +1739,7 @@ async fn traces_are_visible_to_the_owner_of_their_runs() {
     let own = "a".repeat(32);
     let mixed = "b".repeat(32);
     let orphan = "c".repeat(32);
-    traces
+    krusta_core::connector::StoreExporter::new(traces.clone())
         .export(&[
             run_span(&own, 1, Some(&mine)),
             run_span(&mixed, 2, Some(&mine)),
@@ -1769,6 +1785,244 @@ async fn traces_are_unsupported_without_a_backend() {
     assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
     let res = send(&router, request(Method::GET, "/v1/traces/xyz", None)).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A server with authentication, the `hello` agent and an in-memory trace store.
+fn traced_server() -> (Router, Arc<krusta_core::memory::MemoryTraceStore>) {
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(100).unwrap());
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let router = Server::builder()
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .auth(Arc::new(auth))
+        .trace_store(traces.clone())
+        .build()
+        .unwrap()
+        .router();
+    (router, traces)
+}
+
+async fn listed_traces(router: &Router, uri: &str) -> Vec<String> {
+    let res = send(router, request(Method::GET, uri, None)).await;
+    assert_eq!(res.status(), StatusCode::OK, "{uri}");
+    let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+    page.items
+        .iter()
+        .filter_map(|t| t["trace_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// RFC 0013: `GET /v1/traces` filters on the root span by status, run, agent, thread and
+/// start time, and answers `400` for a value it cannot read.
+#[tokio::test]
+async fn trace_listings_filter_on_the_root_span() {
+    use krusta_core::connector::{StoreExporter, TraceExporter};
+    use krusta_core::trace::{SpanStatus, UnixNanos, attr};
+
+    let (router, traces) = traced_server();
+    let runs = start_runs(&router, &["hello", "hello"]).await;
+    let (early, late) = ("a".repeat(32), "b".repeat(32));
+    let mut first = run_span(&early, 1, Some(&runs[0]));
+    first.status = SpanStatus::Error {
+        message: "boom".into(),
+    };
+    first
+        .attributes
+        .insert(attr::GEN_AI_AGENT_NAME.into(), "hello".into());
+    let mut second = run_span(&late, 2, Some(&runs[1]));
+    second.start_time_unix_nano = UnixNanos(100);
+    second.end_time_unix_nano = UnixNanos(200);
+    StoreExporter::new(traces.clone())
+        .export(&[first, second])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        listed_traces(&router, "/v1/traces").await,
+        [late.clone(), early.clone()]
+    );
+    assert_eq!(
+        listed_traces(&router, "/v1/traces?status=error").await,
+        std::slice::from_ref(&early)
+    );
+    assert_eq!(
+        listed_traces(&router, "/v1/traces?status=ok").await,
+        std::slice::from_ref(&late)
+    );
+    let by_run = format!("/v1/traces?run_id={}", runs[1]);
+    assert_eq!(
+        listed_traces(&router, &by_run).await,
+        std::slice::from_ref(&late)
+    );
+    assert_eq!(
+        listed_traces(&router, "/v1/traces?agent_id=hello").await,
+        std::slice::from_ref(&early)
+    );
+    assert_eq!(
+        listed_traces(&router, "/v1/traces?start=50").await,
+        std::slice::from_ref(&late)
+    );
+    assert_eq!(
+        listed_traces(&router, "/v1/traces?end=50").await,
+        std::slice::from_ref(&early)
+    );
+    assert_eq!(
+        listed_traces(&router, "/v1/traces?thread_id=nobody").await,
+        Vec::<String>::new()
+    );
+    for bad in [
+        "status=lost",
+        "start=-1",
+        "start=soon",
+        "start=9&end=3",
+        "run_id=",
+        "agent_id=no%20spaces",
+    ] {
+        let res = send(
+            &router,
+            request(Method::GET, &format!("/v1/traces?{bad}"), None),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// RFC 0006: a trace whose summary does not list all its runs is read and checked span by
+/// span, and the detail of a trace cut at 10 000 spans is refused.
+#[tokio::test]
+async fn traces_with_partial_run_lists_are_checked_span_by_span() {
+    use krusta_core::connector::{MAX_TRACE_SPANS, StoreExporter, TraceExporter, TraceStore};
+    use krusta_core::page::PageRequest;
+    use krusta_core::trace::attr;
+
+    let (router, traces) = traced_server();
+    let mine = start_runs(&router, &["hello"]).await.remove(0);
+    let (bad_id, cut) = ("a".repeat(32), "b".repeat(32));
+    // A `krusta.run.id` that is not a run id: the summary's list is incomplete.
+    let mut odd = run_span(&bad_id, 2, None);
+    odd.attributes
+        .insert(attr::KRUSTA_RUN_ID.into(), "not a run id".into());
+    let spans: Vec<_> = (1..=u64::try_from(MAX_TRACE_SPANS).unwrap() + 1)
+        .map(|n| run_span(&cut, n, Some(&mine)))
+        .collect();
+    let exporter = StoreExporter::new(traces.clone());
+    exporter
+        .export(&[run_span(&bad_id, 1, Some(&mine)), odd])
+        .await
+        .unwrap();
+    for chunk in spans.chunks(5_000) {
+        exporter.export(chunk).await.unwrap();
+    }
+    let summary = traces
+        .query_traces(
+            &krusta_core::id::TenantId::local(),
+            &krusta_core::observe::TraceFilter::default(),
+            &PageRequest::first(10),
+        )
+        .await
+        .unwrap();
+    assert!(
+        summary
+            .items
+            .iter()
+            .all(|t| !t.run_ids_complete || t.trace_id.as_str() == cut)
+    );
+
+    // The cut trace's summary lists every run of the spans kept, so it is listed; its
+    // detail is refused, as the spans past the cut were never checked.
+    assert_eq!(
+        listed_traces(&router, "/v1/traces").await,
+        std::slice::from_ref(&cut)
+    );
+    for trace in [&bad_id, &cut] {
+        let res = send(
+            &router,
+            request(Method::GET, &format!("/v1/traces/{trace}"), None),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{trace}");
+    }
+}
+
+/// A trace store slower than the route's timeout answers `504 timeout`.
+#[tokio::test]
+async fn slow_trace_stores_time_out() {
+    use krusta_core::api::{TraceDetail, TraceSummary};
+    use krusta_core::connector::TraceStore;
+    use krusta_core::id::TenantId;
+    use krusta_core::observe::{SpanFilter, TraceFilter};
+    use krusta_core::page::PageRequest;
+    use krusta_core::trace::{SpanRecord, TraceId, UnixNanos};
+
+    struct Slow;
+
+    #[async_trait::async_trait]
+    impl TraceStore for Slow {
+        async fn write_spans(&self, _: &TenantId, _: &[SpanRecord]) -> Result<()> {
+            Ok(())
+        }
+        async fn get_trace(&self, _: &TenantId, _: &TraceId) -> Result<Option<TraceDetail>> {
+            std::future::pending().await
+        }
+        async fn query_traces(
+            &self,
+            _: &TenantId,
+            _: &TraceFilter,
+            _: &PageRequest,
+        ) -> Result<Page<TraceSummary>> {
+            std::future::pending().await
+        }
+        async fn query_spans(
+            &self,
+            _: &TenantId,
+            _: &SpanFilter,
+            _: &PageRequest,
+        ) -> Result<Page<SpanRecord>> {
+            std::future::pending().await
+        }
+        async fn prune(&self, _: UnixNanos, _: u32) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    let router = Server::builder()
+        .trace_store(Arc::new(Slow))
+        .trace_query_timeout(Duration::from_millis(20))
+        .build()
+        .unwrap()
+        .router();
+    let trace = "a".repeat(32);
+    for uri in ["/v1/traces".to_owned(), format!("/v1/traces/{trace}")] {
+        let res = send(&router, request(Method::GET, &uri, None)).await;
+        assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT, "{uri}");
+        assert_eq!(json_body(res).await["error"]["code"], "timeout", "{uri}");
+    }
+}
+
+#[test]
+fn trace_settings_are_checked_when_the_server_is_built() {
+    use krusta_core::observe::RetentionPolicy;
+
+    let day = RetentionPolicy::new(Duration::from_secs(86_400)).unwrap();
+    let err = Server::builder().trace_retention(day).build().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let store = Arc::new(krusta_core::memory::MemoryTraceStore::default());
+    let err = Server::builder()
+        .trace_store(store.clone())
+        .trace_query_timeout(Duration::ZERO)
+        .build()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    assert!(
+        Server::builder()
+            .trace_store(store)
+            .trace_retention(day)
+            .build()
+            .is_ok()
+    );
 }
 
 /// A store whose writes of suspended runs are slow, to widen race windows.

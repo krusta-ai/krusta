@@ -53,8 +53,9 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::{AuditSink, Store};
+use krusta_core::connector::{AuditSink, Store, TraceStore};
 use krusta_core::memory::MemoryStore;
+use krusta_core::observe::RetentionPolicy;
 use krusta_core::runner::AgentRunner;
 use krusta_core::{Error, ErrorCode, Result};
 use tower::{Layer, Service};
@@ -67,7 +68,6 @@ pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
 pub use scoped::Scoped;
 pub use state::ServerState;
-pub use traces::{MemoryTraces, TraceQuery};
 
 /// Environment variable read by [`Server::serve_from_env`].
 pub const ADDR_ENV: &str = "KRUSTA_ADDR";
@@ -117,7 +117,9 @@ enum StoreChoice {
 pub struct ServerBuilder {
     agents: Vec<Arc<dyn AgentRunner>>,
     store: StoreChoice,
-    traces: Option<Arc<dyn TraceQuery>>,
+    traces: Option<Arc<dyn TraceStore>>,
+    trace_retention: Option<RetentionPolicy>,
+    trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
@@ -174,9 +176,44 @@ impl ServerBuilder {
         self
     }
 
-    /// Serves `/v1/traces` from `traces`. Without it those routes answer `unsupported`.
-    pub fn traces(mut self, traces: Arc<dyn TraceQuery>) -> Self {
-        self.traces = Some(traces);
+    /// Serves the `/v1/traces` routes from `store` (RFC 0013): durable (`krusta-sqlite`,
+    /// `krusta-postgres`) or in memory ([`MemoryTraceStore`]). Without it those routes
+    /// answer `unsupported`. Agents write to the same store through a
+    /// [`StoreExporter`](krusta_core::connector::StoreExporter).
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use krusta_core::memory::MemoryTraceStore;
+    /// use krusta_server::Server;
+    ///
+    /// let server = Server::builder()
+    ///     .trace_store(Arc::new(MemoryTraceStore::default()))
+    ///     .build()?;
+    /// assert!(server.state().trace_store().is_some());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    ///
+    /// [`MemoryTraceStore`]: krusta_core::memory::MemoryTraceStore
+    pub fn trace_store(mut self, store: Arc<dyn TraceStore>) -> Self {
+        self.traces = Some(store);
+        self
+    }
+
+    /// Deletes traces whose root started more than `policy.max_age()` ago (RFC 0013,
+    /// Retention): while [`Server::serve`] runs, at boot and then every 10 minutes, 1000
+    /// traces per store call until a call deletes fewer. Needs a
+    /// [`trace_store`](Self::trace_store); without one, [`build`](Self::build) fails with
+    /// `invalid_input`. Default: traces are kept.
+    pub fn trace_retention(mut self, policy: RetentionPolicy) -> Self {
+        self.trace_retention = Some(policy);
+        self
+    }
+
+    /// How long a route waits for one trace store call before answering `timeout`.
+    /// Default: 10 seconds. A zero timeout makes [`build`](Self::build) fail with
+    /// `invalid_input`.
+    pub fn trace_query_timeout(mut self, timeout: Duration) -> Self {
+        self.trace_timeout = timeout;
         self
     }
 
@@ -281,12 +318,31 @@ impl ServerBuilder {
         self
     }
 
+    /// Checks the trace settings: a timeout longer than zero, and a store for a retention
+    /// policy.
+    fn check_traces(&self) -> Result<()> {
+        if self.trace_timeout.is_zero() {
+            return Err(Error::invalid_input(
+                "the trace query timeout must be longer than zero",
+            ));
+        }
+        if self.trace_retention.is_some() && self.traces.is_none() {
+            return Err(Error::invalid_input(
+                "a trace retention policy needs a trace store: call `ServerBuilder::trace_store`",
+            ));
+        }
+        Ok(())
+    }
+
     /// Builds the server. Fails with `conflict` on duplicate agent ids or overlapping
-    /// routes, and with `invalid_input` on an invalid [`StreamConfig`] or when
-    /// [`require_store`](Self::require_store) was called without a store.
+    /// routes, and with `invalid_input` on an invalid [`StreamConfig`], when
+    /// [`require_store`](Self::require_store) was called without a store, or on invalid
+    /// trace settings ([`trace_retention`](Self::trace_retention) without a trace store,
+    /// a zero [`trace_query_timeout`](Self::trace_query_timeout)).
     pub fn build(self) -> Result<Server> {
         self.streams.validate()?;
         self.recovery.validate()?;
+        self.check_traces()?;
         let store: Arc<dyn Store> = match self.store {
             StoreChoice::Given(store) => store,
             StoreChoice::InMemory => Arc::new(MemoryStore::default()),
@@ -316,7 +372,14 @@ impl ServerBuilder {
             self.streams,
             self.audit.clone(),
         ));
-        let state = ServerState::new(agents, store, runs, self.traces, self.audit);
+        let state = ServerState::new(
+            agents,
+            store,
+            runs,
+            self.traces,
+            self.trace_timeout,
+            self.audit,
+        );
 
         let auth_state = auth::AuthState {
             auth: self.auth,
@@ -355,6 +418,7 @@ impl ServerBuilder {
             router,
             has_auth,
             recovery: self.recovery,
+            trace_retention: self.trace_retention,
         })
     }
 }
@@ -404,6 +468,7 @@ pub struct Server {
     router: Router,
     has_auth: bool,
     recovery: RecoveryConfig,
+    trace_retention: Option<RetentionPolicy>,
 }
 
 impl std::fmt::Debug for Server {
@@ -422,6 +487,8 @@ impl Server {
             agents: Vec::new(),
             store: StoreChoice::InMemory,
             traces: None,
+            trace_retention: None,
+            trace_timeout: traces::DEFAULT_QUERY_TIMEOUT,
             audit: None,
             auth: None,
             tenancy: TenancyMode::default(),
@@ -512,6 +579,17 @@ impl Server {
             self.recovery.clone(),
             stop_rx.clone(),
         )));
+        // Aborted with the server: a round stopped midway resumes at the next boot.
+        let _retention_task =
+            self.state
+                .trace_store()
+                .zip(self.trace_retention)
+                .map(|(store, policy)| {
+                    AbortOnDrop(tokio::spawn(traces::run_retention(
+                        Arc::clone(store),
+                        policy,
+                    )))
+                });
         let (state, recovering) = (self.state.clone(), self.recovery.enabled);
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {

@@ -581,7 +581,8 @@ Additive within `v1`, described in the OpenAPI spec:
 | `POST /v1/spans/query` | `{ "filter": SpanFilter, "limit", "cursor" }` | `Page<SpanRecord>` |
 | `POST /v1/traces/aggregate` | `AggregateQuery` | `AggregateResult` |
 
-On `GET /v1/traces`, `start` and `end` are root start times in nanoseconds since the
+On `GET /v1/traces`, every parameter is a condition on the root span (`TraceFilter.root`):
+`start` and `end` are root start times in nanoseconds since the
 epoch (decimal, as `TimeRange`), `status` is `unset`, `ok` or `error`, and the other
 parameters take the ids' usual forms; an unknown value answers `400 invalid_input`.
 

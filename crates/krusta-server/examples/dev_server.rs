@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::connector::{Store, TraceExporter};
+use krusta_core::connector::{Store, StoreExporter, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
-use krusta_core::memory::MemoryStore;
+use krusta_core::memory::{MemoryStore, MemoryTraceStore};
 use krusta_core::message::{Message, Role};
 use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, Usage};
@@ -32,7 +32,7 @@ use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_core::{Error, Result};
-use krusta_server::{MemoryTraces, Server, SimpleAuth};
+use krusta_server::{Server, SimpleAuth};
 use serde_json::{Map, Value, json};
 
 /// Id of the preloaded trace.
@@ -202,8 +202,10 @@ async fn main() -> Result<()> {
     run.transition(RunStatus::Running)?;
     run.transition(RunStatus::Completed)?;
     store.put_run(&run).await?;
-    let traces = Arc::new(MemoryTraces::new(100)?);
-    traces.export(&[preloaded_trace(&run.id)]).await?;
+    let traces = Arc::new(MemoryTraceStore::new(100)?);
+    StoreExporter::new(Arc::clone(&traces))
+        .export(&[preloaded_trace(&run.id)])
+        .await?;
     let echo = Echo {
         id: AgentId::try_from("echo")?,
         store: Arc::clone(&store),
@@ -213,7 +215,7 @@ async fn main() -> Result<()> {
     let server = Server::builder()
         .agent(Arc::new(echo))
         .store(store)
-        .traces(traces)
+        .trace_store(traces)
         .auth(Arc::new(SimpleAuth::new().token(token, USER)?))
         .build()?;
 

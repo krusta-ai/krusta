@@ -544,7 +544,7 @@ async fn trace_reads_record_nothing() {
     use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 
     let sink = Arc::new(MemoryAuditSink::new());
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(100).unwrap());
     let auth = SimpleAuth::new()
         .token(TOKEN, "tester")
         .unwrap()
@@ -554,7 +554,7 @@ async fn trace_reads_record_nothing() {
         .agent(Agent::new(two_calls()))
         .auth(Arc::new(auth))
         .audit(sink.clone())
-        .traces(traces.clone())
+        .trace_store(traces.clone())
         .build()
         .unwrap()
         .router();
@@ -562,7 +562,7 @@ async fn trace_reads_record_nothing() {
     let trace = "a".repeat(32);
     let mut attributes = serde_json::Map::new();
     attributes.insert(attr::KRUSTA_RUN_ID.into(), mine.as_str().into());
-    traces
+    krusta_core::connector::StoreExporter::new(traces.clone())
         .export(&[SpanRecord {
             trace_id: TraceId::try_from(trace.as_str()).unwrap(),
             span_id: SpanId::try_from("0000000000000001").unwrap(),
