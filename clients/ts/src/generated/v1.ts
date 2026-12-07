@@ -844,6 +844,10 @@ export interface components {
              */
             thread_id?: components["schemas"]["ThreadId"] | null;
         };
+        /** @description Identifier of a experiment. */
+        ExperimentId: string;
+        /** @description Identifier of a dataset item. */
+        DatasetItemId: string;
         /**
          * Format: int64
          * @description Milliseconds since the Unix epoch (UTC).
@@ -898,6 +902,16 @@ export interface components {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable message. Not stable: do not parse it. */
             message: string;
+        };
+        /**
+         * @description The experiment item a run belongs to. Stored on the run, so recovery skips it, online
+         *     scoring ignores it, and the trace shows where it came from.
+         */
+        ExperimentRef: {
+            /** @description The experiment. */
+            experiment_id: components["schemas"]["ExperimentId"];
+            /** @description The dataset item the run is for. */
+            item_id: components["schemas"]["DatasetItemId"];
         };
         /**
          * @description Which limit of a budget was reached.
@@ -1032,6 +1046,11 @@ export interface components {
              *     `failed` without `error`) is invalid and rejected.
              */
             error?: components["schemas"]["ErrorBody"] | null;
+            /**
+             * @description The experiment item the run belongs to, when an experiment started it (RFC 0017).
+             *     Recovery never restarts such a run, and online scoring ignores it.
+             */
+            experiment?: components["schemas"]["ExperimentRef"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /**
@@ -1271,6 +1290,11 @@ export interface components {
              *     `failed` without `error`) is invalid and rejected.
              */
             error?: components["schemas"]["ErrorBody"] | null;
+            /**
+             * @description The experiment item the run belongs to, when an experiment started it (RFC 0017).
+             *     Recovery never restarts such a run, and online scoring ignores it.
+             */
+            experiment?: components["schemas"]["ExperimentRef"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /**
@@ -1395,6 +1419,11 @@ export interface components {
              *     `failed` without `error`) is invalid and rejected.
              */
             error?: components["schemas"]["ErrorBody"] | null;
+            /**
+             * @description The experiment item the run belongs to, when an experiment started it (RFC 0017).
+             *     Recovery never restarts such a run, and online scoring ignores it.
+             */
+            experiment?: components["schemas"]["ExperimentRef"] | null;
             /** @description Unique id. */
             id: components["schemas"]["RunId"];
             /**
@@ -2164,8 +2193,6 @@ export interface components {
             /** @constant */
             type: "unknown";
         };
-        /** @description Identifier of a dataset item. */
-        DatasetItemId: string;
         /** @description Stable name of a scorer. */
         ScorerName: string;
         /** @description Where an item came from. */
@@ -2454,8 +2481,6 @@ export interface components {
             /** @constant */
             type: "unknown";
         };
-        /** @description Identifier of a experiment. */
-        ExperimentId: string;
         /** @description What a score is about. A trace when there is one, so the trace view shows it. */
         ScoreTarget: {
             /** @description The run the score is about, when known. */

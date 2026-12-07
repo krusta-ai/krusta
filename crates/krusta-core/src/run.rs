@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorBody, Result};
+use crate::experiment::ExperimentRef;
 use crate::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
 use crate::principal::Principal;
 use crate::time::Timestamp;
@@ -337,6 +338,10 @@ pub struct Run {
     /// [`trace_id`](Self::trace_id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_span_id: Option<SpanId>,
+    /// The experiment item the run belongs to, when an experiment started it (RFC 0017).
+    /// Recovery never restarts such a run, and online scoring ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<ExperimentRef>,
     /// Set exactly when `status` is `failed`; a run with `error` and any other status (or
     /// `failed` without `error`) is invalid and rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,6 +402,9 @@ pub struct RunRecord {
     /// The root span of that segment ([`Run::root_span_id`]).
     #[serde(default)]
     pub root_span_id: Option<SpanId>,
+    /// The experiment item the run belongs to ([`Run::experiment`]).
+    #[serde(default)]
+    pub experiment: Option<ExperimentRef>,
     /// Why the run failed ([`Run::error`]). Must be set exactly when `status` is `failed`,
     /// or the conversion to [`Run`] fails.
     #[serde(default)]
@@ -446,6 +454,7 @@ impl TryFrom<RunRecord> for Run {
             usage_through_seq: r.usage_through_seq,
             trace_id: r.trace_id,
             root_span_id: r.root_span_id,
+            experiment: r.experiment,
             error: r.error,
             pause: r.pause,
             created_at: r.created_at,
@@ -471,6 +480,7 @@ impl Run {
             usage_through_seq: None,
             trace_id: None,
             root_span_id: None,
+            experiment: None,
             error: None,
             pause: None,
             created_at: now,
@@ -625,6 +635,27 @@ mod tests {
         for field in ["agent_version", "usage_through_seq", "pause"] {
             assert!(json.get(field).is_none(), "{field}");
         }
+    }
+
+    #[test]
+    fn experiment_runs_keep_their_item() {
+        use crate::experiment::ExperimentRef;
+        use crate::id::{DatasetItemId, ExperimentId};
+
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        let json = serde_json::to_value(&run).unwrap();
+        assert!(json.get("experiment").is_none());
+
+        run.experiment = Some(ExperimentRef::new(
+            ExperimentId::try_from("exp_1").unwrap(),
+            DatasetItemId::try_from("dsi_1").unwrap(),
+        ));
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(
+            json["experiment"],
+            serde_json::json!({"experiment_id": "exp_1", "item_id": "dsi_1"})
+        );
+        assert_eq!(serde_json::from_value::<Run>(json).unwrap(), run);
     }
 
     #[test]

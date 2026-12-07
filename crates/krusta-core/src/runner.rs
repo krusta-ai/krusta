@@ -40,8 +40,10 @@ use futures_core::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::dataset::MockSet;
 use crate::error::{Error, Result};
 use crate::event::RunEvent;
+use crate::experiment::ExperimentRef;
 use crate::id::{AgentId, ResourceId, RunId, ThreadId, UserId};
 use crate::message::Message;
 use crate::principal::{Caller, Principal};
@@ -263,6 +265,15 @@ pub struct RunInput {
     pub messages: Vec<Message>,
     /// Who is calling.
     pub context: RequestContext,
+    /// Serve tool calls from these recorded results (an experiment item, RFC 0017). A
+    /// runner that honours it says so with [`AgentRunner::supports_tool_mocks`]; its tool
+    /// loop checks the set after argument validation and before the policy chain.
+    pub tool_mocks: Option<Arc<MockSet>>,
+    /// The experiment item the run belongs to (RFC 0017), stored as
+    /// [`Run::experiment`](crate::run::Run::experiment): recovery skips such a run, online
+    /// scoring ignores it, and it never waits (an approval or any other durable wait
+    /// fails it instead).
+    pub experiment: Option<ExperimentRef>,
 }
 
 impl RunInput {
@@ -274,6 +285,8 @@ impl RunInput {
             resource_id: None,
             messages,
             context: RequestContext::default(),
+            tool_mocks: None,
+            experiment: None,
         }
     }
 
@@ -297,6 +310,20 @@ impl RunInput {
         self.context = context;
         self
     }
+
+    /// Serves tool calls from `mocks` (see [`RunInput::tool_mocks`]).
+    #[must_use]
+    pub fn with_tool_mocks(mut self, mocks: Arc<MockSet>) -> Self {
+        self.tool_mocks = Some(mocks);
+        self
+    }
+
+    /// Marks the run as an experiment item's (see [`RunInput::experiment`]).
+    #[must_use]
+    pub fn with_experiment(mut self, experiment: ExperimentRef) -> Self {
+        self.experiment = Some(experiment);
+        self
+    }
 }
 
 /// Something a server can run: an agent today, a workflow later. See the
@@ -313,6 +340,13 @@ pub trait AgentRunner: Send + Sync {
 
     /// Tools the agent can call.
     fn tools(&self) -> Vec<ToolSpec>;
+
+    /// Whether this runner honours [`RunInput::tool_mocks`] (RFC 0017). Provided: `false`,
+    /// so an experiment never sends mocks to a runner that would ignore them and run the
+    /// real tools; `krusta-agent`'s agents return `true`.
+    fn supports_tool_mocks(&self) -> bool {
+        false
+    }
 
     /// Starts a run.
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
@@ -341,6 +375,53 @@ mod tests {
 
     fn ana() -> RequestContext {
         RequestContext::for_user(UserId::try_from("ana").unwrap())
+    }
+
+    #[test]
+    fn run_inputs_carry_mocks_and_their_experiment() {
+        use crate::dataset::UnmockedToolPolicy;
+        use crate::experiment::ExperimentRef;
+        use crate::id::{DatasetItemId, ExperimentId};
+
+        let run_id = RunId::try_from("run_1").unwrap();
+        let plain = RunInput::new(run_id.clone(), Vec::new());
+        assert!(plain.tool_mocks.is_none() && plain.experiment.is_none());
+
+        let mocks = Arc::new(MockSet::new(Vec::new(), UnmockedToolPolicy::Deny));
+        let item = ExperimentRef::new(
+            ExperimentId::try_from("exp_1").unwrap(),
+            DatasetItemId::try_from("dsi_1").unwrap(),
+        );
+        let input = RunInput::new(run_id, Vec::new())
+            .with_tool_mocks(Arc::clone(&mocks))
+            .with_experiment(item.clone());
+        assert!(
+            input
+                .tool_mocks
+                .is_some_and(|set| Arc::ptr_eq(&set, &mocks))
+        );
+        assert_eq!(input.experiment, Some(item));
+    }
+
+    struct Plain(AgentId);
+
+    #[async_trait]
+    impl AgentRunner for Plain {
+        fn id(&self) -> &AgentId {
+            &self.0
+        }
+        fn tools(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+        async fn start(&self, _input: RunInput) -> Result<BoxStream<'static, RunEvent>> {
+            Err(Error::unsupported("not run in this test"))
+        }
+    }
+
+    #[test]
+    fn runners_do_not_serve_mocks_unless_they_say_so() {
+        let runner = Plain(AgentId::try_from("plain").unwrap());
+        assert!(!runner.supports_tool_mocks());
     }
 
     #[test]
