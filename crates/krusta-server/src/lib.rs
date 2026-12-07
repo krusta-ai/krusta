@@ -490,7 +490,7 @@ impl Server {
             }
         };
         // Stopped first, so it cannot take the lease again: another server can lead at once.
-        drop(recovery_task);
+        recovery_task.stop().await;
         recovery::release_lease(&state).await;
         result
     }
@@ -507,6 +507,15 @@ impl Server {
 
 /// Aborts a task when dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    /// Aborts the task and waits until it has stopped.
+    async fn stop(mut self) {
+        self.0.abort();
+        // Cancelled, or ended before the abort: either way it no longer runs.
+        drop((&mut self.0).await);
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

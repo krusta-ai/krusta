@@ -44,8 +44,8 @@ pub struct RecoveryConfig {
     /// claims turns it off by itself.
     pub enabled: bool,
     /// How often the loop runs, starting at boot. Default 60 seconds. The leader lease
-    /// lasts two intervals, at most a day: past half a day, it lapses between rounds and
-    /// any server may lead the next one.
+    /// lasts two intervals, at most a day: past half a day, a leader that misses one round
+    /// loses it, and past a day, it lapses between rounds and any server may lead.
     pub interval: Duration,
     /// How long after a claim expires its run is restarted, at most one day. Default 30
     /// seconds.
@@ -186,9 +186,10 @@ fn log_failed_round(err: &Error) {
 /// One round: takes or keeps the leader lease and, holding it, restarts the lapsed runs
 /// this server has the agent for. Returns how many it restarted.
 ///
-/// A leader that skipped a run for want of its agent gives the lease up after the round,
-/// so that, when servers host different agents, another one can lead the next round and
-/// restart it. The round stops early when this server is at capacity.
+/// A leader that skipped a run, for want of its agent or because it is at capacity (which
+/// ends the round), gives the lease up after the round, so that another server can lead
+/// the next one and restart it. Restarts run one after another: a round that outlasts the
+/// lease may overlap the next leader's, which is harmless since `claim_run` decides.
 pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Result<usize> {
     let store = state.store();
     let runs = state.runs();
@@ -206,7 +207,10 @@ pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Resul
             Restart::Started => restarted += 1,
             Restart::NotNeeded | Restart::Failed => {}
             Restart::NoAgent => skipped = true,
-            Restart::Full => break,
+            Restart::Full => {
+                skipped = true;
+                break;
+            }
         }
     }
     if skipped {

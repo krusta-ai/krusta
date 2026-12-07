@@ -778,7 +778,8 @@ impl RunManager {
     /// Restarts the run of `lapsed`, a claim that lapsed while its run was active (RFC 0012,
     /// recovery), with `agent`: takes the claim with a TTL doubled per takeover, so a run
     /// that keeps losing its workers gets more time, and starts the run again from its
-    /// queued-run record, from the start. `Ok(None)` when another worker took it first or
+    /// queued-run record, from the start. The growth counts from the listed claim's
+    /// takeovers. `Ok(None)` when another worker took it first or
     /// it is no longer active. A run whose record is gone or corrupt can never restart: it
     /// is stored as failed. `rate_limited` at capacity, before the claim is touched, so the
     /// run stays listed for a later round.
@@ -852,8 +853,8 @@ impl RunManager {
     }
 
     /// Stores `run`, which recovery cannot restart, as failed with `err` under `held`'s
-    /// fence, gives up the claim, and returns `err`. When the failed run cannot be stored,
-    /// the claim is left to lapse.
+    /// fence, deletes its queued-run record, gives up the claim, and returns `err`. When the
+    /// failed run cannot be stored, the claim is left to lapse.
     async fn fail_unrestartable(
         &self,
         tenant: &TenantId,
@@ -863,15 +864,28 @@ impl RunManager {
     ) -> Error {
         let from = run.status();
         let mut failed = run;
-        let stored = match failed.fail(&err) {
-            Ok(()) => self
-                .transition_stored(tenant, &failed, from, Some(held))
-                .await
-                .inspect_err(|store_err| {
-                    log_store_error(&failed.id, store_err, "could not store the failed run");
-                })
-                .is_ok(),
-            Err(_) => false,
+        if failed
+            .fail(&Error::from(crate::error::public_body(&err)))
+            .is_err()
+        {
+            held.abandon();
+            return err;
+        }
+        let stored = match self
+            .transition_stored(tenant, &failed, from, Some(held))
+            .await
+        {
+            Ok(moved) => {
+                // Not moved: the run changed meanwhile, and its record is its own business.
+                if moved {
+                    self.delete_queued_run(tenant, &failed.id).await;
+                }
+                true
+            }
+            Err(store_err) => {
+                log_store_error(&failed.id, &store_err, "could not store the failed run");
+                false
+            }
         };
         held.finish(self.store.as_ref(), stored).await;
         err
