@@ -361,7 +361,8 @@ impl Error {
     }
 
     /// Records how long the other side asked to wait before a retry (an HTTP
-    /// `Retry-After`). Retry loops wait this long instead of their own backoff.
+    /// `Retry-After`). Retry loops wait this long instead of their own backoff, up to their own
+    /// maximum wait.
     ///
     /// ```
     /// use std::time::Duration;

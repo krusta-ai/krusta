@@ -262,7 +262,9 @@ mod tests {
             "attributes": {},
         });
         assert!(serde_json::from_value::<ObserveEvent>(bad).is_err());
-        let unknown = serde_json::from_value::<ObserveEvent>(json!({"type": "log"})).unwrap();
+        let unknown =
+            serde_json::from_value::<ObserveEvent>(json!({"type": "from_a_newer_version"}))
+                .unwrap();
         assert_eq!(unknown, ObserveEvent::Unknown);
         assert_eq!(unknown.signal(), None);
     }

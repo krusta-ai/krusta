@@ -125,7 +125,8 @@ pub trait ObserveSink: Send + Sync {
 
     /// Waits, at most `timeout`, until the events of one trace emitted before this call
     /// are exported or dropped, sending the batches that hold them at once. What the agent
-    /// awaits at the end of a run. The default returns `Ok(())` at once, so a sink that
+    /// awaits at the end of a run. Unlike `flush`, it closes no metric window and calls
+    /// no exporter's `flush`. The default returns `Ok(())` at once, so a sink that
     /// cannot wait per trace never turns each run end into a global flush.
     async fn flush_trace(
         &self,
@@ -342,5 +343,42 @@ mod tests {
             1
         );
         assert!(format!("{adapter:?}").contains("shut_down: true"));
+    }
+
+    /// Counts `flush_trace` calls, so the test sees whether `Arc` and `Box` forward it
+    /// instead of falling back to the default.
+    #[derive(Default)]
+    struct TraceFlushes(Mutex<usize>);
+
+    #[async_trait]
+    impl ObserveSink for TraceFlushes {
+        fn emit(&self, _event: ObserveEvent) {}
+
+        async fn flush(&self, _timeout: Duration) -> Result<()> {
+            Ok(())
+        }
+
+        async fn flush_trace(
+            &self,
+            _tenant: &TenantId,
+            _trace_id: &TraceId,
+            _timeout: Duration,
+        ) -> Result<()> {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn arc_and_box_forward_flush_trace() {
+        let sink = Arc::new(TraceFlushes::default());
+        let boxed: Box<dyn ObserveSink> = Box::new(Arc::clone(&sink));
+        let (tenant, trace) = (TenantId::local(), TraceId::from_u128(1));
+        let timeout = Duration::from_secs(1);
+        boxed.flush_trace(&tenant, &trace, timeout).await.unwrap();
+        ObserveSink::flush_trace(&sink, &tenant, &trace, timeout)
+            .await
+            .unwrap();
+        assert_eq!(*sink.0.lock().unwrap_or_else(PoisonError::into_inner), 2);
     }
 }
