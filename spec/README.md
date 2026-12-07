@@ -27,8 +27,4 @@ Rules:
   know to it instead of failing. The schemas list the values known to this version.
   Other enums (`RunStatus`, `Role`, `MediaSource`, ...) are closed: a new value there,
   like removing or renaming anything, requires `v2`.
-- Clients must ignore unknown fields. Servers ignore unknown fields in request bodies,
-  except in the trace and span query requests (`TraceQueryRequest`, `SpanQueryRequest`,
-  `AggregateQuery` and the filters inside them), which answer `invalid_input` naming the
-  field: a condition the server dropped would widen the answer. Their schemas say
-  `additionalProperties: false`. `GET /v1/traces` refuses unknown query parameters too.
+- Clients must ignore unknown fields.
