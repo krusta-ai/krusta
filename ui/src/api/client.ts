@@ -52,16 +52,22 @@ export function setServer(apiUrl: string): void {
 }
 
 /**
- * Reads `?token=` (and `?server=`) once, stores the token for that server (the default
- * when `?server=` is absent or not offered), switches to it and removes both from the
- * address bar.
+ * Reads `?token=` and `?server=` once and removes them from the address bar. The token is
+ * stored for the server the link names (the default without `?server=`) and the Studio
+ * switches to it; a token for a server this Studio does not offer is dropped.
  */
 export function captureTokenFromUrl(): void {
   const url = new URL(window.location.href);
   const token = url.searchParams.get("token");
-  if (token === null) return;
-  setServer(linkServer(studioConfig.apiUrls, url.searchParams.get("server")));
-  setToken(token);
+  const server = url.searchParams.get("server");
+  if (token === null && server === null) return;
+  if (token !== null) {
+    const target = linkServer(studioConfig.apiUrls, server);
+    if (target !== null) {
+      setServer(target);
+      setToken(token);
+    }
+  }
   url.searchParams.delete("token");
   url.searchParams.delete("server");
   window.history.replaceState(window.history.state, "", url);

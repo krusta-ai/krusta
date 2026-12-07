@@ -296,8 +296,10 @@ impl HttpUrl {
         if !host_ok {
             return Err(invalid("has an invalid host"));
         }
-        if authority.as_str().ends_with(':') {
-            return Err(invalid("has an empty port"));
+        // Without `@`, the authority is exactly `host[:port]`; `Uri` does not check the
+        // port, so it must parse as a number from 0 to 65535.
+        if authority.as_str().len() > host.len() && authority.port_u16().is_none() {
+            return Err(invalid("has an invalid port"));
         }
         if uri.query().is_some() {
             return Err(invalid("must not have a query"));
@@ -332,8 +334,9 @@ fn content_security_policy(servers: &[HttpUrl], assets: Option<&HttpUrl>) -> Hea
          connect-src 'self'{connect}; object-src 'none'; base-uri 'self'; \
          form-action 'self'; frame-ancestors 'none'"
     );
-    // Every origin passed `Uri` parsing, which only accepts visible ASCII, so the value
-    // is always a valid header; the fallback keeps the strictest policy regardless.
+    // Every origin passed the host and port checks of `HttpUrl::parse` (letters, digits,
+    // `-`, `.`, `:`, brackets), so the value is always a valid
+    // header; the fallback keeps the strictest policy regardless.
     HeaderValue::from_str(&policy).unwrap_or_else(|_| {
         HeaderValue::from_static(
             "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
@@ -449,6 +452,10 @@ mod tests {
             "https://x.com:",
             "https://cdn;script-src",
             "https://[zz]",
+            "https://x.com:1;b",
+            "https://x.com:a'b",
+            "http://[::1]:x;y",
+            "https://x.com:99999",
             "javascript:alert(1)",
         ] {
             let err = Studio::builder().server_url(input).build().unwrap_err();

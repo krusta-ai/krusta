@@ -69,8 +69,12 @@ describe("linkServer", () => {
     expect(linkServer(urls, "https://b.example.com/v1")).toBe("https://b.example.com/v1");
   });
 
-  it("is the default otherwise, whatever was picked before", () => {
+  it("is the default without a server, whatever was picked before", () => {
     expect(linkServer(urls, null)).toBe("https://a.example.com/v1");
-    expect(linkServer(urls, "https://evil.example.com/v1")).toBe("https://a.example.com/v1");
+  });
+
+  it("is none for a server the Studio does not offer", () => {
+    expect(linkServer(urls, "https://evil.example.com/v1")).toBeNull();
+    expect(linkServer(urls, "https://b.example.com/v1/")).toBeNull();
   });
 });

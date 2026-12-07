@@ -61,10 +61,12 @@ export function tokenKey(apiUrl: string): string {
 }
 
 /**
- * The server a `?token=` link is for: the one named by `?server=` when the Studio offers
- * it, else the default. Never the server last picked in this browser, so a link's token
- * cannot reach a server it was not issued for.
+ * The server a `?token=` link is for: the default without `?server=`, the named server
+ * when the Studio offers it, and `null` (drop the token) when it does not. Never the
+ * server last picked in this browser, so a link's token cannot reach a server it was not
+ * issued for.
  */
-export function linkServer(apiUrls: readonly string[], serverParam: string | null): string {
-  return chooseServer(apiUrls, serverParam);
+export function linkServer(apiUrls: readonly string[], serverParam: string | null): string | null {
+  if (serverParam === null) return chooseServer(apiUrls, null);
+  return apiUrls.includes(serverParam) ? serverParam : null;
 }

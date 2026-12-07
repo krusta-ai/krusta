@@ -158,14 +158,16 @@ where
     };
     let on_path =
         move |Path(path): Path<String>| async move { serve_path::<E>(&studio, path).await };
+    let mut on_index = get(on_index);
     let mut on_path = get(on_path);
     if prefix.is_empty() {
-        // At the root the wildcard sees every path no other route claims: answer other
+        // At the root the Studio sees every path no other route claims: answer other
         // methods `404`, like a router without the Studio, rather than `405`.
+        on_index = on_index.fallback(|| async { StatusCode::NOT_FOUND });
         on_path = on_path.fallback(|| async { StatusCode::NOT_FOUND });
     }
     let mut router = Router::new()
-        .route(&index, get(on_index))
+        .route(&index, on_index)
         .route(&wildcard, on_path);
     if !prefix.is_empty() {
         let redirect = Redirect::permanent(&index);
@@ -638,6 +640,8 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
         let response = call(Method::POST, "/v1/nope").await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = call(Method::POST, "/").await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let response = call(Method::POST, "/hook").await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
