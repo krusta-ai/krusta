@@ -71,7 +71,8 @@ return 'ok'
 /// server's clock, under a current claim.
 ///
 /// KEYS: claim, journal. ARGV: generation, seq, expected attempt, next attempt (empty when
-/// there is none). Returns `'stale'`, `'missing'`, `'conflict'` or `'ok'`.
+/// there is none). Returns `'stale'`, `'missing'`, `'conflict'`, `'exhausted'` (started at
+/// the last attempt) or `'ok'`.
 pub(crate) static RETRY_STEP: LazyLock<Script> = LazyLock::new(|| {
     script(&format!(
         r"{STEP}
@@ -82,8 +83,11 @@ local s = step(ARGV[2])
 if not s then
   return 'missing'
 end
-if s[1] ~= 'started' or s[2] ~= ARGV[3] or ARGV[4] == '' then
+if s[1] ~= 'started' or s[2] ~= ARGV[3] then
   return 'conflict'
+end
+if ARGV[4] == '' then
+  return 'exhausted'
 end
 redis.call('HSET', KEYS[2], ARGV[2] .. '.attempt', ARGV[4], ARGV[2] .. '.started_at', int(now))
 return 'ok'
@@ -212,7 +216,7 @@ pub(crate) fn record(
         _,
     ] = values
     else {
-        return if values.first().is_none_or(Option::is_none) {
+        return if values.iter().all(Option::is_none) {
             Ok(None)
         } else {
             Err(corrupt(run, seq, "an incomplete record"))
@@ -317,6 +321,15 @@ mod tests {
                 None,
                 Some("[]"),
                 None,
+            ],
+            [
+                None,
+                Some(started),
+                Some("1"),
+                Some("5"),
+                None,
+                None,
+                Some("started"),
             ],
         ] {
             let err = record(&tenant, &run, 0, &values(bad)).unwrap_err();

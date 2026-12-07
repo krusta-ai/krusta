@@ -285,6 +285,9 @@ fn step_written(answer: &str, fence: &Fence, run: &RunId, seq: u64, attempt: u32
         "conflict" => Err(Error::conflict(format!(
             "step {seq} of run `{run}` is no longer started at attempt {attempt}"
         ))),
+        "exhausted" => Err(Error::conflict(format!(
+            "step {seq} of run `{run}` has no attempts left"
+        ))),
         other => Err(Error::new(
             ErrorCode::Backend,
             format!("an unexpected answer `{other}` from a Redis journal script"),

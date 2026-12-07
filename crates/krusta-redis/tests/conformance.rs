@@ -184,6 +184,63 @@ async fn journal_writes_keep_stored_json_exact() {
     redis.cleanup().await;
 }
 
+/// A record started at the last attempt (`u32::MAX`) cannot be retried again: `conflict`,
+/// and the record is unchanged.
+#[tokio::test]
+async fn a_step_at_the_last_attempt_is_not_retried() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::connector::RunStore;
+    use krusta_core::id::{AgentId, TenantId, WorkerId};
+    use krusta_core::journal::{StepKind, StepRecord};
+    use krusta_core::run::Run;
+    use krusta_core::time::Timestamp;
+
+    let Some(redis) = TestRedis::connect("journal_attempts").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let local = TenantId::local();
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let ClaimOutcome::Claimed(claim) = store
+        .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap()
+    else {
+        panic!("the first claim was not taken");
+    };
+    let fence = claim.fence();
+
+    let mut last = StepRecord::started(
+        local.clone(),
+        run.id.clone(),
+        0,
+        StepKind::ModelCall { model: "m".into() },
+        Timestamp::now(),
+    );
+    store.begin_step(&local, &last, &fence).await.unwrap();
+    let mut conn = redis.conn.clone();
+    let _: () = krusta_redis::redis::cmd("HSET")
+        .arg(format!("{prefix}t/{local}/run_steps:{}", run.id))
+        .arg("0.attempt")
+        .arg(u32::MAX)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let err = store
+        .retry_step(&local, &run.id, 0, u32::MAX, &fence)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), krusta_core::ErrorCode::Conflict, "{err}");
+    last.attempt = u32::MAX;
+    assert_eq!(
+        store.get_step(&local, &run.id, 0).await.unwrap(),
+        Some(last)
+    );
+    redis.cleanup().await;
+}
+
 /// Run claims and recovery leases (RFC 0012), on fresh prefixes: every check sees only its
 /// own keys, the cross-tenant lapsed index included.
 #[tokio::test]
