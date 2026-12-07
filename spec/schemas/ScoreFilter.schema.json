@@ -15,10 +15,17 @@
       "type": "string"
     },
     "PrincipalKey": {
+      "anyOf": [
+        {
+          "maxLength": 261,
+          "pattern": "^user:[^\u0000-\u001f-]+$"
+        },
+        {
+          "maxLength": 144,
+          "pattern": "^service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$"
+        }
+      ],
       "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
-      "maxLength": 261,
-      "minLength": 6,
-      "pattern": "^(user:[^\\u0000-\\u001f\\u007f-\\u009f]+|service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*)$",
       "type": "string"
     },
     "RunId": {

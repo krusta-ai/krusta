@@ -542,7 +542,7 @@ impl FeedbackRequest {
                     || value > max
                 {
                     return Err(Error::invalid_input(
-                        "a scale value needs finite `value`, `min` and `max`, with `min` < `max` and `value` between them",
+                        "a scale value needs finite `value`, `min` and `max` with a finite range `max - min`, `min` < `max` and `value` between them",
                     ));
                 }
                 details = Map::from_iter([

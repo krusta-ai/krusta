@@ -37,7 +37,7 @@ fn generate_raw(prefix: &str) -> String {
 
 /// JSON Schema pattern of the ids [`validate_id`] accepts: allowed characters, at least one
 /// of them not a dot. No look-around, so it works in ECMAScript and in Go (RE2).
-const ID_PATTERN: &str = "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$";
+pub(crate) const ID_PATTERN: &str = "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$";
 
 fn validate_id(kind: &str, value: &str) -> Result<(), Error> {
     if value.is_empty() || value.len() > MAX_ID_LEN {
@@ -301,6 +301,11 @@ impl TenantId {
 /// Maximum length of a [`UserId`], in characters.
 pub const MAX_USER_ID_LEN: usize = 256;
 
+/// JSON Schema pattern of the user ids [`UserId`] accepts: no control characters. The
+/// class holds the characters themselves, which JSON escapes as `\u0000`, not regex
+/// `\u` escapes, which Go's RE2 does not take.
+pub(crate) const USER_ID_PATTERN: &str = "^[^\u{0}-\u{1f}\u{7f}-\u{9f}]+$";
+
 /// A user, as the application's authenticator names it (RFC 0011).
 ///
 /// Not a `define_id!` id: user ids come from identity providers (emails, `auth0|123`), so
@@ -433,7 +438,7 @@ impl schemars::JsonSchema for UserId {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_USER_ID_LEN,
-            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "pattern": USER_ID_PATTERN,
             "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters."
         })
     }

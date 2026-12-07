@@ -12,7 +12,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::id::{AgentId, MAX_ID_LEN, MAX_USER_ID_LEN, RunId, ServiceAccountId, TenantId, UserId};
+use crate::id::{
+    AgentId, ID_PATTERN, MAX_ID_LEN, MAX_USER_ID_LEN, RunId, ServiceAccountId, TenantId,
+    USER_ID_PATTERN, UserId,
+};
 use crate::scope::Scope;
 
 /// The deepest `on_behalf_of` chain a [`Principal`] may have: an agent acting for an agent
@@ -214,13 +217,14 @@ impl TryFrom<PrincipalRepr> for Principal {
 #[serde(try_from = "String", into = "String")]
 pub struct PrincipalKey(String);
 
-/// Longest key, in characters: `service_account:` and the longest service account id, or
-/// `user:` and the longest user id, whichever is longer.
-const MAX_PRINCIPAL_KEY_LEN: usize = {
-    let service = "service_account:".len() + MAX_ID_LEN;
-    let user = "user:".len() + MAX_USER_ID_LEN;
-    if service > user { service } else { user }
-};
+const USER_PREFIX: &str = "user:";
+const SERVICE_ACCOUNT_PREFIX: &str = "service_account:";
+
+/// `pattern` (an anchored id pattern) with `prefix` after its `^`, so the key's schema
+/// follows the id's.
+fn with_prefix(prefix: &str, pattern: &str) -> String {
+    format!("^{prefix}{}", pattern.trim_start_matches('^'))
+}
 
 impl TryFrom<&str> for PrincipalKey {
     type Error = Error;
@@ -269,10 +273,16 @@ impl JsonSchema for PrincipalKey {
         schemars::json_schema!({
             "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
             "type": "string",
-            "minLength": 6,
-            "maxLength": MAX_PRINCIPAL_KEY_LEN,
-            // The `UserId` and `ServiceAccountId` rules after their prefixes.
-            "pattern": "^(user:[^\\u0000-\\u001f\\u007f-\\u009f]+|service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*)$",
+            "anyOf": [
+                {
+                    "maxLength": USER_PREFIX.len() + MAX_USER_ID_LEN,
+                    "pattern": with_prefix(USER_PREFIX, USER_ID_PATTERN),
+                },
+                {
+                    "maxLength": SERVICE_ACCOUNT_PREFIX.len() + MAX_ID_LEN,
+                    "pattern": with_prefix(SERVICE_ACCOUNT_PREFIX, ID_PATTERN),
+                },
+            ],
         })
     }
 }
@@ -501,8 +511,14 @@ mod tests {
             );
         }
         let longest = format!("user:{}", "a".repeat(MAX_USER_ID_LEN));
-        assert!(longest.chars().count() <= MAX_PRINCIPAL_KEY_LEN);
         assert!(PrincipalKey::try_from(longest).is_ok());
+        let too_long = format!("service_account:{}", "a".repeat(MAX_ID_LEN + 1));
+        assert!(PrincipalKey::try_from(too_long).is_err());
+        let schema = serde_json::to_value(schemars::schema_for!(PrincipalKey)).unwrap();
+        assert_eq!(
+            schema["anyOf"][1]["pattern"],
+            json!(format!("^service_account:{}", &ID_PATTERN[1..]))
+        );
     }
 
     fn chain(depth: usize) -> Principal {
