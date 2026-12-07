@@ -496,6 +496,12 @@ mod tests {
                 "{} keeps an intra-doc link",
                 tool.name()
             );
+            // A description that lost every sentence would leave a field unexplained.
+            assert!(
+                !schema.contains("\"description\":\"\""),
+                "{} keeps an empty description",
+                tool.name()
+            );
         }
     }
 
