@@ -532,7 +532,8 @@ impl Server {
     /// Serves on `addr` until SIGINT or SIGTERM.
     ///
     /// While it serves, it runs run recovery ([`RecoveryConfig`]): a round at boot and then
-    /// one every interval, unless recovery is disabled. When it stops, it gives the
+    /// one every interval, unless recovery is disabled; and trace retention when
+    /// [`ServerBuilder::trace_retention`] is set. When it stops, it gives the
     /// recovery lease up (waiting at most 2 seconds), so another server can lead at once.
     pub async fn serve(self, addr: impl tokio::net::ToSocketAddrs) -> Result<()> {
         self.serve_with_shutdown(addr, shutdown_signal()).await
@@ -549,8 +550,9 @@ impl Server {
     }
 
     /// Serves on `addr` until `signal` completes, then stops accepting connections and
-    /// waits up to 10 seconds for open requests. Runs recovery like [`Server::serve`], and
-    /// then gives the recovery lease up, waiting at most 2 more seconds.
+    /// waits up to 10 seconds for open requests. Runs recovery and trace retention like
+    /// [`Server::serve`], and then gives the recovery lease up, waiting at most 2 more
+    /// seconds.
     ///
     /// Binding fails with `conflict` when the address is in use, `invalid_input` when it is
     /// malformed, and `backend` otherwise (for example permission denied).

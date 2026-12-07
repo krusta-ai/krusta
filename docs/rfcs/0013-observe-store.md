@@ -521,7 +521,10 @@ pub struct RetentionPolicy {
 ```
 
 The server runs `prune` in a background task every 10 minutes when a policy is set,
-`limit` 1000 per call, until a call deletes fewer than `limit`. Retention applies to all
+`limit` 1000 per call, until a call deletes fewer than `limit`. Each call waits at most
+the trace query timeout; a failed round is logged and retried next round. The task runs
+while `Server::serve` (or `serve_with_shutdown`) runs and stops when the shutdown starts;
+an app that only embeds `Server::router` calls `prune` itself. Retention applies to all
 tenants alike in this phase; per-tenant retention waits for tenant quotas (RFC 0011,
 Phase 4).
 

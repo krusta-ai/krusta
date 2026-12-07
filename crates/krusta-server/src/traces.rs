@@ -156,6 +156,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_stops_when_the_shutdown_starts() {
+        let store: Arc<dyn TraceStore> = Arc::new(MemoryTraceStore::default());
+        let policy = RetentionPolicy::new(Duration::from_secs(1)).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_retention(store, policy, DEFAULT_QUERY_TIMEOUT, stopped));
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task stops")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_slow_call_times_out() {
         let slow = std::future::pending::<Result<()>>();
         let err = timed(Duration::from_millis(10), slow).await.unwrap_err();
