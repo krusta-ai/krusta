@@ -88,13 +88,14 @@ impl Client {
     }
 
     /// `POST /v1/datasets/{dataset_id}/items`: applies `write` as one new version and
-    /// returns it. The body (up to 64 MiB on the server) is serialized off the runtime.
+    /// returns it. The body (up to 64 MiB on the server) is serialized off the runtime,
+    /// which is why the write is taken by value. A large upload may need a longer
+    /// [`Client::with_request_timeout`].
     pub async fn write_dataset_items(
         &self,
         id: &DatasetId,
-        write: &ItemWrite,
+        write: ItemWrite,
     ) -> Result<DatasetVersion> {
-        let write = write.clone();
         let body = tokio::task::spawn_blocking(move || serde_json::to_vec(&write))
             .await
             .map_err(|err| Error::internal("serializing a dataset write failed").with_source(err))?

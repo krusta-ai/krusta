@@ -78,7 +78,7 @@ async fn items_round_trip_through_the_client() {
         ])
         .expecting(0);
     let v1 = client
-        .write_dataset_items(&dataset.id, &write)
+        .write_dataset_items(&dataset.id, write)
         .await
         .unwrap();
     assert_eq!(v1, DatasetVersion::FIRST);
@@ -97,12 +97,12 @@ async fn items_round_trip_through_the_client() {
         ])
         .expecting(1);
     let v2 = client
-        .write_dataset_items(&dataset.id, &change)
+        .write_dataset_items(&dataset.id, change.clone())
         .await
         .unwrap();
     assert_eq!(v2.get(), 2);
     let stale = client
-        .write_dataset_items(&dataset.id, &change)
+        .write_dataset_items(&dataset.id, change.clone())
         .await
         .unwrap_err();
     assert_eq!(stale.code(), ErrorCode::Conflict);
@@ -161,13 +161,33 @@ async fn server_errors_keep_their_codes() {
     let client = start(false).await;
     // A missing dataset is `not_found`, checked before the write itself.
     let write = ItemWrite::default().with_upsert(vec![NewItem::new(json!("hi"))]);
-    let err = client.write_dataset_items(&id, &write).await.unwrap_err();
+    let err = client.write_dataset_items(&id, write).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
     let name = DatasetName::try_from("faq").unwrap();
     let dataset = client.create_dataset(&NewDataset::new(name)).await.unwrap();
     let err = client
-        .write_dataset_items(&dataset.id, &ItemWrite::default())
+        .write_dataset_items(&dataset.id, ItemWrite::default())
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
+    // A version of a dataset with no version yet is `invalid_input`.
+    let err = client
+        .list_dataset_items(
+            &dataset.id,
+            Some(DatasetVersion::FIRST),
+            &ItemFilter::default(),
+            &page(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    // An item of a missing dataset is absent.
+    let item = DatasetItemId::generate();
+    assert!(
+        client
+            .get_dataset_item(&id, &item, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
