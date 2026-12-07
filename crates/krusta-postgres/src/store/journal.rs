@@ -6,7 +6,9 @@
 //! under a generation that is no longer current. `begin_step` and `finish_step` lock the
 //! run row before the claim row, the order of `claim_run`: the foreign key of a new step
 //! locks the run row (`FOR KEY SHARE`) when it is checked, which after the claim row
-//! would deadlock with a takeover. The writes themselves are conditional:
+//! would deadlock with a takeover. `retry_step` changes no key column and never touches
+//! the run row, so it takes no run lock; a change that makes it write the run must lock
+//! the run row first too. The writes themselves are conditional:
 //! `begin_step` inserts only the run's next `seq` (`ON CONFLICT DO NOTHING`), and
 //! `retry_step` and `finish_step` update only a `started` record at the expected
 //! attempt. Under READ COMMITTED a concurrent writer of the same row waits, then
