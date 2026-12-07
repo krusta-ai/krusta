@@ -114,6 +114,7 @@ export function recordEvent(t: Timeline, event: StreamEvent, now: number): Timel
       return { ...next, finished_at: now };
     case "run_started":
     case "message":
+    case "trace_started":
       return next;
   }
 }

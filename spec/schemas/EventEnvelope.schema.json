@@ -454,6 +454,11 @@
         }
       ]
     },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
     "StepEventKind": {
       "description": "What a journal step is, in a [`RunEvent::StepStarted`] event.",
       "oneOf": [
@@ -496,6 +501,11 @@
       "maxLength": 64,
       "minLength": 1,
       "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
       "type": "string"
     },
     "Usage": {
@@ -783,6 +793,29 @@
         "type",
         "from",
         "to"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The run's segment is traced: its trace and root `invoke_agent` span (RFC 0017).\nSent after `RunStarted`, and again first when a resumed segment opens its own trace\n(RFC 0004). Feedback on the run is attached to this span.",
+      "properties": {
+        "root_span_id": {
+          "$ref": "#/$defs/SpanId",
+          "description": "Its root `invoke_agent` span."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "The segment's trace."
+        },
+        "type": {
+          "const": "trace_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "trace_id",
+        "root_span_id"
       ],
       "type": "object"
     },

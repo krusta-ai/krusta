@@ -30,6 +30,7 @@ const KNOWN: Readonly<Record<RunEvent["type"], true>> = {
   step_started: true,
   step_retracted: true,
   agent_version_changed: true,
+  trace_started: true,
 };
 
 const KNOWN_TYPES: ReadonlySet<string> = new Set(Object.keys(KNOWN));
