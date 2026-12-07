@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::Result;
-use crate::id::{ToolCallId, ToolName};
+use crate::error::{Error, Result};
+use crate::id::{ProviderName, ToolCallId, ToolName};
 use crate::message::Message;
 use crate::run::Usage;
 use crate::tool::ToolSpec;
@@ -17,6 +17,30 @@ pub struct ModelInfo {
     pub provider: String,
     /// Model id, for example `claude-sonnet-5-5`.
     pub model: String,
+}
+
+impl ModelInfo {
+    /// The provider as a [`ProviderName`], for example to key a rate limit on it.
+    ///
+    /// Fails with `model` when the provider reports a name that is not a valid
+    /// [`ProviderName`]: the name comes from the model connector, not from the caller.
+    ///
+    /// ```
+    /// use krusta_core::connector::ModelInfo;
+    ///
+    /// let info = ModelInfo { provider: "gcp.gemini".into(), model: "gemini-3-pro".into() };
+    /// assert_eq!(info.provider_name()?.as_str(), "gcp.gemini");
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn provider_name(&self) -> Result<ProviderName> {
+        ProviderName::try_from(self.provider.as_str()).map_err(|err| {
+            Error::model(format!(
+                "model provider reported an invalid provider name {:?}",
+                self.provider
+            ))
+            .with_source(err)
+        })
+    }
 }
 
 /// Generation settings. `None` means "provider default".
@@ -197,6 +221,25 @@ mod tests {
     use super::*;
     use crate::message::{ContentPart, Role};
     use futures_util::StreamExt;
+
+    #[test]
+    fn provider_name_converts_the_reported_name() {
+        for provider in ["gcp.gemini", "azure.ai.openai"] {
+            let info = ModelInfo {
+                provider: provider.into(),
+                model: "m".into(),
+            };
+            assert_eq!(info.provider_name().unwrap().as_str(), provider);
+        }
+        let bad = ModelInfo {
+            provider: "not a name".into(),
+            model: "m".into(),
+        };
+        assert_eq!(
+            bad.provider_name().unwrap_err().code(),
+            crate::ErrorCode::Model
+        );
+    }
 
     struct Fixed;
 

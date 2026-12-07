@@ -13,7 +13,9 @@ use krusta_agent::{Agent, GenerateOptions, OnInvalidOutput, StructuringModel};
 use krusta_core::connector::TraceExporter;
 use krusta_core::event::RunEvent;
 use krusta_core::id::{RunId, ThreadId, ToolName};
-use krusta_core::runner::{AgentRunner, RunInput};
+use krusta_core::principal::Caller;
+use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
+use krusta_core::scope::Scope;
 use krusta_core::tool::{ToolApprovalResponse, ToolContext, TypedTool};
 use krusta_core::trace::{SpanKind, SpanRecord, SpanStatus, attr};
 use krusta_core::{Error, ErrorCode, Result, async_trait};
@@ -129,6 +131,14 @@ async fn a_run_with_one_tool_call_produces_the_genai_span_tree() {
     assert_eq!(attr_of(root, attr::KRUSTA_RUN_ID), "run_1");
     assert_eq!(attr_of(root, attr::GEN_AI_CONVERSATION_ID), "t_1");
     assert_eq!(attr_of(root, attr::KRUSTA_SPAN_KIND), "agent");
+    for span in &spans {
+        assert_eq!(
+            attr_of(span, attr::KRUSTA_TENANT_ID),
+            "default",
+            "{}",
+            span.name
+        );
+    }
     // calls(): 5 + 1, text(): 10 + 2.
     assert_eq!(attr_of(root, attr::GEN_AI_USAGE_INPUT_TOKENS), 15);
     assert_eq!(attr_of(root, attr::GEN_AI_USAGE_OUTPUT_TOKENS), 3);
@@ -659,4 +669,31 @@ async fn stream_as_exports_before_done_with_structuring_spans() {
     let spans = recorder.single();
     assert_eq!(named(&spans, "chat scripted").len(), 2);
     assert_eq!(root(&spans).status, SpanStatus::Ok);
+}
+
+/// RFC 0011: every span of a run carries the run's tenant, so trace readers can keep each
+/// tenant's traces apart.
+#[tokio::test]
+async fn every_span_carries_the_tenant_of_the_run() {
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new([calls(&[("call_1", "echo", json!({"q": 1}))]), text("done")]);
+    let agent = traced(model, &recorder)
+        .tool_arc(Echo::new("echo"))
+        .build()
+        .unwrap();
+    let caller = Caller::new(None, Scope::tenant("acme".try_into().unwrap()));
+    let options = GenerateOptions::default().with_context(RequestContext::new(caller));
+
+    agent.generate("Hi", options).await.unwrap();
+
+    let spans = recorder.single();
+    assert_eq!(spans.len(), 4);
+    for span in &spans {
+        assert_eq!(
+            attr_of(span, attr::KRUSTA_TENANT_ID),
+            "acme",
+            "{}",
+            span.name
+        );
+    }
 }

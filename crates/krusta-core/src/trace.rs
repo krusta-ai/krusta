@@ -308,6 +308,9 @@ pub mod attr {
     pub const GEN_AI_CONVERSATION_ID: &str = "gen_ai.conversation.id";
     /// Krusta run id.
     pub const KRUSTA_RUN_ID: &str = "krusta.run.id";
+    /// Tenant of the run (RFC 0011), on every span of a run. A span without it belongs to
+    /// the tenant `default`.
+    pub const KRUSTA_TENANT_ID: &str = "krusta.tenant.id";
     /// Krusta span kind, see [`SpanKind`](super::SpanKind).
     pub const KRUSTA_SPAN_KIND: &str = "krusta.span.kind";
     /// `true` on a structured-output run that completed with its configured fallback value

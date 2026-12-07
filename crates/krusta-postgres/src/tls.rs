@@ -17,7 +17,10 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 /// Parses `url` and builds its TLS connector. Blocking: may read the OS root store.
 pub(crate) fn config(url: &str) -> Result<(tokio_postgres::Config, MakeRustlsConnect)> {
     let (url, certificates) = to_tokio_postgres(url)?;
-    let config = url.parse().map_err(Error::backend)?;
+    // A fixed message: the URL, and its password, never land in the error message.
+    let config = url
+        .parse()
+        .map_err(|err| Error::invalid_input("invalid connection URL").with_source(err))?;
     Ok((config, MakeRustlsConnect::new(client_config(certificates)?)))
 }
 
@@ -421,6 +424,20 @@ mod tests {
         ] {
             assert!(to_tokio_postgres(url).is_err(), "{url}");
             assert!(url.parse::<tokio_postgres::Config>().is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn unparsable_urls_are_invalid_input() {
+        for url in [
+            "postgres://localhost:notaport/app",
+            "host=localhost port=notaport",
+        ] {
+            let Err(err) = config(url) else {
+                panic!("{url} parsed");
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{url}");
+            assert!(std::error::Error::source(&err).is_some(), "{url}");
         }
     }
 

@@ -41,7 +41,8 @@ pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint
 declare_lint! {
     /// ### What it does
     ///
-    /// Flags calls to blocking standard-library I/O (`std::fs` functions and `File`,
+    /// Flags calls to blocking standard-library I/O (`std::fs` functions and `File`, the
+    /// filesystem methods of `Path` and `PathBuf` such as `exists` and `metadata`,
     /// `std::thread::sleep`, `std::net` connects, binds, accepts, sends, receives and DNS
     /// lookups) whose code runs on the async task: inside an `async fn` or an `async` block,
     /// including closures defined there (`paths.iter().map(|p| std::fs::read(p))`). A
@@ -101,6 +102,16 @@ const BLOCKING: &[&str] = &[
     "std::fs::DirBuilder::create",
     "std::fs::DirEntry::metadata",
     "std::fs::DirEntry::file_type",
+    "std::path::Path::exists",
+    "std::path::Path::try_exists",
+    "std::path::Path::is_file",
+    "std::path::Path::is_dir",
+    "std::path::Path::is_symlink",
+    "std::path::Path::metadata",
+    "std::path::Path::symlink_metadata",
+    "std::path::Path::canonicalize",
+    "std::path::Path::read_link",
+    "std::path::Path::read_dir",
     "std::net::TcpStream::connect",
     "std::net::TcpStream::connect_timeout",
     "std::net::TcpListener::bind",
