@@ -334,8 +334,10 @@ struct PageQuery {
 }
 
 /// The query of `GET /v1/traces`: conditions on the root span of each trace (RFC 0013,
-/// HTTP routes).
+/// HTTP routes). An unknown parameter is `invalid_input`, as in the query bodies: a
+/// misspelled condition must not widen the listing.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TracesQuery {
     agent_id: Option<String>,
     status: Option<StatusFilter>,

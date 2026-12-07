@@ -12,6 +12,9 @@
 //! ([`FilterOp`], [`StatusFilter`], [`Dimension`], [`Measure`], [`NumericAgg`]) have no
 //! `#[serde(other)]` fallback on purpose: a variant the server does not know fails with
 //! `invalid_input` instead of matching everything.
+//!
+//! For the same reason every request type refuses a field it does not know, at any depth
+//! (RFC 0013, "Trace and span filters"); result types stay open to new fields.
 
 mod event;
 
@@ -283,6 +286,7 @@ pub struct TimeRange {
 
 /// Wire form of [`TimeRange`].
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(rename = "TimeRange")]
 struct TimeRangeWire {
     /// Inclusive start, nanoseconds since the Unix epoch.
@@ -547,7 +551,12 @@ impl GroupValue {
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    remote = "Self"
+)]
 #[non_exhaustive]
 pub enum FilterOp {
     /// The attribute is present.
@@ -600,6 +609,7 @@ pub enum FilterOp {
 
 /// A condition on one span attribute.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AttributeFilter {
     /// The attribute.
     pub key: AttributeKey,
@@ -630,10 +640,13 @@ pub enum StatusFilter {
 /// assert_eq!(filter.kinds, vec![SpanKind::Model]);
 /// // Unknown kinds are refused, not read as `custom`.
 /// assert!(serde_json::from_str::<SpanFilter>(r#"{"kinds":["teleport"]}"#).is_err());
+/// // So are unknown fields: a misspelled condition must not match every span.
+/// assert!(serde_json::from_str::<SpanFilter>(r#"{"agant_id":"support"}"#).is_err());
 /// assert_eq!(serde_json::to_string(&SpanFilter::default())?, "{}");
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SpanFilter {
     /// Start time of the span.
     #[serde(default, skip_serializing_if = "TimeRange::is_all")]
@@ -714,6 +727,7 @@ fn known_kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SpanKin
 ///
 /// `root.run_id` matches the root span's own run; use `has_span` for "any span of run X".
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TraceFilter {
     /// Conditions on the root span.
     #[serde(default)]
@@ -776,7 +790,12 @@ impl JsonSchema for Percentile {
 
 /// How the numbers of a group are combined. Tagged with `type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    remote = "Self"
+)]
 #[non_exhaustive]
 pub enum NumericAgg {
     /// Sum.
@@ -797,7 +816,12 @@ pub enum NumericAgg {
 
 /// A grouping key of an aggregation. Tagged with `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    remote = "Self"
+)]
 #[non_exhaustive]
 pub enum Dimension {
     /// `gen_ai.agent.name`.
@@ -823,7 +847,12 @@ pub enum Dimension {
 
 /// A number computed over the spans of a group. Tagged with `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    remote = "Self"
+)]
 #[non_exhaustive]
 pub enum Measure {
     /// Spans in the group.
@@ -914,6 +943,7 @@ pub struct AggregateQuery {
 
 /// Wire form of [`AggregateQuery`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(rename = "AggregateQuery")]
 struct AggregateQueryWire {
     /// Required on both ends; at most 400 days long.
@@ -1153,6 +1183,7 @@ const fn default_query_limit() -> u32 {
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TraceQueryRequest {
     /// Conditions on the traces; empty matches every trace.
     #[serde(default)]
@@ -1189,6 +1220,7 @@ impl Default for TraceQueryRequest {
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SpanQueryRequest {
     /// Conditions on the spans; empty matches every span.
     #[serde(default)]
@@ -1260,6 +1292,55 @@ impl RetentionPolicy {
     }
 }
 
+/// Implements `Serialize` and `Deserialize` for a request enum tagged with `type` whose
+/// derives are generated with `#[serde(remote = "Self")]`, reading it with [`read_closed`].
+macro_rules! closed_tagged_enum {
+    ($($name:ident),+) => {$(
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                Self::serialize(self, serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                read_closed(deserializer, Self::deserialize)
+            }
+        }
+    )+};
+}
+
+closed_tagged_enum!(FilterOp, NumericAgg, Dimension, Measure);
+
+/// Reads a request enum tagged with `type`, refusing a key beside the tag of a unit
+/// variant (`{"type": "exists", "value": 1}`). `deny_unknown_fields` refuses unknown keys
+/// of the variants that have fields, but serde reads a unit variant of an internally
+/// tagged enum without looking at the other keys, so the value is written back and a key
+/// it does not hold is refused.
+fn read_closed<'de, D, T>(
+    deserializer: D,
+    read: fn(serde_json::Value) -> Result<T, serde_json::Error>,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Serialize,
+{
+    use serde::de::Error as _;
+
+    let given = serde_json::Value::deserialize(deserializer)?;
+    let keys: Vec<String> = match &given {
+        serde_json::Value::Object(map) => map.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    let value = read(given).map_err(D::Error::custom)?;
+    if let Ok(serde_json::Value::Object(kept)) = serde_json::to_value(&value)
+        && let Some(key) = keys.iter().find(|key| !kept.contains_key(key.as_str()))
+    {
+        return Err(D::Error::unknown_field(key, &["type"]));
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,6 +1348,86 @@ mod tests {
 
     fn day_range() -> TimeRange {
         TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(86_400_000_000_000))).unwrap()
+    }
+
+    /// The error of reading `body` as `T`, which must fail.
+    fn refusal<T: serde::de::DeserializeOwned + fmt::Debug>(body: serde_json::Value) -> String {
+        serde_json::from_value::<T>(body).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn query_types_refuse_unknown_fields_at_every_level() {
+        let time = json!({"start_unix_nano": "0", "end_unix_nano": "86400000000000"});
+        // A misspelled condition is refused, naming the field, instead of matching
+        // everything (#791).
+        let cases = [
+            refusal::<TraceQueryRequest>(json!({"filter": {"root": {"agant_id": "x"}}})),
+            refusal::<TraceQueryRequest>(json!({"filter": {"roots": {}}})),
+            refusal::<TraceQueryRequest>(json!({"limit": 5, "page": 2})),
+            refusal::<TraceQueryRequest>(json!({"filter": {"has_span": {"stauts": "error"}}})),
+            refusal::<SpanQueryRequest>(json!({"filter": {"time": {"start": "1"}}})),
+            refusal::<SpanQueryRequest>(
+                json!({"filter": {"attributes": [{"key": "a", "op": {"type": "exists"}, "not": true}]}}),
+            ),
+            refusal::<SpanQueryRequest>(
+                json!({"filter": {"attributes": [{"key": "a", "op": {"type": "eq", "value": 1, "negate": true}}]}}),
+            ),
+            refusal::<SpanQueryRequest>(
+                json!({"filter": {"attributes": [{"key": "a", "op": {"type": "exists", "value": 1}}]}}),
+            ),
+            refusal::<AggregateQuery>(
+                json!({"time": time, "measures": [{"type": "count"}], "groupby": []}),
+            ),
+            refusal::<AggregateQuery>(
+                json!({"time": time, "measures": [{"type": "count", "agg": {"type": "sum"}}]}),
+            ),
+            refusal::<AggregateQuery>(
+                json!({"time": time, "measures": [{"type": "duration", "agg": {"type": "max", "p": 95}}]}),
+            ),
+            refusal::<AggregateQuery>(
+                json!({"time": time, "measures": [{"type": "count"}], "group_by": [{"type": "agent", "key": "a"}]}),
+            ),
+            refusal::<AggregateQuery>(
+                json!({"time": time, "measures": [{"type": "count"}], "filter": {"agant_id": "x"}}),
+            ),
+        ];
+        for message in cases {
+            assert!(message.contains("unknown field"), "{message}");
+        }
+        assert!(
+            refusal::<TraceQueryRequest>(json!({"filter": {"root": {"agant_id": "x"}}}))
+                .contains("`agant_id`")
+        );
+    }
+
+    #[test]
+    fn query_types_still_read_every_known_field() {
+        let body = json!({
+            "filter": {
+                "root": {
+                    "time": {"start_unix_nano": "1", "end_unix_nano": "2"},
+                    "kinds": ["agent"], "status": "ok", "name": "n", "agent_id": "support",
+                    "model": "m", "provider": "p", "tool": "t", "run_id": "r",
+                    "thread_id": "th", "min_duration_nano": "5",
+                    "attributes": [{"key": "a", "op": {"type": "exists"}}]
+                },
+                "has_span": {"status": "error"}
+            },
+            "limit": 10,
+            "cursor": "c"
+        });
+        let request: TraceQueryRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), body);
+        let query = json!({
+            "time": {"start_unix_nano": "0", "end_unix_nano": "86400000000000"},
+            "filter": {"status": "error"},
+            "group_by": [{"type": "attribute", "key": "a"}],
+            "measures": [{"type": "attribute", "key": "b", "agg": {"type": "percentile", "p": 95}}],
+            "bucket_ms": 3_600_000,
+            "limit": 10
+        });
+        let read: AggregateQuery = serde_json::from_value(query.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), query);
     }
 
     #[test]
