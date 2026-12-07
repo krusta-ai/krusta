@@ -83,7 +83,7 @@
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
 pub use krusta_core::{
-    api, app, cancel, connector, event, factory, id, journal, limits, message, page, policy,
+    api, app, cancel, claim, connector, event, factory, id, journal, limits, message, page, policy,
     principal, run, runner, scope, time, tool, trace,
 };
 
