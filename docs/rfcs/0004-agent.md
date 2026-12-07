@@ -431,7 +431,8 @@ impl AgentBuilder {
    `max_steps` budget (none left → `StopReason::MaxSteps`). An approved entry of `calls`
    with an `output` does not run its tool: the model receives `output` as a successful
    result (how `ask_user` returns a person's answer; JSON `null` counts as absent). The resumed stream starts with
-   `TraceStarted` for the segment's new root span (when traced, RFC 0017), then the step's
+   `TraceStarted` for the segment's new root span (when traced, RFC 0017), then (after any
+   RFC 0012 events) the step's
    `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
@@ -547,7 +548,7 @@ run_finished { status, usage, error }                    (exactly once, always l
 ```
 
 A stream resumed after approval starts with `trace_started` for its segment (when traced),
-before any other event, then the step's `tool_result` events.
+before any other event, then (after any RFC 0012 events) the step's `tool_result` events.
 
 `Usage` is sent once per successful model call, right after the call's deltas and tool
 calls and before its assistant `Message`, so a consumer that drops the stream after it
