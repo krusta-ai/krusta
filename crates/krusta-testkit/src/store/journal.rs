@@ -96,6 +96,35 @@ fn assert_code<T: std::fmt::Debug>(result: krusta_core::Result<T>, code: ErrorCo
     }
 }
 
+/// Asserts that `run` and its journal are as `journaled_run` left them: one step, still
+/// started at attempt 1.
+async fn assert_untouched(store: &impl Store, run: &Run, what: &str) {
+    let stored = store
+        .get_step(&local(), &run.id, 0)
+        .await
+        .expect("get_step")
+        .expect("step 0 is stored");
+    assert_eq!(
+        (stored.attempt, stored.state),
+        (1, StepState::Started),
+        "{what} changed the step"
+    );
+    assert_eq!(
+        seqs(store, &run.id, None).await,
+        vec![0],
+        "{what} wrote a step"
+    );
+    assert_eq!(
+        store
+            .get_run(&local(), &run.id)
+            .await
+            .expect("get_run")
+            .as_ref(),
+        Some(run),
+        "{what} changed the run"
+    );
+}
+
 async fn seqs(store: &impl Store, run: &RunId, after: Option<u64>) -> Vec<u64> {
     store
         .list_steps(&local(), run, after, &PageRequest::default())
@@ -317,7 +346,8 @@ pub async fn finish_step_writes_the_outcome_and_the_run(store: impl Store) {
 }
 
 /// After the claim is released, the old fence writes nothing: every journal write is
-/// `conflict`.
+/// `conflict`, before `not_found` or the state checks, and `finish_step` leaves the run
+/// alone. Argument errors still come first.
 pub async fn stale_fences_write_no_steps(store: impl Store) {
     let Some((run, claim)) = journaled_run(&store).await else {
         return;
@@ -327,34 +357,54 @@ pub async fn stale_fences_write_no_steps(store: impl Store) {
         .release_claim(&local(), &fence)
         .await
         .expect("release_claim");
+    let mut changed = run.clone();
+    changed.usage_through_seq = Some(0);
+    let writes = [
+        (
+            store.begin_step(&local(), &step(&run.id, 1), &fence).await,
+            "begin_step",
+        ),
+        (
+            store.retry_step(&local(), &run.id, 0, 1, &fence).await,
+            "retry_step",
+        ),
+        (
+            store.retry_step(&local(), &run.id, 9, 1, &fence).await,
+            "retry_step (missing)",
+        ),
+        (
+            store
+                .finish_step(&local(), &completed(step(&run.id, 0), 1), &changed, &fence)
+                .await,
+            "finish_step",
+        ),
+        (
+            store
+                .finish_step(&local(), &completed(step(&run.id, 9), 1), &changed, &fence)
+                .await,
+            "finish_step (missing)",
+        ),
+    ];
+    for (result, what) in writes {
+        assert_code(
+            result,
+            ErrorCode::Conflict,
+            &format!("{what} (stale fence)"),
+        );
+    }
+    let mut second = step(&run.id, 1);
+    second.attempt = 2;
     assert_code(
-        store.begin_step(&local(), &step(&run.id, 1), &fence).await,
-        ErrorCode::Conflict,
-        "begin_step (stale fence)",
+        store.begin_step(&local(), &second, &fence).await,
+        ErrorCode::InvalidInput,
+        "begin_step (attempt 2, stale fence)",
     );
-    assert_code(
-        store.retry_step(&local(), &run.id, 0, 1, &fence).await,
-        ErrorCode::Conflict,
-        "retry_step (stale fence)",
-    );
-    assert_code(
-        store
-            .finish_step(&local(), &completed(step(&run.id, 0), 1), &run, &fence)
-            .await,
-        ErrorCode::Conflict,
-        "finish_step (stale fence)",
-    );
-    let stored = store
-        .get_step(&local(), &run.id, 0)
-        .await
-        .expect("get_step")
-        .expect("step 0 is stored");
-    assert_eq!((stored.attempt, stored.state), (1, StepState::Started));
-    assert_eq!(seqs(&store, &run.id, None).await, vec![0]);
+    assert_untouched(&store, &run, "a write with a stale fence").await;
 }
 
 /// Caller bugs write nothing: a `run` of `finish_step` that is not the record's run is
-/// `invalid_input`; a fence of another run or a record of another tenant is `internal`.
+/// `invalid_input`; a fence of another run, or a record or run of another tenant, is
+/// `internal`.
 pub async fn mismatched_arguments_write_no_steps(store: impl Store) {
     let Some((run, claim)) = journaled_run(&store).await else {
         return;
@@ -363,35 +413,60 @@ pub async fn mismatched_arguments_write_no_steps(store: impl Store) {
         return;
     };
     let fence = claim.fence();
+    let outcome = completed(step(&run.id, 0), 1);
+    let mut changed = run.clone();
+    changed.usage_through_seq = Some(0);
     assert_code(
-        store
-            .finish_step(&local(), &completed(step(&run.id, 0), 1), &other, &fence)
-            .await,
+        store.finish_step(&local(), &outcome, &other, &fence).await,
         ErrorCode::InvalidInput,
         "finish_step (run of another step)",
     );
-    assert_code(
-        store
-            .begin_step(&local(), &step(&run.id, 1), &other_claim.fence())
-            .await,
-        ErrorCode::Internal,
-        "begin_step (fence of another run)",
-    );
-    assert_code(
-        store
-            .retry_step(&local(), &run.id, 0, 1, &other_claim.fence())
-            .await,
-        ErrorCode::Internal,
-        "retry_step (fence of another run)",
-    );
-    let mut foreign = step(&run.id, 1);
-    foreign.tenant_id = acme();
-    assert_code(
-        store.begin_step(&local(), &foreign, &fence).await,
-        ErrorCode::Internal,
-        "begin_step (record of another tenant)",
-    );
-    assert_eq!(seqs(&store, &run.id, None).await, vec![0]);
+    let mut foreign_step = step(&run.id, 1);
+    foreign_step.tenant_id = acme();
+    let mut foreign_outcome = outcome.clone();
+    foreign_outcome.tenant_id = acme();
+    let mut foreign_run = changed.clone();
+    foreign_run.tenant_id = acme();
+    let internal = [
+        (
+            store
+                .begin_step(&local(), &step(&run.id, 1), &other_claim.fence())
+                .await,
+            "begin_step (fence of another run)",
+        ),
+        (
+            store
+                .retry_step(&local(), &run.id, 0, 1, &other_claim.fence())
+                .await,
+            "retry_step (fence of another run)",
+        ),
+        (
+            store
+                .finish_step(&local(), &outcome, &changed, &other_claim.fence())
+                .await,
+            "finish_step (fence of another run)",
+        ),
+        (
+            store.begin_step(&local(), &foreign_step, &fence).await,
+            "begin_step (record of another tenant)",
+        ),
+        (
+            store
+                .finish_step(&local(), &foreign_outcome, &changed, &fence)
+                .await,
+            "finish_step (record of another tenant)",
+        ),
+        (
+            store
+                .finish_step(&local(), &outcome, &foreign_run, &fence)
+                .await,
+            "finish_step (run of another tenant)",
+        ),
+    ];
+    for (result, what) in internal {
+        assert_code(result, ErrorCode::Internal, what);
+    }
+    assert_untouched(&store, &run, "a write with mismatched arguments").await;
     assert_eq!(seqs(&store, &other.id, None).await, Vec::<u64>::new());
 }
 
