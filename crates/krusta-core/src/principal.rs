@@ -197,9 +197,57 @@ impl TryFrom<PrincipalRepr> for Principal {
 }
 
 /// The subject of a principal as one string, `user:<id>` or `service_account:<id>`, for
-/// storage keys and indexes. Built only by [`Principal::key`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// storage keys, indexes and the records that name an author (RFC 0017). Built by
+/// [`Principal::key`], or read with `TryFrom<String>`, which checks the id.
+///
+/// ```
+/// use krusta_core::id::UserId;
+/// use krusta_core::principal::{Principal, PrincipalKey};
+///
+/// let ana = Principal::User { user_id: UserId::try_from("ana")? };
+/// let key = PrincipalKey::try_from("user:ana".to_owned())?;
+/// assert_eq!(ana.key(), Some(key));
+/// assert!(PrincipalKey::try_from("agent:x".to_owned()).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PrincipalKey(String);
+
+impl TryFrom<String> for PrincipalKey {
+    type Error = Error;
+
+    /// `invalid_input` unless the key is `user:<id>` with a valid [`UserId`] or
+    /// `service_account:<id>` with a valid [`ServiceAccountId`].
+    fn try_from(key: String) -> Result<Self> {
+        let valid = match key.split_once(':') {
+            Some(("user", id)) => UserId::try_from(id).is_ok(),
+            Some(("service_account", id)) => ServiceAccountId::try_from(id).is_ok(),
+            _ => false,
+        };
+        if valid {
+            Ok(Self(key))
+        } else {
+            Err(Error::invalid_input(
+                "a principal key is `user:<id>` or `service_account:<id>`",
+            ))
+        }
+    }
+}
+
+impl JsonSchema for PrincipalKey {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PrincipalKey".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
+            "type": "string",
+            "pattern": "^(user|service_account):.+$",
+        })
+    }
+}
 
 impl PrincipalKey {
     /// The key as a string slice.

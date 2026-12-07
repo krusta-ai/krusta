@@ -1,0 +1,178 @@
+{
+  "$defs": {
+    "AnnotationQueueId": {
+      "description": "Identifier of a annotation queue.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ExperimentId": {
+      "description": "Identifier of a experiment.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "PrincipalKey": {
+      "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
+      "pattern": "^(user|service_account):.+$",
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ScoreSourceKind": {
+      "description": "[`ScoreSource`] without its fields, for filters. Request-only: no fallback variant, so\nan unknown kind is refused when the filter is read.",
+      "oneOf": [
+        {
+          "const": "experiment",
+          "description": "[`ScoreSource::Experiment`].",
+          "type": "string"
+        },
+        {
+          "const": "online",
+          "description": "[`ScoreSource::Online`].",
+          "type": "string"
+        },
+        {
+          "const": "feedback",
+          "description": "[`ScoreSource::Feedback`].",
+          "type": "string"
+        },
+        {
+          "const": "annotation",
+          "description": "[`ScoreSource::Annotation`].",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ScoreFilter.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Which scores to list. Every field set must match.",
+  "properties": {
+    "author": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PrincipalKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only scores by this author."
+    },
+    "experiment_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExperimentId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only items of this experiment."
+    },
+    "from": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`created_at` at or after, in milliseconds."
+    },
+    "queue_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AnnotationQueueId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only reviews of this queue."
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Every target that names this run (`trace` with that `run_id`, `run`,\n`experiment_item` with that `run_id`)."
+    },
+    "scorer": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScorerName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only this scorer (or feedback name, or review field)."
+    },
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScoreSourceKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only this source, without its fields."
+    },
+    "to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`created_at` before, in milliseconds."
+    },
+    "trace_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TraceId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Every target that names this trace (`trace` and `experiment_item`)."
+    }
+  },
+  "title": "ScoreFilter",
+  "type": "object"
+}

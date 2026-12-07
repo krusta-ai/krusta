@@ -1,0 +1,213 @@
+{
+  "$defs": {
+    "FeedbackValue": {
+      "description": "A feedback value as the application has it. Request-only: no fallback variant.",
+      "oneOf": [
+        {
+          "description": "1 for true, 0 for false.",
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            },
+            "value": {
+              "description": "Thumbs up (`true`) or down.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Normalized as `(value - min) / (max - min)`; the raw numbers go to the score's\n`details`.",
+          "properties": {
+            "max": {
+              "description": "The highest value of the scale.",
+              "format": "double",
+              "type": "number"
+            },
+            "min": {
+              "description": "The lowest value of the scale.",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "scale",
+              "type": "string"
+            },
+            "value": {
+              "description": "The value given, between `min` and `max`.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "value",
+            "min",
+            "max"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A category: the value is 1 and the category is the score's `label`.",
+          "properties": {
+            "label": {
+              "description": "The category, 1 to [`MAX_TEXT_CHARS`] characters.",
+              "type": "string"
+            },
+            "type": {
+              "const": "label",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Free text (a correction, a note): the value is 1 and the text is the record's\n`comment`.",
+          "properties": {
+            "text": {
+              "description": "The text, at most [`MAX_TEXT_CHARS`] characters.",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/FeedbackRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What an application sends to `POST /v1/feedback`. The server resolves the target,\nsets the author to the caller and the source to [`ScoreSource::Feedback`], and stores\na [`ScoreRecord`].",
+  "properties": {
+    "comment": {
+      "description": "Free text, at most [`MAX_TEXT_CHARS`] characters.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "direction": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScoreDirection"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Which way is better. Default: higher is better."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "Free-form data of the application.",
+      "type": "object"
+    },
+    "name": {
+      "$ref": "#/$defs/ScorerName",
+      "description": "The feedback name (`thumbs`, `stars`, `correct`): the score's scorer."
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The run the feedback is about. With `trace_id` too, it must be a run of that\ntrace."
+    },
+    "span_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SpanId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "One span of the trace; only with `trace_id` and without `run_id` (a run resolves\nto its root span)."
+    },
+    "trace_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TraceId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The trace the feedback is about."
+    },
+    "value": {
+      "$ref": "#/$defs/FeedbackValue",
+      "description": "The value, as the application has it."
+    }
+  },
+  "required": [
+    "name",
+    "value"
+  ],
+  "title": "FeedbackRequest",
+  "type": "object"
+}

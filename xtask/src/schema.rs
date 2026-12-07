@@ -20,6 +20,7 @@ use krusta_core::dataset::{
     NewDataset, NewItem, SnapshotHeader, VersionInfo,
 };
 use krusta_core::event::{EventEnvelope, RunEvent};
+use krusta_core::feedback::{FeedbackRequest, ScoreFilter, ScoreRecord};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::observe::{
     AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, SpanQueryRequest, TraceFilter,
@@ -37,6 +38,7 @@ use krusta_core::{ErrorBody, ErrorCode, WIRE_VERSION};
 use schemars::{JsonSchema, generate::SchemaSettings};
 
 /// File name to pretty JSON, for every wire type.
+#[expect(clippy::too_many_lines, reason = "a list with one line per wire type")]
 fn generate() -> Result<BTreeMap<String, String>, String> {
     let mut files = BTreeMap::new();
     let mut add = |name: &str, schema: schemars::Schema| -> Result<(), String> {
@@ -114,6 +116,9 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         ItemFilter,
         VersionInfo,
         SnapshotHeader,
+        ScoreRecord,
+        ScoreFilter,
+        FeedbackRequest,
         ObserveEvent,
     );
     Ok(files)

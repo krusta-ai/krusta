@@ -253,6 +253,28 @@ define_id!(
     "dsi"
 );
 
+define_id!(
+    /// Identifies an experiment in a tenant: one run of a target over a dataset version
+    /// (RFC 0017).
+    ExperimentId,
+    "experiment",
+    "exp"
+);
+define_id!(
+    /// Identifies a stored score (RFC 0017). Built by
+    /// [`score_id`](crate::feedback::score_id) from what the score is about, so a score
+    /// written again replaces the earlier one.
+    ScoreId,
+    "score",
+    "sc"
+);
+define_id!(
+    /// Identifies an annotation queue in a tenant (RFC 0017).
+    AnnotationQueueId,
+    "annotation queue",
+    "aq"
+);
+
 /// The tenant of local use and single-tenant servers.
 const LOCAL_TENANT: &str = "default";
 
