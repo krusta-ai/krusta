@@ -107,9 +107,10 @@ pub enum ObserveEvent {
     Metric(MetricPoint),
     /// A window of measurements of one series, aggregated by the pipeline.
     MetricWindow(MetricAggregate),
-    // Score(ScoreRecord) and Feedback(FeedbackRecord) are added, additively, by the PR
-    // that adds those records (RFC 0017). Exporters map them as described under "Scores
-    // and feedback" below.
+    /// A score was written or replaced (RFC 0017), from any source: feedback and reviews
+    /// route to `Signal::Feedback`, machine scores to `Signal::Scores`. Exporters map it
+    /// as described under "Scores and feedback" below.
+    Score(Box<ScoreRecord>),
     /// An event added by a newer version. Exporters ignore it.
     #[serde(other)]
     Unknown,
@@ -1193,14 +1194,16 @@ aggregations in RFC 0013.
 
 ### Scores and feedback
 
-RFC 0017 defines `ScoreRecord` (target trace, span or run; origin; time in milliseconds)
+RFC 0017 defines `ScoreRecord` (target trace, span or run; `source`; time in milliseconds)
 carrying RFC 0016's `Score` (`scorer`, `value` in `[0, 1]`, `direction`, `kind` code,
-judge or human, optional `label` and `reason`), and the feedback record. The PR that adds
-them adds `ObserveEvent::Score` and `ObserveEvent::Feedback`. Exporters map them as
-follows: a score with a `label` is categorical, otherwise numeric; `kind` gives the
-source (`human` is an annotation). OTLP has no score signal, so `OtlpExporter` does not
-accept `Scores` or `Feedback`; vendor exporters below send them through each vendor's
-REST API.
+judge or human, optional `label` and `reason`); feedback is a `ScoreRecord` with source
+`feedback`. The PR that adds them adds `ObserveEvent::Score`, one event for every source.
+Its signal is `Signal::Feedback` for the judgments of people (sources `feedback` and
+`annotation`) and `Signal::Scores` for machine scores (`experiment`, `online`, and a
+source this version does not know). Exporters map them as follows: a score with a
+`label` is categorical, otherwise numeric; `source` says where it came from (`annotation`
+is a reviewer's). OTLP has no score signal, so `OtlpExporter` does not accept `Scores` or
+`Feedback`; vendor exporters below send them through each vendor's REST API.
 
 ### OTLP export of logs and metrics (`krusta-otlp`)
 

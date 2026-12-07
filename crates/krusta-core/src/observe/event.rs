@@ -1,7 +1,7 @@
 //! Observability events (RFC 0015): what exporters receive.
 //!
 //! An [`ObserveEvent`] is one thing that happened: a span started, was updated or ended,
-//! and, in later versions, a log record, a metric, a score or a feedback record. Exporters
+//! a score or feedback was written, and, in later versions, a log record or a metric. Exporters
 //! ([`EventExporter`](crate::connector::EventExporter)) receive batches of them.
 
 use schemars::JsonSchema;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::connector::Signal;
+use crate::feedback::{ScoreRecord, ScoreSource};
 use crate::id::TenantId;
 use crate::trace::{SpanId, SpanKind, SpanRecord, TraceId, UnixNanos};
 
@@ -21,9 +22,8 @@ use crate::trace::{SpanId, SpanKind, SpanRecord, TraceId, UnixNanos};
 /// pipeline started late) and `span_updated` for a span whose start it never saw (a
 /// dropped event).
 ///
-/// Log, metric, score and feedback events are added by the pull requests that add their
-/// records (RFC 0015, RFC 0017); an event this version does not know reads as
-/// [`ObserveEvent::Unknown`].
+/// Log and metric events are added by the pull requests that add their records (RFC
+/// 0015); an event this version does not know reads as [`ObserveEvent::Unknown`].
 ///
 /// ```
 /// use krusta_core::id::TenantId;
@@ -57,6 +57,13 @@ pub enum ObserveEvent {
     SpanUpdated(SpanUpdate),
     /// A span ended: the complete record, as a `TraceExporter` receives it.
     SpanEnded(SpanRecord),
+    /// A score was written or replaced (RFC 0017): by an experiment, online scoring, an
+    /// application's feedback or a reviewer. The judgments of people (sources `feedback`
+    /// and `annotation`) route to [`Signal::Feedback`], machine scores (`experiment`,
+    /// `online`, and a source this version does not know) to [`Signal::Scores`]. A replaced record is
+    /// sent again whole, with the same `id`. Boxed: a record is much larger than
+    /// the other events.
+    Score(Box<ScoreRecord>),
     /// An event added by a newer version. Exporters skip it.
     #[serde(other)]
     Unknown,
@@ -75,6 +82,12 @@ impl ObserveEvent {
     pub const fn signal(&self) -> Option<Signal> {
         match self {
             Self::SpanStarted(_) | Self::SpanUpdated(_) | Self::SpanEnded(_) => Some(Signal::Spans),
+            Self::Score(record) => match record.source {
+                ScoreSource::Feedback | ScoreSource::Annotation { .. } => Some(Signal::Feedback),
+                ScoreSource::Experiment | ScoreSource::Online | ScoreSource::Unknown => {
+                    Some(Signal::Scores)
+                }
+            },
             Self::Unknown => None,
         }
     }
@@ -267,5 +280,50 @@ mod tests {
                 .unwrap();
         assert_eq!(unknown, ObserveEvent::Unknown);
         assert_eq!(unknown.signal(), None);
+    }
+
+    #[test]
+    fn scores_round_trip_and_route_feedback_apart() {
+        use crate::feedback::ScoreTarget;
+        use crate::id::{RunId, ScorerName};
+        use crate::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+        use crate::time::Timestamp;
+
+        let record = |source: ScoreSource| {
+            let value = Score::new(
+                ScorerName::try_from("thumbs").unwrap(),
+                ScoreValue::try_from(1.0).unwrap(),
+                ScoreDirection::HigherIsBetter,
+                ScorerKind::Human,
+            );
+            let target = ScoreTarget::Run {
+                run_id: RunId::try_from("run_1").unwrap(),
+            };
+            ScoreRecord::new(TenantId::local(), target, source, value, None, Timestamp(1)).unwrap()
+        };
+        let review = ScoreSource::Annotation {
+            queue_id: crate::id::AnnotationQueueId::try_from("aq_1").unwrap(),
+        };
+        for (source, signal) in [
+            (ScoreSource::Feedback, Signal::Feedback),
+            (review, Signal::Feedback),
+            (ScoreSource::Online, Signal::Scores),
+            (ScoreSource::Experiment, Signal::Scores),
+        ] {
+            let event = ObserveEvent::Score(Box::new(record(source)));
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json["type"], "score");
+            assert_eq!(serde_json::from_value::<ObserveEvent>(json).unwrap(), event);
+            assert_eq!(event.signal(), Some(signal));
+        }
+        // A source from a newer version reads as `Unknown`: a machine score.
+        let mut json = serde_json::to_value(record(ScoreSource::Online)).unwrap();
+        json["source"] = json!({"type": "something_new"});
+        let newer: ScoreRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(newer.source, ScoreSource::Unknown);
+        assert_eq!(
+            ObserveEvent::Score(Box::new(newer)).signal(),
+            Some(Signal::Scores)
+        );
     }
 }
