@@ -20,11 +20,9 @@
 //! # Ok::<(), krusta_core::Error>(())
 //! ```
 
-use std::fmt::Write as _;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
@@ -338,13 +336,7 @@ pub fn score_id(
         hasher.update(part.as_bytes());
     }
     let digest = hasher.finalize();
-    let mut id = String::with_capacity(3 + 32);
-    id.push_str("sc_");
-    for byte in digest.iter().take(16) {
-        // Writing to a `String` cannot fail.
-        let _ = write!(id, "{byte:02x}");
-    }
-    ScoreId::try_from(id)
+    ScoreId::try_from(format!("sc_{}", crate::journal::hex(&digest[..16])))
 }
 
 /// Which scores to list. Every field set must match.
@@ -498,6 +490,20 @@ impl FeedbackRequest {
         self
     }
 
+    /// Sets which way is better.
+    #[must_use]
+    pub fn with_direction(mut self, direction: ScoreDirection) -> Self {
+        self.direction = Some(direction);
+        self
+    }
+
+    /// Sets the metadata.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
     /// Checks the rules that need no store: a run or a trace, `span_id` only with
     /// `trace_id` and without `run_id`, a known direction, a valid value and the text
     /// caps. Every failure is `invalid_input`.
@@ -530,7 +536,7 @@ impl FeedbackRequest {
         let value = match &self.value {
             FeedbackValue::Boolean { value } => ScoreValue::from_bool(*value),
             FeedbackValue::Scale { value, min, max } => {
-                if !(value.is_finite() && min.is_finite() && max.is_finite())
+                if !(value.is_finite() && min.is_finite() && (max - min).is_finite())
                     || min >= max
                     || value < min
                     || value > max
@@ -539,7 +545,11 @@ impl FeedbackRequest {
                         "a scale value needs finite `value`, `min` and `max`, with `min` < `max` and `value` between them",
                     ));
                 }
-                details = json_map(json!({"raw": value, "min": min, "max": max}));
+                details = Map::from_iter([
+                    ("raw".to_owned(), Value::from(*value)),
+                    ("min".to_owned(), Value::from(*min)),
+                    ("max".to_owned(), Value::from(*max)),
+                ]);
                 ScoreValue::try_from((value - min) / (max - min))?
             }
             FeedbackValue::Label { label: text } => {
@@ -611,14 +621,6 @@ fn check_text(what: &str, text: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The object inside `value`, or an empty map.
-fn json_map(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,7 +644,7 @@ mod tests {
             trace_id: Some(TraceId::from_u128(1)),
             run_id: None,
         };
-        let ana = PrincipalKey::try_from("user:ana".to_owned()).unwrap();
+        let ana = PrincipalKey::try_from("user:ana").unwrap();
         let queue = ScoreSource::Annotation {
             queue_id: AnnotationQueueId::try_from("aq_1").unwrap(),
         };
@@ -722,6 +724,11 @@ mod tests {
                 max: 1.0,
             },
             FeedbackValue::Scale {
+                value: 0.0,
+                min: -f64::MAX,
+                max: f64::MAX,
+            },
+            FeedbackValue::Scale {
                 value: f64::NAN,
                 min: 0.0,
                 max: 1.0,
@@ -752,6 +759,23 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+        let mut span_alone = base.clone().with_run(run.clone());
+        span_alone.span_id = Some(span.clone());
+        assert!(span_alone.validate().is_err());
+        let unknown = base
+            .clone()
+            .with_run(run.clone())
+            .with_direction(ScoreDirection::Unknown);
+        assert!(unknown.validate().is_err());
+        let text_and_comment = FeedbackRequest::new(
+            name("fix"),
+            FeedbackValue::Text {
+                text: "Use the new policy.".into(),
+            },
+        )
+        .with_run(run.clone())
+        .with_comment("and a comment");
+        assert!(text_and_comment.validate().is_err());
         let both = base.with_trace(trace, Some(span)).with_run(run);
         assert!(both.validate().is_err());
     }
@@ -777,7 +801,7 @@ mod tests {
         )
         .unwrap();
         assert!(record.validate().is_ok());
-        record.author = Some(PrincipalKey::try_from("user:ana".to_owned()).unwrap());
+        record.author = Some(PrincipalKey::try_from("user:ana").unwrap());
         assert!(record.validate().is_err());
     }
 

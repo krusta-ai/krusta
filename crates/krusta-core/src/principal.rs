@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::id::{AgentId, RunId, ServiceAccountId, TenantId, UserId};
+use crate::id::{AgentId, MAX_ID_LEN, MAX_USER_ID_LEN, RunId, ServiceAccountId, TenantId, UserId};
 use crate::scope::Scope;
 
 /// The deepest `on_behalf_of` chain a [`Principal`] may have: an agent acting for an agent
@@ -205,14 +205,39 @@ impl TryFrom<PrincipalRepr> for Principal {
 /// use krusta_core::principal::{Principal, PrincipalKey};
 ///
 /// let ana = Principal::User { user_id: UserId::try_from("ana")? };
-/// let key = PrincipalKey::try_from("user:ana".to_owned())?;
+/// let key: PrincipalKey = "user:ana".parse()?;
 /// assert_eq!(ana.key(), Some(key));
-/// assert!(PrincipalKey::try_from("agent:x".to_owned()).is_err());
+/// assert!(PrincipalKey::try_from("agent:x").is_err());
 /// # Ok::<(), krusta_core::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PrincipalKey(String);
+
+/// Longest key, in characters: `service_account:` and the longest service account id, or
+/// `user:` and the longest user id, whichever is longer.
+const MAX_PRINCIPAL_KEY_LEN: usize = {
+    let service = "service_account:".len() + MAX_ID_LEN;
+    let user = "user:".len() + MAX_USER_ID_LEN;
+    if service > user { service } else { user }
+};
+
+impl TryFrom<&str> for PrincipalKey {
+    type Error = Error;
+
+    /// See `TryFrom<String>`.
+    fn try_from(key: &str) -> Result<Self> {
+        Self::try_from(key.to_owned())
+    }
+}
+
+impl std::str::FromStr for PrincipalKey {
+    type Err = Error;
+
+    fn from_str(key: &str) -> Result<Self> {
+        Self::try_from(key)
+    }
+}
 
 impl TryFrom<String> for PrincipalKey {
     type Error = Error;
@@ -244,7 +269,10 @@ impl JsonSchema for PrincipalKey {
         schemars::json_schema!({
             "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
             "type": "string",
-            "pattern": "^(user|service_account):.+$",
+            "minLength": 6,
+            "maxLength": MAX_PRINCIPAL_KEY_LEN,
+            // The `UserId` and `ServiceAccountId` rules after their prefixes.
+            "pattern": "^(user:[^\\u0000-\\u001f\\u007f-\\u009f]+|service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*)$",
         })
     }
 }
@@ -451,6 +479,30 @@ mod tests {
         Principal::User {
             user_id: UserId::try_from("ana").unwrap(),
         }
+    }
+
+    /// The wire form is the key string, read back through the same check.
+    #[test]
+    fn principal_keys_go_on_the_wire_checked() {
+        let key: PrincipalKey = "service_account:svc:x".parse().unwrap();
+        let wire = serde_json::to_value(&key).unwrap();
+        assert_eq!(wire, json!("service_account:svc:x"));
+        assert_eq!(serde_json::from_value::<PrincipalKey>(wire).unwrap(), key);
+        for bad in [
+            "agent:x",
+            "user:",
+            "service_account:a b",
+            "user:a\u{1}",
+            "ana",
+        ] {
+            assert!(
+                serde_json::from_value::<PrincipalKey>(json!(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let longest = format!("user:{}", "a".repeat(MAX_USER_ID_LEN));
+        assert!(longest.chars().count() <= MAX_PRINCIPAL_KEY_LEN);
+        assert!(PrincipalKey::try_from(longest).is_ok());
     }
 
     fn chain(depth: usize) -> Principal {
