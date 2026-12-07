@@ -338,8 +338,8 @@ pub async fn steps_begin_in_order_without_gaps(store: impl Store) {
     );
 }
 
-/// `begin_step` takes a `started` record at attempt 1; anything else is `invalid_input`
-/// and writes nothing.
+/// `begin_step` takes a `started` record at attempt 1, without an outcome's fields and of
+/// a known kind; anything else is `invalid_input` and writes nothing.
 pub async fn begin_step_takes_only_first_attempts(store: impl Store) {
     let Some((run, claim)) = journaled_run(&store).await else {
         return;
@@ -358,6 +358,24 @@ pub async fn begin_step_takes_only_first_attempts(store: impl Store) {
         ErrorCode::InvalidInput,
         "begin_step (with an outcome)",
     );
+    let finished = completed(step(&run.id, 1), 1);
+    let mut with_finished_at = step(&run.id, 1);
+    with_finished_at.finished_at = finished.finished_at;
+    let mut with_usage = step(&run.id, 1);
+    with_usage.usage = finished.usage;
+    let mut unknown_kind = step(&run.id, 1);
+    unknown_kind.kind = StepKind::Unknown;
+    for (record, what) in [
+        (with_finished_at, "begin_step (started with finished_at)"),
+        (with_usage, "begin_step (started with usage)"),
+        (unknown_kind, "begin_step (unknown kind)"),
+    ] {
+        assert_code(
+            store.begin_step(&local(), &record, &claim.fence()).await,
+            ErrorCode::InvalidInput,
+            what,
+        );
+    }
     assert_eq!(seqs(&store, &run.id, None).await, vec![0]);
 }
 
@@ -423,9 +441,9 @@ async fn retried_step(store: &impl Store) -> Option<(Run, RunClaim, StepRecord, 
     Some((run, claim, started, next_run))
 }
 
-/// `finish_step` refuses an older attempt (`conflict`), a record without an outcome
-/// (`invalid_input`) and a missing record (`not_found`), and changes neither the step
-/// nor the run.
+/// `finish_step` refuses an older attempt (`conflict`), a record without an outcome, a
+/// `finished_at` or a known state (`invalid_input`) and a missing record (`not_found`), and
+/// changes neither the step nor the run.
 pub async fn finish_step_refuses_what_it_cannot_finish(store: impl Store) {
     let Some((run, claim, started, next_run)) = retried_step(&store).await else {
         return;
@@ -445,6 +463,27 @@ pub async fn finish_step_refuses_what_it_cannot_finish(store: impl Store) {
         ErrorCode::InvalidInput,
         "finish_step (no outcome)",
     );
+    let mut no_finished_at = completed(started.clone(), 2);
+    no_finished_at.finished_at = None;
+    let mut unknown_state = completed(started.clone(), 2);
+    unknown_state.state = StepState::Unknown;
+    let mut unknown_output = completed(started.clone(), 2);
+    unknown_output.state = StepState::Completed {
+        output: Payload::Unknown,
+    };
+    for (record, what) in [
+        (no_finished_at, "finish_step (no finished_at)"),
+        (unknown_state, "finish_step (unknown state)"),
+        (unknown_output, "finish_step (unknown output)"),
+    ] {
+        assert_code(
+            store
+                .finish_step(&local(), &record, &next_run, &fence)
+                .await,
+            ErrorCode::InvalidInput,
+            what,
+        );
+    }
     assert_code(
         store
             .finish_step(&local(), &completed(step(&run.id, 5), 1), &next_run, &fence)

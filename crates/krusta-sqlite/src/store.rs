@@ -2039,6 +2039,7 @@ mod tests {
         let retried = store.retry_step(&tenant, &run.id, 0, 1, &fence).await;
         let mut outcome = step;
         outcome.state = krusta_core::journal::StepState::Cancelled;
+        outcome.finished_at = Some(Timestamp::now());
         let finished = store.finish_step(&tenant, &outcome, &run, &fence).await;
         for result in [retried, finished] {
             assert_eq!(result.unwrap_err().code(), ErrorCode::Conflict);
