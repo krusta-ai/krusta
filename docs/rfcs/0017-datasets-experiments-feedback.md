@@ -825,10 +825,16 @@ Execution rules:
 3. `cancel` stops scheduling new items and cancels the running ones (their status is
    `cancelled`); the experiment ends `Cancelled`.
 4. Hooks: each call runs under `hook_timeout_ms`; running past it is a failure of that
-   hook. A failing `before_all` ends the experiment `Failed` before any item runs. A
-   failing `before_each` or `after_each` fails that item with kind `Hook` (not retried).
-   `after_each` runs after the result is final and before it is stored, so a hook
-   failure is stored with it.
+   hook. A failing `before_all` ends the experiment `Failed` before any item runs.
+   `before_each` and `after_each` run once per item, around all its attempts. A failing
+   `before_each` fails that item with kind `Hook` without running the target, and
+   `after_each` still runs. `after_each` gets the result once the attempts and scorers
+   are done (cancelled items too) and before it is stored; when it fails, the stored
+   result is turned `Failed` with kind `Hook`. Hook failures are not retried. The
+   runner fills a target's empty `ScoreInput::expected` with the item's `ground_truth`.
+   The runner's `EvalTarget`, `FnTarget` and `AgentTarget` live in
+   `krusta_evals::experiment`, next to RFC 0016's same-named eval types in
+   `krusta_evals::eval`; the module tells them apart.
    `after_all` runs on every exit path (completed, failed, cancelled, and when the
    future returned by `run` is dropped): the run happens in a spawned task that a drop
    cancels but does not abort, and that task calls `after_all` last (rule 33). An
