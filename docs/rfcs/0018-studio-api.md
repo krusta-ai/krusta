@@ -323,13 +323,19 @@ pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
   the catalog's sampling rules and the wire's own, such as Claude's "`temperature` or
   `top_p`, not both". rig applies catalog rules only when a request sets an option, and
   `temperature` alone is not one, so `convert` always sets the policy
-  `on_unsupported = Error` (a set policy counts as an option, and rule 22 forbids dropping
-  a refused option silently): check and send then follow
-  the same rules. `CheckError::Unsupported` maps to `invalid_input` (the caller chose the
-  settings); `CheckError::Invalid` and any later variant go through the existing
-  `from_provider_error` mapping (rule 31). Nothing is clamped. An agent's own configured
-  settings that a model refuses still answer `unsupported` at send time, as today. The
-  implementation PR updates RFC 0003's `ModelProvider` row and the trait rustdoc (rule 36).
+  `on_unsupported = Error`. rig's default policy already acts as `Error`, so this changes
+  no policy; a set policy counts as an option, so it turns the catalog rules on for every
+  request, and check and send follow the same rules. `CheckError::Unsupported` maps to
+  `invalid_input` (the caller chose the settings); `CheckError::Invalid` and any later
+  variant go through the existing `from_provider_error` mapping (rule 31). Nothing is
+  clamped. An agent's own configured settings are not checked at build time; one its
+  model refuses answers `unsupported` when the run sends it. This changes one case: an
+  agent that sets only `temperature` (no `stop`) on a model whose catalog entry refuses it
+  (rig's `sampling: never` or `reasoning_off`) is refused today only if the provider
+  refuses it, with `invalid_input` or `model`, or not at all. It now gets `unsupported`
+  before anything is sent, as it already does once it sets `stop`; the implementation PR
+  lists this in the changelog, and also updates RFC 0003's `ModelProvider` row and the
+  trait rustdoc (rule 36).
 - `AgentBuilder::allow_model(model: impl ModelProvider + 'static)` adds a model a client
   may pick, identified by its `ModelProvider::info()`; `build()` fails with
   `invalid_input` on two models with the same `ModelInfo`.
