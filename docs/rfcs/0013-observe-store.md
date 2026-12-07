@@ -635,7 +635,9 @@ filter by ownership, and `list_errors` and `aggregate` need a tenant-level `Owne
 authentication is on. `search_traces` calls `GET /v1/traces` when the filter holds only
 root conditions that route takes, so a caller who is not the tenant's owner can still
 search; any other filter goes to `POST /v1/traces/query`. Input schemas are the JSON
-Schemas of the wire types, and each tool is annotated read-only, non-destructive,
+Schemas of the wire types, with the Rust examples and paths dropped from their
+descriptions (rule 19) and every object closed to unknown keys, which is what the tools
+accept, and each tool is annotated read-only, non-destructive,
 idempotent and closed-world. An answer is the route's JSON, as `structuredContent` and
 as compact text, which costs a model fewer tokens than an indented copy; a page holds
 20 items unless the call sets `limit`. Arguments the

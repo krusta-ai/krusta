@@ -146,7 +146,8 @@ async fn a_coding_agent_finds_the_failing_trace_of_a_run() {
         .call(&ctx(), json!({"limit": 1}))
         .await
         .unwrap();
-    assert_eq!(trace_ids(&first).len(), 1, "{first}");
+    // Newest first, as the tool's description promises.
+    assert_eq!(trace_ids(&first), std::slice::from_ref(&failed), "{first}");
     let cursor = first["next_cursor"].as_str().unwrap();
     let second = tools["search_traces"]
         .call(&ctx(), json!({"limit": 1, "cursor": cursor}))

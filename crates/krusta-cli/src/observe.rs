@@ -28,9 +28,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt as _};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use serde_json::{Map, Value};
 
 use crate::args::ObserveMcpArgs;
 use crate::{io_error, traces};
@@ -167,27 +167,40 @@ impl ObserveTool {
 /// that lists its `properties` refuses any other key, so a client validating a call
 /// against the schema sends only what [`parse`] accepts.
 fn tighten(schema: &mut Value) {
-    match schema {
-        Value::Object(map) => {
-            if let Some(Value::String(text)) = map.get_mut("description") {
-                *text = prose(text);
-            }
-            if map.contains_key("properties") {
-                map.insert("additionalProperties".into(), Value::Bool(false));
-            }
-            for value in map.values_mut() {
-                tighten(value);
-            }
+    let Value::Object(map) = schema else {
+        return;
+    };
+    if let Some(Value::String(text)) = map.get_mut("description") {
+        *text = prose(text);
+    }
+    if map.contains_key("properties") {
+        map.insert("additionalProperties".into(), Value::Bool(false));
+    }
+    // Only the keys that hold schemas are followed, never a `default`, a `const` or an
+    // `enum`: those hold data, where `description` is a field name of ours.
+    for key in ["properties", "$defs", "patternProperties"] {
+        if let Some(Value::Object(group)) = map.get_mut(key) {
+            group.values_mut().for_each(tighten);
         }
-        Value::Array(items) => items.iter_mut().for_each(tighten),
-        _ => {}
+    }
+    for key in ["items", "not", "additionalProperties", "propertyNames"] {
+        if let Some(value) = map.get_mut(key) {
+            tighten(value);
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        if let Some(Value::Array(branches)) = map.get_mut(key) {
+            branches.iter_mut().for_each(tighten);
+        }
     }
 }
 
-/// `text` without its fenced code blocks: the Rust examples go, every sentence stays,
-/// including the ones that say which field matches what.
+/// `text` with nothing Rust-specific left (rule 19) and every other sentence kept,
+/// including the ones that say which field matches what: fenced examples go, an
+/// intra-doc link (``[`TimeRange`]``) becomes the plain name, and a sentence naming a
+/// Rust path or method (`AggregateQuery::new`) goes with them.
 fn prose(text: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
     let mut in_fence = false;
     for line in text.lines() {
         if line.trim_start().starts_with("```") {
@@ -197,9 +210,14 @@ fn prose(text: &str) -> String {
         if in_fence || line.trim().is_empty() {
             continue;
         }
-        kept.push(line.trim());
+        lines.push(line.trim());
     }
-    kept.join(" ")
+    let joined = lines.join(" ").replace("[`", "`").replace("`]", "`");
+    let kept: String = joined
+        .split_inclusive(". ")
+        .filter(|sentence| !sentence.contains("::"))
+        .collect();
+    kept.trim().to_owned()
 }
 
 /// Arguments of `search_traces`.
@@ -348,7 +366,12 @@ fn unknown_key(given: &Value, kept: &Value, path: &str) -> Option<String> {
     match (given, kept) {
         (Value::Object(given), Value::Object(kept)) => {
             given.iter().find_map(|(key, value)| match kept.get(key) {
-                None if !skippable(value) => Some(at(path, key)),
+                // A key `kept` does not hold at all may still carry a typo deeper
+                // down, which is the name worth reporting.
+                None if !skippable(value) => {
+                    unknown_key(value, &Value::Object(Map::new()), &at(path, key))
+                        .or_else(|| Some(at(path, key)))
+                }
                 None => None,
                 Some(mine) => unknown_key(value, mine, &at(path, key)),
             })
@@ -365,12 +388,15 @@ fn unknown_key(given: &Value, kept: &Value, path: &str) -> Option<String> {
 }
 
 /// Whether a value could have disappeared from the arguments written back: a field the
-/// wire types skip when it holds its default (`None`, an empty list or an empty object).
+/// wire types skip when it holds its default (`null`, an empty list or object, or one
+/// holding only such values).
 fn skippable(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::Array(items) => items.is_empty(),
-        Value::Object(map) => map.is_empty(),
+        // A list or an object built only from those carries no condition either, however
+        // the model spelled it out (`{"time": {"start_unix_nano": null}}`).
+        Value::Array(items) => items.iter().all(skippable),
+        Value::Object(map) => map.values().all(skippable),
         _ => false,
     }
 }
@@ -464,9 +490,10 @@ mod tests {
                 "{} keeps a code fence",
                 tool.name()
             );
+            assert!(!schema.contains("::"), "{} keeps Rust paths", tool.name());
             assert!(
-                !schema.contains("krusta_core::"),
-                "{} keeps Rust paths",
+                !schema.contains("[`"),
+                "{} keeps an intra-doc link",
                 tool.name()
             );
         }
@@ -484,6 +511,15 @@ mod tests {
         assert_eq!(
             prose("Conditions.\n\nUse `has_span` for any span."),
             "Conditions. Use `has_span` for any span."
+        );
+        // A Rust path goes with its sentence; an intra-doc link keeps its name.
+        assert_eq!(
+            prose("Both ends. Built with [`Query::new`]. Open by default."),
+            "Both ends. Open by default."
+        );
+        assert_eq!(
+            prose("Both, as a [`TimeRange`]."),
+            "Both, as a `TimeRange`."
         );
         assert_eq!(prose(""), "");
     }
@@ -530,6 +566,8 @@ mod tests {
         for bad in [
             json!({"filter": {"root": {"agant_id": "support"}}}),
             json!({"filter": {"has_span": {"kindz": ["tool"]}}}),
+            // The name reported is the one the model got wrong, not the field above it.
+            json!({"filter": {"root": {"time": {"start_unix_nanoz": "5"}}}}),
             json!({"filter": {"root": {"attributes": [{"key": "k", "op": {"type": "exists"}, "x": 1}]}}}),
         ] {
             let err = parse::<SearchTraces>(&bad).unwrap_err();
@@ -541,6 +579,7 @@ mod tests {
         for empty in [
             json!({"filter": {"root": {"kinds": []}}}),
             json!({"filter": {"root": {"time": {}}}}),
+            json!({"filter": {"root": {"time": {"start_unix_nano": null}}}}),
             json!({"filter": {"root": {"attributes": []}}}),
             json!({"filter": {}}),
         ] {
