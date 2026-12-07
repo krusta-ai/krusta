@@ -1021,11 +1021,8 @@ impl Eval {
                 }
                 Err(err) => {
                     report.error.get_or_insert_with(|| {
-                        Error::new(
-                            err.code(),
-                            format!("scorer `{}`: {}", entry.name(), err.message()),
-                        )
-                        .to_body()
+                        let message = format!("scorer `{}`: {}", entry.name(), err.message());
+                        Error::new(err.code(), message).with_source(err).to_body()
                     });
                 }
             }

@@ -157,14 +157,8 @@ pub async fn code_scorers_are_deterministic<S: Scorer + ?Sized>(
 pub async fn dropping_a_score_is_harmless<S: Scorer + ?Sized>(scorer: &S, run: &ScoreInput) {
     let first_poll = scorer.score(run).now_or_never();
     drop(first_poll);
-    if let Err(err) = scorer.score(run).await {
-        assert_ne!(
-            err.code(),
-            ErrorCode::InvalidInput,
-            "scorer `{}` failed with `invalid_input` after a dropped score",
-            scorer.info().name
-        );
-    }
+    // Same rules as any score: no `invalid_input`, and no failure for a code scorer.
+    score(scorer, run, 0).await;
 }
 
 #[cfg(test)]
