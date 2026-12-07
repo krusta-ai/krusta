@@ -981,13 +981,14 @@ precedence:
    the callers are your own services. An invalid header is ignored and logged at
    `debug`, as W3C requires; it never fails the request. `tracestate` is not read yet.
 3. `AgentBuilder::trace_parent_provider(impl TraceParentProvider + 'static)`, called when
-   a run starts. For the `async fn`s (`generate`, `generate_as`, `resume_with`) that is
-   their first poll, where their `#[instrument]` span starts: an application that spawns
-   such a future instruments it itself, as with any `tracing` code. For the calls that
-   return a lazy stream (`stream`, `stream_as`, `resume_stream_with`) and for
-   `AgentRunner::start` / `resume`, it is the call itself, not the first poll or the
-   spawned task, where the application's span is no longer current: the run's `tracing`
-   span is created at that moment and the stream or task is instrumented with it. The builder's `Debug` shows the provider as `..`.
+   a run starts, in the caller's current `tracing` span and before the run's own
+   `krusta.agent.run` span exists (see "Correlation for logs"). For the `async fn`s
+   (`generate`, `generate_as`, `resume_with`) that is their first poll: an application
+   that spawns such a future instruments it itself, as with any `tracing` code. For the
+   calls that return a lazy stream (`stream`, `stream_as`, `resume_stream_with`) and for
+   `AgentRunner::start` / `resume`, it is the call itself, not the first poll or a
+   spawned task, where the application's span is no longer current. The builder's
+   `Debug` shows the provider as `..`.
 4. None: a new trace, as today.
 
 With an external parent, the run's trace id is the parent's, its root's `parent_span_id`
@@ -1061,11 +1062,10 @@ span, the server's spans point at a missing parent, as for nested runs above.
 **`tracing` bridge.** A new feature `otel-bridge` of `krusta-otlp` provides
 `krusta_otlp::bridge::current_trace_parent() -> Option<TraceParent>`, read from the current
 `tracing` span's OpenTelemetry context through `tracing-opentelemetry`, and
-`bridge::provider()`, a `TraceParentProvider`. The provider runs when the run starts,
-inside the run's own `krusta.agent.run` `tracing` span (see "Correlation for logs"): with
-`tracing-opentelemetry` installed that span is itself an OpenTelemetry span, child of the
-application's request span, so the application's backend shows request →
-`krusta.agent.run` → the run's Krusta spans. The bridge returns `None` when the
+`bridge::provider()`, a `TraceParentProvider`. The provider runs when the run starts, in
+the caller's current span and before `krusta.agent.run` is created, so the parent is the
+application's own span (the request span) whatever per-layer filters the OpenTelemetry
+layer uses; the run's Krusta spans appear under it in the application's backend. The bridge returns `None` when the
 application uses another `0.x` release line of `opentelemetry` than Krusta (the context
 types differ); the rustdoc says which one it needs. Its test uses the in-memory exporter
 of `opentelemetry_sdk`. This needs new dependencies, which this RFC asks to approve
@@ -1076,13 +1076,13 @@ lock file. Nothing else can read the OpenTelemetry context of a
 `tracing` span.
 
 **Correlation for logs.** The agent creates three `tracing` spans of its own, with
-`.instrument(..)` (never an entered guard held across `.await`). They are not #492 spans
+`.instrument(..)` (never an entered guard held across `.await`). They use the explicit target `krusta_agent`. They are not #492 spans
 (which wrap public functions, and for models and tools live in the callee, where the
 agent cannot record into them); they are an explicit addition under the `agent` area:
 
 | Span | Level | Wraps |
 |---|---|---|
-| `krusta.agent.run` | `info` | one run segment, from every entry point: `generate`, `generate_as`, `resume(_with)`, and for `stream`, `stream_as`, `resume_stream(_with)` and `AgentRunner::start` / `resume` the stream's driver future, created at the call (see "Trace context") |
+| `krusta.agent.run` | `info` | one run segment, from every entry point (`generate`, `generate_as`, `resume(_with)`, `stream`, `stream_as`, `resume_stream(_with)`, `AgentRunner::start` / `resume`). It is created right after the trace-parent provider runs, once the run id and tenant are known, and covers the synchronous setup (`RunState::new`), `start`'s history load, and then the run's future or the stream's driver (`.instrument(..)`) |
 | `krusta.agent.model_call` | `info` | one model call, inside the run span |
 | `krusta.agent.tool_call` | `info` | one tool call (the private `run_tool` future), inside the run span |
 
@@ -1097,8 +1097,9 @@ send a log to the default tenant. `krusta-core` gets no task-local. A log inside
 `ActiveSpan` (which is not async and opens no `tracing` span) correlates to its tool
 call. A test covers a nested span that was never recorded.
 
-- **Trust.** The layer reads these fields only on the three spans above: target starting
-  with `krusta_agent` (the crate's module path) and one of the three names. It ignores
+- **Trust.** The layer reads these fields only on the three spans above: target exactly
+  `krusta_agent` (set explicitly by the agent, not taken from module paths) and one of
+  the three names. It ignores
   the same field names on any other span (the #492 spans of other crates included), so an application span whose field value comes from user input cannot move logs
   to another tenant. Code that sets a `krusta*` target on purpose is the application
   choosing its own logs' tenant, which the layer's configuration already allows.
@@ -1109,9 +1110,10 @@ call. A test covers a nested span that was never recorded.
   filtered-out bridge is an open question: a layer cannot reliably ask the filter from
   inside its callbacks under a scoped dispatcher.
 - **Side effects.** These three spans appear in `fmt` output and in spans exported by
-  `tracing-opentelemetry` like any `info` span; they carry ids only (rule of #492), and
-  a per-layer filter on the `krusta_agent` target removes them from those layers
-  without affecting the log layer.
+  `tracing-opentelemetry` like any `info` span; they carry ids only (rule of #492). A
+  per-layer filter on the `krusta_agent` target removes them from those layers without
+  affecting the log layer or the OpenTelemetry bridge (which reads the caller's span
+  before the run span exists).
 - The agent needs only `tracing`, no `tracing-subscriber`.
 
 ### `tracing` spans on public async operations (#492)
@@ -1247,7 +1249,12 @@ know are kept in `krusta.input` / `krusta.output` as they came.
 - **RFC 0015**: owns `observe::SpanStart`; this RFC adds `parent_kind`, `tags`,
   `metadata` and `input` to it. Starts, updates and logs go through `process_start`,
   `process_update` and `process_log` before RFC 0015's exporters, which run after the
-  chain. The current-span bridge carries tenant and run as well as trace and span ids.
+  chain. The current-span bridge is the three agent spans of "Correlation for logs"
+  (target `krusta_agent`, fields `tenant_id`, `run_id`, `trace_id`, `span_id`); the layer
+  trusts only them, uses the nearest one with tenant and run set, stores a `CurrentSpan`
+  extension, and its rustdoc and `Server::log_layer()`'s ask for `krusta_agent=info`.
+  This PR updates RFC 0015's "current Krusta span" paragraph to say so (RFC 0015 is
+  Proposed, rule 36).
   Span processors take no context argument, so RFC 0015's mention of a "processor
   context" with `metrics()` is dropped in its metrics PR.
   RFC 0015's exporter contract gains, in an amendment PR, the defaulted method
