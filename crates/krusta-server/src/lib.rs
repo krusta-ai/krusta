@@ -25,10 +25,14 @@
 //!   routes added with [`ServerBuilder::merge`] stay public.
 //! - Your own routes next to the API ([`ServerBuilder::routes`]), with the [`ServerState`]
 //!   and the authenticated [`CallerContext`]; and any Tower middleware ([`ServerBuilder::layer`]).
+//! - An audit log ([`ServerBuilder::audit`]): approvals of tool calls and accesses denied
+//!   to other callers' runs and threads, in any `AuditSink`.
 
 mod access;
 mod auth;
+mod claims;
 mod error;
+mod recovery;
 mod routes;
 mod runs;
 mod scoped;
@@ -49,7 +53,7 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::Store;
+use krusta_core::connector::{AuditSink, Store};
 use krusta_core::memory::MemoryStore;
 use krusta_core::runner::AgentRunner;
 use krusta_core::{Error, ErrorCode, Result};
@@ -58,6 +62,7 @@ use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 
 pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth, TenancyMode};
 pub use error::ApiError;
+pub use recovery::RecoveryConfig;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
 pub use scoped::Scoped;
@@ -74,7 +79,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Origins allowed to call the API from a browser on another origin.
 ///
 /// The default allows none: browsers can only call the API from the same origin (for
-/// example the Studio served by the same server).
+/// example the Studio served by the same server). A Studio served elsewhere
+/// (`krusta studio --server <this server>`, or `krusta_studio::Studio` with a server URL)
+/// needs its origin here, for example `http://127.0.0.1:4200`.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct CorsConfig {
@@ -111,9 +118,11 @@ pub struct ServerBuilder {
     agents: Vec<Arc<dyn AgentRunner>>,
     store: StoreChoice,
     traces: Option<Arc<dyn TraceQuery>>,
+    audit: Option<Arc<dyn AuditSink>>,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
+    recovery: RecoveryConfig,
     cors: CorsConfig,
     routes: Vec<Router<ServerState>>,
     merged: Vec<Router>,
@@ -125,6 +134,7 @@ impl std::fmt::Debug for ServerBuilder {
         f.debug_struct("ServerBuilder")
             .field("agents", &self.agents.len())
             .field("auth", &self.auth.is_some())
+            .field("audit", &self.audit.is_some())
             .field("tenancy", &self.tenancy)
             .finish_non_exhaustive()
     }
@@ -170,6 +180,28 @@ impl ServerBuilder {
         self
     }
 
+    /// Records audit events in `sink` (RFC 0011). Without a sink nothing is recorded.
+    ///
+    /// - Each approval or rejection of a pending tool call, before the agent resumes: a
+    ///   resume whose events cannot be recorded fails with `backend` or `timeout` and the
+    ///   run stays suspended. A response the agent would refuse
+    ///   ([`ToolApprovalResponse::check`]) records nothing. An event records the answer
+    ///   given, not that it ran: a resume that fails afterwards keeps its events, and a
+    ///   retry records them again.
+    /// - Each access denied to another caller's run (`read`, `resume`, `cancel`) and each
+    ///   run started in another caller's thread (`run`). The caller is answered like for an
+    ///   unknown id, so these are recorded in a spawned task and a failure is only logged.
+    ///
+    /// Each event waits at most 10 seconds for the sink (a timeout is `timeout`). Events
+    /// need a principal, so nothing is recorded while authentication is off. Custom routes
+    /// record their own actions (policy changes, ...) through [`ServerState::audit`].
+    ///
+    /// [`ToolApprovalResponse::check`]: krusta_core::tool::ToolApprovalResponse::check
+    pub fn audit(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.audit = Some(sink);
+        self
+    }
+
     /// Requires authentication on the API (except `/v1/health`) and on custom routes.
     /// Without it the API is open.
     pub fn auth(mut self, auth: Arc<dyn Authenticator>) -> Self {
@@ -191,6 +223,12 @@ impl ServerBuilder {
     /// with `invalid_input` (see [`StreamConfig`]).
     pub fn streams(mut self, config: StreamConfig) -> Self {
         self.streams = config;
+        self
+    }
+
+    /// Sets how the server restarts runs whose worker died ([`RecoveryConfig`]).
+    pub fn recovery(mut self, config: RecoveryConfig) -> Self {
+        self.recovery = config;
         self
     }
 
@@ -248,6 +286,7 @@ impl ServerBuilder {
     /// [`require_store`](Self::require_store) was called without a store.
     pub fn build(self) -> Result<Server> {
         self.streams.validate()?;
+        self.recovery.validate()?;
         let store: Arc<dyn Store> = match self.store {
             StoreChoice::Given(store) => store,
             StoreChoice::InMemory => Arc::new(MemoryStore::default()),
@@ -272,8 +311,12 @@ impl ServerBuilder {
             }
         }
         let has_auth = self.auth.is_some();
-        let runs = Arc::new(RunManager::new(Arc::clone(&store), self.streams));
-        let state = ServerState::new(agents, store, runs, self.traces);
+        let runs = Arc::new(RunManager::new(
+            Arc::clone(&store),
+            self.streams,
+            self.audit.clone(),
+        ));
+        let state = ServerState::new(agents, store, runs, self.traces, self.audit);
 
         let auth_state = auth::AuthState {
             auth: self.auth,
@@ -311,6 +354,7 @@ impl ServerBuilder {
             state,
             router,
             has_auth,
+            recovery: self.recovery,
         })
     }
 }
@@ -359,6 +403,7 @@ pub struct Server {
     state: ServerState,
     router: Router,
     has_auth: bool,
+    recovery: RecoveryConfig,
 }
 
 impl std::fmt::Debug for Server {
@@ -377,9 +422,11 @@ impl Server {
             agents: Vec::new(),
             store: StoreChoice::InMemory,
             traces: None,
+            audit: None,
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),
+            recovery: RecoveryConfig::default(),
             cors: CorsConfig::default(),
             routes: Vec::new(),
             merged: Vec::new(),
@@ -397,7 +444,23 @@ impl Server {
         &self.state
     }
 
+    /// Runs one round of run recovery (RFC 0012): when this server holds the store's
+    /// `run_recovery` lease, restarts the runs whose claim lapsed while they were active and
+    /// whose agent it has, from their queued-run records. Returns how many it restarted.
+    ///
+    /// [`Server::serve`] runs a round at boot and then every [`RecoveryConfig::interval`]
+    /// unless recovery is disabled. An app that only embeds [`Server::router`] calls this
+    /// itself; a call runs a round even when [`RecoveryConfig::enabled`] is `false`. Fails
+    /// with `unsupported` when the store cannot recover runs.
+    pub async fn recover_lapsed_runs(&self) -> Result<usize> {
+        recovery::round(&self.state, &self.recovery).await
+    }
+
     /// Serves on `addr` until SIGINT or SIGTERM.
+    ///
+    /// While it serves, it runs run recovery ([`RecoveryConfig`]): a round at boot and then
+    /// one every interval, unless recovery is disabled. When it stops, it gives the
+    /// recovery lease up (waiting at most 2 seconds), so another server can lead at once.
     pub async fn serve(self, addr: impl tokio::net::ToSocketAddrs) -> Result<()> {
         self.serve_with_shutdown(addr, shutdown_signal()).await
     }
@@ -413,7 +476,8 @@ impl Server {
     }
 
     /// Serves on `addr` until `signal` completes, then stops accepting connections and
-    /// waits up to 10 seconds for open requests.
+    /// waits up to 10 seconds for open requests. Runs recovery like [`Server::serve`], and
+    /// then gives the recovery lease up, waiting at most 2 more seconds.
     ///
     /// Binding fails with `conflict` when the address is in use, `invalid_input` when it is
     /// malformed, and `backend` otherwise (for example permission denied).
@@ -441,12 +505,20 @@ impl Server {
             signal.await;
             stop_tx.send_replace(true);
         }));
+        // Stops when the shutdown starts, and is aborted with the server like the signal
+        // handler. A restart it began runs on a task of its own.
+        let recovery_task = AbortOnDrop(tokio::spawn(recovery::run(
+            self.state.clone(),
+            self.recovery.clone(),
+            stop_rx.clone(),
+        )));
+        let (state, recovering) = (self.state.clone(), self.recovery.enabled);
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
             let _ = graceful.wait_for(|stop| *stop).await;
         });
         let mut deadline = stop_rx;
-        tokio::select! {
+        let result = tokio::select! {
             result = serve => result.map_err(Error::backend),
             () = async move {
                 let _ = deadline.wait_for(|stop| *stop).await;
@@ -455,7 +527,13 @@ impl Server {
                 tracing::warn!("closing requests still open after the shutdown grace period");
                 Ok(())
             }
+        };
+        // Stopped first, so it cannot take the lease again: another server can lead at once.
+        recovery_task.stop().await;
+        if recovering {
+            recovery::release_lease(&state).await;
         }
+        result
     }
 
     fn warn_if_open(&self, addr: SocketAddr) {
@@ -470,6 +548,15 @@ impl Server {
 
 /// Aborts a task when dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    /// Aborts the task and waits until it has stopped.
+    async fn stop(mut self) {
+        self.0.abort();
+        // Cancelled, or ended before the abort: either way it no longer runs.
+        drop((&mut self.0).await);
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

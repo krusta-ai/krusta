@@ -4,7 +4,8 @@
 //!
 //! - [`RedisCache`]: a [`Cache`](krusta_core::connector::Cache) on `GET` / `SET PX` / `DEL`.
 //! - [`RedisStore`]: a [`Store`](krusta_core::connector::Store) (threads, messages, runs,
-//!   checkpoints and queued-run records), used as the agent memory store.
+//!   checkpoints, queued-run records, and the run claims and leases of RFC 0012), used as
+//!   the agent memory store.
 //! - [`RedisQueue`]: an at-least-once [`Queue`](krusta_core::connector::Queue) with leases.
 //!
 //! Each one is built from a URL with `connect` or from an existing
@@ -80,13 +81,15 @@
 //!   `krusta:`) keep them apart. [`RedisQueue`] keys always add `queue:` after the prefix,
 //!   so the queue may share the store prefix.
 //! - Redis Cluster is not supported: scripts touch keys of several entities (a thread, its
-//!   messages and its resource index) that would live in different slots.
+//!   messages and its resource index; a run, its claim and the index of claims) that would
+//!   live in different slots.
 //! - Lua scripts are atomic with respect to other clients, but Redis does not roll back a
 //!   script that fails half way (for example when the server runs out of memory).
 //! - Durability is whatever the server is configured with (RDB snapshots, AOF). Use AOF
 //!   with `appendfsync everysec` or stricter when Redis holds runs and checkpoints.
 
 mod cache;
+mod claims;
 mod migrate;
 mod queue;
 mod store;

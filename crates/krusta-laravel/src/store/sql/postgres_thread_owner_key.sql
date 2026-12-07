@@ -1,5 +1,5 @@
 -- Thread owner keys (RFC 0011) on PostgreSQL: the same migration as `krusta-postgres`
--- (`store_0005_thread_owner_key.sql`), so both stores keep using the same tables.
+-- (`store_0006_thread_owner_key.sql`), so both stores keep using the same tables.
 --
 -- Threads are listed per resource, and a resource is keyed by tenant, owner and id (RFC
 -- 0011), so two owners of one resource id never see each other's threads. `owner_key` is
@@ -10,7 +10,9 @@
 -- too, as in `Thread::owner_key`. Stop processes of earlier releases first: a thread
 -- they create later has no owner key, and no listing returns it.
 
-ALTER TABLE krusta_threads ADD COLUMN owner_key TEXT;
+-- `krusta-laravel` may have added the column already on shared tables (see its migration),
+-- so every step can run again: the key is computed the same way each time.
+ALTER TABLE krusta_threads ADD COLUMN IF NOT EXISTS owner_key TEXT;
 
 UPDATE krusta_threads SET owner_key =
     CASE
@@ -23,12 +25,12 @@ UPDATE krusta_threads SET owner_key =
     END;
 
 -- Serves `list_threads`: per tenant, owner and resource, newest first, id as tie-breaker.
-DROP INDEX krusta_threads_resource_idx;
+DROP INDEX IF EXISTS krusta_threads_resource_idx;
 CREATE INDEX krusta_threads_resource_idx
     ON krusta_threads (tenant_id, owner_key, resource_id, created_at DESC, id);
 
--- These tables now match the store schema 5 of `krusta-postgres`, so it must not apply
--- its migrations to them again.
-INSERT INTO krusta_schema_versions (component, version) VALUES ('store', 5)
-ON CONFLICT (component)
-DO UPDATE SET version = GREATEST(krusta_schema_versions.version, EXCLUDED.version);
+-- `krusta-postgres` records the schema it applied in `krusta_schema_versions`. Its store
+-- version 6 is this migration, after version 5 (run claims, which this package does not
+-- create). Record 6 only over a 5: from 4, `krusta-postgres` still applies 5 and then this
+-- migration again, which changes nothing.
+UPDATE krusta_schema_versions SET version = 6 WHERE component = 'store' AND version = 5;

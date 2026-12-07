@@ -600,12 +600,13 @@ async fn the_postgres_migration_records_the_krusta_postgres_schema() {
 /// Store migrations of `krusta-postgres`, read from its sources (no dependency between
 /// the backends, rule 23), so this test sees the tables `PostgresStore::migrate` creates.
 /// A new store migration there is added here too (`Component::migrations` points here).
-const KRUSTA_POSTGRES_STORE: [&str; 5] = [
+const KRUSTA_POSTGRES_STORE: [&str; 6] = [
     include_str!("../../../../krusta-postgres/src/sql/store.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0002_thread_owner.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0003_queued_runs.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0004_tenant.sql"),
-    include_str!("../../../../krusta-postgres/src/sql/store_0005_thread_owner_key.sql"),
+    include_str!("../../../../krusta-postgres/src/sql/store_0005_run_claims.sql"),
+    include_str!("../../../../krusta-postgres/src/sql/store_0006_thread_owner_key.sql"),
 ];
 
 /// `LaravelStore` works on tables that `krusta-postgres` created and keyed by tenant: the
@@ -623,7 +624,7 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     conn.query(
         "CREATE TABLE krusta_schema_versions (component TEXT PRIMARY KEY, \
          version BIGINT NOT NULL CHECK (version >= 0)); \
-         INSERT INTO krusta_schema_versions VALUES ('store', 5)",
+         INSERT INTO krusta_schema_versions VALUES ('store', 6)",
     )
     .unprepared()
     .await
@@ -637,7 +638,7 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
         .scalar()
         .await
         .unwrap();
-    assert_eq!(version, Some(5));
+    assert_eq!(version, Some(6));
     let store = db.store.clone();
     krusta_testkit::store::run_all(|| store.clone()).await;
     db.drop().await;
@@ -744,4 +745,38 @@ async fn the_mysql_thread_listing_reads_its_index_in_order() {
         }
         db.drop().await;
     }
+}
+
+/// Tables the package migrated alone (store version 4 in `krusta_schema_versions`, owner
+/// keys added) stay at version 4, so `krusta-postgres` still adds its run claims (version 5)
+/// and then runs its owner key migration (version 6) again, which changes nothing.
+#[tokio::test]
+async fn krusta_postgres_migrates_after_the_package_owner_keys() {
+    use krusta_core::connector::ThreadFilter;
+
+    let Some(db) = postgres_with(Tables::Current).await else {
+        return;
+    };
+    let conn = &db.store.connection;
+    let mut thread = Thread::new(ResourceId::try_from("r").unwrap());
+    thread.owner = Some(user("ana"));
+    db.store.create_thread(&thread).await.unwrap();
+    let version = || async {
+        conn.query("SELECT version FROM krusta_schema_versions WHERE component = 'store'")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(version().await, Some(4));
+    for sql in &KRUSTA_POSTGRES_STORE[4..] {
+        conn.query(*sql).unprepared().await.unwrap();
+    }
+    let filter = ThreadFilter::resource(thread.resource_id.clone()).owned_by(user("ana").key());
+    let listed = db
+        .store
+        .list_threads(&TenantId::local(), &filter, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(listed.items, [thread]);
+    db.drop().await;
 }

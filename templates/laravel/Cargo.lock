@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "krusta"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-agent",
  "krusta-core",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-agent"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-core"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-laravel"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-macros"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2336,14 +2336,14 @@ dependencies = [
 
 [[package]]
 name = "krusta-memory"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-core",
 ]
 
 [[package]]
 name = "krusta-model-rig"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "futures-util",
  "krusta-core",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "krusta-server"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",

@@ -49,7 +49,10 @@ fn store() -> Option<VectorizeStore> {
 #[tokio::test]
 async fn vectorize_store_conforms() {
     let Some(store) = store() else { return };
-    vector::run_all(|| store.clone()).await;
+    // Vectorize queries can lag a write that `info` already reports as processed:
+    // re-read for up to 5 minutes.
+    let reads = vector::Eventually::retry(60, || tokio::time::sleep(Duration::from_secs(5)));
+    vector::run_all_eventually(|| store.clone(), &reads).await;
 }
 
 /// `run_all` covers `Eq`, `In` and `And`; Vectorize cannot express `Or` or `Not`.
@@ -207,7 +210,8 @@ fn matches_filter(metadata: &Map<String, Value>, filter: &Map<String, Value>) ->
     })
 }
 
-/// The raw Vectorize score: cosine similarity, L2 distance or negated dot product.
+/// The raw Vectorize score: cosine similarity, L2 distance or dot product (as the real API
+/// sends them).
 fn raw_score(metric: &str, a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     match metric {
@@ -221,7 +225,7 @@ fn raw_score(metric: &str, a: &[f32], b: &[f32]) -> f32 {
             .map(|(x, y)| (x - y).powi(2))
             .sum::<f32>()
             .sqrt(),
-        "dot-product" => -dot,
+        "dot-product" => dot,
         other => unreachable!("unknown metric {other}"),
     }
 }
@@ -283,12 +287,12 @@ async fn index_action(
                     (raw_score(&index.metric, &query, values), id, metadata)
                 })
                 .collect();
-            // Closest first: highest cosine, lowest distance or negated dot product.
+            // Closest first: lowest distance, highest cosine or dot product.
             found.sort_by(|a, b| {
-                if index.metric == "cosine" {
-                    b.0.total_cmp(&a.0)
-                } else {
+                if index.metric == "euclidean" {
                     a.0.total_cmp(&b.0)
+                } else {
+                    b.0.total_cmp(&a.0)
                 }
             });
             let matches: Vec<_> = found

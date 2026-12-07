@@ -7,7 +7,9 @@
 -- too, as in `Thread::owner_key`. Stop processes of earlier releases first: a thread
 -- they create later has no owner key, and no listing returns it.
 
-ALTER TABLE krusta_threads ADD COLUMN owner_key TEXT;
+-- `krusta-laravel` may have added the column already on shared tables (see its migration),
+-- so every step can run again: the key is computed the same way each time.
+ALTER TABLE krusta_threads ADD COLUMN IF NOT EXISTS owner_key TEXT;
 
 UPDATE krusta_threads SET owner_key =
     CASE
@@ -20,6 +22,6 @@ UPDATE krusta_threads SET owner_key =
     END;
 
 -- Serves `list_threads`: per tenant, owner and resource, newest first, id as tie-breaker.
-DROP INDEX krusta_threads_resource_idx;
+DROP INDEX IF EXISTS krusta_threads_resource_idx;
 CREATE INDEX krusta_threads_resource_idx
     ON krusta_threads (tenant_id, owner_key, resource_id, created_at DESC, id);

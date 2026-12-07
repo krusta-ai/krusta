@@ -211,8 +211,12 @@ The contract is written in full in the `RunStore` rustdoc; in short:
   transaction of the write. Under Postgres `READ COMMITTED` the write locks the claim row
   (`SELECT ... FOR SHARE`, or an `UPDATE` of it) so a claim committed meanwhile is seen;
   `claim_run` locks the run row before it reads the status, which also covers a
-  first claim with no claim row yet; SQLite writes in `BEGIN IMMEDIATE`; Redis checks and writes in one script, with the
-  claim, run and checkpoint keys of a run in one hash slot.
+  first claim with no claim row yet, then the claim row (`FOR UPDATE`), so a renewal or
+  release committed meanwhile is seen, not overwritten. A fenced write that also changes
+  the run row locks the run row before the claim row, in the order `claim_run` takes
+  them, so the two never deadlock; SQLite writes in `BEGIN IMMEDIATE`; Redis checks and writes in one script, by the
+  server's clock (`TIME`); like the rest of `RedisStore`, it needs a single Redis node, not
+  Redis Cluster, since a script touches the run, its claim and the index of claims.
 
 The engine side, in `krusta-agent` and the workflow crate:
 
@@ -226,10 +230,14 @@ The engine side, in `krusta-agent` and the workflow crate:
 - **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, one worker lists the
   runs whose claim lapsed at least a grace period ago (default 30 s) while the run was
   active, with `list_lapsed_claims`, and restarts each with `claim_run`; a workflow opts
-  out with `auto_restart_active_runs: false`. A restart that takes a lapsed claim
-  (`takeovers > 0`) renews it with the TTL doubled per takeover, at most 8 times the
-  base, and logs a warning: a run that keeps losing its workers gets more time instead
-  of looping.
+  out with `auto_restart_active_runs: false`, and a server with
+  `RecoveryConfig::disabled()`. `krusta-server` restarts runs started from a queue
+  (`start_stored`), from their queued-run record. Until the journal lands, a restarted
+  run starts over from its request, so its effects can run again. A restart that takes a
+  lapsed claim (`takeovers > 0`) takes it with the TTL doubled per takeover, at most 8
+  times the base, and logs a warning: a run that keeps losing its workers gets more time
+  instead of looping. A leader that lacks the agent of a lapsed run, or is at capacity,
+  gives the lease up after its round, so another server can lead the next one.
 - **Leader.** Workers that share a store elect the recovery worker with a `NamedLease`
   (`run_recovery`), taken and kept with `hold_lease` every tick; only the holder lists
   runs. Two workers that both believe they lead for a moment are harmless, since each

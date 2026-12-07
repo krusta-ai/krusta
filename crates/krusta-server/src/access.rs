@@ -106,7 +106,7 @@ async fn may_see_trace(
         let Some(run_id) = run_id else {
             return Ok(false);
         };
-        if runs.get(&run_id, caller).await?.is_none() {
+        if runs.owned(&run_id, caller).await?.is_none() {
             return Ok(false);
         }
     }
