@@ -260,6 +260,145 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List datasets
+         * @description Datasets of the caller's tenant, by name. Like every dataset route, it needs the `owner` role at the tenant level when authentication is on (403 policy_denied otherwise), and answers 501 unsupported when the server keeps no datasets.
+         */
+        get: operations["listDatasets"];
+        put?: never;
+        /**
+         * Create a dataset
+         * @description A name another dataset of the tenant has is 409 conflict.
+         */
+        post: operations["createDataset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{dataset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        /** Get a dataset */
+        get: operations["getDataset"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a dataset
+         * @description Deletes the dataset, its items, their history and its versions.
+         */
+        delete: operations["deleteDataset"];
+        options?: never;
+        head?: never;
+        /**
+         * Update a dataset
+         * @description Changes the fields present in the body; `null` clears an optional field. Does not create a version.
+         */
+        patch: operations["updateDataset"];
+        trace?: never;
+    };
+    "/v1/datasets/{dataset_id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        /** List the versions of a dataset */
+        get: operations["listDatasetVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{dataset_id}/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the items of a dataset
+         * @description Items as of `version` (default: the latest), by item id in byte order. A version above the latest, or any version of a dataset with no version yet, is 400 invalid_input.
+         */
+        get: operations["listDatasetItems"];
+        put?: never;
+        /**
+         * Create, update and delete items
+         * @description Applies the write as one new version, atomically. An `expected_version` that differs from the dataset's (`0` for no version yet) is 409 conflict; updating or deleting an item the latest version does not have is 404 not_found. Any error writes nothing. The body is at most 64 MiB (400 invalid_input above).
+         */
+        post: operations["writeDatasetItems"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{dataset_id}/items/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+                item_id: components["parameters"]["DatasetItemId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Get an item
+         * @description The item as of `version` (default the latest); 404 when it is absent or deleted then.
+         */
+        get: operations["getDatasetItem"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{dataset_id}/items/{item_id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+                item_id: components["parameters"]["DatasetItemId"];
+            };
+            cookie?: never;
+        };
+        /** List the revisions of an item */
+        get: operations["getDatasetItemHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1273,12 +1412,326 @@ export interface components {
              */
             truncated?: boolean;
         };
+        /** @description Identifier of a dataset. */
+        DatasetId: string;
+        /** @description Version of a dataset, from 1. */
+        DatasetVersion: number;
+        /** @description Name of a dataset, unique in its tenant. */
+        DatasetName: string;
+        /**
+         * Dataset
+         * @description A named, versioned list of items in one tenant.
+         */
+        "Dataset.schema": {
+            /** @description When the dataset was created. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description What the dataset is for. */
+            description?: string | null;
+            /** @description JSON Schema that every item's `ground_truth` must match when it has one. */
+            ground_truth_schema?: unknown;
+            /** @description The dataset's id. */
+            id: components["schemas"]["DatasetId"];
+            /** @description JSON Schema that every item's `input` must match, checked on every write. */
+            input_schema?: unknown;
+            /**
+             * Format: uint64
+             * @description Items at `latest_version`.
+             */
+            item_count: number;
+            /** @description Version after the latest write; absent before the first write. */
+            latest_version?: components["schemas"]["DatasetVersion"] | null;
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description Name, unique in the tenant. */
+            name: components["schemas"]["DatasetName"];
+            /** @description Tenant the dataset belongs to (RFC 0011). */
+            tenant_id: components["schemas"]["TenantId"];
+            /** @description When the dataset or its items last changed. */
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * NewDataset
+         * @description What `create_dataset` takes: the fields a caller chooses.
+         */
+        "NewDataset.schema": {
+            /** @description What the dataset is for, at most 4096 characters. */
+            description?: string | null;
+            /** @description JSON Schema for item ground truths. */
+            ground_truth_schema?: unknown;
+            /** @description JSON Schema for item inputs. */
+            input_schema?: unknown;
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description Name, unique in the tenant. */
+            name: components["schemas"]["DatasetName"];
+        };
+        /**
+         * DatasetPatch
+         * @description Fields of a dataset to change. `None` leaves a field as it is; for an optional field,
+         *     `Some(None)` clears it. On the wire an absent field is `None` and `null` is
+         *     `Some(None)`.
+         *
+         *     ```
+         *     use krusta_core::dataset::DatasetPatch;
+         *
+         *     let clear: DatasetPatch = serde_json::from_str(r#"{"description": null}"#)?;
+         *     assert_eq!(clear.description, Some(None));
+         *     let keep: DatasetPatch = serde_json::from_str("{}")?;
+         *     assert_eq!(keep.description, None);
+         *     # Ok::<(), serde_json::Error>(())
+         *     ```
+         */
+        "DatasetPatch.schema": {
+            /** @description New description; `null` clears it. */
+            description?: string | null;
+            /** @description New ground truth schema; `null` clears it. */
+            ground_truth_schema?: unknown;
+            /** @description New input schema; `null` clears it. */
+            input_schema?: unknown;
+            /** @description New metadata, replacing the old; `{}` clears it, and `null` is the same as absent. */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description New name. A name cannot be cleared: `null` is the same as absent. */
+            name?: components["schemas"]["DatasetName"] | null;
+        };
+        /**
+         * VersionInfo
+         * @description One version of a dataset.
+         */
+        "VersionInfo.schema": {
+            /**
+             * Format: uint64
+             * @description Items it created, updated or deleted.
+             */
+            changed: number;
+            /** @description When it was written. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description The version. */
+            version: components["schemas"]["DatasetVersion"];
+        };
+        /** @description How a tool call is matched to a [`ToolMock`]. */
+        MockMatcher: {
+            /** @description The expected arguments. */
+            arguments: unknown;
+            /** @constant */
+            type: "arguments";
+        } | {
+            /** @constant */
+            type: "any";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description What a mocked tool call returns. */
+        MockResult: {
+            /** @description The output. */
+            output: unknown;
+            /** @constant */
+            type: "output";
+        } | {
+            /** @description The error message. */
+            message: string;
+            /** @constant */
+            type: "error";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description Identifier of a dataset item. */
+        DatasetItemId: string;
+        /** @description Stable name of a scorer. */
+        ScorerName: string;
+        /** @description Where an item came from. */
+        ItemSource: {
+            /** @constant */
+            type: "manual";
+        } | {
+            /** @description The span the item was built from, when not the root agent span. */
+            span_id?: components["schemas"]["SpanId"] | null;
+            /** @description The trace. */
+            trace_id: components["schemas"]["TraceId"];
+            /** @constant */
+            type: "trace";
+        } | {
+            /** @description Name of the file, when known. */
+            file_name?: string | null;
+            /** @constant */
+            type: "import";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description A recorded output of one tool call. */
+        ToolMock: {
+            /** @description How a call is matched to this mock. */
+            matcher: components["schemas"]["MockMatcher"];
+            /** @description What the call returns. */
+            result: components["schemas"]["MockResult"];
+            /** @description The tool the mock answers for. */
+            tool: components["schemas"]["ToolName"];
+        };
+        /** @description What happens to a tool call that no mock covers. */
+        UnmockedToolPolicy: "allow" | "deny" | "unknown";
+        /**
+         * DatasetItem
+         * @description One item of a dataset, as of one version.
+         */
+        "DatasetItem.schema": {
+            /** @description When this revision was written. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description Dataset the item belongs to. */
+            dataset_id: components["schemas"]["DatasetId"];
+            /** @description The expected answer, given to scorers as `ScoreInput::expected`. */
+            ground_truth?: unknown;
+            /** @description The item's id, unique in its dataset. */
+            id: components["schemas"]["DatasetItemId"];
+            /**
+             * @description What the target receives. For an agent: a string (one user message), or an array
+             *     of messages (a conversation, the last one from the user).
+             */
+            input: unknown;
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description Scorers that score this item. Empty: every scorer of the experiment. */
+            scorers?: components["schemas"]["ScorerName"][];
+            /** @description Where the item came from. */
+            source: components["schemas"]["ItemSource"];
+            /** @description Outputs of the tools the target will call. */
+            tool_mocks?: components["schemas"]["ToolMock"][];
+            /** @description Overrides the experiment's policy for calls without a mock. */
+            unmocked_tool_policy?: components["schemas"]["UnmockedToolPolicy"] | null;
+            /** @description Version at which this revision was written. */
+            version: components["schemas"]["DatasetVersion"];
+        };
+        /**
+         * @description The fields a caller writes for one item; the store sets the id (when absent), the
+         *     version and the timestamp.
+         */
+        NewItem: {
+            /** @description The expected answer. */
+            ground_truth?: unknown;
+            /** @description Present to update an item (or to keep an id on import), absent to create one. */
+            id?: components["schemas"]["DatasetItemId"] | null;
+            /** @description What the target receives. */
+            input: unknown;
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description Scorers that score this item. Empty: every scorer of the experiment. */
+            scorers?: components["schemas"]["ScorerName"][];
+            /**
+             * @description Where the item came from.
+             * @default {
+             *       "type": "manual"
+             *     }
+             */
+            source: components["schemas"]["ItemSource"];
+            /** @description Outputs of the tools the target will call. */
+            tool_mocks?: components["schemas"]["ToolMock"][];
+            /** @description Overrides the experiment's policy for calls without a mock. */
+            unmocked_tool_policy?: components["schemas"]["UnmockedToolPolicy"] | null;
+        };
+        /**
+         * ItemWrite
+         * @description One write to a dataset: creates, updates and deletes, applied as one new version.
+         */
+        "ItemWrite.schema": {
+            /** @description 0 to 1000 items to delete. */
+            delete?: components["schemas"]["DatasetItemId"][];
+            /**
+             * Format: uint64
+             * @description The version the caller read: `0` means "no version yet". When set and different
+             *     from the dataset's, the write fails with `conflict`.
+             */
+            expected_version?: number | null;
+            /** @description 0 to 1000 items to create (no id) or update (with an id). */
+            upsert?: components["schemas"]["NewItem"][];
+        };
+        /**
+         * ItemWriteResult
+         * @description What a write returns (`POST /v1/datasets/{id}/items`): the version it created.
+         *
+         *     ```
+         *     use krusta_core::dataset::{DatasetVersion, ItemWriteResult};
+         *
+         *     let result: ItemWriteResult = serde_json::from_str(r#"{"version": 3}"#)?;
+         *     assert_eq!(result, ItemWriteResult::new(DatasetVersion::try_from(3)?));
+         *     # Ok::<(), Box<dyn std::error::Error>>(())
+         *     ```
+         */
+        "ItemWriteResult.schema": {
+            /** @description The new version. */
+            version: components["schemas"]["DatasetVersion"];
+        };
+        /** @description What a revision did to its item. */
+        ItemChange: "created" | "updated" | "deleted" | "unknown";
+        /** @description One item of a dataset, as of one version. */
+        DatasetItem: {
+            /** @description When this revision was written. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description Dataset the item belongs to. */
+            dataset_id: components["schemas"]["DatasetId"];
+            /** @description The expected answer, given to scorers as `ScoreInput::expected`. */
+            ground_truth?: unknown;
+            /** @description The item's id, unique in its dataset. */
+            id: components["schemas"]["DatasetItemId"];
+            /**
+             * @description What the target receives. For an agent: a string (one user message), or an array
+             *     of messages (a conversation, the last one from the user).
+             */
+            input: unknown;
+            /** @description Free-form data of the application. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description Scorers that score this item. Empty: every scorer of the experiment. */
+            scorers?: components["schemas"]["ScorerName"][];
+            /** @description Where the item came from. */
+            source: components["schemas"]["ItemSource"];
+            /** @description Outputs of the tools the target will call. */
+            tool_mocks?: components["schemas"]["ToolMock"][];
+            /** @description Overrides the experiment's policy for calls without a mock. */
+            unmocked_tool_policy?: components["schemas"]["UnmockedToolPolicy"] | null;
+            /** @description Version at which this revision was written. */
+            version: components["schemas"]["DatasetVersion"];
+        };
+        /**
+         * ItemRevision
+         * @description One revision in an item's history.
+         */
+        "ItemRevision.schema": {
+            /** @description What the revision did. */
+            change: components["schemas"]["ItemChange"];
+            /** @description The item as written; absent for a deletion. */
+            item?: components["schemas"]["DatasetItem"] | null;
+            /** @description Version the revision was written at. */
+            version: components["schemas"]["DatasetVersion"];
+        };
     };
     responses: {
         /** @description Missing or invalid bearer token (error code `unauthorized`). */
         Unauthorized: {
             headers: {
                 "WWW-Authenticate"?: "Bearer";
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": {
+                    error: components["schemas"]["ErrorBody.schema"];
+                };
+            };
+        };
+        /** @description The caller lacks the role the route needs (error code `policy_denied`). */
+        PolicyDenied: {
+            headers: {
                 [name: string]: unknown;
             };
             content: {
@@ -1303,6 +1756,10 @@ export interface components {
         AgentId: components["schemas"]["Id"];
         RunId: components["schemas"]["Id"];
         ThreadId: components["schemas"]["Id"];
+        DatasetId: components["schemas"]["Id"];
+        DatasetItemId: components["schemas"]["Id"];
+        /** @description A version of the dataset; default the latest. */
+        DatasetVersion: number;
         Limit: number;
         Cursor: string;
     };
@@ -1675,6 +2132,297 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listDatasets: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Datasets, by name. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["Dataset.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewDataset.schema"];
+            };
+        };
+        responses: {
+            /** @description The new dataset, with no version yet. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The dataset. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted (also when it did not exist). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateDataset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetPatch.schema"];
+            };
+        };
+        responses: {
+            /** @description The updated dataset. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listDatasetVersions: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versions, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["VersionInfo.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listDatasetItems: {
+        parameters: {
+            query?: {
+                /** @description A version of the dataset; default the latest. */
+                version?: components["parameters"]["DatasetVersion"];
+                /** @description 1 to 200 characters matched, ignoring ASCII case, against string values inside `input`, `ground_truth` and `metadata`. */
+                q?: string;
+                /** @description Only items whose source has this type. */
+                source?: "manual" | "trace" | "import";
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Items, by id. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["DatasetItem.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    writeDatasetItems: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ItemWrite.schema"];
+            };
+        };
+        responses: {
+            /** @description The version the write created. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ItemWriteResult.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getDatasetItem: {
+        parameters: {
+            query?: {
+                /** @description A version of the dataset; default the latest. */
+                version?: components["parameters"]["DatasetVersion"];
+            };
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+                item_id: components["parameters"]["DatasetItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The item. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatasetItem.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getDatasetItemHistory: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+                item_id: components["parameters"]["DatasetItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revisions, oldest first; empty for an item the dataset never had. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["ItemRevision.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
             default: components["responses"]["Error"];
         };
     };
