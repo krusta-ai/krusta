@@ -155,7 +155,8 @@ fn span_table(trace: &TraceDetail) -> String {
 }
 
 /// `spans` in depth-first order with their depth. Every span appears once, even in a
-/// cycle of parents (its members are then printed as roots).
+/// cycle of parents: the earliest span of the cycle is printed as a root and the others
+/// under it.
 fn tree(spans: &[SpanRecord]) -> Vec<(usize, &SpanRecord)> {
     let ids: HashSet<&SpanId> = spans.iter().map(|span| &span.span_id).collect();
     let mut children: HashMap<Option<&SpanId>, Vec<&SpanRecord>> = HashMap::new();
