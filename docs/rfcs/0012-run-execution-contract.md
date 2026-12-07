@@ -230,7 +230,9 @@ The engine side, in `krusta-agent` and the workflow crate:
   what "an effect runs only while the worker holds the run's lease" means above.
 - **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, one worker lists the
   runs whose claim lapsed at least a grace period ago (default 30 s) while the run was
-  active, with `list_lapsed_claims`, and restarts each with `claim_run`; a workflow opts
+  active, with `list_lapsed_claims`, and restarts each with `claim_run` (except a run with
+  `Run.experiment` set, which RFC 0017 fails instead, since a restart would lose its
+  mocks); a workflow opts
   out with `auto_restart_active_runs: false`, and a server with
   `RecoveryConfig::disabled()`. `krusta-server` restarts runs started from a queue
   (`start_stored`), from their queued-run record. Until the journal lands, a restarted
@@ -560,7 +562,10 @@ RFC 0004:
 2. **Validate** with the tool's `Tool::check_input` (RFC 0004: for a `TypedTool`, parsing
    `Input` plus `TypedTool::validate`; no JSON Schema validator). Same error result. No
    person is ever asked to approve a call that fails here.
-3. **Policy.** The `ToolPolicy` chain (below).
+3. **Policy.** The `ToolPolicy` chain (below). Before it, a run with
+   `RunInput::tool_mocks`, on a runner that supports them, passes the call to
+   `MockSet::take` (RFC 0017, "Tool mocks"): a mocked call returns its recorded result
+   and skips steps 3 to 7, a refused call fails the run.
 4. **Approval**, when the chain said `ask`: the run suspends with the existing
    `ToolApprovalRequest`, whose `PendingToolCall` gains the optional `reason` of the
    `Ask`.
@@ -773,14 +778,14 @@ pub enum ResumeVersion {
 }
 ```
 
+`AgentBuilder::resume_version` sets it. Versioned agent definitions stored as data, with
+gradual rollout per tenant, build on `AgentVersion` later (#450, #452); they are not part
+of this RFC.
+
 RFC 0017 adds, additively, `RunInput::tool_mocks` and `RunInput::experiment` (the
 recorded tool results and the experiment item of a run) and the provided method
 `AgentRunner::supports_tool_mocks` (default `false`); the runner contract that goes with
 them is in RFC 0017, "Tool mocks".
-
-`AgentBuilder::resume_version` sets it. Versioned agent definitions stored as data, with
-gradual rollout per tenant, build on `AgentVersion` later (#450, #452); they are not part
-of this RFC.
 
 ### Events and cancellation
 
