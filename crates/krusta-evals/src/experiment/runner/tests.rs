@@ -441,6 +441,7 @@ async fn experiment_hooks_fail_the_experiment() {
     let error = experiment.error.as_ref().unwrap();
     assert!(error.message.starts_with("before_all"), "{}", error.message);
     assert!(experiment.started_at.is_none());
+    assert_eq!(experiment.summary.total, 1);
 
     let hooks = Hooks::failing(vec!["after_all Completed"]);
     let runner = setup(echo(), config().build().unwrap())
@@ -498,6 +499,38 @@ async fn cancelling_stops_scheduling_and_cancels_running_items() {
             "after_all Cancelled",
         ]
     );
+}
+
+/// Cancels the experiment from `before_each`.
+struct CancelsBeforeEach(CancellationToken);
+
+#[async_trait]
+impl ExperimentHooks for CancelsBeforeEach {
+    async fn before_each(&self, _: &DatasetItem) -> Result<()> {
+        self.0.cancel();
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_item_cancelled_before_its_first_attempt_never_runs() {
+    let cancel = CancellationToken::new();
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = target({
+        let calls = calls.clone();
+        move |item, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(output(item.id.as_str())) }
+        }
+    });
+    let runner = setup(counted, config().build().unwrap())
+        .hooks(Arc::new(CancelsBeforeEach(cancel.clone())))
+        .build()
+        .unwrap();
+    let report = runner.run_items(vec![item("dsi_1")], cancel).await.unwrap();
+    let result = &report.items[0];
+    assert_eq!((result.status, result.attempts), (ItemStatus::Cancelled, 0));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -721,6 +754,8 @@ async fn panics_in_targets_scorers_and_hooks_are_failures() {
         }
     );
     assert_eq!(first.attempts, 1);
+    let message = &first.failure.as_ref().unwrap().message;
+    assert!(message.contains("target bug"), "{message}");
     // A panicking scorer is `not_scorable`.
     assert_eq!(second.status, ItemStatus::Completed);
     assert!(matches!(second.scores[1], ScoreResult::NotScorable(_)));

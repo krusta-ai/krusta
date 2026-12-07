@@ -191,7 +191,11 @@ impl ExperimentRunner {
             Error::internal("an experiment runs on a Tokio runtime").with_source(err)
         })?;
         let guard = CancelOnDrop::new(CancellationToken::new());
-        let task = runtime.spawn(run_experiment(inner, items, cancel, guard.token().clone()));
+        let stop = Stop {
+            caller: cancel,
+            dropped: guard.token().clone(),
+        };
+        let task = runtime.spawn(run_experiment(inner, items, stop));
         let report = task.await;
         drop(guard);
         report.map_err(|err| Error::internal("the experiment task failed").with_source(err))?
@@ -327,6 +331,27 @@ impl ExperimentRunnerBuilder {
     }
 }
 
+/// What stops a run: the caller's token, or the caller dropping the run's future.
+struct Stop {
+    caller: CancellationToken,
+    dropped: CancellationToken,
+}
+
+impl Stop {
+    fn is_cancelled(&self) -> bool {
+        self.caller.is_cancelled() || self.dropped.is_cancelled()
+    }
+
+    /// Resolves once either token is cancelled.
+    async fn cancelled(&self) {
+        select(
+            pin!(self.caller.cancelled()),
+            pin!(self.dropped.cancelled()),
+        )
+        .await;
+    }
+}
+
 /// Converts a duration in milliseconds from the config.
 fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -337,12 +362,25 @@ async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> 
     tokio::time::timeout(limit, work).await.ok()
 }
 
-/// Runs user code, turning a panic into an `internal` error that names `what`.
+/// Runs user code, turning a panic into an `internal` error that names `what` and
+/// carries the panic's message.
 async fn unwinding<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
     AssertUnwindSafe(work)
         .catch_unwind()
         .await
-        .unwrap_or_else(|_| Err(Error::internal(format!("{what} panicked"))))
+        .unwrap_or_else(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            Err(Error::internal(format!("{what} panicked: {message}")))
+        })
+}
+
+/// The experiment's error for a failing experiment hook.
+fn hook_error(what: &str, err: &Error) -> ExperimentError {
+    ExperimentError::new(err.code(), format!("{what}: {}", err.message()))
 }
 
 /// Runs a hook under the hook timeout; running past it, or panicking, is a failure of
@@ -358,39 +396,23 @@ async fn hook(limit: Duration, what: &str, work: impl Future<Output = Result<()>
 async fn run_experiment(
     inner: Arc<Inner>,
     items: Vec<DatasetItem>,
-    caller_cancel: CancellationToken,
-    token: CancellationToken,
+    token: Stop,
 ) -> Result<ExperimentReport> {
     let started = Instant::now();
     let events = Events::start(inner.observer.clone());
-    // The caller's token cancels the run's own token; the drop guard cancels it too.
-    let forward = {
-        let token = token.clone();
-        tokio::spawn(async move {
-            match select(pin!(caller_cancel.cancelled()), pin!(token.cancelled())).await {
-                Either::Left(_) => token.cancel(),
-                Either::Right(_) => {}
-            }
-        })
-    };
-
     let mut experiment = new_experiment(&inner);
+    experiment.summary.total = u64::try_from(items.len()).unwrap_or(u64::MAX);
     let hook_limit = millis(inner.config.hook_timeout_ms);
     let before_all = match &inner.hooks {
         Some(hooks) => hook(hook_limit, "before_all", hooks.before_all(&experiment)).await,
         None => Ok(()),
     };
     let mut results = Vec::new();
-    experiment.summary.total = u64::try_from(items.len()).unwrap_or(u64::MAX);
-    if let Err(err) = before_all {
-        experiment.apply_transition(
+    let (mut end, mut error) = if let Err(err) = before_all {
+        (
             ExperimentStatus::Failed,
-            Some(ExperimentError::new(
-                err.code(),
-                format!("before_all: {}", err.message()),
-            )),
-            Timestamp::now(),
-        );
+            Some(hook_error("before_all", &err)),
+        )
     } else {
         experiment.apply_transition(ExperimentStatus::Running, None, Timestamp::now());
         events.send(ExperimentEvent::ExperimentStarted {
@@ -410,29 +432,29 @@ async fn run_experiment(
         } else {
             ExperimentStatus::Completed
         };
-        experiment.apply_transition(end, None, Timestamp::now());
-    }
+        (end, None)
+    };
 
-    if let Some(hooks) = &inner.hooks
-        && let Err(err) = hook(hook_limit, "after_all", hooks.after_all(&experiment)).await
-        && experiment.status == ExperimentStatus::Completed
-    {
+    if let Some(hooks) = &inner.hooks {
+        // `after_all` sees the status the experiment ends with unless it fails; the
+        // experiment moves to its final status once, after the hook (RFC 0017).
+        let mut ending = experiment.clone();
+        ending.apply_transition(end, error.clone(), Timestamp::now());
+        let after_all = hook(hook_limit, "after_all", hooks.after_all(&ending)).await;
         // Only a completed experiment turns failed: never replace an earlier outcome.
-        experiment.apply_transition(
-            ExperimentStatus::Failed,
-            Some(ExperimentError::new(
-                err.code(),
-                format!("after_all: {}", err.message()),
-            )),
-            Timestamp::now(),
-        );
+        if let Err(err) = after_all
+            && end == ExperimentStatus::Completed
+        {
+            end = ExperimentStatus::Failed;
+            error = Some(hook_error("after_all", &err));
+        }
     }
+    experiment.apply_transition(end, error, Timestamp::now());
     experiment.summary.duration_ms = elapsed_ms(started.elapsed());
     events.send(ExperimentEvent::ExperimentFinished {
         experiment: Box::new(experiment.clone()),
     });
     events.finish().await;
-    forward.abort();
     Ok(ExperimentReport::new(experiment, results))
 }
 
@@ -498,7 +520,7 @@ async fn run_item(
     inner: &Inner,
     experiment_id: &ExperimentId,
     item: DatasetItem,
-    token: &CancellationToken,
+    token: &Stop,
     events: &Events,
 ) -> ItemResult {
     if token.is_cancelled() {
@@ -557,7 +579,7 @@ async fn attempts(
     inner: &Inner,
     experiment_id: &ExperimentId,
     item: &DatasetItem,
-    token: &CancellationToken,
+    token: &Stop,
     events: &Events,
 ) -> ItemResult {
     let policy = item
@@ -606,7 +628,7 @@ async fn run_attempt(
     inner: &Inner,
     experiment_id: &ExperimentId,
     item: &DatasetItem,
-    token: &CancellationToken,
+    token: &Stop,
     attempt: u32,
     policy: UnmockedToolPolicy,
 ) -> Attempt {
@@ -687,7 +709,7 @@ fn target_failed(
     inner: &Inner,
     mut result: ItemResult,
     mocks: &MockSet,
-    token: &CancellationToken,
+    token: &Stop,
     attempt: u32,
     err: &Error,
 ) -> Attempt {
