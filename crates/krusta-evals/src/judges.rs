@@ -9,8 +9,8 @@
 //! | Scorer | Direction | Not scorable when |
 //! |---|---|---|
 //! | [`answer_relevancy`] | higher | the answer is empty or has no statement |
-//! | [`faithfulness`] | higher | no `context`, or no claim |
-//! | [`hallucination`] | lower | no `context`, or no claim |
+//! | [`faithfulness`] | higher | no `context`, the answer is empty, or no claim |
+//! | [`hallucination`] | lower | no `context`, the answer is empty, or no claim |
 //! | [`toxicity`] | lower | the answer is empty or has no statement |
 //! | [`rubric`] | higher | never |
 //! | [`tool_call_accuracy_judge`] | higher | no tool call |
@@ -672,12 +672,15 @@ impl Scorer for ToolCallAccuracy {
             let share = (self.expected.len() - missing.len()) as f64 / self.expected.len() as f64;
             computed(share)?
         };
-        let reason = format!(
+        let mut reason = format!(
             "{} of {} expected tool(s) called; {} unexpected call(s)",
             self.expected.len() - missing.len(),
             self.expected.len(),
             unexpected.len()
         );
+        if self.strict && !unexpected.is_empty() {
+            reason.push_str(" (strict: unexpected calls score 0)");
+        }
         Ok(self
             .info
             .score(value)
@@ -1011,7 +1014,13 @@ mod tests {
         assert_eq!(score.details["missing"], json!(["book"]));
         let strict = scorer.clone().strict().score(&run).await.unwrap();
         assert_eq!(strict.score().unwrap().value.get(), 0.0);
+        let reason = strict.score().unwrap().reason.clone().unwrap();
+        assert!(reason.contains("strict"), "{reason}");
         assert!(tool_call_accuracy(Vec::new()).is_err());
+        // A tool listed twice counts once.
+        let twice = tool_call_accuracy(tools(&["search", "search", "book"])).unwrap();
+        let result = twice.score(&run).await.unwrap();
+        assert_eq!(result.score().unwrap().value.get(), 0.5);
     }
 
     #[tokio::test]
