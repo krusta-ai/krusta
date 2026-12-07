@@ -6,7 +6,7 @@ that run it against fakes, so CI builds and tests every example.
 
 | Example | Shows |
 |---|---|
-| [`support-bot`](support-bot) | tools with `#[krusta::tool]` and `TypedTool`, conversation memory per thread |
+| [`support-bot`](support-bot) | tools with `#[krusta::tool]` and `TypedTool`, conversation memory per thread, an eval in `cargo test` (`tests/evals.rs`) |
 | [`mcp-agent`](mcp-agent) | the tools of an MCP server as agent tools, over streamable HTTP |
 | [`daytona-sandbox`](daytona-sandbox) | an agent that writes and runs code in a Daytona sandbox after a person approves it, and cleans it up |
 

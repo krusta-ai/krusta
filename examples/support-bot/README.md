@@ -23,4 +23,15 @@ Each argument is one customer message, sent in order on the same thread.
   messages on every run. The example keeps them in `krusta::memory::MemoryStore`; swap it
   for the Postgres, Redis or SQLite store to keep them across restarts.
 
-Tests: `tests/support_bot.rs`.
+- **An eval in `cargo test`** (`tests/evals.rs`, krusta feature `evals`): the bot runs on
+  two cases, one of them two turns long. Gates check that no tool failed and that the bot
+  made at most two tool calls; a threshold asks an LLM judge whether the answers are
+  relevant. Scripted models play the bot and the judge, so it runs in CI with no key. To
+  run it against a real model:
+
+  ```sh
+  KRUSTA_MODEL=anthropic/claude-sonnet-5-5 ANTHROPIC_API_KEY=... \
+      cargo test -p krusta-example-support-bot --test evals -- --ignored
+  ```
+
+Tests: `tests/support_bot.rs` and `tests/evals.rs`.

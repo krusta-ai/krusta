@@ -130,8 +130,9 @@ use tokio_postgres::types::{FromSql, ToSql};
 /// The plain SQL of each backend's migrations, for teams that manage their schema with
 /// their own migration tool. Apply them in order: `STORE` is store version 1,
 /// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3, `STORE_TENANT` version 4,
-/// `STORE_RUN_CLAIMS` version 5. `VECTOR` is vector version 1 and `VECTOR_TENANT` version 2;
-/// `QUEUE` is queue version 1; `TRACE` is trace version 1; `DATASET` is dataset version 1.
+/// `STORE_RUN_CLAIMS` version 5, `STORE_CHECKPOINT_JOURNAL` version 6. `VECTOR` is vector
+/// version 1 and `VECTOR_TENANT` version 2; `QUEUE` is queue version 1; `TRACE` is trace
+/// version 1; `DATASET` is dataset version 1.
 /// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
 /// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
@@ -147,6 +148,10 @@ pub mod schema {
     /// Adds the `krusta_run_claims` and `krusta_leases` tables, the run claims and named
     /// leases of RFC 0012 (store version 5).
     pub const STORE_RUN_CLAIMS: &str = include_str!("sql/store_0005_run_claims.sql");
+    /// Adds `journal_seq` and `state_version` to `krusta_checkpoints` (store version 6,
+    /// RFC 0012).
+    pub const STORE_CHECKPOINT_JOURNAL: &str =
+        include_str!("sql/store_0006_checkpoint_journal.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
@@ -334,6 +339,7 @@ impl Component {
                 schema::STORE_QUEUED_RUNS,
                 schema::STORE_TENANT,
                 schema::STORE_RUN_CLAIMS,
+                schema::STORE_CHECKPOINT_JOURNAL,
             ],
             Self::Vector => &[schema::VECTOR, schema::VECTOR_TENANT],
             Self::Queue => &[schema::QUEUE],

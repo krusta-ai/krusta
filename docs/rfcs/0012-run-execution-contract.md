@@ -445,6 +445,7 @@ pub struct Checkpoint {
     pub journal_seq: Option<u64>,
     /// Version of the shape of `state`, owned by the engine. An engine that reads a newer
     /// version than it knows fails with `backend`; an older one is migrated by the engine.
+    /// Checkpoints written before this field existed read as 0.
     #[serde(default)]
     pub state_version: u32,
 }

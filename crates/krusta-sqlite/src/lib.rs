@@ -29,6 +29,8 @@
 //! Schema version 5 adds `krusta_run_claims` and `krusta_leases`, the run claims and
 //! named leases of RFC 0012. Schema version 6 adds `krusta_spans` and `krusta_traces`,
 //! the trace store of RFC 0013 ([`TraceStore`](krusta_core::connector::TraceStore)).
+//! Schema version 7 adds `journal_seq` and `state_version` to `krusta_checkpoints`
+//! (RFC 0012); checkpoints written before it read with no journal position and version 0.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads
@@ -79,6 +81,8 @@
 //!         seq: 0,
 //!         state: serde_json::json!({ "step": 1 }),
 //!         created_at: Timestamp::now(),
+//!         journal_seq: None,
+//!         state_version: 0,
 //!     };
 //!     store.put_checkpoint(&tenant, &checkpoint).await?;
 //!     // Writing the same `seq` again is a conflict.

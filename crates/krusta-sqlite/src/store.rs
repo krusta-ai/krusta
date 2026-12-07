@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0004_tenant.sql"),
     include_str!("sql/0005_run_claims.sql"),
     include_str!("sql/0006_traces.sql"),
+    include_str!("sql/0007_checkpoint_journal.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -754,10 +755,10 @@ impl RunStore for SqliteStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let (seq, state, created_at) = checkpoint_row(checkpoint)?;
+        let row = checkpoint_row(checkpoint)?;
         let tenant = tenant.clone();
         let run_id = checkpoint.run_id.clone();
-        self.write(move |tx| insert_checkpoint(tx, &tenant, &run_id, seq, &state, created_at))
+        self.write(move |tx| insert_checkpoint(tx, &tenant, &run_id, &row))
             .await
     }
 
@@ -771,7 +772,8 @@ impl RunStore for SqliteStore {
         let row = self
             .call(move |conn| {
                 conn.prepare_cached(
-                    "SELECT seq, state, created_at FROM krusta_checkpoints \
+                    "SELECT seq, state, created_at, journal_seq, state_version \
+                     FROM krusta_checkpoints \
                      WHERE tenant_id = ?1 AND run_id = ?2 ORDER BY seq DESC LIMIT 1",
                 )
                 .and_then(|mut stmt| {
@@ -780,6 +782,8 @@ impl RunStore for SqliteStore {
                             row.get::<_, i64>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, i64>(4)?,
                         ))
                     })
                     .optional()
@@ -787,7 +791,7 @@ impl RunStore for SqliteStore {
                 .map_err(Error::backend)
             })
             .await?;
-        row.map(|(seq, state, created_at)| {
+        row.map(|(seq, state, created_at, journal_seq, state_version)| {
             Ok(Checkpoint {
                 run_id: run.clone(),
                 seq: u64::try_from(seq).map_err(|err| {
@@ -796,6 +800,10 @@ impl RunStore for SqliteStore {
                 })?,
                 state: from_json(&state, "checkpoint state")?,
                 created_at: Timestamp(created_at),
+                journal_seq: journal_seq
+                    .map(|seq| stored_number(seq, "checkpoint journal_seq"))
+                    .transpose()?,
+                state_version: stored_number(state_version, "checkpoint state_version")?,
             })
         })
         .transpose()
@@ -1005,12 +1013,12 @@ impl RunStore for SqliteStore {
         fence: &Fence,
     ) -> Result<()> {
         ensure_fence_for(fence, &checkpoint.run_id)?;
-        let (seq, state, created_at) = checkpoint_row(checkpoint)?;
+        let row = checkpoint_row(checkpoint)?;
         let tenant = tenant.clone();
         let fence = fence.clone();
         self.write(move |tx| {
             ensure_current(tx, &tenant, &fence)?;
-            insert_checkpoint(tx, &tenant, fence.run_id(), seq, &state, created_at)
+            insert_checkpoint(tx, &tenant, fence.run_id(), &row)
         })
         .await
     }
@@ -1159,17 +1167,47 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
     ensure_same_tenant(tenant, &to.tenant_id)
 }
 
-/// The columns of `checkpoint`: `seq`, the state as JSON text and `created_at`.
-fn checkpoint_row(checkpoint: &Checkpoint) -> Result<(i64, String, i64)> {
-    let seq = i64::try_from(checkpoint.seq).map_err(|err| {
-        Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
-            .with_source(err)
-    })?;
-    Ok((
-        seq,
-        to_json(&checkpoint.state)?,
-        checkpoint.created_at.as_millis(),
-    ))
+/// The columns of a checkpoint, as written.
+struct CheckpointRow {
+    seq: i64,
+    /// The state as JSON text.
+    state: String,
+    created_at: i64,
+    journal_seq: Option<i64>,
+    state_version: i64,
+}
+
+/// The columns of `checkpoint`; `invalid_input` for a number SQLite cannot hold.
+fn checkpoint_row(checkpoint: &Checkpoint) -> Result<CheckpointRow> {
+    let to_i64 = |value: u64, what: &str| {
+        i64::try_from(value).map_err(|err| {
+            Error::invalid_input(format!("checkpoint {what} {value} is too large")).with_source(err)
+        })
+    };
+    Ok(CheckpointRow {
+        seq: to_i64(checkpoint.seq, "seq")?,
+        state: to_json(&checkpoint.state)?,
+        created_at: checkpoint.created_at.as_millis(),
+        journal_seq: checkpoint
+            .journal_seq
+            .map(|seq| to_i64(seq, "journal_seq"))
+            .transpose()?,
+        state_version: i64::from(checkpoint.state_version),
+    })
+}
+
+/// A number column read back from storage, which must fit `T`; `backend` otherwise.
+fn stored_number<T: TryFrom<i64>>(value: i64, what: &str) -> Result<T>
+where
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    T::try_from(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("stored {what} {value} is out of range"),
+        )
+        .with_source(err)
+    })
 }
 
 /// Inserts a checkpoint only when `seq` is the next one of its run; `conflict` otherwise.
@@ -1177,16 +1215,15 @@ fn insert_checkpoint(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     run_id: &RunId,
-    seq: i64,
-    state: &str,
-    created_at: i64,
+    row: &CheckpointRow,
 ) -> Result<()> {
     // The write transaction serializes writers, and the primary key backs the check up
     // (`DO NOTHING`).
     let inserted = tx
         .prepare_cached(
-            "INSERT INTO krusta_checkpoints (tenant_id, run_id, seq, state, created_at) \
-             SELECT ?1, ?2, ?3, ?4, ?5 \
+            "INSERT INTO krusta_checkpoints \
+             (tenant_id, run_id, seq, state, created_at, journal_seq, state_version) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
              WHERE ?3 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
                          WHERE tenant_id = ?1 AND run_id = ?2) \
              ON CONFLICT (tenant_id, run_id, seq) DO NOTHING",
@@ -1195,15 +1232,18 @@ fn insert_checkpoint(
             stmt.execute(params![
                 tenant.as_str(),
                 run_id.as_str(),
-                seq,
-                state,
-                created_at
+                row.seq,
+                row.state,
+                row.created_at,
+                row.journal_seq,
+                row.state_version
             ])
         })
         .map_err(Error::backend)?;
     if inserted == 0 {
         return Err(Error::conflict(format!(
-            "checkpoint seq {seq} for run `{run_id}` is not the next one"
+            "checkpoint seq {} for run `{run_id}` is not the next one",
+            row.seq
         )));
     }
     Ok(())
@@ -1414,29 +1454,41 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
     }
 
+    /// A `seq` or `journal_seq` above `i64::MAX` is the caller's input: `invalid_input`
+    /// with the conversion error as its source, and nothing is written.
     #[tokio::test]
-    async fn a_too_large_checkpoint_seq_keeps_the_conversion_error_as_source() {
+    async fn a_too_large_checkpoint_number_keeps_the_conversion_error_as_source() {
         use krusta_core::connector::{Checkpoint, RunStore};
         use krusta_core::id::RunId;
         use krusta_core::time::Timestamp;
 
         let store = SqliteStore::in_memory().unwrap();
-        let checkpoint = Checkpoint {
-            run_id: RunId::try_from("run_1").unwrap(),
-            seq: u64::MAX,
-            state: serde_json::Value::Null,
-            created_at: Timestamp(0),
-        };
-        let err = store
-            .put_checkpoint(&TenantId::local(), &checkpoint)
+        let run_id = RunId::try_from("run_1").unwrap();
+        for (seq, journal_seq) in [(u64::MAX, None), (0, Some(u64::MAX))] {
+            let checkpoint = Checkpoint {
+                run_id: run_id.clone(),
+                seq,
+                state: serde_json::Value::Null,
+                created_at: Timestamp(0),
+                journal_seq,
+                state_version: 0,
+            };
+            let err = store
+                .put_checkpoint(&TenantId::local(), &checkpoint)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");
+            let source = std::error::Error::source(&err).expect("the conversion error is kept");
+            assert!(
+                source.downcast_ref::<std::num::TryFromIntError>().is_some(),
+                "{source:?}"
+            );
+        }
+        let latest = store
+            .latest_checkpoint(&TenantId::local(), &run_id)
             .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidInput);
-        let source = std::error::Error::source(&err).expect("the conversion error is kept");
-        assert!(
-            source.downcast_ref::<std::num::TryFromIntError>().is_some(),
-            "{source:?}"
-        );
+            .unwrap();
+        assert_eq!(latest, None);
     }
 
     /// Stored run and queued-run JSON that does not decode is corrupt stored data:
