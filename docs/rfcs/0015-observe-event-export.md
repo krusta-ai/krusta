@@ -260,13 +260,15 @@ pub trait ObserveSink: Send + Sync {
     async fn flush(&self, timeout: Duration) -> Result<()>;
 
     /// Waits, at most `timeout`, until the events of one trace emitted before this call
-    /// are exported or dropped. Sends nothing early, closes no metric window and calls no
-    /// exporter `flush`: it only waits for the workers to pass the trace's last sequence
-    /// number. What the agent awaits at run end. The default calls `flush`.
+    /// are exported or dropped. Sends the partial batches that hold the trace's events
+    /// at once (so a run does not wait for `schedule_delay`), but closes no metric
+    /// window and calls no exporter `flush`. What the agent awaits at run end. The
+    /// default returns `Ok(())` at once, so a sink that cannot wait per trace never
+    /// turns each run end into a global flush.
     async fn flush_trace(&self, tenant: &TenantId, trace_id: &TraceId, timeout: Duration)
         -> Result<()> {
-        let _ = (tenant, trace_id);
-        self.flush(timeout).await
+        let _ = (tenant, trace_id, timeout);
+        Ok(())
     }
 }
 
@@ -475,6 +477,9 @@ impl ObservePipelineBuilder {
     /// The set used when the selector returns `None`.
     pub fn default_set(self, set: ExporterName) -> Self;
     /// Chooses the set of each trace. Default: always the default set.
+    /// A name the selector returns that is not a registered set drops the event,
+    /// reported through `on_dropped` as `Rejected` with an `internal` error naming it;
+    /// it never falls back to another set, which could belong to another tenant.
     pub fn select_set(self, selector: impl SelectSet + 'static) -> Self;
     /// Keeps only the span events of the traces the sampler keeps (RFC 0004, Sampling).
     /// Logs and metrics are kept, as in OpenTelemetry. Default: `Sampler::AlwaysOn`.
@@ -900,8 +905,8 @@ pub struct MetricPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     /// At most 16 labels; values at most 256 bytes.
-    /// `krusta.tenant.id` is set by the context; a caller label starting with `krusta.`
-    /// answers `invalid_input`.
+    /// `krusta.tenant.id` is set by the context; a caller label starting with `krusta.`,
+    /// or `otel.metric.overflow`, answers `invalid_input`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<AttributeKey, String>,
     pub time_unix_nano: UnixNanos,
@@ -962,9 +967,12 @@ on each call.
 `ToolContext` is additive; the RFCs that own the other contexts are updated in the
 implementation PR (rule 36).
 
-**Aggregation and cardinality.** Metric events are measurements; the pipeline aggregates
-them per exporter before export, for the exporters that ask (`MetricsMode::Aggregated`,
-the OTLP and storage exporters), or passes them raw (`MetricsMode::Raw`, the console).
+**Aggregation and cardinality.** Metric events are measurements. For exporters that ask
+(`MetricsMode::Aggregated`, the OTLP and storage exporters), the pipeline aggregates them
+at `emit`, in memory beside the exporter's queue, and puts only closed windows in the
+queue; a slow or retrying exporter therefore cannot make raw measurements overflow its
+queue or push spans out, and totals stay right. Raw exporters (`MetricsMode::Raw`, the
+console) get each measurement through their queue, with the usual drop reporting.
 
 ```rust
 #[derive(Debug, Clone)]
@@ -1489,7 +1497,7 @@ RFC 0013 does for spans:
 Pull requests, one concern each:
 
 0. RFC 0004 change to the "Export" guarantee (spans handed over, not exported, before
-   `RunFinished` when the exporter queues) and the `flush_trace` wait, before any
+   `RunFinished` when the exporter queues), before any
    queuing exporter ships (rule 1).
 1. Types: `ObserveEvent`, `SpanStart`, `SpanUpdate`, `Signal`, `EventExporter`,
    `ObserveSink`, `TraceExporterAdapter`, the `Error` retry additions, schemas, testkit
