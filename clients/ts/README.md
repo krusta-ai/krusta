@@ -108,9 +108,10 @@ npm run test:e2e         # end-to-end and contract tests against the dev server 
 ```
 
 `npm run test:e2e` starts `cargo run -p krusta-server --example dev_server` (agent `echo`,
-token `dev-token`, one preloaded trace), runs `test/e2e/` against it and stops it. To use a
-server you started yourself, set `KRUSTA_E2E_URL` (and `KRUSTA_E2E_TOKEN`, default
-`dev-token`); it must be the dev server, since the tests rely on its agent and trace.
+token `dev-token`, one preloaded trace, three preloaded experiments), runs `test/e2e/`
+against it and stops it. To use a server you started yourself, set `KRUSTA_E2E_URL` (and
+`KRUSTA_E2E_TOKEN`, default `dev-token`); it must be the dev server, since the tests rely on
+its agent, trace and experiments.
 
 `test/e2e/contract.test.ts` calls every operation of `spec/openapi/v1.yaml` through this
 client and validates every response (status, headers, JSON body, each SSE event) against

@@ -455,6 +455,8 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       }),
     );
     expect(comparison.baseline).toBe("exp_preloaded_baseline");
+    expect(comparison.experiments.map((e) => e.id)).toEqual(["exp_preloaded_baseline", "exp_preloaded_candidate"]);
+    expect(comparison.items.items.map((i) => i.item_id)).toEqual(["dsi_1"]);
     // Nothing runs it, so it stays running with the flag set, and the test can run again.
     const running = { experiment_id: "exp_preloaded_running" };
     const cancelled = await ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path: running } }));

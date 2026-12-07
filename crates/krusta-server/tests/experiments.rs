@@ -31,7 +31,7 @@ use krusta_core::scope::Scope;
 use krusta_core::score::{Score, ScoreDirection, ScoreResult, ScoreValue, ScorerKind};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
-use krusta_server::{Authenticator, Server, TenancyMode};
+use krusta_server::{Authenticator, RecoveryConfig, Server, TenancyMode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -1073,4 +1073,146 @@ async fn an_experiment_that_finishes_before_the_claim_is_deleted() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let (status, _) = call(&router, OWNER, Method::GET, &uri, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A server over `store` whose recovery ends experiments as soon as their lease lapses,
+/// `batch` at a time.
+fn recovering(store: &Arc<MemoryExperimentStore>, batch: u32) -> Server {
+    Server::builder()
+        .experiments(Arc::clone(store) as Arc<dyn ExperimentStore>)
+        .recovery(RecoveryConfig::default().grace(Duration::ZERO).batch(batch))
+        .build()
+        .unwrap()
+}
+
+/// Claims `experiment` for a worker that then stops: its lease lapses at once.
+async fn abandon(store: &MemoryExperimentStore, experiment: &Experiment) {
+    store
+        .claim_experiment(
+            &experiment.tenant_id,
+            &experiment.id,
+            &WorkerId::generate(),
+            ClaimTtl::MIN,
+        )
+        .await
+        .unwrap();
+}
+
+async fn stored(store: &MemoryExperimentStore, experiment: &Experiment) -> Experiment {
+    store
+        .get_experiment(&experiment.tenant_id, &experiment.id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn recovery_ends_the_experiments_whose_server_stopped() {
+    let store = Arc::new(MemoryExperimentStore::new());
+    let local = TenantId::local();
+    let ds = dataset("ds_1");
+    let abandoned = seed(&store, &local, &ds, ExperimentStatus::Running).await;
+    abandon(&store, &abandoned).await;
+    let cancelled = seed(&store, &acme(), &ds, ExperimentStatus::Running).await;
+    abandon(&store, &cancelled).await;
+    store.request_cancel(&acme(), &cancelled.id).await.unwrap();
+    // Its server stopped between creating it and claiming it.
+    let unclaimed = seed(&store, &local, &ds, ExperimentStatus::Pending).await;
+    let live = seed(&store, &local, &ds, ExperimentStatus::Running).await;
+    store
+        .claim_experiment(&local, &live.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap();
+    let done = seed(&store, &local, &ds, ExperimentStatus::Completed).await;
+    // The memory store reads the wall clock: 20 ms is far past a 1 ms lease.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let server = recovering(&store, 100);
+    assert_eq!(server.recover_lapsed_experiments().await.unwrap(), 3);
+
+    for failed in [&abandoned, &unclaimed] {
+        let failed = stored(&store, failed).await;
+        assert_eq!(failed.status, ExperimentStatus::Failed);
+        let error = failed.error.unwrap();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(error.message, "server stopped");
+        assert!(failed.finished_at.is_some());
+    }
+    let cancelled = stored(&store, &cancelled).await;
+    assert_eq!(cancelled.status, ExperimentStatus::Cancelled);
+    assert_eq!(cancelled.error, None);
+    assert_eq!(
+        stored(&store, &live).await.status,
+        ExperimentStatus::Running
+    );
+    assert_eq!(stored(&store, &done).await, done);
+    // Nothing is left for the next round.
+    assert_eq!(server.recover_lapsed_experiments().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn recovery_pages_through_every_lapsed_experiment() {
+    let store = Arc::new(MemoryExperimentStore::new());
+    let mut experiments = Vec::new();
+    for _ in 0..3 {
+        let experiment = seed(
+            &store,
+            &TenantId::local(),
+            &dataset("ds_1"),
+            ExperimentStatus::Running,
+        )
+        .await;
+        abandon(&store, &experiment).await;
+        experiments.push(experiment);
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let server = recovering(&store, 1);
+    assert_eq!(server.recover_lapsed_experiments().await.unwrap(), 3);
+    for experiment in &experiments {
+        assert_eq!(
+            stored(&store, experiment).await.status,
+            ExperimentStatus::Failed
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovery_is_unsupported_without_experiments_or_leases() {
+    let server = Server::builder().build().unwrap();
+    let err = server.recover_lapsed_experiments().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+
+    // `Faulty` does not forward `list_lapsed_experiments`: a store without leases.
+    let server = Server::builder()
+        .experiments(Arc::new(Faulty::default()))
+        .build()
+        .unwrap();
+    let err = server.recover_lapsed_experiments().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn a_serving_server_recovers_experiments_at_boot() {
+    let store = Arc::new(MemoryExperimentStore::new());
+    let experiment = seed(
+        &store,
+        &TenantId::local(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    abandon(&store, &experiment).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let server = recovering(&store, 100);
+    let serving = tokio::spawn(server.serve_with_shutdown("127.0.0.1:0", std::future::pending()));
+    let mut status = ExperimentStatus::Running;
+    for _ in 0..100 {
+        status = stored(&store, &experiment).await.status;
+        if status != ExperimentStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    serving.abort();
+    assert_eq!(status, ExperimentStatus::Failed);
 }

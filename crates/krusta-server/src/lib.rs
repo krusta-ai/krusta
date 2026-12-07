@@ -582,10 +582,24 @@ impl Server {
         recovery::round(&self.state, &self.recovery).await
     }
 
+    /// Runs one round of experiment recovery (RFC 0017): ends every experiment whose
+    /// lease lapsed at least [`RecoveryConfig::grace`] ago, or that never got one in that
+    /// time (its server stopped). One whose cancel was requested becomes `cancelled`; any
+    /// other `failed`, with code `timeout` and the message "server stopped". Each is
+    /// claimed for this server first, so one a live server holds is left alone. Its runs
+    /// are failed by run recovery, never restarted. Returns how many it ended.
+    ///
+    /// [`Server::serve`] runs it with run recovery, on every server. Fails with
+    /// `unsupported` when the server keeps no experiments or their store keeps no leases.
+    pub async fn recover_lapsed_experiments(&self) -> Result<usize> {
+        recovery::experiment_round(&self.state, &self.recovery).await
+    }
+
     /// Serves on `addr` until SIGINT or SIGTERM.
     ///
-    /// While it serves, it runs run recovery ([`RecoveryConfig`]): a round at boot and then
-    /// one every interval, unless recovery is disabled; and trace retention when
+    /// While it serves, it runs run recovery ([`RecoveryConfig`]), and experiment recovery
+    /// when it keeps experiments: a round at boot and then one every interval, unless
+    /// recovery is disabled; and trace retention when
     /// [`ServerBuilder::trace_retention`] is set. When it stops, it gives the
     /// recovery lease up (waiting at most 2 seconds), so another server can lead at once.
     pub async fn serve(self, addr: impl tokio::net::ToSocketAddrs) -> Result<()> {
