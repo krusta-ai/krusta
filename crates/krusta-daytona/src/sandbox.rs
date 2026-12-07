@@ -41,6 +41,9 @@ pub struct DaytonaProvider {
 
 impl DaytonaProvider {
     /// Builds a provider from explicit settings.
+    ///
+    /// Fails with `invalid_input` when a timeout or `max_response_bytes` is zero, or
+    /// `api_url` is not an `http` or `https` URL.
     pub fn new(config: DaytonaConfig) -> Result<Self> {
         let api = Api::new(&config)?;
         Ok(Self { config, api })

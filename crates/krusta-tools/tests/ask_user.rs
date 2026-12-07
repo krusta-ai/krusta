@@ -169,3 +169,22 @@ async fn a_declined_question_tells_the_model_nobody_answered() {
     assert!(is_error);
     assert!(output.to_string().contains("rather not say"), "{output}");
 }
+
+#[tokio::test]
+async fn a_malformed_question_goes_back_to_the_model_without_suspending() {
+    let model = Scripted::new(json!({"question": "Which days?", "selection_mode": "multi_select"}));
+    let agent = Agent::builder("asker")
+        .model_arc(Arc::clone(&model) as _)
+        .tool(AskUser)
+        .build()
+        .unwrap();
+    let output = agent
+        .generate("Plan my week", GenerateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(output.stop, StopReason::Finished);
+    assert!(output.approval.is_none());
+    let (result, is_error) = model.answer_seen();
+    assert!(is_error);
+    assert_eq!(result["error"]["code"], "invalid_input", "{result}");
+}

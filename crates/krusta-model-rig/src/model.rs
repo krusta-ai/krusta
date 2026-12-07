@@ -43,11 +43,13 @@ impl RigModel {
     /// ```
     /// use krusta_core::connector::{ModelInfo, ModelProvider};
     /// use krusta_model_rig::RigModel;
+    /// use krusta_model_rig::transport::{self, HttpLimits};
     /// use rig_core::providers::openai::OpenAIConfig;
     ///
+    /// // `connect` to the crate's bounded transport, not `client()` (no timeout).
     /// let chat = OpenAIConfig::new("api-key")
     ///     .with_base_url("https://gateway.example.com/v1")
-    ///     .client()
+    ///     .connect(transport::http_client(HttpLimits::default())?)
     ///     .chat("my-model");
     /// let model = RigModel::new(
     ///     chat,
@@ -57,6 +59,7 @@ impl RigModel {
     ///     },
     /// );
     /// assert_eq!(model.info().model, "my-model");
+    /// # Ok::<(), krusta_core::Error>(())
     /// ```
     pub fn new(model: impl Into<DynModel<Completion>>, info: ModelInfo) -> Self {
         Self {

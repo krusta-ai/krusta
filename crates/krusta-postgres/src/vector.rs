@@ -10,7 +10,7 @@ use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::types::{Json, ToSql};
 
-use crate::{Param, PgPool, execute, get, pool_error, query_opt};
+use crate::{Param, PgPool, db_error, execute, get, pool_error, query_opt};
 
 /// Largest dimension pgvector stores in a `vector` column.
 const MAX_DIMENSIONS: usize = 16_000;
@@ -326,7 +326,7 @@ impl VectorStore for PostgresVectorStore {
         client
             .query(&sql.sql, &sql.params())
             .await
-            .map_err(Error::backend)?
+            .map_err(db_error)?
             .iter()
             .map(|row| {
                 let Json(metadata): Json<Map<String, Value>> = get(row, 2)?;

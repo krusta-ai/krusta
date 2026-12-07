@@ -27,7 +27,7 @@
 //! // CLOUDFLARE_R2_ACCESS_KEY_ID and CLOUDFLARE_R2_SECRET_ACCESS_KEY.
 //! let blobs = R2BlobStore::new(client.clone(), R2Credentials::from_env()?, "my-bucket")?;
 //!
-//! let vectors = VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(60));
+//! let vectors = VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(60))?;
 //! # let _ = (blobs, vectors);
 //! # Ok(())
 //! # }
@@ -44,5 +44,8 @@ pub use client::{
     ENV_ACCOUNT_ID, ENV_API_TOKEN, MAX_RESPONSE_BYTES,
 };
 pub use d1::D1Store;
-pub use r2::{ENV_R2_ACCESS_KEY_ID, ENV_R2_SECRET_ACCESS_KEY, R2BlobStore, R2Credentials};
+pub use r2::{
+    DEFAULT_MAX_OBJECT_BYTES, ENV_R2_ACCESS_KEY_ID, ENV_R2_SECRET_ACCESS_KEY, R2BlobStore,
+    R2Credentials,
+};
 pub use vectorize::{MAX_METADATA_INDEXES, MAX_TOP_K, MetadataIndexType, VectorizeStore};

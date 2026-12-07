@@ -13,7 +13,7 @@ use krusta_core::connector::ThreadStore;
 use krusta_core::event::RunEvent;
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
-use krusta_core::message::{Message, Role};
+use krusta_core::message::{ContentPart, MediaSource, Message, Role};
 use krusta_core::page::PageRequest;
 use krusta_core::run::RunStatus;
 use krusta_core::runner::{AgentRunner, RunInput};
@@ -145,6 +145,38 @@ async fn a_thread_of_another_resource_fails_before_any_model_call() {
         "only the first run called the model"
     );
     assert_eq!(stored(&store, &thread).await.len(), 2);
+}
+
+#[tokio::test]
+async fn input_with_lost_content_fails_before_any_model_call() {
+    let store = Arc::new(MemoryStore::new());
+    let model = ScriptedModel::new([calls(&[("c1", "echo", json!({}))]), text("done")]);
+    let echo = Echo::new("echo");
+    let agent = Agent::builder("mem")
+        .model_arc(Arc::clone(&model) as _)
+        .tool_arc(Arc::clone(&echo) as _)
+        .memory(Memory::new(Arc::clone(&store) as _))
+        .build()
+        .unwrap();
+    let (thread, resource) = ids();
+    let lost_image = ContentPart::Image {
+        media_type: "image/png".into(),
+        source: MediaSource::Unknown,
+    };
+    for lost in [ContentPart::Unknown, lost_image] {
+        let input = Message::new(Role::User, vec![ContentPart::text("hi"), lost]);
+        let err = agent
+            .generate(input, options(&thread, &resource))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+    }
+    assert!(model.requests().is_empty(), "the model was never called");
+    assert!(
+        echo.contexts.lock().unwrap().is_empty(),
+        "the tool never ran"
+    );
+    assert_eq!(stored(&store, &thread).await, []);
 }
 
 #[tokio::test]
