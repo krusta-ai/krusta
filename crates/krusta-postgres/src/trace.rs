@@ -6,7 +6,7 @@
 //! (attribute keys and values are always bound as parameters). Aggregation is not
 //! implemented yet and answers `unsupported` (issue #57 tracks aggregation in SQL).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use deadpool_postgres::Transaction;
@@ -18,7 +18,7 @@ use krusta_core::observe::{
     check_write, summarize, trace_root,
 };
 use krusta_core::page::{Page, PageRequest, SpanCursor, TraceCursor};
-use krusta_core::trace::{SpanId, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
+use krusta_core::trace::{SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::types::{Json, ToSql};
@@ -126,6 +126,11 @@ fn scalar_eq(sql: &mut Sql, alias: &str, key: &str, scalar: &ScalarValue) {
             sql.push(" = ")
                 .bind(n.as_f64().unwrap_or(f64::NAN), "float8");
         }
+        // Postgres stores no NUL character, so a value holding one equals nothing (and
+        // binding it would fail).
+        ScalarValue::String(text) if text.as_str().contains('\0') => {
+            sql.push("false");
+        }
         ScalarValue::String(text) => {
             value(sql, alias, key);
             sql.push(" = to_jsonb(")
@@ -186,6 +191,9 @@ fn attribute_condition(sql: &mut Sql, alias: &str, filter: &AttributeFilter) {
         FilterOp::Gte { value } => numeric(sql, alias, key, ">=", *value),
         FilterOp::Lt { value } => numeric(sql, alias, key, "<", *value),
         FilterOp::Lte { value } => numeric(sql, alias, key, "<=", *value),
+        FilterOp::Contains { text } if text.as_str().contains('\0') => {
+            sql.push("false");
+        }
         FilterOp::Contains { text } => {
             sql.push("(");
             json_type(sql, alias, key);
@@ -251,9 +259,16 @@ fn span_conditions(sql: &mut Sql, alias: &str, filter: &SpanFilter) -> Result<()
         ("thread_id", filter.thread_id.as_ref().map(ThreadId::as_str)),
     ];
     for (name, value) in text_columns {
-        if let Some(value) = value {
-            column(sql, name, "=");
-            sql.bind(value.to_owned(), "text");
+        match value {
+            // Postgres stores no NUL character: nothing matches.
+            Some(value) if value.contains('\0') => {
+                sql.push(" AND false");
+            }
+            Some(value) => {
+                column(sql, name, "=");
+                sql.bind(value.to_owned(), "text");
+            }
+            None => {}
         }
     }
     if let Some(min) = filter.min_duration_nano {
@@ -281,111 +296,259 @@ fn attr_text(attributes: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Inserts or replaces one span; a new span of a trace that already holds
-/// [`MAX_TRACE_SPANS`] is dropped. `count` is the number of spans the trace holds, kept
-/// up to date; returns whether the span was dropped.
-async fn upsert_span(
+/// Most spans one `INSERT` writes (RFC 0013).
+const INSERT_CHUNK: usize = 500;
+
+/// Whether `value` holds U+0000 anywhere, which Postgres `text` and `jsonb` cannot store.
+fn has_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(map) => map.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Refuses spans Postgres cannot store: a NUL character in the name, the status message
+/// or an attribute (RFC 0003: a backend that cannot follow the contract says so).
+fn check_storable(spans: &[SpanRecord]) -> Result<()> {
+    let nul = spans.iter().any(|span| {
+        span.name.contains('\0')
+            || matches!(&span.status, SpanStatus::Error { message } if message.contains('\0'))
+            || span
+                .attributes
+                .iter()
+                .any(|(k, v)| k.contains('\0') || has_nul(v))
+    });
+    if nul {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Postgres cannot store a NUL character in a span name, status or attribute",
+        ));
+    }
+    Ok(())
+}
+
+/// The columns of the spans of one `INSERT`, one array per column.
+#[derive(Default)]
+struct SpanColumns {
+    span_id: Vec<String>,
+    seq: Vec<i64>,
+    parent_span_id: Vec<Option<String>>,
+    name: Vec<String>,
+    kind: Vec<String>,
+    status: Vec<String>,
+    start_ns: Vec<i64>,
+    end_ns: Vec<i64>,
+    duration_ns: Vec<i64>,
+    agent_id: Vec<Option<String>>,
+    model: Vec<Option<String>>,
+    provider: Vec<Option<String>>,
+    tool: Vec<Option<String>>,
+    run_id: Vec<Option<String>>,
+    thread_id: Vec<Option<String>>,
+    project_id: Vec<Option<String>>,
+    input_tokens: Vec<Option<i64>>,
+    output_tokens: Vec<Option<i64>>,
+    attributes: Vec<Json<Map<String, Value>>>,
+    record: Vec<Json<SpanRecord>>,
+}
+
+impl SpanColumns {
+    fn push(&mut self, span: &SpanRecord, seq: i64) -> Result<()> {
+        let a = &span.attributes;
+        let duration = span
+            .end_time_unix_nano
+            .0
+            .saturating_sub(span.start_time_unix_nano.0);
+        self.span_id.push(span.span_id.as_str().to_owned());
+        self.seq.push(seq);
+        self.parent_span_id
+            .push(span.parent_span_id.as_ref().map(|p| p.as_str().to_owned()));
+        self.name.push(span.name.clone());
+        self.kind.push(span.kind.as_str().to_owned());
+        self.status.push(status_name(&span.status).to_owned());
+        self.start_ns.push(ns(span.start_time_unix_nano)?);
+        self.end_ns.push(ns(span.end_time_unix_nano)?);
+        self.duration_ns.push(ns(UnixNanos(duration))?);
+        self.agent_id.push(attr_text(a, attr::GEN_AI_AGENT_NAME));
+        self.model.push(attr_text(a, attr::GEN_AI_REQUEST_MODEL));
+        self.provider.push(attr_text(a, attr::GEN_AI_PROVIDER_NAME));
+        self.tool.push(attr_text(a, attr::GEN_AI_TOOL_NAME));
+        self.run_id.push(attr_text(a, attr::KRUSTA_RUN_ID));
+        self.thread_id
+            .push(attr_text(a, attr::GEN_AI_CONVERSATION_ID));
+        self.project_id.push(attr_text(a, PROJECT_ID));
+        self.input_tokens.push(
+            a.get(attr::GEN_AI_USAGE_INPUT_TOKENS)
+                .and_then(Value::as_i64),
+        );
+        self.output_tokens.push(
+            a.get(attr::GEN_AI_USAGE_OUTPUT_TOKENS)
+                .and_then(Value::as_i64),
+        );
+        self.attributes.push(Json(a.clone()));
+        self.record.push(Json(span.clone()));
+        Ok(())
+    }
+}
+
+/// Upserts `columns` (spans of one trace, each span id once) in one statement.
+async fn insert_spans(
     tx: &Transaction<'_>,
     tenant: &TenantId,
-    span: &SpanRecord,
-    count: &mut i64,
-) -> Result<bool> {
-    let trace = span.trace_id.as_str();
-    let existing = tx
-        .query_opt(
-            "SELECT seq FROM krusta_spans
-             WHERE tenant_id = $1 AND trace_id = $2 AND span_id = $3",
-            &[&tenant.as_str(), &trace, &span.span_id.as_str()],
+    trace: &TraceId,
+    c: &SpanColumns,
+) -> Result<()> {
+    let statement = tx
+        .prepare_cached(
+            "INSERT INTO krusta_spans (tenant_id, trace_id, span_id, seq, parent_span_id, name,
+                 kind, status, start_ns, end_ns, duration_ns, agent_id, model, provider, tool,
+                 run_id, thread_id, project_id, input_tokens, output_tokens, attributes, record)
+             SELECT $1::text, $2::text, u.* FROM unnest($3::text[], $4::bigint[], $5::text[],
+                 $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::bigint[],
+                 $12::text[], $13::text[], $14::text[], $15::text[], $16::text[], $17::text[],
+                 $18::text[], $19::bigint[], $20::bigint[], $21::jsonb[], $22::json[]) AS u
+             ON CONFLICT (tenant_id, trace_id, span_id) DO UPDATE SET
+                 parent_span_id = EXCLUDED.parent_span_id, name = EXCLUDED.name,
+                 kind = EXCLUDED.kind, status = EXCLUDED.status, start_ns = EXCLUDED.start_ns,
+                 end_ns = EXCLUDED.end_ns, duration_ns = EXCLUDED.duration_ns,
+                 agent_id = EXCLUDED.agent_id, model = EXCLUDED.model,
+                 provider = EXCLUDED.provider, tool = EXCLUDED.tool, run_id = EXCLUDED.run_id,
+                 thread_id = EXCLUDED.thread_id, project_id = EXCLUDED.project_id,
+                 input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens,
+                 attributes = EXCLUDED.attributes, record = EXCLUDED.record",
         )
         .await
         .map_err(db_error)?;
-    let seq: i64 = if let Some(row) = existing {
-        get(&row, 0)?
-    } else {
-        if usize::try_from(*count).unwrap_or(usize::MAX) >= MAX_TRACE_SPANS {
-            return Ok(true);
-        }
-        *count += 1;
-        *count - 1
-    };
-    let a = &span.attributes;
-    let duration = span
-        .end_time_unix_nano
-        .0
-        .saturating_sub(span.start_time_unix_nano.0);
-    let params: [&(dyn ToSql + Sync); 22] = [
-        &tenant.as_str(),
-        &trace,
-        &span.span_id.as_str(),
-        &seq,
-        &span.parent_span_id.as_ref().map(SpanId::as_str),
-        &span.name,
-        &span.kind.as_str(),
-        &status_name(&span.status),
-        &ns(span.start_time_unix_nano)?,
-        &ns(span.end_time_unix_nano)?,
-        &ns(UnixNanos(duration))?,
-        &attr_text(a, attr::GEN_AI_AGENT_NAME),
-        &attr_text(a, attr::GEN_AI_REQUEST_MODEL),
-        &attr_text(a, attr::GEN_AI_PROVIDER_NAME),
-        &attr_text(a, attr::GEN_AI_TOOL_NAME),
-        &attr_text(a, attr::KRUSTA_RUN_ID),
-        &attr_text(a, attr::GEN_AI_CONVERSATION_ID),
-        &attr_text(a, PROJECT_ID),
-        &a.get(attr::GEN_AI_USAGE_INPUT_TOKENS)
-            .and_then(Value::as_i64),
-        &a.get(attr::GEN_AI_USAGE_OUTPUT_TOKENS)
-            .and_then(Value::as_i64),
-        &Json(a),
-        &Json(span),
-    ];
     tx.execute(
-        "INSERT INTO krusta_spans (tenant_id, trace_id, span_id, seq, parent_span_id, name,
-             kind, status, start_ns, end_ns, duration_ns, agent_id, model, provider, tool,
-             run_id, thread_id, project_id, input_tokens, output_tokens, attributes, record)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-             $18, $19, $20, $21, $22)
-         ON CONFLICT (tenant_id, trace_id, span_id) DO UPDATE SET
-             parent_span_id = EXCLUDED.parent_span_id, name = EXCLUDED.name,
-             kind = EXCLUDED.kind, status = EXCLUDED.status, start_ns = EXCLUDED.start_ns,
-             end_ns = EXCLUDED.end_ns, duration_ns = EXCLUDED.duration_ns,
-             agent_id = EXCLUDED.agent_id, model = EXCLUDED.model,
-             provider = EXCLUDED.provider, tool = EXCLUDED.tool, run_id = EXCLUDED.run_id,
-             thread_id = EXCLUDED.thread_id, project_id = EXCLUDED.project_id,
-             input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens,
-             attributes = EXCLUDED.attributes, record = EXCLUDED.record",
-        &params,
+        &statement,
+        &[
+            &tenant.as_str(),
+            &trace.as_str(),
+            &c.span_id,
+            &c.seq,
+            &c.parent_span_id,
+            &c.name,
+            &c.kind,
+            &c.status,
+            &c.start_ns,
+            &c.end_ns,
+            &c.duration_ns,
+            &c.agent_id,
+            &c.model,
+            &c.provider,
+            &c.tool,
+            &c.run_id,
+            &c.thread_id,
+            &c.project_id,
+            &c.input_tokens,
+            &c.output_tokens,
+            &c.attributes,
+            &c.record,
+        ],
     )
     .await
     .map_err(db_error)?;
-    Ok(false)
+    Ok(())
 }
 
-/// Writes the spans of one trace and recomputes its summary row. The caller holds the
-/// trace's lock.
+/// Writes the spans of one trace and recomputes its summary row.
+///
+/// It first creates or locks the trace's `krusta_traces` row (a placeholder for a new
+/// trace, replaced before commit): writers of one trace, and `prune` (which skips locked
+/// rows), are serialized on that row lock, which lives on the row rather than in the
+/// shared lock table. Callers lock traces in trace id order, so writers never deadlock.
 async fn write_trace(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     trace: &TraceId,
     spans: &[&SpanRecord],
 ) -> Result<()> {
+    let ids = (&tenant.as_str(), &trace.as_str());
+    tx.execute(
+        "INSERT INTO krusta_traces (tenant_id, trace_id, root_span_id, start_ns, summary,
+             truncated)
+         VALUES ($1, $2, '', 0, 'null'::jsonb, false)
+         ON CONFLICT (tenant_id, trace_id) DO UPDATE SET truncated = krusta_traces.truncated",
+        &[ids.0, ids.1],
+    )
+    .await
+    .map_err(db_error)?;
+    let latest = last_copies(spans);
+    let span_ids: Vec<&str> = latest.iter().map(|s| s.span_id.as_str()).collect();
+    let existing: HashMap<String, i64> = tx
+        .query(
+            "SELECT span_id, seq FROM krusta_spans
+             WHERE tenant_id = $1 AND trace_id = $2 AND span_id = ANY($3::text[])",
+            &[ids.0, ids.1, &span_ids],
+        )
+        .await
+        .map_err(db_error)?
+        .iter()
+        .map(|row| Ok((get(row, 0)?, get(row, 1)?)))
+        .collect::<Result<_>>()?;
     let row = tx
         .query_one(
             "SELECT COUNT(*) FROM krusta_spans WHERE tenant_id = $1 AND trace_id = $2",
-            &[&tenant.as_str(), &trace.as_str()],
+            &[ids.0, ids.1],
         )
         .await
         .map_err(db_error)?;
     let mut count: i64 = get(&row, 0)?;
     let mut truncated = false;
-    for span in spans {
-        truncated |= upsert_span(tx, tenant, span, &mut count).await?;
+    let mut chunk = SpanColumns::default();
+    for span in latest {
+        let seq = if let Some(&seq) = existing.get(span.span_id.as_str()) {
+            seq
+        } else if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_TRACE_SPANS {
+            truncated = true;
+            continue;
+        } else {
+            count += 1;
+            count - 1
+        };
+        chunk.push(span, seq)?;
+        if chunk.span_id.len() == INSERT_CHUNK {
+            insert_spans(tx, tenant, trace, &chunk).await?;
+            chunk = SpanColumns::default();
+        }
     }
+    if !chunk.span_id.is_empty() {
+        insert_spans(tx, tenant, trace, &chunk).await?;
+    }
+    refresh_summary(tx, tenant, trace, truncated).await
+}
+
+/// Each span id once, at its first position, holding its last copy: a rewrite in the
+/// same batch replaces the span, as in the reference store.
+fn last_copies<'a>(spans: &[&'a SpanRecord]) -> Vec<&'a SpanRecord> {
+    let mut latest: Vec<&SpanRecord> = Vec::with_capacity(spans.len());
+    let mut position: HashMap<&str, usize> = HashMap::with_capacity(spans.len());
+    for span in spans {
+        if let Some(&i) = position.get(span.span_id.as_str()) {
+            latest[i] = span;
+        } else {
+            position.insert(span.span_id.as_str(), latest.len());
+            latest.push(span);
+        }
+    }
+    latest
+}
+
+/// Recomputes the summary row of a trace from its spans (the row is locked).
+async fn refresh_summary(
+    tx: &Transaction<'_>,
+    tenant: &TenantId,
+    trace: &TraceId,
+    truncated: bool,
+) -> Result<()> {
+    let ids = (&tenant.as_str(), &trace.as_str());
     let rows = tx
         .query(
             "SELECT record FROM krusta_spans WHERE tenant_id = $1 AND trace_id = $2
              ORDER BY seq",
-            &[&tenant.as_str(), &trace.as_str()],
+            &[ids.0, ids.1],
         )
         .await
         .map_err(db_error)?;
@@ -394,19 +557,20 @@ async fn write_trace(
         .map(|row| get::<Json<SpanRecord>>(row, 0).map(|Json(span)| span))
         .collect::<Result<Vec<_>>>()?;
     let (Some(root), Some(summary)) = (trace_root(&all), summarize(&all)) else {
-        return Ok(());
+        // The trace holds at least the spans just written, so this is a bug; the error
+        // rolls back the placeholder row.
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "a written trace has no spans to summarize",
+        ));
     };
     tx.execute(
-        "INSERT INTO krusta_traces (tenant_id, trace_id, root_span_id, start_ns, summary,
-             truncated)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (tenant_id, trace_id) DO UPDATE SET
-             root_span_id = EXCLUDED.root_span_id, start_ns = EXCLUDED.start_ns,
-             summary = EXCLUDED.summary,
-             truncated = krusta_traces.truncated OR EXCLUDED.truncated",
+        "UPDATE krusta_traces SET root_span_id = $3, start_ns = $4, summary = $5,
+             truncated = truncated OR $6
+         WHERE tenant_id = $1 AND trace_id = $2",
         &[
-            &tenant.as_str(),
-            &trace.as_str(),
+            ids.0,
+            ids.1,
             &root.span_id.as_str(),
             &ns(root.start_time_unix_nano)?,
             &Json(&summary),
@@ -446,11 +610,12 @@ impl PostgresStore {
 impl TraceStore for PostgresStore {
     async fn write_spans(&self, tenant: &TenantId, spans: &[SpanRecord]) -> Result<()> {
         check_write(tenant, spans)?;
+        check_storable(spans)?;
         if spans.is_empty() {
             return Ok(());
         }
-        // Sorted by trace id, so concurrent writers take the trace locks in one order and
-        // never deadlock.
+        // Sorted by trace id, so concurrent writers lock traces in one order and never
+        // deadlock.
         let mut by_trace: BTreeMap<&TraceId, Vec<&SpanRecord>> = BTreeMap::new();
         for span in spans {
             by_trace.entry(&span.trace_id).or_default().push(span);
@@ -458,14 +623,6 @@ impl TraceStore for PostgresStore {
         let mut client = self.pool().get().await.map_err(pool_error)?;
         let tx = client.transaction().await.map_err(db_error)?;
         for (trace, spans) in &by_trace {
-            // Serializes writers of one trace until commit: `seq` and the summary are
-            // computed from the spans already there.
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1 || '/' || $2, 0))",
-                &[&tenant.as_str(), &trace.as_str()],
-            )
-            .await
-            .map_err(db_error)?;
             write_trace(&tx, tenant, trace, spans).await?;
         }
         tx.commit().await.map_err(db_error)
@@ -542,7 +699,10 @@ impl TraceStore for PostgresStore {
             // A row comparison cannot mix directions (start descending, id ascending), so
             // the tie is spelled out.
             let start = ns(cursor.start)?;
-            sql.push(" AND (t.start_ns < ")
+            // The first bound alone lets the index skip earlier pages.
+            sql.push(" AND t.start_ns <= ")
+                .bind(start, "bigint")
+                .push(" AND (t.start_ns < ")
                 .bind(start, "bigint")
                 .push(" OR (t.start_ns = ")
                 .bind(start, "bigint")
@@ -583,7 +743,10 @@ impl TraceStore for PostgresStore {
         if let Some(cursor) = &after {
             let start = ns(cursor.start)?;
             let trace = cursor.trace_id.as_str().to_owned();
-            sql.push(" AND (s.start_ns < ")
+            // The first bound alone lets the index skip earlier pages.
+            sql.push(" AND s.start_ns <= ")
+                .bind(start, "bigint")
+                .push(" AND (s.start_ns < ")
                 .bind(start, "bigint")
                 .push(" OR (s.start_ns = ")
                 .bind(start, "bigint")

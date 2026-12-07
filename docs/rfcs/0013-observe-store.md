@@ -545,11 +545,16 @@ Two tables, created by a new migration in each backend, `tenant_id` first in eve
 
 In Postgres the two tables are their own schema component (`trace`, versioned in
 `krusta_schema_versions` apart from `store`), migrated by `PostgresStore::migrate` after
-the store tables and published as `krusta_postgres::schema::TRACE`; `record` and
-`summary` are `jsonb`, and the id columns use `COLLATE "C"` so ties sort byte by byte,
-as in Rust, whatever the database's default collation. A write takes a transaction-level
-advisory lock per trace (in trace id order, so writers never deadlock) before it reads
-`seq` and recomputes the summary, so concurrent writers of one trace are serialized.
+the store tables and published as `krusta_postgres::schema::TRACE`. `record` is `json`
+(read back exactly as written; `jsonb` would rewrite numbers), `attributes` and `summary`
+are `jsonb`, and the id columns use `COLLATE "C"` so ties sort byte by byte, as in Rust,
+whatever the database's default collation. A write first creates or locks each trace's
+`krusta_traces` row, in trace id order, before it reads `seq` and recomputes the summary:
+writers of one trace are serialized and never deadlock, `prune` skips traces being
+written (`FOR UPDATE SKIP LOCKED`), and no lock is taken in the shared lock table. Spans
+are upserted in statements of at most 500 rows. Postgres cannot store a NUL character in
+text or `jsonb`: a span holding one answers `unsupported`, and a filter value holding
+one matches nothing.
 
 `write_spans` upserts the spans and recomputes the summary of each touched trace in the
 same transaction. Times are stored as signed 64-bit integers (Postgres has no unsigned);

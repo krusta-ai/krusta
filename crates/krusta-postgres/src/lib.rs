@@ -19,9 +19,10 @@
 //!   or manage the schema with your own tool using the SQL in [`schema`].
 //!
 //! `migrate()` is idempotent and safe to run from several processes at once: it takes a
-//! transaction-level advisory lock and applies, in one transaction, only the migrations
-//! newer than the version recorded for that backend in the `krusta_schema_versions` table
-//! (one row per backend: `store`, `vector`, `queue`). The first three store migrations
+//! transaction-level advisory lock and applies, in one transaction per component, only the
+//! migrations newer than the version recorded for that component in the
+//! `krusta_schema_versions` table (one row per component: `store`, `vector`, `queue`, and
+//! `trace`, the trace tables that [`PostgresStore::migrate`] applies after `store`). The first three store migrations
 //! only use `CREATE ... IF NOT EXISTS` or `ADD COLUMN IF NOT EXISTS`, so databases
 //! created before versions were recorded are adopted as they are. A database whose
 //! recorded version is newer than this crate knows is an error instead of a guess.
