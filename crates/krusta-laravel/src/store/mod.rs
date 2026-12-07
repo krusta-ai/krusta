@@ -91,8 +91,8 @@ const MESSAGE_CHUNK: usize = 500;
 /// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
 /// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs`,
 /// `krusta_checkpoints`, `krusta_queued_runs`, `krusta_resources`, `krusta_run_claims`,
-/// `krusta_leases` and `krusta_steps`. On PostgreSQL they match the tables of `krusta-postgres`, so an app can
-/// switch between the two stores on one database.
+/// `krusta_leases` and `krusta_steps`. On PostgreSQL they match the tables of
+/// `krusta-postgres`, so an app can switch between the two stores on one database.
 ///
 /// - Every table is keyed by tenant first (RFC 0011): each method works in one tenant, and
 ///   the same id in two tenants names two records.

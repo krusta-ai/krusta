@@ -258,3 +258,40 @@ async fn creating_the_journal_table_again_keeps_the_steps() {
         db.drop().await;
     }
 }
+
+/// A record at the last attempt (`u32::MAX`, which every database's `CHECK` accepts) is
+/// not retried: `conflict`, and the record stays as it was. A missing record at that
+/// attempt is `not_found`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_at_the_last_attempt_is_not_retried() {
+    let local = TenantId::local();
+    for db in databases().await {
+        let store = &db.store;
+        let (run, fence) = claimed_run(store).await;
+        store
+            .begin_step(&local, &started(&run, 0), &fence)
+            .await
+            .unwrap();
+        store
+            .connection
+            .query("UPDATE krusta_steps SET attempt = 4294967295")
+            .statement()
+            .await
+            .unwrap();
+        let before = store.get_step(&local, &run.id, 0).await.unwrap().unwrap();
+        assert_eq!(before.attempt, u32::MAX);
+        let err = store
+            .retry_step(&local, &run.id, 0, u32::MAX, &fence)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+        let after = store.get_step(&local, &run.id, 0).await.unwrap();
+        assert_eq!(after, Some(before));
+        let err = store
+            .retry_step(&local, &run.id, 1, u32::MAX, &fence)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound, "{err}");
+        db.drop().await;
+    }
+}
