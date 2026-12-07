@@ -106,6 +106,14 @@ mod tests {
     }
 
     #[test]
+    fn mock_failures_keep_their_message() {
+        let err = Error::mock_failed("`search` has no unused mock for these arguments");
+        let body = public_body(&err);
+        assert_eq!(body.code, ErrorCode::MockFailed);
+        assert_eq!(body.message, err.message());
+    }
+
+    #[test]
     fn api_error_displays_and_chains_the_core_error() {
         let api = ApiError(Error::not_found("thread", "t_1"));
         assert_eq!(api.to_string(), api.0.to_string());

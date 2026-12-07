@@ -861,7 +861,6 @@ mod tests {
             code_for_status(StatusCode::PAYMENT_REQUIRED),
             ErrorCode::BudgetExceeded
         );
-
         assert_eq!(
             code_for_status(StatusCode::GATEWAY_TIMEOUT),
             ErrorCode::Timeout
