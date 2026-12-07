@@ -253,13 +253,15 @@ const MYSQL_FILL_OWNER_KEY: &str = "UPDATE krusta_threads SET owner_key =
 /// a character), so the index cannot hold them whole; with prefixes of them, MySQL sorts
 /// the rows instead of reading the index in order. The 32-byte hash replaces them in the
 /// index, and the query still compares the columns, so two keys with the same hash never
-/// mix. Adding a stored column rewrites the table once.
+/// mix. Adding a stored column rewrites the table once, and writes to it wait until that
+/// is done. A later migration that drops or changes one of the three columns must drop or
+/// redefine `list_key` with it.
 const MYSQL_ADD_LIST_KEY: &str = "ALTER TABLE krusta_threads ADD COLUMN list_key BINARY(32) \
      AS (UNHEX(SHA2(CONCAT_WS('/', tenant_id, owner_key, resource_id), 256))) STORED";
 
 /// MySQL and MariaDB: the `list_threads` index on the hash, then the order. `id`, which
 /// the order uses, is indexed whole: a prefix there would also make the database sort the
-/// rows. 32 + 8 + 1020 = 1060 bytes.
+/// rows. 33 (the hash, nullable) + 8 + 1022 (`id` and its length) = 1063 bytes.
 const MYSQL_OWNER_KEY_INDEX: &str = "ALTER TABLE krusta_threads \
      DROP INDEX krusta_threads_resource_idx, \
      ADD INDEX krusta_threads_resource_idx (list_key, created_at DESC, id)";
