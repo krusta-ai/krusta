@@ -1090,6 +1090,24 @@ async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
         Some(UnixNanos(BASE + 3_600_000 * MS)),
     )
     .expect("range");
+    let queries = value_type_queries(time);
+    for query in &queries {
+        let answer = match store.aggregate(&tenant, query).await {
+            Err(err) if err.code() == ErrorCode::Unsupported => return,
+            other => other.expect("aggregate"),
+        };
+        let expected = krusta_core::observe::aggregate(&spans, query);
+        assert_eq!(
+            tie_insensitive(answer),
+            tie_insensitive(expected),
+            "{query:?}"
+        );
+    }
+}
+
+/// Groups by a value of every JSON type, with and without a filter and on an empty
+/// range, and percentile ranks that need rounding up.
+fn value_type_queries(time: TimeRange) -> Vec<AggregateQuery> {
     let by_v = |time| {
         AggregateQuery::new(
             time,
@@ -1110,23 +1128,21 @@ async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
     };
     let empty =
         TimeRange::new(Some(UnixNanos(BASE - 10 * MS)), Some(UnixNanos(BASE))).expect("range");
-    let queries = [
+    // Seven custom spans with durations 2, 4, ... 14 ms: p43 is rank ceil(3.01) = 4 (8 ms);
+    // a rank that rounds 3.01 down gives 6 ms.
+    let ranks = AggregateQuery::new(
+        time,
+        vec![Measure::Duration { agg: pct(43) }, Measure::Count],
+    )
+    .expect("query")
+    .with_group_by(vec![Dimension::Kind])
+    .expect("group");
+    vec![
         by_v(time),
         by_v(time).with_filter(tools).expect("filter"),
         by_v(empty),
-    ];
-    for query in &queries {
-        let answer = match store.aggregate(&tenant, query).await {
-            Err(err) if err.code() == ErrorCode::Unsupported => return,
-            other => other.expect("aggregate"),
-        };
-        let expected = krusta_core::observe::aggregate(&spans, query);
-        assert_eq!(
-            tie_insensitive(answer),
-            tie_insensitive(expected),
-            "{query:?}"
-        );
-    }
+        ranks,
+    ]
 }
 
 /// Writes three runs moved to `old_base` and returns their trace ids.

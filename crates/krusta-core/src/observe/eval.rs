@@ -405,19 +405,12 @@ fn combine(measure: &Measure, values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    let agg = match measure {
-        Measure::Count | Measure::ErrorCount => NumericAgg::Sum,
-        Measure::Duration { agg }
-        | Measure::InputTokens { agg }
-        | Measure::OutputTokens { agg }
-        | Measure::Attribute { agg, .. } => *agg,
-    };
     #[expect(
         clippy::cast_precision_loss,
         reason = "a group holds far fewer than 2^53 values"
     )]
     let n = values.len() as f64;
-    Some(match agg {
+    Some(match measure.agg() {
         NumericAgg::Sum => values.iter().sum(),
         NumericAgg::Avg => values.iter().sum::<f64>() / n,
         NumericAgg::Min => values.iter().copied().fold(f64::INFINITY, f64::min),

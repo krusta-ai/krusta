@@ -28,6 +28,7 @@ use crate::error::{Error, Result};
 use crate::id::{AgentId, RunId, ThreadId, ToolName};
 
 mod eval;
+pub mod sql;
 
 use crate::trace::{SpanKind, TraceId, UnixNanos};
 pub use eval::{aggregate, check_write, summarize, trace_root};
@@ -786,7 +787,8 @@ pub enum NumericAgg {
     Min,
     /// Largest value.
     Max,
-    /// Nearest-rank percentile (`percentile_disc` in SQL).
+    /// Nearest-rank percentile: the smallest value with at least `p`% of the values at or
+    /// below it.
     Percentile {
         /// Which percentile.
         p: Percentile,
@@ -851,6 +853,28 @@ pub enum Measure {
         /// How to combine.
         agg: NumericAgg,
     },
+}
+
+impl Measure {
+    /// How the measure combines its numbers: [`NumericAgg::Sum`] for the counts, the
+    /// chosen `agg` otherwise.
+    ///
+    /// ```
+    /// use krusta_core::observe::{Measure, NumericAgg};
+    ///
+    /// assert_eq!(Measure::ErrorCount.agg(), NumericAgg::Sum);
+    /// assert_eq!(Measure::Duration { agg: NumericAgg::Max }.agg(), NumericAgg::Max);
+    /// ```
+    #[must_use]
+    pub const fn agg(&self) -> NumericAgg {
+        match self {
+            Self::Count | Self::ErrorCount => NumericAgg::Sum,
+            Self::Duration { agg }
+            | Self::InputTokens { agg }
+            | Self::OutputTokens { agg }
+            | Self::Attribute { agg, .. } => *agg,
+        }
+    }
 }
 
 /// An aggregation: spans matching `filter` in `time`, grouped by `group_by`, measured by

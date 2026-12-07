@@ -992,11 +992,22 @@ async fn a_foreign_key_into_store_tables_stops_the_tenant_migration() {
 
 #[tokio::test]
 async fn trace_store_conforms() {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::observe::{AggregateQuery, Measure, TimeRange};
+    use krusta_core::trace::UnixNanos;
+
     let Some(db) = TestDb::new().await else {
         return;
     };
     let store = store(&db).await;
     krusta_testkit::trace_store::run_all(|| store.clone()).await;
+    // The suite skips its aggregation checks for a store that answers `unsupported`;
+    // this one must not.
+    let time = TimeRange::new(Some(UnixNanos(0)), Some(UnixNanos(1))).unwrap();
+    let query = AggregateQuery::new(time, vec![Measure::Count]).unwrap();
+    let tenant = TenantId::try_from("aggregates").unwrap();
+    let result = store.aggregate(&tenant, &query).await.unwrap();
+    assert_eq!(result.rows, Vec::new());
     db.drop().await;
 }
 

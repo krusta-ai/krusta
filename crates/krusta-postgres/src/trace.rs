@@ -2,9 +2,10 @@
 //! row per trace in `krusta_traces`.
 //!
 //! Summaries are computed in Rust with [`krusta_core::observe::summarize`] on every write
-//! to a trace, so they follow the shared rules exactly. Filters are translated to SQL
-//! (attribute keys and values are always bound as parameters). Aggregation is not
-//! implemented yet and answers `unsupported` (issue #57 tracks aggregation in SQL).
+//! to a trace, so they follow the shared rules exactly. Filters and aggregations are
+//! translated to SQL (attribute keys and values are always bound as parameters).
+
+mod aggregate;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -14,8 +15,8 @@ use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{MAX_TRACE_SPANS, TraceStore};
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, ToolName};
 use krusta_core::observe::{
-    AttributeFilter, FilterOp, FilterText, ScalarValue, SpanFilter, StatusFilter, TraceFilter,
-    check_write, summarize, trace_root,
+    AggregateQuery, AggregateResult, AttributeFilter, FilterOp, FilterText, ScalarValue,
+    SpanFilter, StatusFilter, TraceFilter, check_write, summarize, trace_root,
 };
 use krusta_core::page::{Page, PageRequest, SpanCursor, TraceCursor};
 use krusta_core::trace::{SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
@@ -882,6 +883,14 @@ impl TraceStore for PostgresStore {
             .to_string()
         });
         Ok(Page { items, next_cursor })
+    }
+
+    async fn aggregate(
+        &self,
+        tenant: &TenantId,
+        query: &AggregateQuery,
+    ) -> Result<AggregateResult> {
+        aggregate::aggregate(self, tenant.as_str(), query).await
     }
 
     async fn prune(&self, before: UnixNanos, limit: u32) -> Result<u64> {
