@@ -48,7 +48,7 @@ const MESSAGE_CHUNK: usize = 500;
 ///   locks the thread row, so it writes all messages or none and concurrent appends never
 ///   interleave.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
-///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
+///   `(tenant_id, run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
 ///   other gets `conflict`. On MySQL and MariaDB such a race can deadlock; the store
 ///   retries the insert (3 attempts) so the loser sees the winner's row.
 /// - `transition_run` is one conditional `UPDATE ... WHERE id = ? AND <stored status> = ?`

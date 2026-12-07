@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::api::{
     Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SDK_COMPAT_VERSION, SandboxDto,
-    SandboxState, SessionExecResponse,
+    SandboxState, SessionExecResponse, path_segment,
 };
 use crate::config::{DaytonaConfig, ImageSource};
 use crate::shell;
@@ -41,6 +41,9 @@ pub struct DaytonaProvider {
 
 impl DaytonaProvider {
     /// Builds a provider from explicit settings.
+    ///
+    /// Fails with `invalid_input` when a timeout or `max_response_bytes` is zero, or
+    /// `api_url` is not an `http` or `https` URL.
     pub fn new(config: DaytonaConfig) -> Result<Self> {
         let api = Api::new(&config)?;
         Ok(Self { config, api })
@@ -134,7 +137,11 @@ impl DaytonaProvider {
             None => self.api.toolbox_proxy_url(id.as_str()).await?,
         };
         Ok(DaytonaSandbox {
-            toolbox: format!("{}/{}", proxy.trim_end_matches('/'), id.as_str()),
+            toolbox: format!(
+                "{}/{}",
+                proxy.trim_end_matches('/'),
+                path_segment(id.as_str())?
+            ),
             id,
             api: self.api.clone(),
             destroyed: AtomicBool::new(false),
@@ -242,7 +249,7 @@ impl DaytonaSandbox {
             .await?;
         let command_url = self.url(&format!(
             "/process/session/{session}/command/{}",
-            started.cmd_id
+            path_segment(&started.cmd_id)?
         ));
         let mut delay = EXEC_POLL_MIN;
         let exit_code = loop {

@@ -225,8 +225,9 @@ impl Memory {
     ///
     /// # Errors
     ///
-    /// - [`ErrorCode::InvalidInput`] if a message holds a [`ContentPart::Unknown`] part,
-    ///   which must never be stored. Nothing is changed.
+    /// - [`ErrorCode::InvalidInput`] if a message lost content ([`ContentPart::is_lost`]: a
+    ///   part of unknown type, or an image whose source is of unknown type), which must
+    ///   never be stored. Nothing is changed.
     /// - [`ErrorCode::NotFound`] if the thread belongs to another resource. Nothing is
     ///   written.
     /// - Any error of the store.
@@ -237,15 +238,7 @@ impl Memory {
         resource: &ResourceId,
         messages: &[Message],
     ) -> Result<()> {
-        if let Some(message) = messages
-            .iter()
-            .find(|m| m.content.iter().any(|p| matches!(p, ContentPart::Unknown)))
-        {
-            return Err(Error::invalid_input(format!(
-                "message `{}` has a content part of unknown type; it cannot be stored",
-                message.id
-            )));
-        }
+        messages.iter().try_for_each(Message::check_not_lost)?;
         self.ensure_thread(tenant, thread, resource).await?;
         if messages.is_empty() {
             return Ok(());

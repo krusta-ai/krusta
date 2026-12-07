@@ -22,6 +22,8 @@ const POLL: Duration = Duration::from_millis(300);
 const DEBOUNCE: Duration = Duration::from_millis(100);
 /// How long to wait for `/v1/health` after a start.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the app gets to shut down after SIGTERM before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Work that changes have asked for and that has not been done yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,10 +179,12 @@ fn start(
     Some(app)
 }
 
-/// The running app. Dropping it stops the process with `Child::kill` (SIGKILL on Unix):
-/// no graceful shutdown, which is fine for a dev server. If `krusta dev` itself is killed
-/// (not interrupted with Ctrl-C, which reaches both), the app keeps running; the next start
-/// detects it because `/v1/health` already answers.
+/// The running app. Dropping it stops the process: on Unix it first gets SIGTERM and
+/// [`STOP_GRACE`] to shut down (so the app can delete remote sandboxes or close files, as
+/// `Server::serve_from_env` returns on SIGTERM), then `Child::kill` (SIGKILL); on other
+/// platforms `Child::kill` right away. If `krusta dev` itself is killed (not interrupted
+/// with Ctrl-C, which reaches both), the app keeps running; the next start detects it
+/// because `/v1/health` already answers.
 struct App {
     child: Child,
 }
@@ -201,11 +205,41 @@ impl App {
     fn exited(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
+
+    /// On Unix, sends SIGTERM and waits up to [`STOP_GRACE`] for the process to end.
+    /// Returns whether it ended. The PID cannot have been reused: the child is not reaped
+    /// before `wait`.
+    fn terminate(&mut self) -> bool {
+        if !cfg!(unix) {
+            return false;
+        }
+        // `kill` from the system, so no dependency is needed for one signal.
+        let sent = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !sent {
+            return false;
+        }
+        let deadline = Instant::now() + STOP_GRACE;
+        loop {
+            if self.exited().is_some() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(25));
+        }
+    }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
-        if self.exited().is_none() {
+        if self.exited().is_none() && !self.terminate() {
             // `kill` fails only if the process already ended, which is the goal anyway.
             let _ = self.child.kill();
         }
