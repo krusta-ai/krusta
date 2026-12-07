@@ -2097,10 +2097,13 @@ dependencies = [
 name = "krusta-cli"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "axum",
  "krusta-core",
+ "krusta-studio",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
