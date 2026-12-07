@@ -5,8 +5,10 @@
 //! Every change runs in one transaction that first locks the dataset row
 //! (`SELECT ... FOR UPDATE`), so writes to a dataset are serialized, each gets the next
 //! version, and any error rolls the whole change back. Items are validated, built and
-//! serialized on the blocking thread pool (rule 13), then written in chunks inside the
-//! transaction. Item search runs in Rust with [`ItemFilter::matches`] over the items in id
+//! serialized, and item revisions read back for a search or a purge are decoded, on the
+//! blocking thread pool (rule 13); writes go out in chunks inside the transaction. A large
+//! import holds the dataset row lock while it runs, so a concurrent write to the same
+//! dataset may wait for it until the pool's statement timeout and answer `timeout`. Item search runs in Rust with [`ItemFilter::matches`] over the items in id
 //! order, so it gives exactly the answer of every other backend.
 
 use std::collections::{HashMap, HashSet};
@@ -78,6 +80,17 @@ async fn blocking<T: Send + 'static>(
 /// Keeps the code of `err` and names the item's index.
 fn at_index(index: usize, err: Error) -> Error {
     Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
+}
+
+/// The item of a stored revision, read as text; text that does not decode, or a revision
+/// without an item where one is expected, is corrupt data.
+fn decode_item(record: &str) -> Result<DatasetItem> {
+    serde_json::from_str::<ItemRevision>(record)
+        .map_err(|err| {
+            Error::new(ErrorCode::Backend, "corrupt item revision in Postgres").with_source(err)
+        })?
+        .item
+        .ok_or_else(|| Error::new(ErrorCode::Backend, "corrupt item revision in Postgres"))
 }
 
 /// A dataset row: the record and the bytes of its items at the latest version.
@@ -575,11 +588,13 @@ impl DatasetStore for PostgresStore {
 
     async fn delete_dataset(&self, tenant: &TenantId, id: &DatasetId) -> Result<()> {
         in_transaction!(self, tx, {
+            // The dataset row goes first: that waits for a write holding its lock, and
+            // the deletes after it then see every row that write committed.
             for sql in [
+                "DELETE FROM krusta_datasets WHERE tenant_id = $1 AND id = $2",
                 "DELETE FROM krusta_dataset_revisions WHERE tenant_id = $1 AND dataset_id = $2",
                 "DELETE FROM krusta_dataset_items WHERE tenant_id = $1 AND dataset_id = $2",
                 "DELETE FROM krusta_dataset_versions WHERE tenant_id = $1 AND dataset_id = $2",
-                "DELETE FROM krusta_datasets WHERE tenant_id = $1 AND id = $2",
             ] {
                 tx.execute(sql, &[&tenant.as_str(), &id.as_str()])
                     .await
@@ -723,7 +738,7 @@ impl DatasetStore for PostgresStore {
             loop {
                 let rows = tx
                     .query(
-                        "SELECT i.item_id, r.record FROM krusta_dataset_items i \
+                        "SELECT i.item_id, r.record::text FROM krusta_dataset_items i \
                                  CROSS JOIN LATERAL ( \
                                    SELECT deleted, record FROM krusta_dataset_revisions r \
                                    WHERE r.tenant_id = i.tenant_id \
@@ -738,18 +753,30 @@ impl DatasetStore for PostgresStore {
                     .await
                     .map_err(db_error)?;
                 let full = rows.len() == usize::try_from(SCAN_BATCH).unwrap_or(usize::MAX);
+                let mut records = Vec::with_capacity(rows.len());
                 for row in &rows {
                     last = get(row, 0)?;
-                    let Json(revision): Json<ItemRevision> = get(row, 1)?;
-                    let item = revision.item.ok_or_else(|| {
-                        Error::new(ErrorCode::Backend, "corrupt item revision in Postgres")
-                    })?;
-                    if filter.matches(&item) {
-                        items.push(item);
-                        if items.len() > limit {
-                            return Ok(items);
+                    records.push(get::<String>(row, 1)?);
+                }
+                let wanted = limit + 1 - items.len();
+                let filter = filter.clone();
+                let matched = blocking(move || {
+                    let mut matched = Vec::new();
+                    for record in records {
+                        let item = decode_item(&record)?;
+                        if filter.matches(&item) {
+                            matched.push(item);
+                            if matched.len() == wanted {
+                                break;
+                            }
                         }
                     }
+                    Ok(matched)
+                })
+                .await?;
+                items.extend(matched);
+                if items.len() > limit {
+                    return Ok(items);
                 }
                 if !full {
                     return Ok(items);
@@ -875,18 +902,26 @@ impl DatasetStore for PostgresStore {
             uncount(tx, &mut stored, id).await?;
             let rows = tx
                 .query(
-                    "SELECT record FROM krusta_dataset_revisions \
-                         WHERE tenant_id = $1 AND dataset_id = $2 AND item_id = $3 \
-                           AND NOT deleted",
+                    "SELECT record::text FROM krusta_dataset_revisions \
+                     WHERE tenant_id = $1 AND dataset_id = $2 AND item_id = $3 AND NOT deleted",
                     &[&tenant.as_str(), &dataset.as_str(), &id.as_str()],
                 )
                 .await
                 .map_err(db_error)?;
-            let mut items = Vec::new();
-            for row in &rows {
-                let Json(revision): Json<ItemRevision> = get(row, 0)?;
-                items.extend(revision.item);
-            }
+            let records = rows
+                .iter()
+                .map(|row| get::<String>(row, 0))
+                .collect::<Result<Vec<_>>>()?;
+            let purged = blocking(move || {
+                let items = records
+                    .iter()
+                    .map(|record| decode_item(record))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(PurgedSources::from_sources(
+                    items.iter().map(|item| &item.source),
+                ))
+            })
+            .await?;
             for sql in [
                 "DELETE FROM krusta_dataset_revisions \
                      WHERE tenant_id = $1 AND dataset_id = $2 AND item_id = $3",
@@ -897,9 +932,7 @@ impl DatasetStore for PostgresStore {
                     .await
                     .map_err(db_error)?;
             }
-            Ok(PurgedSources::from_sources(
-                items.iter().map(|item| &item.source),
-            ))
+            Ok(purged)
         })
     }
 }
