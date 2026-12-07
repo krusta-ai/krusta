@@ -368,6 +368,7 @@ Rules:
 |---|---|---|---|---|
 | Run finished (with or without tool calls) | `success` | `ok` | none | none |
 | `max_steps` reached | `limit` | `ok` | `max_steps` | `limit`, `observed` |
+| `generate_as` reaches `max_steps` without a final answer (fails with `model`) | `limit` | `error` | `max_steps` | `limit`, `observed` |
 | Approval needed | `suspend` | `ok` | `approval_required` | none |
 | Dropped future or stream, `AgentRunner` cancel, error `cancelled` | `abort` | `error` | `caller_cancelled` | none |
 | Error `budget_exceeded` | `limit` | `error` | `budget_exceeded` | none |
@@ -389,7 +390,7 @@ Error codes map to outcomes in one function, next to `span_error_status`:
 | any other code | `error` |
 
 Two tool-call paths are decided by the agent, not by the code: a call denied by a
-`ToolPolicy` ends its `execute_tool` span with outcome `blocked`, status
+`ToolPolicy` (once the agent runs the policy chain, RFC 0012, Phase 4) ends its `execute_tool` span with outcome `blocked`, status
 `error` `tool failed: policy_denied`, stop reason `policy_denied`; a call a person
 declines (today an error with code `cancelled`) ends `blocked`, status
 `error` `tool failed: cancelled`, stop reason `approval_declined` (a variant added to
@@ -561,6 +562,14 @@ impl ToolContext {
 }
 ```
 
+The sink stamps the reserved attributes on every span it records, custom and `mcp_tool`
+spans included: `krusta.tenant.id` and `krusta.run.id` from its run, `krusta.span.kind`
+from the span's kind, and `krusta.parent.kind`, in `started` and again in `ended`, after
+the `ActiveSpan`'s own attributes (which cannot hold them anyway). Today
+`RunTracer::open` does this for model and tool spans; the same code serves both. A test
+records a custom span in a run of a non-default tenant and checks it is stored under
+that tenant.
+
 `ToolContext` is already `#[non_exhaustive]`. `Weak`, because tools clone the context
 into spawned tasks, and a strong reference would keep the run's tracer alive and delay
 the export of a dropped run. Span ids move from `krusta-agent` to `SpanId::generate` and
@@ -722,7 +731,7 @@ Where the chain runs:
 - `on_start` runs only when a start-event consumer is configured (RFC 0015); without one
   no `SpanStart` is built. With `Full`, start processing also goes through
   `spawn_blocking`, and the start event is sent from that task.
-- `ProcessedExporter::export` always runs the chain in `spawn_blocking`: it cannot know
+- `krusta_otlp::ProcessedExporter::export` always runs the chain in `spawn_blocking`: it cannot know
   how large ingested spans are.
 - Each processor call runs under `std::panic::catch_unwind`. A panic drops the whole
   batch (or start event) and logs an `error` without span content: exporting a batch
@@ -734,8 +743,10 @@ Where the chain runs:
 
 The agent takes `AgentBuilder::span_processors(SpanProcessors)` (default:
 `SpanProcessors::default()`) and runs the chain before export.
-`connector::ProcessedExporter<E>` wraps any `TraceExporter` with a chain, for spans that do
-not come from an agent (OTLP ingestion, RFC 0015).
+`krusta_otlp::ProcessedExporter<E>` wraps any `TraceExporter` with a chain, for spans
+that do not come from an agent (OTLP ingestion, RFC 0015). It lives in `krusta-otlp`,
+which already depends on Tokio, because it runs the chain in `spawn_blocking`;
+`krusta-core` keeps only the synchronous chain and gets no Tokio dependency.
 
 Built-in processors (no new dependency):
 
@@ -1031,10 +1042,14 @@ These are diagnostics for the application's own telemetry, not Observe records.
   workspace passes with no `allow`.
 - **Dependencies to approve (rule 5).** The workspace `tracing` entry gains the
   `attributes` feature (the `tracing-attributes` proc-macro that `#[instrument]` needs;
-  it stays `default-features = false`). `tracing` becomes a dependency of `krusta-core`
-  (memory backends), `krusta-agent`, `krusta-mcp`, `krusta-otlp`, `krusta-client`,
-  `krusta-sandbox`, `krusta-tools`, `krusta-cli` and every storage backend crate; today
-  only `krusta-server` has it. It is small, already in the lock file, and is how every
+  it stays `default-features = false`). `tracing` becomes a dependency of every crate
+  under `crates/` that has an async function or impl in scope, which is every crate
+  except `krusta` (re-exports), `krusta-macros`, `krusta-testkit` and `krusta-studio`:
+  `krusta-core`, `krusta-agent`, `krusta-memory`, `krusta-model-rig`, `krusta-mcp`,
+  `krusta-otlp`, `krusta-client`, `krusta-sandbox`, `krusta-daytona`, `krusta-tools`,
+  `krusta-cli`, `krusta-laravel`, `krusta-postgres`, `krusta-sqlite`, `krusta-redis`,
+  `krusta-cloudflare`; today only `krusta-server` has it. The implementation PR checks
+  this list against the code. It is small, already in the lock file, and is how every
   Rust library reports spans.
 
 ### OTLP mapping (`krusta-otlp`)
@@ -1076,6 +1091,10 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   no user code to open a span from.
 - #437: the server reads `traceparent` only behind `accept_trace_context(true)`, for the
   security reason above.
+- #492: `krusta-testkit` (conformance suites, test code) is outside the lint, like
+  `xtask`.
+- #436 / #435: the policy-denied tool span is defined now and emitted once the agent runs
+  `ToolPolicy` (Phase 4).
 - #492, "every public trait method": default methods of the traits themselves are out of
   scope; their implementations in `crates/*/src` are in scope.
 
