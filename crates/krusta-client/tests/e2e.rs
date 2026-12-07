@@ -11,6 +11,7 @@ use krusta_core::api::{CreateRunRequest, InputMessage, ResumeRunRequest};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::observe::SpanFilter;
 use krusta_core::page::PageRequest;
 use krusta_core::run::{RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
@@ -481,7 +482,7 @@ async fn threads_messages_and_traces() {
 
     // This server keeps no traces.
     let err = client
-        .list_traces(None, &PageRequest::default())
+        .list_traces(&SpanFilter::default(), &PageRequest::default())
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);

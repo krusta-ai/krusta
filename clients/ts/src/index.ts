@@ -31,8 +31,14 @@ import type {
   RunInfo,
   RunResult,
   RunStatus,
+  AggregateQuery,
+  AggregateResult,
+  SpanFilter,
+  SpanRecord,
+  StatusFilter,
   Thread,
   TraceDetail,
+  TraceFilter,
   TraceSummary,
 } from "./types.js";
 
@@ -79,6 +85,46 @@ export interface PageOptions extends RequestOptions {
   cursor?: string;
 }
 
+/**
+ * Conditions of {@link KrustaClient.listTraces}, all on the root span of each trace.
+ * Times are nanoseconds since the Unix epoch, as decimal strings.
+ */
+export interface TraceListOptions extends PageOptions {
+  /** `gen_ai.agent.name` of the root span. */
+  agentId?: string;
+  /** Status of the root span. */
+  status?: StatusFilter;
+  /** `krusta.run.id` of the root span. */
+  runId?: string;
+  /** `gen_ai.conversation.id` of the root span. */
+  threadId?: string;
+  /** Earliest root start (included). */
+  start?: string;
+  /** Latest root start (excluded). */
+  end?: string;
+}
+
+/** Options of {@link KrustaClient.queryTraces}. */
+export interface TraceQueryOptions extends PageOptions {
+  /** Conditions on the traces; absent matches every trace. */
+  filter?: WithDefaults<TraceFilter, "root">;
+}
+
+/** Options of {@link KrustaClient.querySpans}. */
+export interface SpanQueryOptions extends PageOptions {
+  /** Conditions on the spans; absent matches every span. */
+  filter?: SpanFilter;
+}
+
+/** `T` with the fields `K`, which have a server default, optional. */
+type WithDefaults<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+
+/** Body of {@link KrustaClient.aggregateTraces}; fields with a server default may be left out. */
+export type AggregateRequest = WithDefaults<AggregateQuery, "filter" | "group_by" | "limit">;
+
+type TraceQueryBody = paths["/v1/traces/query"]["post"]["requestBody"]["content"]["application/json"];
+type SpanQueryBody = paths["/v1/spans/query"]["post"]["requestBody"]["content"]["application/json"];
+
 /** A typed client for one Krusta server. Every method throws {@link KrustaError} on errors. */
 export interface KrustaClient {
   /** `GET /v1/health`. Needs no token. */
@@ -114,10 +160,20 @@ export interface KrustaClient {
   deleteThread(threadId: string, options?: RequestOptions): Promise<void>;
   /** `GET /v1/threads/{thread_id}/messages`: oldest first. */
   listMessages(threadId: string, options?: PageOptions): Promise<Page<Message>>;
-  /** `GET /v1/traces`: newest first, optionally of one agent. */
-  listTraces(options?: PageOptions & { agentId?: string }): Promise<Page<TraceSummary>>;
+  /** `GET /v1/traces`: traces whose runs the caller owns, newest first, filtered on the root span. */
+  listTraces(options?: TraceListOptions): Promise<Page<TraceSummary>>;
   /** `GET /v1/traces/{trace_id}`. */
   getTrace(traceId: string, options?: RequestOptions): Promise<TraceDetail>;
+  /**
+   * `POST /v1/traces/query`: traces matching `filter`, newest first. With authentication
+   * on it needs the tenant's owner. A page can hold fewer than `limit` items while
+   * `next_cursor` is set; keep paging.
+   */
+  queryTraces(options?: TraceQueryOptions): Promise<Page<TraceSummary>>;
+  /** `POST /v1/spans/query`: spans matching `filter`, newest first. Needs the tenant's owner. */
+  querySpans(options?: SpanQueryOptions): Promise<Page<SpanRecord>>;
+  /** `POST /v1/traces/aggregate`: measures over spans, grouped and bucketed. Needs the tenant's owner. */
+  aggregateTraces(query: AggregateRequest, options?: RequestOptions): Promise<AggregateResult>;
   /** The underlying `openapi-fetch` client, for calls not wrapped here. */
   readonly raw: ReturnType<typeof createClient<paths>>;
 }
@@ -287,13 +343,33 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
       );
     },
 
-    async listTraces({ signal, limit, cursor, agentId } = {}) {
+    async listTraces({ signal, limit, cursor, agentId, status, runId, threadId, start, end } = {}) {
       return unwrap(
         await client.GET("/v1/traces", {
-          params: { query: { agent_id: agentId, limit, cursor } },
+          params: {
+            query: { agent_id: agentId, status, run_id: runId, thread_id: threadId, start, end, limit, cursor },
+          },
           signal,
         }),
       );
+    },
+
+    // The bodies leave out what the caller did not set and the server fills its defaults;
+    // the generated types mark those fields required, hence the casts after the checks.
+    async queryTraces({ signal, filter, limit, cursor } = {}) {
+      const body = { filter, limit, cursor } satisfies Omit<WithDefaults<TraceQueryBody, "filter" | "limit">, "filter"> & {
+        filter?: WithDefaults<TraceFilter, "root">;
+      };
+      return unwrap(await client.POST("/v1/traces/query", { body: body as TraceQueryBody, signal }));
+    },
+
+    async querySpans({ signal, filter, limit, cursor } = {}) {
+      const body = { filter, limit, cursor } satisfies WithDefaults<SpanQueryBody, "filter" | "limit">;
+      return unwrap(await client.POST("/v1/spans/query", { body: body as SpanQueryBody, signal }));
+    },
+
+    async aggregateTraces(query, { signal } = {}) {
+      return unwrap(await client.POST("/v1/traces/aggregate", { body: query as AggregateQuery, signal }));
     },
 
     async getTrace(traceId, { signal } = {}) {

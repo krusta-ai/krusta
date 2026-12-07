@@ -320,18 +320,19 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const traceId = traces.items[0]!.trace_id;
     const detail = await krusta.getTrace(traceId);
     expect(detail.spans.length).toBeGreaterThan(0);
+    const start = traces.items[0]!.start_time_unix_nano;
+    const end = String(BigInt(start) + 1n);
+    const filtered = await krusta.listTraces({ agentId: "echo", start, end });
+    expect(filtered.items.map((t) => t.trace_id)).toContain(traceId);
 
-    const raw = krusta.raw;
-    const queried = await ok(raw.POST("/v1/traces/query", { body: { filter: { root: { agent_id: "echo" } }, limit: 10 } }));
+    const queried = await krusta.queryTraces({ filter: { root: { agent_id: "echo" } }, limit: 10 });
     expect(queried.items.map((t) => t.trace_id)).toContain(traceId);
-    const spans = await ok(raw.POST("/v1/spans/query", { body: { filter: { trace_id: traceId }, limit: 100 } }));
+    const spans = await krusta.querySpans({ filter: { trace_id: traceId }, limit: 100 });
     expect(spans.items.length).toBe(detail.spans.length);
     const now = BigInt(Date.now()) * 1_000_000n;
     const hour = 3_600_000_000_000n;
     const time = { start_unix_nano: String(now - hour), end_unix_nano: String(now + hour) };
-    const counted = await ok(
-      raw.POST("/v1/traces/aggregate", { body: { filter: {}, time, measures: [{ type: "count" }], group_by: [{ type: "kind" }], limit: 100 } }),
-    );
+    const counted = await krusta.aggregateTraces({ time, measures: [{ type: "count" }], group_by: [{ type: "kind" }] });
     expect(counted.rows.length).toBeGreaterThan(0);
   });
 
@@ -404,10 +405,9 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     ];
     const time = { start_unix_nano: "0", end_unix_nano: "1000" };
     calls.push(
-      () => ok(anonymous.raw.POST("/v1/traces/query", { body: { filter: { root: {} }, limit: 10 } })),
-      () => ok(anonymous.raw.POST("/v1/spans/query", { body: { filter: {}, limit: 10 } })),
-      () =>
-        ok(anonymous.raw.POST("/v1/traces/aggregate", { body: { filter: {}, time, measures: [{ type: "count" }], group_by: [], limit: 10 } })),
+      () => anonymous.queryTraces(),
+      () => anonymous.querySpans(),
+      () => anonymous.aggregateTraces({ time, measures: [{ type: "count" }] }),
     );
     const raw = anonymous.raw;
     const path = { dataset_id: "no-such-dataset" };
