@@ -26,7 +26,10 @@ pub(crate) fn run(args: &StudioArgs) -> Result<()> {
         .enable_all()
         .build()
         .map_err(io_error("cannot start the async runtime"))?;
-    runtime.block_on(serve(args))
+    let result = runtime.block_on(serve(args));
+    // Do not wait long for a file read still on the blocking pool.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 async fn serve(args: &StudioArgs) -> Result<()> {
@@ -82,8 +85,9 @@ fn bind_error(args: &StudioArgs, err: std::io::Error) -> Error {
 }
 
 /// The stop signals: Ctrl-C, and on Unix `SIGTERM` (how `docker stop` and process managers
-/// ask a server to stop). Installed eagerly, so the default action (exit by signal) never
-/// applies once Studio is listening.
+/// ask a server to stop). On Unix both are installed eagerly, so the default action (exit by
+/// signal) never applies once Studio is listening; elsewhere Ctrl-C is watched from the
+/// first time [`Signals::next`] runs.
 struct Signals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,

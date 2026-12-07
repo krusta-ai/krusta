@@ -608,9 +608,17 @@ fn studio_stops_despite_a_stuck_connection() {
     let mut stuck = TcpStream::connect(addr).unwrap();
     stuck.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(100));
+    // A request that reaches the server proves it accepted the stuck connection's peer.
+    assert!(get_raw(addr, "/").starts_with("HTTP/1.1"));
+    let started = Instant::now();
     sigterm(&studio);
-    // The grace period is 5 s.
+    // The grace period is 5 s: the stuck connection holds the server that long, no longer.
     let status = wait_exit(&mut studio, Duration::from_secs(9));
     assert!(status.success(), "{status:?}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "stopped after {:?}: the stuck connection was not open",
+        started.elapsed()
+    );
     drop(stuck);
 }
