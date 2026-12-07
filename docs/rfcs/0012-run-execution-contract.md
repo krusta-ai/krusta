@@ -406,12 +406,15 @@ pub trait RunStore: Send + Sync {
   changes nothing (the RFC 0011 rule). So does a `fence` of another run; a `run` of
   `finish_step` that is not the record's run is `invalid_input`, like `to.id` of
   `transition_run`.
-- `begin_step` takes a record that is `started` with `attempt` 1, or fails with
-  `invalid_input`. `retry_step` and `finish_step` answer `not_found` for a missing record;
-  `finish_step` also fails with `conflict` when the stored record has another `attempt`
-  (a newer attempt took it over), and with `invalid_input` when `record` is still
-  `started`. It writes only the outcome (`state`, `finished_at`, `usage`) and keeps the
-  stored `kind`, `attempt` and `started_at`, which `retry_step` sets to the store's clock. The full contract is in the `RunStore` rustdoc.
+- `begin_step` takes a record that is `started` with `attempt` 1, without `finished_at`
+  or `usage`, and of a kind this version knows, or fails with `invalid_input`.
+  `retry_step` and `finish_step` answer `not_found` for a missing record; `finish_step`
+  also fails with `conflict` when the stored record has another `attempt` (a newer
+  attempt took it over), and with `invalid_input` when `record` is still `started`, has
+  no `finished_at`, or has a state this version does not know. It writes only the
+  outcome (`state`, `finished_at`, `usage`) and keeps the stored `kind`, `attempt` and
+  `started_at`, which `retry_step` sets to the store's clock. The full contract is in
+  the `RunStore` rustdoc.
 - The five methods come together or not at all, and need the run claims of #453.
 - A redispatched run whose previous worker still runs an effect cannot record it twice:
   the new worker first takes the lease (which makes the old fence stale), then calls
@@ -1064,6 +1067,10 @@ Order of PRs, each small and with a test that fails without it:
   estimate settled afterwards. How rough may it be before a tenant's limit becomes unfair?
 - **`ResumeVersion::Pinned` routing.** A pinned run waits for a worker with its version.
   How long, and what happens to it when that version is retired?
+- **Traces of recovered attempts.** A run resumed after approval opens a new root span
+  and sends `RunEvent::TraceStarted` (RFC 0004, RFC 0017). Should an attempt recovered
+  after a crash keep the trace of the segment it continues, or open a new root span and
+  send `TraceStarted` again, so `Run.trace_id` and `Run.root_span_id` follow it?
 - **Blob threshold.** 256 KiB is a guess; measure against the backends' record limits.
 - **Hashing in `krusta-core`.** `EffectKey`, `ArgumentsHash` and `AgentVersion` need
   SHA-256 and RFC 8785 canonical JSON in `krusta-core`, which has no hashing dependency

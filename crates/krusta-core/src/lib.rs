@@ -24,6 +24,7 @@ pub mod dataset;
 pub mod error;
 pub mod event;
 pub mod factory;
+pub mod feedback;
 pub mod id;
 pub mod journal;
 pub mod limits;

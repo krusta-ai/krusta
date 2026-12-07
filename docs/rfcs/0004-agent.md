@@ -431,7 +431,9 @@ impl AgentBuilder {
    `max_steps` budget (none left → `StopReason::MaxSteps`). An approved entry of `calls`
    with an `output` does not run its tool: the model receives `output` as a successful
    result (how `ask_user` returns a person's answer; JSON `null` counts as absent). The resumed stream starts with
-   the step's `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
+   `TraceStarted` for the segment's new root span (when traced, RFC 0017), then (after any
+   RFC 0012 events) the step's
+   `ToolResult` events, without a new `RunStarted`. Usage stays the run's total.
 4. **Validation first.** An unknown run (never suspended, already resumed, or expired) is
    `not_found`; a response whose `calls` names a call that does not wait for approval, or
    names one twice, or declines a call and gives it an `output`, is `invalid_input`. So is
@@ -506,7 +508,8 @@ and `resource_id` are set:
 1. **Recall** before any model call: `Memory::recall(thread, resource)` returns an
    already-trimmed, model-valid window (empty for a missing thread). A thread of another
    resource fails the run with `not_found` before the model is called (`generate`
-   returns it, `stream` ends with `RunFinished { failed }` right after `RunStarted`,
+   returns it, `stream` ends with `RunFinished { failed }` right after `RunStarted` (and
+   `TraceStarted` when traced),
    `AgentRunner::start` returns `Err`).
 2. Requests send **history + input + new messages**. Instructions are never part of the
    history.
@@ -533,6 +536,7 @@ Events, in order:
 
 ```text
 run_started
+trace_started { trace_id, root_span_id }                 (only when traced, RFC 0017)
   per step:  text_delta / reasoning_delta / tool_call   (as the model streams them)
              usage { usage }                             (once, that model call's tokens)
              message (assistant)
@@ -542,6 +546,9 @@ run_finished { status, usage, error }                    (exactly once, always l
                                                           a suspended run ends with
                                                           `suspended` instead)
 ```
+
+A stream resumed after approval starts with `trace_started` for its segment (when traced),
+before any other event, then (after any RFC 0012 events) the step's `tool_result` events.
 
 `Usage` is sent once per successful model call, right after the call's deltas and tool
 calls and before its assistant `Message`, so a consumer that drops the stream after it
@@ -848,8 +855,20 @@ One trace per run (new random trace id), all children parented to the root:
 **Trace id in the output.** `AgentOutput::trace_id` (`Option<TraceId>`) is the id of the
 run's trace, so callers can link to it; `None` without an exporter. A run resumed after
 approval opens a new trace for the resumed segment (same `krusta.run.id`), and the output of
-`resume` carries that segment's id. Streams do not carry it yet: a `RunEvent` field is
-additive.
+`resume` carries that segment's id. Streams carry it in `RunEvent::TraceStarted {
+trace_id, root_span_id }` (RFC 0017), on the wire `{"type": "trace_started", "trace_id":
+"<32 hex>", "root_span_id": "<16 hex>"}`. A run is traced when the agent has a trace
+exporter (`AgentOutput::trace_id` is `Some`): the event is then sent right after
+`RunStarted`, and first in the stream of a run resumed after approval, before
+`AgentVersionChanged` and any `StepStarted` (RFC 0012). A resumed segment has a new root
+span, in a new trace unless an RFC 0014 trace parent applies. Any runner that opens a
+root span for a run (the tool runs of RFC 0018 included) follows the same rule; `stream_as` passes
+it through as `Run(TraceStarted)`. Sampling decides at export (below), so a sampled-out
+run still announces its ids, and a score attached to them names a trace the store never
+received. The run record (`AgentOutput::run`, and the server's copy) names the latest
+segment in `Run.trace_id` and `Run.root_span_id`. Recovery of a durable run after a crash
+(RFC 0012) is not a resume after approval; whether a recovered attempt opens a new trace,
+and so sends `TraceStarted` again, is left to RFC 0012's engine.
 
 **Export.** Finished spans are buffered per run (a `Mutex<Vec<_>>`, never held across an
 `.await`) and exported in **one batch when the run ends**: awaited inline at the end of

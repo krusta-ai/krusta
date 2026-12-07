@@ -157,7 +157,7 @@ POST /v1/agents/{agent_id}/tools/{tool_name}/runs
 
 The body is a `ToolRunRequest`; the response is that of `POST /v1/agents/{agent_id}/runs`
 (a `RunResult`, or the event stream with `Accept: text/event-stream`, with the
-`Krusta-Run-Id` header). The run emits `run_started`, one `tool_call` event with the input, the
+`Krusta-Run-Id` header). The run emits `run_started`, `trace_started` when the agent is traced (RFC 0004), one `tool_call` event with the input, the
 `tool_result` event (`output`, or the error description the model would have seen, with
 `is_error`), one `message` event (role `tool`, a `tool_result` part with the same content,
 so a JSON caller finds it in `RunResult.messages`) and the terminal run event. A tool that

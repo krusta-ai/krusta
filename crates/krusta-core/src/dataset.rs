@@ -50,6 +50,15 @@ pub const MAX_LIST_ENTRIES: usize = 100;
 pub const MAX_NAME_CHARS: usize = 200;
 /// Longest search text of an [`ItemFilter`], in characters.
 pub const MAX_SEARCH_CHARS: usize = 200;
+/// Largest snapshot, in bytes: a dataset at its limits ([`MAX_DATASET_ITEM_BYTES`] of
+/// items, a [`MAX_DATASET_BYTES`] record), the rest of the header and one line break per
+/// line, so every export imports again. What `POST /v1/datasets/{id}/snapshot` accepts.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "256 MiB and 100 001 fit in usize on every supported target"
+)]
+pub const MAX_SNAPSHOT_BYTES: usize =
+    MAX_DATASET_ITEM_BYTES as usize + MAX_DATASET_BYTES + HEADER_SLACK + (MAX_ITEMS as usize + 1);
 
 /// Largest version: every wire integer fits in 53 bits.
 const MAX_VERSION: u64 = (1 << 53) - 1;
@@ -576,6 +585,37 @@ pub struct NewItem {
     /// Free-form data of the application.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
+}
+
+impl From<DatasetItem> for NewItem {
+    /// The item as `import_items` takes it: the same id and content, without the
+    /// dataset, version and timestamp it was stored with.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetItem, DatasetVersion, NewItem};
+    /// use krusta_core::id::{DatasetId, DatasetItemId};
+    /// use krusta_core::time::Timestamp;
+    /// use serde_json::json;
+    ///
+    /// let new = NewItem::new(json!("hi")).with_ground_truth(json!("hello"));
+    /// let id = DatasetItemId::generate();
+    /// let item = DatasetItem::from_new(new.clone(), id.clone(), DatasetId::generate(),
+    ///     DatasetVersion::FIRST, Timestamp(0))?;
+    /// assert_eq!(NewItem::from(item), new.with_id(id));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    fn from(item: DatasetItem) -> Self {
+        Self {
+            id: Some(item.id),
+            input: item.input,
+            ground_truth: item.ground_truth,
+            tool_mocks: item.tool_mocks,
+            unmocked_tool_policy: item.unmocked_tool_policy,
+            scorers: item.scorers,
+            source: item.source,
+            metadata: item.metadata,
+        }
+    }
 }
 
 const fn manual() -> ItemSource {
@@ -2012,6 +2052,11 @@ mod tests {
         assert!(Snapshot::write(&header, [item(1), item(1)], &mut file).is_err());
         let mut file = Vec::new();
         Snapshot::write(&header, [item(1), item(2)], &mut file).unwrap();
+    }
+
+    #[test]
+    fn the_snapshot_limit_is_the_rfc_sum() {
+        assert_eq!(MAX_SNAPSHOT_BYTES, 268_863_137);
     }
 
     #[test]

@@ -361,10 +361,14 @@ pub(crate) fn is_sha256_hash(value: &str) -> bool {
 
 /// Lowercase hex of the SHA-256 of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use fmt::Write as _;
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         // Writing to a `String` never fails.
         let _ = write!(hex, "{byte:02x}");
     }
@@ -427,6 +431,12 @@ fn write_number(number: &serde_json::Number, out: &mut String) {
         let _ = write!(out, "{u}");
     } else if let Some(f) = number.as_f64() {
         write_es_number(f, out);
+    } else {
+        // Only with serde_json's `arbitrary_precision`, which any crate of a build can turn
+        // on: a number no Rust type holds is written as the text serde_json keeps for it
+        // (`1e400` as `1e+400`), so it still changes the hash instead of vanishing from it.
+        // Equal values spelled differently (`10e399`) hash differently.
+        out.push_str(&number.to_string());
     }
 }
 
@@ -488,7 +498,9 @@ fn write_es_number(f: f64, out: &mut String) {
 
 /// The argument checks of [`RunStore::begin_step`](crate::connector::RunStore::begin_step),
 /// before anything is read: `internal` when `record` is of another tenant than `tenant` or
-/// `fence` of another run, then `invalid_input` unless `record` is `started` at attempt 1.
+/// `fence` of another run, then `invalid_input` unless `record` is `started` at attempt 1,
+/// without the fields of an outcome (`finished_at`, `usage`), and of a kind this version
+/// knows (no `unknown` kind, payload or wait).
 ///
 /// # Errors
 ///
@@ -514,6 +526,10 @@ fn write_es_number(f: f64, out: &mut String) {
 /// record.attempt = 2;
 /// let err = check_begin_step(&TenantId::local(), &record, &fence).unwrap_err();
 /// assert_eq!(err.code(), ErrorCode::InvalidInput);
+/// record.attempt = 1;
+/// record.finished_at = Some(Timestamp::now());
+/// let err = check_begin_step(&TenantId::local(), &record, &fence).unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::InvalidInput);
 /// # Ok::<(), krusta_core::Error>(())
 /// ```
 pub fn check_begin_step(tenant: &TenantId, record: &StepRecord, fence: &Fence) -> Result<()> {
@@ -525,6 +541,18 @@ pub fn check_begin_step(tenant: &TenantId, record: &StepRecord, fence: &Fence) -
             record.seq, record.run_id
         )));
     }
+    if record.finished_at.is_some() || record.usage.is_some() {
+        return Err(Error::invalid_input(format!(
+            "begin_step: step {} of run `{}` is started and must not carry finished_at or usage",
+            record.seq, record.run_id
+        )));
+    }
+    if !record.kind.is_known() {
+        return Err(Error::invalid_input(format!(
+            "begin_step: step {} of run `{}` has a kind this version does not know",
+            record.seq, record.run_id
+        )));
+    }
     Ok(())
 }
 
@@ -532,7 +560,8 @@ pub fn check_begin_step(tenant: &TenantId, record: &StepRecord, fence: &Fence) -
 /// [`RunStore::finish_step`](crate::connector::RunStore::finish_step), before anything is
 /// read: `invalid_input` when `run` is not the record's run, then `internal` when `record`
 /// or `run` is of another tenant than `tenant` or `fence` of another run, then
-/// `invalid_input` when `record` is still `started`.
+/// `invalid_input` when `record` is still `started`, has no `finished_at`, or has a state
+/// this version does not know (no `unknown` state or payload).
 ///
 /// # Errors
 ///
@@ -558,7 +587,51 @@ pub fn check_finish_step(
             record.seq, record.run_id
         )));
     }
+    if record.finished_at.is_none() {
+        return Err(Error::invalid_input(format!(
+            "finish_step: step {} of run `{}` has an outcome but no finished_at",
+            record.seq, record.run_id
+        )));
+    }
+    if !record.state.is_known() {
+        return Err(Error::invalid_input(format!(
+            "finish_step: step {} of run `{}` has a state this version does not know",
+            record.seq, record.run_id
+        )));
+    }
     Ok(())
+}
+
+impl StepKind {
+    /// Whether this version knows the kind and everything in it: `false` for an `unknown`
+    /// kind, arguments or wait, which only a newer version can write.
+    fn is_known(&self) -> bool {
+        match self {
+            Self::ModelCall { .. } => true,
+            Self::ToolCall { arguments, .. } => arguments.is_known(),
+            Self::Wait { wait, .. } => !matches!(wait, WaitKind::Unknown),
+            Self::Unknown => false,
+        }
+    }
+}
+
+impl StepState {
+    /// Whether this version knows the state and everything in it: `false` for an `unknown`
+    /// state or output.
+    fn is_known(&self) -> bool {
+        match self {
+            Self::Started | Self::Failed { .. } | Self::Cancelled => true,
+            Self::Completed { output } => output.is_known(),
+            Self::Unknown => false,
+        }
+    }
+}
+
+impl Payload {
+    /// Whether this version knows the payload's form.
+    fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
 }
 
 #[cfg(test)]
@@ -656,6 +729,17 @@ mod tests {
         assert_ne!(hash, ArgumentsHash::of(&json!({"a": 1})));
     }
 
+    /// A number no Rust type holds still counts in the hash. It parses only with
+    /// `serde_json`'s `arbitrary_precision`, so this checks something only under
+    /// `cargo test -p krusta-core --features serde_json/arbitrary_precision`.
+    #[test]
+    fn numbers_beyond_f64_still_change_the_hash() {
+        let Ok(huge) = serde_json::from_str::<Value>("[1e400]") else {
+            return;
+        };
+        assert_ne!(ArgumentsHash::of(&huge), ArgumentsHash::of(&json!([])));
+    }
+
     #[test]
     fn arguments_hash_survives_a_round_trip_through_json_text() {
         // Without serde_json's `float_roundtrip`, these parse to a double whose shortest
@@ -715,5 +799,67 @@ mod tests {
         assert_eq!(newer, WaitKind::Unknown);
         let newer: Payload = serde_json::from_value(json!({"type": "s3", "url": "x"})).unwrap();
         assert_eq!(newer, Payload::Unknown);
+    }
+
+    /// Fields only a newer version writes, and an outcome's fields on a `started` record,
+    /// are refused before anything is read.
+    #[test]
+    fn write_checks_refuse_unknown_shapes_and_misplaced_fields() {
+        let (tenant, run) = (TenantId::local(), Run::for_agent("a".try_into().unwrap()));
+        let fence = Fence::new(run.id.clone(), 1);
+        let started = StepRecord::started(
+            tenant.clone(),
+            run.id.clone(),
+            0,
+            StepKind::ModelCall { model: "m".into() },
+            Timestamp(1),
+        );
+        let invalid =
+            |result: Result<()>| result.unwrap_err().code() == crate::ErrorCode::InvalidInput;
+        check_begin_step(&tenant, &started, &fence).unwrap();
+        let mut record = started.clone();
+        record.usage = Some(Usage::default());
+        assert!(invalid(check_begin_step(&tenant, &record, &fence)));
+        let mut record = started.clone();
+        record.finished_at = Some(Timestamp(2));
+        assert!(invalid(check_begin_step(&tenant, &record, &fence)));
+        let wait = |wait| StepKind::Wait {
+            wait,
+            deadline: None,
+            on_timeout: None,
+        };
+        let unknown_arguments = StepKind::ToolCall {
+            call_id: ToolCallId::generate(),
+            name: ToolName::from_static("refund"),
+            arguments: Payload::Unknown,
+            arguments_hash: ArgumentsHash::of(&json!({})),
+            effect: ToolEffect::Idempotent,
+        };
+        for kind in [
+            StepKind::Unknown,
+            unknown_arguments,
+            wait(WaitKind::Unknown),
+        ] {
+            let mut record = started.clone();
+            record.kind = kind;
+            assert!(invalid(check_begin_step(&tenant, &record, &fence)));
+        }
+
+        let mut finished = started;
+        finished.finished_at = Some(Timestamp(2));
+        finished.state = StepState::Cancelled;
+        check_finish_step(&tenant, &finished, &run, &fence).unwrap();
+        for state in [
+            StepState::Unknown,
+            StepState::Completed {
+                output: Payload::Unknown,
+            },
+        ] {
+            let mut record = finished.clone();
+            record.state = state;
+            assert!(invalid(check_finish_step(&tenant, &record, &run, &fence)));
+        }
+        finished.finished_at = None;
+        assert!(invalid(check_finish_step(&tenant, &finished, &run, &fence)));
     }
 }

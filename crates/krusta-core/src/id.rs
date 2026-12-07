@@ -37,7 +37,7 @@ fn generate_raw(prefix: &str) -> String {
 
 /// JSON Schema pattern of the ids [`validate_id`] accepts: allowed characters, at least one
 /// of them not a dot. No look-around, so it works in ECMAScript and in Go (RE2).
-const ID_PATTERN: &str = "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$";
+pub(crate) const ID_PATTERN: &str = "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$";
 
 fn validate_id(kind: &str, value: &str) -> Result<(), Error> {
     if value.is_empty() || value.len() > MAX_ID_LEN {
@@ -253,6 +253,28 @@ define_id!(
     "dsi"
 );
 
+define_id!(
+    /// Identifies an experiment in a tenant: one run of a target over a dataset version
+    /// (RFC 0017).
+    ExperimentId,
+    "experiment",
+    "exp"
+);
+define_id!(
+    /// Identifies a stored score (RFC 0017). Built by
+    /// [`score_id`](crate::feedback::score_id) from what the score is about, so a score
+    /// written again replaces the earlier one.
+    ScoreId,
+    "score",
+    "sc"
+);
+define_id!(
+    /// Identifies an annotation queue in a tenant (RFC 0017).
+    AnnotationQueueId,
+    "annotation queue",
+    "aq"
+);
+
 /// The tenant of local use and single-tenant servers.
 const LOCAL_TENANT: &str = "default";
 
@@ -278,6 +300,10 @@ impl TenantId {
 
 /// Maximum length of a [`UserId`], in characters.
 pub const MAX_USER_ID_LEN: usize = 256;
+
+/// JSON Schema pattern of the user ids [`UserId`] accepts: no control characters. Written
+/// with `\x` escapes, which ECMAScript and Go's RE2 both take (RE2 refuses `\u`).
+pub(crate) const USER_ID_PATTERN: &str = r"^[^\x00-\x1f\x7f-\x9f]+$";
 
 /// A user, as the application's authenticator names it (RFC 0011).
 ///
@@ -411,7 +437,7 @@ impl schemars::JsonSchema for UserId {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_USER_ID_LEN,
-            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+            "pattern": USER_ID_PATTERN,
             "description": "A user, as the application's authenticator names it: 1 to 256 characters with no control characters."
         })
     }

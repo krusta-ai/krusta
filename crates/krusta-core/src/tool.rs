@@ -659,6 +659,33 @@ mod tests {
     use crate::error::ErrorCode;
     use serde_json::json;
 
+    /// The encoding of [`EffectKey`] never changes: an API that saw a key before a deploy
+    /// must see the same key after it. The expected value was computed apart from this
+    /// code, from the documented layout.
+    #[test]
+    fn effect_keys_keep_their_encoding_and_keep_ids_apart() {
+        let id = |tenant: &str, run: &str| {
+            (
+                TenantId::try_from(tenant).unwrap(),
+                RunId::try_from(run).unwrap(),
+            )
+        };
+        let (tenant, run) = id("default", "run_1");
+        assert_eq!(
+            EffectKey::new(&tenant, &run, 7).as_str(),
+            "ek_e299b6e7dd672260daa29ea687c3e2348a753dad2362851d5a7372c7302bd397"
+        );
+        // The length before each id keeps a byte from moving between tenant and run.
+        let (ab, c) = id("ab", "c");
+        let (a, bc) = id("a", "bc");
+        assert_ne!(EffectKey::new(&ab, &c, 0), EffectKey::new(&a, &bc, 0));
+        let (other, _) = id("acme", "run_1");
+        assert_ne!(
+            EffectKey::new(&tenant, &run, 7),
+            EffectKey::new(&other, &run, 7)
+        );
+    }
+
     #[derive(Deserialize, JsonSchema)]
     struct AddInput {
         a: i64,
