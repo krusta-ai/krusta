@@ -209,7 +209,7 @@ impl MockSet {
             .clone()
     }
 
-    /// Which mocks were used, which were left, and which calls ran for real.
+    /// Which mocks were used, which were left, and which calls were allowed to run for real.
     pub fn report(&self) -> ToolMockReport {
         let state = self.lock();
         let used = state.used.iter().copied().map(index_u32).collect();

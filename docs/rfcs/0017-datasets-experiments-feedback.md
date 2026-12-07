@@ -495,7 +495,9 @@ impl MockSet {
 #[non_exhaustive]
 pub enum MockDecision { Mocked(MockResult), RunLive, Fail(ItemFailure) }
 
-/// Per item: which mocks were used, which were left, and which calls ran for real.
+/// Per item: which mocks were used, which were left, and which calls were allowed to run
+/// for real. `take` runs for every call of a response before any runs, so when a later
+/// call fails, earlier ones are listed although they never ran.
 #[non_exhaustive]
 pub struct ToolMockReport {
     /// Indexes into the item's `tool_mocks`, in call order.

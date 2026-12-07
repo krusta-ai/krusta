@@ -255,7 +255,8 @@ impl RunState {
 
     /// Serves the run's tool calls from `mocks` and records the experiment item the run
     /// belongs to (RFC 0017, "Tool mocks"). A run with either never suspends: a call that
-    /// needs approval fails it instead, since a resumed run carries no mocks.
+    /// needs approval fails it instead, since resuming re-decides the pending calls
+    /// without the mocks.
     pub(crate) fn serve_experiment(
         &mut self,
         mocks: Option<Arc<MockSet>>,
