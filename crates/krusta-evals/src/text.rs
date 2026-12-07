@@ -40,6 +40,9 @@ use crate::distance::{compare_async, normalize, words};
 /// Similarity of the answer and the expected answer: 1 minus the Levenshtein distance over
 /// the longer length, on characters, after lowercasing and collapsing whitespace. Higher
 /// is better; not scorable without an `expected` text.
+///
+/// The comparison costs O(n·m) in the two lengths and has no length cap; above 4,096
+/// characters combined it runs on `spawn_blocking`.
 pub fn content_similarity() -> ContentSimilarity {
     ContentSimilarity {
         info: ScorerInfo::new(
@@ -90,7 +93,7 @@ impl Scorer for ContentSimilarity {
 /// How different the answer is from the expected answer: `1 - similarity`, on the raw
 /// characters (no normalization). Lower is better; not scorable without an `expected`
 /// text. `details` has `inserted`, `deleted` and `kept` character counts (against the
-/// longest common subsequence).
+/// longest common subsequence). Costs O(n·m) like [`content_similarity`].
 pub fn textual_difference() -> TextualDifference {
     TextualDifference {
         info: ScorerInfo::new(
@@ -155,7 +158,12 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 /// Share of `keywords` found in the answer, as whole words, ignoring case. Higher is
-/// better. `details.missing` lists the keywords not found.
+/// better. `details.missing` lists the keywords not found, as written.
+///
+/// Keywords are split into words like the answer is (letters and digits), so `node.js`
+/// looks for `node js`. Symbols are dropped: `c++` looks for `c`, and a keyword with no
+/// letter or digit, such as `++`, matches nothing; a list of only such keywords is not
+/// scorable.
 ///
 /// With an empty list, the keywords are the content words of the first turn's input
 /// (words of three letters or more that are not common English stop words). Not scorable
@@ -168,12 +176,17 @@ pub fn keyword_coverage<K: Into<String>>(keywords: impl IntoIterator<Item = K>) 
             ScorerKind::Code,
             "Share of keywords the answer mentions.",
         ),
-        keywords: keywords
-            .into_iter()
-            // Split like the answer is, so `node.js` looks for the words `node js`.
-            .map(|keyword| words(&keyword.into()).collect::<Vec<_>>().join(" "))
-            .filter(|keyword| !keyword.is_empty())
-            .collect(),
+        keywords: {
+            let keywords: Vec<Keyword> = keywords
+                .into_iter()
+                .map(|keyword| {
+                    let written = keyword.into();
+                    let words = words(&written).collect::<Vec<_>>().join(" ");
+                    Keyword { written, words }
+                })
+                .collect();
+            (!keywords.is_empty()).then_some(keywords)
+        },
     }
 }
 
@@ -181,7 +194,15 @@ pub fn keyword_coverage<K: Into<String>>(keywords: impl IntoIterator<Item = K>) 
 #[derive(Debug, Clone)]
 pub struct KeywordCoverage {
     info: ScorerInfo,
-    keywords: Vec<String>,
+    /// `None`: the input's content words.
+    keywords: Option<Vec<Keyword>>,
+}
+
+/// A configured keyword: as written, and as the words to look for.
+#[derive(Debug, Clone)]
+struct Keyword {
+    written: String,
+    words: String,
 }
 
 impl KeywordCoverage {
@@ -193,14 +214,23 @@ impl KeywordCoverage {
     }
 
     /// The keywords to look for: the configured ones, or the input's content words.
-    fn keywords(&self, input: &ScoreInput) -> Vec<String> {
-        if !self.keywords.is_empty() {
-            return self.keywords.clone();
+    /// Keywords with no word to look for are left out.
+    fn keywords(&self, input: &ScoreInput) -> Vec<Keyword> {
+        if let Some(keywords) = &self.keywords {
+            return keywords
+                .iter()
+                .filter(|keyword| !keyword.words.is_empty())
+                .cloned()
+                .collect();
         }
         let mut seen = HashSet::new();
         words(&input.input_text())
             .filter(|word| word.chars().count() >= 3 && !STOP_WORDS.contains(&word.as_str()))
             .filter(|word| seen.insert(word.clone()))
+            .map(|word| Keyword {
+                written: word.clone(),
+                words: word,
+            })
             .collect()
     }
 }
@@ -220,9 +250,10 @@ impl Scorer for KeywordCoverage {
             " {} ",
             words(&input.output_text()).collect::<Vec<_>>().join(" ")
         );
-        let (found, missing): (Vec<&String>, Vec<&String>) = keywords
+        let (found, missing): (Vec<&Keyword>, Vec<&Keyword>) = keywords
             .iter()
-            .partition(|keyword| answer.contains(&format!(" {keyword} ")));
+            .partition(|keyword| answer.contains(&format!(" {} ", keyword.words)));
+        let missing: Vec<&str> = missing.iter().map(|k| k.written.as_str()).collect();
         #[expect(clippy::cast_precision_loss, reason = "keyword counts are small")]
         let share = found.len() as f64 / keywords.len() as f64;
         let reason = format!("{} of {} keyword(s) found", found.len(), keywords.len());
@@ -482,9 +513,19 @@ mod tests {
     #[tokio::test]
     async fn keywords_with_punctuation_match() {
         let input = run("Which runtime?", "We use Node.js and $42 plans.");
-        let scorer = keyword_coverage(["node.js", "$42", "  "]);
+        let scorer = keyword_coverage(["node.js", "$42", "  ", "Ruby"]);
         let result = scorer.score(&input).await.unwrap();
-        assert_eq!(result.score().unwrap().value.get(), 1.0);
+        let score = result.score().unwrap();
+        assert!((score.value.get() - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(score.details["missing"], json!(["Ruby"]));
+
+        // Only keywords without words: not scorable, not the input's words.
+        let symbols = keyword_coverage(["++"]);
+        let input = run("Tell me about runtimes", "runtimes");
+        assert!(matches!(
+            symbols.score(&input).await.unwrap(),
+            ScoreResult::NotScorable(_)
+        ));
     }
 
     #[tokio::test]

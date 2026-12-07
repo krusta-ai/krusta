@@ -620,7 +620,7 @@ says what was found:
 | `equals(text)` | `equals` | the answer, trimmed, equals `text` |
 | `equals_expected()` | `equals_expected` | the answer equals `expected` (string), or parses as JSON equal to it; not scorable without `expected` |
 | `matches(pattern)` | `matches` | the answer matches the regular expression (linear-time `regex` syntax) |
-| `similarity(text, min: ScoreValue)` | `similarity` | normalized edit similarity of the answer and `text` is at least `min` |
+| `similarity(text, min: ScoreValue)` | `similarity` | length-normalized edit similarity of the answer and `text` is at least `min` (case and whitespace folded with `.case_insensitive()`) |
 | `called_tool(name)` | `called_tool` | some turn called `name` |
 | `did_not_call(name)` | `did_not_call` | no turn called `name` |
 | `tool_order(names)` | `tool_order` | `names` appear in this order (other calls may be between) |
@@ -639,7 +639,7 @@ even when the name was not changed.
 |---|---|---|---|
 | `content_similarity()` | higher | no `expected` text | normalized Levenshtein similarity of the answer and `expected`, after whitespace and case normalization |
 | `textual_difference()` | lower | no `expected` text | `1 - similarity` without normalization; inserted, deleted and kept characters in `details` |
-| `keyword_coverage(keywords)` | higher | no keywords (empty list and no content word in the input) | share of `keywords` (or of the input's content words) found in the answer; `details.missing` |
+| `keyword_coverage(keywords)` | higher | no keywords (empty list and no content word in the input, or only keywords without letters or digits) | share of `keywords` (or of the input's content words) found in the answer; `details.missing` |
 | `tone_consistency()` | higher | no sentiment word | stability of sentiment between input and answer, or across the answer's sentences with `.within_output()`, from a small built-in word list |
 
 Edit distance costs O(n·m): when the two texts together exceed 4,096 characters the

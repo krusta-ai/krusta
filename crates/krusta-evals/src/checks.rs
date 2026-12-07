@@ -137,7 +137,8 @@ impl Check {
                 let similarity = compare_async(a, b).await?.similarity;
                 let passed = similarity >= min.get();
                 let reason = format!(
-                    "the answer is {:.1}% similar to the text (at least {:.1}% needed)",
+                    "{}: the answer is {:.1}% similar to the text (at least {:.1}% needed)",
+                    if passed { "passed" } else { "failed" },
                     similarity * 100.0,
                     min.get() * 100.0
                 );
@@ -181,7 +182,7 @@ impl Check {
                 let reason = if equal {
                     format!("the answer equals {text:?}")
                 } else {
-                    format!("the answer {:?} is not {text:?}", answer.trim())
+                    format!("the answer {:?} is not {text:?}", preview(answer.trim()))
                 };
                 (equal, reason, json!(text))
             }
@@ -197,6 +198,15 @@ impl Check {
             }
             _ => return None,
         })
+    }
+}
+
+/// At most 200 characters of `text`, for reasons.
+fn preview(text: &str) -> String {
+    const MAX: usize = 200;
+    match text.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
