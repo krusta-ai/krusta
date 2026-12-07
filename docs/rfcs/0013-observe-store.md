@@ -122,8 +122,10 @@ pub enum FilterOp {
 /// passed where a point in time is expected.
 pub struct DurationNanos(pub u64);
 
-/// A JSON scalar: the values an attribute filter can compare with. A string holds 1 to
-/// 256 bytes, checked when the filter is built.
+/// A JSON scalar: the values an attribute filter can compare with. In filters a string
+/// holds 1 to 256 bytes, checked when the filter is built; values in results
+/// (`AggregateRow.group`) are not capped. Numbers compare as `f64` in every backend, so
+/// `1` equals `1.0`.
 #[serde(untagged)]
 pub enum ScalarValue {
     Bool(bool),
@@ -154,8 +156,10 @@ pub struct SpanFilter {
     #[serde(default)]
     pub time: TimeRange,
     /// Any of these kinds; empty means any kind. A kind name the server does not know is
-    /// rejected with `invalid_input` while the filter is built (`SpanKind`'s `Custom`
-    /// fallback is for reading spans, not for filters); `custom` itself is accepted.
+    /// rejected with `invalid_input` while the filter is built; `custom` itself is
+    /// accepted. Because `SpanKind` reads unknown names as `Custom`, the wire form of the
+    /// filter holds the kind names as strings (`Vec<String>` in its JSON Schema) and
+    /// `TryFrom` maps them with `SpanKind::as_str`, rejecting any other name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<SpanKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,7 +370,8 @@ the contract simple for any caller.
 /// What to aggregate: spans matching `filter` in `time`, grouped by `group_by`, measured
 /// by `measures`, optionally split into time buckets.
 pub struct AggregateQuery {
-    /// Required on both ends; at most 400 days long.
+    /// Required on both ends; at most 400 days long. `filter.time` must be empty
+    /// (`invalid_input` otherwise), so there is one range to reason about.
     pub time: TimeRange,
     #[serde(default)]
     pub filter: SpanFilter,
@@ -560,7 +565,10 @@ terminal).
 
 The Observe MCP server (#61) exposes read-only tools that call the same store:
 `search_traces` (a `TraceFilter`), `get_trace`, `list_errors` (spans with status `error`
-in a time range, newest first) and `aggregate`. Scores (`get_scores`) are added when the
+in a time range, newest first) and `aggregate`. The tools apply the same rules as the
+routes: `search_traces` and `get_trace` filter by ownership, and `list_errors` and
+`aggregate` need a tenant-level `Owner` when authentication is on. Scores (`get_scores`)
+are added when the
 score store of RFC 0017 lands. Transport and mounting (`/v1/mcp` on the server or
 `krusta observe mcp` over stdio) are decided in the #61 PR and written back here.
 
