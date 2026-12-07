@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use krusta_core::claim::{ClaimTtl, RunClaim};
-use krusta_core::id::LeaseName;
+use krusta_core::id::{LeaseName, RunId};
 use krusta_core::run::RunTarget;
 use krusta_core::{Error, ErrorCode, Result};
 use tracing::Instrument;
@@ -43,12 +43,15 @@ pub struct RecoveryConfig {
     /// Whether the server runs the recovery loop. Default `true`; a store without run
     /// claims turns it off by itself.
     pub enabled: bool,
-    /// How often the loop runs, starting at boot. Default 60 seconds.
+    /// How often the loop runs, starting at boot. Default 60 seconds. The leader lease
+    /// lasts two intervals, at most a day: past half a day, it lapses between rounds and
+    /// any server may lead the next one.
     pub interval: Duration,
     /// How long after a claim expires its run is restarted, at most one day. Default 30
     /// seconds.
     pub grace: Duration,
-    /// Most runs restarted per round. Default 100.
+    /// Most lapsed claims a round looks at, oldest first, whether or not this server can
+    /// restart their runs. Default 100.
     pub batch: u32,
 }
 
@@ -126,19 +129,36 @@ impl RecoveryConfig {
     }
 }
 
-/// Runs the recovery loop until the task is aborted, or for good when the store cannot
-/// recover runs.
-pub(crate) async fn run(state: ServerState, config: RecoveryConfig) {
+/// Runs the recovery loop until `stop` turns `true` (the server is shutting down), or for
+/// good when the store cannot recover runs. The server gives the leader lease up once it
+/// has stopped ([`release_lease`]).
+pub(crate) async fn run(
+    state: ServerState,
+    config: RecoveryConfig,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
     if !config.enabled {
         return;
     }
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        if !keep_going(round(&state, &config).await) {
-            return;
+    let rounds = async {
+        loop {
+            ticker.tick().await;
+            if !keep_going(round(&state, &config).await) {
+                return;
+            }
         }
+    };
+    // A sender gone without a stop never stops the loop.
+    let stopped = async move {
+        if stop.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = rounds => {}
+        () = stopped => {}
     }
 }
 
@@ -165,6 +185,10 @@ fn log_failed_round(err: &Error) {
 
 /// One round: takes or keeps the leader lease and, holding it, restarts the lapsed runs
 /// this server has the agent for. Returns how many it restarted.
+///
+/// A leader that skipped a run for want of its agent gives the lease up after the round,
+/// so that, when servers host different agents, another one can lead the next round and
+/// restart it. The round stops early when this server is at capacity.
 pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Result<usize> {
     let store = state.store();
     let runs = state.runs();
@@ -176,44 +200,100 @@ pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Resul
     {
         return Ok(0);
     }
-    let mut restarted = 0;
+    let (mut restarted, mut skipped) = (0, false);
     for lapsed in store.list_lapsed_claims(config.grace, config.batch).await? {
-        match restart(state, &lapsed).await {
-            Ok(true) => restarted += 1,
-            Ok(false) => {}
-            Err(err) => tracing::warn!(
-                run_id = %lapsed.run_id,
-                error = %err,
-                "could not restart a lapsed run"
-            ),
+        match restart_detached(state, lapsed).await {
+            Restart::Started => restarted += 1,
+            Restart::NotNeeded | Restart::Failed => {}
+            Restart::NoAgent => skipped = true,
+            Restart::Full => break,
         }
+    }
+    if skipped {
+        release_lease(state).await;
     }
     Ok(restarted)
 }
 
+/// Gives up the leader lease, if this server holds it. Best effort: a lease that is not
+/// released lapses after two intervals.
+pub(crate) async fn release_lease(state: &ServerState) {
+    let Ok(name) = LeaseName::try_from(LEASE) else {
+        return;
+    };
+    if let Err(err) = state
+        .store()
+        .release_lease(&name, state.runs().worker())
+        .await
+    {
+        tracing::debug!(error = %err, "could not release the run recovery lease");
+    }
+}
+
+/// Restarts the run of `lapsed` on a task of its own, so a round that is dropped (the
+/// server stopping, a caller's timeout) never cuts a restart short. A failure is logged.
+async fn restart_detached(state: &ServerState, lapsed: RunClaim) -> Restart {
+    let run_id = lapsed.run_id.clone();
+    let restarting = tokio::spawn(restart(state.clone(), lapsed).in_current_span());
+    let result = restarting
+        .await
+        .map_err(|err| Error::internal("restarting a lapsed run panicked").with_source(err))
+        .and_then(|result| result);
+    match result {
+        Ok(restart) => restart,
+        Err(err) if err.code() == ErrorCode::RateLimited => {
+            tracing::debug!("this server is at capacity; recovery resumes next round");
+            Restart::Full
+        }
+        Err(err) => {
+            log_failed_restart(&run_id, &err);
+            Restart::Failed
+        }
+    }
+}
+
+/// Logs a lapsed run that could not be restarted.
+fn log_failed_restart(run_id: &RunId, err: &Error) {
+    tracing::warn!(run_id = %run_id, error = %err, "could not restart a lapsed run");
+}
+
+/// What became of one lapsed run in a round.
+enum Restart {
+    /// The run was restarted here.
+    Started,
+    /// Nothing to do: another worker took it, or it is no longer active.
+    NotNeeded,
+    /// This server does not have the run's agent, or the run is not an agent's.
+    NoAgent,
+    /// This server is at capacity: the round stops, and the run waits for the next one.
+    Full,
+    /// The restart failed; it is logged and tried again next round.
+    Failed,
+}
+
 /// Restarts the run of `lapsed` when this server has its agent. The run is driven on a
 /// task of its own, which logs how it ends.
-async fn restart(state: &ServerState, lapsed: &RunClaim) -> Result<bool> {
+async fn restart(state: ServerState, lapsed: RunClaim) -> Result<Restart> {
     let Some(run) = state
         .store()
         .get_run(&lapsed.tenant_id, &lapsed.run_id)
         .await?
     else {
-        return Ok(false);
+        return Ok(Restart::NotNeeded);
     };
     let RunTarget::Agent { agent_id } = &run.target else {
-        return Ok(false);
+        return Ok(Restart::NoAgent);
     };
     let Some(agent) = state.agent(agent_id) else {
-        return Ok(false);
+        return Ok(Restart::NoAgent);
     };
+    let run_id = lapsed.run_id.clone();
     let Some(guard) = Arc::clone(state.runs())
         .restart_lapsed(agent, lapsed)
         .await?
     else {
-        return Ok(false);
+        return Ok(Restart::NotNeeded);
     };
-    let run_id = lapsed.run_id.clone();
     let span = tracing::info_span!("recovered_run", run_id = %run_id);
     drop(tokio::spawn(
         async move {
@@ -226,7 +306,7 @@ async fn restart(state: &ServerState, lapsed: &RunClaim) -> Result<bool> {
         }
         .instrument(span),
     ));
-    Ok(true)
+    Ok(Restart::Started)
 }
 
 #[cfg(test)]
@@ -244,6 +324,13 @@ mod tests {
             assert_eq!(err.code(), ErrorCode::InvalidInput, "{config:?}");
         }
         assert!(RecoveryConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn the_loop_stops_only_when_the_store_cannot_recover_runs() {
+        assert!(keep_going(Ok(0)));
+        assert!(keep_going(Err(Error::backend("the store is down"))));
+        assert!(!keep_going(Err(Error::unsupported("no claims"))));
     }
 
     #[test]

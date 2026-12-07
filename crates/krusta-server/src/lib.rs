@@ -466,17 +466,20 @@ impl Server {
             signal.await;
             stop_tx.send_replace(true);
         }));
-        // Aborted with the server, like the signal handler.
-        let _recovery_task = AbortOnDrop(tokio::spawn(recovery::run(
+        // Stops when the shutdown starts, and is aborted with the server like the signal
+        // handler. A restart it began runs on a task of its own.
+        let recovery_task = AbortOnDrop(tokio::spawn(recovery::run(
             self.state.clone(),
             self.recovery.clone(),
+            stop_rx.clone(),
         )));
+        let state = self.state.clone();
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
             let _ = graceful.wait_for(|stop| *stop).await;
         });
         let mut deadline = stop_rx;
-        tokio::select! {
+        let result = tokio::select! {
             result = serve => result.map_err(Error::backend),
             () = async move {
                 let _ = deadline.wait_for(|stop| *stop).await;
@@ -485,7 +488,11 @@ impl Server {
                 tracing::warn!("closing requests still open after the shutdown grace period");
                 Ok(())
             }
-        }
+        };
+        // Stopped first, so it cannot take the lease again: another server can lead at once.
+        drop(recovery_task);
+        recovery::release_lease(&state).await;
+        result
     }
 
     fn warn_if_open(&self, addr: SocketAddr) {

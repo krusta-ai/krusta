@@ -776,65 +776,105 @@ impl RunManager {
     }
 
     /// Restarts the run of `lapsed`, a claim that lapsed while its run was active (RFC 0012,
-    /// recovery), with `agent`: takes the claim, lengthens it for a run that keeps losing
-    /// its workers, and starts the run again from its queued-run record, from the start.
-    /// `Ok(None)` when another worker took it first, it finished, or it is not a stored run
-    /// of `agent`.
+    /// recovery), with `agent`: takes the claim with a TTL doubled per takeover, so a run
+    /// that keeps losing its workers gets more time, and starts the run again from its
+    /// queued-run record, from the start. `Ok(None)` when another worker took it first or
+    /// it is no longer active. A run whose record is gone or corrupt can never restart: it
+    /// is stored as failed. `rate_limited` at capacity, before the claim is touched, so the
+    /// run stays listed for a later round.
     pub(crate) async fn restart_lapsed(
         self: Arc<Self>,
         agent: Arc<dyn AgentRunner>,
-        lapsed: &RunClaim,
+        lapsed: RunClaim,
     ) -> Result<Option<StoredRunGuard>> {
         let (tenant, run_id) = (&lapsed.tenant_id, &lapsed.run_id);
-        let Some(queued) = self.store.get_queued_run(tenant, run_id).await? else {
-            return Ok(None);
-        };
-        let base = self.config.claim_ttl;
+        self.check_capacity()?;
+        let ttl = claims::grown_ttl(self.config.claim_ttl, lapsed.takeovers.saturating_add(1));
         let taken_at = tokio::time::Instant::now();
         let ClaimOutcome::Claimed(claim) = self
             .store
-            .claim_run(tenant, run_id, &self.worker, base)
+            .claim_run(tenant, run_id, &self.worker, ttl)
             .await?
         else {
             return Ok(None);
         };
-        let ttl = claims::grown_ttl(base, claim.takeovers);
-        tracing::warn!(
-            run_id = %run_id,
-            takeovers = claim.takeovers,
-            ttl_ms = ttl.as_millis(),
-            "restarting a run whose worker let its claim lapse"
-        );
         let held = HeldClaim::keep(Arc::clone(&self.store), &claim, ttl, taken_at);
-        if ttl != base {
-            // A failure leaves the base TTL, which the keeper renews to `ttl`.
-            drop(self.store.renew_claim(tenant, held.fence(), ttl).await);
-        }
-        let started = async {
-            let run = self
-                .store
-                .get_run(tenant, run_id)
-                .await?
-                .ok_or_else(|| Error::not_found("run", run_id))?;
-            let messages = stored_messages(&agent, &run, queued.request.messages)?;
-            self.check_capacity()?;
-            Ok((run, messages))
+        // Read under the claim: the run's last worker can no longer change it.
+        let read = async {
+            let run = self.store.get_run(tenant, run_id).await?;
+            let queued = self.store.get_queued_run(tenant, run_id).await?;
+            Ok::<_, Error>((run, queued))
         }
         .await;
-        match started {
-            Ok((run, messages)) if !run.status().is_terminal() => {
-                let request = StoredRequest {
+        let (run, queued) = match read {
+            // A claim that was released since it was listed is a fresh one (no takeover):
+            // its worker stored the run's last state, so there is nothing to restart.
+            Ok((Some(run), queued)) if claim.takeovers > 0 && is_restartable(&run) => (run, queued),
+            Ok(_) => {
+                held.release(self.store.as_ref()).await;
+                return Ok(None);
+            }
+            Err(err) => {
+                held.abandon();
+                return Err(err);
+            }
+        };
+        let messages = queued
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Backend,
+                    "the queued run of an active run is gone",
+                )
+            })
+            .and_then(|queued| {
+                let messages = stored_messages(&agent, &run, queued.request.messages)?;
+                Ok(StoredRequest {
                     messages,
                     context: queued.context,
-                };
-                self.launch_stored(agent, tenant.clone(), run, request, Some(held))
-                    .await
-            }
-            other => {
-                held.release(self.store.as_ref()).await;
-                other.map(|_| None)
-            }
+                })
+            });
+        let request = match messages {
+            Ok(request) => request,
+            Err(err) => return Err(self.fail_unrestartable(tenant, run, err, &held).await),
+        };
+        let guard = self
+            .launch_stored(agent, tenant.clone(), run, request, Some(held))
+            .await?;
+        if guard.is_some() {
+            tracing::warn!(
+                run_id = %run_id,
+                takeovers = claim.takeovers,
+                ttl_ms = ttl.as_millis(),
+                "restarted a run whose worker let its claim lapse"
+            );
         }
+        Ok(guard)
+    }
+
+    /// Stores `run`, which recovery cannot restart, as failed with `err` under `held`'s
+    /// fence, gives up the claim, and returns `err`. When the failed run cannot be stored,
+    /// the claim is left to lapse.
+    async fn fail_unrestartable(
+        &self,
+        tenant: &TenantId,
+        run: Run,
+        err: Error,
+        held: &HeldClaim,
+    ) -> Error {
+        let from = run.status();
+        let mut failed = run;
+        let stored = match failed.fail(&err) {
+            Ok(()) => self
+                .transition_stored(tenant, &failed, from, Some(held))
+                .await
+                .inspect_err(|store_err| {
+                    log_store_error(&failed.id, store_err, "could not store the failed run");
+                })
+                .is_ok(),
+            Err(_) => false,
+        };
+        held.finish(self.store.as_ref(), stored).await;
+        err
     }
 
     /// Claims a stored run before it starts, so of two workers given the same job only one
@@ -1714,6 +1754,11 @@ enum Outcome {
     Cancelled,
     Failed(ErrorBody, Option<Usage>),
     Suspended { reason: String, payload: Value },
+}
+
+/// Whether recovery restarts a run in this state: one that was queued or running.
+fn is_restartable(run: &Run) -> bool {
+    matches!(run.status(), RunStatus::Pending | RunStatus::Running)
 }
 
 /// The request of a stored run, read from its queued-run record.
