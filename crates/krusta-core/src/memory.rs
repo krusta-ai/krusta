@@ -30,6 +30,7 @@ use crate::connector::{
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use crate::journal::{StepRecord, StepState};
 use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -83,6 +84,8 @@ struct StoreState {
     claims: HashMap<Key<RunId>, StoredClaim>,
     /// Named leases that are held or were held; a released one is removed.
     leases: HashMap<LeaseName, NamedLease>,
+    /// The journal of each run, by `seq`.
+    steps: HashMap<Key<RunId>, BTreeMap<u64, StepRecord>>,
 }
 
 /// A run's latest claim.
@@ -145,6 +148,44 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
         )));
     }
     ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+/// The argument checks of `begin_step`: tenant and fence first, then a first attempt.
+fn check_begin(tenant: &TenantId, record: &StepRecord, fence: &Fence) -> Result<()> {
+    ensure_same_tenant(tenant, &record.tenant_id)?;
+    ensure_fence_for(fence, &record.run_id)?;
+    if record.state != StepState::Started || record.attempt != 1 {
+        return Err(Error::invalid_input(format!(
+            "begin_step: step {} of run `{}` must be started, attempt 1",
+            record.seq, record.run_id
+        )));
+    }
+    Ok(())
+}
+
+/// The argument checks of `finish_step`: the run first, then tenant and fence, then an
+/// outcome.
+fn check_finish(tenant: &TenantId, record: &StepRecord, run: &Run, fence: &Fence) -> Result<()> {
+    if run.id != record.run_id {
+        return Err(Error::invalid_input(format!(
+            "finish_step: run `{}` given for a step of run `{}`",
+            run.id, record.run_id
+        )));
+    }
+    ensure_same_tenant(tenant, &record.tenant_id)?;
+    ensure_same_tenant(tenant, &run.tenant_id)?;
+    ensure_fence_for(fence, &record.run_id)?;
+    if record.state == StepState::Started {
+        return Err(Error::invalid_input(format!(
+            "finish_step: step {} of run `{}` has no outcome",
+            record.seq, record.run_id
+        )));
+    }
+    Ok(())
+}
+
+fn step_not_found(run: &RunId, seq: u64) -> Error {
+    Error::not_found("step", format!("{run}/{seq}"))
 }
 
 /// The error for a fence that is no longer current.
@@ -532,6 +573,118 @@ impl RunStore for MemoryStore {
             state.leases.remove(name);
         }
         Ok(())
+    }
+
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_begin(tenant, record, fence)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        let journal = state.steps.entry(key(tenant, &record.run_id)).or_default();
+        let next = journal.last_key_value().map_or(0, |(seq, _)| seq + 1);
+        if record.seq != next {
+            return Err(Error::conflict(format!(
+                "step seq {} for run `{}`, expected {next}",
+                record.seq, record.run_id
+            )));
+        }
+        journal.insert(record.seq, record.clone());
+        Ok(())
+    }
+
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, run)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        let step = state
+            .steps
+            .get_mut(&key(tenant, run))
+            .and_then(|journal| journal.get_mut(&seq))
+            .ok_or_else(|| step_not_found(run, seq))?;
+        if step.state != StepState::Started || step.attempt != expected_attempt {
+            return Err(Error::conflict(format!(
+                "step {seq} of run `{run}` is no longer started at attempt {expected_attempt}"
+            )));
+        }
+        step.attempt = expected_attempt.checked_add(1).ok_or_else(|| {
+            Error::conflict(format!("step {seq} of run `{run}` has no attempts left"))
+        })?;
+        step.started_at = Timestamp::now();
+        Ok(())
+    }
+
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_finish(tenant, record, run, fence)?;
+        let mut state = lock(&self.state)?;
+        state.ensure_current(tenant, fence)?;
+        let step = state
+            .steps
+            .get_mut(&key(tenant, &record.run_id))
+            .and_then(|journal| journal.get_mut(&record.seq))
+            .ok_or_else(|| step_not_found(&record.run_id, record.seq))?;
+        if step.state != StepState::Started || step.attempt != record.attempt {
+            return Err(Error::conflict(format!(
+                "step {} of run `{}` is no longer started at attempt {}",
+                record.seq, record.run_id, record.attempt
+            )));
+        }
+        step.state = record.state.clone();
+        step.finished_at = record.finished_at;
+        step.usage = record.usage;
+        state.runs.insert(key(tenant, &run.id), run.clone());
+        Ok(())
+    }
+
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        Ok(lock(&self.state)?
+            .steps
+            .get(&key(tenant, run))
+            .and_then(|journal| journal.get(&seq))
+            .cloned())
+    }
+
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        let state = lock(&self.state)?;
+        let steps: Vec<StepRecord> = state
+            .steps
+            .get(&key(tenant, run))
+            .map(|journal| {
+                journal
+                    .values()
+                    .filter(|step| after.is_none_or(|after| step.seq > after))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        paginate(&steps, page)
     }
 }
 

@@ -1,0 +1,415 @@
+//! The run journal (RFC 0012): `begin_step`, `retry_step`, `finish_step`, `get_step` and
+//! `list_steps`.
+//!
+//! The journal is optional and needs run claims: each check passes without checking more
+//! when the store answers `unsupported` for a claim or for the first journal write.
+
+use krusta_core::ErrorCode;
+use krusta_core::claim::{ClaimOutcome, ClaimTtl, RunClaim};
+use krusta_core::connector::Store;
+use krusta_core::id::{AgentId, RunId, WorkerId};
+use krusta_core::journal::{Payload, StepKind, StepRecord, StepState};
+use krusta_core::page::PageRequest;
+use krusta_core::run::{Run, RunStatus, Usage};
+use krusta_core::time::Timestamp;
+
+use super::{acme, local, unsupported};
+
+/// Runs every journal check against stores from `make` (fresh or shared).
+pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
+    steps_begin_in_order_without_gaps(make()).await;
+    begin_step_takes_only_first_attempts(make()).await;
+    retry_step_has_one_winner_per_attempt(make()).await;
+    finish_step_refuses_what_it_cannot_finish(make()).await;
+    finish_step_writes_the_outcome_and_the_run(make()).await;
+    stale_fences_write_no_steps(make()).await;
+    mismatched_arguments_write_no_steps(make()).await;
+    journals_stay_in_their_tenant(make()).await;
+}
+
+/// A stored, running, claimed run, or `None` when the store has no claims.
+async fn claimed_run(store: &impl Store) -> Option<(Run, RunClaim)> {
+    let mut run = Run::for_agent(AgentId::try_from("support").expect("AgentId::try_from"));
+    run.transition(RunStatus::Running)
+        .expect("Run::transition to running");
+    store.put_run(&run).await.expect("put_run");
+    let outcome = store
+        .claim_run(
+            &run.tenant_id,
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await;
+    if unsupported(&outcome) {
+        return None;
+    }
+    match outcome.expect("claim_run") {
+        ClaimOutcome::Claimed(claim) => Some((run, claim)),
+        other => panic!("the first claim of a run was not taken: {other:?}"),
+    }
+}
+
+fn step(run: &RunId, seq: u64) -> StepRecord {
+    StepRecord::started(
+        local(),
+        run.clone(),
+        seq,
+        StepKind::ModelCall { model: "m".into() },
+        Timestamp::now(),
+    )
+}
+
+fn completed(mut record: StepRecord, attempt: u32) -> StepRecord {
+    record.attempt = attempt;
+    record.state = StepState::Completed {
+        output: Payload::Inline {
+            value: serde_json::json!({ "answer": record.seq }),
+        },
+    };
+    record.finished_at = Some(Timestamp::now());
+    record.usage = Some(Usage {
+        input_tokens: 3,
+        output_tokens: 5,
+    });
+    record
+}
+
+/// A claimed run whose first `begin_step` succeeded, or `None` when the store keeps no
+/// claims or no journal.
+async fn journaled_run(store: &impl Store) -> Option<(Run, RunClaim)> {
+    let (run, claim) = claimed_run(store).await?;
+    let first = store
+        .begin_step(&local(), &step(&run.id, 0), &claim.fence())
+        .await;
+    if unsupported(&first) {
+        return None;
+    }
+    first.expect("begin_step (seq 0)");
+    Some((run, claim))
+}
+
+fn assert_code<T: std::fmt::Debug>(result: krusta_core::Result<T>, code: ErrorCode, what: &str) {
+    match result {
+        Err(err) => assert_eq!(err.code(), code, "{what}: {err}"),
+        Ok(value) => panic!("{what}: expected {code:?}, got Ok({value:?})"),
+    }
+}
+
+async fn seqs(store: &impl Store, run: &RunId, after: Option<u64>) -> Vec<u64> {
+    store
+        .list_steps(&local(), run, after, &PageRequest::default())
+        .await
+        .expect("list_steps")
+        .items
+        .iter()
+        .map(|step| step.seq)
+        .collect()
+}
+
+/// `begin_step` takes only the run's next `seq`: 0 first, then the highest plus one, so
+/// a repeated or skipped number is `conflict`. `list_steps` returns them in order.
+pub async fn steps_begin_in_order_without_gaps(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    assert_code(
+        store.begin_step(&local(), &step(&run.id, 0), &fence).await,
+        ErrorCode::Conflict,
+        "begin_step (seq 0 again)",
+    );
+    assert_code(
+        store.begin_step(&local(), &step(&run.id, 2), &fence).await,
+        ErrorCode::Conflict,
+        "begin_step (gap)",
+    );
+    store
+        .begin_step(&local(), &step(&run.id, 1), &fence)
+        .await
+        .expect("begin_step (seq 1)");
+    assert_eq!(seqs(&store, &run.id, None).await, vec![0, 1]);
+    assert_eq!(seqs(&store, &run.id, Some(0)).await, vec![1]);
+    let stored = store
+        .get_step(&local(), &run.id, 1)
+        .await
+        .expect("get_step")
+        .expect("step 1 is stored");
+    let expected = step(&run.id, 1);
+    assert_eq!(
+        (&stored.tenant_id, &stored.run_id, stored.seq, &stored.kind),
+        (&expected.tenant_id, &expected.run_id, 1, &expected.kind)
+    );
+    assert_eq!((stored.attempt, stored.state), (1, StepState::Started));
+    assert_eq!(
+        store
+            .get_step(&local(), &run.id, 7)
+            .await
+            .expect("get_step (missing)"),
+        None
+    );
+}
+
+/// `begin_step` takes a `started` record at attempt 1; anything else is `invalid_input`
+/// and writes nothing.
+pub async fn begin_step_takes_only_first_attempts(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let mut second = step(&run.id, 1);
+    second.attempt = 2;
+    assert_code(
+        store.begin_step(&local(), &second, &claim.fence()).await,
+        ErrorCode::InvalidInput,
+        "begin_step (attempt 2)",
+    );
+    assert_code(
+        store
+            .begin_step(&local(), &completed(step(&run.id, 1), 1), &claim.fence())
+            .await,
+        ErrorCode::InvalidInput,
+        "begin_step (with an outcome)",
+    );
+    assert_eq!(seqs(&store, &run.id, None).await, vec![0]);
+}
+
+/// `retry_step` raises the attempt of a `started` record by one, once per attempt: a
+/// second retry of the same attempt is `conflict`, a missing record `not_found`, and a
+/// finished record cannot be retried.
+pub async fn retry_step_has_one_winner_per_attempt(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    store
+        .retry_step(&local(), &run.id, 0, 1, &fence)
+        .await
+        .expect("retry_step (attempt 1)");
+    assert_code(
+        store.retry_step(&local(), &run.id, 0, 1, &fence).await,
+        ErrorCode::Conflict,
+        "retry_step (attempt 1 again)",
+    );
+    let stored = store
+        .get_step(&local(), &run.id, 0)
+        .await
+        .expect("get_step")
+        .expect("step 0 is stored");
+    assert_eq!(stored.attempt, 2);
+    assert_eq!(stored.state, StepState::Started);
+    assert_code(
+        store.retry_step(&local(), &run.id, 9, 1, &fence).await,
+        ErrorCode::NotFound,
+        "retry_step (missing)",
+    );
+    store
+        .finish_step(&local(), &completed(stored, 2), &run, &fence)
+        .await
+        .expect("finish_step");
+    assert_code(
+        store.retry_step(&local(), &run.id, 0, 2, &fence).await,
+        ErrorCode::Conflict,
+        "retry_step (finished)",
+    );
+}
+
+/// A started step at attempt 2 and the run as `finish_step` writes it, or `None` when the
+/// store keeps no claims or no journal.
+async fn retried_step(store: &impl Store) -> Option<(Run, RunClaim, StepRecord, Run)> {
+    let (run, claim) = journaled_run(store).await?;
+    store
+        .retry_step(&local(), &run.id, 0, 1, &claim.fence())
+        .await
+        .expect("retry_step");
+    let started = store
+        .get_step(&local(), &run.id, 0)
+        .await
+        .expect("get_step")
+        .expect("step 0 is stored");
+    let mut next_run = run.clone();
+    next_run.usage = Usage {
+        input_tokens: 3,
+        output_tokens: 5,
+    };
+    next_run.usage_through_seq = Some(0);
+    Some((run, claim, started, next_run))
+}
+
+/// `finish_step` refuses an older attempt (`conflict`), a record without an outcome
+/// (`invalid_input`) and a missing record (`not_found`), and changes neither the step
+/// nor the run.
+pub async fn finish_step_refuses_what_it_cannot_finish(store: impl Store) {
+    let Some((run, claim, started, next_run)) = retried_step(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    assert_code(
+        store
+            .finish_step(&local(), &completed(started.clone(), 1), &next_run, &fence)
+            .await,
+        ErrorCode::Conflict,
+        "finish_step (older attempt)",
+    );
+    assert_code(
+        store
+            .finish_step(&local(), &step(&run.id, 0), &next_run, &fence)
+            .await,
+        ErrorCode::InvalidInput,
+        "finish_step (no outcome)",
+    );
+    assert_code(
+        store
+            .finish_step(&local(), &completed(step(&run.id, 5), 1), &next_run, &fence)
+            .await,
+        ErrorCode::NotFound,
+        "finish_step (missing)",
+    );
+    assert_eq!(
+        store
+            .get_step(&local(), &run.id, 0)
+            .await
+            .expect("get_step"),
+        Some(started)
+    );
+    assert_eq!(
+        store.get_run(&local(), &run.id).await.expect("get_run"),
+        Some(run),
+        "a refused finish_step changed the run"
+    );
+}
+
+/// `finish_step` writes the outcome of the current attempt, keeps the stored `kind`,
+/// `attempt` and `started_at`, and writes the run; a finished step is not finished again.
+pub async fn finish_step_writes_the_outcome_and_the_run(store: impl Store) {
+    let Some((run, claim, started, next_run)) = retried_step(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    let mut outcome = completed(started.clone(), 2);
+    outcome.kind = StepKind::ModelCall {
+        model: "other".into(),
+    };
+    store
+        .finish_step(&local(), &outcome, &next_run, &fence)
+        .await
+        .expect("finish_step");
+    let stored = store
+        .get_step(&local(), &run.id, 0)
+        .await
+        .expect("get_step")
+        .expect("step 0 is stored");
+    let mut expected = started;
+    expected.state = outcome.state.clone();
+    expected.finished_at = outcome.finished_at;
+    expected.usage = outcome.usage;
+    assert_eq!(stored, expected, "finish_step wrote more than the outcome");
+    assert_eq!(
+        store.get_run(&local(), &run.id).await.expect("get_run"),
+        Some(next_run.clone())
+    );
+    assert_code(
+        store
+            .finish_step(&local(), &outcome, &next_run, &fence)
+            .await,
+        ErrorCode::Conflict,
+        "finish_step (finished)",
+    );
+}
+
+/// After the claim is released, the old fence writes nothing: every journal write is
+/// `conflict`.
+pub async fn stale_fences_write_no_steps(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    store
+        .release_claim(&local(), &fence)
+        .await
+        .expect("release_claim");
+    assert_code(
+        store.begin_step(&local(), &step(&run.id, 1), &fence).await,
+        ErrorCode::Conflict,
+        "begin_step (stale fence)",
+    );
+    assert_code(
+        store.retry_step(&local(), &run.id, 0, 1, &fence).await,
+        ErrorCode::Conflict,
+        "retry_step (stale fence)",
+    );
+    assert_code(
+        store
+            .finish_step(&local(), &completed(step(&run.id, 0), 1), &run, &fence)
+            .await,
+        ErrorCode::Conflict,
+        "finish_step (stale fence)",
+    );
+    let stored = store
+        .get_step(&local(), &run.id, 0)
+        .await
+        .expect("get_step")
+        .expect("step 0 is stored");
+    assert_eq!((stored.attempt, stored.state), (1, StepState::Started));
+    assert_eq!(seqs(&store, &run.id, None).await, vec![0]);
+}
+
+/// Caller bugs write nothing: a `run` of `finish_step` that is not the record's run is
+/// `invalid_input`; a fence of another run or a record of another tenant is `internal`.
+pub async fn mismatched_arguments_write_no_steps(store: impl Store) {
+    let Some((run, claim)) = journaled_run(&store).await else {
+        return;
+    };
+    let Some((other, other_claim)) = claimed_run(&store).await else {
+        return;
+    };
+    let fence = claim.fence();
+    assert_code(
+        store
+            .finish_step(&local(), &completed(step(&run.id, 0), 1), &other, &fence)
+            .await,
+        ErrorCode::InvalidInput,
+        "finish_step (run of another step)",
+    );
+    assert_code(
+        store
+            .begin_step(&local(), &step(&run.id, 1), &other_claim.fence())
+            .await,
+        ErrorCode::Internal,
+        "begin_step (fence of another run)",
+    );
+    assert_code(
+        store
+            .retry_step(&local(), &run.id, 0, 1, &other_claim.fence())
+            .await,
+        ErrorCode::Internal,
+        "retry_step (fence of another run)",
+    );
+    let mut foreign = step(&run.id, 1);
+    foreign.tenant_id = acme();
+    assert_code(
+        store.begin_step(&local(), &foreign, &fence).await,
+        ErrorCode::Internal,
+        "begin_step (record of another tenant)",
+    );
+    assert_eq!(seqs(&store, &run.id, None).await, vec![0]);
+    assert_eq!(seqs(&store, &other.id, None).await, Vec::<u64>::new());
+}
+
+/// A journal written in one tenant is not read through another.
+pub async fn journals_stay_in_their_tenant(store: impl Store) {
+    let Some((run, _)) = journaled_run(&store).await else {
+        return;
+    };
+    assert_eq!(
+        store
+            .get_step(&acme(), &run.id, 0)
+            .await
+            .expect("get_step (acme)"),
+        None
+    );
+    let theirs = store
+        .list_steps(&acme(), &run.id, None, &PageRequest::default())
+        .await
+        .expect("list_steps (acme)");
+    assert_eq!(theirs.items, Vec::<StepRecord>::new());
+}
