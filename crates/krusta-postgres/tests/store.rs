@@ -1515,6 +1515,133 @@ async fn dataset_store_conforms() {
     db.drop().await;
 }
 
+#[tokio::test]
+async fn score_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::score_store::run_all(|| store.clone()).await;
+    assert_eq!(schema_version(&db, "score").await, Some(1));
+    db.drop().await;
+}
+
+/// Score records that do not decode are corrupt stored data: `backend`, not
+/// `invalid_input`.
+#[tokio::test]
+async fn corrupt_stored_scores_are_backend_errors() {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::{ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
+    use krusta_core::id::ScorerName;
+    use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let relevance = Score::new(
+        ScorerName::try_from("relevance").unwrap(),
+        ScoreValue::try_from(0.5).unwrap(),
+        ScoreDirection::HigherIsBetter,
+        ScorerKind::Code,
+    );
+    let target = ScoreTarget::Run {
+        run_id: RunId::try_from("run_a").unwrap(),
+    };
+    let record = ScoreRecord::new(
+        tenant.clone(),
+        target,
+        ScoreSource::Online,
+        relevance,
+        None,
+        Timestamp(10),
+    )
+    .unwrap();
+    store
+        .put_scores(&tenant, std::slice::from_ref(&record))
+        .await
+        .unwrap();
+    let client = db.pool.get().await.unwrap();
+    client
+        .execute("UPDATE krusta_scores SET record = '{}'::json", &[])
+        .await
+        .unwrap();
+    let err = store.get_score(&tenant, &record.id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
+    let err = store
+        .list_scores(&tenant, &ScoreFilter::default(), &PageRequest::first(10))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    db.drop().await;
+}
+
+/// `prune_scores` deletes the oldest scores first, ties broken by tenant, then id.
+#[tokio::test]
+async fn prune_breaks_score_ties_by_tenant_then_id() {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::{ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget};
+    use krusta_core::id::ScorerName;
+    use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let record = |tenant: &TenantId, run: &str| {
+        let relevance = Score::new(
+            ScorerName::try_from("relevance").unwrap(),
+            ScoreValue::try_from(0.5).unwrap(),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Code,
+        );
+        let target = ScoreTarget::Run {
+            run_id: RunId::try_from(run).unwrap(),
+        };
+        ScoreRecord::new(
+            tenant.clone(),
+            target,
+            ScoreSource::Online,
+            relevance,
+            None,
+            Timestamp(10),
+        )
+        .unwrap()
+    };
+    let a = TenantId::try_from("a").unwrap();
+    let b = TenantId::try_from("b").unwrap();
+    let (b1, a1, a2) = (
+        record(&b, "run_1"),
+        record(&a, "run_1"),
+        record(&a, "run_2"),
+    );
+    // The prune takes the smaller id of tenant `a` first and keeps the other.
+    let kept = a1.id.clone().max(a2.id.clone());
+    store
+        .put_scores(&b, std::slice::from_ref(&b1))
+        .await
+        .unwrap();
+    store.put_scores(&a, &[a2, a1]).await.unwrap();
+    let left = async |tenant: &TenantId| {
+        store
+            .list_scores(tenant, &ScoreFilter::default(), &PageRequest::first(10))
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(store.prune_scores(Timestamp(11), 1).await.unwrap(), 1);
+    assert_eq!(left(&a).await, [kept]);
+    assert_eq!(store.prune_scores(Timestamp(11), 1).await.unwrap(), 1);
+    assert_eq!(left(&a).await, []);
+    assert_eq!(left(&b).await, [b1.id]);
+    db.drop().await;
+}
+
 /// A delete that waits for a write holding the dataset row removes what that write
 /// committed too, so no row is left behind.
 #[tokio::test]
