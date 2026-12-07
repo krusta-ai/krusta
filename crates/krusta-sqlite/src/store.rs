@@ -1970,8 +1970,9 @@ mod tests {
         }
     }
 
-    /// A stored step that no longer decodes, or holds a number out of range, is corrupt
-    /// stored data: `backend` with the cause attached, from `get_step` and `list_steps`.
+    /// A stored step that no longer decodes is corrupt stored data: `backend` with the
+    /// cause attached, from `get_step` and `list_steps`. A write that only needs to know
+    /// the step is no longer `started` still answers `conflict`.
     #[tokio::test]
     async fn corrupt_stored_steps_are_backend_errors() {
         use krusta_core::claim::{ClaimOutcome, ClaimTtl};
@@ -2022,6 +2023,24 @@ mod tests {
                 assert_eq!(err.code(), ErrorCode::Backend, "{corruption}: {err}");
                 assert!(std::error::Error::source(&err).is_some(), "{corruption}");
             }
+        }
+        store
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE krusta_steps SET state = '{\"type\":\"completed\"}', usage = NULL",
+                    [],
+                )
+                .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+        let fence = claim.fence();
+        let retried = store.retry_step(&tenant, &run.id, 0, 1, &fence).await;
+        let mut outcome = step;
+        outcome.state = krusta_core::journal::StepState::Cancelled;
+        let finished = store.finish_step(&tenant, &outcome, &run, &fence).await;
+        for result in [retried, finished] {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Conflict);
         }
     }
 

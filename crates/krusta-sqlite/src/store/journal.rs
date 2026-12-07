@@ -177,8 +177,8 @@ pub(super) fn finish(
 
 /// The `seq` column of record `seq` when it is `started` at `attempt`: `not_found` when
 /// the record is missing (always above `i64::MAX`), `conflict` when it is not `started` or
-/// at another attempt. Only the state's `type` is read, so an outcome that no longer
-/// decodes is still a `conflict`.
+/// at another attempt. Only the state's `type` is read, so an outcome that is JSON but no
+/// longer decodes is still a `conflict`; text that is not JSON is `backend`.
 fn ensure_started_at(
     tx: &Transaction<'_>,
     tenant: &TenantId,
