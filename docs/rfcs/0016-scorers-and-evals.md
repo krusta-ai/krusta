@@ -605,7 +605,7 @@ built-in scorer documents its direction, what makes it `not_scorable` and its `d
 keys, and has unit tests per check and per text scorer (#444). Names are stable (they
 group stored scores). Constructors return the scorer, except those that validate an
 argument and return `Result` (`invalid_input`): `matches` (the pattern compiles),
-`tool_order` and `tool_call_accuracy` (at least one name), `classifier` (at least two distinct labels). Every
+`tool_order` and `tool_call_accuracy` (at least one name), `classifier` (at least two distinct labels, none empty or containing `|`). Every
 constructor has
 `.named(ScorerName)` for a second instance of the same scorer in one eval; an eval with
 two scorers of the same name is `invalid_input` (see "Evals").
@@ -963,6 +963,8 @@ that runs in CI (#68); (8) docs on the site.
 - Text comparisons are O(n·m) and have no length cap: long texts run off the runtime
   (`spawn_blocking`) but can still take seconds. A cap, or a cheaper measure for long
   texts, may come with real use.
+- `completeness`, `prompt_alignment` and `classifier` read the asks from the first turn's
+  input but grade the last answer; multi-turn runs may want every turn's asks.
 - `multi_turn` asks for a verdict on every turn, including turns where the assistant only
   called tools and wrote no text.
 - Whether `EvalReport` becomes a `v1` wire type when experiments (RFC 0017) store runs.

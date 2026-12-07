@@ -418,8 +418,9 @@ struct Classification {
 /// the given direction. `label` is set and `details.probabilities` keeps the
 /// probabilities.
 ///
-/// The judge must give a probability for every label, and the chosen label must have the
-/// highest one (ties allowed); otherwise the answer is retried, then fails with `model`.
+/// The judge must give a probability for every label (summing to 1 within 0.02), and the
+/// chosen label must have the highest one (ties allowed); otherwise the answer is retried,
+/// then fails with `model`.
 ///
 /// Fails with `invalid_input` with fewer than two labels, a label given twice, or an
 /// empty label or one that contains `|` (the separator the prompt lists labels with).
