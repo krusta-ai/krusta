@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0005_run_claims.sql"),
     include_str!("sql/0006_traces.sql"),
     include_str!("sql/0007_checkpoint_journal.sql"),
+    include_str!("sql/0008_datasets.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -384,7 +385,7 @@ fn schema_is_current(current: i64) -> Result<bool> {
 }
 
 /// Reads column `idx` of `row`.
-fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
+pub(crate) fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
     row.get(idx).map_err(Error::backend)
 }
 
@@ -392,7 +393,7 @@ fn get<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize) -> Result<T> {
 ///
 /// A value that cannot be serialized is a bug, not bad input, so the error is
 /// [`ErrorCode::Internal`].
-fn to_json(value: &impl serde::Serialize) -> Result<String> {
+pub(crate) fn to_json(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|err| {
         Error::internal(format!("cannot serialize value for SQLite: {err}")).with_source(err)
     })
@@ -400,7 +401,7 @@ fn to_json(value: &impl serde::Serialize) -> Result<String> {
 
 /// Decodes the JSON text of column `what`. Text that does not decode is corrupt stored
 /// data, so the error is [`ErrorCode::Backend`].
-fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T> {
+pub(crate) fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|err| {
         Error::new(
             ErrorCode::Backend,
@@ -440,7 +441,7 @@ fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
 }
 
 /// Collects the rows of a query, converting each with `convert`.
-fn collect_rows<T>(
+pub(crate) fn collect_rows<T>(
     rows: &mut rusqlite::Rows<'_>,
     convert: impl Fn(&Row<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
