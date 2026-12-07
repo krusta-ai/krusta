@@ -140,7 +140,7 @@ commands, a few flags), file watching polls modification times every 300 ms, and
 processes use `std::process`. Hashing uses the existing `sha2` workspace dependency.
 
 ```text
-krusta new <name> [--template basic|mcp|daytona] [--krusta-path <dir>]
+krusta new <name> [--template basic|mcp|daytona] [--krusta-git | --krusta-path <dir>]
 krusta dev [--addr <host:port>] [--open] [--release]
 krusta build [--out <dir>] [--target <triple>]
 ```
@@ -176,9 +176,13 @@ embedded in the binary with `include_str!`:
 Every template builds each agent from `krusta.json` with `providers::from_env(&model)` and
 the instructions file, so model and instructions change without recompiling. Outside
 `krusta dev` the generated app refuses to start unless `KRUSTA_API_KEY` is set, so a
-deployed app never serves an open API by accident. `--krusta-path` makes the generated
-`Cargo.toml` depend on a local checkout (used by tests and by contributors); the default is
-the Git repository until the crate is published.
+deployed app never serves an open API by accident. By default the generated `Cargo.toml`
+depends on the `krusta` release the CLI belongs to, pinned exactly
+(`version = "=<CLI version>"`, as the pre-release policy in
+`docs/contributing/library-policy.md` requires), so a new project matches the CLI's
+templates. `--krusta-git` depends on the `main` branch of the Git repository instead, and
+`--krusta-path` on a local checkout (used by tests and by contributors); the two flags are
+exclusive.
 
 ### Dev-loop budget
 

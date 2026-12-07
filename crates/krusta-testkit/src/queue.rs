@@ -201,7 +201,8 @@ where
     queue.ack(&lease).await.expect("ack");
 }
 
-/// After another worker took over the job, the old lease cannot ack it.
+/// After another worker took over the job, the old lease cannot ack or nack it; after an
+/// ack, the lease cannot ack or nack again.
 pub async fn stale_lease_is_conflict<W, Fut>(queue: impl Queue, wait: &W)
 where
     W: Fn(Duration) -> Fut,
@@ -225,9 +226,19 @@ where
         .await
         .expect_err("ack with a stale lease succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "ack with a stale lease");
+    let err = queue
+        .nack(&old, Duration::ZERO)
+        .await
+        .expect_err("nack with a stale lease succeeded");
+    assert_eq!(err.code(), ErrorCode::Conflict, "nack with a stale lease");
     queue.ack(&new).await.expect("ack");
     let err = queue.ack(&new).await.expect_err("second ack succeeded");
     assert_eq!(err.code(), ErrorCode::Conflict, "ack twice");
+    let err = queue
+        .nack(&new, Duration::ZERO)
+        .await
+        .expect_err("nack after ack succeeded");
+    assert_eq!(err.code(), ErrorCode::Conflict, "nack after ack");
 }
 
 /// A lease whose `job.queue` names another queue than the one its job was reserved from
@@ -266,4 +277,47 @@ pub async fn lease_of_another_queue_is_conflict(queue: impl Queue) {
         "the job is still reserved"
     );
     queue.ack(&lease).await.expect("ack");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krusta_core::Result;
+    use krusta_core::async_trait;
+    use krusta_core::connector::Lease;
+    use krusta_core::id::JobId;
+    use krusta_core::memory::MemoryQueue;
+
+    /// Like [`MemoryQueue`], but `nack` succeeds for any lease, held or not.
+    struct NackAlwaysSucceeds(MemoryQueue);
+
+    #[async_trait]
+    impl Queue for NackAlwaysSucceeds {
+        async fn enqueue(&self, queue: &str, job: NewJob) -> Result<JobId> {
+            self.0.enqueue(queue, job).await
+        }
+
+        async fn reserve(&self, queue: &str, visibility: Duration) -> Result<Option<Lease>> {
+            self.0.reserve(queue, visibility).await
+        }
+
+        async fn ack(&self, lease: &Lease) -> Result<()> {
+            self.0.ack(lease).await
+        }
+
+        async fn nack(&self, _lease: &Lease, _delay: Duration) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_memory_queue_keeps_stale_leases_out() {
+        stale_lease_is_conflict(MemoryQueue::new(), &tokio::time::sleep).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "nack with a stale lease succeeded")]
+    async fn nack_with_a_stale_lease_fails_the_check() {
+        stale_lease_is_conflict(NackAlwaysSucceeds(MemoryQueue::new()), &tokio::time::sleep).await;
+    }
 }

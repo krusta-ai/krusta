@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use krusta_core::connector::{Store, Thread, ThreadStore};
 use krusta_core::id::{ResourceId, TenantId, ThreadId, ToolCallId, ToolName};
 use krusta_core::memory::MemoryStore;
-use krusta_core::message::{ContentPart, Message, Role};
+use krusta_core::message::{ContentPart, MediaSource, Message, Role};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::{ErrorCode, Result, async_trait};
 use krusta_memory::Memory;
@@ -331,6 +331,36 @@ async fn unknown_parts_are_rejected_without_changes() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     assert!(store.get_thread(&local(), &thread).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn images_with_an_unknown_source_are_rejected_without_changes() {
+    let store = Arc::new(MemoryStore::new());
+    let memory = Memory::new(store.clone());
+    let (thread, user) = ids("thr_1", "user_1");
+    memory
+        .save(
+            &local(),
+            &thread,
+            &user,
+            &[Message::user("first"), Message::assistant("reply")],
+        )
+        .await
+        .unwrap();
+    let bad = Message::new(
+        Role::User,
+        vec![ContentPart::Image {
+            media_type: "image/png".into(),
+            source: MediaSource::Unknown,
+        }],
+    );
+    let err = memory
+        .save(&local(), &thread, &user, &[Message::user("ok"), bad])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let history = memory.recall(&local(), &thread, &user).await.unwrap();
+    assert_eq!(texts(&history), ["first", "reply"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

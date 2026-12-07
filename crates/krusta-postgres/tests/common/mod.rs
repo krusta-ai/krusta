@@ -99,7 +99,7 @@ impl TestDb {
 }
 
 /// A pool without TLS (the test server is local) of at most `size` connections.
-fn pool(config: Config, size: usize) -> PgPool {
+pub(crate) fn pool(config: Config, size: usize) -> PgPool {
     Pool::builder(Manager::new(config, NoTls))
         .max_size(size)
         .build()

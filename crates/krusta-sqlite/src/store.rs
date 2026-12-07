@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
-    resource_owner_key,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -181,7 +181,8 @@ impl SqliteStore {
     }
 
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
-    /// back otherwise.
+    /// back otherwise. Waiting longer than [`BUSY_TIMEOUT`] for another connection's write
+    /// lock fails with [`ErrorCode::Timeout`].
     async fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -190,12 +191,27 @@ impl SqliteStore {
         self.call(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(Error::backend)?;
+                .map_err(busy_error)?;
             let value = f(&tx)?;
-            tx.commit().map_err(Error::backend)?;
+            tx.commit().map_err(busy_error)?;
             Ok(value)
         })
         .await
+    }
+}
+
+/// Maps an error from `SQLite`: a database still locked by another connection after
+/// [`BUSY_TIMEOUT`] (`SQLITE_BUSY`) is [`ErrorCode::Timeout`], anything else
+/// [`ErrorCode::Backend`].
+fn busy_error(err: rusqlite::Error) -> Error {
+    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+        Error::new(
+            ErrorCode::Timeout,
+            "timed out waiting for another SQLite connection to release the database",
+        )
+        .with_source(err)
+    } else {
+        Error::backend(err)
     }
 }
 
@@ -380,23 +396,6 @@ fn from_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T
     })
 }
 
-/// Re-validates an id read back from column `what`. An id that the newtype rejects is
-/// corrupt stored data, so the error is [`ErrorCode::Backend`], not
-/// [`ErrorCode::InvalidInput`].
-fn stored_id<T: TryFrom<String, Error = Error>>(
-    row: &Row<'_>,
-    idx: usize,
-    what: &str,
-) -> Result<T> {
-    T::try_from(get::<String>(row, idx)?).map_err(|err| {
-        Error::new(
-            ErrorCode::Backend,
-            format!("corrupt {what} in SQLite: {}", err.message()),
-        )
-        .with_source(err)
-    })
-}
-
 /// First page of `list_messages`: `?1` tenant, `?2` thread id, `?3` limit.
 const FIRST_MESSAGES: &str = "SELECT position, body FROM krusta_messages \
      WHERE tenant_id = ?1 AND thread_id = ?2 ORDER BY position LIMIT ?3";
@@ -416,9 +415,9 @@ fn thread_from_row(row: &Row<'_>) -> Result<Thread> {
         .transpose()?
         .and_then(|StoredOwner(owner)| owner);
     Ok(Thread {
-        id: stored_id::<ThreadId>(row, 0, "thread id")?,
-        tenant_id: stored_id::<TenantId>(row, 6, "tenant id")?,
-        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
+        id: decode_stored::<ThreadId>(get(row, 0)?, "thread id", "SQLite")?,
+        tenant_id: decode_stored::<TenantId>(get(row, 6)?, "tenant id", "SQLite")?,
+        resource_id: decode_stored::<ResourceId>(get(row, 1)?, "resource id", "SQLite")?,
         title: get(row, 2)?,
         metadata,
         owner,
@@ -506,9 +505,8 @@ impl ThreadStore for SqliteStore {
             .transpose()?;
         let tenant = tenant.clone();
         let resource = resource.clone();
-        let limit = page.effective_limit();
         let fetch = page.limit_plus_one();
-        let mut items = self
+        let threads = self
             .call(move |conn| {
                 // Newest first, the id breaks ties (same order as `MemoryStore`). The first
                 // page and the following ones use separate statements, so the keyset bound
@@ -542,14 +540,8 @@ impl ThreadStore for SqliteStore {
                 collect_rows(&mut rows, thread_from_row)
             })
             .await?;
-        let next_cursor = if items.len() > limit {
-            items.truncate(limit);
-            items
-                .last()
-                .map(|thread| ThreadCursor::after(thread).to_string())
-        } else {
-            None
-        };
+        let (items, next_cursor) =
+            page.split_overfetch(threads, |thread| ThreadCursor::after(thread).to_string());
         Ok(Page { items, next_cursor })
     }
 
@@ -631,7 +623,6 @@ impl ThreadStore for SqliteStore {
             .transpose()?;
         let tenant = tenant.clone();
         let thread = thread.clone();
-        let limit = page.effective_limit();
         let fetch = page.limit_plus_one();
         let rows = self
             .call(move |conn| {
@@ -656,15 +647,10 @@ impl ThreadStore for SqliteStore {
                 })
             })
             .await?;
-        let next_cursor = if rows.len() > limit {
-            rows.get(limit - 1)
-                .map(|(position, _)| MessageCursor(*position).to_string())
-        } else {
-            None
-        };
+        let (rows, next_cursor) =
+            page.split_overfetch(rows, |(position, _)| MessageCursor(*position).to_string());
         let items = rows
             .iter()
-            .take(limit)
             .map(|(_, body)| from_json(body, "message"))
             .collect::<Result<_>>()?;
         Ok(Page { items, next_cursor })

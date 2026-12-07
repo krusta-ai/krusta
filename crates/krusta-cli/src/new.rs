@@ -8,8 +8,11 @@ use krusta_core::{Error, Result};
 
 use crate::args::{KrustaSource, NewArgs, Template};
 
-/// Git repository used when no `--krusta-path` is given.
+/// Git repository used with `--krusta-git`.
 const KRUSTA_GIT: &str = "https://github.com/krusta-ai/krusta";
+
+/// The `krusta` release this CLI belongs to, the default dependency of a new project.
+const KRUSTA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Files every template shares: (path in the project, contents).
 const COMMON: [(&str, &str); 4] = [
@@ -63,11 +66,21 @@ fn variant(template: Template) -> Variant {
 /// cannot depend on a crate with its own name).
 const RESERVED_NAMES: [&str; 2] = ["krusta", "tokio"];
 
+/// Names Cargo refuses as binary target names, because they clash with folders of its
+/// build directory. The app name is also the name of its binary.
+const CARGO_FORBIDDEN_BIN_NAMES: [&str; 4] = ["build", "deps", "examples", "incremental"];
+
 /// Runs `krusta new` in `cwd` and returns the project directory.
 pub(crate) fn run(args: &NewArgs, cwd: &Path) -> Result<PathBuf> {
     if RESERVED_NAMES.contains(&args.name.as_str()) {
         return Err(Error::invalid_input(format!(
             "{:?} is the name of a dependency of the project; choose another name",
+            args.name.as_str()
+        )));
+    }
+    if CARGO_FORBIDDEN_BIN_NAMES.contains(&args.name.as_str()) {
+        return Err(Error::invalid_input(format!(
+            "{:?} cannot be the name of the app's binary: Cargo forbids it; choose another name",
             args.name.as_str()
         )));
     }
@@ -166,6 +179,9 @@ fn template_bug(message: impl std::fmt::Display) -> Error {
 /// The `krusta` dependency, as TOML key-value pairs inside an inline table.
 fn krusta_source(source: &KrustaSource) -> Result<String> {
     match source {
+        // Exact (`=`): a pre-release requirement also accepts later, possibly breaking,
+        // pre-releases (docs/contributing/library-policy.md).
+        KrustaSource::Release => Ok(format!("version = \"={KRUSTA_VERSION}\"")),
         KrustaSource::Git => Ok(format!("git = \"{KRUSTA_GIT}\"")),
         KrustaSource::Path(path) => {
             let path = path.canonicalize().map_err(|err| {
@@ -226,8 +242,45 @@ mod tests {
         NewArgs {
             name: AppName::try_from("demo").unwrap(),
             template,
-            krusta: KrustaSource::Git,
+            krusta: KrustaSource::Release,
         }
+    }
+
+    fn cargo_toml(args: &NewArgs) -> String {
+        render_files(args)
+            .unwrap()
+            .into_iter()
+            .find(|(path, _)| path.as_str() == "Cargo.toml")
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn depends_on_the_release_of_this_cli_by_default() {
+        let cargo = cargo_toml(&args(Template::Basic));
+        let expected = format!(
+            "krusta = {{ version = \"={}\", features = [",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(cargo.contains(&expected), "{cargo}");
+        assert!(!cargo.contains("git ="), "{cargo}");
+    }
+
+    #[test]
+    fn depends_on_git_or_a_path_when_asked() {
+        let mut args = args(Template::Basic);
+        args.krusta = KrustaSource::Git;
+        let cargo = cargo_toml(&args);
+        assert!(
+            cargo.contains(&format!("krusta = {{ git = \"{KRUSTA_GIT}\", ")),
+            "{cargo}"
+        );
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        args.krusta = KrustaSource::Path(root);
+        let cargo = cargo_toml(&args);
+        assert!(cargo.contains("krusta = { path = \""), "{cargo}");
+        assert!(!cargo.contains("version = \"="), "{cargo}");
     }
 
     #[test]
@@ -248,7 +301,7 @@ mod tests {
                 .unwrap()
                 .1;
             assert!(cargo.contains("name = \"demo\""));
-            assert!(cargo.contains(&format!("git = \"{KRUSTA_GIT}\"")));
+            assert!(cargo.contains(&format!("version = \"={KRUSTA_VERSION}\"")));
             let paths: Vec<_> = files.iter().map(|(p, _)| p.as_str()).collect();
             for expected in [
                 "src/main.rs",
@@ -271,10 +324,20 @@ mod tests {
 
     #[test]
     fn reserved_names_are_refused() {
-        let mut args = args(Template::Basic);
-        args.name = AppName::try_from("krusta").unwrap();
-        let err = run(&args, &std::env::temp_dir()).unwrap_err();
-        assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput);
+        let cwd = std::env::temp_dir().join(format!(
+            "krusta-new-reserved-{}",
+            krusta_core::id::RunId::generate()
+        ));
+        fs::create_dir(&cwd).unwrap();
+        let names = RESERVED_NAMES.iter().chain(&CARGO_FORBIDDEN_BIN_NAMES);
+        for name in names {
+            let mut args = args(Template::Basic);
+            args.name = AppName::try_from(*name).unwrap();
+            let err = run(&args, &cwd).unwrap_err();
+            assert_eq!(err.code(), krusta_core::ErrorCode::InvalidInput, "{name}");
+            assert!(!cwd.join(name).exists(), "{name}: a directory was created");
+        }
+        fs::remove_dir_all(&cwd).unwrap();
     }
 
     /// The templates copy `secure` on purpose (each is a complete program to read), so the

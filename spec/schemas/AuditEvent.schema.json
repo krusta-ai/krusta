@@ -24,7 +24,7 @@
       "description": "Identifier of a agent.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "AuditAction": {
@@ -327,49 +327,49 @@
       "description": "Identifier of a project.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "ResourceId": {
       "description": "Identifier of a resource.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "RunId": {
       "description": "Identifier of a run.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "ServiceAccountId": {
       "description": "Identifier of a service account.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "SourceId": {
       "description": "Identifier of a source.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "TenantId": {
       "description": "Identifier of a tenant.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "ThreadId": {
       "description": "Identifier of a thread.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "Timestamp": {
@@ -381,7 +381,7 @@
       "description": "Identifier of a tool call.",
       "maxLength": 128,
       "minLength": 1,
-      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
       "type": "string"
     },
     "UserId": {

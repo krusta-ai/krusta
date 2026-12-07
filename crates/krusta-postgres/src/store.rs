@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
-    resource_owner_key,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use crate::{PgPool, execute, get, query, query_opt, stored_id, to_i64};
+use crate::{PgPool, execute, get, query, query_opt, to_i64};
 
 /// A [`Store`](krusta_core::connector::Store) on Postgres.
 ///
@@ -73,9 +73,9 @@ fn thread_from_row(row: &Row) -> Result<Thread> {
     let Json(metadata): Json<Map<String, Value>> = get(row, 3)?;
     let owner: Option<Json<StoredOwner>> = get(row, 5)?;
     Ok(Thread {
-        id: stored_id::<ThreadId>(row, 0, "thread id")?,
-        tenant_id: stored_id::<TenantId>(row, 6, "tenant id")?,
-        resource_id: stored_id::<ResourceId>(row, 1, "resource id")?,
+        id: decode_stored::<ThreadId>(get(row, 0)?, "thread id", "Postgres")?,
+        tenant_id: decode_stored::<TenantId>(get(row, 6)?, "tenant id", "Postgres")?,
+        resource_id: decode_stored::<ResourceId>(get(row, 1)?, "resource id", "Postgres")?,
         title: get(row, 2)?,
         metadata,
         owner: owner.and_then(|Json(StoredOwner(owner))| owner),
@@ -176,18 +176,12 @@ impl ThreadStore for PostgresStore {
                 .await?
             }
         };
-        let mut items = rows
+        let threads = rows
             .iter()
             .map(thread_from_row)
             .collect::<Result<Vec<_>>>()?;
-        let next_cursor = if items.len() > page.effective_limit() {
-            items.truncate(page.effective_limit());
-            items
-                .last()
-                .map(|thread| ThreadCursor::after(thread).to_string())
-        } else {
-            None
-        };
+        let (items, next_cursor) =
+            page.split_overfetch(threads, |thread| ThreadCursor::after(thread).to_string());
         Ok(Page { items, next_cursor })
     }
 
@@ -221,8 +215,8 @@ impl ThreadStore for PostgresStore {
                 .with_source(err)
         })?;
 
-        let mut client = self.pool.get().await.map_err(Error::backend)?;
-        let tx = client.transaction().await.map_err(Error::backend)?;
+        let mut client = self.pool.get().await.map_err(crate::pool_error)?;
+        let tx = client.transaction().await.map_err(crate::db_error)?;
         // Reserves `count` positions and locks the thread row until commit, so appends to
         // one thread are serialized and positions follow commit order.
         let reserve = tx
@@ -232,11 +226,11 @@ impl ThreadStore for PostgresStore {
                  RETURNING next_message - $3::BIGINT",
             )
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::db_error)?;
         let first = tx
             .query_opt(&reserve, &[&tenant.as_str(), &thread.as_str(), &count])
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::db_error)?;
         let Some(first) = first else {
             return Err(Error::not_found("thread", thread));
         };
@@ -249,15 +243,15 @@ impl ThreadStore for PostgresStore {
                      FROM UNNEST($4::JSONB[]) WITH ORDINALITY AS t(body, ord)",
                 )
                 .await
-                .map_err(Error::backend)?;
+                .map_err(crate::db_error)?;
             tx.execute(
                 &insert,
                 &[&tenant.as_str(), &thread.as_str(), &first, &bodies],
             )
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::db_error)?;
         }
-        tx.commit().await.map_err(Error::backend)
+        tx.commit().await.map_err(crate::db_error)
     }
 
     async fn list_messages(
@@ -305,20 +299,9 @@ impl ThreadStore for PostgresStore {
         .iter()
         .map(|row| Ok((get::<i64>(row, 0)?, get::<Json<Message>>(row, 1)?)))
         .collect::<Result<Vec<_>>>()?;
-        let has_more = rows.len() > page.effective_limit();
-        let rows = rows.into_iter().take(page.effective_limit());
-        let mut last = None;
-        let items = rows
-            .map(|(position, Json(message))| {
-                last = Some(position);
-                message
-            })
-            .collect();
-        let next_cursor = if has_more {
-            last.map(|position| MessageCursor(position).to_string())
-        } else {
-            None
-        };
+        let (rows, next_cursor) =
+            page.split_overfetch(rows, |(position, _)| MessageCursor(*position).to_string());
+        let items = rows.into_iter().map(|(_, Json(message))| message).collect();
         Ok(Page { items, next_cursor })
     }
 

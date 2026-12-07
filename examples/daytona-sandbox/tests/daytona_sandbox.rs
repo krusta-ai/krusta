@@ -5,8 +5,9 @@
 
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,9 +18,13 @@ use krusta::sandbox::{Lifecycle, Workspace};
 use krusta::serde_json::{Value, json};
 use krusta::tool::{ToolApprovalRequest, ToolApprovalResponse};
 use krusta_example_common::{Scripted, tool_results};
-use krusta_example_daytona_sandbox::{Approver, coder, run_task, workspace};
+use krusta_example_daytona_sandbox::{
+    AnswerLines, Approver, coder, decide_from_answer, run_task, workspace,
+};
 
-/// Creates [`Local`] sandboxes and counts how many were created and are alive.
+/// Creates [`Local`] sandboxes and counts how many were created and are alive. It follows
+/// the `Sandbox` contract (checked by `local_stand_in_follows_the_sandbox_contract`), so
+/// the tools behave here as they do on a real provider.
 #[derive(Default)]
 struct LocalProvider {
     created: AtomicUsize,
@@ -28,19 +33,23 @@ struct LocalProvider {
 
 #[async_trait]
 impl SandboxProvider for LocalProvider {
-    async fn create(&self, _spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
+    async fn create(&self, spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
         self.created.fetch_add(1, Ordering::SeqCst);
         self.alive.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Local {
             id: SandboxId::try_from("local")?,
+            spec: spec.clone(),
             alive: Arc::clone(&self.alive),
+            destroyed: AtomicBool::new(false),
         }))
     }
 }
 
 struct Local {
     id: SandboxId,
+    spec: SandboxSpec,
     alive: Arc<AtomicUsize>,
+    destroyed: AtomicBool,
 }
 
 #[async_trait]
@@ -55,11 +64,26 @@ impl Sandbox for Local {
             .split_first()
             .ok_or_else(|| Error::invalid_input("empty command"))?;
         let mut command = tokio::process::Command::new(program);
-        command.args(args).kill_on_drop(true);
+        command.args(args).envs(&self.spec.env).kill_on_drop(true);
         if let Some(cwd) = &request.cwd {
             command.current_dir(cwd);
         }
-        let out = command.output().await.map_err(Error::backend)?;
+        let run = command.output();
+        let out = match request.timeout {
+            None => run.await,
+            Some(timeout) => match tokio::time::timeout(timeout, run).await {
+                Ok(out) => out,
+                // Dropping `run` kills the command (`kill_on_drop`).
+                Err(_) => {
+                    return Ok(ExecOutput {
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+            },
+        }
+        .map_err(Error::backend)?;
         Ok(ExecOutput {
             exit_code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -82,14 +106,21 @@ impl Sandbox for Local {
 
     async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         let path = path.to_owned();
+        let shown = path.clone();
         tokio::task::spawn_blocking(move || std::fs::read(path))
             .await
             .map_err(Error::backend)?
-            .map_err(Error::backend)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => Error::not_found("file", shown).with_source(err),
+                _ => Error::backend(err),
+            })
     }
 
     async fn destroy(&self) -> Result<()> {
-        self.alive.fetch_sub(1, Ordering::SeqCst);
+        // Idempotent: only the first call counts.
+        if !self.destroyed.swap(true, Ordering::SeqCst) {
+            self.alive.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -405,4 +436,77 @@ async fn a_model_that_keeps_asking_stops_at_max_steps() {
 fn the_example_workspace_creates_one_sandbox_per_run() {
     let workspace = workspace(Arc::new(LocalProvider::default())).unwrap();
     assert_eq!(workspace.lifecycle(), Lifecycle::PerRun);
+}
+
+#[tokio::test]
+async fn an_unanswered_prompt_declines_the_calls_after_the_time_limit() {
+    let limit = Duration::from_millis(50);
+    let silent = tokio::time::timeout(
+        Duration::from_secs(5),
+        decide_from_answer(std::future::pending(), limit),
+    )
+    .await
+    .expect("the approver waited past its time limit")
+    .unwrap();
+    assert!(!silent.approved);
+    assert!(silent.reason.unwrap().contains("no answer"));
+
+    let yes = decide_from_answer(async { Ok(" Y\n".to_owned()) }, limit).await;
+    assert!(yes.unwrap().approved);
+    let no = decide_from_answer(async { Ok("n\n".to_owned()) }, limit).await;
+    assert!(!no.unwrap().approved);
+    let failed = decide_from_answer(async { Err(Error::cancelled("stdin closed")) }, limit).await;
+    assert_eq!(failed.unwrap_err().code(), ErrorCode::Cancelled);
+}
+
+#[tokio::test]
+async fn a_line_typed_before_the_prompt_answers_it() {
+    let answers = AnswerLines::spawn(std::io::Cursor::new("y\n"));
+    // Let the reader take the line before the prompt.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let yes = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(yes.approved);
+    // End of input: no one is left to approve.
+    let eof = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(!eof.approved);
+}
+
+#[tokio::test]
+async fn a_late_answer_does_not_answer_the_next_prompt() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let answers = AnswerLines::spawn(std::io::BufReader::new(reader));
+    let silent = answers.decide(Duration::from_millis(50)).await.unwrap();
+    assert!(!silent.approved);
+
+    // The answer to the prompt that timed out arrives before the next prompt.
+    writeln!(writer, "y").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = answers.decide(Duration::from_millis(200)).await.unwrap();
+    assert!(!next.approved, "the late `y` answered the next prompt");
+    assert!(next.reason.unwrap().contains("no answer"));
+
+    // An answer typed while a prompt waits still counts.
+    let typing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        writeln!(writer, "y").unwrap();
+        writer
+    });
+    let yes = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(yes.approved);
+    drop(typing.join().unwrap());
+}
+
+#[tokio::test]
+async fn prompts_after_a_read_error_are_declined() {
+    let answers = AnswerLines::spawn(std::io::Cursor::new(vec![0xff, b'\n', b'y', b'\n']));
+    let err = answers.decide(Duration::from_secs(5)).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+    let next = answers.decide(Duration::from_secs(5)).await.unwrap();
+    assert!(!next.approved);
+    assert!(next.reason.unwrap().contains("cannot be read"));
+}
+
+#[tokio::test]
+async fn local_stand_in_follows_the_sandbox_contract() {
+    krusta_testkit::sandbox::run_all(&LocalProvider::default()).await;
 }

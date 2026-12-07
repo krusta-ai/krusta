@@ -12,6 +12,7 @@
 //! | [`providers`] | constructors for Anthropic, OpenAI, Gemini, Ollama |
 //! | [`foundry`] | Microsoft Foundry (API key or Entra ID) |
 //! | [`cloudflare`] | Cloudflare AI Gateway and Workers AI |
+//! | [`transport`] | the HTTP client every provider sends through, and its limits |
 
 pub mod cloudflare;
 mod convert;
@@ -19,6 +20,7 @@ pub mod embedding;
 pub mod foundry;
 pub mod model;
 pub mod providers;
+pub mod transport;
 
 pub use embedding::RigEmbedding;
 pub use model::RigModel;

@@ -19,7 +19,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `Store` | `ThreadStore + RunStore` | blanket impl; never implemented by hand |
 | `Cache` | short-lived bytes with TTL | `CacheExt` adds typed JSON helpers; `TenantCache` prefixes every key with the tenant (`tenant/key`, RFC 0011) |
 | `VectorStore` | embeddings | every method takes the tenant first, and an index name is unique per tenant (RFC 0011); `Filter` subset: right matches or `unsupported`, never different matches; `Eq`, `In`, `And` supported everywhere (a backend may reject forms it cannot express), `Or`/`Not` may be `unsupported`; higher score = more similar for every metric |
-| `BlobStore` | files | every method takes the tenant first, and a key is unique per tenant (`BlobMeta::key` is returned without it); keys are `/` paths; `list` by prefix in key order |
+| `BlobStore` | files | every method takes the tenant first, and a key is unique per tenant (`BlobMeta::key` is returned without it); keys are `BlobKey`s (validated `/` paths, RFC 0012); `list` by prefix in key order |
 | `Queue` | background jobs | at-least-once; leases with visibility timeout, matched on job id, token and queue; handlers must be idempotent; `TenantQueue` prefixes every queue name with the tenant and returns jobs with the name as given |
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |

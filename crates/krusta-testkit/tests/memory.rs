@@ -13,6 +13,32 @@ async fn memory_store_conforms() {
     krusta_testkit::store::run_all(MemoryStore::new).await;
 }
 
+/// Run claims, also through `Arc<dyn Store>`, so a forwarding gap would show up as a
+/// claim that answers `unsupported`.
+#[tokio::test]
+async fn memory_store_claims_conform() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::{TenantId, WorkerId};
+    use krusta_core::run::Run;
+
+    krusta_testkit::store::claims::run_all(MemoryStore::new, tokio::time::sleep).await;
+    let shared: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    krusta_testkit::store::claims::run_all(|| shared.clone(), tokio::time::sleep).await;
+
+    let run = Run::for_agent("support".try_into().unwrap());
+    shared.put_run(&run).await.unwrap();
+    let outcome = shared
+        .claim_run(
+            &TenantId::local(),
+            &run.id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)), "{outcome:?}");
+}
+
 #[tokio::test]
 async fn memory_cache_conforms() {
     let ttl = Duration::from_millis(50);
