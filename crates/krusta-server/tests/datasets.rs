@@ -366,6 +366,12 @@ async fn only_tenant_owners_may_use_datasets() {
             format!("/v1/datasets/{id}/items/dsi_1/history"),
             None,
         ),
+        (Method::GET, format!("/v1/datasets/{id}/snapshot"), None),
+        (
+            Method::POST,
+            format!("/v1/datasets/{id}/snapshot"),
+            Some(json!({})),
+        ),
     ];
     for token in ["acme:member", "acme:project-owner"] {
         for (method, uri, body) in &requests {
@@ -583,4 +589,184 @@ async fn a_write_must_be_declared_as_json() {
         .unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Sends a raw body with `content_type` as the acme owner; returns the status and body.
+async fn send_raw(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>, Option<String>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, "Bearer acme:owner")
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let kind = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec(), kind)
+}
+
+/// `lines` as a JSON Lines file.
+fn to_file(lines: &[Value]) -> String {
+    use std::fmt::Write as _;
+    lines.iter().fold(String::new(), |mut file, line| {
+        writeln!(file, "{line}").unwrap();
+        file
+    })
+}
+
+/// Exports `uri` as the acme owner and returns the snapshot's lines as JSON.
+async fn export(router: &Router, uri: &str) -> Vec<Value> {
+    let (status, body, kind) =
+        send_raw(router, Method::GET, uri, "application/json", Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(kind.as_deref(), Some("application/x-ndjson"));
+    String::from_utf8(body)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn snapshots_export_any_version_and_import_into_an_empty_dataset() {
+    let router = server();
+    let id = create(&router, "large").await;
+    let items = format!("/v1/datasets/{id}/items");
+    // 1500 items over two writes, so the export reads several pages.
+    for range in [0..1000, 1000..1500] {
+        let upsert: Vec<Value> = range
+            .map(|n| json!({"input": format!("question {n}")}))
+            .collect();
+        let (status, body) = call(
+            &router,
+            OWNER,
+            Method::POST,
+            &items,
+            Some(json!({"upsert": upsert})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let latest = export(&router, &format!("/v1/datasets/{id}/snapshot")).await;
+    assert_eq!(latest[0]["format"], "krusta.dataset");
+    assert_eq!(latest[0]["version"], 2);
+    assert_eq!(latest[0]["item_count"], 1500);
+    assert_eq!(latest.len(), 1501);
+    let first = export(&router, &format!("/v1/datasets/{id}/snapshot?version=1")).await;
+    assert_eq!(first[0]["item_count"], 1000);
+    assert_eq!(first.len(), 1001);
+
+    // Import into an empty dataset: version 1, the same ids and contents.
+    let copy = create(&router, "copy").await;
+    let file = to_file(&latest).into_bytes();
+    let uri = format!("/v1/datasets/{copy}/snapshot");
+    let (status, body, _) = send_raw(
+        &router,
+        Method::POST,
+        &uri,
+        "application/x-ndjson",
+        file.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"version": 1})
+    );
+    let copied = export(&router, &uri).await;
+    assert_eq!(copied[0]["dataset"]["id"], copy.as_str());
+    assert_eq!(copied[0]["item_count"], 1500);
+    for (original, copied) in latest[1..].iter().zip(&copied[1..]) {
+        assert_eq!(original["id"], copied["id"]);
+        assert_eq!(original["input"], copied["input"]);
+        assert_eq!(copied["version"], 1);
+    }
+
+    // A dataset that already has a version is a conflict.
+    let (status, body, _) = send_raw(&router, Method::POST, &uri, "application/jsonl", file).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn invalid_snapshots_are_invalid_input() {
+    let router = server();
+    let id = create(&router, "faq").await;
+    let uri = format!("/v1/datasets/{id}/snapshot");
+    // No version to export yet, and a version above the latest.
+    let (status, body) = call(&router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let items = format!("/v1/datasets/{id}/items");
+    let (status, _) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        &items,
+        Some(json!({"upsert": [{"input": "hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("{uri}?version=2"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let empty = create(&router, "empty").await;
+    let target = format!("/v1/datasets/{empty}/snapshot");
+    let header = r#"{"format":"krusta.dataset","format_version":1}"#;
+    for (content_type, body) in [
+        ("text/plain", to_file(&export(&router, &uri).await)),
+        ("application/x-ndjson", String::new()),
+        ("application/x-ndjson", format!("{header}\n")),
+        ("application/x-ndjson", "not json\n".to_owned()),
+    ] {
+        let (status, answer, _) = send_raw(
+            &router,
+            Method::POST,
+            &target,
+            content_type,
+            body.into_bytes(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{content_type}: {}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+    // Nothing was imported.
+    let (_, dataset) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("/v1/datasets/{empty}"),
+        None,
+    )
+    .await;
+    assert!(dataset.get("latest_version").is_none());
+    let missing = "/v1/datasets/ds_missing/snapshot";
+    let (status, _) = call(&router, OWNER, Method::GET, missing, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

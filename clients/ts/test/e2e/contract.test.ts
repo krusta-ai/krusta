@@ -177,6 +177,16 @@ async function check(op: Operation, response: Response): Promise<string[]> {
       if (message.event !== data.type) out.push(`SSE event ${message.event} != type ${String(data.type)}`);
     }
     if (events === 0) out.push("empty event stream");
+  } else if (mediaType === "application/x-ndjson") {
+    // A dataset snapshot: a header line, then one item per line.
+    const lines = (await response.text()).split("\n").filter((line) => line !== "");
+    if (lines.length === 0) out.push("empty snapshot");
+    const header = validator({ $ref: "../schemas/SnapshotHeader.schema.json" });
+    const item = validator({ $ref: "../schemas/DatasetItem.schema.json" });
+    lines.forEach((line, index) => {
+      const check = index === 0 ? header : item;
+      if (!check(JSON.parse(line))) out.push(`line ${index + 1} ${line.slice(0, 200)}: ${schemaErrors(check)}`);
+    });
   } else {
     const body = (await response.json()) as Json;
     if (!validate(body)) out.push(`body ${JSON.stringify(body).slice(0, 500)}: ${schemaErrors(validate)}`);
@@ -358,6 +368,22 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const versions = await ok(raw.GET("/v1/datasets/{dataset_id}/versions", { params: { path } }));
     expect(versions.items.map((v) => v.version)).toEqual([2, 1]);
 
+    const snapshot = await ok(
+      raw.GET("/v1/datasets/{dataset_id}/snapshot", { params: { path, query: { version: 1 } }, parseAs: "text" }),
+    );
+    expect(snapshot.split("\n").filter((line) => line !== "")).toHaveLength(2);
+    const copy = await ok(raw.POST("/v1/datasets", { body: { name: `contract-copy-${unique}` } }));
+    const imported = await ok(
+      raw.POST("/v1/datasets/{dataset_id}/snapshot", {
+        params: { path: { dataset_id: copy.id } },
+        body: snapshot,
+        bodySerializer: (body) => body,
+        headers: { "Content-Type": "application/x-ndjson" },
+      }),
+    );
+    expect(imported.version).toBe(1);
+    await ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path: { dataset_id: copy.id } } }));
+
     await ok(raw.DELETE("/v1/datasets/{dataset_id}", { params: { path } }));
     await rejects(ok(raw.GET("/v1/datasets/{dataset_id}", { params: { path } })), 404, "not_found");
   });
@@ -402,6 +428,16 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.POST("/v1/datasets/{dataset_id}/items", { params: { path }, body: { delete: ["x"] } })),
       () => ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}", { params: { path: itemPath } })),
       () => ok(raw.GET("/v1/datasets/{dataset_id}/items/{item_id}/history", { params: { path: itemPath } })),
+      () => ok(raw.GET("/v1/datasets/{dataset_id}/snapshot", { params: { path }, parseAs: "text" })),
+      () =>
+        ok(
+          raw.POST("/v1/datasets/{dataset_id}/snapshot", {
+            params: { path },
+            body: "",
+            bodySerializer: (body) => body,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
+        ),
     );
     for (const call of calls) await rejects(call(), 401, "unauthorized");
   });

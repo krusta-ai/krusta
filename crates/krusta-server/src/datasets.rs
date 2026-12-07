@@ -1,5 +1,5 @@
 //! Dataset routes (RFC 0017, "HTTP routes"): datasets, their items, versions and item
-//! history, in the caller's tenant. Datasets are a tenant-wide tool, so with
+//! history, snapshots, in the caller's tenant. Datasets are a tenant-wide tool, so with
 //! authentication on every route needs a tenant-level owner
 //! ([`require_tenant_owner`](crate::access::require_tenant_owner)).
 
@@ -30,6 +30,10 @@ use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
 use crate::state::ServerState;
 
+mod snapshot;
+
+use snapshot::{MAX_SNAPSHOT_BYTES, export_snapshot, import_snapshot};
+
 /// Largest body of a batch write (`POST /v1/datasets/{id}/items`): 64 MiB (RFC 0017).
 /// Other dataset routes keep Axum's default limit (2 MiB).
 const MAX_WRITE_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -54,6 +58,11 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route(
             "/datasets/{dataset_id}/items/{item_id}/history",
             get(item_history),
+        )
+        .route(
+            "/datasets/{dataset_id}/snapshot",
+            get(export_snapshot)
+                .merge(post(import_snapshot).layer(DefaultBodyLimit::max(MAX_SNAPSHOT_BYTES))),
         )
         // Runs before any extractor, so a caller without the role is refused before its
         // body or query is read, and learns nothing, not even whether the server keeps

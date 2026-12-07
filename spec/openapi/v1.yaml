@@ -522,6 +522,53 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/PolicyDenied" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/datasets/{dataset_id}/snapshot:
+    parameters:
+      - { $ref: "#/components/parameters/DatasetId" }
+    get:
+      operationId: exportDatasetSnapshot
+      summary: Export a dataset version as a snapshot
+      description: >
+        The dataset at `version` (default the latest) as JSON Lines: a SnapshotHeader
+        line, then one DatasetItem per line in item id order. A dataset with no version
+        yet, or a version above the latest, is 400 invalid_input. The body is streamed:
+        an error after the first byte ends it early, so it holds fewer items than the
+        header announces and a reader refuses it.
+      parameters:
+        - { $ref: "#/components/parameters/DatasetVersion" }
+      responses:
+        "200":
+          description: The snapshot.
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: importDatasetSnapshot
+      summary: Import a snapshot into an empty dataset
+      description: >
+        Writes the items of a snapshot (as exported) into a dataset with no version yet,
+        as version 1, keeping their ids; the tenant, dataset and versions in the file are
+        ignored. A dataset that already has a version is 409 conflict; a malformed
+        snapshot is 400 invalid_input, and nothing is written. The body is at most
+        268 863 137 bytes and must be sent as `application/x-ndjson` or
+        `application/jsonl`.
+      requestBody:
+        required: true
+        content:
+          application/x-ndjson:
+            schema: { type: string }
+      responses:
+        "200":
+          description: The version the import created (1).
+          content:
+            application/json:
+              schema: { $ref: "../schemas/ItemWriteResult.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }

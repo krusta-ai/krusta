@@ -399,6 +399,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/datasets/{dataset_id}/snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Export a dataset version as a snapshot
+         * @description The dataset at `version` (default the latest) as JSON Lines: a SnapshotHeader line, then one DatasetItem per line in item id order. A dataset with no version yet, or a version above the latest, is 400 invalid_input. The body is streamed: an error after the first byte ends it early, so it holds fewer items than the header announces and a reader refuses it.
+         */
+        get: operations["exportDatasetSnapshot"];
+        put?: never;
+        /**
+         * Import a snapshot into an empty dataset
+         * @description Writes the items of a snapshot (as exported) into a dataset with no version yet, as version 1, keeping their ids; the tenant, dataset and versions in the file are ignored. A dataset that already has a version is 409 conflict; a malformed snapshot is 400 invalid_input, and nothing is written. The body is at most 268 863 137 bytes and must be sent as `application/x-ndjson` or `application/jsonl`.
+         */
+        post: operations["importDatasetSnapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2430,6 +2456,63 @@ export interface operations {
                         items: components["schemas"]["ItemRevision.schema"][];
                         next_cursor?: string;
                     };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    exportDatasetSnapshot: {
+        parameters: {
+            query?: {
+                /** @description A version of the dataset; default the latest. */
+                version?: components["parameters"]["DatasetVersion"];
+            };
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The snapshot. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    importDatasetSnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dataset_id: components["parameters"]["DatasetId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-ndjson": string;
+            };
+        };
+        responses: {
+            /** @description The version the import created (1). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ItemWriteResult.schema"];
                 };
             };
             401: components["responses"]["Unauthorized"];
