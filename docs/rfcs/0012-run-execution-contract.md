@@ -120,6 +120,123 @@ fails with `conflict`, and the error names the `seq`: the stored journal conflic
 the current code, which is neither the caller's input nor a bug in Krusta (rule 31). The
 engine never runs a different call under a recorded `seq`.
 
+### Run lease (`krusta_core::claim`, #453)
+
+A durable run that loses its process (a crash, a deploy, a blocked worker) must be picked
+up by another worker exactly once, and the old worker must not overwrite the new owner's
+state. The run lease is called a **claim**; it is the same for agent runs (#80),
+background tasks (#81) and workflows.
+
+```rust
+/// Identifies one executor process (a server replica, a queue worker). Generated once per
+/// process; prefix `wrk_`.
+pub struct WorkerId(String);
+
+/// Fencing token of a run's claim: the run and the claim's generation (from 1). Every
+/// write made under a claim carries it, and the store refuses it once another worker took
+/// the run or the claim was released.
+pub struct Fence { run_id: RunId, generation: u64 }
+
+/// How long a claim lasts unless renewed: whole milliseconds, 1 ms to 24 h, default 15 s.
+pub struct ClaimTtl(Duration);
+
+/// A worker's claim on a run, as the store returns it. A store-only record.
+#[non_exhaustive]
+pub struct RunClaim {
+    pub tenant_id: TenantId,
+    pub run_id: RunId,
+    pub owner: WorkerId,
+    /// 1 for the first claim of the run; every new claim adds one, a renewal does not.
+    pub generation: u64,
+    /// By the store's clock.
+    pub expires_at: Timestamp,
+    /// Claims in a row that took the run from a worker whose claim expired without a
+    /// release. A renewal keeps it; a release resets it to 0.
+    pub takeovers: u32,
+}
+
+#[non_exhaustive]
+pub enum ClaimOutcome {
+    /// The caller now holds the run.
+    Claimed(RunClaim),
+    /// Another claim is live (the caller's own included): this one, unchanged.
+    Held(RunClaim),
+    /// The run is terminal and is never claimed again.
+    Finished,
+}
+
+#[async_trait]
+pub trait RunStore: Send + Sync {
+    /* RFC 0011 methods, the journal */
+
+    async fn claim_run(&self, tenant: &TenantId, id: &RunId, owner: &WorkerId,
+        ttl: ClaimTtl) -> Result<ClaimOutcome>;
+    async fn renew_claim(&self, tenant: &TenantId, fence: &Fence, ttl: ClaimTtl)
+        -> Result<RunClaim>;
+    async fn release_claim(&self, tenant: &TenantId, fence: &Fence) -> Result<()>;
+    async fn put_fenced_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint,
+        fence: &Fence) -> Result<()>;
+    async fn transition_fenced_run(&self, tenant: &TenantId, id: &RunId, from: RunStatus,
+        to: &Run, fence: &Fence) -> Result<bool>;
+}
+```
+
+The contract is written in full in the `RunStore` rustdoc; in short:
+
+- The five methods are provided and answer `unsupported`, like `transition_run`, and a
+  backend implements all of them or none. A run that needs a claim on a store without
+  them fails before it starts.
+- A fence is **current** while the run's claim has its generation and was not released.
+  Expiry alone does not make it stale: a worker whose claim expired but was not taken
+  keeps writing and may renew. Only a new claim, which bumps the generation, or a release
+  makes it stale. So the store compares integers and never two clocks. Expiry is measured
+  by the store's clock (the database's where it has one).
+- `claim_run` fails with `not_found` for a run missing in the tenant and answers
+  `Finished` for a terminal run, so a recovery worker that listed a run before it finished
+  cannot restart it. A live claim, even the caller's own, answers `Held` with that claim,
+  so a caller knows who holds the run and when to try again. Otherwise it writes the next
+  generation; `takeovers` is the previous claim's plus one when that claim expired
+  without a release, and 0 otherwise.
+- `renew_claim` fails with `not_found` for a missing run and `conflict` for a stale fence.
+  `release_claim` does nothing for a stale fence or a missing run.
+- `put_fenced_checkpoint` and `transition_fenced_run` check the fence in the same atomic
+  step as the write and fail with `conflict` on a stale one. A fence of another run than
+  the one written is a bug in the engine: `internal`. `put_run` and `transition_run` keep
+  working unfenced for runs nobody executes (create, cancel of a pending run); a worker
+  that holds a claim writes the run only through the fenced methods.
+- Claims live beside the run in the same tenant (RFC 0011). The generation survives a
+  release, so it only grows for the life of the run. Retention (#387) deletes a run's
+  claim with the run.
+- The journal methods take the same `Fence`; a backend with transactions checks it in the
+  transaction of the write. Under Postgres `READ COMMITTED` the write locks the claim row
+  (`SELECT ... FOR SHARE`, or an `UPDATE` of it) so a claim committed meanwhile is seen;
+  `claim_run` locks the run row before it reads the status, which also covers a
+  first claim with no claim row yet; SQLite writes in `BEGIN IMMEDIATE`; Redis checks and writes in one script, with the
+  claim, run and checkpoint keys of a run in one hash slot.
+
+The engine side, in `krusta-agent` and the workflow crate:
+
+- **Renewal.** The worker renews every third of the TTL (default 15 s, set per workflow
+  and per run) on a task of its own, so a busy step does not starve it. When a renewal
+  fails with `conflict`, or the worker cannot renew before the claim expires by its own
+  monotonic clock less a margin, the run's effects in flight are cancelled and the
+  worker stops writing. That clock counts from when the worker sent the claim or renew
+  request, not from the answer, so it always stops before the store's expiry; this is
+  what "an effect runs only while the worker holds the run's lease" means above.
+- **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, with a grace period
+  after expiry, one worker lists the runs whose claim lapsed while the run was active and
+  restarts them with `claim_run`; a workflow opts out with `auto_restart_active_runs:
+  false`. A restart that takes a lapsed claim (`takeovers > 0`) renews it with the TTL
+  doubled per takeover, at most 8 times the base, and logs a warning: a run that keeps
+  losing its workers gets more time instead of looping.
+- **Leader.** Workers that share a store elect the recovery worker with a lease row
+  named instead of keyed by run; only the leader lists runs. Its type (not `RunClaim`,
+  which is keyed by tenant and run), the listing of lapsed claims across tenants and the
+  leader lease are added with the recovery loop, in their own PR.
+- Because a step can run twice (a worker loses its claim after the effect but before its
+  record), tools with an effect use the record's `EffectKey` (tenant, run and `seq`) as
+  their idempotency key.
+
 ### The journal (`krusta_core::journal`)
 
 ```rust
@@ -377,12 +494,15 @@ call needs approval; effect decides whether it may be repeated. A forge comment 
 Every new tool call goes through the same steps, in this order, inside the tool loop of
 RFC 0004:
 
-1. **Parse.** The arguments must be a JSON object. Arguments that are not valid JSON (a
-   truncated stream, a model that wrote prose) do not fail the run: the call gets an error
-   result with code `invalid_input` and the parser's message, so the model can try again.
+1. **Parse.** The arguments must be valid JSON; which shapes a tool accepts (an object,
+   `null` for no arguments, ...) is the tool's decision in step 2. Arguments that are not
+   valid JSON (a truncated stream, a model that wrote prose) do not fail the run: the call
+   gets an error result with code `invalid_input` and the parser's message, so the model
+   can try again.
    Unknown tools keep RFC 0004's `not_found` result.
-2. **Validate** against the tool's input schema, as `TypedTool` does today. Same error
-   result. No person is ever asked to approve a call that fails here.
+2. **Validate** with the tool's `Tool::check_input` (RFC 0004: for a `TypedTool`, parsing
+   `Input` plus `TypedTool::validate`; no JSON Schema validator). Same error result. No
+   person is ever asked to approve a call that fails here.
 3. **Policy.** The `ToolPolicy` chain (below).
 4. **Approval**, when the chain said `ask`: the run suspends with the existing
    `ToolApprovalRequest`, whose `PendingToolCall` gains the optional `reason` of the
@@ -649,7 +769,9 @@ pub enum RateKey {
     Unknown,
 }
 
-/// A model provider's name (`anthropic`, `openai`, ...), validated like `ToolName`.
+/// A model provider's name, as in OpenTelemetry's `gen_ai.provider.name` (`anthropic`,
+/// `gcp.gemini`, ...): 1 to 64 characters among `A-Z a-z 0-9 _ - .`, not only dots.
+/// `ModelInfo::provider_name` converts the name a model provider reports.
 pub struct ProviderName(String);
 
 /// A reference to a stored secret, never its value. Where it is defined decides who may

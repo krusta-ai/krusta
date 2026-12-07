@@ -412,10 +412,10 @@ fn run_check(check: &Check, root: &Path, strict: bool) -> CheckResult {
         .output();
     match output {
         Ok(out) if out.status.success() => result(Status::Pass, String::new()),
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-            result(Status::Fail, tail(&text, OUTPUT_TAIL_LINES))
-        }
+        Ok(out) => result(
+            Status::Fail,
+            failure_output(&out.stdout, &out.stderr, OUTPUT_TAIL_LINES),
+        ),
         Err(err) => result(Status::Fail, format!("could not start `{command}`: {err}")),
     }
 }
@@ -446,10 +446,28 @@ pub(crate) fn is_installed(tool: &str) -> bool {
             .is_some_and(|subcommand| answers(Command::new("cargo").arg(subcommand)))
 }
 
-/// The last `lines` lines of `text`.
-pub(crate) fn tail(text: &str, lines: usize) -> String {
-    let all: Vec<&str> = text.lines().collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
+/// At most `lines` lines of a failed tool's output: the last lines of stderr, then the last
+/// lines of stdout.
+///
+/// The streams are cut apart, not after concatenating them, so that one cannot push the
+/// other out: cargo writes its progress (`Compiling`, `Running`) to stderr, and libtest
+/// writes the failing test, its panic message and the `failures:` summary to stdout. Each
+/// stream gets half of `lines`, and a stream that needs less leaves the rest to the other.
+/// Stdout comes last because the test summary is what a reader needs first.
+pub(crate) fn failure_output(stdout: &[u8], stderr: &[u8], lines: usize) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let stdout: Vec<&str> = stdout.lines().collect();
+    let stderr: Vec<&str> = stderr.lines().collect();
+    let stdout_budget = lines - stderr.len().min(lines / 2);
+    let stdout_kept = stdout.len().min(stdout_budget);
+    let stderr_kept = stderr.len().min(lines - stdout_kept);
+    stderr[stderr.len() - stderr_kept..]
+        .iter()
+        .chain(&stdout[stdout.len() - stdout_kept..])
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn print_human(report: &Report) {
@@ -542,6 +560,58 @@ mod tests {
         let check = computed(|_| Ok(Plan::Run(vec!["computed".to_owned()])));
         assert!(run_check(&check, Path::new("."), true).status == Status::Fail);
         assert!(run_check(&check, Path::new("."), false).status == Status::Skipped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_check_keeps_stdout_when_stderr_is_long() {
+        let check = Check {
+            name: "noisy",
+            program: "sh",
+            args: Args::Fixed(&[
+                "-c",
+                "echo test-failure-marker; i=0; while [ $i -lt 200 ]; do echo progress >&2; i=$((i+1)); done; exit 1",
+            ]),
+            env: &[],
+            requires: None,
+        };
+        let result = run_check(&check, Path::new("."), false);
+        assert!(result.status == Status::Fail);
+        assert!(
+            result.output.contains("test-failure-marker"),
+            "{}",
+            result.output
+        );
+        assert!(result.output.lines().count() <= OUTPUT_TAIL_LINES);
+    }
+
+    #[test]
+    fn failure_output_splits_the_budget_and_puts_stdout_last() {
+        let numbered = |prefix: &str, count: usize| {
+            (0..count)
+                .map(|i| format!("{prefix}{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes()
+        };
+        // Both long: half each, stderr first.
+        let both = failure_output(&numbered("out", 100), &numbered("err", 100), 10);
+        assert_eq!(
+            both.lines().collect::<Vec<_>>(),
+            [
+                "err95", "err96", "err97", "err98", "err99", "out95", "out96", "out97", "out98",
+                "out99"
+            ]
+        );
+        // A short stream leaves its share to the other.
+        let short_err = failure_output(&numbered("out", 100), &numbered("err", 2), 10);
+        assert_eq!(short_err.lines().count(), 10);
+        assert!(short_err.starts_with("err0\nerr1\nout92"));
+        let short_out = failure_output(&numbered("out", 1), &numbered("err", 100), 10);
+        assert_eq!(short_out.lines().count(), 10);
+        assert!(short_out.starts_with("err91"));
+        assert!(short_out.ends_with("err99\nout0"));
+        assert_eq!(failure_output(b"", b"", 10), "");
     }
 
     #[test]
