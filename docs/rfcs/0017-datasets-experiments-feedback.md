@@ -232,14 +232,16 @@ Delete and purge differ on purpose:
   one if the item was present at the latest version. Purge also deletes the item's
   results in every experiment of this dataset (`ExperimentStore::purge_item_results`)
   and their scores (`ScoreStore::delete_item_scores`), since outputs and judge reasons
-  may quote the input. While an experiment of the dataset is `Pending` or `Running`,
-  purge answers `conflict` and changes nothing (a running experiment holds the items
-  in memory and would write results for the purged item again). Otherwise the route
-  lists the dataset's experiments with `list_experiments` (paged, independent of the
-  results), deletes the item's scores in chunks of 1000 experiments, then its results,
-  then calls `DatasetStore::purge_item`. Each step is idempotent and the experiment ids
-  do not come from a previous step, so a purge that failed half-way is completed by
-  calling it again. The traces of those experiment runs, and
+  may quote the input. The route, in this order: (1) `DatasetStore::purge_item`, so no
+  experiment created afterwards can read the item (runners write the experiment record
+  before reading items); (2) if an experiment of the dataset is `Pending` or `Running`,
+  answer `conflict` ("call again when they end"), since it may hold the item in memory
+  and write results for it; (3) list the dataset's experiments with `list_experiments`
+  (paged, independent of the results) and delete the item's scores in chunks of 1000
+  experiments; (4) last, `purge_item_results`, so the call that deletes the results is
+  the one that returns their trace ids. Each step is idempotent and none takes its
+  input from an earlier one, so a purge that stopped half-way is completed by calling
+  it again. The traces of those experiment runs, and
   the trace the item was copied from, follow trace retention (RFC 0013); the response
   lists their trace ids so an operator can delete them too. Purge does not create a
   version: it rewrites history, which is the point. The audit event of #541 records it.
@@ -283,8 +285,10 @@ Limits, measured on the serialized `DatasetItem` (one snapshot line) so that eve
 export can be imported again: one item is at most 1 MiB; a dataset holds at most 100 000
 items and 256 MiB of serialized items at its latest version (`write_items` and
 `import_items` answer `invalid_input` above either). A snapshot line is read with a
-1 MiB cap, and an import body is capped at 256 MiB plus 1 MiB for the header and line
-breaks, so a dataset at its limits exports and imports again (the suite does exactly
+1 MiB cap; the serialized `Dataset` (the header's largest part: schemas and metadata)
+is at most 256 KiB, checked by `create_dataset` and `update_dataset` with
+`invalid_input`; and an import body is capped at 256 MiB + 256 KiB + 64 KiB for the rest
+of the header + 100 001 bytes of line breaks, so a dataset at its limits exports and imports again (the suite does exactly
 that). An HTTP batch write body is at most 64 MiB. Large inputs (files, images) are stored by reference in the `BlobStore`,
 as RFC 0012's content by reference.
 
@@ -626,8 +630,11 @@ pub struct ItemResult {
     pub scores: Vec<ScoreResult>,
     pub attempts: u32,
     /// Set by the store on every `put_item_result`: the experiment's next sequence
-    /// number, from 1. The SSE event id on the polling path, so a client reconnects
-    /// with `Last-Event-ID` and misses nothing.
+    /// number, from 1, taken from a counter on the experiment's record in the same
+    /// transaction as the result write (which also checks that the experiment is not
+    /// terminal). Writers of one experiment are thus serialized, and a result with a
+    /// lower `seq` is never visible after one with a higher `seq`. The SSE event id, so
+    /// a client reconnects with `Last-Event-ID` and misses nothing.
     #[serde(default)]
     pub seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1009,8 +1016,11 @@ resolved and checked before anything is written:
   must be allowed to read the trace (RFC 0006 rules). Without a trace store,
   `unsupported`.
 - Otherwise `not_found`, as for an unknown id. To let a UI attach
-feedback to a message, `Run` gains `trace_id: Option<TraceId>` (additive), set when the
-run is traced, and the HTTP responses that return a run return it.
+feedback to a message, `Run` gains `trace_id: Option<TraceId>` and `root_span_id:
+Option<SpanId>` (additive, the run's own root agent span), set when the run is traced,
+and the HTTP responses that return a run return them. Feedback by `run_id` and online
+scoring take the `span_id` of a resolved `Trace` target from `root_span_id`, so neither
+needs the trace store to build the score id.
 
 Scores are exported as they are written: the `ObserveEvent` of RFC 0015 gets a
 `Score(ScoreRecord)` variant, and exporters that understand feedback (Langfuse, Datadog,
@@ -1205,8 +1215,8 @@ Rules:
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
    (default 4), each under a timeout (default 60 s). Errors become a log line and a
    metric, never a run error. With a queue configured, the work goes through the
-   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace_id, agent_id,
-   scorers }` that carries ids only; the worker reads the run's messages and spans in
+   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace_id, root_span_id,
+   agent_id, scorers }` that carries ids only; the worker reads the run's messages and spans in
    that tenant and writes scores there only. A run whose content is not stored (content
    capture off) is recorded as `not_scorable` in a metric, never guessed.
 5. **Scorers are registered on the app** (`App::scorer`), so the server knows their
@@ -1238,6 +1248,10 @@ lists take a `PageRequest` and return a `Page`.
 
 ```rust
 #[async_trait]
+/// Every method but `create_dataset`, `get_*`, `list_datasets` and `delete_dataset`
+/// names a dataset: for one missing in the tenant (the same id in another tenant
+/// included) they answer `not_found`, except `purge_item`, which answers `Ok(())` for a
+/// missing dataset or item (idempotent).
 pub trait DatasetStore: Send + Sync {
     /// Creates a dataset from `new` in `tenant` and returns it (id, timestamps,
     /// `latest_version: None`, `item_count: 0` set by the store). `conflict` when the
@@ -1569,7 +1583,11 @@ same way, so an experiment whose process died is always found by recovery.
 replica it polls the store every 2 seconds with `item_results_since`, sends
 `ItemCompleted` for each result in `seq` order (a retried item appears again with its new
 result), and `ExperimentFinished` once the experiment is terminal; the polling path sends
-no `ItemStarted` and no `Dropped`. Clients must accept both shapes. `cargo test` experiments (#68) use the runner directly, with no server.
+no `ItemStarted` and no `Dropped`. Clients must accept both shapes. On both paths
+`ItemCompleted` is sent after its result is stored and carries the SSE `id:` of its
+`seq`; other events carry no id. A request with `Last-Event-ID` first replays
+`item_results_since(that seq)` on either path, so a client that reconnects to any
+replica misses no result. `cargo test` experiments (#68) use the runner directly, with no server.
 
 #### Who may do what
 
