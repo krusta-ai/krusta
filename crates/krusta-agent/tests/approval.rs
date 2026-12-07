@@ -665,3 +665,121 @@ async fn edited_arguments_are_refused_until_supported_and_change_nothing() {
     assert!(refund.contexts.lock().unwrap().is_empty());
     assert!(agent.pending_approval(&run_id).is_some());
 }
+
+/// `refund` with typed arguments: an order id that must not be empty.
+struct Refund;
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct RefundInput {
+    order: String,
+}
+
+#[krusta_core::async_trait]
+impl krusta_core::tool::TypedTool for Refund {
+    type Input = RefundInput;
+    type Output = String;
+    const NAME: krusta_core::id::ToolName = krusta_core::id::ToolName::from_static("refund");
+    const DESCRIPTION: &'static str = "Refunds an order.";
+    const REQUIRES_APPROVAL: bool = true;
+
+    fn validate(&self, input: &RefundInput) -> krusta_core::Result<()> {
+        if input.order.trim().is_empty() {
+            return Err(krusta_core::Error::invalid_input(
+                "`order` must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        _ctx: &krusta_core::tool::ToolContext,
+        input: RefundInput,
+    ) -> krusta_core::Result<String> {
+        Ok(format!("refunded {}", input.order))
+    }
+}
+
+#[tokio::test]
+async fn arguments_the_tool_refuses_never_reach_a_person() {
+    let model = ScriptedModel::new([
+        calls(&[("c1", "refund", json!({"order": " "}))]),
+        text("Which order?"),
+    ]);
+    let agent = Agent::builder("test")
+        .model_arc(Arc::clone(&model) as _)
+        .tool(Refund)
+        .build()
+        .unwrap();
+
+    let output = agent
+        .generate("Refund it", GenerateOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(output.stop, StopReason::Finished);
+    assert!(output.approval.is_none());
+    assert_eq!(output.text, "Which order?");
+    let (_, result, is_error) = results(&output.messages[1]).remove(0);
+    assert!(is_error);
+    assert_eq!(result["error"]["code"], "invalid_input");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must not be empty"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_call_waits_with_its_step_and_gets_its_error_in_call_order() {
+    let model = ScriptedModel::new([
+        calls(&[
+            ("c1", "refund", json!({"order": 7})),
+            ("c2", "refund", json!({"order": "A1"})),
+        ]),
+        text("Done."),
+    ]);
+    let agent = Agent::builder("test")
+        .model_arc(Arc::clone(&model) as _)
+        .tool(Refund)
+        .build()
+        .unwrap();
+
+    let output = agent
+        .generate("Refund both", GenerateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(output.stop, StopReason::Suspended);
+    let pending = output.approval.unwrap();
+    assert_eq!(pending.calls.len(), 1, "only the valid call waits");
+    assert_eq!(pending.calls[0].call_id, call_id("c2"));
+
+    // Naming the refused call is invalid, as for any call that does not wait.
+    let names_refused = ToolApprovalResponse {
+        approved: true,
+        reason: None,
+        calls: vec![ToolCallApproval {
+            call_id: call_id("c1"),
+            approved: true,
+            reason: None,
+            output: None,
+            arguments: None,
+        }],
+    };
+    let err = agent
+        .resume(&output.run.id, names_refused)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidInput);
+
+    let resumed = agent
+        .resume(&output.run.id, ToolApprovalResponse::approve_all())
+        .await
+        .unwrap();
+    let step = results(&resumed.messages[1]);
+    assert_eq!(step[0].0, "c1");
+    assert!(step[0].2, "the refused call is an error");
+    assert_eq!(step[1], ("c2".into(), json!("refunded A1"), false));
+}
