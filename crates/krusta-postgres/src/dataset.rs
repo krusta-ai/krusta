@@ -5,11 +5,12 @@
 //! Every change runs in one transaction that first locks the dataset row
 //! (`SELECT ... FOR UPDATE`), so writes to a dataset are serialized, each gets the next
 //! version, and any error rolls the whole change back. Items are validated, built and
-//! serialized, and item revisions read back for a search or a purge are decoded, on the
-//! blocking thread pool (rule 13); writes go out in chunks inside the transaction. A large
-//! import holds the dataset row lock while it runs, so a concurrent write to the same
-//! dataset may wait for it until the pool's statement timeout and answer `timeout`. Item search runs in Rust with [`ItemFilter::matches`] over the items in id
-//! order, so it gives exactly the answer of every other backend.
+//! serialized, and stored item revisions are decoded, on the blocking thread pool (rule
+//! 13); writes go out in chunks inside the transaction. A large import holds the dataset
+//! row lock while it runs, so a concurrent write to the same dataset may wait for it until
+//! the pool's statement timeout and answer `timeout`. Item search runs in Rust with
+//! [`ItemFilter::matches`] over the items in id order, so it gives exactly the answer of
+//! every other backend.
 
 use std::collections::{HashMap, HashSet};
 
@@ -85,12 +86,16 @@ fn at_index(index: usize, err: Error) -> Error {
 /// The item of a stored revision, read as text; text that does not decode, or a revision
 /// without an item where one is expected, is corrupt data.
 fn decode_item(record: &str) -> Result<DatasetItem> {
-    serde_json::from_str::<ItemRevision>(record)
-        .map_err(|err| {
-            Error::new(ErrorCode::Backend, "corrupt item revision in Postgres").with_source(err)
-        })?
+    decode_revision(record)?
         .item
         .ok_or_else(|| Error::new(ErrorCode::Backend, "corrupt item revision in Postgres"))
+}
+
+/// A stored revision, read as text; text that does not decode is corrupt data.
+fn decode_revision(record: &str) -> Result<ItemRevision> {
+    serde_json::from_str(record).map_err(|err| {
+        Error::new(ErrorCode::Backend, "corrupt item revision in Postgres").with_source(err)
+    })
 }
 
 /// A dataset row: the record and the bytes of its items at the latest version.
@@ -689,7 +694,7 @@ impl DatasetStore for PostgresStore {
             };
             let row = tx
                 .query_opt(
-                    "SELECT r.record FROM krusta_dataset_items i \
+                    "SELECT r.record::text FROM krusta_dataset_items i \
                          JOIN krusta_dataset_revisions r \
                            ON r.tenant_id = i.tenant_id AND r.dataset_id = i.dataset_id \
                           AND r.item_id = i.item_id \
@@ -708,8 +713,8 @@ impl DatasetStore for PostgresStore {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let Json(revision): Json<ItemRevision> = get(&row, 0)?;
-            Ok(revision.item)
+            let record: String = get(&row, 0)?;
+            Ok(blocking(move || decode_revision(&record)).await?.item)
         })
     }
 
@@ -802,7 +807,7 @@ impl DatasetStore for PostgresStore {
             let after = after.map_or(Ok(0), |v| int(v.get()))?;
             let rows = tx
                 .query(
-                    "SELECT record FROM krusta_dataset_revisions \
+                    "SELECT record::text FROM krusta_dataset_revisions \
                              WHERE tenant_id = $1 AND dataset_id = $2 AND item_id = $3 \
                                AND version > $4 ORDER BY version LIMIT $5",
                     &[
@@ -815,9 +820,17 @@ impl DatasetStore for PostgresStore {
                 )
                 .await
                 .map_err(db_error)?;
-            rows.iter()
-                .map(|row| get::<Json<ItemRevision>>(row, 0).map(|Json(r)| r))
-                .collect()
+            let records = rows
+                .iter()
+                .map(|row| get::<String>(row, 0))
+                .collect::<Result<Vec<_>>>()?;
+            blocking(move || {
+                records
+                    .iter()
+                    .map(|record| decode_revision(record))
+                    .collect()
+            })
+            .await
         })?;
         Ok(paged(page, revisions, |revision| {
             revision.version.to_string()
