@@ -733,16 +733,36 @@ async fn stream_as_exports_before_done_with_structuring_spans() {
 
     let mut stream = agent.stream_as::<Point>("Point?", options);
     let mut done = false;
+    let mut traces = Vec::new();
+    let mut first = Vec::new();
     while let Some(event) = stream.next().await {
-        if let krusta_agent::StructuredEvent::Done(result) = event {
-            assert!(result.is_ok());
-            assert_eq!(recorder.batches().len(), 1, "exported before Done");
-            done = true;
+        match event {
+            krusta_agent::StructuredEvent::Done(result) => {
+                assert!(result.is_ok());
+                assert_eq!(recorder.batches().len(), 1, "exported before Done");
+                done = true;
+            }
+            krusta_agent::StructuredEvent::Run(event) => {
+                if first.len() < 2 {
+                    first.push(event.clone());
+                }
+                if matches!(event, RunEvent::TraceStarted { .. }) {
+                    traces.push(event);
+                }
+            }
+            _ => {}
         }
     }
 
     assert!(done);
     let spans = recorder.single();
+    // Right after `RunStarted`, once: the structuring call does not announce its own.
+    let announced = RunEvent::TraceStarted {
+        trace_id: root(&spans).trace_id.clone(),
+        root_span_id: root(&spans).span_id.clone(),
+    };
+    assert_eq!(first, [RunEvent::RunStarted, announced.clone()]);
+    assert_eq!(traces, [announced]);
     assert_eq!(named(&spans, "chat scripted").len(), 2);
     assert_eq!(root(&spans).status, SpanStatus::Ok);
 }

@@ -17,6 +17,7 @@ use krusta_core::run::{AgentVersion, Run, RunPause, RunStatus};
 use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
 use krusta_core::time::Timestamp;
+use krusta_core::trace::{SpanId, TraceId};
 
 /// Runs every check against stores from `make` (fresh or shared), the run journal
 /// ([`journal::run_all`]) included. Run claims have their own suite, [`claims::run_all`],
@@ -289,6 +290,8 @@ pub async fn put_run_upserts(store: impl Store) {
     );
     run.agent_version = Some(AgentVersion::of(&serde_json::json!({"model": "m"})));
     run.usage_through_seq = Some(3);
+    run.trace_id = Some(TraceId::from_u128(1));
+    run.root_span_id = Some(SpanId::from_u64(2));
     run.pause_with(RunPause::UncertainEffect { seq: 4 })
         .expect("Run::pause_with");
     store.put_run(&run).await.expect("put_run (paused)");

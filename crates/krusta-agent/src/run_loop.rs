@@ -807,7 +807,6 @@ pub(crate) async fn stream_model(
     ))
 }
 
-/// The decision for a call that needed approval, from a person's `response`.
 /// Records the trace of the segment `tracer` opened on `run` (RFC 0017): both ids, or
 /// neither without tracing.
 fn record_trace(run: &mut Run, tracer: Option<&RunTracer>) {
@@ -815,6 +814,7 @@ fn record_trace(run: &mut Run, tracer: Option<&RunTracer>) {
     run.root_span_id = tracer.map(|tracer| tracer.root_span_id().clone());
 }
 
+/// The decision for a call that needed approval, from a person's `response`.
 fn approve(tool: Arc<dyn Tool>, call: &Call, response: &ToolApprovalResponse) -> CallDecision {
     let entry = response.calls.iter().find(|entry| entry.call_id == call.id);
     let (approved, reason) = entry.map_or((response.approved, &response.reason), |entry| {
