@@ -9,7 +9,7 @@ use krusta_core::id::ToolName;
 use krusta_core::message::Message;
 use krusta_core::run::Usage;
 use krusta_core::score::{ScoreInput, ScoreValue, Scorer};
-use krusta_core::{Error, ErrorBody, Result, async_trait};
+use krusta_core::{Error, ErrorBody, ErrorCode, Result, async_trait};
 use krusta_evals::judge::{JudgeConfig, ScaleAnchor, ScoreScale};
 use krusta_evals::{checks, judges, text};
 use krusta_testkit::scorer::run_all;
@@ -28,6 +28,8 @@ impl ModelProvider for Fixed {
     }
 
     async fn generate(&self, _: &ModelRequest) -> Result<ModelResponse> {
+        // Not ready on the first poll, so the suite's drop check drops a running score.
+        tokio::task::yield_now().await;
         let text = self.0.clone().map_err(Error::from)?;
         Ok(ModelResponse {
             message: Message::assistant(text),
@@ -122,12 +124,15 @@ async fn judge_scorers_follow_the_contract() {
     );
     run_all(&rubric, &runs()).await;
     // A model that rejects the request, answers nonsense or is down never makes a
-    // scorer fail with `invalid_input`.
+    // scorer fail with `invalid_input`: all three end as `model` (rule 31).
     for answer in [
         Err(Error::invalid_input("context too long")),
         Ok("no JSON here".to_owned()),
         Err(Error::model("down")),
     ] {
-        run_all(&judges::faithfulness(judge(answer)), &runs()).await;
+        let scorer = judges::faithfulness(judge(answer));
+        run_all(&scorer, &runs()).await;
+        let err = scorer.score(&runs()[0]).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Model, "{err}");
     }
 }

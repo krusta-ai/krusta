@@ -6,7 +6,9 @@
 //!
 //! - Every result carries the scorer's name, and a score its direction and kind.
 //! - No run makes the scorer fail with `invalid_input`: the graded run is data, not the
-//!   caller's input.
+//!   caller's input. A code scorer (`kind == Code`) never fails at all: it has no model or
+//!   service that could. A judge scorer may fail (its model is down); check its codes in
+//!   your own tests.
 //! - A code scorer (`kind == Code`) returns the same result for the same run.
 //! - Dropping a scoring future after its first poll is harmless: the scorer still works.
 //!
@@ -66,8 +68,9 @@ pub async fn run_all<S: Scorer + ?Sized>(scorer: &S, runs: &[ScoreInput]) {
     dropping_a_score_is_harmless(scorer, &runs[0]).await;
 }
 
-/// Scores `run`; panics when the scorer fails with `invalid_input`. Returns `None` for
-/// other errors (a judge whose model is down is not a contract violation).
+/// Scores `run`; panics when the scorer fails with `invalid_input`, or fails at all for a
+/// code scorer. Returns `None` for other errors of a judge scorer (a model that is down is
+/// not a contract violation).
 async fn score<S: Scorer + ?Sized>(
     scorer: &S,
     run: &ScoreInput,
@@ -76,6 +79,13 @@ async fn score<S: Scorer + ?Sized>(
     match scorer.score(run).await {
         Ok(result) => Some(result),
         Err(err) => {
+            assert_ne!(
+                scorer.info().kind,
+                ScorerKind::Code,
+                "code scorer `{}` failed run {index} ({err}); a run it cannot grade is \
+                 `not_scorable`",
+                scorer.info().name
+            );
             assert_ne!(
                 err.code(),
                 ErrorCode::InvalidInput,
@@ -169,6 +179,7 @@ mod tests {
     /// A scorer that breaks one rule.
     enum Broken {
         InvalidInput,
+        Backend,
         WrongName,
         Random(std::sync::atomic::AtomicU8),
     }
@@ -194,6 +205,7 @@ mod tests {
         async fn score(&self, _: &ScoreInput) -> Result<ScoreResult> {
             match self {
                 Self::InvalidInput => Err(Error::invalid_input("bad run")),
+                Self::Backend => Err(Error::new(ErrorCode::Backend, "down")),
                 Self::WrongName => {
                     let mut score = info().score(ScoreValue::ONE);
                     score.scorer = ScorerName::from_static("other");
@@ -218,6 +230,12 @@ mod tests {
     #[should_panic(expected = "invalid_input")]
     async fn catches_invalid_input() {
         run_all(&Broken::InvalidInput, &runs()).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "code scorer `broken` failed")]
+    async fn catches_a_failing_code_scorer() {
+        run_all(&Broken::Backend, &runs()).await;
     }
 
     #[tokio::test]

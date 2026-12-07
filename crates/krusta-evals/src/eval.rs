@@ -44,7 +44,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -150,6 +150,10 @@ pub struct TargetInput {
     pub history: Vec<ScoreTurn>,
     /// This turn's messages.
     pub messages: Vec<Message>,
+    /// A thread for this run of the case: fresh for every run, the same for all its turns.
+    pub thread_id: ThreadId,
+    /// A resource for this run of the case, like `thread_id`.
+    pub resource_id: ResourceId,
 }
 
 /// What an eval runs.
@@ -179,14 +183,20 @@ impl<T: EvalTarget + ?Sized> EvalTarget for Arc<T> {
 ///
 /// By default each turn sends the earlier turns' messages followed by this turn's, with
 /// no thread, so agents without memory see the conversation. [`with_thread`] instead
-/// gives each case its own thread and resource and sends only the new messages, for
-/// agents whose memory keeps the history.
+/// runs each turn on the case run's own thread and resource ([`TargetInput::thread_id`])
+/// and sends only the new messages, for agents whose memory keeps the history.
+///
+/// The turn's output is the messages of its `message` events, without those of a
+/// retracted step. A run that suspends (an approval) ends the turn with what it produced;
+/// its pending tool calls have no result, which many providers reject on the next turn. A
+/// failed run fails the case with the run's error, a cancelled one with `cancelled`, and
+/// a stream that ends without `run_finished` or `suspended` with `internal`.
 ///
 /// [`with_thread`]: AgentTarget::with_thread
 pub fn agent(runner: Arc<dyn AgentRunner>) -> AgentTarget {
     AgentTarget {
         runner,
-        threads: None,
+        with_thread: false,
         system: None,
     }
 }
@@ -194,8 +204,8 @@ pub fn agent(runner: Arc<dyn AgentRunner>) -> AgentTarget {
 /// See [`agent`].
 pub struct AgentTarget {
     runner: Arc<dyn AgentRunner>,
-    /// Thread and resource of each case, when the agent's memory keeps the history.
-    threads: Option<Mutex<HashMap<String, (ThreadId, ResourceId)>>>,
+    /// Whether turns run on the case run's thread, for agents with memory.
+    with_thread: bool,
     system: Option<String>,
 }
 
@@ -203,17 +213,17 @@ impl fmt::Debug for AgentTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentTarget")
             .field("agent", self.runner.id())
-            .field("with_thread", &self.threads.is_some())
+            .field("with_thread", &self.with_thread)
             .field("system", &self.system)
             .finish()
     }
 }
 
 impl AgentTarget {
-    /// Gives each case a fresh thread and resource and sends only each turn's messages.
+    /// Runs each case on a fresh thread and resource and sends only each turn's messages.
     #[must_use]
     pub fn with_thread(mut self) -> Self {
-        self.threads = Some(Mutex::new(HashMap::new()));
+        self.with_thread = true;
         self
     }
 
@@ -223,34 +233,14 @@ impl AgentTarget {
         self.system = Some(system.into());
         self
     }
-
-    /// The thread and resource of `case`: fresh on its first turn, so every run of an
-    /// eval starts with empty memory.
-    fn thread_of(&self, case: &str, first_turn: bool) -> Result<Option<(ThreadId, ResourceId)>> {
-        let Some(threads) = &self.threads else {
-            return Ok(None);
-        };
-        let mut threads = threads
-            .lock()
-            .map_err(|_| Error::internal("the eval thread map is poisoned"))?;
-        if first_turn {
-            threads.insert(
-                case.to_owned(),
-                (ThreadId::generate(), ResourceId::generate()),
-            );
-        }
-        threads
-            .get(case)
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| Error::internal(format!("case {case:?} has no thread for a later turn")))
-    }
 }
 
 #[async_trait]
 impl EvalTarget for AgentTarget {
     async fn run_turn(&self, input: TargetInput) -> Result<Vec<Message>> {
-        let thread = self.thread_of(input.case.name(), input.history.is_empty())?;
+        let thread = self
+            .with_thread
+            .then(|| (input.thread_id.clone(), input.resource_id.clone()));
         let messages = if thread.is_some() {
             input.messages
         } else {
@@ -1047,11 +1037,15 @@ impl Eval {
     /// Sends every turn of `case` to the target and builds the input the scorers see.
     async fn run_turns(&self, target: &dyn EvalTarget, case: &Arc<EvalCase>) -> Result<ScoreInput> {
         let mut turns: Vec<ScoreTurn> = Vec::with_capacity(case.turns.len());
+        // Fresh for every run of the case, so concurrent or repeated runs never share memory.
+        let (thread_id, resource_id) = (ThreadId::generate(), ResourceId::generate());
         for messages in &case.turns {
             let input = TargetInput {
                 case: Arc::clone(case),
                 history: turns.clone(),
                 messages: messages.clone(),
+                thread_id: thread_id.clone(),
+                resource_id: resource_id.clone(),
             };
             let output = self.run_turn_with_retries(target, input).await?;
             turns.push(ScoreTurn::new(messages.clone(), output));
@@ -1128,7 +1122,8 @@ mod tests {
     use krusta_core::score::{ScoreDirection, ScorerInfo, ScorerKind};
     use krusta_core::tool::ToolSpec;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn echo() -> FnTarget<impl Fn(TargetInput) -> futures_util::future::Ready<Result<Vec<Message>>>>
     {
@@ -1551,6 +1546,8 @@ mod tests {
                 case: Arc::new(EvalCase::new("a", "hi")),
                 history: Vec::new(),
                 messages: vec![Message::user("hi")],
+                thread_id: ThreadId::generate(),
+                resource_id: ResourceId::generate(),
             })
             .await
         };
@@ -1577,5 +1574,147 @@ mod tests {
             },
         ]);
         assert_eq!(run(suspended).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_runs_never_share_a_thread() {
+        let seen: Arc<Mutex<Vec<(String, usize, ThreadId)>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let target = Arc::new(from_fn(move |input: TargetInput| {
+            record.lock().unwrap().push((
+                input.case.name().to_owned(),
+                input.history.len(),
+                input.thread_id.clone(),
+            ));
+            async { Ok(vec![Message::assistant("ok")]) }
+        }));
+        let eval = |target: Arc<dyn EvalTarget>| {
+            Eval::builder("shared")
+                .target(target)
+                .case(EvalCase::new("refund", "one").turn("two"))
+                .gate(checks::includes("ok"))
+                .build()
+                .unwrap()
+        };
+        let (a, b) = (eval(target.clone()), eval(target));
+        let (ra, rb) = tokio::join!(a.run(), b.run());
+        assert!(ra.unwrap().check().is_ok() && rb.unwrap().check().is_ok());
+        let seen = seen.lock().unwrap();
+        let firsts: Vec<&ThreadId> = seen.iter().filter(|s| s.1 == 0).map(|s| &s.2).collect();
+        assert_eq!(firsts.len(), 2);
+        assert_ne!(firsts[0], firsts[1]);
+        for (_, _, thread) in seen.iter().filter(|s| s.1 == 1) {
+            assert!(firsts.contains(&thread), "a second turn changed threads");
+        }
+    }
+
+    /// A lower-is-better scorer whose value comes from the case's `v` metadata.
+    struct Lower(ScorerInfo);
+
+    #[async_trait]
+    impl Scorer for Lower {
+        fn info(&self) -> &ScorerInfo {
+            &self.0
+        }
+        async fn score(&self, input: &ScoreInput) -> Result<ScoreResult> {
+            let v = input.metadata["v"].as_f64().unwrap();
+            Ok(self.0.score(ScoreValue::try_from(v)?).into())
+        }
+    }
+
+    fn lower() -> Lower {
+        Lower(ScorerInfo::new(
+            ScorerName::from_static("errors"),
+            ScoreDirection::LowerIsBetter,
+            ScorerKind::Code,
+            "Share of errors.",
+        ))
+    }
+
+    #[tokio::test]
+    async fn lower_is_better_thresholds_and_gates() {
+        let verdict = |v: f64, gate: bool| async move {
+            let builder = Eval::builder("lower")
+                .target(echo())
+                .case(EvalCase::new("a", "hi").metadata("v", v));
+            let builder = if gate {
+                builder.gate(lower())
+            } else {
+                builder.threshold(
+                    lower(),
+                    ScoreThreshold::at_most(ScoreValue::try_from(0.1).unwrap()),
+                )
+            };
+            builder.build().unwrap().run().await.unwrap().verdict
+        };
+        assert_eq!(verdict(0.0, false).await, Some(EvalVerdict::Passed));
+        assert_eq!(verdict(0.05, false).await, Some(EvalVerdict::Scored));
+        assert_eq!(verdict(0.2, false).await, Some(EvalVerdict::Failed));
+        assert_eq!(verdict(0.0, true).await, Some(EvalVerdict::Passed));
+        assert_eq!(verdict(0.5, true).await, Some(EvalVerdict::Failed));
+    }
+
+    /// Sets its flag when dropped.
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// An agent whose run says one thing, then never ends.
+    struct Hanging {
+        id: AgentId,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AgentRunner for Hanging {
+        fn id(&self) -> &AgentId {
+            &self.id
+        }
+
+        fn tools(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        async fn start(&self, _: RunInput) -> Result<BoxStream<'static, RunEvent>> {
+            let guard = DropFlag(Arc::clone(&self.dropped));
+            Ok(futures_util::stream::iter([said("thinking")])
+                .chain(futures_util::stream::pending())
+                .map(move |event| {
+                    let _ = &guard;
+                    event
+                })
+                .boxed())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_case_drops_the_agent_run() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let hanging = Arc::new(Hanging {
+            id: AgentId::try_from("slow".to_owned()).unwrap(),
+            dropped: Arc::clone(&dropped),
+        });
+        let report = Eval::builder("hang")
+            .target(agent(hanging))
+            .case(EvalCase::new("a", "hi"))
+            .gate(checks::includes("x"))
+            .case_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap()
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(
+            report.cases[0].error.as_ref().unwrap().code,
+            ErrorCode::Timeout
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the agent's stream outlived its case"
+        );
     }
 }

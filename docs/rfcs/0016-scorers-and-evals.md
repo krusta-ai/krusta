@@ -725,6 +725,10 @@ pub struct TargetInput {
     pub history: Vec<ScoreTurn>,
     /// This turn's messages.
     pub messages: Vec<Message>,
+    /// A thread and resource for this run of the case: fresh for every run (so concurrent
+    /// or repeated runs never share memory), the same for all its turns.
+    pub thread_id: ThreadId,
+    pub resource_id: ResourceId,
 }
 
 /// An `AgentRunner` (an `Agent` included) as a target.
@@ -740,8 +744,8 @@ turn with `AgentRunner::start` and a fresh `RunId`:
 - **History.** By default the adapter sends the earlier turns' messages followed by this
   turn's, with no thread, so agents without memory see the conversation.
   `.with_thread()` instead gives each case a fresh `ThreadId` and `ResourceId` and sends
-  only this turn's messages, for agents whose memory keeps the history. A case gets new
-  ids on its first turn, so running an eval again starts with empty memory.
+  only this turn's messages, for agents whose memory keeps the history. The ids come from
+  `TargetInput`, so running an eval again, or two at once, starts with empty memory.
 - **Output.** The messages of the `message` events; messages of a step that is then
   retracted (`step_retracted`) are dropped, so a retried step is not counted twice. A run that ends `suspended` (approval)
   ends the turn with what it produced; its pending calls are tool calls without a result.
@@ -914,7 +918,8 @@ hand; the rest derive it. Compile-time assertions: `Eval`, `PipelineScorer<P, A>
   approved, and already in the dependency graph through other crates).
 - `krusta`: feature `evals` re-exports `krusta_evals` as `krusta::evals`.
 - `krusta-testkit`: `scorer::run_all(scorer, cases)` checks the trait contract for any
-  scorer (names, direction, kind, determinism of code scorers).
+  scorer (names, direction, kind, no `invalid_input`, code scorers deterministic and never
+  failing, dropping a score is harmless).
 - `spec/schemas/`: `Score`, `ScoreResult`, `ScoreInput`, `ScoreTurn`, `ScorerInfo`,
   `ScoreThreshold`, `EvalVerdict`.
 
