@@ -107,9 +107,10 @@ pub enum ObserveEvent {
     Metric(MetricPoint),
     /// A window of measurements of one series, aggregated by the pipeline.
     MetricWindow(MetricAggregate),
-    // Score(ScoreRecord) and Feedback(FeedbackRecord) are added, additively, by the PR
-    // that adds those records (RFC 0017). Exporters map them as described under "Scores
-    // and feedback" below.
+    /// A score was written or replaced (RFC 0017). Feedback is a score whose source is
+    /// `feedback`: the same event, routed to `Signal::Feedback`. Exporters map it as
+    /// described under "Scores and feedback" below.
+    Score(Box<ScoreRecord>),
     /// An event added by a newer version. Exporters ignore it.
     #[serde(other)]
     Unknown,
@@ -1196,7 +1197,9 @@ aggregations in RFC 0013.
 RFC 0017 defines `ScoreRecord` (target trace, span or run; origin; time in milliseconds)
 carrying RFC 0016's `Score` (`scorer`, `value` in `[0, 1]`, `direction`, `kind` code,
 judge or human, optional `label` and `reason`), and the feedback record. The PR that adds
-them adds `ObserveEvent::Score` and `ObserveEvent::Feedback`. Exporters map them as
+them adds `ObserveEvent::Score`; feedback is a `ScoreRecord` with source `feedback`, sent
+as the same event and routed to `Signal::Feedback` (every other source routes to
+`Signal::Scores`). Exporters map them as
 follows: a score with a `label` is categorical, otherwise numeric; `kind` gives the
 source (`human` is an annotation). OTLP has no score signal, so `OtlpExporter` does not
 accept `Scores` or `Feedback`; vendor exporters below send them through each vendor's
