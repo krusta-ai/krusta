@@ -2173,6 +2173,7 @@ name = "krusta-evals"
 version = "0.1.0-alpha.1"
 dependencies = [
  "krusta-core",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

@@ -619,8 +619,8 @@ says what was found:
 | `excludes(text)` | `excludes` | the answer does not contain `text` |
 | `equals(text)` | `equals` | the answer, trimmed, equals `text` |
 | `equals_expected()` | `equals_expected` | the answer equals `expected` (string), or parses as JSON equal to it; not scorable without `expected` |
-| `matches(pattern)` | `matches` | the answer matches the regular expression (see "Crate and features") |
-| `similarity(text, min: ScoreValue)` | `similarity` | normalized edit similarity of the answer and `text` is at least `min` |
+| `matches(pattern)` | `matches` | the answer matches the regular expression (linear-time `regex` syntax) |
+| `similarity(text, min: ScoreValue)` | `similarity` | length-normalized edit similarity of the answer and `text` is at least `min` (case and whitespace folded with `.case_insensitive()`) |
 | `called_tool(name)` | `called_tool` | some turn called `name` |
 | `did_not_call(name)` | `did_not_call` | no turn called `name` |
 | `tool_order(names)` | `tool_order` | `names` appear in this order (other calls may be between) |
@@ -639,7 +639,7 @@ even when the name was not changed.
 |---|---|---|---|
 | `content_similarity()` | higher | no `expected` text | normalized Levenshtein similarity of the answer and `expected`, after whitespace and case normalization |
 | `textual_difference()` | lower | no `expected` text | `1 - similarity` without normalization; inserted, deleted and kept characters in `details` |
-| `keyword_coverage(keywords)` | higher | no keywords (empty list and no content word in the input) | share of `keywords` (or of the input's content words) found in the answer; `details.missing` |
+| `keyword_coverage(keywords)` | higher | no keywords (empty list and no content word in the input, or only keywords without letters or digits) | share of `keywords` (or of the input's content words) found in the answer; `details.missing` |
 | `tone_consistency()` | higher | no sentiment word | stability of sentiment between input and answer, or across the answer's sentences with `.within_output()`, from a small built-in word list |
 
 Edit distance costs O(n·m): when the two texts together exceed 4,096 characters the
@@ -899,10 +899,8 @@ hand; the rest derive it. Compile-time assertions: `Eval`, `PipelineScorer<P, A>
   `is_valid_tool_name`), and re-exported from `score`. No new
   dependency.
 - `krusta-evals`: new crate, depends on `krusta-core`, `async-trait`, `futures-util`,
-  `schemars`, `serde`, `serde_json`, `tokio` (`time`). `matches` needs a regular
-  expression engine: the `regex` crate (already in the dependency graph through other
-  crates) needs approval as a direct dependency (rule 5); until then `matches` is not
-  built.
+  `schemars`, `serde`, `serde_json`, `tokio` (`rt`, `time`) and `regex` (for `matches`;
+  approved, and already in the dependency graph through other crates).
 - `krusta`: feature `evals` re-exports `krusta_evals` as `krusta::evals`.
 - `krusta-testkit`: `scorer::run_all(scorer, cases)` checks the trait contract for any
   scorer (names, direction, kind, determinism of code scorers).
@@ -941,7 +939,6 @@ that runs in CI (#68); (8) docs on the site.
 
 ## Open questions
 
-- `regex` as a direct dependency of `krusta-evals` for `matches` (needs approval).
 - Embedding-based similarity (`EmbeddingModel`) as a second `content_similarity` mode.
 - `ScoreInput::from_spans` (turns from `chat` and `execute_tool` spans), once RFC 0014
   records message content on spans; until then online scoring builds inputs from stored
@@ -954,5 +951,9 @@ that runs in CI (#68); (8) docs on the site.
   answering approvals from the case (approve all, deny all) may come later.
 - Retrying a rate-limited turn with `.with_thread()` appends the turn's input to the
   thread twice; the retry should reuse the stored input once runs are journaled (RFC 0012).
-- `tone_consistency` uses a small built-in word list (English only).
+- `tone_consistency` uses a small built-in word list (English only), splits sentences at
+  every period and ignores negation.
+- Text comparisons are O(n·m) and have no length cap: long texts run off the runtime
+  (`spawn_blocking`) but can still take seconds. A cap, or a cheaper measure for long
+  texts, may come with real use.
 - Whether `EvalReport` becomes a `v1` wire type when experiments (RFC 0017) store runs.

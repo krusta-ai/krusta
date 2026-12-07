@@ -13,12 +13,14 @@ categories = ["development-tools::testing", "asynchronous"]
 
 [dependencies]
 krusta-core.workspace = true
+regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# `time`: the judge's per-attempt timeout and retry backoff. Not the workspace entry,
-# which also turns on the multi-threaded runtime and macros.
-tokio = { version = "1", default-features = false, features = ["time"] }
+# `time`: the judge's per-attempt timeout and retry backoff; `rt`: `spawn_blocking` for
+# long text comparisons. Not the workspace entry, which also turns on the multi-threaded
+# runtime and macros.
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
 [dev-dependencies]
 # `test-util`: paused time, to test timeouts and backoff without waiting.
