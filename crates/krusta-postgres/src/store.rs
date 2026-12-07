@@ -37,10 +37,12 @@ use crate::{Param, PgPool, execute, get, query, query_opt, to_i64};
 /// - Run claims (RFC 0012) are one row per run in `krusta_run_claims`, kept after a
 ///   release so generations keep growing. Expiry is measured by the database clock
 ///   (`clock_timestamp()`), so workers' clocks never have to agree. `claim_run` locks the
-///   run row (`FOR UPDATE`) before it reads the status and the claim, so claims of one run
-///   are serialized; the fenced writes lock the claim row (`FOR SHARE`) in the
-///   transaction of the write, so a claim waits for them and they never write under a
-///   generation that is no longer current. `list_lapsed_claims` reads the claims through an index on
+///   run row, then the claim row (`FOR UPDATE`), before it reads them, so claims of one
+///   run are serialized and a renewal or release racing a takeover is either seen by it
+///   or finds the new generation; the fenced writes lock the claim row (`FOR SHARE`) in
+///   the transaction of the write (`transition_fenced_run` locks the run row first, in
+///   the same order as `claim_run`), so a claim waits for them and they never write
+///   under a generation that is no longer current. `list_lapsed_claims` reads the claims through an index on
 ///   unreleased claims by expiry; named leases are rows of `krusta_leases`, taken with one
 ///   conditional upsert.
 /// - Queued-run records live in their own table, keyed by tenant and run id, with no
@@ -492,12 +494,14 @@ impl RunStore for PostgresStore {
     ) -> Result<ClaimOutcome> {
         let mut client = self.pool.get().await.map_err(Error::backend)?;
         let tx = client.transaction().await.map_err(Error::backend)?;
-        // Locks the run row until commit: claims of one run are serialized, and a run
-        // that turns terminal meanwhile is seen as terminal.
+        // Locks the run row, then the claim row, until commit (the order of every fenced
+        // write too): claims of one run are serialized, a run that turns terminal
+        // meanwhile is seen as terminal, and a renewal or release of the claim either
+        // commits first and is seen, or waits and then finds the new generation.
         let run = query_tx(
             &tx,
-            "SELECT body, (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT \
-             FROM krusta_runs WHERE tenant_id = $1::TEXT AND id = $2::TEXT FOR UPDATE",
+            "SELECT body FROM krusta_runs WHERE tenant_id = $1::TEXT AND id = $2::TEXT \
+             FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
@@ -506,8 +510,19 @@ impl RunStore for PostgresStore {
         if stored.status().is_terminal() {
             return Ok(ClaimOutcome::Finished);
         }
-        let now = Timestamp(get(&run, 1)?);
-        let (generation, takeovers) = match read_claim(&tx, tenant, id).await? {
+        let current = lock_claim(&tx, tenant, id).await?;
+        // Read after the locks, so time spent waiting for them is not lost.
+        let now = Timestamp(get(
+            &query_tx(
+                &tx,
+                "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT",
+                &[],
+            )
+            .await?
+            .ok_or_else(|| Error::internal("the clock query returned no row"))?,
+            0,
+        )?);
+        let (generation, takeovers) = match current {
             None => (1, 0),
             Some(stored) if stored.released => (stored.claim.generation + 1, 0),
             Some(stored) if now < stored.claim.expires_at => {
@@ -641,6 +656,15 @@ impl RunStore for PostgresStore {
         ensure_fence_for(fence, id)?;
         let mut client = self.pool.get().await.map_err(Error::backend)?;
         let tx = client.transaction().await.map_err(Error::backend)?;
+        // The run row first, then the claim row: the order of `claim_run`, so a takeover
+        // and this write never wait on each other in a cycle.
+        execute_tx(
+            &tx,
+            "SELECT 1 FROM krusta_runs WHERE tenant_id = $1::TEXT AND id = $2::TEXT \
+             FOR NO KEY UPDATE",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?;
         lock_current(&tx, tenant, fence).await?;
         let updated = execute_tx(
             &tx,
@@ -821,8 +845,9 @@ fn claim_from_row(row: &Row, tenant: &TenantId, id: &RunId) -> Result<StoredClai
     })
 }
 
-/// Reads the latest claim of run `id`, released or not.
-async fn read_claim(
+/// Reads and locks (`FOR UPDATE`) the latest claim of run `id`, released or not, until
+/// `tx` ends. The caller already holds the run row's lock.
+async fn lock_claim(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     id: &RunId,
@@ -830,7 +855,7 @@ async fn read_claim(
     query_tx(
         tx,
         "SELECT owner, generation, expires_at, takeovers, released FROM krusta_run_claims \
-         WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT",
+         WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT FOR UPDATE",
         &[&tenant.as_str(), &id.as_str()],
     )
     .await?
@@ -839,9 +864,12 @@ async fn read_claim(
 }
 
 /// Locks the claim row of `fence` until `tx` ends, or fails with `conflict` when `fence`
-/// is not current. The lock (`FOR SHARE`) makes a concurrent `claim_run`, which updates
-/// the row, wait for this write to commit; under READ COMMITTED a claim committed before
-/// this statement is seen, and this one then finds no current row.
+/// is not current. The lock (`FOR SHARE`) makes a concurrent `claim_run`, which locks the
+/// row `FOR UPDATE` before it changes it, wait for this write to commit; under READ
+/// COMMITTED a claim committed before this statement is seen, and this one then finds no
+/// current row. A first claim inserts the row instead, but a fence of a run never claimed
+/// is never current. A caller that also writes the run row locks it first, in the order
+/// `claim_run` takes them, so the two never deadlock.
 async fn lock_current(tx: &Transaction<'_>, tenant: &TenantId, fence: &Fence) -> Result<()> {
     let row = query_tx(
         tx,

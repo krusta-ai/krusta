@@ -60,6 +60,154 @@ async fn run_claims_conform() {
     db.drop().await;
 }
 
+/// A run whose claim of 100 ms by a first worker has expired, on `store`.
+async fn run_with_an_expired_claim(store: &PostgresStore) -> (Run, krusta_core::claim::RunClaim) {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let ttl = ClaimTtl::try_from(std::time::Duration::from_millis(100)).unwrap();
+    let outcome = store
+        .claim_run(&TenantId::local(), &run.id, &WorkerId::generate(), ttl)
+        .await
+        .unwrap();
+    // The first claim of a run is taken.
+    let claim = match outcome {
+        ClaimOutcome::Claimed(claim) => Some(claim),
+        _ => None,
+    }
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    (run, claim)
+}
+
+/// A renewal of an expired claim that commits while a takeover waits is seen by the
+/// takeover, which then answers `Held`: the renewing worker keeps the run, and no two
+/// workers both believe they hold it.
+#[tokio::test]
+async fn a_takeover_sees_a_renewal_that_raced_it() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let (run, claim) = run_with_an_expired_claim(&store).await;
+
+    // A renewal in flight: it holds the claim row's lock until it commits.
+    let mut renewer = db.pool.get().await.unwrap();
+    let renewal = renewer.transaction().await.unwrap();
+    renewal
+        .execute(
+            "SELECT 1 FROM krusta_run_claims WHERE run_id = $1::TEXT FOR UPDATE",
+            &[&run.id.as_str()],
+        )
+        .await
+        .unwrap();
+    let takeover = tokio::spawn({
+        let store = store.clone();
+        let id = run.id.clone();
+        async move {
+            store
+                .claim_run(
+                    &TenantId::local(),
+                    &id,
+                    &WorkerId::generate(),
+                    ClaimTtl::DEFAULT,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    renewal
+        .execute(
+            "UPDATE krusta_run_claims SET expires_at = \
+             (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT + 60000 \
+             WHERE run_id = $1::TEXT",
+            &[&run.id.as_str()],
+        )
+        .await
+        .unwrap();
+    renewal.commit().await.unwrap();
+
+    match takeover.await.unwrap().unwrap() {
+        ClaimOutcome::Held(held) => assert_eq!(held.generation, claim.generation),
+        other => panic!("the takeover ignored the renewal: {other:?}"),
+    }
+    db.drop().await;
+}
+
+/// A fenced transition racing a takeover never deadlocks with it: it waits for the
+/// takeover and then fails with `conflict`, the answer for a lost claim.
+#[tokio::test]
+async fn a_fenced_transition_racing_a_takeover_is_a_conflict() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let (run, claim) = run_with_an_expired_claim(&store).await;
+
+    // A takeover in flight, taking its locks in `claim_run`'s order: the run row, then
+    // the claim row.
+    let mut claimer = db.pool.get().await.unwrap();
+    let takeover = claimer.transaction().await.unwrap();
+    takeover
+        .execute(
+            "SELECT 1 FROM krusta_runs WHERE id = $1::TEXT FOR UPDATE",
+            &[&run.id.as_str()],
+        )
+        .await
+        .unwrap();
+    let write = tokio::spawn({
+        let store = store.clone();
+        let mut next = run.clone();
+        next.transition(RunStatus::Running).unwrap();
+        let fence = claim.fence();
+        async move {
+            store
+                .transition_fenced_run(
+                    &TenantId::local(),
+                    &next.id.clone(),
+                    RunStatus::Pending,
+                    &next,
+                    &fence,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    takeover
+        .execute(
+            "SELECT 1 FROM krusta_run_claims WHERE run_id = $1::TEXT FOR UPDATE",
+            &[&run.id.as_str()],
+        )
+        .await
+        .expect("the takeover deadlocked with the fenced write");
+    takeover
+        .execute(
+            "UPDATE krusta_run_claims SET generation = generation + 1 WHERE run_id = $1::TEXT",
+            &[&run.id.as_str()],
+        )
+        .await
+        .unwrap();
+    takeover.commit().await.unwrap();
+
+    let err = write.await.unwrap().unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    assert_eq!(
+        store
+            .get_run(&TenantId::local(), &run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        RunStatus::Pending
+    );
+    db.drop().await;
+}
+
 /// A small queued-run record for `user`.
 fn queued_run(user: &str) -> QueuedRun {
     QueuedRun::new(
