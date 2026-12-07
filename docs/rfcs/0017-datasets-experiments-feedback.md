@@ -1715,11 +1715,17 @@ pub struct CreateExperimentRequest {
 // The whole request is at most 256 KiB of JSON, metadata included (`invalid_input`).
 ```
 
-Experiments started through the server run in the server process under the run
-execution limits of RFC 0012, one experiment's items counting against its tenant's live
-run limit. A tenant runs at most 4 experiments at once (configurable on
-`ServerBuilder`); one more answers `rate_limited`, whatever the target, so scorer-target
-experiments that start no runs are bounded too.
+Experiments started through the server run in the server process, on a task that
+outlives the request, with `ExperimentRunner::run`. Their runs are stored like any
+other (with `Run.experiment` set) but are not live runs of RFC 0012's run manager: they
+stream to no client, so an experiment's load is bounded by its `concurrency` and by the
+experiments a tenant runs at once. A tenant runs at most 4 experiments at once on one
+server (`ServerBuilder::max_experiments_per_tenant`); one more answers `rate_limited`,
+whatever the target, so scorer-target experiments that start no runs are bounded too.
+The route answers `201` with the experiment once it runs (or is already over), so it can
+be read right away; an unknown agent or scorer is `invalid_input`, and a server without
+dataset, experiment and score stores answers `unsupported`. Scorers are registered with
+`ServerBuilder::scorer` until `App::scorer` arrives with online scoring.
 
 RFC 0012's claims are keyed by run, so experiments get their own small lease in
 `ExperimentStore`, with the same `ttl` and store clock as RFC 0012's claims but no

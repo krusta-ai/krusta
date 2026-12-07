@@ -462,6 +462,35 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const cancelled = await ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path: running } }));
     expect(cancelled.cancel_requested).toBe(true);
     await rejects(ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path } })), 409, "conflict");
+    // An experiment started on the server: `echo` over a dataset of one item.
+    const dataset = await ok(raw.POST("/v1/datasets", { body: { name: `contract-experiment-${unique}` } }));
+    await ok(
+      raw.POST("/v1/datasets/{dataset_id}/items", {
+        params: { path: { dataset_id: dataset.id } },
+        body: { upsert: [{ input: "hi", ground_truth: "hi", source: { type: "manual" } }] },
+      }),
+    );
+    const started = await ok(
+      raw.POST("/v1/experiments", {
+        body: {
+          name: "contract",
+          dataset_id: dataset.id,
+          target: { type: "agent", agent_id: "echo" },
+          scorers: ["equals_expected"],
+          config: {
+            concurrency: 4,
+            item_timeout_ms: 300_000,
+            scorer_timeout_ms: 60_000,
+            hook_timeout_ms: 60_000,
+            max_retries: 1,
+            persistence: "full",
+            unmocked_tool_policy: "allow",
+          },
+        },
+      }),
+    );
+    expect(started.dataset_version).toBe(1);
+    expect(started.target).toEqual({ type: "agent", agent_id: "echo" });
     // A delete is idempotent: an unknown experiment answers 204.
     await ok(raw.DELETE("/v1/experiments/{experiment_id}", { params: { path: { experiment_id: "no-such-experiment" } } }));
     await rejects(
@@ -541,6 +570,12 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const experimentPath = { experiment_id: "no-such-experiment" };
     calls.push(
       () => ok(raw.GET("/v1/experiments")),
+      () =>
+        ok(
+          raw.POST("/v1/experiments", {
+            body: { name: "x", dataset_id: "d", target: { type: "agent", agent_id: "echo" }, scorers: ["s"] },
+          }),
+        ),
       () => ok(raw.POST("/v1/experiments/compare", { body: { baseline: "a", experiments: ["b"] } })),
       () => ok(raw.GET("/v1/experiments/{experiment_id}", { params: { path: experimentPath } })),
       () => ok(raw.DELETE("/v1/experiments/{experiment_id}", { params: { path: experimentPath } })),

@@ -63,6 +63,7 @@ use krusta_core::connector::{
 use krusta_core::memory::MemoryStore;
 use krusta_core::observe::RetentionPolicy;
 use krusta_core::runner::AgentRunner;
+use krusta_core::score::Scorer;
 use krusta_core::{Error, ErrorCode, Result};
 use tower::{Layer, Service};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
@@ -128,6 +129,7 @@ pub struct ServerBuilder {
     trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
     evals: state::EvalStores,
+    scorers: Vec<Arc<dyn Scorer>>,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
@@ -270,6 +272,23 @@ impl ServerBuilder {
         self
     }
 
+    /// Registers a scorer by its name (RFC 0017), for experiments started on the server
+    /// (`POST /v1/experiments`): as one of their scorers, or as the target of a scorer
+    /// experiment. Two scorers with the same name make [`build`](Self::build) fail with
+    /// `conflict`.
+    pub fn scorer(mut self, scorer: Arc<dyn Scorer>) -> Self {
+        self.scorers.push(scorer);
+        self
+    }
+
+    /// How many experiments one tenant runs at once on this server (RFC 0017); one more
+    /// answers `rate_limited`, whatever its target. Default 4. Zero makes
+    /// [`build`](Self::build) fail with `invalid_input`.
+    pub fn max_experiments_per_tenant(mut self, max: usize) -> Self {
+        self.evals.max_experiments_per_tenant = max;
+        self
+    }
+
     /// Records audit events in `sink` (RFC 0011). Without a sink nothing is recorded.
     ///
     /// - Each approval or rejection of a pending tool call, before the agent resumes: a
@@ -396,6 +415,7 @@ impl ServerBuilder {
     pub fn build(self) -> Result<Server> {
         self.streams.validate()?;
         self.recovery.validate()?;
+        self.evals.validate()?;
         self.check_traces()?;
         let store: Arc<dyn Store> = match self.store {
             StoreChoice::Given(store) => store,
@@ -406,20 +426,17 @@ impl ServerBuilder {
                 ));
             }
         };
-        let mut agents = BTreeMap::new();
-        for agent in self.agents {
-            match agents.entry(agent.id().clone()) {
-                Entry::Occupied(e) => {
-                    return Err(Error::conflict(format!(
-                        "two agents have the id `{}`",
-                        e.key()
-                    )));
-                }
-                Entry::Vacant(e) => {
-                    e.insert(agent);
-                }
-            }
-        }
+        let agents = registry(
+            self.agents,
+            |agent| agent.id().clone(),
+            "two agents have the id",
+        )?;
+        let mut evals = self.evals;
+        evals.scorers = registry(
+            self.scorers,
+            |scorer| scorer.info().name.clone(),
+            "two scorers have the name",
+        )?;
         let has_auth = self.auth.is_some();
         let runs = Arc::new(RunManager::new(
             Arc::clone(&store),
@@ -435,7 +452,7 @@ impl ServerBuilder {
                 timeout: self.trace_timeout,
             },
             self.audit,
-            self.evals,
+            evals,
         );
 
         let auth_state = auth::AuthState {
@@ -478,6 +495,27 @@ impl ServerBuilder {
             trace_retention: self.trace_retention,
         })
     }
+}
+
+/// `items` by `key`; two with the same key are `conflict`, the message starting with
+/// `twice` and naming the key.
+fn registry<K: Ord + std::fmt::Display, V>(
+    items: Vec<V>,
+    key: impl Fn(&V) -> K,
+    twice: &str,
+) -> Result<BTreeMap<K, V>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        match map.entry(key(&item)) {
+            Entry::Occupied(e) => {
+                return Err(Error::conflict(format!("{twice} `{}`", e.key())));
+            }
+            Entry::Vacant(e) => {
+                e.insert(item);
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Axum panics when merged routers overlap; turn that into a `conflict` error.
@@ -548,6 +586,7 @@ impl Server {
             trace_timeout: traces::DEFAULT_QUERY_TIMEOUT,
             audit: None,
             evals: state::EvalStores::default(),
+            scorers: Vec::new(),
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),

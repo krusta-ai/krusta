@@ -9,6 +9,7 @@
 //! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`). Its user is the tenant's
 //!   owner, so the dataset, score and experiment routes, which need that role, answer too.
 //! - Datasets and scores in memory, empty at start.
+//! - Scorer `equals_expected`, for experiments started on the server.
 //! - Experiments in memory, with three preloaded on dataset `ds_preloaded` (see
 //!   [`preload_experiments`]): `exp_preloaded_baseline` and `exp_preloaded_candidate`,
 //!   completed with one scored item each, and `exp_preloaded_running`, running with no
@@ -314,6 +315,7 @@ async fn main() -> Result<()> {
         .datasets(Arc::new(MemoryDatasetStore::default()))
         .scores(Arc::new(MemoryScoreStore::default()))
         .experiments(experiments)
+        .scorer(Arc::new(krusta_evals::checks::equals_expected()))
         .auth(Arc::new(OwnerAuth(SimpleAuth::new().token(token, USER)?)))
         .build()?;
 

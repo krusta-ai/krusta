@@ -656,6 +656,32 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/PolicyDenied" }
         default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: startExperiment
+      summary: Start an experiment on the server
+      description: >
+        Runs a registered agent, or a scorer registered on the server (to calibrate it),
+        over a dataset version (default: the latest) in the server process, scoring each
+        item with registered scorers. Answers once the experiment runs; follow it with
+        `GET /v1/experiments/{experiment_id}`. An unknown agent or scorer is 400
+        invalid_input, a `custom` or `workflow` target 501 unsupported, and a tenant
+        already running its limit of experiments on this server (default 4) 429
+        rate_limited. Answers 501 unsupported when the server keeps no datasets,
+        experiments or scores.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/CreateExperimentRequest.schema.json" }
+      responses:
+        "201":
+          description: The experiment, running (or already over).
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Experiment.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/experiments/compare:
     post:
       operationId: compareExperiments
