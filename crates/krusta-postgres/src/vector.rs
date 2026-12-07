@@ -4,22 +4,22 @@ use std::fmt::Write as _;
 use async_trait::async_trait;
 use krusta_core::connector::{
     DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
-    ensure_local_tenant,
 };
 use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio_postgres::types::{Json, ToSql};
 
-use crate::{Param, PgPool, execute, get, query_opt};
+use crate::{Param, PgPool, db_error, execute, get, pool_error, query_opt};
 
 /// Largest dimension pgvector stores in a `vector` column.
 const MAX_DIMENSIONS: usize = 16_000;
 
 /// A [`VectorStore`] on Postgres with [pgvector](https://github.com/pgvector/pgvector).
 ///
-/// All indexes share one table (`krusta_vectors`), keyed by index name, plus a registry
-/// table (`krusta_vector_indexes`) with each index's dimensions and metric. Index names are
+/// All indexes share one table (`krusta_vectors`), keyed by tenant and index name, plus a
+/// registry table (`krusta_vector_indexes`) with each index's dimensions and metric, keyed
+/// by tenant and name (RFC 0011): the same name in two tenants is two indexes. Index names are
 /// always bound parameters, never part of the SQL text, so any string is a valid name.
 ///
 /// Search is exact (a scan of the index's rows, ordered by score). Filters become SQL over
@@ -58,11 +58,12 @@ impl PostgresVectorStore {
     }
 
     /// Reads an index's settings; unknown indexes are `not_found`.
-    async fn settings(&self, index: &str) -> Result<(usize, DistanceMetric)> {
+    async fn settings(&self, tenant: &TenantId, index: &str) -> Result<(usize, DistanceMetric)> {
         let row = query_opt(
             &self.pool,
-            "SELECT dimensions, metric FROM krusta_vector_indexes WHERE name = $1::TEXT",
-            &[&index],
+            "SELECT dimensions, metric FROM krusta_vector_indexes \
+             WHERE tenant_id = $1::TEXT AND name = $2::TEXT",
+            &[&tenant.as_str(), &index],
         )
         .await?
         .ok_or_else(|| Error::not_found("index", index))?;
@@ -217,7 +218,6 @@ impl VectorStore for PostgresVectorStore {
         dimensions: usize,
         metric: DistanceMetric,
     ) -> Result<()> {
-        ensure_local_tenant(tenant, "PostgresVectorStore")?;
         if dimensions == 0 || dimensions > MAX_DIMENSIONS {
             return Err(Error::invalid_input(format!(
                 "dimensions must be between 1 and {MAX_DIMENSIONS}, got {dimensions}"
@@ -229,11 +229,11 @@ impl VectorStore for PostgresVectorStore {
         // `RETURNING` produce the row in both cases, atomically.
         let row = query_opt(
             &self.pool,
-            "INSERT INTO krusta_vector_indexes (name, dimensions, metric) \
-             VALUES ($1::TEXT, $2::INTEGER, $3::TEXT) \
-             ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
+            "INSERT INTO krusta_vector_indexes (tenant_id, name, dimensions, metric) \
+             VALUES ($4::TEXT, $1::TEXT, $2::INTEGER, $3::TEXT) \
+             ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
              RETURNING dimensions, metric",
-            &[&index, &dims, &metric_name(metric)],
+            &[&index, &dims, &metric_name(metric), &tenant.as_str()],
         )
         .await?
         .ok_or_else(|| {
@@ -254,8 +254,7 @@ impl VectorStore for PostgresVectorStore {
     }
 
     async fn upsert(&self, tenant: &TenantId, index: &str, records: &[VectorRecord]) -> Result<()> {
-        ensure_local_tenant(tenant, "PostgresVectorStore")?;
-        let (dimensions, _) = self.settings(index).await?;
+        let (dimensions, _) = self.settings(tenant, index).await?;
         // Validate everything before writing anything. A later record with the same id
         // wins, as with repeated single upserts.
         let encoded = records
@@ -284,12 +283,12 @@ impl VectorStore for PostgresVectorStore {
         }
         execute(
             &self.pool,
-            "INSERT INTO krusta_vectors (index_name, id, embedding, metadata) \
-             SELECT $1::TEXT, id, embedding::vector, metadata \
+            "INSERT INTO krusta_vectors (tenant_id, index_name, id, embedding, metadata) \
+             SELECT $5::TEXT, $1::TEXT, id, embedding::vector, metadata \
              FROM UNNEST($2::TEXT[], $3::TEXT[], $4::JSONB[]) AS t(id, embedding, metadata) \
-             ON CONFLICT (index_name, id) DO UPDATE \
+             ON CONFLICT (tenant_id, index_name, id) DO UPDATE \
              SET embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata",
-            &[&index, &ids, &vectors, &metadata],
+            &[&index, &ids, &vectors, &metadata, &tenant.as_str()],
         )
         .await?;
         Ok(())
@@ -301,18 +300,16 @@ impl VectorStore for PostgresVectorStore {
         index: &str,
         query: &VectorQuery,
     ) -> Result<Vec<VectorMatch>> {
-        if !tenant.is_local() {
-            return Err(Error::not_found("index", index));
-        }
-        let (dimensions, metric) = self.settings(index).await?;
+        let (dimensions, metric) = self.settings(tenant, index).await?;
         let mut sql = SqlBuilder::default();
         sql.bind(encode_vector(index, dimensions, &query.vector)?);
+        let tenant_param = sql.bind(tenant.as_str().to_owned());
         let index_param = sql.bind(index.to_owned());
         let limit_param = sql.bind(i64::from(query.top_k));
         let _ = write!(
             sql.sql,
             "SELECT id, ({score})::REAL AS score, metadata FROM krusta_vectors \
-             WHERE index_name = {index_param}::TEXT AND ",
+             WHERE tenant_id = {tenant_param}::TEXT AND index_name = {index_param}::TEXT AND ",
             score = score_sql(metric)
         );
         match &query.filter {
@@ -325,11 +322,11 @@ impl VectorStore for PostgresVectorStore {
         );
 
         // Filters make many distinct statements, so this one is not cached per connection.
-        let client = self.pool.get().await.map_err(Error::backend)?;
+        let client = self.pool.get().await.map_err(pool_error)?;
         client
             .query(&sql.sql, &sql.params())
             .await
-            .map_err(Error::backend)?
+            .map_err(db_error)?
             .iter()
             .map(|row| {
                 let Json(metadata): Json<Map<String, Value>> = get(row, 2)?;
@@ -343,12 +340,12 @@ impl VectorStore for PostgresVectorStore {
     }
 
     async fn delete(&self, tenant: &TenantId, index: &str, ids: &[String]) -> Result<()> {
-        ensure_local_tenant(tenant, "PostgresVectorStore")?;
-        self.settings(index).await?;
+        self.settings(tenant, index).await?;
         execute(
             &self.pool,
-            "DELETE FROM krusta_vectors WHERE index_name = $1::TEXT AND id = ANY($2::TEXT[])",
-            &[&index, &ids],
+            "DELETE FROM krusta_vectors \
+             WHERE tenant_id = $3::TEXT AND index_name = $1::TEXT AND id = ANY($2::TEXT[])",
+            &[&index, &ids, &tenant.as_str()],
         )
         .await?;
         Ok(())

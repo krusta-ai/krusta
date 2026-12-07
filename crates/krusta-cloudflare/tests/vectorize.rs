@@ -36,7 +36,11 @@ fn store() -> Option<VectorizeStore> {
     }
     let client = CloudflareClient::from_env().unwrap();
     // Vectorize has taken over two minutes to apply a mutation on a new index.
-    Some(VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(300)))
+    Some(
+        VectorizeStore::new(client)
+            .with_mutation_wait(Duration::from_secs(300))
+            .unwrap(),
+    )
 }
 
 /// The whole conformance suite. Its filter check accepts `unsupported` for `Or` and `Not`,
@@ -313,7 +317,9 @@ async fn start_fake_vectorize() -> (FakeVectorize, VectorizeStore) {
     let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token")
         .unwrap()
         .with_api_base(format!("http://{addr}/client/v4"));
-    let store = VectorizeStore::new(client).with_mutation_wait(Duration::from_secs(5));
+    let store = VectorizeStore::new(client)
+        .with_mutation_wait(Duration::from_secs(5))
+        .unwrap();
     (fake, store)
 }
 

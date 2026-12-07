@@ -144,8 +144,8 @@ pub enum Priority {
 pub struct Ticket {
     /// The ticket id, for example `T-1`.
     pub id: String,
-    /// The customer: the resource of the run, or `anonymous` without one.
-    pub customer: String,
+    /// The customer: the resource of the run, if it has one.
+    pub customer: Option<ResourceId>,
     /// What the customer needs, in one sentence.
     pub summary: String,
     /// How urgent it is.
@@ -169,7 +169,12 @@ impl TicketDesk {
     /// Files a ticket and returns it, with the next id.
     ///
     /// Fails with `internal` when a thread panicked while filing a ticket.
-    pub fn open(&self, customer: String, summary: String, priority: Priority) -> Result<Ticket> {
+    pub fn open(
+        &self,
+        customer: Option<ResourceId>,
+        summary: String,
+        priority: Priority,
+    ) -> Result<Ticket> {
         let mut tickets = self.tickets.lock().map_err(poisoned)?;
         let ticket = Ticket {
             id: format!("T-{}", tickets.len() + 1),
@@ -242,13 +247,9 @@ impl TypedTool for OpenTicket {
         if summary.is_empty() {
             return Err(Error::invalid_input("summary is empty"));
         }
-        let customer = ctx
-            .resource_id
-            .as_ref()
-            .map_or("anonymous", ResourceId::as_str);
         let ticket = self
             .desk
-            .open(customer.to_owned(), summary.to_owned(), input.priority)?;
+            .open(ctx.resource_id.clone(), summary.to_owned(), input.priority)?;
         Ok(OpenTicketOutput {
             ticket_id: ticket.id,
         })

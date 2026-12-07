@@ -407,6 +407,51 @@ fn zero_response_limit_is_rejected() {
     assert_eq!(err.code(), ErrorCode::InvalidInput);
 }
 
+#[test]
+fn zero_timeouts_and_bad_urls_are_rejected() {
+    let base = DaytonaConfig::new("k");
+    let mut cases = Vec::new();
+    for name in ["request_timeout", "start_timeout", "connect_timeout"] {
+        let mut config = base.clone();
+        match name {
+            "request_timeout" => config.request_timeout = Duration::ZERO,
+            "start_timeout" => config.start_timeout = Duration::ZERO,
+            _ => config.connect_timeout = Duration::ZERO,
+        }
+        cases.push((format!("zero {name}"), config));
+    }
+    for url in ["not a url", "app.daytona.io/api", "ftp://example.com/api"] {
+        let mut config = base.clone();
+        config.api_url = url.to_owned();
+        cases.push((format!("api_url {url:?}"), config));
+    }
+    for (name, config) in cases {
+        let err = DaytonaProvider::new(config).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput, "{name}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn unreachable_host_fails_within_the_connect_timeout() {
+    // A non-routable address: the connection attempt hangs until a timeout.
+    let mut config = DaytonaConfig::new("k");
+    config.api_url = "http://10.255.255.1/api".to_owned();
+    config.request_timeout = Duration::from_secs(60);
+    config.connect_timeout = Duration::from_millis(200);
+    let provider = DaytonaProvider::new(config).unwrap();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.create(&SandboxSpec::default()),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "create did not fail within the connect timeout"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 #[tokio::test]
 async fn destroy_is_idempotent_and_404_is_ok() {
     let server = MockServer::start().await;
@@ -524,6 +569,58 @@ async fn start_timeout_deletes_the_sandbox() {
 }
 
 #[tokio::test]
+async fn dropped_create_still_deletes_the_sandbox() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "sbx-1", "state": "creating" })),
+        )
+        .mount(&server)
+        .await;
+    // The sandbox never starts.
+    Mock::given(method("GET"))
+        .and(path("/api/sandbox/sbx-1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "sbx-1", "state": "creating" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/sandbox/sbx-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let mut config = config(&server);
+    config.start_timeout = Duration::from_secs(30);
+    let provider = DaytonaProvider::new(config).unwrap();
+    // The caller gives up (tool timeout, cancelled run) while the sandbox is starting.
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(300),
+        provider.create(&SandboxSpec::default()),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "create finished before it was cancelled"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let requests = server.received_requests().await.unwrap();
+        if requests.iter().any(|r| {
+            r.method == wiremock::http::Method::DELETE && r.url.path() == "/api/sandbox/sbx-1"
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sandbox was not deleted after create was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn invalid_sandbox_id_from_daytona_is_a_backend_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -546,4 +643,31 @@ async fn invalid_sandbox_id_from_daytona_is_a_backend_error() {
         std::error::Error::source(&err).is_some(),
         "the validation error is kept"
     );
+}
+
+#[tokio::test]
+async fn ids_from_daytona_cannot_leave_the_sandbox_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "../x", "state": "started" })),
+        )
+        .mount(&server)
+        .await;
+    let err = DaytonaProvider::new(config(&server))
+        .unwrap()
+        .create(&SandboxSpec::default())
+        .await
+        .err()
+        .expect("an invalid sandbox id was accepted");
+    assert_eq!(err.code(), ErrorCode::Backend);
+    for request in server.received_requests().await.unwrap() {
+        let path = request.url.path();
+        assert!(
+            path == "/api/sandbox" || path == "/api/sandbox/..%2Fx",
+            "{} {path} left the sandbox path",
+            request.method
+        );
+    }
 }

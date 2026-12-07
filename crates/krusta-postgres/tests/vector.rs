@@ -10,6 +10,7 @@ use common::TestDb;
 use krusta_core::connector::{DistanceMetric, Filter, VectorQuery, VectorRecord, VectorStore};
 use krusta_core::id::TenantId;
 use krusta_postgres::PostgresVectorStore;
+use krusta_postgres::tokio_postgres::Config;
 use serde_json::{Map, json};
 
 async fn store(db: &TestDb) -> PostgresVectorStore {
@@ -155,5 +156,135 @@ async fn filters_treat_missing_fields_like_memory() {
         .unwrap();
     let ids: Vec<_> = matches.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["untagged"]);
+    db.drop().await;
+}
+
+/// The conformance checks for tenants skip a store answering `unsupported`; this proves
+/// `PostgresVectorStore` keeps an index per tenant, so the checks of
+/// `vector_store_conforms` really run.
+#[tokio::test]
+async fn indexes_in_another_tenant_are_supported() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let acme = TenantId::try_from("acme").unwrap();
+    let query = VectorQuery {
+        vector: vec![1.0, 0.0],
+        top_k: 10,
+        filter: None,
+    };
+    store
+        .create_index(&acme, "docs", 2, DistanceMetric::Cosine)
+        .await
+        .unwrap();
+    store
+        .upsert(&acme, "docs", &[record("a", vec![1.0, 0.0])])
+        .await
+        .unwrap();
+    let matches = store.query(&acme, "docs", &query).await.unwrap();
+    assert_eq!(matches.len(), 1);
+    let err = store
+        .query(&TenantId::local(), "docs", &query)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), krusta_core::ErrorCode::NotFound);
+    db.drop().await;
+}
+
+/// Indexes and records written before tenants stay in `default` after the migration.
+#[tokio::test]
+async fn the_tenant_migration_keeps_existing_indexes_in_default() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let client = db.pool.get().await.unwrap();
+    client
+        .batch_execute(krusta_postgres::schema::VECTOR)
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO krusta_vector_indexes (name, dimensions, metric) \
+             VALUES ('docs', 2, 'cosine'); \
+             INSERT INTO krusta_vectors (index_name, id, embedding) \
+             VALUES ('docs', 'a', '[1,0]');",
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let store = store(&db).await;
+    let query = VectorQuery {
+        vector: vec![1.0, 0.0],
+        top_k: 10,
+        filter: None,
+    };
+    let matches = store
+        .query(&TenantId::local(), "docs", &query)
+        .await
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    // The same name in another tenant is another index, without the records of `default`.
+    let acme = TenantId::try_from("acme").unwrap();
+    store
+        .create_index(&acme, "docs", 2, DistanceMetric::Euclidean)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.query(&acme, "docs", &query).await.unwrap(),
+        Vec::new()
+    );
+    let err = store
+        .create_index(&TenantId::local(), "docs", 2, DistanceMetric::Euclidean)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        krusta_core::ErrorCode::Conflict,
+        "default keeps its settings"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_query_cancelled_by_the_statement_timeout_fails_with_timeout() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    store
+        .create_index(&TenantId::local(), "docs", 2, DistanceMetric::Cosine)
+        .await
+        .unwrap();
+
+    // A second store whose statements time out after 200 ms.
+    let mut config: Config = std::env::var(common::ENV).unwrap().parse().unwrap();
+    config.options(format!(
+        "-c search_path={},public -c statement_timeout=200",
+        db.schema
+    ));
+    let bounded = PostgresVectorStore::from_pool(common::pool(config, 1));
+
+    // Holding an exclusive lock on the records makes the query wait until it is cancelled.
+    let mut client = db.pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE krusta_vectors IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let err = bounded
+        .query(
+            &TenantId::local(),
+            "docs",
+            &VectorQuery {
+                vector: vec![1.0, 0.0],
+                top_k: 5,
+                filter: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), krusta_core::ErrorCode::Timeout, "{err}");
+    tx.rollback().await.unwrap();
+    drop(client);
     db.drop().await;
 }

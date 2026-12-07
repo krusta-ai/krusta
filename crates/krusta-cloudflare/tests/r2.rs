@@ -31,6 +31,8 @@ use krusta_cloudflare::{MAX_RESPONSE_BYTES, R2BlobStore, R2Credentials};
 use krusta_core::ErrorCode;
 use krusta_core::connector::BlobStore;
 use krusta_core::id::TenantId;
+use krusta_core::message::BlobKey;
+use std::num::NonZeroUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn var(name: &str) -> Option<String> {
@@ -71,7 +73,7 @@ async fn r2_blob_store_conforms() {
 async fn keys_with_special_characters_round_trip() {
     let Some(store) = store().await else { return };
     let root = krusta_testkit::blob::folder("special");
-    let key = format!("{root}a b/ü+%&=?#~.txt");
+    let key = BlobKey::try_from(format!("{root}a b/ü+%&=?#~.txt")).unwrap();
     store
         .put(&TenantId::local(), &key, b"x".to_vec(), Some("text/plain"))
         .await
@@ -115,7 +117,10 @@ async fn wrong_credentials_are_unauthorized() {
             region.clone(),
         )
         .unwrap();
-        let err = store.get(&TenantId::local(), "anything").await.unwrap_err();
+        let err = store
+            .get(&TenantId::local(), &BlobKey::try_from("anything").unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unauthorized, "{case}: {err}");
     }
 }
@@ -138,7 +143,7 @@ async fn stalled_requests_fail_with_timeout() {
         .unwrap();
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        store.get(&TenantId::local(), "k"),
+        store.get(&TenantId::local(), &BlobKey::try_from("k").unwrap()),
     )
     .await
     .expect("the store's own timeout fires first")
@@ -210,13 +215,77 @@ async fn oversized_listings_fail_with_backend() {
     assert!(err.to_string().contains("larger than"), "{err}");
 }
 
+/// Runs without an S3 service: an object that another client wrote under a key that is
+/// not a valid `BlobKey` fails the listing with `backend`, keeping the key error as its
+/// source, instead of reaching callers as a key Krusta would never build.
+#[tokio::test]
+async fn a_listed_key_that_is_not_a_blob_key_fails_with_backend() {
+    let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents>\
+        <Key>../x</Key><Size>1</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
+        </Contents></ListBucketResult>";
+    // One chunk holding the whole listing; the helper sends the closing chunk.
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{xml}\r\n",
+        xml.len()
+    );
+    let store = offline_store(&answering_server(head, 0).await);
+    let page = krusta_core::page::PageRequest::first(10);
+    let err = store.list(&TenantId::local(), "", &page).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(std::error::Error::source(&err).is_some(), "{err}");
+}
+
+/// Runs without an S3 service: `get` refuses an object one byte over the configured limit,
+/// whether or not the server announces its size, and reads one at the limit.
+#[tokio::test]
+async fn objects_over_the_limit_fail_with_backend() {
+    const MIB: usize = 1024 * 1024;
+    let tenant = TenantId::local();
+    let one_byte_under = NonZeroUsize::new(MIB - 1).unwrap();
+
+    let announced = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {MIB}\r\n\r\n"
+    );
+    let store =
+        offline_store(&answering_server(announced, 0).await).with_max_object_bytes(one_byte_under);
+    let err = store
+        .get(&tenant, &BlobKey::try_from("k").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("larger than"), "{err}");
+
+    let chunked = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    let endpoint = answering_server(chunked, 1).await;
+    let store = offline_store(&endpoint).with_max_object_bytes(one_byte_under);
+    let err = store
+        .get(&tenant, &BlobKey::try_from("k").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend, "{err}");
+    assert!(err.to_string().contains("larger than"), "{err}");
+
+    let store = offline_store(&endpoint).with_max_object_bytes(NonZeroUsize::new(MIB).unwrap());
+    let blob = store
+        .get(&tenant, &BlobKey::try_from("k").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blob.bytes.len(), MIB);
+}
+
 /// Runs without an S3 service: a huge error body still gives the HTTP status's error. (Only
 /// its first 64 KiB are read; this test checks the mapping, not the memory bound.)
 #[tokio::test]
 async fn huge_error_bodies_keep_the_status_error() {
     let head = String::from("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n");
     let store = offline_store(&answering_server(head, 40).await);
-    let err = store.get(&TenantId::local(), "k").await.unwrap_err();
+    let err = store
+        .get(&TenantId::local(), &BlobKey::try_from("k").unwrap())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unauthorized, "{err}");
 }
 
@@ -351,6 +420,10 @@ fn acme() -> TenantId {
     TenantId::try_from("acme").unwrap()
 }
 
+fn key(key: &str) -> BlobKey {
+    BlobKey::try_from(key).unwrap()
+}
+
 /// `default` keeps the bucket root (where files written before tenants existed are, so
 /// they stay in `default`); another tenant writes under `_krusta/tenants/<tenant>/`.
 #[tokio::test]
@@ -362,7 +435,7 @@ async fn tenants_and_resources_are_supported() {
     store
         .put(
             &acme(),
-            "reports/1.txt",
+            &key("reports/1.txt"),
             b"acme".to_vec(),
             Some("text/plain"),
         )
@@ -371,7 +444,7 @@ async fn tenants_and_resources_are_supported() {
     store
         .put(
             &TenantId::local(),
-            "reports/1.txt",
+            &key("reports/1.txt"),
             b"default".to_vec(),
             None,
         )
@@ -386,17 +459,27 @@ async fn tenants_and_resources_are_supported() {
         ]
     );
 
-    let old = store.get(&TenantId::local(), "reports/old.txt").await;
+    let old = store.get(&TenantId::local(), &key("reports/old.txt")).await;
     assert_eq!(old.unwrap().unwrap().bytes, b"old");
-    assert_eq!(store.get(&acme(), "reports/old.txt").await.unwrap(), None);
-    let blob = store.get(&acme(), "reports/1.txt").await.unwrap().unwrap();
+    assert_eq!(
+        store.get(&acme(), &key("reports/old.txt")).await.unwrap(),
+        None
+    );
+    let blob = store
+        .get(&acme(), &key("reports/1.txt"))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (blob.meta.key.as_str(), blob.bytes),
         ("reports/1.txt", b"acme".to_vec())
     );
 
     let keys = |page: krusta_core::page::Page<krusta_core::connector::BlobMeta>| {
-        page.items.into_iter().map(|m| m.key).collect::<Vec<_>>()
+        page.items
+            .into_iter()
+            .map(|m| String::from(m.key))
+            .collect::<Vec<_>>()
     };
     let first = krusta_core::page::PageRequest::first(10);
     let listed = store.list(&TenantId::local(), "", &first).await.unwrap();
@@ -404,10 +487,13 @@ async fn tenants_and_resources_are_supported() {
     let listed = store.list(&acme(), "", &first).await.unwrap();
     assert_eq!(keys(listed), ["reports/1.txt"]);
 
-    store.delete(&acme(), "reports/old.txt").await.unwrap();
+    store
+        .delete(&acme(), &key("reports/old.txt"))
+        .await
+        .unwrap();
     assert!(
         store
-            .get(&TenantId::local(), "reports/old.txt")
+            .get(&TenantId::local(), &key("reports/old.txt"))
             .await
             .unwrap()
             .is_some()
@@ -420,16 +506,17 @@ async fn tenants_and_resources_are_supported() {
 async fn default_cannot_reach_other_tenants_files() {
     let (fake, store) = start_fake_s3().await;
     store
-        .put(&acme(), "k", b"acme".to_vec(), None)
+        .put(&acme(), &key("k"), b"acme".to_vec(), None)
         .await
         .unwrap();
     let local = TenantId::local();
     let theirs = "_krusta/tenants/acme/k";
-    let put = store.put(&local, theirs, b"x".to_vec(), None).await;
+    let their_key = key(theirs);
+    let put = store.put(&local, &their_key, b"x".to_vec(), None).await;
     assert_eq!(put.unwrap_err().code(), ErrorCode::InvalidInput);
-    let got = store.get(&local, theirs).await;
+    let got = store.get(&local, &their_key).await;
     assert_eq!(got.unwrap_err().code(), ErrorCode::InvalidInput);
-    let deleted = store.delete(&local, theirs).await;
+    let deleted = store.delete(&local, &their_key).await;
     assert_eq!(deleted.unwrap_err().code(), ErrorCode::InvalidInput);
     let first = krusta_core::page::PageRequest::first(10);
     for prefix in ["_krusta/tenants/", "_krusta/tenants/acme/"] {
@@ -446,7 +533,7 @@ async fn default_listings_skip_other_tenants_files() {
     let (fake, store) = start_fake_s3().await;
     for i in 0..7 {
         store
-            .put(&acme(), &format!("f{i}"), b"x".to_vec(), None)
+            .put(&acme(), &key(&format!("f{i}")), b"x".to_vec(), None)
             .await
             .unwrap();
     }
@@ -460,7 +547,7 @@ async fn default_listings_skip_other_tenants_files() {
         loop {
             let listed = store.list(&TenantId::local(), "", &page).await.unwrap();
             assert!(!listed.items.is_empty() || listed.next_cursor.is_none());
-            seen.extend(listed.items.into_iter().map(|m| m.key));
+            seen.extend(listed.items.into_iter().map(|m| String::from(m.key)));
             match listed.next_cursor {
                 Some(cursor) => page.cursor = Some(cursor),
                 None => break,
@@ -475,9 +562,10 @@ async fn default_listings_skip_other_tenants_files() {
 #[tokio::test]
 async fn the_tenant_prefix_counts_toward_the_key_limit() {
     let store = offline_store("http://127.0.0.1:1");
-    let key = "k".repeat(1024);
+    // The longest `BlobKey`: valid alone, too long once the tenant prefix is added.
+    let longest = key(&"k".repeat(krusta_core::message::MAX_BLOB_KEY_LEN));
     let err = store
-        .put(&acme(), &key, Vec::new(), None)
+        .put(&acme(), &longest, Vec::new(), None)
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");

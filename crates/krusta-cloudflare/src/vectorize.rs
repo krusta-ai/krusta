@@ -189,7 +189,7 @@ struct IndexInfo {
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// let store = VectorizeStore::new(CloudflareClient::from_env()?)
-///     .with_mutation_wait(Duration::from_secs(300));
+///     .with_mutation_wait(Duration::from_secs(300))?;
 /// // Indexes are kept per tenant: `docs` of `acme` is not `docs` of another tenant.
 /// let tenant = TenantId::try_from("acme")?;
 /// store.create_index(&tenant, "docs", 32, DistanceMetric::Cosine).await?;
@@ -446,10 +446,28 @@ impl VectorizeStore {
 
     /// After every upsert or delete, waits up to `timeout` until Vectorize has applied the
     /// mutation, so that the next query sees it.
-    #[must_use]
-    pub fn with_mutation_wait(mut self, timeout: Duration) -> Self {
+    ///
+    /// Fails with `invalid_input` when `timeout` is zero: the write would then report
+    /// `timeout` for a mutation Vectorize accepted.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use krusta_cloudflare::{CloudflareClient, VectorizeStore};
+    /// use krusta_core::ErrorCode;
+    ///
+    /// let client = CloudflareClient::new("0123456789abcdef0123456789abcdef", "token")?;
+    /// let store = VectorizeStore::new(client.clone()).with_mutation_wait(Duration::from_secs(60))?;
+    /// let zero = VectorizeStore::new(client).with_mutation_wait(Duration::ZERO);
+    /// assert_eq!(zero.unwrap_err().code(), ErrorCode::InvalidInput);
+    /// # let _ = store;
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn with_mutation_wait(mut self, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::invalid_input("the mutation wait must not be zero"));
+        }
         self.mutation_wait = Some(timeout);
-        self
+        Ok(self)
     }
 
     /// Stops `upsert` from creating metadata indexes on its own.
@@ -804,6 +822,18 @@ mod tests {
             .unwrap()
             .with_api_base("http://127.0.0.1:9");
         VectorizeStore::new(client)
+    }
+
+    #[test]
+    fn a_zero_mutation_wait_is_invalid_input() {
+        let err = offline_store()
+            .with_mutation_wait(Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        let store = offline_store()
+            .with_mutation_wait(Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(store.mutation_wait, Some(Duration::from_millis(1)));
     }
 
     #[tokio::test]

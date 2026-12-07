@@ -1,11 +1,13 @@
 //! [`R2BlobStore`]: files in a Cloudflare R2 bucket, over R2's S3-compatible API.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::connector::{Blob, BlobMeta, BlobStore};
 use krusta_core::id::TenantId;
+use krusta_core::message::BlobKey;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -15,7 +17,8 @@ use serde::Deserialize;
 
 use crate::client::{
     CloudflareClient, DEFAULT_REQUEST_TIMEOUT, ENV_ACCOUNT_ID, check_account_id, env_var,
-    http_client, network_error, read_body, read_error_body, status_error, truncate,
+    http_client, network_error, read_body, read_body_capped, read_error_body, status_error,
+    truncate,
 };
 use crate::sigv4::{
     EMPTY_SHA256, SignRequest, SigningKey, canonical_query, encode_path, sha256_hex, sign,
@@ -27,8 +30,16 @@ pub const ENV_R2_ACCESS_KEY_ID: &str = "CLOUDFLARE_R2_ACCESS_KEY_ID";
 /// Environment variable holding the R2 secret access key.
 pub const ENV_R2_SECRET_ACCESS_KEY: &str = "CLOUDFLARE_R2_SECRET_ACCESS_KEY";
 
-/// Longest object key S3 and R2 accept, in bytes.
-const MAX_KEY_BYTES: usize = 1024;
+/// Largest object body [`R2BlobStore::get`](BlobStore::get) reads by default: 64 MiB. A
+/// larger object fails with `backend` without being buffered past this size. Change it with
+/// [`R2BlobStore::with_max_object_bytes`].
+pub const DEFAULT_MAX_OBJECT_BYTES: NonZeroUsize = match NonZeroUsize::new(64 * 1024 * 1024) {
+    Some(bytes) => bytes,
+    None => NonZeroUsize::MIN,
+};
+
+/// Longest object key S3 and R2 accept, in bytes, tenant prefix included.
+const MAX_OBJECT_KEY_BYTES: usize = 1024;
 
 /// Where the files of every tenant but `default` live: `_krusta/tenants/<tenant>/<key>`.
 /// `default` keeps the bucket root, so files written before tenants existed stay in
@@ -103,24 +114,28 @@ impl R2Credentials {
 ///   other tenant keeps them under `_krusta/tenants/<tenant>/`, a prefix that `default`
 ///   cannot use: its keys starting with `_krusta/tenants/` fail with `invalid_input`, and
 ///   its listings skip that prefix. Returned keys never include the tenant.
-/// - Keys must be 1 to 1024 bytes once stored (for a tenant other than `default`, the
-///   tenant prefix counts too) and cannot contain `.` or `..` path segments (URLs would
-///   normalize them away); such keys fail with `invalid_input`.
+/// - Keys are [`BlobKey`]s, so they never hold a `.` or `..` segment that a URL would
+///   normalize away. Once stored they must also fit R2's 1024-byte limit with the tenant
+///   prefix (for a tenant other than `default`); a longer one fails with `invalid_input`.
+///   A listed object whose key is not a valid `BlobKey` (written by another client) fails
+///   the listing with `backend`.
 ///
 /// ```no_run
 /// use krusta_cloudflare::R2BlobStore;
 /// use krusta_core::connector::BlobStore;
 /// use krusta_core::id::TenantId;
+/// use krusta_core::message::BlobKey;
 ///
 /// # async fn demo() -> krusta_core::Result<()> {
 /// // CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY_ID, CLOUDFLARE_R2_SECRET_ACCESS_KEY.
 /// let blobs = R2BlobStore::from_env("my-bucket")?;
 /// // Files are kept per tenant: the same key in two tenants names two files.
 /// let tenant = TenantId::try_from("acme")?;
-/// blobs.put(&tenant, "reports/1.txt", b"hello".to_vec(), Some("text/plain")).await?;
-/// let blob = blobs.get(&tenant, "reports/1.txt").await?;
+/// let key = BlobKey::try_from("reports/1.txt")?;
+/// blobs.put(&tenant, &key, b"hello".to_vec(), Some("text/plain")).await?;
+/// let blob = blobs.get(&tenant, &key).await?;
 /// assert_eq!(blob.map(|b| b.bytes), Some(b"hello".to_vec()));
-/// assert!(blobs.get(&TenantId::local(), "reports/1.txt").await?.is_none());
+/// assert!(blobs.get(&TenantId::local(), &key).await?.is_none());
 /// # Ok(())
 /// # }
 /// ```
@@ -133,6 +148,8 @@ pub struct R2BlobStore {
     host: String,
     bucket: String,
     key: SigningKey,
+    /// Largest object body `get` reads.
+    max_object_bytes: NonZeroUsize,
 }
 
 impl fmt::Debug for R2BlobStore {
@@ -230,6 +247,15 @@ impl R2BlobStore {
         Ok(self)
     }
 
+    /// Replaces the largest object body `get` reads (default [`DEFAULT_MAX_OBJECT_BYTES`]).
+    /// A larger object fails with `backend`, checked against `Content-Length` before
+    /// reading and while reading, so no more than `max` bytes are buffered.
+    #[must_use]
+    pub fn with_max_object_bytes(mut self, max: NonZeroUsize) -> Self {
+        self.max_object_bytes = max;
+        self
+    }
+
     fn build(
         http: reqwest::Client,
         endpoint: &str,
@@ -266,6 +292,7 @@ impl R2BlobStore {
                 secret_access_key: credentials.secret_access_key,
                 region: region.into(),
             },
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
         })
     }
 
@@ -375,9 +402,11 @@ fn tenant_root(tenant: &TenantId) -> String {
     }
 }
 
-/// The object key that stores `key` for `tenant`, after checking it.
-fn object_key(tenant: &TenantId, key: &str) -> Result<String> {
-    check_key(key)?;
+/// The object key that stores `key` for `tenant`. The [`BlobKey`] already rules out `.`
+/// and `..` segments; this checks what the tenant adds: `default` keys stay out of
+/// [`TENANT_ROOT`], and the prefixed key fits [`MAX_OBJECT_KEY_BYTES`].
+fn object_key(tenant: &TenantId, key: &BlobKey) -> Result<String> {
+    let key = key.as_str();
     if tenant.is_local() && key.starts_with(TENANT_ROOT) {
         return Err(Error::invalid_input(format!(
             "blob keys of the `default` tenant cannot start with `{TENANT_ROOT}`, where \
@@ -385,30 +414,12 @@ fn object_key(tenant: &TenantId, key: &str) -> Result<String> {
         )));
     }
     let object = format!("{}{key}", tenant_root(tenant));
-    if object.len() > MAX_KEY_BYTES {
+    if object.len() > MAX_OBJECT_KEY_BYTES {
         return Err(Error::invalid_input(format!(
-            "blob keys must have at most {MAX_KEY_BYTES} bytes with the tenant prefix"
+            "blob keys must have at most {MAX_OBJECT_KEY_BYTES} bytes with the tenant prefix"
         )));
     }
     Ok(object)
-}
-
-/// Rejects keys that cannot be sent unchanged in a URL path.
-fn check_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
-        return Err(Error::invalid_input(format!(
-            "blob keys must have 1 to {MAX_KEY_BYTES} bytes"
-        )));
-    }
-    if key
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-    {
-        return Err(Error::invalid_input(format!(
-            "blob key `{key}` has a `.` or `..` segment"
-        )));
-    }
-    Ok(())
 }
 
 /// Reads an S3 XML error body; unknown bodies keep their text as the message.
@@ -459,8 +470,12 @@ fn listed_meta(root: &str, object: &ListedObject) -> Result<BlobMeta> {
             format!("listed key `{}` is outside the tenant prefix", object.key),
         )
     })?;
+    // An object that another client wrote may have a key Krusta never builds.
+    let key = BlobKey::try_from(key).map_err(|err| {
+        Error::new(ErrorCode::Backend, "the bucket lists an invalid blob key").with_source(err)
+    })?;
     Ok(BlobMeta {
-        key: key.to_owned(),
+        key,
         size: object.size,
         content_type: None,
         updated_at,
@@ -481,7 +496,7 @@ impl BlobStore for R2BlobStore {
     async fn put(
         &self,
         tenant: &TenantId,
-        key: &str,
+        key: &BlobKey,
         bytes: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<BlobMeta> {
@@ -495,14 +510,14 @@ impl BlobStore for R2BlobStore {
             return Err(s3_error(status, &read_error(response).await));
         }
         Ok(BlobMeta {
-            key: key.to_owned(),
+            key: key.clone(),
             size,
             content_type: content_type.map(str::to_owned),
             updated_at: Timestamp::now(),
         })
     }
 
-    async fn get(&self, tenant: &TenantId, key: &str) -> Result<Option<Blob>> {
+    async fn get(&self, tenant: &TenantId, key: &BlobKey) -> Result<Option<Blob>> {
         let object = object_key(tenant, key)?;
         let response = self
             .send(Method::GET, Some(&object), &[], Vec::new(), None)
@@ -522,10 +537,10 @@ impl BlobStore for R2BlobStore {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let updated_at = last_modified(response.headers())?;
-        let bytes = response.bytes().await.map_err(network_error)?.to_vec();
+        let bytes = read_body_capped(response, self.max_object_bytes.get()).await?;
         Ok(Some(Blob {
             meta: BlobMeta {
-                key: key.to_owned(),
+                key: key.clone(),
                 size: bytes.len() as u64,
                 content_type,
                 updated_at,
@@ -534,7 +549,7 @@ impl BlobStore for R2BlobStore {
         }))
     }
 
-    async fn delete(&self, tenant: &TenantId, key: &str) -> Result<()> {
+    async fn delete(&self, tenant: &TenantId, key: &BlobKey) -> Result<()> {
         let object = object_key(tenant, key)?;
         let response = self
             .send(Method::DELETE, Some(&object), &[], Vec::new(), None)
@@ -665,33 +680,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_keys_urls_would_change() {
-        for key in ["", "a/../b", "./a", "a/."] {
-            assert!(check_key(key).is_err(), "{key:?}");
-        }
-        assert!(check_key("a/.b/c..d").is_ok());
-    }
-
-    #[test]
     fn object_keys_carry_the_tenant_except_in_default() {
         let acme = TenantId::try_from("acme").unwrap();
-        assert_eq!(object_key(&TenantId::local(), "a/b").unwrap(), "a/b");
+        let key = |k: &str| BlobKey::try_from(k).unwrap();
+        assert_eq!(object_key(&TenantId::local(), &key("a/b")).unwrap(), "a/b");
         assert_eq!(
-            object_key(&acme, "a/b").unwrap(),
+            object_key(&acme, &key("a/b")).unwrap(),
             "_krusta/tenants/acme/a/b"
         );
         // `default` cannot reach into other tenants' files; other tenants are confined to
         // their prefix already.
-        let theirs = "_krusta/tenants/acme/a/b";
-        let err = object_key(&TenantId::local(), theirs).unwrap_err();
+        let theirs = key("_krusta/tenants/acme/a/b");
+        let err = object_key(&TenantId::local(), &theirs).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
         assert_eq!(
-            object_key(&acme, theirs).unwrap(),
+            object_key(&acme, &theirs).unwrap(),
             "_krusta/tenants/acme/_krusta/tenants/acme/a/b"
         );
-        assert!(object_key(&TenantId::local(), "_krusta/tenants").is_ok());
+        assert!(object_key(&TenantId::local(), &key("_krusta/tenants")).is_ok());
         // Every key under the tenant root sorts before the point listings skip to.
         assert!("_krusta/tenants/zzz/~" < AFTER_TENANT_ROOT);
+    }
+
+    #[test]
+    fn the_tenant_prefix_counts_toward_the_key_limit() {
+        let acme = TenantId::try_from("acme").unwrap();
+        let longest = BlobKey::try_from("k".repeat(MAX_OBJECT_KEY_BYTES)).unwrap();
+        assert!(object_key(&TenantId::local(), &longest).is_ok());
+        let err = object_key(&acme, &longest).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
     }
 
     #[test]

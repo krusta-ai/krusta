@@ -2,9 +2,11 @@
 
 **A Rust-first framework for AI agents, durable workflows and observability.**
 
-> Status: **phase 0**. The core contracts are in place (wire types, errors, connector traits,
-> conformance suites). Agents, the HTTP server and the CLI arrive in phase 1. Nothing is
-> published on crates.io yet.
+> Status: **phases 1 (SDK core) and 2 (Laravel Rust integration) in progress**; see the
+> [roadmap](docs/roadmap.md). The core contracts, the agent runtime with `#[tool]`, model
+> providers, the storage, sandbox and trace backends, the HTTP API v1 server and its Rust
+> client, Studio, the `krusta` CLI and the Laravel integration exist. Nothing is published
+> on crates.io yet.
 
 ## What is here
 
@@ -12,6 +14,9 @@
 |---|---|
 | [`crates/krusta`](crates/krusta) | The crate applications depend on |
 | [`crates/krusta-core`](crates/krusta-core) | Contracts: wire types, errors, connector traits, in-memory backends |
+| [`crates/krusta-agent`](crates/krusta-agent) | Agent runtime: tool loop, streaming, structured output |
+| [`crates/krusta-server`](crates/krusta-server) | HTTP API v1 server over Axum, with SSE |
+| [`crates/krusta-cli`](crates/krusta-cli) | The `krusta` command: `new`, `dev`, `build` |
 | [`crates/krusta-memory`](crates/krusta-memory) | Message history memory for agents (`krusta::history`) |
 | [`crates/krusta-testkit`](crates/krusta-testkit) | Conformance suites every backend must pass |
 | [`spec/`](spec) | Language-neutral contract: JSON Schemas and the OpenAPI draft |

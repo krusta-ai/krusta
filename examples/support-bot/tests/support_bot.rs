@@ -86,7 +86,10 @@ async fn opens_a_ticket_for_the_customer() {
     assert_eq!(outputs(&output), [json!({"ticket_id": "T-1"})]);
     let tickets = desk.tickets().unwrap();
     assert_eq!(tickets.len(), 1);
-    assert_eq!(tickets[0].customer, "customer-42");
+    assert_eq!(
+        tickets[0].customer,
+        Some(ResourceId::try_from("customer-42").unwrap())
+    );
     assert_eq!(tickets[0].priority, Priority::Urgent);
 }
 
