@@ -29,8 +29,10 @@ const MAX_NAMED_KEYS: usize = 8;
 /// 3. The tool has no mock: [`UnmockedToolPolicy::Allow`] runs it live, any other policy
 ///    fails with `tool_not_mocked`.
 ///
-/// A mock whose matcher or result this version cannot read never serves a call: a
-/// matching mock with an unknown result fails with `mock_mismatch`.
+/// A mock whose matcher or result this version cannot read must never turn into a live
+/// call: a set holding one starts failed with `mock_mismatch`, so
+/// [`failure`](Self::failure) tells the runner to fail the item before its target runs,
+/// and every [`take`](Self::take) fails.
 ///
 /// ```
 /// use krusta_core::dataset::{MockDecision, MockMatcher, MockResult, MockSet, ToolMock, UnmockedToolPolicy};
@@ -65,7 +67,8 @@ struct MockState {
     /// Indexes of used mocks, in call order.
     used: Vec<usize>,
     live_calls: Vec<ToolName>,
-    failure: Option<ItemFailureKind>,
+    /// The first failure; every later `take` returns it again.
+    failure: Option<ItemFailure>,
 }
 
 impl MockState {
@@ -74,19 +77,36 @@ impl MockState {
     }
 
     fn fail(&mut self, kind: ItemFailureKind, message: String) -> MockDecision {
-        self.failure.get_or_insert(kind);
-        MockDecision::Fail(ItemFailure::new(kind, message))
+        let failure = ItemFailure::new(kind, message);
+        self.failure.get_or_insert_with(|| failure.clone());
+        MockDecision::Fail(failure)
     }
 }
 
 impl MockSet {
     /// The mocks of one item, none used yet, with the item's effective policy for tools
-    /// without mocks.
+    /// without mocks. Starts failed when a mock has a matcher or result this version
+    /// cannot read.
     pub fn new(mocks: Vec<ToolMock>, policy: UnmockedToolPolicy) -> Self {
+        let unreadable = mocks.iter().position(|mock| {
+            mock.matcher == MockMatcher::Unknown || mock.result == MockResult::Unknown
+        });
+        let failure = unreadable.map(|index| {
+            ItemFailure::new(
+                ItemFailureKind::MockMismatch,
+                format!(
+                    "mock {index} of `{}` has a matcher or result type this version cannot read",
+                    mocks[index].tool
+                ),
+            )
+        });
         Self {
             mocks,
             policy,
-            state: Mutex::new(MockState::default()),
+            state: Mutex::new(MockState {
+                failure,
+                ..MockState::default()
+            }),
         }
     }
 
@@ -104,15 +124,12 @@ impl MockSet {
     /// records the call in the report. The tool loop calls it for every call of one model
     /// response in the order the response lists them, before running any.
     ///
-    /// Once a call has failed, the run is over: every later call fails with the same
-    /// kind and uses no mock, so the report lists only calls that could have run.
+    /// Once a call has failed, the run is over: every later call returns the first
+    /// failure again and uses no mock.
     pub fn take(&self, tool: &ToolName, arguments: &Value) -> MockDecision {
         let mut state = self.lock();
-        if let Some(kind) = state.failure {
-            return MockDecision::Fail(ItemFailure::new(
-                kind,
-                format!("`{tool}` was not served: an earlier tool call already failed its mocks"),
-            ));
+        if let Some(failure) = &state.failure {
+            return MockDecision::Fail(failure.clone());
         }
         let mut has_mocks = false;
         let mut has_unused = false;
@@ -139,16 +156,9 @@ impl MockSet {
             }
         }
         if let Some(index) = by_arguments.or(any) {
-            return match &self.mocks[index].result {
-                MockResult::Unknown => state.fail(
-                    ItemFailureKind::MockMismatch,
-                    format!("mock {index} of `{tool}` has a result type this version cannot read"),
-                ),
-                result @ (MockResult::Output { .. } | MockResult::Error { .. }) => {
-                    state.used.push(index);
-                    MockDecision::Mocked(result.clone())
-                }
-            };
+            state.used.push(index);
+            // `new` failed the set if any result were `Unknown`.
+            return MockDecision::Mocked(self.mocks[index].result.clone());
         }
         if !has_mocks {
             if self.policy.allows_live_calls() {
@@ -187,7 +197,7 @@ impl MockSet {
 
     /// The first failure [`take`](Self::take) returned, if any.
     pub fn failure(&self) -> Option<ItemFailureKind> {
-        self.lock().failure
+        self.lock().failure.as_ref().map(|failure| failure.kind)
     }
 
     /// The state stays consistent at every step, so a panic elsewhere while it was locked
@@ -271,7 +281,8 @@ pub enum MockDecision {
     /// No mock covers the tool and live calls are allowed: run the real tool, through its
     /// policy chain.
     RunLive,
-    /// Fail the run at once with `mock_failed`; never retried.
+    /// Fail the run at once with [`ErrorCode::MockFailed`](crate::ErrorCode::MockFailed);
+    /// never retried.
     Fail(ItemFailure),
 }
 
@@ -280,13 +291,17 @@ pub enum MockDecision {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct ToolMockReport {
-    /// Indexes into the item's `tool_mocks`, in call order.
+    /// Indexes into the item's `tool_mocks` that served a call, in call order. The tool
+    /// loop takes every call of a model response before running any, so when a later
+    /// call of that response fails, earlier ones are listed here although the run ended
+    /// before they ran.
     #[serde(default)]
     pub used: Vec<u32>,
     /// Indexes into the item's `tool_mocks` that served no call, in item order.
     #[serde(default)]
     pub unused: Vec<u32>,
-    /// Tools that ran for real (no mock, policy `allow`), in call order.
+    /// Calls allowed to run for real (no mock, policy `allow`), in call order; as with
+    /// `used`, a call listed here may not have run when a later call failed.
     #[serde(default)]
     pub live_calls: Vec<ToolName>,
 }
@@ -440,7 +455,11 @@ mod tests {
         assert_eq!(deny.report().live_calls, Vec::<ToolName>::new());
 
         let unknown = MockSet::new(vec![mock()?], UnmockedToolPolicy::Unknown);
-        assert!(failed(unknown.take(&fetch, &json!({}))).is_some());
+        let failure = failed(unknown.take(&fetch, &json!({})));
+        assert_eq!(
+            failure.map(|f| f.kind),
+            Some(ItemFailureKind::ToolNotMocked)
+        );
 
         let allow = MockSet::new(vec![mock()?], UnmockedToolPolicy::Allow);
         assert_eq!(allow.take(&fetch, &json!({})), MockDecision::RunLive);
@@ -477,6 +496,30 @@ mod tests {
         let failure = failed(unknown_matcher.take(&search, &json!({})));
         assert_eq!(failure.map(|f| f.kind), Some(ItemFailureKind::MockMismatch));
         assert_eq!(unknown_matcher.report().live_calls, Vec::<ToolName>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_mock_fails_the_set_before_any_call() -> Result<()> {
+        let search = tool("search")?;
+        let mocks = MockSet::new(
+            vec![
+                ToolMock::new(search.clone(), MockMatcher::Any, output(json!(1))),
+                ToolMock::new(tool("fetch")?, MockMatcher::Unknown, output(json!(2))),
+            ],
+            UnmockedToolPolicy::Allow,
+        );
+        // The runner sees it before the target runs.
+        assert_eq!(mocks.failure(), Some(ItemFailureKind::MockMismatch));
+        // A call the readable mock would serve still fails.
+        let failure = failed(mocks.take(&search, &json!({})));
+        let failure = failure.ok_or_else(|| crate::Error::internal("expected a failure"))?;
+        assert!(
+            failure.message.contains("mock 1 of `fetch`"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(mocks.report().used, Vec::<u32>::new());
         Ok(())
     }
 
