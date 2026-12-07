@@ -431,6 +431,12 @@ fn write_number(number: &serde_json::Number, out: &mut String) {
         let _ = write!(out, "{u}");
     } else if let Some(f) = number.as_f64() {
         write_es_number(f, out);
+    } else {
+        // Only with serde_json's `arbitrary_precision`, which any crate of a build can turn
+        // on: a number no Rust type holds is written as the text serde_json keeps for it
+        // (`1e400` as `1e+400`), so it still changes the hash instead of vanishing from it.
+        // Equal values spelled differently (`10e399`) hash differently.
+        out.push_str(&number.to_string());
     }
 }
 
@@ -721,6 +727,17 @@ mod tests {
         assert!(ArgumentsHash::try_from("sha256:ABC".to_owned()).is_err());
         assert!(ArgumentsHash::try_from(format!("md5:{}", "0".repeat(64))).is_err());
         assert_ne!(hash, ArgumentsHash::of(&json!({"a": 1})));
+    }
+
+    /// A number no Rust type holds still counts in the hash. It parses only with
+    /// `serde_json`'s `arbitrary_precision`, so this checks something only under
+    /// `cargo test -p krusta-core --features serde_json/arbitrary_precision`.
+    #[test]
+    fn numbers_beyond_f64_still_change_the_hash() {
+        let Ok(huge) = serde_json::from_str::<Value>("[1e400]") else {
+            return;
+        };
+        assert_ne!(ArgumentsHash::of(&huge), ArgumentsHash::of(&json!([])));
     }
 
     #[test]
