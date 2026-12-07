@@ -4,12 +4,25 @@ Krusta Studio, the web UI for agents, runs and traces, embedded in the Rust bina
 
 The single-page app lives in `ui/` at the repository root. Vite builds it into
 `crates/krusta-studio/assets/` (gitignored), and this crate embeds that folder with
-`rust-embed` and serves it under `/studio` as an `axum::Router`:
+`rust-embed` and serves it, by default under `/studio`, as an `axum::Router`:
 
 ```rust,ignore
 let app = axum::Router::new()
     .nest("/v1", api)
     .merge(krusta_studio::router());
+```
+
+`Studio::builder()` changes the defaults: another base path (`/tools/studio` behind a
+proxy, or `/`), one or more remote Krusta servers (each must allow the Studio's origin in
+its CORS settings), and the built files from a CDN:
+
+```rust,ignore
+let studio = krusta_studio::Studio::builder()
+    .base_path("/")
+    .server_url("https://agents.example.com")
+    .asset_url("https://cdn.example.com/krusta-studio/0.1.0")
+    .build()?;
+let app: axum::Router = studio.router();
 ```
 
 Build the UI first:
