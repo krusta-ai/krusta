@@ -1571,7 +1571,7 @@ usual error body. Lists take `limit` and `cursor`.
 | `GET, POST /datasets` | list, create |
 | `GET, PATCH, DELETE /datasets/{id}` | read, update, delete |
 | `GET /datasets/{id}/versions` | list versions |
-| `GET, POST /datasets/{id}/items` | list (`version`, `q`), batch write (creates a version) |
+| `GET, POST /datasets/{id}/items` | list (`version`, `q`, `source`), batch write (creates a version; answers `ItemWriteResult { version }`) |
 | `GET /datasets/{id}/items/{item}` | read (`version`) |
 | `GET /datasets/{id}/items/{item}/history` | item history |
 | `POST /datasets/{id}/items/{item}/purge` | purge (delete goes through the batch write) |

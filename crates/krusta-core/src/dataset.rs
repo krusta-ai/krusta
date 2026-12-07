@@ -921,6 +921,29 @@ impl ItemWrite {
     }
 }
 
+/// What a write returns (`POST /v1/datasets/{id}/items`): the version it created.
+///
+/// ```
+/// use krusta_core::dataset::{DatasetVersion, ItemWriteResult};
+///
+/// let result: ItemWriteResult = serde_json::from_str(r#"{"version": 3}"#)?;
+/// assert_eq!(result, ItemWriteResult::new(DatasetVersion::try_from(3)?));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ItemWriteResult {
+    /// The new version.
+    pub version: DatasetVersion,
+}
+
+impl ItemWriteResult {
+    /// The result of a write that created `version`.
+    pub const fn new(version: DatasetVersion) -> Self {
+        Self { version }
+    }
+}
+
 /// Item search.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]

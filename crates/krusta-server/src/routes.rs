@@ -31,7 +31,7 @@ use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::state::ServerState;
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 pub use krusta_core::api::RUN_ID_HEADER;
 
@@ -100,7 +100,7 @@ fn path_rejection(rejection: PathRejection) -> ApiError {
 }
 
 /// Parses a path segment into an id newtype, answering `invalid_input`.
-fn id<T: TryFrom<String, Error = Error>>(raw: String) -> ApiResult<T> {
+pub(crate) fn id<T: TryFrom<String, Error = Error>>(raw: String) -> ApiResult<T> {
     T::try_from(raw).map_err(ApiError)
 }
 
@@ -122,6 +122,7 @@ pub(crate) fn protected() -> Router<ServerState> {
         .route("/threads/{thread_id}/messages", get(list_messages))
         .route("/traces", get(list_traces))
         .route("/traces/{trace_id}", get(get_trace))
+        .merge(crate::datasets::routes())
 }
 
 /// The public routes under `/v1`.
@@ -322,11 +323,11 @@ struct TracesQuery {
     cursor: Option<String>,
 }
 
-const fn default_limit() -> u32 {
+pub(crate) const fn default_limit() -> u32 {
     50
 }
 
-fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
+pub(crate) fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
     if !(1..=krusta_core::page::MAX_PAGE_SIZE).contains(&limit) {
         return Err(ApiError(Error::invalid_input(format!(
             "`limit` must be between 1 and {}",

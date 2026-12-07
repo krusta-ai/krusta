@@ -1,0 +1,24 @@
+{
+  "$defs": {
+    "DatasetVersion": {
+      "description": "Version of a dataset, from 1.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ItemWriteResult.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What a write returns (`POST /v1/datasets/{id}/items`): the version it created.\n\n```\nuse krusta_core::dataset::{DatasetVersion, ItemWriteResult};\n\nlet result: ItemWriteResult = serde_json::from_str(r#\"{\"version\": 3}\"#)?;\nassert_eq!(result, ItemWriteResult::new(DatasetVersion::try_from(3)?));\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "properties": {
+    "version": {
+      "$ref": "#/$defs/DatasetVersion",
+      "description": "The new version."
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "title": "ItemWriteResult",
+  "type": "object"
+}

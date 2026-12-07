@@ -17,7 +17,7 @@
 //!
 //! What it gives you:
 //!
-//! - JSON routes for agents, runs, threads and traces under `/v1`.
+//! - JSON routes for agents, runs, threads, traces and datasets under `/v1`.
 //! - Runs that outlive the request, streamed as Server-Sent Events. A client that loses
 //!   the connection reconnects to `/v1/runs/{id}/events` with `Last-Event-ID` and gets
 //!   exactly the events it missed ([`StreamConfig`] bounds what is kept).
@@ -31,6 +31,7 @@
 mod access;
 mod auth;
 mod claims;
+mod datasets;
 mod error;
 mod recovery;
 mod routes;
@@ -53,7 +54,7 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::{AuditSink, Store};
+use krusta_core::connector::{AuditSink, DatasetStore, Store};
 use krusta_core::memory::MemoryStore;
 use krusta_core::runner::AgentRunner;
 use krusta_core::{Error, ErrorCode, Result};
@@ -119,6 +120,7 @@ pub struct ServerBuilder {
     store: StoreChoice,
     traces: Option<Arc<dyn TraceQuery>>,
     audit: Option<Arc<dyn AuditSink>>,
+    datasets: Option<Arc<dyn DatasetStore>>,
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
@@ -177,6 +179,16 @@ impl ServerBuilder {
     /// Serves `/v1/traces` from `traces`. Without it those routes answer `unsupported`.
     pub fn traces(mut self, traces: Arc<dyn TraceQuery>) -> Self {
         self.traces = Some(traces);
+        self
+    }
+
+    /// Serves `/v1/datasets` from `datasets` (RFC 0017). Without it those routes answer
+    /// `unsupported`. With authentication on, the routes need a caller with the `owner`
+    /// role at the tenant level and answer `policy_denied` to anyone else: datasets are a
+    /// tenant-wide tool. Request bodies are capped by Axum's default limit (2 MiB): split
+    /// larger writes into several.
+    pub fn datasets(mut self, datasets: Arc<dyn DatasetStore>) -> Self {
+        self.datasets = Some(datasets);
         self
     }
 
@@ -316,7 +328,7 @@ impl ServerBuilder {
             self.streams,
             self.audit.clone(),
         ));
-        let state = ServerState::new(agents, store, runs, self.traces, self.audit);
+        let state = ServerState::new(agents, store, runs, self.traces, self.audit, self.datasets);
 
         let auth_state = auth::AuthState {
             auth: self.auth,
@@ -423,6 +435,7 @@ impl Server {
             store: StoreChoice::InMemory,
             traces: None,
             audit: None,
+            datasets: None,
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),
