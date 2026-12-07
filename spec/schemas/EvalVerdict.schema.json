@@ -1,0 +1,28 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/EvalVerdict.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Outcome of an eval (RFC 0016, \"Thresholds and verdicts\").",
+  "oneOf": [
+    {
+      "const": "passed",
+      "description": "Every case passed and every threshold average is perfect.",
+      "type": "string"
+    },
+    {
+      "const": "scored",
+      "description": "The pass rate was met and every threshold held, but some case did not pass or some\nthreshold average was not perfect. Informative only.",
+      "type": "string"
+    },
+    {
+      "const": "failed",
+      "description": "The pass rate was missed, a threshold failed, a gate had no scored result, or (in\na report-only eval) a case failed.",
+      "type": "string"
+    },
+    {
+      "const": "unknown",
+      "description": "A verdict added by a newer version.",
+      "type": "string"
+    }
+  ],
+  "title": "EvalVerdict"
+}

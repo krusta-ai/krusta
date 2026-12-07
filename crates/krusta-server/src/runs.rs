@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
-use krusta_core::claim::{ClaimOutcome, ClaimTtl};
-use krusta_core::connector::{QueuedRun, Store, Thread};
+use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
+use krusta_core::claim::{ClaimOutcome, ClaimTtl, RunClaim};
+use krusta_core::connector::{AuditSink, QueuedRun, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
@@ -22,7 +23,9 @@ use krusta_core::principal::Principal;
 use krusta_core::run::{Run, RunStatus, RunTarget, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::time::Timestamp;
+use krusta_core::tool::{TOOL_APPROVAL_REASON, ToolApprovalRequest, ToolApprovalResponse};
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -379,9 +382,14 @@ pub struct RunManager {
     /// Live runs by tenant and id: run ids are unique per tenant only (RFC 0011), so two
     /// tenants' runs of the same id are two entries, and a lookup only sees the caller's.
     runs: Mutex<HashMap<LiveKey, Arc<Entry>>>,
+    /// Where approvals and denied accesses are recorded, when configured.
+    audit: Option<Arc<dyn AuditSink>>,
     /// This server's identity when it claims runs.
     worker: WorkerId,
 }
+
+/// How long the server waits for an [`AuditSink`] to record one event.
+const AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl std::fmt::Debug for RunManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -393,11 +401,16 @@ impl std::fmt::Debug for RunManager {
 }
 
 impl RunManager {
-    pub(crate) fn new(store: Arc<dyn Store>, config: StreamConfig) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn Store>,
+        config: StreamConfig,
+        audit: Option<Arc<dyn AuditSink>>,
+    ) -> Self {
         Self {
             store,
             config,
             runs: Mutex::new(HashMap::new()),
+            audit,
             worker: WorkerId::generate(),
         }
     }
@@ -413,23 +426,97 @@ impl RunManager {
         Scoped::new(self.store.as_ref(), tenant.clone())
     }
 
+    /// This server's identity when it claims runs.
+    pub(crate) fn worker(&self) -> &WorkerId {
+        &self.worker
+    }
+
     fn runs(&self) -> MutexGuard<'_, HashMap<LiveKey, Arc<Entry>>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The live run `id` of the caller's tenant if `caller` started it. A run of another
-    /// caller is [`Lookup::Hidden`], answered like an unknown run; a run of another tenant
-    /// has a different key and is never found.
-    fn entry_for(&self, id: &RunId, caller: &RequestContext) -> Lookup {
+    /// caller is [`Lookup::Hidden`], answered like an unknown run, and its `action` is
+    /// audited as denied; a run of another tenant has a different key and is never found.
+    fn entry_for(
+        &self,
+        id: &RunId,
+        caller: &RequestContext,
+        action: Option<AuditAction>,
+    ) -> Lookup {
         let key = (caller.caller.scope.tenant_id.clone(), id.clone());
         let entry = self.runs().get(&key).cloned();
         match entry {
             Some(entry) if caller.caller.owns(&entry.tenant_id, entry.owner.as_ref()) => {
                 Lookup::Live(entry)
             }
-            Some(_) => Lookup::Hidden,
+            Some(_) => {
+                if let Some(action) = action {
+                    self.audit_denied(caller, action, run_target(id));
+                }
+                Lookup::Hidden
+            }
             None => Lookup::NotLive,
         }
+    }
+
+    /// Records that `caller` was denied `action` on `target`, when an audit sink is set and
+    /// the caller has a principal (authentication on).
+    ///
+    /// The event is recorded in a spawned task, so a client that disconnects cannot skip
+    /// it. A failure is only logged: the caller is answered like for an unknown target
+    /// either way, so the audit log never reveals that the target exists.
+    fn audit_denied(&self, caller: &RequestContext, action: AuditAction, target: AuditTarget) {
+        let (Some(sink), Some(principal)) = (&self.audit, &caller.caller.principal) else {
+            return;
+        };
+        let event = AuditEvent::new(
+            caller.caller.scope.tenant_id.clone(),
+            principal.clone(),
+            action,
+            target,
+            AccessDecision::Deny,
+        );
+        let sink = Arc::clone(sink);
+        spawn_in_span(async move {
+            if let Err(err) = record_bounded(sink.as_ref(), &event, AUDIT_TIMEOUT).await {
+                tracing::warn!(code = %err.code(), error = %err, "could not record a denied access");
+            }
+        });
+    }
+
+    /// Records the approver's answer to each pending tool call of a suspended run, before
+    /// the agent resumes: no approval takes effect without its audit event. An event
+    /// records the answer given, not that the agent acted on it: a resume that fails later
+    /// (or fails after some of its events) leaves them recorded, and a retry records them
+    /// again.
+    ///
+    /// Only an approval resume is recorded: the suspension is a tool approval
+    /// ([`TOOL_APPROVAL_REASON`]) and `payload` a [`ToolApprovalResponse`] that passes
+    /// [`ToolApprovalResponse::check`]. Anything else is left to the agent, which
+    /// rejects it. Without a sink or a principal (authentication off) nothing is
+    /// recorded. A sink error other than a timeout is `backend`.
+    async fn audit_approvals(
+        &self,
+        run_id: &RunId,
+        suspension: Option<&Suspension>,
+        payload: &Value,
+        caller: &RequestContext,
+    ) -> Result<()> {
+        let (Some(sink), Some(principal)) = (&self.audit, &caller.caller.principal) else {
+            return Ok(());
+        };
+        for event in approval_events(run_id, suspension, payload, principal, caller) {
+            record_bounded(sink.as_ref(), &event, AUDIT_TIMEOUT)
+                .await
+                // Any failure but a timeout is the sink's (`backend`), never ours, so it
+                // leaves the run suspended instead of failing it like an `internal` error.
+                .map_err(|err| match err.code() {
+                    ErrorCode::Timeout | ErrorCode::Backend => err,
+                    _ => Error::backend(err),
+                })?;
+        }
+        Ok(())
     }
 
     /// Drops logs of runs that finished longer ago than the retention.
@@ -661,36 +748,44 @@ impl RunManager {
                 Some(_) => Ok(None),
             };
         };
-        let for_agent = match &run.target {
-            RunTarget::Agent { agent_id } => agent_id == agent.id(),
-            _ => false,
-        };
-        if !for_agent {
-            return Err(Error::invalid_input(format!(
-                "run `{run_id}` is not a run of agent `{}`",
-                agent.id()
-            )));
-        }
-        // The record was validated by `store_pending`: if it no longer is, the stored data
-        // is at fault, not the caller.
-        let messages = into_messages(queued.request.messages).map_err(|err| {
-            Error::new(ErrorCode::Backend, "the stored queued run is invalid").with_source(err)
-        })?;
+        let messages = stored_messages(&agent, &run, queued.request.messages)?;
         self.check_capacity()?;
 
         let Some(claim) = self.claim_stored(&tenant, &run_id).await? else {
             return Ok(None);
         };
+        let request = StoredRequest {
+            messages,
+            context: queued.context,
+        };
+        self.launch_stored(agent, tenant, run, request, claim).await
+    }
 
+    /// Moves a stored `pending` or `running` run to `running` (under `claim`'s fence when it
+    /// has one), starts `agent` on it and drives it like [`RunManager::start_stored`].
+    /// `Ok(None)` when the stored run changed meanwhile. The claim is released when the run
+    /// does not start. Every write is bound to `tenant`, the tenant the run was read in.
+    async fn launch_stored(
+        self: Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        tenant: TenantId,
+        run: Run,
+        request: StoredRequest,
+        claim: Option<HeldClaim>,
+    ) -> Result<Option<StoredRunGuard>> {
+        let StoredRequest { messages, context } = request;
+        let from = run.status();
         let mut running = run;
-        if let Err(err) = running.transition(RunStatus::Running) {
+        if from != RunStatus::Running
+            && let Err(err) = running.transition(RunStatus::Running)
+        {
             if let Some(held) = &claim {
                 held.release(self.store.as_ref()).await;
             }
             return Err(err);
         }
         let moved = self
-            .transition_stored(&tenant, &running, RunStatus::Pending, claim.as_ref())
+            .transition_stored(&tenant, &running, from, claim.as_ref())
             .await;
         if !matches!(moved, Ok(true)) {
             // Not moved: the run is unchanged, so the claim is released. An error may hide
@@ -701,10 +796,11 @@ impl RunManager {
             return moved.map(|_| None);
         }
 
+        let run_id = running.id.clone();
         let input = RunInput::new(run_id.clone(), messages)
             .with_thread(running.thread_id.clone())
             .with_resource(running.resource_id.clone())
-            .with_context(queued.context);
+            .with_context(context);
         let stream = match start_agent(agent.as_ref(), input).await {
             Ok(stream) => stream,
             Err(err) => {
@@ -759,6 +855,120 @@ impl RunManager {
             held.finish(self.store.as_ref(), stored).await;
         }
         err
+    }
+
+    /// Restarts the run of `lapsed`, a claim that lapsed while its run was active (RFC 0012,
+    /// recovery), with `agent`: takes the claim with a TTL doubled per takeover, so a run
+    /// that keeps losing its workers gets more time, and starts the run again from its
+    /// queued-run record, from the start. The growth counts from the listed claim's
+    /// takeovers. `Ok(None)` when another worker took it first or
+    /// it is no longer active. A run whose record is gone or corrupt can never restart: it
+    /// is stored as failed. `rate_limited` at capacity, before the claim is touched, so the
+    /// run stays listed for a later round.
+    pub(crate) async fn restart_lapsed(
+        self: Arc<Self>,
+        agent: Arc<dyn AgentRunner>,
+        lapsed: RunClaim,
+    ) -> Result<Option<StoredRunGuard>> {
+        let (tenant, run_id) = (&lapsed.tenant_id, &lapsed.run_id);
+        self.check_capacity()?;
+        let ttl = claims::grown_ttl(self.config.claim_ttl, lapsed.takeovers.saturating_add(1));
+        let taken_at = tokio::time::Instant::now();
+        let ClaimOutcome::Claimed(claim) = self
+            .store
+            .claim_run(tenant, run_id, &self.worker, ttl)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let held = HeldClaim::keep(Arc::clone(&self.store), &claim, ttl, taken_at);
+        // Read under the claim: the run's last worker can no longer change it.
+        let read = async {
+            let run = self.store.get_run(tenant, run_id).await?;
+            let queued = self.store.get_queued_run(tenant, run_id).await?;
+            Ok::<_, Error>((run, queued))
+        }
+        .await;
+        let (run, queued) = match read {
+            // A claim that was released since it was listed is a fresh one (no takeover):
+            // its worker stored the run's last state, so there is nothing to restart.
+            Ok((Some(run), queued)) if claim.takeovers > 0 && is_restartable(&run) => (run, queued),
+            Ok(_) => {
+                held.release(self.store.as_ref()).await;
+                return Ok(None);
+            }
+            Err(err) => {
+                held.abandon();
+                return Err(err);
+            }
+        };
+        let messages = queued
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Backend,
+                    "the queued run of an active run is gone",
+                )
+            })
+            .and_then(|queued| {
+                let messages = stored_messages(&agent, &run, queued.request.messages)?;
+                Ok(StoredRequest {
+                    messages,
+                    context: queued.context,
+                })
+            });
+        let request = match messages {
+            Ok(request) => request,
+            Err(err) => return self.fail_unrestartable(tenant, run, err, &held).await,
+        };
+        let guard = self
+            .launch_stored(agent, tenant.clone(), run, request, Some(held))
+            .await?;
+        if guard.is_some() {
+            tracing::warn!(
+                run_id = %run_id,
+                takeovers = claim.takeovers,
+                ttl_ms = ttl.as_millis(),
+                "restarted a run whose worker let its claim lapse"
+            );
+        }
+        Ok(guard)
+    }
+
+    /// Stores `run`, which recovery cannot restart, as failed with `err` under `held`'s
+    /// fence, deletes its queued-run record, gives up the claim, and returns `err`.
+    /// `Ok(None)` when the run changed meanwhile (a cancel), which explains the missing
+    /// record. When the failed run cannot be stored, the claim is left to lapse.
+    async fn fail_unrestartable(
+        &self,
+        tenant: &TenantId,
+        run: Run,
+        err: Error,
+        held: &HeldClaim,
+    ) -> Result<Option<StoredRunGuard>> {
+        let from = run.status();
+        let mut failed = run;
+        if failed
+            .fail(&Error::from(crate::error::public_body(&err)))
+            .is_err()
+        {
+            held.abandon();
+            return Err(err);
+        }
+        let moved = self
+            .transition_stored(tenant, &failed, from, Some(held))
+            .await;
+        match &moved {
+            Ok(true) => self.delete_queued_run(tenant, &failed.id).await,
+            Ok(false) => {}
+            Err(store_err) => {
+                log_store_error(&failed.id, store_err, "could not store the failed run");
+            }
+        }
+        held.finish(self.store.as_ref(), moved.is_ok()).await;
+        match moved {
+            Ok(false) => Ok(None),
+            Ok(true) | Err(_) => Err(err),
+        }
     }
 
     /// Claims a stored run before it starts, so of two workers given the same job only one
@@ -858,6 +1068,10 @@ impl RunManager {
             // The owner check comes first: the `conflict` below is only for the caller's
             // own threads.
             if !caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()) {
+                let target = AuditTarget::Thread {
+                    thread_id: thread_id.clone(),
+                };
+                self.audit_denied(caller, AuditAction::Run, target);
                 return Err(Error::not_found("thread", thread_id));
             }
             if resource_id
@@ -905,16 +1119,21 @@ impl RunManager {
         payload: Value,
         context: RequestContext,
     ) -> Result<Run> {
-        let entry = match self.entry_for(run_id, &context) {
+        let entry = match self.entry_for(run_id, &context, Some(AuditAction::Resume)) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => {
-                return Err(match self.stored_run(run_id, &context).await? {
-                    Some(_) => Error::conflict(format!(
-                        "run `{run_id}` is not live on this server and cannot be resumed"
-                    )),
-                    None => Error::not_found("run", run_id),
-                });
+                return Err(
+                    match self
+                        .stored_run(run_id, &context, Some(AuditAction::Resume))
+                        .await?
+                    {
+                        Some(_) => Error::conflict(format!(
+                            "run `{run_id}` is not live on this server and cannot be resumed"
+                        )),
+                        None => Error::not_found("run", run_id),
+                    },
+                );
             }
         };
         if entry.origin == Origin::Queued {
@@ -968,17 +1187,26 @@ impl RunManager {
         payload: Value,
         context: RequestContext,
     ) -> Result<Run> {
+        // The approver's answers are recorded before the agent acts on them. Without the
+        // record the agent is not called and the run stays suspended (or is cancelled, if
+        // a cancel came meanwhile), so it may be resumed again.
+        let suspension = entry.lock().suspension.clone();
         // Catch a panic here, not in the caller: the caller may be gone. A cancel requested
-        // meanwhile stops waiting for the agent.
+        // meanwhile stops waiting for the audit sink and the agent.
         let mut cancel = entry.cancel.subscribe();
+        let this = &self;
+        let resumed = async move {
+            this.audit_approvals(run_id, suspension.as_ref(), &payload, &context)
+                .await?;
+            AssertUnwindSafe(agent.resume(run_id, payload, context))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_panic| Err(Error::internal("the agent panicked while resuming")))
+        };
         let result = tokio::select! {
             biased;
             () = cancelled(&mut cancel) => Err(Error::cancelled("run cancelled")),
-            result = AssertUnwindSafe(async { agent.resume(run_id, payload, context).await }).catch_unwind() => {
-                result.unwrap_or_else(|_panic| {
-                    Err(Error::internal("the agent panicked while resuming"))
-                })
-            }
+            result = resumed => result,
         };
         let max = self.config.max_events_per_run;
         let outcome = entry.update(|state| {
@@ -1040,7 +1268,7 @@ impl RunManager {
     }
 
     async fn cancel_detached(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
-        let entry = match self.entry_for(run_id, caller) {
+        let entry = match self.entry_for(run_id, caller, Some(AuditAction::Cancel)) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => return self.cancel_stored(run_id, caller).await,
@@ -1084,7 +1312,10 @@ impl RunManager {
     /// a conditional write too where the store has one. A run whose status changes during
     /// the cancel answers `conflict`.
     async fn cancel_stored(&self, run_id: &RunId, caller: &RequestContext) -> Result<Run> {
-        let Some(run) = self.stored_run(run_id, caller).await? else {
+        let Some(run) = self
+            .stored_run(run_id, caller, Some(AuditAction::Cancel))
+            .await?
+        else {
             return Err(Error::not_found("run", run_id));
         };
         // A target this version does not know lost its fields when read: writing the run
@@ -1195,30 +1426,63 @@ impl RunManager {
         })
     }
 
-    /// The latest state of a run: from memory when live, otherwise from the store. A live
-    /// run started by another caller is `None`.
+    /// The latest state of a run: from memory when live, otherwise from the store. A run
+    /// of another caller is `None`, and the read is audited as denied.
     pub async fn get(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
-        match self.entry_for(run_id, caller) {
+        self.lookup(run_id, caller, Some(AuditAction::Read)).await
+    }
+
+    /// Like [`get`](Self::get), but records nothing: for checks the caller did not ask
+    /// for (whether a trace names only the caller's runs).
+    pub(crate) async fn owned(
+        &self,
+        run_id: &RunId,
+        caller: &RequestContext,
+    ) -> Result<Option<Run>> {
+        self.lookup(run_id, caller, None).await
+    }
+
+    async fn lookup(
+        &self,
+        run_id: &RunId,
+        caller: &RequestContext,
+        action: Option<AuditAction>,
+    ) -> Result<Option<Run>> {
+        match self.entry_for(run_id, caller, action) {
             Lookup::Live(entry) => Ok(Some(entry.lock().run.clone())),
             Lookup::Hidden => Ok(None),
-            Lookup::NotLive => self.stored_run(run_id, caller).await,
+            Lookup::NotLive => self.stored_run(run_id, caller, action).await,
         }
     }
 
     /// The stored run `run_id` if `caller` owns it; another caller's run is `None`, like an
-    /// unknown one.
-    async fn stored_run(&self, run_id: &RunId, caller: &RequestContext) -> Result<Option<Run>> {
-        Ok(self
+    /// unknown one, and its `action` is audited as denied.
+    async fn stored_run(
+        &self,
+        run_id: &RunId,
+        caller: &RequestContext,
+        action: Option<AuditAction>,
+    ) -> Result<Option<Run>> {
+        let run = self
             .store_in(&caller.caller.scope.tenant_id)
             .get_run(run_id)
-            .await?
-            .filter(|run| caller.caller.owns(&run.tenant_id, run.owner.as_ref())))
+            .await?;
+        Ok(match run {
+            Some(run) if caller.caller.owns(&run.tenant_id, run.owner.as_ref()) => Some(run),
+            Some(_) => {
+                if let Some(action) = action {
+                    self.audit_denied(caller, action, run_target(run_id));
+                }
+                None
+            }
+            None => None,
+        })
     }
 
     /// Waits until the current stream segment ends and returns the run with the messages
     /// produced so far. A live run started by another caller is `not_found`.
     pub async fn wait(&self, run_id: &RunId, caller: &RequestContext) -> Result<RunResult> {
-        let entry = match self.entry_for(run_id, caller) {
+        let entry = match self.entry_for(run_id, caller, Some(AuditAction::Read)) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => return Err(self.missing(run_id, caller).await),
@@ -1251,7 +1515,7 @@ impl RunManager {
         after: Option<u64>,
         caller: &RequestContext,
     ) -> Result<BoxStream<'static, EventEnvelope>> {
-        let entry = match self.entry_for(run_id, caller) {
+        let entry = match self.entry_for(run_id, caller, Some(AuditAction::Read)) {
             Lookup::Live(entry) => entry,
             Lookup::Hidden => return Err(Error::not_found("run", run_id)),
             Lookup::NotLive => return Err(self.missing(run_id, caller).await),
@@ -1311,7 +1575,10 @@ impl RunManager {
 
     /// The error for a run that has no live log.
     async fn missing(&self, run_id: &RunId, caller: &RequestContext) -> Error {
-        match self.stored_run(run_id, caller).await {
+        match self
+            .stored_run(run_id, caller, Some(AuditAction::Read))
+            .await
+        {
             Ok(Some(_)) => Error::conflict(format!(
                 "events of run `{run_id}` are no longer retained by this server"
             )),
@@ -1596,6 +1863,74 @@ impl Drop for RecordGuard {
     }
 }
 
+/// The audit target of run `run_id`.
+fn run_target(run_id: &RunId) -> AuditTarget {
+    AuditTarget::Run {
+        run_id: run_id.clone(),
+    }
+}
+
+/// One `approve` or `reject` event per pending call of an approval resume (see
+/// [`RunManager::audit_approvals`]); none for any other resume, or for a response that
+/// [`ToolApprovalResponse::check`] refuses (the agent refuses it too, so nothing takes
+/// effect).
+fn approval_events(
+    run_id: &RunId,
+    suspension: Option<&Suspension>,
+    payload: &Value,
+    principal: &Principal,
+    caller: &RequestContext,
+) -> Vec<AuditEvent> {
+    let Some(suspension) = suspension.filter(|s| s.reason == TOOL_APPROVAL_REASON) else {
+        return Vec::new();
+    };
+    let (Ok(request), Ok(response)) = (
+        ToolApprovalRequest::deserialize(&suspension.payload),
+        ToolApprovalResponse::deserialize(payload),
+    ) else {
+        return Vec::new();
+    };
+    if response.check(&request).is_err() {
+        return Vec::new();
+    }
+    request
+        .calls
+        .iter()
+        .map(|call| {
+            let action = if response.approves(&call.call_id) {
+                AuditAction::Approve
+            } else {
+                AuditAction::Reject
+            };
+            AuditEvent::new(
+                caller.caller.scope.tenant_id.clone(),
+                principal.clone(),
+                action,
+                AuditTarget::ToolCall {
+                    run_id: run_id.clone(),
+                    tool_call_id: call.call_id.clone(),
+                },
+                AccessDecision::Allow,
+            )
+        })
+        .collect()
+}
+
+/// Records `event` in `sink` within `limit` ([`AUDIT_TIMEOUT`]); a panicking sink is
+/// `backend`, a slow one `timeout`.
+async fn record_bounded(sink: &dyn AuditSink, event: &AuditEvent, limit: Duration) -> Result<()> {
+    let record = AssertUnwindSafe(sink.record(event)).catch_unwind();
+    match tokio::time::timeout(limit, record).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_panic)) => Err(Error::new(ErrorCode::Backend, "the audit sink panicked")),
+        Err(elapsed) => Err(Error::new(
+            ErrorCode::Timeout,
+            format!("the audit sink did not record within {limit:?}"),
+        )
+        .with_source(elapsed)),
+    }
+}
+
 /// Spawns `future` inside the caller's current `tracing` span, so the spans and events of a
 /// run's background work nest under the request that started it (an app exporting traces
 /// sees one trace per request, not orphan spans).
@@ -1640,6 +1975,41 @@ enum Outcome {
     Suspended { reason: String, payload: Value },
 }
 
+/// Whether recovery restarts a run in this state: one that was queued or running.
+fn is_restartable(run: &Run) -> bool {
+    matches!(run.status(), RunStatus::Pending | RunStatus::Running)
+}
+
+/// The request of a stored run, read from its queued-run record.
+struct StoredRequest {
+    messages: Vec<Message>,
+    context: RequestContext,
+}
+
+/// The messages of a stored run's request, after checking that the run is a run of
+/// `agent`: `invalid_input` otherwise. The record was validated by `store_pending`, so one
+/// that no longer is is corrupt stored data (`backend`).
+fn stored_messages(
+    agent: &Arc<dyn AgentRunner>,
+    run: &Run,
+    messages: Vec<InputMessage>,
+) -> Result<Vec<Message>> {
+    let for_agent = match &run.target {
+        RunTarget::Agent { agent_id } => agent_id == agent.id(),
+        _ => false,
+    };
+    if !for_agent {
+        return Err(Error::invalid_input(format!(
+            "run `{}` is not a run of agent `{}`",
+            run.id,
+            agent.id()
+        )));
+    }
+    into_messages(messages).map_err(|err| {
+        Error::new(ErrorCode::Backend, "the stored queued run is invalid").with_source(err)
+    })
+}
+
 /// Completes when the run's claim is lost; never for a run without a claim.
 async fn claim_lost(claim: Option<&HeldClaim>) {
     match claim {
@@ -1677,6 +2047,48 @@ fn parse_run_cursor(cursor: &str) -> Result<(Timestamp, RunId)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use krusta_core::id::UserId;
+
+    /// A sink that hangs or panics, as told.
+    struct Faulty {
+        panics: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditSink for Faulty {
+        async fn record(&self, _event: &AuditEvent) -> Result<()> {
+            assert!(!self.panics, "sink bug");
+            std::future::pending().await
+        }
+        async fn list(&self, _: &TenantId, _: &PageRequest) -> Result<Page<AuditEvent>> {
+            Err(Error::unsupported("write-only"))
+        }
+    }
+
+    fn event() -> AuditEvent {
+        AuditEvent::new(
+            TenantId::local(),
+            Principal::User {
+                user_id: UserId::try_from("ana").unwrap(),
+            },
+            AuditAction::Read,
+            AuditTarget::Tenant,
+            AccessDecision::Deny,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_slow_sink_is_a_timeout_and_a_panicking_one_backend() {
+        let limit = Duration::from_millis(20);
+        let err = record_bounded(&Faulty { panics: false }, &event(), limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Timeout);
+        let err = record_bounded(&Faulty { panics: true }, &event(), limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+    }
 
     #[test]
     fn invalid_run_cursors_keep_the_parse_error_as_source() {

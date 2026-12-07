@@ -261,6 +261,14 @@
       ]
     },
     {
+      "name": "crate:evals",
+      "color": "c5f015",
+      "description": "Crate krusta-evals",
+      "repos": [
+        "krusta"
+      ]
+    },
+    {
       "name": "crate:tools",
       "color": "c5f015",
       "description": "Crate krusta-tools",

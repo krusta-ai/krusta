@@ -511,6 +511,100 @@ pub struct ToolApprovalResponse {
 }
 
 impl ToolApprovalResponse {
+    /// Checks that this response decides the calls of `request`, without deciding
+    /// anything: `invalid_input` when an entry of `calls` names a call that does not wait
+    /// for approval, names a call twice, declines a call and gives its output, or gives
+    /// edited arguments with an output or a decline; `unsupported` for edited arguments
+    /// (RFC 0012, Phase 4). Agents run it before acting on a response, and servers before
+    /// recording one, so both agree on which responses take effect.
+    ///
+    /// ```
+    /// use krusta_core::tool::{ToolApprovalRequest, ToolApprovalResponse};
+    ///
+    /// let request: ToolApprovalRequest = serde_json::from_value(serde_json::json!({
+    ///     "calls": [{"call_id": "c1", "name": "refund", "arguments": {}}],
+    /// }))?;
+    /// assert!(ToolApprovalResponse::approve_all().check(&request).is_ok());
+    /// let unknown: ToolApprovalResponse = serde_json::from_value(serde_json::json!({
+    ///     "approved": true, "calls": [{"call_id": "c9", "approved": false}],
+    /// }))?;
+    /// assert!(unknown.check(&request).is_err());
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` or `unsupported` as above.
+    pub fn check(&self, request: &ToolApprovalRequest) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut edited = None;
+        for entry in &self.calls {
+            if !request
+                .calls
+                .iter()
+                .any(|call| call.call_id == entry.call_id)
+            {
+                return Err(Error::invalid_input(format!(
+                    "no call `{}` waits for approval",
+                    entry.call_id
+                )));
+            }
+            if !seen.insert(&entry.call_id) {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is decided twice",
+                    entry.call_id
+                )));
+            }
+            if !entry.approved && entry.output.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "call `{}` is declined, so it cannot have an output",
+                    entry.call_id
+                )));
+            }
+            if entry.arguments.is_some() {
+                if !entry.approved || entry.output.is_some() {
+                    return Err(Error::invalid_input(format!(
+                        "call `{}` has edited arguments, so it must be approved and have no \
+                         output",
+                        entry.call_id
+                    )));
+                }
+                edited.get_or_insert(&entry.call_id);
+            }
+        }
+        // Refused, never ignored: running the model's arguments after a person approved
+        // others would run what nobody approved (RFC 0004). Checked after every entry, so
+        // an invalid response is reported as such first.
+        if let Some(call_id) = edited {
+            return Err(Error::unsupported(format!(
+                "call `{call_id}`: approving with edited arguments is not supported yet"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the call `call_id` is approved: its entry in `calls`, or else
+    /// [`approved`](Self::approved).
+    ///
+    /// ```
+    /// use krusta_core::id::ToolCallId;
+    /// use krusta_core::tool::ToolApprovalResponse;
+    ///
+    /// let response: ToolApprovalResponse = serde_json::from_value(serde_json::json!({
+    ///     "approved": false, "calls": [{"call_id": "c1", "approved": true}],
+    /// }))?;
+    /// assert!(response.approves(&ToolCallId::try_from("c1")?));
+    /// assert!(!response.approves(&ToolCallId::try_from("c2")?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn approves(&self, call_id: &ToolCallId) -> bool {
+        self.calls
+            .iter()
+            .find(|entry| entry.call_id == *call_id)
+            .map_or(self.approved, |entry| entry.approved)
+    }
+
     /// Approves every pending call.
     #[must_use]
     pub fn approve_all() -> Self {

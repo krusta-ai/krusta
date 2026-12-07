@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use krusta_core::connector::Store;
+use krusta_core::connector::{AuditSink, Store};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
@@ -27,6 +27,7 @@ struct Inner {
     store: Arc<dyn Store>,
     runs: Arc<RunManager>,
     traces: Option<Arc<dyn TraceQuery>>,
+    audit: Option<Arc<dyn AuditSink>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -43,6 +44,7 @@ impl ServerState {
         store: Arc<dyn Store>,
         runs: Arc<RunManager>,
         traces: Option<Arc<dyn TraceQuery>>,
+        audit: Option<Arc<dyn AuditSink>>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -50,6 +52,7 @@ impl ServerState {
                 store,
                 runs,
                 traces,
+                audit,
             }),
         }
     }
@@ -84,5 +87,11 @@ impl ServerState {
     /// Trace reader, when configured.
     pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>> {
         self.inner.traces.as_ref()
+    }
+
+    /// The audit sink given to [`ServerBuilder::audit`](crate::ServerBuilder::audit), when
+    /// configured: custom routes record the actions they audit (policy changes, ...) here.
+    pub fn audit(&self) -> Option<&Arc<dyn AuditSink>> {
+        self.inner.audit.as_ref()
     }
 }

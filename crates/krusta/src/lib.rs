@@ -85,7 +85,7 @@
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
 pub use krusta_core::{
     api, app, audit, cancel, claim, connector, event, factory, id, journal, limits, message, page,
-    policy, principal, run, runner, scope, time, tool, trace,
+    policy, principal, run, runner, scope, score, time, tool, trace,
 };
 
 /// The `schemars` crate (1.x) Krusta derives JSON Schemas with. See
@@ -231,6 +231,11 @@ pub use krusta_laravel as laravel;
 #[cfg(feature = "sandbox")]
 #[cfg_attr(docsrs, doc(cfg(feature = "sandbox")))]
 pub use krusta_sandbox as sandbox;
+
+/// Scorers, LLM judges and evals that run under `cargo test` (RFC 0016). Feature `evals`.
+#[cfg(feature = "evals")]
+#[cfg_attr(docsrs, doc(cfg(feature = "evals")))]
+pub use krusta_evals as evals;
 
 /// Built-in agent tools: `http_fetch`, a `GET` of public URLs with SSRF protection, and
 /// `ask_user`, a question to a person answered through tool approval. Feature `tools`.
