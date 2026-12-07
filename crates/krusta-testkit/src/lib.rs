@@ -1,4 +1,4 @@
-//! Conformance suites for Krusta connector backends.
+//! Conformance suites for Krusta connector backends and scorers.
 //!
 //! Every backend crate runs the suite of the traits it implements in its own tests:
 //!
@@ -36,6 +36,7 @@ pub mod observe;
 pub mod queue;
 pub mod sandbox;
 pub mod sandbox_tools;
+pub mod scorer;
 pub mod store;
 pub mod trace;
 pub mod trace_store;

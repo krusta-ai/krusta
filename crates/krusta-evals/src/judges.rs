@@ -1,10 +1,13 @@
 //! Built-in LLM-judge scorers and their deterministic siblings (RFC 0016, "Built-in
 //! scorers", #64 and #442).
 //!
-//! Every judge constructor takes a [`JudgeConfig`] first. A judge never computes the
-//! number: it labels small units (statements, claims, tool calls, turns) and code turns
+//! Every judge constructor takes a [`JudgeConfig`] first. Most judges never compute the
+//! number: they label small units (statements, claims, tool calls, turns) and code turns
 //! the labels into a score, so the same labels always give the same score. The reason is
-//! built in code from the labels, so a scorer makes one judge call per run.
+//! built in code from the labels, so a scorer makes one judge call per run. The
+//! exceptions are [`rubric`], whose judge gives a number on the caller's scale that code
+//! normalizes, and [`classifier`], which maps the label the judge picks to the caller's
+//! value.
 //!
 //! | Scorer | Direction | Not scorable when |
 //! |---|---|---|
