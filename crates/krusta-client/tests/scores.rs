@@ -140,7 +140,11 @@ async fn every_score_filter_reaches_the_server() {
                 .is_empty()
         }
     };
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
+        (
+            |f| f.run_id = Some(krusta_core::id::RunId::generate()),
+            false,
+        ),
         (
             |f| f.scorer = Some(ScorerName::try_from("thumbs").unwrap()),
             true,
@@ -172,6 +176,11 @@ async fn every_score_filter_reaches_the_server() {
     let mut from = ScoreFilter::default();
     from.from = Some(record.created_at);
     assert!(matches(from).await, "`from` is inclusive, in milliseconds");
+    let mut from = ScoreFilter::default();
+    from.from = Some(krusta_core::time::Timestamp(
+        record.created_at.as_millis() + 1,
+    ));
+    assert!(!matches(from).await, "`from` is in milliseconds");
     let mut to = ScoreFilter::default();
     to.to = Some(record.created_at);
     assert!(!matches(to).await, "`to` is exclusive, in milliseconds");
