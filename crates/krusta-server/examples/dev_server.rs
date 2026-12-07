@@ -26,16 +26,16 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::connector::{Store, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, UserId};
+use krusta_core::memory::MemoryDatasetStore;
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::{Message, Role};
 use krusta_core::principal::Principal;
+use krusta_core::principal::ProjectRole;
 use krusta_core::run::{Run, RunStatus, Usage};
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::ToolSpec;
 use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 use krusta_core::{Error, Result};
-use krusta_core::memory::MemoryDatasetStore;
-use krusta_core::principal::ProjectRole;
 use krusta_server::{Authenticator, MemoryTraces, Server, SimpleAuth};
 use serde_json::{Map, Value, json};
 
