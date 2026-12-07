@@ -1077,8 +1077,8 @@ impl RunStore for SqliteStore {
             .await?;
         rows.into_iter()
             .map(|(tenant, run_id, row)| {
-                let tenant = TenantId::try_from(tenant).map_err(|err| corrupt_id("tenant", err))?;
-                let run_id = RunId::try_from(run_id).map_err(|err| corrupt_id("run id", err))?;
+                let tenant = decode_stored::<TenantId>(tenant, "tenant id", "SQLite")?;
+                let run_id = decode_stored::<RunId>(run_id, "run id", "SQLite")?;
                 Ok(row.into_claim(tenant, run_id)?.claim)
             })
             .collect()
@@ -1276,7 +1276,7 @@ impl ClaimRow {
             )
             .with_source(err)
         };
-        let owner = WorkerId::try_from(self.owner).map_err(|err| corrupt_id("claim owner", err))?;
+        let owner = decode_stored::<WorkerId>(self.owner, "claim owner", "SQLite")?;
         let generation =
             u64::try_from(self.generation).map_err(|err| corrupt("generation", err))?;
         let takeovers = u32::try_from(self.takeovers).map_err(|err| corrupt("takeovers", err))?;
@@ -1292,15 +1292,6 @@ impl ClaimRow {
             released: self.released != 0,
         })
     }
-}
-
-/// The `backend` error of an id read back that its newtype rejects.
-fn corrupt_id(what: &str, err: Error) -> Error {
-    Error::new(
-        ErrorCode::Backend,
-        format!("corrupt {what} in SQLite: {}", err.message()),
-    )
-    .with_source(err)
 }
 
 /// Reads the latest claim of run `id`, released or not.
