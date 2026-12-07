@@ -18,7 +18,7 @@ use super::{
     VectorStore,
 };
 use crate::audit::AuditEvent;
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
 use crate::error::Result;
 use crate::id::{JobId, LeaseName, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
 use crate::message::{BlobKey, Message};
@@ -156,8 +156,13 @@ macro_rules! forward {
             ) -> Result<bool> {
                 (**self).transition_fenced_run(tenant, id, from, to, fence).await
             }
-            async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
-                (**self).list_lapsed_claims(grace, limit).await
+            async fn list_lapsed_claims(
+                &self,
+                grace: Duration,
+                after: Option<&LapsedCursor>,
+                limit: u32,
+            ) -> Result<Vec<RunClaim>> {
+                (**self).list_lapsed_claims(grace, after, limit).await
             }
             async fn hold_lease(
                 &self,

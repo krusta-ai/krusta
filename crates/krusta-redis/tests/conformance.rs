@@ -175,7 +175,7 @@ async fn finished_runs_leave_the_claim_index() {
     let before: i64 = conn.zcard(&index).await.unwrap();
     assert_eq!(before, 1);
     let lapsed = store
-        .list_lapsed_claims(std::time::Duration::ZERO, 10)
+        .list_lapsed_claims(std::time::Duration::ZERO, None, 10)
         .await
         .unwrap();
     assert!(lapsed.is_empty(), "{lapsed:?}");

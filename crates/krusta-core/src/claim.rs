@@ -240,6 +240,50 @@ impl RunClaim {
     }
 }
 
+/// Where a page of [`RunStore::list_lapsed_claims`](crate::connector::RunStore::list_lapsed_claims)
+/// resumes: just after the claim it was made from, in the store's order (oldest expiry
+/// first, then tenant and run). A recovery round pages past the claims it cannot restart,
+/// so they never hide newer ones.
+///
+/// ```
+/// use krusta_core::claim::{LapsedCursor, RunClaim};
+/// use krusta_core::id::{RunId, TenantId, WorkerId};
+/// use krusta_core::time::Timestamp;
+///
+/// let claim = RunClaim::new(
+///     TenantId::local(),
+///     RunId::generate(),
+///     WorkerId::generate(),
+///     1,
+///     Timestamp(1_700_000_015_000),
+///     0,
+/// );
+/// let cursor = LapsedCursor::after(&claim);
+/// assert_eq!(cursor.expires_at, claim.expires_at);
+/// assert_eq!(cursor.run_id, claim.run_id);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct LapsedCursor {
+    /// The expiry of the last claim of the previous page.
+    pub expires_at: Timestamp,
+    /// Its tenant.
+    pub tenant_id: TenantId,
+    /// Its run.
+    pub run_id: RunId,
+}
+
+impl LapsedCursor {
+    /// The cursor that resumes just after `claim`.
+    pub fn after(claim: &RunClaim) -> Self {
+        Self {
+            expires_at: claim.expires_at,
+            tenant_id: claim.tenant_id.clone(),
+            run_id: claim.run_id.clone(),
+        }
+    }
+}
+
 /// What [`RunStore::claim_run`](crate::connector::RunStore::claim_run) did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

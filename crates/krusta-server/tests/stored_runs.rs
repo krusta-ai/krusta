@@ -1579,7 +1579,7 @@ async fn two_servers_on_one_store_start_a_run_once_and_keep_its_claim() {
     // The finished run's claim was released: no lapsed claim is left for recovery.
     assert!(
         store
-            .list_lapsed_claims(Duration::ZERO, 100)
+            .list_lapsed_claims(Duration::ZERO, None, 100)
             .await
             .unwrap()
             .iter()
@@ -1681,7 +1681,7 @@ impl FaultyClaims {
     /// Whether `run`'s claim is among the lapsed ones.
     async fn lapsed(&self, run: &RunId) -> bool {
         self.inner
-            .list_lapsed_claims(Duration::ZERO, 100)
+            .list_lapsed_claims(Duration::ZERO, None, 100)
             .await
             .unwrap()
             .iter()
@@ -1828,9 +1828,10 @@ impl RunStore for FaultyClaims {
     async fn list_lapsed_claims(
         &self,
         grace: Duration,
+        after: Option<&krusta_core::claim::LapsedCursor>,
         limit: u32,
     ) -> Result<Vec<krusta_core::claim::RunClaim>> {
-        let listed = self.inner.list_lapsed_claims(grace, limit).await?;
+        let listed = self.inner.list_lapsed_claims(grace, after, limit).await?;
         if *self.release_listed.lock().unwrap() {
             for claim in &listed {
                 self.inner
@@ -1945,7 +1946,10 @@ async fn a_run_whose_final_write_fails_keeps_its_claim_for_recovery() {
         RunStatus::Running
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let lapsed = store.list_lapsed_claims(Duration::ZERO, 100).await.unwrap();
+    let lapsed = store
+        .list_lapsed_claims(Duration::ZERO, None, 100)
+        .await
+        .unwrap();
     assert!(
         lapsed.iter().any(|claim| claim.run_id == id),
         "the claim of a run left running was released: {lapsed:?}"
@@ -2154,7 +2158,7 @@ async fn recovery_needs_a_store_with_claims() {
 /// The run claim of `id` as the store lists it once lapsed, if it is.
 async fn listed_lapsed(store: &MemoryStore, id: &RunId) -> Option<krusta_core::claim::RunClaim> {
     store
-        .list_lapsed_claims(Duration::ZERO, 100)
+        .list_lapsed_claims(Duration::ZERO, None, 100)
         .await
         .unwrap()
         .into_iter()
@@ -2474,4 +2478,35 @@ async fn a_hung_lease_release_does_not_hold_the_shutdown_up() {
     let serving = server.serve_with_shutdown("127.0.0.1:0", std::future::ready(()));
     let stopped = tokio::time::timeout(Duration::from_secs(6), serving).await;
     assert!(stopped.is_ok(), "the shutdown waited on the lease release");
+}
+
+/// Lapsed runs this server cannot restart never hide the ones it can: with a batch of one
+/// claim, the older run of an agent it does not have is paged past.
+#[tokio::test]
+async fn runs_nobody_here_can_restart_do_not_block_recovery() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let unknown = FakeAgent::new("unknown", Script::Events(hello_script()));
+    let server = Server::builder()
+        .store(store.clone())
+        .agent(as_runner(&agent))
+        .streams(
+            StreamConfig::default().claim_ttl(krusta_core::claim::ClaimTtl::try_from(ttl).unwrap()),
+        )
+        .recovery(
+            krusta_server::RecoveryConfig::default()
+                .grace(Duration::ZERO)
+                .batch(1),
+        )
+        .build()
+        .unwrap();
+    let stuck = orphaned_run(&*store, server.state().runs(), &unknown, ttl).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let id = orphaned_run(&*store, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.seen.lock().unwrap()[0].run_id, id);
+    assert!(listed_lapsed(&store, &stuck).await.is_some());
 }
