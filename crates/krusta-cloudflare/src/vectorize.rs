@@ -152,7 +152,8 @@ struct IndexInfo {
 ///   as Vectorize accepted the mutation, so a query right after may not see it. With
 ///   [`with_mutation_wait`](Self::with_mutation_wait) it polls the index `info` endpoint
 ///   until `processedUpToMutation` reaches the mutation (or the timeout passes, which is a
-///   `timeout` error).
+///   `timeout` error). Even then a query may still miss the write for a while: `info` and
+///   `query` are not read from one consistent view, so re-read when you need to see it.
 /// - **Filters need metadata indexes**, created *before* the vectors are written. By
 ///   default `upsert` creates a metadata index for every top-level string, number or
 ///   boolean field it has not seen yet, up to Vectorize's limit of
