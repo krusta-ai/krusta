@@ -251,6 +251,7 @@ async fn restart_detached(state: &ServerState, lapsed: RunClaim) -> Restart {
         .and_then(|result| result);
     match result {
         Ok(restart) => restart,
+        // `rate_limited` from a throttling store ends the round early too, which is harmless.
         Err(err) if err.code() == ErrorCode::RateLimited => {
             tracing::debug!("this server is at capacity; recovery resumes next round");
             Restart::Full

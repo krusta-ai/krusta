@@ -417,7 +417,8 @@ impl Server {
     ///
     /// [`Server::serve`] runs a round at boot and then every [`RecoveryConfig::interval`]
     /// unless recovery is disabled. An app that only embeds [`Server::router`] calls this
-    /// itself. Fails with `unsupported` when the store cannot recover runs.
+    /// itself; a call runs a round even when [`RecoveryConfig::enabled`] is `false`. Fails
+    /// with `unsupported` when the store cannot recover runs.
     pub async fn recover_lapsed_runs(&self) -> Result<usize> {
         recovery::round(&self.state, &self.recovery).await
     }
@@ -478,7 +479,7 @@ impl Server {
             self.recovery.clone(),
             stop_rx.clone(),
         )));
-        let state = self.state.clone();
+        let (state, recovering) = (self.state.clone(), self.recovery.enabled);
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
             let _ = graceful.wait_for(|stop| *stop).await;
@@ -496,7 +497,9 @@ impl Server {
         };
         // Stopped first, so it cannot take the lease again: another server can lead at once.
         recovery_task.stop().await;
-        recovery::release_lease(&state).await;
+        if recovering {
+            recovery::release_lease(&state).await;
+        }
         result
     }
 
