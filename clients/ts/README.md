@@ -88,8 +88,11 @@ try {
 ### Other methods
 
 `getRun`, `cancelRun`, `listThreads(resourceId, { limit, cursor })`, `getThread`,
-`deleteThread`, `listMessages(threadId, { limit, cursor })`, `listTraces({ agentId, limit,
-cursor })`, `getTrace`. Paginated calls return `{ items, next_cursor? }`. Trace times are
+`deleteThread`, `listMessages(threadId, { limit, cursor })`, `listTraces({ agentId, status,
+runId, threadId, start, end, limit, cursor })` (conditions on the root span), `getTrace`,
+`queryTraces({ filter, limit, cursor })`, `querySpans({ filter, limit, cursor })` and
+`aggregateTraces(query)` (the last three need the tenant's owner when authentication is on).
+Paginated calls return `{ items, next_cursor? }`. Trace times are
 nanoseconds as decimal strings (they exceed 2^53); use `BigInt(span.start_time_unix_nano)`
 for arithmetic. `krusta.raw` is the underlying typed `openapi-fetch` client.
 

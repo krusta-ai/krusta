@@ -107,7 +107,7 @@ export interface TraceListOptions extends PageOptions {
 /** Options of {@link KrustaClient.queryTraces}. */
 export interface TraceQueryOptions extends PageOptions {
   /** Conditions on the traces; absent matches every trace. */
-  filter?: Partial<TraceFilter>;
+  filter?: WithDefaults<TraceFilter, "root">;
 }
 
 /** Options of {@link KrustaClient.querySpans}. */
@@ -116,9 +116,14 @@ export interface SpanQueryOptions extends PageOptions {
   filter?: SpanFilter;
 }
 
+/** `T` with the fields `K`, which have a server default, optional. */
+type WithDefaults<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+
 /** Body of {@link KrustaClient.aggregateTraces}; fields with a server default may be left out. */
-export type AggregateRequest = Omit<AggregateQuery, "filter" | "group_by" | "limit"> &
-  Partial<Pick<AggregateQuery, "filter" | "group_by" | "limit">>;
+export type AggregateRequest = WithDefaults<AggregateQuery, "filter" | "group_by" | "limit">;
+
+type TraceQueryBody = paths["/v1/traces/query"]["post"]["requestBody"]["content"]["application/json"];
+type SpanQueryBody = paths["/v1/spans/query"]["post"]["requestBody"]["content"]["application/json"];
 
 /** A typed client for one Krusta server. Every method throws {@link KrustaError} on errors. */
 export interface KrustaClient {
@@ -349,20 +354,22 @@ export function createKrustaClient(options: KrustaClientOptions): KrustaClient {
       );
     },
 
-    // The bodies leave out what the caller did not set: the server fills its defaults.
+    // The bodies leave out what the caller did not set and the server fills its defaults;
+    // the generated types mark those fields required, hence the casts after the checks.
     async queryTraces({ signal, filter, limit, cursor } = {}) {
-      const body = { filter, limit, cursor } as paths["/v1/traces/query"]["post"]["requestBody"]["content"]["application/json"];
-      return unwrap(await client.POST("/v1/traces/query", { body, signal }));
+      const body = { filter, limit, cursor } satisfies Omit<WithDefaults<TraceQueryBody, "filter" | "limit">, "filter"> & {
+        filter?: WithDefaults<TraceFilter, "root">;
+      };
+      return unwrap(await client.POST("/v1/traces/query", { body: body as TraceQueryBody, signal }));
     },
 
     async querySpans({ signal, filter, limit, cursor } = {}) {
-      const body = { filter, limit, cursor } as paths["/v1/spans/query"]["post"]["requestBody"]["content"]["application/json"];
-      return unwrap(await client.POST("/v1/spans/query", { body, signal }));
+      const body = { filter, limit, cursor } satisfies WithDefaults<SpanQueryBody, "filter" | "limit">;
+      return unwrap(await client.POST("/v1/spans/query", { body: body as SpanQueryBody, signal }));
     },
 
     async aggregateTraces(query, { signal } = {}) {
-      const body = query as AggregateQuery;
-      return unwrap(await client.POST("/v1/traces/aggregate", { body, signal }));
+      return unwrap(await client.POST("/v1/traces/aggregate", { body: query as AggregateQuery, signal }));
     },
 
     async getTrace(traceId, { signal } = {}) {

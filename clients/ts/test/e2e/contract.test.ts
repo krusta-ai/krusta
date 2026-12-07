@@ -320,6 +320,10 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     const traceId = traces.items[0]!.trace_id;
     const detail = await krusta.getTrace(traceId);
     expect(detail.spans.length).toBeGreaterThan(0);
+    const start = traces.items[0]!.start_time_unix_nano;
+    const end = String(BigInt(start) + 1n);
+    const filtered = await krusta.listTraces({ agentId: "echo", start, end });
+    expect(filtered.items.map((t) => t.trace_id)).toContain(traceId);
 
     const queried = await krusta.queryTraces({ filter: { root: { agent_id: "echo" } }, limit: 10 });
     expect(queried.items.map((t) => t.trace_id)).toContain(traceId);

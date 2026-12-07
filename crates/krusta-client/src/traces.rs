@@ -20,17 +20,23 @@ impl Client {
     /// `time` only; any other condition is `invalid_input` before the request is sent
     /// (use [`Client::query_traces`] for those).
     ///
-    /// ```
+    /// ```no_run
+    /// use krusta_client::Client;
     /// use krusta_core::id::AgentId;
     /// use krusta_core::observe::{SpanFilter, StatusFilter};
+    /// use krusta_core::page::PageRequest;
     ///
+    /// # async fn run() -> krusta_core::Result<()> {
+    /// let client = Client::new("http://localhost:4111")?;
     /// // The failed traces of one agent.
     /// let root = SpanFilter {
     ///     agent_id: Some(AgentId::try_from("assistant")?),
     ///     status: Some(StatusFilter::Error),
     ///     ..SpanFilter::default()
     /// };
-    /// # Ok::<(), krusta_core::Error>(())
+    /// let failed = client.list_traces(&root, &PageRequest::default()).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn list_traces(
         &self,
@@ -97,9 +103,10 @@ fn root_query(root: &SpanFilter) -> Result<Vec<(&'static str, String)>> {
     if let Some(status) = root.status {
         let status = serde_json::to_value(status)
             .map_err(|err| Error::internal("could not encode a status").with_source(err))?;
-        if let Some(status) = status.as_str() {
-            query.push(("status", status.to_owned()));
-        }
+        let Some(status) = status.as_str() else {
+            return Err(Error::internal("a status did not encode as a string"));
+        };
+        query.push(("status", status.to_owned()));
     }
     if let Some(run) = &root.run_id {
         query.push(("run_id", run.to_string()));
@@ -118,8 +125,6 @@ fn root_query(root: &SpanFilter) -> Result<Vec<(&'static str, String)>> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
-
     use krusta_core::ErrorCode;
     use krusta_core::id::{AgentId, RunId, ThreadId};
     use krusta_core::observe::{DurationNanos, SpanFilter, StatusFilter, TimeRange};
@@ -129,7 +134,7 @@ mod tests {
 
     #[test]
     fn root_filters_become_query_parameters() {
-        assert!(root_query(&SpanFilter::default()).unwrap().is_empty());
+        assert_eq!(root_query(&SpanFilter::default()).unwrap(), []);
         let run = RunId::generate();
         let root = SpanFilter {
             time: TimeRange::new(Some(UnixNanos(10)), Some(UnixNanos(20))).unwrap(),

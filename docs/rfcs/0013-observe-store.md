@@ -616,7 +616,8 @@ RFC 0011 Phase 6). With authentication off they answer as the other routes do.
 `krusta-client` gets `query_traces`, `query_spans`, `aggregate_traces`, taking the same
 types, and `list_traces` takes the root conditions as a `SpanFilter` (any condition
 `GET /v1/traces` does not take is `invalid_input` before sending). The TypeScript client
-gets `queryTraces`, `querySpans`, `aggregateTraces` and the same `listTraces` filters. `krusta traces` gets `list`, `get <id>`, `query --filter <json|@file>`,
+gets `queryTraces`, `querySpans`, `aggregateTraces` and the same `listTraces` filters.
+`krusta traces` gets `list`, `get <id>`, `query --filter <json|@file>`,
 `aggregate --query <json|@file>`, each with `--format table|json` (default table on a
 terminal).
 

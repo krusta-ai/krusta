@@ -168,7 +168,7 @@ async fn queries_need_a_tenant_owner() {
         .list_traces(&SpanFilter::default(), &PageRequest::first(10))
         .await
         .unwrap();
-    assert!(listed.items.is_empty());
+    assert_eq!(listed.items, []);
     let err = client
         .query_traces(&TraceQueryRequest::default())
         .await
