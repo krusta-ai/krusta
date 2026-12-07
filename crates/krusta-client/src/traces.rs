@@ -79,9 +79,22 @@ impl Client {
     }
 }
 
-/// The query string of `GET /v1/traces` for `root`, or `invalid_input` when `root` sets a
-/// condition the route does not take.
-fn root_query(root: &SpanFilter) -> Result<Vec<(&'static str, String)>> {
+/// Whether [`Client::list_traces`] takes `root`: `GET /v1/traces` filters only on the
+/// root's `agent_id`, `status`, `run_id`, `thread_id` and `time`. Any other condition
+/// needs [`Client::query_traces`], which answers only the tenant's owner.
+///
+/// ```
+/// use krusta_client::lists_root;
+/// use krusta_core::observe::{SpanFilter, StatusFilter};
+/// use krusta_core::trace::SpanKind;
+///
+/// let failed = SpanFilter { status: Some(StatusFilter::Error), ..SpanFilter::default() };
+/// assert!(lists_root(&failed));
+/// let models = SpanFilter { kinds: vec![SpanKind::Model], ..SpanFilter::default() };
+/// assert!(!lists_root(&models));
+/// ```
+#[must_use]
+pub fn lists_root(root: &SpanFilter) -> bool {
     let listed = SpanFilter {
         time: root.time,
         status: root.status,
@@ -90,7 +103,13 @@ fn root_query(root: &SpanFilter) -> Result<Vec<(&'static str, String)>> {
         thread_id: root.thread_id.clone(),
         ..SpanFilter::default()
     };
-    if &listed != root {
+    &listed == root
+}
+
+/// The query string of `GET /v1/traces` for `root`, or `invalid_input` when `root` sets a
+/// condition the route does not take ([`lists_root`]).
+fn root_query(root: &SpanFilter) -> Result<Vec<(&'static str, String)>> {
+    if !lists_root(root) {
         return Err(Error::invalid_input(
             "`GET /v1/traces` filters only on the root's agent_id, status, run_id, \
              thread_id and time; use query_traces for other conditions",
@@ -130,7 +149,7 @@ mod tests {
     use krusta_core::observe::{DurationNanos, SpanFilter, StatusFilter, TimeRange};
     use krusta_core::trace::UnixNanos;
 
-    use super::root_query;
+    use super::{lists_root, root_query};
 
     #[test]
     fn root_filters_become_query_parameters() {
@@ -164,6 +183,7 @@ mod tests {
             min_duration_nano: Some(DurationNanos(5)),
             ..SpanFilter::default()
         };
+        assert!(!lists_root(&root));
         let err = root_query(&root).unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
     }

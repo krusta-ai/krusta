@@ -22,6 +22,9 @@ doc = false
 krusta-core = { workspace = true, default-features = false }
 # `krusta traces` reads a running server over the HTTP API.
 krusta-client.workspace = true
+# `krusta observe mcp` serves MCP over stdio; tool input schemas come from the wire types.
+rmcp = { workspace = true, features = ["server", "transport-io"] }
+schemars.workspace = true
 # `krusta studio` serves the Studio router; it and `krusta traces` run on Tokio.
 axum = { workspace = true, features = ["http1", "tokio"] }
 krusta-studio.workspace = true
@@ -32,7 +35,9 @@ sha2.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-# `tests/traces.rs` runs `krusta traces` against a real server.
+# `tests/observe_mcp.rs` drives `krusta observe mcp` with the MCP client.
+krusta-mcp.workspace = true
+# `tests/traces.rs` and `tests/observe_mcp.rs` run against a real server.
 krusta-server.workspace = true
 
 [lints]

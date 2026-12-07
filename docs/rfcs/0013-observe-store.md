@@ -623,14 +623,27 @@ terminal).
 
 ### MCP
 
-The Observe MCP server (#61) exposes read-only tools that call the same store:
-`search_traces` (a `TraceFilter`), `get_trace`, `list_errors` (spans with status `error`
-in a time range, newest first) and `aggregate`. The tools apply the same rules as the
-routes: `search_traces` and `get_trace` filter by ownership, and `list_errors` and
-`aggregate` need a tenant-level `Owner` when authentication is on. Scores (`get_scores`)
-are added when the
-score store of RFC 0017 lands. Transport and mounting (`/v1/mcp` on the server or
-`krusta observe mcp` over stdio) are decided in the #61 PR and written back here.
+The Observe MCP server (#61) exposes read-only tools: `search_traces` (a `TraceFilter`),
+`get_trace`, `list_errors` (spans with status `error` in a time range, newest first) and
+`aggregate`. Scores (`get_scores`) are added when the score store of RFC 0017 lands.
+
+It runs as `krusta observe mcp` over stdio, which is what a coding agent starts, and
+reads a running server over the HTTP API above with `krusta-client` (`--server`, else
+`KRUSTA_URL`, else `http://127.0.0.1:4111`, with `KRUSTA_API_KEY` as the bearer token),
+so the rules are the server's and none are repeated: `search_traces` and `get_trace`
+filter by ownership, and `list_errors` and `aggregate` need a tenant-level `Owner` when
+authentication is on. `search_traces` calls `GET /v1/traces` when the filter holds only
+root conditions that route takes, so a caller who is not the tenant's owner can still
+search; any other filter goes to `POST /v1/traces/query`. Input schemas are the JSON
+Schemas of the wire types, with the Rust examples and paths dropped from their
+descriptions (rule 19) and every object closed to unknown keys, which is what the tools
+accept, and each tool is annotated read-only, non-destructive,
+idempotent and closed-world. An answer is the route's JSON, as `structuredContent` and
+as compact text, which costs a model fewer tokens than an indented copy; a page holds
+20 items unless the call sets `limit`. Arguments the
+tools cannot read are a JSON-RPC `invalid params` error, while anything the server
+answered (403, 404, timeout) is a tool error carrying its `ErrorCode`, so the model can
+read it and act. Mounting the same tools on the server (`/v1/mcp`) waits for a request.
 
 ### Changes to RFC 0006
 
