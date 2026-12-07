@@ -1,0 +1,1256 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "AgentVersion": {
+      "description": "Hash of what defines an agent's behaviour (instructions, model, tools, policies).",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "DatasetId": {
+      "description": "Identifier of a dataset.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetItemId": {
+      "description": "Identifier of a dataset item.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetVersion": {
+      "description": "Version of a dataset, from 1.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ErrorCode": {
+      "description": "Stable, machine-readable error code.\n\nSerialized in `snake_case` (for example `\"not_found\"`) and part of the wire contract:\nadding a variant is a minor change, renaming or removing one is breaking.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Input failed validation. Nothing was changed.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "The referenced entity does not exist.",
+          "type": "string"
+        },
+        {
+          "const": "route_not_found",
+          "description": "The request path matches no route of the HTTP API. Unlike `not_found`, it says nothing\nabout whether a resource exists: the URL is wrong. Only sent by the HTTP API.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "The operation conflicts with the current state (for example an invalid run transition).",
+          "type": "string"
+        },
+        {
+          "const": "unauthorized",
+          "description": "The caller is not authenticated or not allowed to do this.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "The operation did not finish in time.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operation was cancelled by the caller.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "A rate limit or quota was hit. Retrying later may succeed.",
+          "type": "string"
+        },
+        {
+          "const": "policy_denied",
+          "description": "A policy does not allow this action, and a person cannot approve it either\n(RFC 0010). Unlike `unauthorized`, the caller is known and allowed in general.",
+          "type": "string"
+        },
+        {
+          "const": "budget_exceeded",
+          "description": "A run or task reached a budget limit (RFC 0010). Retrying does not help; raise the\nbudget.",
+          "type": "string"
+        },
+        {
+          "const": "mock_failed",
+          "description": "A run that serves tool calls from recorded mocks (an experiment item, RFC 0017)\nmade a call no mock covers, used up a tool's mocks, or called a tool without mocks\nwhile unmocked tools are denied. Running it again gives the same answer.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "The model provider failed or returned something unusable.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "A tool failed while running.",
+          "type": "string"
+        },
+        {
+          "const": "backend",
+          "description": "A connector backend (store, cache, queue, ...) failed.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported",
+          "description": "The backend or provider does not support this operation.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "A bug in Krusta. Please report it.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A code added by a newer version of the protocol. Never sent by this version;\nreaders keep it so old clients do not fail on new servers.",
+          "type": "string"
+        }
+      ]
+    },
+    "Experiment": {
+      "description": "One run of a target over a dataset version, scored item by item.",
+      "properties": {
+        "cancel_requested": {
+          "description": "Set by a cancel request: the owning server cancels the running items and starts\nno new one.",
+          "type": "boolean"
+        },
+        "config": {
+          "$ref": "#/$defs/ExperimentConfig",
+          "description": "Limits and policies."
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "Creation time."
+        },
+        "dataset_id": {
+          "$ref": "#/$defs/DatasetId",
+          "description": "The dataset it runs on."
+        },
+        "dataset_version": {
+          "$ref": "#/$defs/DatasetVersion",
+          "description": "The dataset version it runs on, fixed when it starts."
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExperimentError"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why it failed; set exactly when `status` is `failed`."
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it reached a terminal status."
+        },
+        "id": {
+          "$ref": "#/$defs/ExperimentId",
+          "description": "Unique id in the tenant."
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "description": "Anything the caller attached.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Display name, for example `support-v2 on sonnet`; 1 to 200 characters.",
+          "type": "string"
+        },
+        "scorers": {
+          "description": "Scorers applied to every item (unless the item narrows them).",
+          "items": {
+            "$ref": "#/$defs/ScorerName"
+          },
+          "type": "array"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it moved to `running`."
+        },
+        "status": {
+          "$ref": "#/$defs/ExperimentStatus",
+          "description": "Where it is in its life."
+        },
+        "summary": {
+          "$ref": "#/$defs/ExperimentSummary",
+          "default": {
+            "cancelled": 0,
+            "completed": 0,
+            "duration_ms": 0,
+            "failed": 0,
+            "scores": {},
+            "total": 0,
+            "usage": {
+              "input_tokens": 0,
+              "output_tokens": 0
+            }
+          },
+          "description": "Counters and aggregates, updated as items finish."
+        },
+        "target": {
+          "$ref": "#/$defs/ExperimentTarget",
+          "description": "What runs on each item."
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId",
+          "description": "The tenant the experiment lives in."
+        }
+      },
+      "required": [
+        "tenant_id",
+        "id",
+        "name",
+        "dataset_id",
+        "dataset_version",
+        "target",
+        "scorers",
+        "config",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "ExperimentConfig": {
+      "description": "Limits and policies of an experiment. Build it with [`ExperimentConfig::builder`],\nwhich refuses values out of range; read from the wire, check it with\n[`validate`](Self::validate).\n\n```\nuse std::time::Duration;\nuse krusta_core::experiment::ExperimentConfig;\n\nlet config = ExperimentConfig::builder()\n    .concurrency(8)\n    .item_timeout(Duration::from_secs(120))\n    .build()?;\nassert_eq!(config.item_timeout_ms, 120_000);\nassert!(ExperimentConfig::builder().concurrency(0).build().is_err());\n# Ok::<(), krusta_core::Error>(())\n```",
+      "properties": {
+        "concurrency": {
+          "default": 4,
+          "description": "Items running at once. 1 to 64, default 4.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hook_timeout_ms": {
+          "default": 60000,
+          "description": "Time for each hook call. 1 second to 10 minutes, default 60 seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "item_timeout_ms": {
+          "default": 300000,
+          "description": "Time for one attempt of the target on one item. 1 second to 1 hour, default 5\nminutes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "default": 1,
+          "description": "Extra attempts for an item whose target failed with a retryable error. 0 to 5,\ndefault 1. Never retried: mock failures, an attempt that ran past\n`item_timeout_ms`, cancellation, and an attempt that made a live tool call.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "persistence": {
+          "$ref": "#/$defs/Persistence",
+          "default": "full",
+          "description": "What is stored for each item."
+        },
+        "scorer_timeout_ms": {
+          "default": 60000,
+          "description": "Time for one scorer on one item, counted separately, so a slow judge never fails\na target that finished. 1 second to 10 minutes, default 60 seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unmocked_tool_policy": {
+          "$ref": "#/$defs/UnmockedToolPolicy",
+          "default": "deny",
+          "description": "Default for items that do not set their own."
+        }
+      },
+      "type": "object"
+    },
+    "ExperimentError": {
+      "description": "Why an experiment failed: recovery's \"server stopped\", a hook error, a target that\ncannot run.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "What kind of error."
+        },
+        "message": {
+          "description": "A message for people.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ExperimentId": {
+      "description": "Identifier of a experiment.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ExperimentStatus": {
+      "description": "Where an experiment is in its life.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Created, not started yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Items are running.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "Every item ran.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It stopped on an error (see [`Experiment::error`]).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "It was cancelled.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A status added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExperimentSummary": {
+      "description": "Counters and aggregates of an experiment, updated as items finish.",
+      "properties": {
+        "cancelled": {
+          "default": 0,
+          "description": "Items cancelled.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completed": {
+          "default": 0,
+          "description": "Items whose target finished.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_ms": {
+          "default": 0,
+          "description": "Wall time so far.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed": {
+          "default": 0,
+          "description": "Items that failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scores": {
+          "additionalProperties": false,
+          "default": {},
+          "description": "Per scorer, over the items it scored.",
+          "patternProperties": {
+            "^[A-Za-z0-9_-]+$": {
+              "$ref": "#/$defs/ScoreAggregate"
+            }
+          },
+          "type": "object"
+        },
+        "total": {
+          "default": 0,
+          "description": "Items in the experiment.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage",
+          "default": {
+            "input_tokens": 0,
+            "output_tokens": 0
+          },
+          "description": "Tokens used by the targets."
+        }
+      },
+      "type": "object"
+    },
+    "ExperimentTarget": {
+      "description": "What an experiment runs on each item.",
+      "oneOf": [
+        {
+          "description": "An agent of the app.",
+          "properties": {
+            "agent_id": {
+              "$ref": "#/$defs/AgentId",
+              "description": "The agent."
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentVersion"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agent version that ran (RFC 0012), once known."
+            }
+          },
+          "required": [
+            "type",
+            "agent_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A workflow (Phase 4). Accepted on the wire; running it answers `unsupported`.",
+          "properties": {
+            "type": {
+              "const": "workflow",
+              "type": "string"
+            },
+            "workflow_id": {
+              "description": "The workflow.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "workflow_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A scorer, to calibrate it: each item's `input` is a `ScoreInput` and its\n`ground_truth` the score a person gave.",
+          "properties": {
+            "scorer": {
+              "$ref": "#/$defs/ScorerName",
+              "description": "The scorer under calibration."
+            },
+            "type": {
+              "const": "scorer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "scorer"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Code that is not registered in the app (a closure in `cargo test`), named by the\ncaller.",
+          "properties": {
+            "name": {
+              "description": "The caller's name for it.",
+              "type": "string"
+            },
+            "type": {
+              "const": "custom",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target added by a newer version.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ItemFailure": {
+      "description": "Why an experiment item failed.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ItemFailureKind",
+          "description": "What went wrong."
+        },
+        "message": {
+          "description": "A message for people: names the tool or the hook, never a secret.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ItemFailureKind": {
+      "description": "What made an experiment item fail.",
+      "oneOf": [
+        {
+          "description": "The target returned an error (`code` says which).",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode",
+              "description": "The error's code."
+            },
+            "type": {
+              "const": "target",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A call's arguments matched no unused mock of its tool.",
+          "properties": {
+            "type": {
+              "const": "mock_mismatch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Every mock of the tool was used.",
+          "properties": {
+            "type": {
+              "const": "mock_exhausted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The tool has no mock and unmocked tools are denied.",
+          "properties": {
+            "type": {
+              "const": "tool_not_mocked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attempt ran past the item timeout.",
+          "properties": {
+            "type": {
+              "const": "timeout",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A `before_each` or `after_each` hook failed.",
+          "properties": {
+            "type": {
+              "const": "hook",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The target calls tools but cannot serve mocks, and the item needs them.",
+          "properties": {
+            "type": {
+              "const": "mocks_unsupported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The run tried to wait (an approval, a sleep, a signal) during an experiment.",
+          "properties": {
+            "type": {
+              "const": "wait_in_experiment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A kind added by a newer version.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ItemResult": {
+      "description": "The result of one item of an experiment.",
+      "properties": {
+        "attempts": {
+          "description": "Attempts made, from 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_ms": {
+          "description": "Wall time of the item, every attempt and its scorers included.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "experiment_id": {
+          "$ref": "#/$defs/ExperimentId",
+          "description": "The experiment."
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the item failed, with status `failed`."
+        },
+        "item_id": {
+          "$ref": "#/$defs/DatasetItemId",
+          "description": "The item."
+        },
+        "item_version": {
+          "$ref": "#/$defs/DatasetVersion",
+          "description": "The item revision that ran."
+        },
+        "output": {
+          "description": "The target's output (for an agent: its final messages). Absent with\n`scores_only` persistence or when the target failed."
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run of the last attempt, for an agent target."
+        },
+        "scores": {
+          "description": "One result per scorer of the item, `not_scorable` included.",
+          "items": {
+            "$ref": "#/$defs/ScoreResult"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "default": 0,
+          "description": "Set by the store on every write: the experiment's next sequence number, from 1.\nThe SSE event id of the result.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/ItemStatus",
+          "description": "How the item ended."
+        },
+        "tool_mocks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolMockReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which mocks were used, for a target that serves them."
+        },
+        "trace_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The trace of the last attempt, when traced."
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage",
+          "default": {
+            "input_tokens": 0,
+            "output_tokens": 0
+          },
+          "description": "Tokens used by the target."
+        }
+      },
+      "required": [
+        "experiment_id",
+        "item_id",
+        "item_version",
+        "status",
+        "attempts",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    "ItemStatus": {
+      "description": "How an item of an experiment ended.",
+      "oneOf": [
+        {
+          "const": "completed",
+          "description": "The target finished, whatever its scores.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The target or a hook failed (see [`ItemResult::failure`]).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The experiment was cancelled while the item ran.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A status added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "NotScorable": {
+      "description": "Why a run was not scored.",
+      "properties": {
+        "reason": {
+          "description": "What the run lacks, such as `no expected answer`.",
+          "type": "string"
+        },
+        "scorer": {
+          "$ref": "#/$defs/ScorerName",
+          "description": "The scorer."
+        }
+      },
+      "required": [
+        "scorer",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "Persistence": {
+      "description": "What an experiment stores for each item.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Output, scores, trace link and mock report.",
+          "type": "string"
+        },
+        {
+          "const": "scores_only",
+          "description": "Status and scores (value and label only: no `reason` and no `details`, and a\n`not_scorable` reason reads \"redacted\"), no output. The trace link stays.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A mode added by a newer version: acts as `scores_only`.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Score": {
+      "description": "What a scorer says about one run.",
+      "properties": {
+        "details": {
+          "additionalProperties": true,
+          "description": "Scorer-specific data (raw judge value, per-statement verdicts, probabilities).",
+          "type": "object"
+        },
+        "direction": {
+          "$ref": "#/$defs/ScoreDirection",
+          "description": "Which way is better."
+        },
+        "kind": {
+          "$ref": "#/$defs/ScorerKind",
+          "description": "Who produced it."
+        },
+        "label": {
+          "description": "The categorical answer behind `value`, such as `positive`, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Why, in a sentence or two.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scorer": {
+          "$ref": "#/$defs/ScorerName",
+          "description": "The scorer that produced it."
+        },
+        "value": {
+          "$ref": "#/$defs/ScoreValue",
+          "description": "The score, from 0 to 1."
+        }
+      },
+      "required": [
+        "scorer",
+        "value",
+        "direction",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ScoreAggregate": {
+      "description": "One scorer's results over an experiment's items.",
+      "properties": {
+        "count": {
+          "default": 0,
+          "description": "Items with a value.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max": {
+          "description": "Highest value; `None` when `count` is 0.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mean": {
+          "description": "Mean value; `None` when `count` is 0 (never NaN on the wire).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "description": "Lowest value; `None` when `count` is 0.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "not_scorable": {
+          "default": 0,
+          "description": "Items the scorer could not score.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ScoreDirection": {
+      "description": "Which way is better. Hallucination, toxicity and bias are `lower_is_better`.",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "1 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "0 is the best score.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A direction added by a newer version; read as `higher_is_better`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScoreResult": {
+      "description": "The outcome of one scorer on one run, tagged by `type`: `scored` or `not_scorable`.\n\nA scorer that fails returns `Err` instead: `not_scorable` is only for runs the scorer\nhas nothing to say about, and is left out of averages, gates and thresholds.\n\n```\nuse krusta_core::id::ScorerName;\nuse krusta_core::score::ScoreResult;\n\nlet result = ScoreResult::not_scorable(ScorerName::from_static(\"faithfulness\"), \"no context\");\nlet json = serde_json::to_value(&result)?;\nassert_eq!(json[\"type\"], \"not_scorable\");\nassert_eq!(serde_json::from_value::<ScoreResult>(json)?, result);\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Score",
+          "description": "The run was graded.",
+          "properties": {
+            "type": {
+              "const": "scored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/NotScorable",
+          "description": "The run lacks what the scorer needs.",
+          "properties": {
+            "type": {
+              "const": "not_scorable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A result type added by a newer version. Its content was lost when this version\nparsed it: reports skip it like `not_scorable`, and stores never persist it.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScoreValue": {
+      "description": "A score from 0 to 1.",
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "ScorerKind": {
+      "description": "Who produced a score: code (checks, text metrics), an LLM judge, or a person.",
+      "oneOf": [
+        {
+          "const": "code",
+          "description": "Deterministic code.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "A language model acting as a judge.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "A person (feedback, annotation queues).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A kind added by a newer version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "ToolMockReport": {
+      "description": "Per item: which mocks were used, which were left, and which calls were allowed to run\nfor real. Unused mocks do not fail the item; scorers that check the trajectory see them\nhere.",
+      "properties": {
+        "live_calls": {
+          "default": [],
+          "description": "Calls allowed to run for real (no mock, policy `allow`), in call order; as with\n`used`, a call listed here may not have run when a later call failed.",
+          "items": {
+            "$ref": "#/$defs/ToolName"
+          },
+          "type": "array"
+        },
+        "unused": {
+          "default": [],
+          "description": "Indexes into the item's `tool_mocks` that served no call, in item order.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "used": {
+          "default": [],
+          "description": "Indexes into the item's `tool_mocks` that served a call, in call order. The tool\nloop takes every call of a model response before running any, so when a later\ncall of that response fails, earlier ones are listed here although the run ended\nbefore they ran.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "UnmockedToolPolicy": {
+      "description": "What happens to a tool call that no mock covers.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The real tool runs. Only for read-only tools you trust.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "The item fails with `tool_not_mocked` before the tool runs.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A policy added by a newer version, read back from storage: acts as `Deny`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Usage": {
+      "description": "Token usage, summed over every model call of a run.",
+      "properties": {
+        "input_tokens": {
+          "description": "Tokens sent to the model.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "description": "Tokens generated by the model.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ExperimentEvent.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An experiment's lifecycle, sent to observers and on the experiment's event stream.",
+  "oneOf": [
+    {
+      "description": "The experiment started.",
+      "properties": {
+        "experiment": {
+          "$ref": "#/$defs/Experiment",
+          "description": "The experiment, `running`."
+        },
+        "type": {
+          "const": "experiment_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "experiment"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An attempt of an item started.",
+      "properties": {
+        "attempt": {
+          "description": "The attempt, from 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "item_id": {
+          "$ref": "#/$defs/DatasetItemId",
+          "description": "The item."
+        },
+        "type": {
+          "const": "item_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "item_id",
+        "attempt"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An item finished.",
+      "properties": {
+        "result": {
+          "$ref": "#/$defs/ItemResult",
+          "description": "Its result."
+        },
+        "type": {
+          "const": "item_completed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "result"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "The experiment reached a terminal status.",
+      "properties": {
+        "experiment": {
+          "$ref": "#/$defs/Experiment",
+          "description": "The experiment."
+        },
+        "type": {
+          "const": "experiment_finished",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "experiment"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Events an observer missed because its channel was full.",
+      "properties": {
+        "count": {
+          "description": "How many.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "dropped",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "count"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An event added by a newer version.",
+      "properties": {
+        "type": {
+          "const": "unknown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ExperimentEvent"
+}

@@ -1,0 +1,287 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "AgentVersion": {
+      "description": "Hash of what defines an agent's behaviour (instructions, model, tools, policies).",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "DatasetId": {
+      "description": "Identifier of a dataset.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetVersion": {
+      "description": "Version of a dataset, from 1.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ExperimentConfig": {
+      "description": "Limits and policies of an experiment. Build it with [`ExperimentConfig::builder`],\nwhich refuses values out of range; read from the wire, check it with\n[`validate`](Self::validate).\n\n```\nuse std::time::Duration;\nuse krusta_core::experiment::ExperimentConfig;\n\nlet config = ExperimentConfig::builder()\n    .concurrency(8)\n    .item_timeout(Duration::from_secs(120))\n    .build()?;\nassert_eq!(config.item_timeout_ms, 120_000);\nassert!(ExperimentConfig::builder().concurrency(0).build().is_err());\n# Ok::<(), krusta_core::Error>(())\n```",
+      "properties": {
+        "concurrency": {
+          "default": 4,
+          "description": "Items running at once. 1 to 64, default 4.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hook_timeout_ms": {
+          "default": 60000,
+          "description": "Time for each hook call. 1 second to 10 minutes, default 60 seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "item_timeout_ms": {
+          "default": 300000,
+          "description": "Time for one attempt of the target on one item. 1 second to 1 hour, default 5\nminutes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "default": 1,
+          "description": "Extra attempts for an item whose target failed with a retryable error. 0 to 5,\ndefault 1. Never retried: mock failures, an attempt that ran past\n`item_timeout_ms`, cancellation, and an attempt that made a live tool call.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "persistence": {
+          "$ref": "#/$defs/Persistence",
+          "default": "full",
+          "description": "What is stored for each item."
+        },
+        "scorer_timeout_ms": {
+          "default": 60000,
+          "description": "Time for one scorer on one item, counted separately, so a slow judge never fails\na target that finished. 1 second to 10 minutes, default 60 seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unmocked_tool_policy": {
+          "$ref": "#/$defs/UnmockedToolPolicy",
+          "default": "deny",
+          "description": "Default for items that do not set their own."
+        }
+      },
+      "type": "object"
+    },
+    "ExperimentTarget": {
+      "description": "What an experiment runs on each item.",
+      "oneOf": [
+        {
+          "description": "An agent of the app.",
+          "properties": {
+            "agent_id": {
+              "$ref": "#/$defs/AgentId",
+              "description": "The agent."
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentVersion"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agent version that ran (RFC 0012), once known."
+            }
+          },
+          "required": [
+            "type",
+            "agent_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A workflow (Phase 4). Accepted on the wire; running it answers `unsupported`.",
+          "properties": {
+            "type": {
+              "const": "workflow",
+              "type": "string"
+            },
+            "workflow_id": {
+              "description": "The workflow.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "workflow_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A scorer, to calibrate it: each item's `input` is a `ScoreInput` and its\n`ground_truth` the score a person gave.",
+          "properties": {
+            "scorer": {
+              "$ref": "#/$defs/ScorerName",
+              "description": "The scorer under calibration."
+            },
+            "type": {
+              "const": "scorer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "scorer"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Code that is not registered in the app (a closure in `cargo test`), named by the\ncaller.",
+          "properties": {
+            "name": {
+              "description": "The caller's name for it.",
+              "type": "string"
+            },
+            "type": {
+              "const": "custom",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A target added by a newer version.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Persistence": {
+      "description": "What an experiment stores for each item.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Output, scores, trace link and mock report.",
+          "type": "string"
+        },
+        {
+          "const": "scores_only",
+          "description": "Status and scores (value and label only: no `reason` and no `details`, and a\n`not_scorable` reason reads \"redacted\"), no output. The trace link stays.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A mode added by a newer version: acts as `scores_only`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScorerName": {
+      "description": "Stable name of a scorer.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "UnmockedToolPolicy": {
+      "description": "What happens to a tool call that no mock covers.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The real tool runs. Only for read-only tools you trust.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "The item fails with `tool_not_mocked` before the tool runs.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A policy added by a newer version, read back from storage: acts as `Deny`.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/CreateExperimentRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of the request that starts an experiment on the server.",
+  "properties": {
+    "config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExperimentConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Default: [`ExperimentConfig::default`]."
+    },
+    "dataset_id": {
+      "$ref": "#/$defs/DatasetId",
+      "description": "The dataset to run on."
+    },
+    "dataset_version": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DatasetVersion"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Default: the dataset's latest version."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "Anything to keep with the experiment.",
+      "type": "object"
+    },
+    "name": {
+      "description": "Display name, 1 to 200 characters.",
+      "type": "string"
+    },
+    "scorers": {
+      "description": "1 to 20 distinct scorers.",
+      "items": {
+        "$ref": "#/$defs/ScorerName"
+      },
+      "type": "array"
+    },
+    "target": {
+      "$ref": "#/$defs/ExperimentTarget",
+      "description": "What runs on each item. The server runs `agent` and `scorer` targets."
+    }
+  },
+  "required": [
+    "name",
+    "dataset_id",
+    "target",
+    "scorers"
+  ],
+  "title": "CreateExperimentRequest",
+  "type": "object"
+}

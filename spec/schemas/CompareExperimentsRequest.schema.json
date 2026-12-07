@@ -1,0 +1,49 @@
+{
+  "$defs": {
+    "ExperimentId": {
+      "description": "Identifier of a experiment.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/CompareExperimentsRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of the request that compares experiments: a baseline and 1 to 9 others of the\nsame dataset, with one page of items.",
+  "properties": {
+    "baseline": {
+      "$ref": "#/$defs/ExperimentId",
+      "description": "The experiment the others are compared with."
+    },
+    "cursor": {
+      "description": "The `next_cursor` of the previous page.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "experiments": {
+      "description": "1 to 9 other experiments, distinct, without the baseline.",
+      "items": {
+        "$ref": "#/$defs/ExperimentId"
+      },
+      "type": "array"
+    },
+    "limit": {
+      "description": "Items per page, 1 to 100; default 100.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "baseline",
+    "experiments"
+  ],
+  "title": "CompareExperimentsRequest",
+  "type": "object"
+}
