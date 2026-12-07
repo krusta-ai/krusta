@@ -1115,11 +1115,11 @@ impl Snapshot {
     /// Writes the header and the items to `out`, one line each. Items must come in
     /// strictly increasing id order, comparing ids byte by byte (the `Ord` of
     /// [`DatasetItemId`] and the order of `list_items`, so SQL stores sort with a binary
-    /// collation), which also rules out an id twice. Fails with `invalid_input`, before writing anything, for a header a
-    /// reader would refuse (a format version other than [`SNAPSHOT_FORMAT_VERSION`], more
-    /// than [`MAX_ITEMS`] items); and, after writing what came before, for an item larger
-    /// than [`MAX_ITEM_BYTES`], an item out of order, or a count that differs from the
-    /// header's `item_count`.
+    /// collation), which also rules out an id twice. Fails with `invalid_input`, before
+    /// writing anything, for a header a reader would refuse (a format version other than
+    /// [`SNAPSHOT_FORMAT_VERSION`], more than [`MAX_ITEMS`] items); and, after writing what
+    /// came before, for an item larger than [`MAX_ITEM_BYTES`], an item out of order, or a
+    /// count that differs from the header's `item_count`.
     pub fn write(
         header: &SnapshotHeader,
         items: impl IntoIterator<Item = DatasetItem>,
@@ -1168,8 +1168,8 @@ impl Snapshot {
     /// [`MAX_ITEM_BYTES`]; the iterator fails when a line is larger or not an item, and at
     /// the end when the count differs from the header's `item_count`. A snapshot holds at
     /// most [`MAX_ITEMS`] items. Every format failure is `invalid_input`; a failing reader
-    /// is `backend`. The reader does not check item order or duplicate ids: importing
-    /// the items does.
+    /// is `backend`. The reader does not check item order or duplicate ids;
+    /// `import_items` refuses a duplicate id.
     pub fn read<R: BufRead>(mut input: R) -> Result<(SnapshotHeader, SnapshotItems<R>)> {
         let line = read_line(&mut input, MAX_DATASET_BYTES + HEADER_SLACK)?
             .filter(|line| !line.is_empty())
