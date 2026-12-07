@@ -196,3 +196,8 @@ impl ScoreStore for MemoryScoreStore {
         Ok(u64::try_from(old.len()).unwrap_or(u64::MAX))
     }
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MemoryScoreStore>();
+};
