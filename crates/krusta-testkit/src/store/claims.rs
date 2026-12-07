@@ -60,6 +60,7 @@ where
     lapsed_claim_lists_are_limited(make()).await;
     a_named_lease_has_one_holder(make()).await;
     an_expired_lease_is_free(make(), wait).await;
+    holding_a_lease_again_extends_it(make(), wait).await;
 }
 
 /// The checks that wait for a claim to expire.
@@ -843,6 +844,21 @@ async fn lapsed_among(store: &impl Store, grace: Duration, runs: &[&RunId]) -> V
         .collect()
 }
 
+/// `lapsed` expired about 250 ms ago: it is listed with a shorter grace, not a longer one.
+async fn graces_are_counted_from_the_expiry(store: &impl Store, lapsed: &RunId, ours: &[&RunId]) {
+    // It expired about 250 ms ago: a grace of 100 ms (not 100 s) still lists it.
+    assert_eq!(
+        lapsed_among(store, Duration::from_millis(100), ours).await,
+        vec![lapsed.clone()],
+        "a grace read in the wrong unit"
+    );
+    assert_eq!(
+        lapsed_among(store, Duration::from_secs(3_600), ours).await,
+        Vec::<RunId>::new(),
+        "a claim inside the grace period was listed"
+    );
+}
+
 /// Only claims that expired without a release, `grace` ago or more, of runs still active
 /// are lapsed, in any tenant; claiming such a run again takes it off the list. Skipped
 /// (passes) for a store without recovery.
@@ -862,11 +878,7 @@ where
         lapsed_among(&store, Duration::ZERO, &ours).await,
         vec![lapsed.id.clone()]
     );
-    assert_eq!(
-        lapsed_among(&store, Duration::from_secs(3_600), &ours).await,
-        Vec::<RunId>::new(),
-        "a claim inside the grace period was listed"
-    );
+    graces_are_counted_from_the_expiry(&store, &lapsed.id, &ours).await;
     let restarted = store
         .claim_run(
             &local(),
@@ -895,12 +907,13 @@ where
     if unsupported(&store.list_lapsed_claims(Duration::ZERO, 1).await) {
         return;
     }
+    // The run created and claimed first expires last, so the order is the expiry's, not
+    // the run id's or the insertion's.
     let worker = WorkerId::generate();
     let first = pending_run();
-    claimed(&store, &first, &worker, ttl(SHORT))
+    claimed(&store, &first, &worker, ttl(SHORT * 2))
         .await
         .expect("claim_run (first)");
-    wait(Duration::from_millis(50)).await;
     let mut second = pending_run();
     second.tenant_id = acme();
     if unsupported(&store.put_run(&second).await) {
@@ -913,8 +926,26 @@ where
     let ours = [&first.id, &second.id];
     assert_eq!(
         lapsed_among(&store, Duration::ZERO, &ours).await,
-        vec![first.id.clone(), second.id.clone()]
+        vec![second.id.clone(), first.id.clone()]
     );
+    let all = limits_and_order_hold(&store).await;
+    let second_claim = all
+        .iter()
+        .find(|claim| claim.run_id == second.id)
+        .expect("the second claim is listed");
+    assert_eq!(second_claim.tenant_id, second.tenant_id);
+}
+
+/// With two lapsed claims or more, `limit` caps the list and every list is oldest first.
+/// Returns the whole list.
+async fn limits_and_order_hold(store: &impl Store) -> Vec<RunClaim> {
+    for (limit, len) in [(0, 0), (1, 1)] {
+        let listed = store
+            .list_lapsed_claims(Duration::ZERO, limit)
+            .await
+            .expect("list_lapsed_claims (limited)");
+        assert_eq!(listed.len(), len, "limit {limit} with two lapsed claims");
+    }
     let all = store
         .list_lapsed_claims(Duration::ZERO, 10_000)
         .await
@@ -924,11 +955,7 @@ where
             .all(|pair| pair[0].expires_at <= pair[1].expires_at),
         "lapsed claims are not oldest first"
     );
-    let second_claim = all
-        .iter()
-        .find(|claim| claim.run_id == second.id)
-        .expect("the second claim is listed");
-    assert_eq!(second_claim.tenant_id, second.tenant_id);
+    all
 }
 
 /// One owner at a time holds a named lease: another gets `None` until the holder releases
@@ -980,7 +1007,42 @@ pub async fn a_named_lease_has_one_holder(store: impl Store) {
         .expect("a released lease is free");
 }
 
-/// A named lease that expired is free for another owner.
+/// The holder that holds its lease again extends it to `ttl` from then: once the first
+/// expiry has passed, another owner still cannot take it.
+pub async fn holding_a_lease_again_extends_it<W, Fut>(store: impl Store, wait: &W)
+where
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    const LEASE: Duration = Duration::from_millis(600);
+    let name =
+        LeaseName::try_from(format!("test_{}", WorkerId::generate())).expect("LeaseName::try_from");
+    let (a, b) = (WorkerId::generate(), WorkerId::generate());
+    let first = store.hold_lease(&name, &a, ttl(LEASE)).await;
+    if unsupported(&first) {
+        return;
+    }
+    first.expect("hold_lease").expect("a free lease is taken");
+    wait(Duration::from_millis(400)).await;
+    store
+        .hold_lease(&name, &a, ttl(LEASE))
+        .await
+        .expect("hold_lease (a again)")
+        .expect("the holder keeps its lease");
+    // Past the first expiry (600 ms), before the second (1000 ms).
+    wait(Duration::from_millis(350)).await;
+    assert_eq!(
+        store
+            .hold_lease(&name, &b, ttl(LEASE))
+            .await
+            .expect("hold_lease (b)"),
+        None,
+        "holding the lease again did not extend it"
+    );
+}
+
+/// A named lease that expired is free for another owner, who then holds it alone until
+/// `ttl` from when it took it.
 pub async fn an_expired_lease_is_free<W, Fut>(store: impl Store, wait: &W)
 where
     W: Fn(Duration) -> Fut,
@@ -995,12 +1057,27 @@ where
     }
     first.expect("hold_lease").expect("a free lease is taken");
     wait(PAST_SHORT).await;
+    let before = Timestamp::now().as_millis();
     let taken = store
         .hold_lease(&name, &b, ClaimTtl::DEFAULT)
         .await
         .expect("hold_lease (b, expired)")
         .expect("an expired lease is free");
     assert_eq!(taken.owner, b);
+    let expires = taken.expires_at.as_millis();
+    let ttl_ms = ClaimTtl::DEFAULT.as_millis();
+    assert!(
+        expires >= before + ttl_ms - 10_000 && expires <= before + ttl_ms + 10_000,
+        "the lease expires at {expires}, not about {ttl_ms} ms after {before}"
+    );
+    assert_eq!(
+        store
+            .hold_lease(&name, &a, ClaimTtl::DEFAULT)
+            .await
+            .expect("hold_lease (a, taken over)"),
+        None,
+        "the old holder took back a lease another owner holds"
+    );
 }
 
 /// `list_lapsed_claims` returns at most `limit` claims, none for 0, and refuses a grace

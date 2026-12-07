@@ -259,7 +259,7 @@ pub trait RunStore: Send + Sync {
   and the lease are the only store methods that span tenants (RFC 0011 keeps every other
   call in one tenant): the recovery worker is part of the deployment and serves every
   tenant of its store. It never reads a tenant's records, only claims, and restarts each
-  run in that run's own tenant.
+  run in that run's own tenant. A `grace` over 24 hours is `invalid_input`.
 - Because a step can run twice (a worker loses its claim after the effect but before its
   record), tools with an effect use the record's `EffectKey` (tenant, run and `seq`) as
   their idempotency key.
