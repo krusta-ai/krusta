@@ -105,8 +105,10 @@ fn source(&self) -> Option<ToolOrigin> { None }
 pub enum ToolOrigin { Mcp { name: McpServerName, transport: McpTransport } }
 ```
 
-which the tools of `krusta-mcp` override and wrappers forward. `Agent` groups its tools by
-origin, in the order they were added. Processors do not exist in `krusta-agent` yet: the
+which the tools of `krusta-mcp` override and wrappers forward. `Agent` lists its tools in
+the order they were added, one `ToolSource` per contiguous group of the same origin (local
+tools before and after an MCP server give two `Local` entries). A stdio command is the
+program's `Path::file_name`, converted with `to_string_lossy`. Processors do not exist in `krusta-agent` yet: the
 field stays empty until they land with their own design; this RFC only fixes how they are
 shown.
 
@@ -155,16 +157,28 @@ POST /v1/agents/{agent_id}/tools/{tool_name}/runs
 
 The body is a `ToolRunRequest`; the response is that of `POST /v1/agents/{agent_id}/runs`
 (a `RunResult`, or the event stream with `Accept: text/event-stream`, with the
-`Krusta-Run-Id` header). The stream holds one `tool_call` event with the input, then the
+`Krusta-Run-Id` header). The run emits one `tool_call` event with the input, the
 `tool_result` event (`output`, or the error description the model would have seen, with
-`is_error`), then the terminal run event. A tool that fails is a completed run whose
-`tool_result` has `is_error`, not a request error; non-2xx answers are for the request
-itself, as for runs.
+`is_error`), one `message` event (role `tool`, a `tool_result` part with the same content,
+so a JSON caller finds it in `RunResult.messages`) and the terminal run event. A tool that
+fails is a completed run whose result has `is_error`, not a request error; non-2xx answers
+are for the request itself, as for runs.
+
+Before anything is stored (rule 15) the server answers:
+
+- `not_found` for an unknown agent, or a tool that is not in `AgentRunner::tools()`;
+- `invalid_input` for an `input` that is neither a JSON object nor `null` (what a model can
+  send); an absent `input` is `null`;
+- the usual run errors (context too large, thread rules) as for chat runs.
+
+A runner that keeps the default `start_tool` answers `unsupported`; like an agent that
+fails to start, its run is stored as `failed`.
 
 ```rust
 #[non_exhaustive]
 pub struct ToolRunRequest {
     /// Must be a JSON object (or `null` for a tool without arguments), as from a model.
+    #[serde(default)]
     pub input: Value,
     pub context: Option<Map<String, Value>>,   // client values, as in runs (cap and check)
     pub thread_id: Option<ThreadId>,           // same rules and ownership as runs
@@ -180,11 +194,16 @@ pub enum RunTarget {
 }
 ```
 
-The run goes `pending`, `running`, then terminal, holds a `max_live_runs` slot, is listed
-by `GET /v1/runs` and can be cancelled, exactly like a chat run; a process that dies
-mid-call leaves it to run recovery (RFC 0012) like any run. It adds no message to the
-thread. Its trace has the usual `invoke_agent` root with one `execute_tool` child and no
-`chat` span, so "one trace per run" and the visibility rule hold unchanged.
+The server starts it with a new `RunManager::start_tool(agent, tool: ToolName, request:
+ToolRunRequest, context) -> Result<RunId>`, next to `start`. A tool run goes `pending`,
+`running`, then terminal, holds a `max_live_runs` slot, is listed by `GET /v1/runs` (whose
+`agent_id` filter matches `RunTarget::Tool { agent_id, .. }` too) and can be cancelled,
+like a chat run. It is never queued: `QueuedRun` keeps holding a `CreateRunRequest`, so a
+tool run whose process dies is failed like a run whose worker died, with no recovery
+until the RFC 0012 engine journals tool-run input. With `thread_id` and `resource_id` it
+follows the thread rules of chat runs (a missing thread is created) but saves no message
+to the thread. Its trace has the usual `invoke_agent` root with one `execute_tool` child
+and no `chat` span, so "one trace per run" and the visibility rule hold unchanged.
 
 `AgentRunner` gains
 
@@ -199,7 +218,9 @@ and `Agent` implements it with the tool loop's own call check (RFC 0004, "The ca
 check"): an unknown tool is `not_found`, an input that fails `check_input` gives an
 `is_error` result, a call that needs approval suspends the run with the usual
 `ToolApprovalRequest` (Studio's Approvals page resumes it), and a call a policy denies gives
-an `is_error` result. So nothing a model call would stop goes through this route.
+an `is_error` result. It runs the agent's `context_values::<T>()` check as `start` does.
+After an approval resume a tool run ends after its `tool_result`; it never calls the
+model. So nothing a model call would stop goes through this route.
 
 The route is off unless the server enables it:
 
@@ -216,7 +237,9 @@ impl ServerBuilder { pub fn tool_runs(self, mode: ToolRuns) -> Self; }
 ```
 
 The `krusta new` templates set `ToolRuns::Enabled` and `AgentDetails::Shown` in
-`RunMode::Dev` only, next to the Studio router.
+`RunMode::Dev` only, next to the Studio router. krusta-server has no per-agent
+authorization yet, so "callers that may run the agent" (and see its details) means every
+authenticated caller, as for runs.
 
 ### Client context values
 
@@ -247,14 +270,17 @@ pub struct RequestContext {
 
 - The server rejects a `context` over 64 KiB once serialized with `invalid_input`, before
   any runner sees it, so every runner behaves the same.
-- It then calls `AgentRunner::accept_context(&self, &Map<String, Value>) -> Result<()>`
+- The server copies the accepted map into `RequestContext::client_values` (replacing
+  whatever was there); a queued run keeps it only there, and `start_stored` checks that
+  copy again.
+- The server then calls `AgentRunner::accept_context(&self, &Map<String, Value>) -> Result<()>`
   (provided; the default answers `invalid_input` for a non-empty map: "agent `x` accepts no
   context values"). This runs when the run is stored as pending (`RunManager`, rule 15) and
   again when it starts, since a queued run may start on another worker.
 - `AgentBuilder::client_context::<T: DeserializeOwned + JsonSchema>()` makes `Agent` accept
   maps that parse as `T`; `T`'s schema is `context_schema`. It is independent of the
   existing `context_values::<T>()`, which checks middleware `values` and stays unchanged.
-- `ToolContext` gains `client_values_as::<T>()`, next to `values_as`.
+- `RequestContext` and `ToolContext` gain `client_values_as::<T>()`, next to `values_as`.
 - `RequestContext` deserializes through `RequestContextRepr`, which gains `client_values`
   (`#[serde(default)]`) and copies it in `TryFrom`, so stored runs keep it.
 - A failed `accept_context` or `accept_settings` when a stored run starts fails the run, as
@@ -281,16 +307,23 @@ pub struct SettingsInfo {
 pub enum SamplingAccess { Fixed, Adjustable, #[serde(other)] Unknown }
 ```
 
-- `ModelSettings` gains `top_p: Option<f32>` (additive). Ranges differ by provider, so each
-  provider adapter checks the values it sends and answers `invalid_input` for one out of
-  range; a provider without `top_p` answers `unsupported` (rule 22). Nothing is clamped.
+- `ModelSettings` gains `top_p: Option<f32>` (additive). Rig's `CompletionRequest` has no
+  `top_p`, so `krusta-model-rig` sends it through `additional_params` under each provider's
+  key (`top_p`, or `generationConfig.topP` for Gemini); a provider without it answers
+  `unsupported` (rule 22).
+- Ranges differ by provider. `ModelProvider` gains a provided
+  `check_settings(&ModelSettings) -> Result<()>` (default `Ok`); each adapter checks its
+  ranges there, and `accept_settings` calls it, so a bad value is `invalid_input` before a
+  run exists. Nothing is clamped.
 - `AgentBuilder::allow_model(model: impl ModelProvider + 'static)` adds a model a client
   may pick, identified by its `ModelProvider::info()`; `build()` fails with
   `invalid_input` on two models with the same `ModelInfo`.
   `AgentBuilder::adjustable_sampling()` allows `temperature` and `top_p`. The agent's own
   model is always allowed; `allow_model` with its `ModelInfo` is the same duplicate error.
 - A run's settings override the agent's `ModelSettings` field by field: a field the client
-  leaves out keeps the agent's value.
+  leaves out keeps the agent's value. (The Rust `GenerateOptions::with_settings` replaces
+  settings as a whole; the two stay different on purpose: the HTTP client only names what it
+  changes.)
 - `AgentRunner::accept_settings(&self, &RunSettings) -> Result<()>` (provided; refuses any
   non-empty settings with `invalid_input`) runs where `accept_context` runs. `RunInput`
   gains `settings: RunSettings`, kept with a suspended run for its resume and recorded on
@@ -313,7 +346,10 @@ them `#[non_exhaustive]` with constructors (`AgentInfo::new(id, tools)`,
 `CreateRunRequest::new(messages)` with `with_thread`, `with_resource`, `with_context`,
 `with_settings`, `ModelSettings::default()` with `with_temperature`, `with_top_p`, ...),
 moves the callers, and is labelled `semver:breaking`. The new structs (`RunSettings`,
-`SettingsInfo`, `ToolRunRequest`, `RunnerDetails`) are `#[non_exhaustive]` from the start.
+`SettingsInfo`, `ToolRunRequest`, `RunnerDetails`) are `#[non_exhaustive]` from the start,
+with `ToolRunRequest::new(input)` plus `with_context`, `with_thread`, `with_resource`,
+`RunSettings::default()` plus setters, and `RunInput::with_settings`. RFC 0002 (Proposed)
+says `#[non_exhaustive]` is for public enums; it gains "and for wire structs that grow".
 No release is affected yet (`0.1.0-alpha.N`).
 
 ### Studio
@@ -323,8 +359,9 @@ No release is affected yet (`0.1.0-alpha.N`).
   from the same data), processors once they exist.
 - Tools page: pick an agent and a tool, edit the input as JSON (prefilled from
   `input_schema`), run, show the output or the error the tool returned, and link to the
-  run's trace. A call that needs approval shows up in Approvals. Hidden when the route
-  answers `route_not_found` or `unsupported`.
+  run's trace. A call that needs approval shows up in Approvals. Always listed; when the
+  run answers `route_not_found` it explains how to turn tool runs on
+  (`ServerBuilder::tool_runs`), and `unsupported` says the runner cannot run single tools.
 - Playground: a request-context panel (a form from `context_schema`, or raw JSON), kept per
   agent and server in local storage and sent with every chat; a settings panel (model,
   temperature, top-p) when the agent allows them.
@@ -343,12 +380,15 @@ RFC 0006 (HTTP server):
   `accept_settings`; `RunInput` gains `settings`; `RequestContext` gains `client_values`.
 - `CreateRunRequest` gains `context` and `settings`; `AgentInfo` gains the details;
   `RunTarget` gains `Tool`.
-- `ServerBuilder` gains `agent_details` and `tool_runs`.
+- `ServerBuilder` gains `agent_details` and `tool_runs`; `RunManager` gains `start_tool`
+  (tool runs are never queued); the `agent_id` filter of `GET /v1/runs` matches tool runs.
+- `RequestContext` gains `client_values_as`.
 - The route list gains `POST /v1/agents/{agent_id}/tools/{tool_name}/runs`, a run route
   with the ownership, stream and stored-run rules of `POST /v1/agents/{agent_id}/runs`.
 
 RFC 0004 (agent):
 
+- `Tool` gains the provided `source() -> Option<ToolOrigin>` (default `None`).
 - `Agent` implements the new `AgentRunner` methods; `AgentBuilder` gains `client_context`,
   `allow_model` and `adjustable_sampling`; `ToolContext` gains `client_values_as`.
 - A tool run's trace is an `invoke_agent` root with one `execute_tool` child.
@@ -375,3 +415,7 @@ RFC 0004 (agent):
   per thread and live in `krusta-sandbox`; listing and editing their files needs its own
   routes and ownership rules. Separate issue and RFC.
 - The input and output processor trait (the `processors` field is display only).
+- Recent Anthropic models reject `temperature` and `top_p` together. The adapter's
+  `check_settings` answers `invalid_input`; whether Studio should prevent it is open.
+- Dev mode has no authentication and tool runs make every tool directly callable. A
+  `Host` header check against DNS rebinding in `RunMode::Dev` belongs with that work.
