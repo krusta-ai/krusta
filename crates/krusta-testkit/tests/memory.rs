@@ -261,6 +261,15 @@ async fn store_exporter_conforms() {
 }
 
 #[tokio::test]
+async fn memory_experiment_store_conforms() {
+    use krusta_core::memory::MemoryExperimentStore;
+    krusta_testkit::experiment_store::run_all(MemoryExperimentStore::new, tokio::time::sleep).await;
+    let shared: Arc<dyn krusta_core::connector::ExperimentStore> =
+        Arc::new(MemoryExperimentStore::new());
+    krusta_testkit::experiment_store::run_all(|| shared.clone(), tokio::time::sleep).await;
+}
+
+#[tokio::test]
 async fn memory_score_store_conforms() {
     use krusta_core::memory::MemoryScoreStore;
     krusta_testkit::score_store::run_all(MemoryScoreStore::new).await;

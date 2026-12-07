@@ -1455,16 +1455,16 @@ pub trait ExperimentStore: Send + Sync {
     /// `Claimed`.
     async fn claim_experiment(&self, tenant: &TenantId, id: &ExperimentId,
         owner: &WorkerId, ttl: ClaimTtl) -> Result<ExperimentClaimOutcome>;
-    /// Extends the lease when `owner` holds it live; `Ok(false)` otherwise (expired,
-    /// another owner, missing). By owner, not by fence: one runner per experiment, and
+    /// Extends the lease when `owner` holds it live and the experiment is not terminal;
+    /// `Ok(false)` otherwise (expired, another owner, terminal, missing). By owner, not by fence: one runner per experiment, and
     /// every write it makes is already conditional on `Running`.
     async fn renew_experiment_claim(&self, tenant: &TenantId, id: &ExperimentId,
         owner: &WorkerId, ttl: ClaimTtl) -> Result<bool>;
     /// Up to `limit` experiments of any tenant (the only method that spans tenants)
-    /// that are `Running` with a lease expired at least `grace` ago, or `Pending` with
-    /// no lease and created at least `grace` ago (a server that died between create and
-    /// claim); terminal ones never. Oldest first. `grace` beyond `ClaimTtl::MAX` is
-    /// `invalid_input`.
+    /// that are not terminal and whose lease expired at least `grace` ago (a `Pending`
+    /// one too: a server that died between claim and start), or that have no lease and
+    /// were created at least `grace` ago (a server that died between create and claim).
+    /// Oldest first. `grace` beyond `ClaimTtl::MAX` is `invalid_input`.
     async fn list_lapsed_experiments(&self, grace: Duration, limit: u32)
         -> Result<Vec<(TenantId, ExperimentId)>>;
     async fn get_experiment(&self, tenant: &TenantId, id: &ExperimentId) -> Result<Option<Experiment>>;

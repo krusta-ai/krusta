@@ -5,8 +5,8 @@
 //! crates (`krusta-postgres`, `krusta-redis`, `krusta-sqlite`, `krusta-cloudflare`,
 //! `krusta-daytona`, `krusta-otlp`, ...) and must pass the matching conformance suite in
 //! `krusta-testkit`, named after the trait (`krusta_testkit::store`, `cache`, `vector`,
-//! `blob`, `queue`, `sandbox`, `model`, `embedding`, `trace`, `observe`, `dataset_store` and
-//! `score_store`).
+//! `blob`, `queue`, `sandbox`, `model`, `embedding`, `trace`, `observe`, `dataset_store`,
+//! `score_store` and `experiment_store`).
 //!
 //! All traits are *object-safe* (usable as `Arc<dyn Store>`), `Send + Sync`, and async
 //! through [`async_trait`]. Rust 1.75+ supports `async fn` in traits natively, but those
@@ -26,6 +26,7 @@
 //! | [`EventExporter`] | sending observability events (spans as they start and end; RFC 0015) |
 //! | [`AuditSink`] | the append-only audit log |
 //! | [`DatasetStore`] | datasets, their versioned items and item history (RFC 0017) |
+//! | [`ExperimentStore`] | experiments and the results of their items (RFC 0017) |
 //! | [`ScoreStore`] | scores of experiments, online scoring, feedback and reviews (RFC 0017) |
 //!
 //! `Arc<T>` and `Box<T>` implement each trait whenever `T` does, so `Arc<dyn Store>` is a
@@ -35,6 +36,7 @@ mod audit;
 mod blob;
 mod cache;
 mod dataset;
+mod experiment;
 mod forward;
 mod model;
 mod observe;
@@ -50,6 +52,7 @@ pub use audit::AuditSink;
 pub use blob::{Blob, BlobMeta, BlobStore};
 pub use cache::{Cache, CacheExt};
 pub use dataset::DatasetStore;
+pub use experiment::ExperimentStore;
 pub use model::{
     EmbeddingModel, FinishReason, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
     ModelResponse, ModelSettings,

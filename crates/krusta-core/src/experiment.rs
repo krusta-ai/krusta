@@ -24,10 +24,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::dataset::{
-    DatasetVersion, MAX_NAME_CHARS, ToolMockReport, UnmockedToolPolicy, check_size,
+    DatasetVersion, MAX_NAME_CHARS, MAX_PURGED_TRACE_IDS, ToolMockReport, UnmockedToolPolicy,
+    check_size,
 };
 use crate::error::{Error, ErrorCode, Result};
-use crate::id::{AgentId, DatasetId, DatasetItemId, ExperimentId, RunId, ScorerName, TenantId};
+use crate::id::{
+    AgentId, DatasetId, DatasetItemId, ExperimentId, RunId, ScorerName, TenantId, WorkerId,
+};
 use crate::page::{Page, PageRequest};
 use crate::run::{AgentVersion, Usage};
 use crate::score::{ScoreDirection, ScoreResult};
@@ -947,6 +950,119 @@ pub struct ItemComparison {
     pub results: Vec<Option<ItemResult>>,
 }
 
+/// Most results one [`item_results_since`](crate::connector::ExperimentStore::item_results_since)
+/// call returns, and most experiments one
+/// [`list_lapsed_experiments`](crate::connector::ExperimentStore::list_lapsed_experiments)
+/// call lists.
+pub const MAX_EXPERIMENT_BATCH: u32 = 1000;
+
+/// Checks a move of an experiment's status, for every
+/// [`ExperimentStore`](crate::connector::ExperimentStore): `invalid_input` unless the move
+/// is one of `pending` to `running`, `pending` or `running` to `failed` or `cancelled`,
+/// and `running` to `completed`, or when `to` is `failed` without an `error`.
+///
+/// ```
+/// use krusta_core::experiment::{ExperimentError, ExperimentStatus, check_transition};
+/// use krusta_core::ErrorCode;
+///
+/// check_transition(ExperimentStatus::Pending, ExperimentStatus::Running, None)?;
+/// assert!(check_transition(ExperimentStatus::Completed, ExperimentStatus::Running, None).is_err());
+/// assert!(check_transition(ExperimentStatus::Running, ExperimentStatus::Failed, None).is_err());
+/// let error = ExperimentError::new(ErrorCode::Timeout, "server stopped");
+/// check_transition(ExperimentStatus::Running, ExperimentStatus::Failed, Some(&error))?;
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+pub fn check_transition(
+    from: ExperimentStatus,
+    to: ExperimentStatus,
+    error: Option<&ExperimentError>,
+) -> Result<()> {
+    use ExperimentStatus::{Cancelled, Completed, Failed, Pending, Running};
+    let allowed = matches!(
+        (from, to),
+        (Pending, Running | Failed | Cancelled) | (Running, Completed | Failed | Cancelled)
+    );
+    if !allowed {
+        return Err(Error::invalid_input(format!(
+            "an experiment cannot move from `{}` to `{}`",
+            from.as_str(),
+            to.as_str()
+        )));
+    }
+    if to == Failed && error.is_none() {
+        return Err(Error::invalid_input(
+            "an experiment moved to `failed` needs an error",
+        ));
+    }
+    Ok(())
+}
+
+/// `invalid_input` unless `limit` is 1 to [`MAX_EXPERIMENT_BATCH`].
+pub fn check_experiment_limit(limit: u32) -> Result<()> {
+    check_range("limit", limit.into(), 1, MAX_EXPERIMENT_BATCH.into())
+}
+
+/// The lease that one server holds on a running experiment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExperimentLease {
+    /// The experiment.
+    pub experiment_id: ExperimentId,
+    /// The worker that holds it.
+    pub owner: WorkerId,
+    /// When it lapses, by the store's clock.
+    pub expires_at: Timestamp,
+}
+
+impl ExperimentLease {
+    /// A lease of `experiment_id` held by `owner` until `expires_at`.
+    pub fn new(experiment_id: ExperimentId, owner: WorkerId, expires_at: Timestamp) -> Self {
+        Self {
+            experiment_id,
+            owner,
+            expires_at,
+        }
+    }
+}
+
+/// What [`claim_experiment`](crate::connector::ExperimentStore::claim_experiment) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExperimentClaimOutcome {
+    /// The caller now holds this lease.
+    Claimed(ExperimentLease),
+    /// Another worker holds this live lease; nothing changed.
+    Held(ExperimentLease),
+    /// The experiment is terminal; nothing changed.
+    Finished,
+}
+
+/// The run trace ids of the item results that
+/// [`purge_item_results`](crate::connector::ExperimentStore::purge_item_results) deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PurgedResults {
+    /// At most [`MAX_PURGED_TRACE_IDS`], sorted and distinct.
+    pub trace_ids: Vec<TraceId>,
+    /// Whether more ids existed than were returned.
+    pub truncated: bool,
+}
+
+impl PurgedResults {
+    /// `trace_ids`, sorted, distinct and cut at [`MAX_PURGED_TRACE_IDS`].
+    pub fn new(trace_ids: impl IntoIterator<Item = TraceId>) -> Self {
+        let mut trace_ids: Vec<TraceId> = trace_ids.into_iter().collect();
+        trace_ids.sort_unstable();
+        trace_ids.dedup();
+        let truncated = trace_ids.len() > MAX_PURGED_TRACE_IDS;
+        trace_ids.truncate(MAX_PURGED_TRACE_IDS);
+        Self {
+            trace_ids,
+            truncated,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,5 +1450,20 @@ mod tests {
         assert_eq!(wire, json!({"experiment_id": "exp_1", "item_id": "dsi_1"}));
         assert_eq!(serde_json::from_value::<ExperimentRef>(wire)?, reference);
         Ok(())
+    }
+
+    #[test]
+    fn purged_results_are_sorted_distinct_and_capped() {
+        let purged = PurgedResults::new([3, 1, 3].map(TraceId::from_u128));
+        assert_eq!(purged.trace_ids, [1, 3].map(TraceId::from_u128));
+        assert!(!purged.truncated);
+
+        let many = (0..=MAX_PURGED_TRACE_IDS as u128)
+            .rev()
+            .map(TraceId::from_u128);
+        let purged = PurgedResults::new(many);
+        assert_eq!(purged.trace_ids.len(), MAX_PURGED_TRACE_IDS);
+        assert_eq!(purged.trace_ids.first(), Some(&TraceId::from_u128(0)));
+        assert!(purged.truncated);
     }
 }

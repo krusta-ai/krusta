@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 mod dataset;
+mod experiment;
 mod score;
 mod trace;
 
 pub use dataset::MemoryDatasetStore;
+pub use experiment::MemoryExperimentStore;
 pub use score::MemoryScoreStore;
 pub use trace::{DEFAULT_MEMORY_TRACES, MemoryTraceStore};
 

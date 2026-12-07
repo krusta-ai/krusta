@@ -20,12 +20,16 @@ use super::{
 use crate::api::{TraceDetail, TraceSummary};
 use crate::audit::AuditEvent;
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
-use crate::connector::{DatasetStore, ScoreStore};
+use crate::connector::{DatasetStore, ExperimentStore, ScoreStore};
 use crate::dataset::{
     Dataset, DatasetItem, DatasetPatch, DatasetVersion, ItemFilter, ItemRevision, ItemWrite,
     NewDataset, NewItem, PurgedSources, VersionInfo,
 };
 use crate::error::Result;
+use crate::experiment::{
+    Experiment, ExperimentClaimOutcome, ExperimentComparison, ExperimentError, ExperimentStatus,
+    ExperimentSummary, ItemResult, PurgedResults,
+};
 use crate::feedback::{ScoreFilter, ScoreRecord};
 use crate::id::{
     DatasetId, DatasetItemId, DatasetName, JobId, LeaseName, ResourceId, RunId, SandboxId,
@@ -560,6 +564,122 @@ macro_rules! forward {
             }
             async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
                 (**self).prune_scores(before, limit).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: ExperimentStore + ?Sized> ExperimentStore for $wrapper<T> {
+            async fn create_experiment(&self, experiment: &Experiment) -> Result<()> {
+                (**self).create_experiment(experiment).await
+            }
+            async fn transition_experiment(
+                &self,
+                tenant: &TenantId,
+                id: &ExperimentId,
+                from: ExperimentStatus,
+                to: ExperimentStatus,
+                error: Option<&ExperimentError>,
+            ) -> Result<bool> {
+                (**self).transition_experiment(tenant, id, from, to, error).await
+            }
+            async fn update_experiment_summary(
+                &self,
+                tenant: &TenantId,
+                id: &ExperimentId,
+                summary: &ExperimentSummary,
+            ) -> Result<bool> {
+                (**self).update_experiment_summary(tenant, id, summary).await
+            }
+            async fn request_cancel(&self, tenant: &TenantId, id: &ExperimentId) -> Result<()> {
+                (**self).request_cancel(tenant, id).await
+            }
+            async fn claim_experiment(
+                &self,
+                tenant: &TenantId,
+                id: &ExperimentId,
+                owner: &WorkerId,
+                ttl: ClaimTtl,
+            ) -> Result<ExperimentClaimOutcome> {
+                (**self).claim_experiment(tenant, id, owner, ttl).await
+            }
+            async fn renew_experiment_claim(
+                &self,
+                tenant: &TenantId,
+                id: &ExperimentId,
+                owner: &WorkerId,
+                ttl: ClaimTtl,
+            ) -> Result<bool> {
+                (**self).renew_experiment_claim(tenant, id, owner, ttl).await
+            }
+            async fn list_lapsed_experiments(
+                &self,
+                grace: Duration,
+                limit: u32,
+            ) -> Result<Vec<(TenantId, ExperimentId)>> {
+                (**self).list_lapsed_experiments(grace, limit).await
+            }
+            async fn get_experiment(
+                &self,
+                tenant: &TenantId,
+                id: &ExperimentId,
+            ) -> Result<Option<Experiment>> {
+                (**self).get_experiment(tenant, id).await
+            }
+            async fn list_experiments(
+                &self,
+                tenant: &TenantId,
+                dataset: Option<&DatasetId>,
+                page: &PageRequest,
+            ) -> Result<Page<Experiment>> {
+                (**self).list_experiments(tenant, dataset, page).await
+            }
+            async fn delete_experiment(&self, tenant: &TenantId, id: &ExperimentId) -> Result<()> {
+                (**self).delete_experiment(tenant, id).await
+            }
+            async fn put_item_result(&self, tenant: &TenantId, result: &ItemResult) -> Result<u64> {
+                (**self).put_item_result(tenant, result).await
+            }
+            async fn list_item_results(
+                &self,
+                tenant: &TenantId,
+                experiment: &ExperimentId,
+                page: &PageRequest,
+            ) -> Result<Page<ItemResult>> {
+                (**self).list_item_results(tenant, experiment, page).await
+            }
+            async fn item_results_since(
+                &self,
+                tenant: &TenantId,
+                experiment: &ExperimentId,
+                after_seq: u64,
+                limit: u32,
+            ) -> Result<Vec<ItemResult>> {
+                (**self).item_results_since(tenant, experiment, after_seq, limit).await
+            }
+            async fn purge_item_results(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                item: &DatasetItemId,
+            ) -> Result<PurgedResults> {
+                (**self).purge_item_results(tenant, dataset, item).await
+            }
+            async fn drop_purge_tombstones(
+                &self,
+                tenant: &TenantId,
+                dataset: &DatasetId,
+                item: &DatasetItemId,
+            ) -> Result<()> {
+                (**self).drop_purge_tombstones(tenant, dataset, item).await
+            }
+            async fn compare_experiments(
+                &self,
+                tenant: &TenantId,
+                baseline: &ExperimentId,
+                others: &[ExperimentId],
+                page: &PageRequest,
+            ) -> Result<ExperimentComparison> {
+                (**self).compare_experiments(tenant, baseline, others, page).await
             }
         }
 
