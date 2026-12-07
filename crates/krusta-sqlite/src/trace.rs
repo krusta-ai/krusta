@@ -4,7 +4,7 @@
 //! Summaries are computed in Rust with [`krusta_core::observe::summarize`] on every write
 //! to a trace, so they follow the shared rules exactly. Filters are translated to SQL
 //! (attribute keys and values are always bound as parameters). Aggregation is not
-//! implemented yet and answers `unsupported`.
+//! implemented yet and answers `unsupported` (issue #57 tracks aggregation in SQL).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -246,10 +246,18 @@ fn span_conditions(sql: &mut Sql, alias: &str, filter: &SpanFilter) -> Result<()
         }
     }
     if let Some(min) = filter.min_duration_nano {
-        sql.push(" AND ")
-            .push(alias)
-            .push(".duration_ns >= ")
-            .bind(ns(UnixNanos(min.0))?);
+        // Stored durations are at most `i64::MAX`, so a larger minimum matches nothing.
+        match i64::try_from(min.0) {
+            Ok(min) => {
+                sql.push(" AND ")
+                    .push(alias)
+                    .push(".duration_ns >= ")
+                    .bind(min);
+            }
+            Err(_) => {
+                sql.push(" AND 0");
+            }
+        }
     }
     for attribute in &filter.attributes {
         attribute_condition(sql, alias, attribute);
@@ -272,6 +280,15 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|err| {
         Error::new(ErrorCode::Backend, format!("stored {what} does not parse")).with_source(err)
     })
+}
+
+fn span_count(tx: &Transaction<'_>, tenant: &TenantId, trace: &str) -> Result<i64> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM krusta_spans WHERE tenant_id = ?1 AND trace_id = ?2",
+        params![tenant.as_str(), trace],
+        |row| row.get(0),
+    )
+    .map_err(Error::backend)
 }
 
 /// Inserts or replaces one span; a new span of a trace that already holds
@@ -297,16 +314,7 @@ fn upsert_span(
     } else {
         let entry = match counts.entry(span.trace_id.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM krusta_spans WHERE tenant_id = ?1 AND trace_id = ?2",
-                        params![tenant.as_str(), trace],
-                        |row| row.get(0),
-                    )
-                    .map_err(Error::backend)?;
-                entry.insert((count, false))
-            }
+            Entry::Vacant(entry) => entry.insert((span_count(tx, tenant, trace)?, false)),
         };
         if usize::try_from(entry.0).unwrap_or(usize::MAX) >= MAX_TRACE_SPANS {
             entry.1 = true;
@@ -325,7 +333,8 @@ fn upsert_span(
          ON CONFLICT (tenant_id, trace_id, span_id) DO UPDATE SET
              parent_span_id = excluded.parent_span_id, name = excluded.name,
              kind = excluded.kind, status = excluded.status, start_ns = excluded.start_ns,
-             end_ns = excluded.end_ns, duration_ns = excluded.duration_ns, agent_id = excluded.agent_id, model = excluded.model,
+             end_ns = excluded.end_ns, duration_ns = excluded.duration_ns,
+             agent_id = excluded.agent_id, model = excluded.model,
              provider = excluded.provider, tool = excluded.tool, run_id = excluded.run_id,
              thread_id = excluded.thread_id, project_id = excluded.project_id,
              input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
@@ -341,7 +350,11 @@ fn upsert_span(
             status_name(&span.status),
             ns(span.start_time_unix_nano)?,
             ns(span.end_time_unix_nano)?,
-            ns(UnixNanos(span.end_time_unix_nano.0.saturating_sub(span.start_time_unix_nano.0)))?,
+            ns(UnixNanos(
+                span.end_time_unix_nano
+                    .0
+                    .saturating_sub(span.start_time_unix_nano.0)
+            ))?,
             attr_text(a, attr::GEN_AI_AGENT_NAME),
             attr_text(a, attr::GEN_AI_REQUEST_MODEL),
             attr_text(a, attr::GEN_AI_PROVIDER_NAME),
@@ -349,8 +362,10 @@ fn upsert_span(
             attr_text(a, attr::KRUSTA_RUN_ID),
             attr_text(a, attr::GEN_AI_CONVERSATION_ID),
             attr_text(a, PROJECT_ID),
-            a.get(attr::GEN_AI_USAGE_INPUT_TOKENS).and_then(Value::as_i64),
-            a.get(attr::GEN_AI_USAGE_OUTPUT_TOKENS).and_then(Value::as_i64),
+            a.get(attr::GEN_AI_USAGE_INPUT_TOKENS)
+                .and_then(Value::as_i64),
+            a.get(attr::GEN_AI_USAGE_OUTPUT_TOKENS)
+                .and_then(Value::as_i64),
             json(a)?,
             json(span)?,
         ],
@@ -613,13 +628,15 @@ impl TraceStore for SqliteStore {
         if limit == 0 {
             return Err(Error::invalid_input("a prune limit must be at least 1"));
         }
-        let before = ns(UnixNanos(before.0.min(krusta_core::observe::MAX_NANOS)))?;
+        // Stored starts are at most `i64::MAX`: a larger `before` prunes every trace.
+        let before: Option<i64> = i64::try_from(before.0).ok();
         self.write(move |tx| {
             let old: Vec<(String, String)> = {
                 let mut stmt = tx
                     .prepare_cached(
-                        "SELECT tenant_id, trace_id FROM krusta_traces WHERE start_ns < ?1
-                         ORDER BY start_ns LIMIT ?2",
+                        "SELECT tenant_id, trace_id FROM krusta_traces
+                         WHERE ?1 IS NULL OR start_ns < ?1
+                         ORDER BY start_ns, tenant_id, trace_id LIMIT ?2",
                     )
                     .map_err(Error::backend)?;
                 stmt.query_map(params![before, i64::from(limit)], |row| {
@@ -644,5 +661,82 @@ impl TraceStore for SqliteStore {
             Ok(u64::try_from(old.len()).unwrap_or(u64::MAX))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krusta_core::connector::TraceStore;
+    use krusta_core::id::TenantId;
+    use krusta_core::observe::{DurationNanos, SpanFilter, TraceFilter};
+    use krusta_core::page::PageRequest;
+    use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos};
+    use krusta_core::{Error, ErrorCode};
+    use serde_json::Map;
+
+    use crate::SqliteStore;
+
+    fn span(trace: u128, start: u64) -> SpanRecord {
+        SpanRecord {
+            trace_id: TraceId::from_u128(trace),
+            span_id: SpanId::from_u64(1),
+            parent_span_id: None,
+            name: "root".to_owned(),
+            kind: SpanKind::Agent,
+            start_time_unix_nano: UnixNanos(start),
+            end_time_unix_nano: UnixNanos(start + 1),
+            status: SpanStatus::Unset,
+            attributes: Map::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_stored_spans_and_summaries_are_backend_errors() {
+        let store = SqliteStore::in_memory().unwrap();
+        let tenant = TenantId::local();
+        store.write_spans(&tenant, &[span(1, 10)]).await.unwrap();
+        store
+            .call(|conn| {
+                conn.execute_batch(
+                    "UPDATE krusta_spans SET record = 'not json';
+                     UPDATE krusta_traces SET summary = '{';",
+                )
+                .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+        let err = store
+            .get_trace(&tenant, &TraceId::from_u128(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
+        let err = store
+            .query_traces(&tenant, &TraceFilter::default(), &PageRequest::first(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+    }
+
+    #[tokio::test]
+    async fn times_above_i64_match_like_the_memory_store() {
+        let store = SqliteStore::in_memory().unwrap();
+        let tenant = TenantId::local();
+        let last = u64::try_from(i64::MAX).unwrap();
+        store.write_spans(&tenant, &[span(1, 10)]).await.unwrap();
+        store
+            .write_spans(&tenant, &[span(2, last - 1)])
+            .await
+            .unwrap();
+        let filter = SpanFilter {
+            min_duration_nano: Some(DurationNanos(u64::MAX)),
+            ..SpanFilter::default()
+        };
+        let page = store
+            .query_spans(&tenant, &filter, &PageRequest::first(10))
+            .await
+            .unwrap();
+        assert_eq!(page.items, []);
+        assert_eq!(store.prune(UnixNanos(u64::MAX), 10).await.unwrap(), 2);
     }
 }

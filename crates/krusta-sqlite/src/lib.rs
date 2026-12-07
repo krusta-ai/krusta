@@ -1,9 +1,10 @@
 //! `SQLite` backend for [Krusta](https://krusta.ai).
 //!
 //! [`SqliteStore`] keeps threads, messages, runs, checkpoints and queued-run records
-//! ([`Store`](krusta_core::connector::Store)), and traces ([`TraceStore`](krusta_core::connector::TraceStore)), in a single `SQLite` file, or in memory. It
-//! suits local apps, CLIs, tests and single-node servers that want durable state without
-//! running a database server.
+//! ([`Store`](krusta_core::connector::Store)), and traces
+//! ([`TraceStore`](krusta_core::connector::TraceStore)), in a single `SQLite` file, or in
+//! memory. It suits local apps, CLIs, tests and single-node servers that want durable
+//! state without running a database server.
 //!
 //! # Opening and migrations
 //!
