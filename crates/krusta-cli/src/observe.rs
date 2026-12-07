@@ -133,7 +133,7 @@ impl ObserveTool {
             Self::Aggregate => schemars::schema_for!(AggregateQuery),
         };
         let mut schema = schema.to_value();
-        trim_descriptions(&mut schema);
+        tighten(&mut schema);
         match schema {
             Value::Object(map) => Ok(Arc::new(map)),
             other => Err(Error::internal(format!(
@@ -161,26 +161,31 @@ impl ObserveTool {
     }
 }
 
-/// Rewrites every `description` of `schema`, in place, keeping the prose a model needs
-/// and dropping the Rust examples the doc comments carry (rule 19: the MCP surface is
-/// language-neutral, and the schemas are sent on every `tools/list`).
-fn trim_descriptions(schema: &mut Value) {
+/// Prepares `schema` for a model, in place: every `description` keeps its prose and
+/// loses the Rust examples the doc comments carry (rule 19: the MCP surface is
+/// language-neutral, and the schemas are sent on every `tools/list`), and every object
+/// that lists its `properties` refuses any other key, so a client validating a call
+/// against the schema sends only what [`parse`] accepts.
+fn tighten(schema: &mut Value) {
     match schema {
         Value::Object(map) => {
             if let Some(Value::String(text)) = map.get_mut("description") {
                 *text = prose(text);
             }
+            if map.contains_key("properties") {
+                map.insert("additionalProperties".into(), Value::Bool(false));
+            }
             for value in map.values_mut() {
-                trim_descriptions(value);
+                tighten(value);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(trim_descriptions),
+        Value::Array(items) => items.iter_mut().for_each(tighten),
         _ => {}
     }
 }
 
-/// `text` without its fenced code blocks, and without the paragraphs after the first
-/// one, so one or two sentences remain.
+/// `text` without its fenced code blocks: the Rust examples go, every sentence stays,
+/// including the ones that say which field matches what.
 fn prose(text: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut in_fence = false;
@@ -189,17 +194,10 @@ fn prose(text: &str) -> String {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence {
+        if in_fence || line.trim().is_empty() {
             continue;
         }
-        if line.trim().is_empty() {
-            if kept.is_empty() {
-                continue;
-            }
-            // A paragraph after the first one is detail the model does not need.
-            break;
-        }
-        kept.push(line.trim_end());
+        kept.push(line.trim());
     }
     kept.join(" ")
 }
@@ -321,7 +319,8 @@ impl ObserveServer {
 ///
 /// The nested filter types accept unknown fields, which would silently widen a search
 /// (`{"root": {"agant_id": "x"}}` matches every trace), so the arguments are written back
-/// and any key that did not survive is refused.
+/// and any key that did not survive is refused. An empty object or array survives as
+/// nothing of its own, because the wire types skip their defaults, so it is let through.
 fn parse<T: DeserializeOwned + Serialize>(arguments: &Value) -> Result<T> {
     let parsed: T = serde_json::from_value(arguments.clone()).map_err(|err| {
         Error::invalid_input(format!("invalid arguments: {err}")).with_source(err)
@@ -349,7 +348,7 @@ fn unknown_key(given: &Value, kept: &Value, path: &str) -> Option<String> {
     match (given, kept) {
         (Value::Object(given), Value::Object(kept)) => {
             given.iter().find_map(|(key, value)| match kept.get(key) {
-                None if !value.is_null() => Some(at(path, key)),
+                None if !skippable(value) => Some(at(path, key)),
                 None => None,
                 Some(mine) => unknown_key(value, mine, &at(path, key)),
             })
@@ -365,6 +364,18 @@ fn unknown_key(given: &Value, kept: &Value, path: &str) -> Option<String> {
     }
 }
 
+/// Whether a value could have disappeared from the arguments written back: a field the
+/// wire types skip when it holds its default (`None`, an empty list or an empty object).
+fn skippable(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+/// `value` as JSON, or `internal` if it cannot be written.
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value> {
     serde_json::to_value(value)
         .map_err(|err| Error::internal("cannot write the answer as JSON").with_source(err))
@@ -462,14 +473,53 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_keep_their_first_paragraph() {
+    fn descriptions_keep_their_prose_and_lose_the_examples() {
         assert_eq!(
             prose("A filter.\n\n```\nuse krusta_core::x;\n```\n"),
             "A filter."
         );
         assert_eq!(prose("Two\nlines."), "Two lines.");
         assert_eq!(prose("```\ncode\n```\nAfter."), "After.");
+        // The paragraph that says which field matches what is the one a model needs.
+        assert_eq!(
+            prose("Conditions.\n\nUse `has_span` for any span."),
+            "Conditions. Use `has_span` for any span."
+        );
         assert_eq!(prose(""), "");
+    }
+
+    #[test]
+    fn every_object_of_a_schema_refuses_unknown_keys() {
+        for tool in ObserveTool::ALL {
+            let spec = tool.spec().unwrap();
+            let schema = serde_json::to_value(&spec.input_schema).unwrap();
+            let mut open = Vec::new();
+            objects_without_a_closed_door(&schema, "", &mut open);
+            assert_eq!(open, [] as [String; 0], "{}", tool.name());
+        }
+    }
+
+    /// The paths of the objects of `schema` that list `properties` and take any other
+    /// key as well.
+    fn objects_without_a_closed_door(schema: &Value, path: &str, open: &mut Vec<String>) {
+        match schema {
+            Value::Object(map) => {
+                if map.contains_key("properties")
+                    && map.get("additionalProperties") != Some(&Value::Bool(false))
+                {
+                    open.push(path.to_owned());
+                }
+                for (key, value) in map {
+                    objects_without_a_closed_door(value, &format!("{path}/{key}"), open);
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    objects_without_a_closed_door(item, &format!("{path}/{index}"), open);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[test]
@@ -485,6 +535,16 @@ mod tests {
             let err = parse::<SearchTraces>(&bad).unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidInput, "{bad}");
             assert!(err.to_string().contains("unknown field"), "{err} for {bad}");
+        }
+        // A field whose value is the one the wire types skip reads as absent, not as
+        // unknown: the model may spell it out.
+        for empty in [
+            json!({"filter": {"root": {"kinds": []}}}),
+            json!({"filter": {"root": {"time": {}}}}),
+            json!({"filter": {"root": {"attributes": []}}}),
+            json!({"filter": {}}),
+        ] {
+            parse::<SearchTraces>(&empty).unwrap_or_else(|err| panic!("{err} for {empty}"));
         }
         // An explicit null reads as an absent field, not as an unknown one.
         let args: SearchTraces = parse(&json!({"filter": {"has_span": null}})).unwrap();

@@ -141,6 +141,26 @@ async fn a_coding_agent_finds_the_failing_trace_of_a_run() {
         .collect();
     assert!(messages.contains(&"refund service answered 500"), "{trace}");
 
+    // `limit` and `cursor` page the listing: one trace, then the other.
+    let first = tools["search_traces"]
+        .call(&ctx(), json!({"limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(trace_ids(&first).len(), 1, "{first}");
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = tools["search_traces"]
+        .call(&ctx(), json!({"limit": 1, "cursor": cursor}))
+        .await
+        .unwrap();
+    let mut paged = trace_ids(&first);
+    paged.extend(trace_ids(&second));
+    paged.sort_unstable();
+    assert_eq!(
+        paged,
+        [TraceId::from_u128(1).to_string(), failed.clone()],
+        "{second}"
+    );
+
     let errors = tools["list_errors"].call(&ctx(), json!({})).await.unwrap();
     assert_eq!(errors["items"].as_array().unwrap().len(), 2, "{errors}");
 
