@@ -1238,7 +1238,7 @@ Pull requests, one concern each:
 - **One span per streamed chunk.** A long answer has thousands of chunks; a span each
   would dwarf the rest of the trace and the store. The first-chunk time and the count
   answer the questions people ask (time to first token, streaming rate). Chunk events
-  can come with span events if RFC 0015 adds them.
+  can come later if span events become first-class fields (see Open questions).
 - **Replace `status` with `outcome`.** Every OpenTelemetry tool reads `status`; keeping it
   and adding `outcome` loses nothing.
 - **Tags and metadata as attributes only.** Mixing user keys with `gen_ai.*` keys makes
