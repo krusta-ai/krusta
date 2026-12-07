@@ -409,7 +409,8 @@ pub struct Dropped {
     pub error: Option<Error>,
 }
 
-/// What a set selector sees when a trace starts.
+/// What a set selector sees: when a trace starts, and for each log or metric outside a
+/// decided trace (then `root` is `None`).
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct SetContext<'a> {
@@ -422,7 +423,8 @@ pub struct SetContext<'a> {
     pub root: Option<&'a SpanRecord>,
 }
 
-/// Picks the exporter set of a trace. Implemented for every
+/// Picks the exporter set of a trace, or of one event outside a decided trace.
+/// Implemented for every
 /// `Fn(&SetContext<'_>) -> Option<ExporterName> + Send + Sync`. `None` picks the default set.
 pub trait SelectSet: Send + Sync {
     fn select(&self, context: &SetContext<'_>) -> Option<ExporterName>;
@@ -468,7 +470,7 @@ impl ObservePipelineBuilder {
         exporter: Arc<dyn EventExporter>,
         config: BatchConfig,
     ) -> Self;
-    /// The set used when the selector returns `None` and for events of no trace.
+    /// The set used when the selector returns `None`.
     pub fn default_set(self, set: ExporterName) -> Self;
     /// Chooses the set of each trace. Default: always the default set.
     pub fn select_set(self, selector: impl SelectSet + 'static) -> Self;
@@ -705,7 +707,8 @@ pub struct LogRecord {
     /// The message. At most 16 KiB; the emitter (the layer, or the ingestion route) cuts
     /// longer messages at a character boundary and sets `krusta.log.truncated = true`.
     /// An ingested OTLP body that is not a string is stored as its JSON text (bytes as
-    /// base64, as OTLP/JSON writes them).
+    /// base64, as OTLP/JSON writes them, with a small hand-written encoder: no new
+    /// dependency).
     pub body: String,
     /// Where it came from: the `tracing` target or the OpenTelemetry instrumentation
     /// scope name.
@@ -766,8 +769,12 @@ and run, and the layer reads the nearest one through the registry's span extensi
 Until RFC 0014 lands, the layer records logs without trace ids. The tenant comes from
 the current Krusta span too; a log outside any (or before the bridge exists) goes under
 the layer's `tenant(TenantId)` setting, default `default`. In a multi-tenant server those
-logs would be readable by `observe:read` callers of that tenant, so `krusta-server` builds
-the layer with `RunsOnly::Yes` when tenancy is on (RFC 0011), and the docs say why. Fields become attributes
+logs would be readable by `observe:read` callers of that tenant, so the layer goes into the
+user's own subscriber and cannot be forced: `krusta-server` offers
+`Server::log_layer()`, which returns the layer with `RunsOnly::Yes` when tenancy is
+on (RFC 0011), and the docs say why. Event fields named `krusta.*` are dropped (counted),
+then the layer sets `krusta.tenant.id` and `krusta.run.id` itself, so a field cannot
+change a log's tenant or run. Fields become attributes
 (at most 32 per event, values cut at 1 KiB); the `message` field becomes the body.
 
 Log bodies and fields can hold personal data. The span processors of RFC 0014
@@ -850,12 +857,17 @@ and `metrics_max_age` (default: the same as traces). Studio gets a Logs page lin
 ```rust
 /// A metric name: 1 to 255 bytes, starting with an ASCII letter, then `[A-Za-z0-9_./-]`
 /// (the OpenTelemetry instrument name rule). The `krusta.` and `gen_ai.` prefixes are
-/// reserved for Krusta's own metrics. Built with `TryFrom<&str>` / `TryFrom<String>`;
+/// reserved for Krusta's own metrics (`krusta.metrics.overflow`, `krusta.metrics.dropped`,
+/// `krusta.ingest.dropped_attributes`), which the pipeline records through an internal
+/// constructor under the tenant whose event caused them. Built with `TryFrom<&str>` / `TryFrom<String>`;
 /// derives and schema like `ToolName`.
 pub struct MetricName(String);
 
-/// Identifies the pipeline that aggregated a window: 16 lowercase hex characters, random
-/// when the pipeline starts. Same shape as `SpanId`.
+/// Identifies who aggregated a window: one pipeline (random when it starts) and one of
+/// its exporters. 16 lowercase hex characters, the first 64 bits of the SHA-256 of the
+/// pipeline's random id and the `ExporterName`, so two exporters of one pipeline that
+/// write to the same store (a store exporter in two sets) never share a key. Same shape
+/// as `SpanId`.
 pub struct WriterId(String);
 
 /// The kind of instrument.
@@ -885,7 +897,8 @@ pub struct MetricPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     /// At most 16 labels; values at most 256 bytes.
-    /// `krusta.tenant.id` is set by the context, never by the caller.
+    /// `krusta.tenant.id` is set by the context; a caller label starting with `krusta.`
+    /// answers `invalid_input`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<AttributeKey, String>,
     pub time_unix_nano: UnixNanos,
@@ -1023,8 +1036,8 @@ pub struct MetricAggregate {
     /// Spans that recorded a value in the window, at most `max_exemplars`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exemplars: Vec<Exemplar>,
-    /// The process that aggregated it, unique per pipeline (random at start). Stores key
-    /// on it so two processes never overwrite each other.
+    /// Who aggregated it (pipeline and exporter, see `WriterId`). Stores key on it so two
+    /// processes, or two exporters of one process, never overwrite each other.
     pub writer: WriterId,
 }
 
@@ -1081,8 +1094,12 @@ across writers:
 /// - Writing an aggregate whose `(tenant, name, labels, start, writer)` exists replaces
 ///   it (a retried write).
 /// - `query_metrics` combines the windows of every writer: `sum` and `count` add, `min`
-///   and `max` take the extreme, `avg` is total sum over total count, `last` adds each
-///   writer's latest window, `approx_percentile` merges bucket counts (windows without
+///   and `max` take the extreme, `avg` is total sum over total count, `last` adds the
+///   `last` of each writer whose latest window ends within the final `window` interval
+///   of the bucket (a writer that stopped earlier, such as a process before a restart
+///   or a finished CLI run, no longer counts), `approx_percentile` merges bucket counts
+///   of windows with the same bounds as the newest window (others are left out and the
+///   row's value is marked approximate in the docs), `approx_percentile` merges bucket counts (windows without
 ///   buckets are left out). Rows follow `AggregateResult`'s order (RFC 0013).
 /// - An invalid `MetricQuery` (see its limits) answers `invalid_input` before reading.
 /// - `prune_metrics` deletes up to `limit` windows of any tenant that ended before
@@ -1143,7 +1160,8 @@ pub enum MetricAgg {
     Avg,
     Min,
     Max,
-    /// The latest value (gauges): the last window's `last`, summed across writers.
+    /// The latest value (gauges): summed across the writers still reporting at the end
+    /// of the bucket (see `MetricStore`).
     Last,
     /// Histograms only: estimated by linear interpolation inside the bucket, 1 to 99.
     ApproxPercentile { p: u8 },
@@ -1389,6 +1407,12 @@ impl ServerBuilder {
     pub fn ingest(self, config: IngestConfig) -> Self;
 }
 
+impl Server {
+    /// A `KrustaLogLayer` emitting to the server's pipeline, with `RunsOnly::Yes` when
+    /// tenancy is on; `None` without a pipeline. For the app's own subscriber.
+    pub fn log_layer(&self) -> Option<KrustaLogLayer>;
+}
+
 /// Limits of the OTLP ingestion routes. Validated by `ServerBuilder::build`
 /// (`invalid_input` for zero values).
 #[derive(Debug, Clone)]
@@ -1445,8 +1469,10 @@ RFC 0013 does for spans:
   if they land at the same time.
 - **RFC 0012** (Proposed): `ToolContext::metrics()`, updated in the metrics PR.
 - **RFC 0013**: `StoreExporter` gains `EventExporter` and `WriteStrategy`; `TraceStore`
-  gains `append_span_events` with an `unsupported` default; summaries and aggregations
-  skip `krusta.span.in_progress` spans; `RetentionPolicy` (made `#[non_exhaustive]` first) gains `logs_max_age` and
+  gains `append_span_events` with an `unsupported` default; aggregations skip
+  `krusta.span.in_progress` spans, and summaries count them without their duration and
+  gain an optional `running: bool` field (additive; `true` while any span of the trace
+  is in progress); `RetentionPolicy` (made `#[non_exhaustive]` first) gains `logs_max_age` and
   `metrics_max_age`.
 - **RFC 0014**: owns `SpanRecord`, the current-span bridge to `tracing` and processors
   (which this RFC asks to run on logs too). The processor context's `metrics()` lands
