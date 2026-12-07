@@ -26,9 +26,12 @@ use krusta_core::id::{LeaseName, RunId, TenantId, WorkerId};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
-use laravel::db::{self, AnyRow, AnyTransaction, Json, Value};
+use laravel::db::{self, AnyRow, AnyTransaction, Json};
 
-use super::{ATTEMPTS, Dialect, LaravelStore, backend, get};
+use super::{
+    ATTEMPTS, Dialect, LaravelStore, backend, check_transition, checkpoint_seq, checkpoint_written,
+    get, insert_checkpoint,
+};
 
 /// Returns the `Err` of a domain check from a transaction callback, which answers
 /// `laravel::Result<Result<T>>`: the outer error is the database's (it rolls back and may
@@ -102,7 +105,9 @@ fn stale(fence: &Fence) -> Error {
 }
 
 /// The time the claims of `tx` compare against: the database clock, read after the locks so
-/// time spent waiting for them is not lost; the process clock on SQLite.
+/// time spent waiting for them is not lost (except in `hold_lease`, which takes its row lock
+/// in the upsert, after the clock: a wait only shortens the lease); the process clock on
+/// SQLite.
 async fn now(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::Result<Result<Timestamp>> {
     let sql = match dialect {
         Dialect::Postgres => "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT",
@@ -130,14 +135,14 @@ async fn lock_sqlite(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::
     Ok(())
 }
 
-/// Locks run `id` until `tx` ends and returns its body, `None` when there is no such run.
+/// Locks run `id` until `tx` ends and returns its body, `None` when there is no such run. On
+/// SQLite the caller took the write lock first ([`lock_sqlite`]).
 async fn lock_run(
     tx: &mut AnyTransaction<'_>,
     dialect: Dialect,
     tenant: &str,
     id: &str,
 ) -> laravel::Result<Option<AnyRow>> {
-    lock_sqlite(tx, dialect).await?;
     match dialect {
         // `FOR NO KEY UPDATE` like a plain `UPDATE` of the body: it still lets the claim
         // row's foreign key check pass.
@@ -159,46 +164,40 @@ async fn lock_run(
     .await
 }
 
-/// Reads the claim of run `id`, released or not, locked until `tx` ends: `share` for a
-/// shared lock (enough to keep a fence current), otherwise an exclusive one.
+/// How [`lock_claim`] locks the claim row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimLock {
+    /// Keeps the claim as it is until the transaction ends: enough for a fenced write.
+    Shared,
+    /// Lets only this transaction change the claim.
+    Exclusive,
+}
+
+/// Reads the claim of run `id`, released or not, locked until `tx` ends. On SQLite the
+/// caller took the write lock first ([`lock_sqlite`]).
 async fn lock_claim(
     tx: &mut AnyTransaction<'_>,
     dialect: Dialect,
     tenant: &TenantId,
     id: &RunId,
-    share: bool,
+    lock: ClaimLock,
 ) -> laravel::Result<Result<Option<StoredClaim>>> {
-    lock_sqlite(tx, dialect).await?;
     let (tenant_id, run_id) = (tenant.as_str(), id.as_str());
-    if dialect == Dialect::MySql {
-        // A plain read first: a missing row is answered without a gap lock. The run row's
-        // lock (in `claim`) keeps another claim from inserting it meanwhile, and a fence of
-        // a run never claimed is never current.
-        let found = db::query!(
-            tx,
-            "SELECT 1 FROM krusta_run_claims WHERE tenant_id = {tenant_id} AND run_id = {run_id}"
-        )
-        .select_one()
-        .await?;
-        if found.is_none() {
-            return Ok(Ok(None));
-        }
-    }
-    let query = match (dialect, share) {
-        (Dialect::Postgres, true) => db::query!(
+    let query = match (dialect, lock) {
+        (Dialect::Postgres, ClaimLock::Shared) => db::query!(
             tx,
             "SELECT owner, generation, expires_at, takeovers, \
              CASE WHEN released THEN 1 ELSE 0 END FROM krusta_run_claims \
              WHERE tenant_id = {tenant_id} AND run_id = {run_id} FOR SHARE"
         ),
         // `LOCK IN SHARE MODE`: MariaDB has no `FOR SHARE`.
-        (Dialect::MySql, true) => db::query!(
+        (Dialect::MySql, ClaimLock::Shared) => db::query!(
             tx,
             "SELECT owner, generation, expires_at, takeovers, \
              CASE WHEN released THEN 1 ELSE 0 END FROM krusta_run_claims \
              WHERE tenant_id = {tenant_id} AND run_id = {run_id} LOCK IN SHARE MODE"
         ),
-        (Dialect::Postgres | Dialect::MySql, false) => db::query!(
+        (Dialect::Postgres | Dialect::MySql, ClaimLock::Exclusive) => db::query!(
             tx,
             "SELECT owner, generation, expires_at, takeovers, \
              CASE WHEN released THEN 1 ELSE 0 END FROM krusta_run_claims \
@@ -217,96 +216,35 @@ async fn lock_claim(
         .transpose())
 }
 
-/// Locks the claim of `fence` until `tx` ends; `conflict` when `fence` is not current.
+/// Whether run `id` has a claim row, read without a lock.
+async fn claim_exists(
+    tx: &mut AnyTransaction<'_>,
+    tenant: &TenantId,
+    id: &RunId,
+) -> laravel::Result<bool> {
+    let (tenant_id, run_id) = (tenant.as_str(), id.as_str());
+    let found = db::query!(
+        tx,
+        "SELECT 1 FROM krusta_run_claims WHERE tenant_id = {tenant_id} AND run_id = {run_id}"
+    )
+    .select_one()
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Locks the claim of `fence` until `tx` ends; `conflict` when `fence` is not current. On
+/// SQLite the caller took the write lock first ([`lock_sqlite`]).
 async fn lock_current(
     tx: &mut AnyTransaction<'_>,
     dialect: Dialect,
     tenant: &TenantId,
     fence: &Fence,
 ) -> laravel::Result<Result<RunClaim>> {
-    let stored = check!(lock_claim(tx, dialect, tenant, fence.run_id(), true).await?);
+    let stored = check!(lock_claim(tx, dialect, tenant, fence.run_id(), ClaimLock::Shared).await?);
     Ok(match stored {
         Some(stored) if stored.is_current(fence) => Ok(stored.claim),
         _ => Err(stale(fence)),
     })
-}
-
-/// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
-pub(super) fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
-    if to.id != *id {
-        return Err(Error::invalid_input(format!(
-            "transition_run: run `{}` given for id `{id}`",
-            to.id
-        )));
-    }
-    krusta_core::connector::ensure_same_tenant(tenant, &to.tenant_id)
-}
-
-/// Inserts `checkpoint` when its `seq` is the next one of its run; how many rows it wrote.
-pub(super) async fn insert_checkpoint(
-    tx: &mut AnyTransaction<'_>,
-    dialect: Dialect,
-    tenant: &str,
-    checkpoint: &Checkpoint,
-    seq: i64,
-) -> laravel::Result<u64> {
-    let run_id = checkpoint.run_id.as_str();
-    let state = Value::json(&checkpoint.state);
-    let created_at = checkpoint.created_at.as_millis();
-    let result = match dialect {
-        Dialect::Postgres | Dialect::Sqlite => db::query!(
-            tx,
-            "INSERT INTO krusta_checkpoints \
-             (tenant_id, run_id, seq, state, created_at) \
-             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} \
-             WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
-                            FROM krusta_checkpoints \
-                            WHERE tenant_id = {tenant} AND run_id = {run_id})"
-        ),
-        Dialect::MySql => db::query!(
-            tx,
-            "INSERT INTO krusta_checkpoints \
-             (tenant_id, run_id, seq, state, created_at) \
-             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} FROM DUAL \
-             WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
-                            FROM krusta_checkpoints \
-                            WHERE tenant_id = {tenant} AND run_id = {run_id})"
-        ),
-    }
-    .insert()
-    .await?;
-    Ok(result.rows_affected())
-}
-
-/// The `seq` of `checkpoint` as a `BIGINT` column.
-pub(super) fn checkpoint_seq(checkpoint: &Checkpoint) -> Result<i64> {
-    i64::try_from(checkpoint.seq).map_err(|err| {
-        Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
-            .with_source(err)
-    })
-}
-
-/// `Ok` when [`insert_checkpoint`] wrote the row; `conflict` when another writer did, or the
-/// `seq` is not the next one.
-pub(super) fn checkpoint_written(
-    result: laravel::Result<Result<u64>>,
-    checkpoint: &Checkpoint,
-) -> Result<()> {
-    let inserted = match result {
-        Ok(inserted) => inserted?,
-        // Two writers racing on the same `seq` both pass the check, but the primary key lets
-        // only one insert: the other fails with a unique violation, which is the same answer.
-        Err(error) if db::is_unique_violation(&error) => 0,
-        Err(error) => return Err(backend(error)),
-    };
-    if inserted == 1 {
-        Ok(())
-    } else {
-        Err(Error::conflict(format!(
-            "checkpoint seq {} for run `{}` is not the next one",
-            checkpoint.seq, checkpoint.run_id
-        )))
-    }
 }
 
 impl LaravelStore {
@@ -321,6 +259,7 @@ impl LaravelStore {
         let dialect = self.dialect();
         self.connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
+                lock_sqlite(tx, dialect).await?;
                 // The run row first: claims of one run are serialized, and a run that turns
                 // terminal meanwhile is seen as terminal.
                 let Some(run) = lock_run(tx, dialect, tenant.as_str(), id.as_str()).await? else {
@@ -330,7 +269,16 @@ impl LaravelStore {
                 if run.status().is_terminal() {
                     return Ok(Ok(ClaimOutcome::Finished));
                 }
-                let current = check!(lock_claim(tx, dialect, tenant, id, false).await?);
+                // On MySQL and MariaDB a plain read first: a locking read of a missing row
+                // takes a gap lock, and two first claims of runs in one gap would deadlock on
+                // their inserts. The run row's lock keeps another claim from inserting this
+                // row meanwhile. (MariaDB 11.6+ may still answer the locking read with error
+                // 1020 when a renewal changed the row since the plain read; it is retried.)
+                let current = if dialect == Dialect::MySql && !claim_exists(tx, tenant, id).await? {
+                    None
+                } else {
+                    check!(lock_claim(tx, dialect, tenant, id, ClaimLock::Exclusive).await?)
+                };
                 let now = check!(now(tx, dialect).await?);
                 let (generation, takeovers) = match current {
                     None => (1, 0),
@@ -396,7 +344,10 @@ impl LaravelStore {
         let generation = generation_column(fence.generation())?;
         self.connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
-                let stored = check!(lock_claim(tx, dialect, tenant, fence.run_id(), false).await?);
+                lock_sqlite(tx, dialect).await?;
+                let stored = check!(
+                    lock_claim(tx, dialect, tenant, fence.run_id(), ClaimLock::Exclusive).await?
+                );
                 let mut claim = match stored {
                     Some(stored) if stored.is_current(fence) => stored.claim,
                     _ => {
@@ -464,6 +415,7 @@ impl LaravelStore {
             .transaction_with_attempts(ATTEMPTS, async |tx| {
                 // A shared lock: a takeover, which locks the claim exclusively, waits for this
                 // write to commit, and a takeover that committed first is seen here.
+                lock_sqlite(tx, dialect).await?;
                 check!(lock_current(tx, dialect, tenant, fence).await?);
                 insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, seq)
                     .await
@@ -489,6 +441,7 @@ impl LaravelStore {
             .transaction_with_attempts(ATTEMPTS, async |tx| {
                 // The run row, then the claim row: the order of `claim`. A run that is gone
                 // took its claim with it, so the fence check answers for it.
+                lock_sqlite(tx, dialect).await?;
                 lock_run(tx, dialect, tenant.as_str(), id.as_str()).await?;
                 check!(lock_current(tx, dialect, tenant, fence).await?);
                 let updated = transition_query!(tx, dialect, tenant, id, from, to)
@@ -610,8 +563,10 @@ impl LaravelStore {
                          WHERE krusta_leases.owner = excluded.owner \
                          OR krusta_leases.expires_at <= {now}"
                     ),
-                    // Assignments run left to right: once `owner` is ours (kept or taken),
-                    // `expires_at` moves; otherwise both stay.
+                    // Both assignments test the full condition, so the result does not depend
+                    // on their evaluation order (MariaDB's `SIMULTANEOUS_ASSIGNMENT` mode
+                    // evaluates them on the old row). `VALUES(col)` is deprecated on MySQL
+                    // 8.0.20+, but MariaDB has no row alias to use instead.
                     Dialect::MySql => db::query!(
                         tx,
                         "INSERT INTO krusta_leases (name, owner, expires_at) \
@@ -619,7 +574,8 @@ impl LaravelStore {
                          ON DUPLICATE KEY UPDATE \
                          owner = IF(owner = VALUES(owner) OR expires_at <= {now}, \
                                     VALUES(owner), owner), \
-                         expires_at = IF(owner = VALUES(owner), VALUES(expires_at), expires_at)"
+                         expires_at = IF(owner = VALUES(owner) OR expires_at <= {now}, \
+                                         VALUES(expires_at), expires_at)"
                     ),
                 }
                 .statement()

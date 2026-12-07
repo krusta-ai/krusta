@@ -16,31 +16,35 @@ use krusta_core::principal::{PrincipalKey, StoredOwner};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
-use laravel::db::{self, AnyConnection, AnyRow, Driver, Json, Value};
+use laravel::db::{self, AnyConnection, AnyRow, AnyTransaction, Driver, Json, Value};
 use serde_json::Map;
 
 /// The `UPDATE` of [`RunStore::transition_run`] on `$executor` (a connection or a
 /// transaction): replaces run `$id` of `$tenant` with `$to` when its stored status is
 /// `$from`. The status is a top-level string of the stored run (`RunStatus::as_str`).
+///
+/// Defined before `mod claims;`, which uses it: a `macro_rules!` is visible only below
+/// its definition. A macro rather than a function because `query!` takes the SQL as a
+/// literal and runs on a connection or a transaction alike.
 macro_rules! transition_query {
     ($executor:expr, $dialect:expr, $tenant:expr, $id:expr, $from:expr, $to:expr) => {{
         let (tenant, id) = ($tenant.as_str(), $id.as_str());
         let from = $from.as_str();
         let body = ::laravel::db::Value::json($to);
         match $dialect {
-            Dialect::Postgres => ::laravel::db::query!(
+            $crate::store::Dialect::Postgres => ::laravel::db::query!(
                 $executor,
                 "UPDATE krusta_runs SET body = {body} \
                  WHERE tenant_id = {tenant} AND id = {id} AND body ->> 'status' = {from}"
             ),
             // `JSON_UNQUOTE(JSON_EXTRACT(...))`: MariaDB has no `->>`.
-            Dialect::MySql => ::laravel::db::query!(
+            $crate::store::Dialect::MySql => ::laravel::db::query!(
                 $executor,
                 "UPDATE krusta_runs SET body = {body} \
                  WHERE tenant_id = {tenant} AND id = {id} \
                    AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
             ),
-            Dialect::Sqlite => ::laravel::db::query!(
+            $crate::store::Dialect::Sqlite => ::laravel::db::query!(
                 $executor,
                 "UPDATE krusta_runs SET body = {body} \
                  WHERE tenant_id = {tenant} AND id = {id} \
@@ -96,10 +100,10 @@ const MESSAGE_CHUNK: usize = 500;
 ///   one transaction (retried like checkpoints) that locks what it reads: `claim_run` and
 ///   `transition_fenced_run` the run row, then the claim row; `renew_claim` and
 ///   `put_fenced_checkpoint` the claim row. So a takeover and a fenced write never
-///   interleave, and of several workers claiming one run, exactly one wins. SQLite has no row locks: there the transaction takes the
-///   database's write lock first. Expiry is read from the database clock on PostgreSQL,
-///   MySQL and MariaDB, and from the process clock on SQLite. Named leases are rows of
-///   `krusta_leases`.
+///   interleave, and of several workers claiming one run, exactly one wins. SQLite has no
+///   row locks: there the transaction takes the database's write lock first. Expiry is read
+///   from the database clock on PostgreSQL, MySQL and MariaDB, and from the process clock
+///   on SQLite. Named leases are rows of `krusta_leases`.
 /// - Queued-run records (`put_queued_run`, ...) are one JSON document per run id in
 ///   `krusta_queued_runs`, independent of `krusta_runs` (no foreign key): like checkpoints,
 ///   they are never deleted with a run, only by `delete_queued_run`.
@@ -600,19 +604,19 @@ impl RunStore for LaravelStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let seq = claims::checkpoint_seq(checkpoint)?;
+        let seq = checkpoint_seq(checkpoint)?;
         let dialect = self.dialect();
         // In a transaction only to retry it: on MySQL two writers racing on the same `seq`
         // can deadlock on the primary key, and the retry then sees the winner's row.
         let result = self
             .connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
-                claims::insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, seq)
+                insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, seq)
                     .await
                     .map(Ok)
             })
             .await;
-        claims::checkpoint_written(result, checkpoint)
+        checkpoint_written(result, checkpoint)
     }
 
     async fn latest_checkpoint(
@@ -655,7 +659,7 @@ impl RunStore for LaravelStore {
         from: RunStatus,
         to: &Run,
     ) -> Result<bool> {
-        claims::check_transition(tenant, id, to)?;
+        check_transition(tenant, id, to)?;
         let conn = &self.connection;
         // One statement: the database compares the stored status and replaces the body
         // atomically, under the row lock it takes for the update.
@@ -790,5 +794,80 @@ impl RunStore for LaravelStore {
 
     async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
         self.free_lease(name, owner).await
+    }
+}
+
+/// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
+fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
+    if to.id != *id {
+        return Err(Error::invalid_input(format!(
+            "transition_run: run `{}` given for id `{id}`",
+            to.id
+        )));
+    }
+    krusta_core::connector::ensure_same_tenant(tenant, &to.tenant_id)
+}
+
+/// Inserts `checkpoint` when its `seq` is the next one of its run; how many rows it wrote.
+async fn insert_checkpoint(
+    tx: &mut AnyTransaction<'_>,
+    dialect: Dialect,
+    tenant: &str,
+    checkpoint: &Checkpoint,
+    seq: i64,
+) -> laravel::Result<u64> {
+    let run_id = checkpoint.run_id.as_str();
+    let state = Value::json(&checkpoint.state);
+    let created_at = checkpoint.created_at.as_millis();
+    let result = match dialect {
+        Dialect::Postgres | Dialect::Sqlite => db::query!(
+            tx,
+            "INSERT INTO krusta_checkpoints \
+             (tenant_id, run_id, seq, state, created_at) \
+             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} \
+             WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
+                            FROM krusta_checkpoints \
+                            WHERE tenant_id = {tenant} AND run_id = {run_id})"
+        ),
+        Dialect::MySql => db::query!(
+            tx,
+            "INSERT INTO krusta_checkpoints \
+             (tenant_id, run_id, seq, state, created_at) \
+             SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} FROM DUAL \
+             WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
+                            FROM krusta_checkpoints \
+                            WHERE tenant_id = {tenant} AND run_id = {run_id})"
+        ),
+    }
+    .insert()
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// The `seq` of `checkpoint` as a `BIGINT` column.
+fn checkpoint_seq(checkpoint: &Checkpoint) -> Result<i64> {
+    i64::try_from(checkpoint.seq).map_err(|err| {
+        Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
+            .with_source(err)
+    })
+}
+
+/// `Ok` when [`insert_checkpoint`] wrote the row; `conflict` when another writer did, or the
+/// `seq` is not the next one.
+fn checkpoint_written(result: laravel::Result<Result<u64>>, checkpoint: &Checkpoint) -> Result<()> {
+    let inserted = match result {
+        Ok(inserted) => inserted?,
+        // Two writers racing on the same `seq` both pass the check, but the primary key lets
+        // only one insert: the other fails with a unique violation, which is the same answer.
+        Err(error) if db::is_unique_violation(&error) => 0,
+        Err(error) => return Err(backend(error)),
+    };
+    if inserted == 1 {
+        Ok(())
+    } else {
+        Err(Error::conflict(format!(
+            "checkpoint seq {} for run `{}` is not the next one",
+            checkpoint.seq, checkpoint.run_id
+        )))
     }
 }
