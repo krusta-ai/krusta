@@ -46,6 +46,16 @@ pub trait AgentRunner: Send + Sync {
     /// Default: unsupported.
     async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
         -> Result<BoxStream<'static, RunEvent>>;
+    // Studio API (RFC 0018), all provided:
+    /// Model, tool sources, processors, context schema, allowed settings. Default: empty.
+    fn details(&self) -> RunnerDetails { RunnerDetails::default() }
+    /// A run that calls one tool through the agent's call check. Default: unsupported.
+    async fn start_tool(&self, input: RunInput, tool: ToolName, arguments: Value)
+        -> Result<BoxStream<'static, RunEvent>>;
+    /// Default: `invalid_input` for a non-empty map.
+    fn accept_context(&self, values: &Map<String, Value>) -> Result<()>;
+    /// Default: `invalid_input` for non-empty settings.
+    fn accept_settings(&self, settings: &RunSettings) -> Result<()>;
 }
 
 #[non_exhaustive]
@@ -53,6 +63,9 @@ pub struct RequestContext { /// Who calls, in which tenant and project, with whi
                             /// (RFC 0011). Filled by the `Authenticator`.
                             pub caller: Caller,
                             pub values: Map<String, Value>,
+                            /// Values the client sent and the agent accepted (RFC 0018);
+                            /// never mixed into `values`. Serialized with queued runs.
+                            pub client_values: Map<String, Value>,
                             /// Typed values (one per type, shared in an `Arc`); not
                             /// serialized, so a queued run read back from a store has none.
                             #[serde(skip)] pub extensions: Extensions }
@@ -64,7 +77,9 @@ impl RequestContext {
 #[non_exhaustive]
 pub struct RunInput { pub run_id: RunId, pub thread_id: Option<ThreadId>,
                       pub resource_id: Option<ResourceId>, pub messages: Vec<Message>,
-                      pub context: RequestContext }
+                      pub context: RequestContext,
+                      /// Model and sampling the client chose, accepted by the agent (RFC 0018).
+                      pub settings: RunSettings }
 ```
 
 `Extensions` (#349) is `Debug + Clone + Default` and holds at most one value per type, in an
@@ -106,8 +121,9 @@ Request and response bodies are wire types in `krusta-core` (AGENTS.md rule 17),
 to `spec/schemas/` and referenced by the OpenAPI document instead of inline schemas:
 `HealthResponse`, `AgentInfo`, `InputMessage`, `CreateRunRequest`, `RunResult`,
 `ResumeRunRequest`, `RunInfo`, `Suspension`, `TraceSummary`, `TraceDetail`, and for the
-Studio API (RFC 0018) `ToolCallRequest`, `ToolCallResult` and the types `AgentInfo` and
-`CreateRunRequest` gain there. Lists use the existing `Page<T>` shape.
+Studio API (RFC 0018) `ToolRunRequest`, `ToolSource`, `McpTransport`, `ProcessorInfo`,
+`ProcessorKind`, `SettingsInfo`, `SamplingAccess` and `RunSettings`. Lists use the existing
+`Page<T>` shape.
 
 ### Public API of `krusta-server`
 
@@ -151,9 +167,9 @@ impl ServerBuilder {
     /// Whether `GET /v1/agents` adds model, tool sources and settings (RFC 0018).
     /// Default: `AgentDetails::Hidden`.
     pub fn agent_details(self, mode: AgentDetails) -> Self;
-    /// Whether `POST /v1/agents/{agent_id}/tools/{tool_name}/calls` is served (RFC 0018).
-    /// Default: `ToolCalls::Disabled`.
-    pub fn tool_calls(self, mode: ToolCalls) -> Self;
+    /// Whether `POST /v1/agents/{agent_id}/tools/{tool_name}/runs` is served (RFC 0018).
+    /// Default: `ToolRuns::Disabled`.
+    pub fn tool_runs(self, mode: ToolRuns) -> Self;
     /// Custom routes with access to ServerState; behind auth, outside /v1.
     pub fn routes(self, router: axum::Router<ServerState>) -> Self;
     /// Routes merged as-is, public (no auth), for example the Studio's static assets.
@@ -521,25 +537,22 @@ which took no tenant, is removed.
 
 ### Studio API (issue #447)
 
-RFC 0018 extends this RFC, additively on the wire; the details are there:
+RFC 0018 (Proposed, PR #729) extends this RFC, additively on the wire; the details are
+there:
 
-- `AgentRunner` gains four provided methods, so existing runners compile unchanged:
-  `details()` (model, tool sources, processors, context schema, allowed settings; default
-  empty), `call_tool(ToolCallInput)` (default `unsupported`), `accept_context(&Map)` and
-  `accept_settings(&RunSettings)` (both refuse anything non-empty with `invalid_input` by
-  default).
-- `RunInput` gains `settings: RunSettings`; `RequestContext` gains `client_values`, which
-  holds the values a client sent and the agent accepted, and is never mixed into `values`
-  (which only authentication and middleware set).
-- `CreateRunRequest` gains optional `context` and `settings`. The server caps `context` at
-  64 KiB and calls `accept_context` and `accept_settings` when it stores the pending run
-  and again when the run starts.
-- `POST /v1/agents/{agent_id}/tools/{tool_name}/calls` runs one tool, only when
-  `ServerBuilder::tool_calls` enabled it (otherwise `route_not_found`). Authentication and
-  ownership are those of creating a run; the call is stored as a run of the caller, so the
-  trace visibility rule under Ownership applies unchanged. Error messages are redacted as
-  under Errors.
-- `GET /v1/agents` adds the details only with `AgentDetails::Shown`.
+- `AgentRunner` gains four provided methods (see Layering), so existing runners compile
+  unchanged.
+- `CreateRunRequest` gains optional `context` (client values) and `settings` (model and
+  sampling). The server caps `context` at 64 KiB and calls `accept_context` and
+  `accept_settings` when it stores the pending run and again when the run starts; a
+  failure when a stored run starts fails the run, as an agent that fails to start does.
+- `POST /v1/agents/{agent_id}/tools/{tool_name}/runs` (body `ToolRunRequest`) is a run
+  route like `POST /v1/agents/{agent_id}/runs`: same response, stream, ownership, stored
+  runs, slots and cancel, with `RunTarget::Tool { agent_id, tool_name }`. It calls
+  `start_tool` and is served only when `ServerBuilder::tool_runs(ToolRuns::Enabled)` was
+  called; otherwise it answers `route_not_found`.
+- `GET /v1/agents` adds the runner's details only with
+  `ServerBuilder::agent_details(AgentDetails::Shown)`.
 
 ### Studio and custom routes (issue #35)
 

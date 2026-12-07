@@ -767,8 +767,30 @@ impl AgentRunner for Agent {
     /// Payload: a ToolApprovalResponse. See Tool approval.
     async fn resume(&self, run_id: &RunId, payload: Value, context: RequestContext)
         -> Result<BoxStream<'static, RunEvent>>;
+    // Studio API (RFC 0018):
+    /// Model (`ModelProvider::info`), tool sources grouped by `Tool::source()`, the
+    /// context schema of `client_context::<T>()` and the settings it allows.
+    fn details(&self) -> RunnerDetails;
+    /// One `tool_call` with `arguments`, through the call check below (unknown tool:
+    /// `not_found`; `check_input` or policy rejection: an `is_error` result; approval:
+    /// the run suspends as for a model's call), then the `tool_result`. No model call and
+    /// no message saved to the thread.
+    async fn start_tool(&self, input: RunInput, tool: ToolName, arguments: Value)
+        -> Result<BoxStream<'static, RunEvent>>;
+    /// Accepts the map when it parses as the `client_context::<T>()` type.
+    fn accept_context(&self, values: &Map<String, Value>) -> Result<()>;
+    /// Accepts a model added with `allow_model` (or its own) and, after
+    /// `adjustable_sampling()`, `temperature` and `top_p`.
+    fn accept_settings(&self, settings: &RunSettings) -> Result<()>;
 }
 ```
+
+`AgentBuilder` gains, for these (RFC 0018): `client_context::<T: DeserializeOwned +
+JsonSchema>()` (independent of `context_values::<T>()`, which checks middleware values),
+`allow_model(impl ModelProvider + 'static)` (`build` fails with `invalid_input` on two
+models with the same `ModelInfo`, the agent's own included) and `adjustable_sampling()`.
+`ToolContext` gains `client_values_as::<T>()`. A run's `RunSettings` override the agent's
+`ModelSettings` field by field.
 
 **Persistence.** RFC 0006 makes the runner responsible for appending the input and every
 `RunEvent::Message` to the thread. With memory configured, `start` recalls the history
@@ -788,9 +810,11 @@ One trace per run (new random trace id), all children parented to the root:
 | Span | Kind | Attributes | Status |
 |------|------|------------|--------|
 | `invoke_agent <agent id>` (root) | `agent` | `gen_ai.operation.name=invoke_agent`, `gen_ai.agent.name`, `krusta.run.id`, `gen_ai.conversation.id` (when a thread is set), `gen_ai.usage.input_tokens` / `output_tokens` (sum over the run's model calls), `krusta.span.kind`, `krusta.output.fallback=true` (a `generate_as` run completed with its fallback value) | `ok`, or `error` `run failed: <code>` |
-| `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` `model call failed: <code>` |
+| `chat <model>` (per model call) | `model` | `gen_ai.operation.name=chat`, `gen_ai.provider.name`, `gen_ai.request.model` (from `ModelProvider::info`), `gen_ai.request.temperature` / `gen_ai.request.top_p` (when set, RFC 0018), `gen_ai.usage.input_tokens` / `output_tokens` (on success), `krusta.span.kind` | `ok`, or `error` `model call failed: <code>` |
 | `execute_tool <tool>` (per tool call) | `tool` | `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `krusta.span.kind` | `ok`, or `error` `tool failed: <code>` |
 
+- A tool run (`start_tool`, RFC 0018) is the root and one `execute_tool` child, with no
+  `chat` span.
 - A structured-output fallback (`unsupported`, then a retry without `output_schema`) is
   two `chat` spans, the first with an error. A rejected call (unknown tool) still gets an
   `execute_tool` span with the `not_found` error.
