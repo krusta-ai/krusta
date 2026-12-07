@@ -197,6 +197,9 @@ impl RunState {
                 config.id
             )));
         }
+        // Lost content would reach the model and only fail when memory saves it, after the
+        // tools ran (rule 15: no state changes on invalid input).
+        conversation.iter().try_for_each(Message::check_not_lost)?;
         if let Some(validate) = &config.context_check {
             validate(&options.context)?;
         }
