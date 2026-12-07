@@ -101,13 +101,6 @@ Rules that keep these contracts neutral:
    additive only (new optional fields, new variants of open enums). Clients ignore unknown
    fields and map unknown variants of open enums to their fallback (`unknown`, `other`,
    `custom`). `spec/README.md` lists which enums are open.
-   One exception was made before v1 was first published: RFC 0011 replaced the untagged
-   `Owner` object (`{user_id, tenant_id}`) of `Run.owner` and `Thread.owner` with
-   `Principal`, a tagged union, and added `tenant_id` to both records (read as `default`
-   when absent). Stores still read owners of the earlier shape.
-   A second exception to the additive rule, also before v1 was first published: the query
-   requests of RFC 0013 were closed to unknown fields (below), so a body they accepted
-   with a misspelled field now answers `invalid_input`.
    Servers ignore unknown fields in request bodies too, except in query requests: the
    filter, query and aggregation types of RFC 0013 refuse a field they do not know with
    `invalid_input` naming it, because a condition the server drops widens the answer
@@ -115,6 +108,13 @@ Rules that keep these contracts neutral:
    so in their JSON Schema (`additionalProperties: false`). A client that sends a filter
    field added in a later `v1` server gets `invalid_input` from an older one, which is the
    answer it needs: the older server cannot apply that condition.
+   One exception to the additive rule was made before v1 was first published: RFC 0011
+   replaced the untagged `Owner` object (`{user_id, tenant_id}`) of `Run.owner` and
+   `Thread.owner` with `Principal`, a tagged union, and added `tenant_id` to both records
+   (read as `default` when absent). Stores still read owners of the earlier shape.
+   A second exception to the additive rule, also before v1 was first published: the query
+   requests of RFC 0013 were closed to unknown fields (above), so a body they accepted
+   with a misspelled field now answers `invalid_input`.
 
 ### How Go fits later (no rework needed)
 
