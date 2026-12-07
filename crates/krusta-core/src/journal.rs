@@ -427,6 +427,11 @@ fn write_number(number: &serde_json::Number, out: &mut String) {
         let _ = write!(out, "{u}");
     } else if let Some(f) = number.as_f64() {
         write_es_number(f, out);
+    } else {
+        // Only with serde_json's `arbitrary_precision`, which any crate of a build can turn
+        // on: a number no Rust type holds keeps its literal text, so it still changes the
+        // hash instead of vanishing from it.
+        out.push_str(&number.to_string());
     }
 }
 
