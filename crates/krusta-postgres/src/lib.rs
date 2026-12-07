@@ -2,8 +2,9 @@
 //!
 //! - [`PostgresStore`]: threads, messages, runs, checkpoints and queued-run records
 //!   ([`Store`](krusta_core::connector::Store)), traces
-//!   ([`TraceStore`](krusta_core::connector::TraceStore)) and datasets
-//!   ([`DatasetStore`](krusta_core::connector::DatasetStore)).
+//!   ([`TraceStore`](krusta_core::connector::TraceStore)), datasets
+//!   ([`DatasetStore`](krusta_core::connector::DatasetStore)) and scores
+//!   ([`ScoreStore`](krusta_core::connector::ScoreStore)).
 //! - [`PostgresVectorStore`]: embeddings with [pgvector](https://github.com/pgvector/pgvector)
 //!   ([`VectorStore`](krusta_core::connector::VectorStore)).
 //! - [`PostgresQueue`]: background jobs with `SELECT ... FOR UPDATE SKIP LOCKED`
@@ -23,8 +24,8 @@
 //! transaction-level advisory lock and applies, in one transaction per component, only the
 //! migrations newer than the version recorded for that component in the
 //! `krusta_schema_versions` table (one row per component: `store`, `vector`, `queue`,
-//! `trace` and `dataset`, the trace and dataset tables that [`PostgresStore::migrate`]
-//! applies after `store`). The first three store migrations only use `CREATE ... IF NOT EXISTS` or
+//! `trace`, `dataset` and `score`, the trace, dataset and score tables that
+//! [`PostgresStore::migrate`] applies after `store`). The first three store migrations only use `CREATE ... IF NOT EXISTS` or
 //! `ADD COLUMN IF NOT EXISTS`, so databases created before versions were recorded are
 //! adopted as they are. A database whose
 //! recorded version is newer than this crate knows is an error instead of a guess.
@@ -100,6 +101,7 @@
 
 mod dataset;
 mod queue;
+mod score;
 mod store;
 mod tls;
 mod trace;
@@ -132,7 +134,8 @@ use tokio_postgres::types::{FromSql, ToSql};
 /// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3, `STORE_TENANT` version 4,
 /// `STORE_RUN_CLAIMS` version 5, `STORE_CHECKPOINT_JOURNAL` version 6, `STORE_RUN_JOURNAL`
 /// version 7. `VECTOR` is vector version 1 and `VECTOR_TENANT` version 2; `QUEUE` is queue
-/// version 1; `TRACE` is trace version 1; `DATASET` is dataset version 1.
+/// version 1; `TRACE` is trace version 1; `DATASET` is dataset version 1;
+/// `SCORE` is score version 1.
 /// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
 /// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
@@ -168,6 +171,9 @@ pub mod schema {
     /// Dataset tables of [`PostgresStore`](crate::PostgresStore), its
     /// [`DatasetStore`](krusta_core::connector::DatasetStore) (dataset version 1, RFC 0017).
     pub const DATASET: &str = include_str!("sql/dataset.sql");
+    /// Score table of [`PostgresStore`](crate::PostgresStore), its
+    /// [`ScoreStore`](krusta_core::connector::ScoreStore) (score version 1, RFC 0017).
+    pub const SCORE: &str = include_str!("sql/score.sql");
 }
 
 /// Key of the advisory lock that serializes concurrent migrations (`"krusta"` in ASCII).
@@ -311,6 +317,8 @@ enum Component {
     Trace,
     /// Dataset tables of [`PostgresStore`] (RFC 0017), versioned apart like the traces.
     Dataset,
+    /// Score table of [`PostgresStore`] (RFC 0017), versioned apart like the datasets.
+    Score,
 }
 
 impl Component {
@@ -322,6 +330,7 @@ impl Component {
             Self::Queue => "queue",
             Self::Trace => "trace",
             Self::Dataset => "dataset",
+            Self::Score => "score",
         }
     }
 
@@ -348,6 +357,7 @@ impl Component {
             Self::Queue => &[schema::QUEUE],
             Self::Trace => &[schema::TRACE],
             Self::Dataset => &[schema::DATASET],
+            Self::Score => &[schema::SCORE],
         }
     }
 
@@ -364,7 +374,7 @@ impl Component {
                     "krusta_queued_runs",
                 ],
             )],
-            Self::Vector | Self::Queue | Self::Trace | Self::Dataset => &[],
+            Self::Vector | Self::Queue | Self::Trace | Self::Dataset | Self::Score => &[],
         }
     }
 }

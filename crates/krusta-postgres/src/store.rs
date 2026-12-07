@@ -61,6 +61,9 @@ mod journal;
 ///   are kept the same way).
 /// - Resources are JSON documents keyed by `(tenant_id, owner key, id)`, the owner key
 ///   empty for a resource with no owner.
+/// - Scores (RFC 0017) are JSON rows in `krusta_scores`, keyed by `(tenant_id, id)`.
+///   `put_scores` writes a batch in one statement, and a write that replaces a score keeps
+///   its stored `created_at`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// See the [crate docs](crate) for constructors and migrations.
@@ -83,11 +86,12 @@ impl PostgresStore {
     }
 
     /// Applies the pending schema migrations and records the schema versions (of the
-    /// store tables, then of the trace and dataset tables). Idempotent.
+    /// store tables, then of the trace, dataset and score tables). Idempotent.
     pub async fn migrate(&self) -> Result<()> {
         crate::migrate(&self.pool, crate::Component::Store).await?;
         crate::migrate(&self.pool, crate::Component::Trace).await?;
-        crate::migrate(&self.pool, crate::Component::Dataset).await
+        crate::migrate(&self.pool, crate::Component::Dataset).await?;
+        crate::migrate(&self.pool, crate::Component::Score).await
     }
 
     /// The underlying pool.
