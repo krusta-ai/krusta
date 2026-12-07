@@ -31,11 +31,13 @@ pub mod blob;
 pub mod cache;
 pub mod embedding;
 pub mod model;
+pub mod observe;
 pub mod queue;
 pub mod sandbox;
 pub mod sandbox_tools;
 pub mod store;
 pub mod trace;
+pub mod trace_store;
 pub mod vector;
 
 /// A name unique to this check and process: `kt-<check>-<time>-<n>`.

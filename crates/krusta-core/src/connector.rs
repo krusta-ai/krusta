@@ -5,7 +5,7 @@
 //! crates (`krusta-postgres`, `krusta-redis`, `krusta-sqlite`, `krusta-cloudflare`,
 //! `krusta-daytona`, `krusta-otlp`, ...) and must pass the matching conformance suite in
 //! `krusta-testkit`, named after the trait (`krusta_testkit::store`, `cache`, `vector`,
-//! `blob`, `queue`, `sandbox`, `model`, `embedding` and `trace`).
+//! `blob`, `queue`, `sandbox`, `model`, `embedding`, `trace` and `observe`).
 //!
 //! All traits are *object-safe* (usable as `Arc<dyn Store>`), `Send + Sync`, and async
 //! through [`async_trait`]. Rust 1.75+ supports `async fn` in traits natively, but those
@@ -22,6 +22,7 @@
 //! | [`SandboxProvider`], [`Sandbox`] | isolated code execution |
 //! | [`ModelProvider`], [`EmbeddingModel`] | language and embedding models |
 //! | [`TraceExporter`] | sending finished spans |
+//! | [`EventExporter`] | sending observability events (spans as they start and end; RFC 0015) |
 //! | [`AuditSink`] | the append-only audit log |
 //!
 //! `Arc<T>` and `Box<T>` implement each trait whenever `T` does, so `Arc<dyn Store>` is a
@@ -32,6 +33,7 @@ mod blob;
 mod cache;
 mod forward;
 mod model;
+mod observe;
 mod queue;
 mod sandbox;
 mod store;
@@ -46,6 +48,7 @@ pub use model::{
     EmbeddingModel, FinishReason, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
     ModelResponse, ModelSettings,
 };
+pub use observe::{EventExporter, ObserveSink, Signal, TraceExporterAdapter};
 pub use queue::{Job, Lease, NewJob, Queue};
 pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
 pub use store::{
@@ -53,5 +56,7 @@ pub use store::{
     ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
 };
 pub use tenant::{TenantCache, TenantQueue, tenant_key};
-pub use trace::{MAX_TRACE_SPANS, MAX_WRITE_SPANS, SampledExporter, TraceExporter, TraceStore};
+pub use trace::{
+    MAX_TRACE_SPANS, MAX_WRITE_SPANS, SampledExporter, StoreExporter, TraceExporter, TraceStore,
+};
 pub use vector::{DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore};

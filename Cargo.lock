@@ -2058,6 +2058,7 @@ dependencies = [
  "krusta-cloudflare",
  "krusta-core",
  "krusta-daytona",
+ "krusta-evals",
  "krusta-laravel",
  "krusta-macros",
  "krusta-mcp",
@@ -2165,6 +2166,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "wiremock",
+]
+
+[[package]]
+name = "krusta-evals"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "krusta-core",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

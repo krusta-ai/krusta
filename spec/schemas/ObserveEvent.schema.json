@@ -1,0 +1,313 @@
+{
+  "$defs": {
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "SpanKind": {
+      "description": "What a span represents. Maps to the `krusta.span.kind` attribute.",
+      "oneOf": [
+        {
+          "const": "agent",
+          "description": "A whole agent run (`invoke_agent` in GenAI conventions).",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "One call to a model (`chat` / `generate_content`).",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "One tool execution (`execute_tool`).",
+          "type": "string"
+        },
+        {
+          "const": "workflow",
+          "description": "A whole workflow run.",
+          "type": "string"
+        },
+        {
+          "const": "step",
+          "description": "One workflow step.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Anything else the application records, and kinds added by newer versions.",
+          "type": "string"
+        }
+      ]
+    },
+    "SpanRecord": {
+      "description": "A finished span.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": true,
+          "description": "Attributes. Keys follow OpenTelemetry conventions; see [`attr`].",
+          "type": "object"
+        },
+        "end_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "End, nanoseconds since the Unix epoch."
+        },
+        "kind": {
+          "$ref": "#/$defs/SpanKind",
+          "description": "What the span represents."
+        },
+        "name": {
+          "description": "Span name, for example `chat claude-sonnet-5-5`.",
+          "type": "string"
+        },
+        "parent_span_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpanId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Parent span, absent for the root."
+        },
+        "span_id": {
+          "$ref": "#/$defs/SpanId",
+          "description": "The span's own id."
+        },
+        "start_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "Start, nanoseconds since the Unix epoch."
+        },
+        "status": {
+          "$ref": "#/$defs/SpanStatus",
+          "description": "Outcome."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "Trace the span belongs to."
+        }
+      },
+      "required": [
+        "trace_id",
+        "span_id",
+        "name",
+        "kind",
+        "start_time_unix_nano",
+        "end_time_unix_nano",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SpanStart": {
+      "description": "The part of a span known when it starts.\n\nBuilt with [`SpanStart::new`] and the `with_*` setters; `#[non_exhaustive]` so fields\nknown at the start that RFC 0014 adds to [`SpanRecord`] can be added here too.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": true,
+          "description": "Attributes known at the start. Keys follow OpenTelemetry conventions.",
+          "type": "object"
+        },
+        "kind": {
+          "$ref": "#/$defs/SpanKind",
+          "description": "What the span represents."
+        },
+        "name": {
+          "description": "Span name, for example `chat my-model`.",
+          "type": "string"
+        },
+        "parent_span_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpanId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Parent span, absent for the root."
+        },
+        "span_id": {
+          "$ref": "#/$defs/SpanId",
+          "description": "The span's own id."
+        },
+        "start_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "Start, nanoseconds since the Unix epoch."
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId",
+          "description": "Tenant of the span (RFC 0011). The final [`SpanRecord`] carries it in its\n`krusta.tenant.id` attribute."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "Trace the span belongs to."
+        }
+      },
+      "required": [
+        "tenant_id",
+        "trace_id",
+        "span_id",
+        "name",
+        "kind",
+        "start_time_unix_nano"
+      ],
+      "type": "object"
+    },
+    "SpanStatus": {
+      "description": "Outcome of a span.",
+      "oneOf": [
+        {
+          "description": "Not set (the default in OpenTelemetry).",
+          "properties": {
+            "type": {
+              "const": "unset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Succeeded.",
+          "properties": {
+            "type": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Failed.",
+          "properties": {
+            "message": {
+              "description": "Error description.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SpanUpdate": {
+      "description": "Attributes added to a span that has not ended. Later values replace earlier ones with\nthe same key; the final [`SpanRecord`] holds the merged set.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": true,
+          "description": "The attributes to add or replace.",
+          "type": "object"
+        },
+        "span_id": {
+          "$ref": "#/$defs/SpanId",
+          "description": "The span being updated."
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId",
+          "description": "Tenant of the span."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "Trace the span belongs to."
+        }
+      },
+      "required": [
+        "tenant_id",
+        "trace_id",
+        "span_id",
+        "attributes"
+      ],
+      "type": "object"
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "UnixNanos": {
+      "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ObserveEvent.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One observability event. Tagged with `type`.\n\nWithin one span, `span_started` comes before its `span_updated` events and before\n`span_ended`, in the order they were emitted; events of different spans may\ninterleave. A consumer must accept `span_ended` without `span_started` (a span sent\nthrough a [`TraceExporter`](crate::connector::TraceExporter), an ingested span, a\npipeline started late) and `span_updated` for a span whose start it never saw (a\ndropped event).\n\nLog, metric, score and feedback events are added by the pull requests that add their\nrecords (RFC 0015, RFC 0017); an event this version does not know reads as\n[`ObserveEvent::Unknown`].\n\n```\nuse krusta_core::id::TenantId;\nuse krusta_core::observe::{ObserveEvent, SpanStart};\nuse krusta_core::trace::{SpanId, SpanKind, TraceId, UnixNanos};\n\nlet start = SpanStart::new(\n    TenantId::local(),\n    TraceId::from_u128(1),\n    SpanId::from_u64(1),\n    \"invoke_agent support\",\n    SpanKind::Agent,\n    UnixNanos(1_733_000_000_000_000_000),\n);\nlet event = ObserveEvent::SpanStarted(start);\nlet json = serde_json::to_value(&event)?;\nassert_eq!(json[\"type\"], \"span_started\");\nassert_eq!(json[\"tenant_id\"], \"default\");\n\nlet newer = serde_json::json!({ \"type\": \"something_new\", \"value\": 1 });\nassert_eq!(serde_json::from_value::<ObserveEvent>(newer)?, ObserveEvent::Unknown);\n# Ok::<(), serde_json::Error>(())\n```",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/SpanStart",
+      "description": "A span started. Carries what is known at the start.",
+      "properties": {
+        "type": {
+          "const": "span_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/SpanUpdate",
+      "description": "Attributes added to a span that has not ended.",
+      "properties": {
+        "type": {
+          "const": "span_updated",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/SpanRecord",
+      "description": "A span ended: the complete record, as a `TraceExporter` receives it.",
+      "properties": {
+        "type": {
+          "const": "span_ended",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An event added by a newer version. Exporters skip it.",
+      "properties": {
+        "type": {
+          "const": "unknown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ObserveEvent"
+}

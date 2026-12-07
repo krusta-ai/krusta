@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::claim::{
-    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+    ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim, ensure_fence_for,
+    lapse_grace,
 };
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
@@ -28,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0003_queued_runs.sql"),
     include_str!("sql/0004_tenant.sql"),
     include_str!("sql/0005_run_claims.sql"),
+    include_str!("sql/0006_traces.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -175,7 +177,7 @@ impl SqliteStore {
     }
 
     /// Runs `f` with the connection on the blocking thread pool.
-    async fn call<T, F>(&self, f: F) -> Result<T>
+    pub(crate) async fn call<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -194,7 +196,7 @@ impl SqliteStore {
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction, committed when `f` succeeds and rolled
     /// back otherwise. Waiting longer than [`BUSY_TIMEOUT`] for another connection's write
     /// lock fails with [`ErrorCode::Timeout`].
-    async fn write<T, F>(&self, f: F) -> Result<T>
+    pub(crate) async fn write<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
@@ -1034,10 +1036,18 @@ impl RunStore for SqliteStore {
         .await
     }
 
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
         let grace = lapse_grace(grace)?;
         let now = Timestamp::now().as_millis();
         let limit = i64::from(limit);
+        let after_expiry = after.map(|after| after.expires_at.as_millis());
+        let after_tenant = after.map(|after| after.tenant_id.as_str().to_owned());
+        let after_run = after.map(|after| after.run_id.as_str().to_owned());
         let rows = self
             .call(move |conn| {
                 let mut stmt = conn
@@ -1048,6 +1058,8 @@ impl RunStore for SqliteStore {
                          JOIN krusta_runs AS r ON r.tenant_id = c.tenant_id AND r.id = c.run_id \
                          WHERE c.released = 0 AND c.expires_at <= ?1 - ?2 \
                          AND json_extract(r.body, '$.status') NOT IN (?4, ?5, ?6) \
+                         AND (?7 IS NULL OR (c.expires_at >= ?7 AND (c.expires_at > ?7 \
+                              OR (c.tenant_id, c.run_id) > (?8, ?9)))) \
                          ORDER BY c.expires_at, c.tenant_id, c.run_id LIMIT ?3",
                     )
                     .map_err(Error::backend)?;
@@ -1059,7 +1071,10 @@ impl RunStore for SqliteStore {
                             limit,
                             TERMINAL[0].as_str(),
                             TERMINAL[1].as_str(),
-                            TERMINAL[2].as_str()
+                            TERMINAL[2].as_str(),
+                            after_expiry,
+                            after_tenant,
+                            after_run
                         ],
                         |row| {
                             Ok((
@@ -1772,7 +1787,7 @@ mod tests {
         .unwrap();
         let mut conn = conn;
         super::configure(&mut conn).unwrap();
-        assert_eq!(super::user_version(&conn).unwrap(), 5);
+        assert_eq!(super::user_version(&conn).unwrap(), super::latest_version());
         let store = SqliteStore::from_connection(conn);
         let outcome = store
             .claim_run(

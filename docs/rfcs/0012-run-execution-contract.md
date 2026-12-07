@@ -230,10 +230,16 @@ The engine side, in `krusta-agent` and the workflow crate:
 - **Recovery.** At boot (`restart_all_active_runs`) and every 60 s, one worker lists the
   runs whose claim lapsed at least a grace period ago (default 30 s) while the run was
   active, with `list_lapsed_claims`, and restarts each with `claim_run`; a workflow opts
-  out with `auto_restart_active_runs: false`. A restart that takes a lapsed claim
-  (`takeovers > 0`) renews it with the TTL doubled per takeover, at most 8 times the
-  base, and logs a warning: a run that keeps losing its workers gets more time instead
-  of looping.
+  out with `auto_restart_active_runs: false`, and a server with
+  `RecoveryConfig::disabled()`. `krusta-server` restarts runs started from a queue
+  (`start_stored`), from their queued-run record. Until the journal lands, a restarted
+  run starts over from its request, so its effects can run again. A restart that takes a
+  lapsed claim (`takeovers > 0`) takes it with the TTL doubled per takeover, at most 8
+  times the base, and logs a warning: a run that keeps losing its workers gets more time
+  instead of looping. A round pages through the lapsed claims with a `LapsedCursor`, so
+  runs this worker cannot restart never hide the ones it can. A leader that lacks the
+  agent of a lapsed run, or is at capacity, gives the lease up after its round, so another
+  server can lead the next one.
 - **Leader.** Workers that share a store elect the recovery worker with a `NamedLease`
   (`run_recovery`), taken and kept with `hold_lease` every tick; only the holder lists
   runs. Two workers that both believe they lead for a moment are harmless, since each
@@ -246,12 +252,18 @@ pub struct LeaseName(String);
 #[non_exhaustive]
 pub struct NamedLease { pub name: LeaseName, pub owner: WorkerId, pub expires_at: Timestamp }
 
+/// Where a page of lapsed claims resumes: just after the claim it was made from.
+#[non_exhaustive]
+pub struct LapsedCursor { pub expires_at: Timestamp, pub tenant_id: TenantId, pub run_id: RunId }
+
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /* ... */
     /// Claims of any tenant, not released, that expired at least `grace` ago while their
-    /// run was active; oldest first.
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>>;
+    /// run was active; oldest first (expiry, then tenant and run in the store's order of
+    /// ids), starting just after `after` when given.
+    async fn list_lapsed_claims(&self, grace: Duration, after: Option<&LapsedCursor>,
+        limit: u32) -> Result<Vec<RunClaim>>;
     /// Takes the lease when free or already held by `owner`; `None` while another holds it.
     async fn hold_lease(&self, name: &LeaseName, owner: &WorkerId, ttl: ClaimTtl)
         -> Result<Option<NamedLease>>;

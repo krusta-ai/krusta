@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::claim::{
-    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+    ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim, ensure_fence_for,
+    lapse_grace,
 };
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
@@ -736,17 +737,33 @@ impl RunStore for RedisStore {
         transitioned(replaced, id)
     }
 
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
         let grace = lapse_grace(grace)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let (after_score, after_member) = after.map_or_else(
+            || (String::new(), String::new()),
+            |after| {
+                (
+                    after.expires_at.as_millis().to_string(),
+                    lapsed_member(&after.tenant_id, &after.run_id),
+                )
+            },
+        );
         let mut conn = self.conn.clone();
         let rows: Vec<Vec<String>> = LIST_LAPSED_CLAIMS
             .key(self.lapsed_index_key())
             .arg(grace)
             .arg(limit)
             .arg(&self.prefix)
+            .arg(after_score)
+            .arg(after_member)
             .arg(&terminal()[..])
             .invoke_async(&mut conn)
             .await

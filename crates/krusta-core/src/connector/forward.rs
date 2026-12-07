@@ -12,20 +12,22 @@ use futures_core::stream::BoxStream;
 
 use super::{
     AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel,
-    ExecOutput, ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest,
-    ModelResponse, NewJob, Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider,
-    SandboxSpec, Thread, ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord,
-    VectorStore,
+    EventExporter, ExecOutput, ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider,
+    ModelRequest, ModelResponse, NewJob, ObserveSink, Queue, QueuedRun, Resource, RunStore,
+    Sandbox, SandboxProvider, SandboxSpec, Signal, Thread, ThreadStore, TraceExporter, TraceStore,
+    VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
+use crate::api::{TraceDetail, TraceSummary};
 use crate::audit::AuditEvent;
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
 use crate::error::Result;
 use crate::id::{JobId, LeaseName, ResourceId, RunId, SandboxId, TenantId, ThreadId, WorkerId};
 use crate::message::{BlobKey, Message};
+use crate::observe::{AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, TraceFilter};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
-use crate::trace::SpanRecord;
+use crate::trace::{SpanRecord, TraceId, UnixNanos};
 
 macro_rules! forward {
     ($($wrapper:ident),*) => {$(
@@ -156,8 +158,13 @@ macro_rules! forward {
             ) -> Result<bool> {
                 (**self).transition_fenced_run(tenant, id, from, to, fence).await
             }
-            async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
-                (**self).list_lapsed_claims(grace, limit).await
+            async fn list_lapsed_claims(
+                &self,
+                grace: Duration,
+                after: Option<&LapsedCursor>,
+                limit: u32,
+            ) -> Result<Vec<RunClaim>> {
+                (**self).list_lapsed_claims(grace, after, limit).await
             }
             async fn hold_lease(
                 &self,
@@ -322,6 +329,80 @@ macro_rules! forward {
             }
             async fn shutdown(&self) -> Result<()> {
                 (**self).shutdown().await
+            }
+        }
+
+        #[async_trait]
+        impl<T: EventExporter + ?Sized> EventExporter for $wrapper<T> {
+            fn accepts(&self, signal: Signal) -> bool {
+                (**self).accepts(signal)
+            }
+            async fn export(&self, events: &[ObserveEvent]) -> Result<()> {
+                (**self).export(events).await
+            }
+            async fn flush(&self) -> Result<()> {
+                (**self).flush().await
+            }
+            async fn shutdown(&self) -> Result<()> {
+                (**self).shutdown().await
+            }
+        }
+
+        #[async_trait]
+        impl<T: ObserveSink + ?Sized> ObserveSink for $wrapper<T> {
+            fn emit(&self, event: ObserveEvent) {
+                (**self).emit(event);
+            }
+            async fn flush(&self, timeout: Duration) -> Result<()> {
+                (**self).flush(timeout).await
+            }
+            async fn flush_trace(
+                &self,
+                tenant: &TenantId,
+                trace_id: &TraceId,
+                timeout: Duration,
+            ) -> Result<()> {
+                (**self).flush_trace(tenant, trace_id, timeout).await
+            }
+        }
+
+        #[async_trait]
+        impl<T: TraceStore + ?Sized> TraceStore for $wrapper<T> {
+            async fn write_spans(&self, tenant: &TenantId, spans: &[SpanRecord]) -> Result<()> {
+                (**self).write_spans(tenant, spans).await
+            }
+            async fn get_trace(
+                &self,
+                tenant: &TenantId,
+                trace_id: &TraceId,
+            ) -> Result<Option<TraceDetail>> {
+                (**self).get_trace(tenant, trace_id).await
+            }
+            async fn query_traces(
+                &self,
+                tenant: &TenantId,
+                filter: &TraceFilter,
+                page: &PageRequest,
+            ) -> Result<Page<TraceSummary>> {
+                (**self).query_traces(tenant, filter, page).await
+            }
+            async fn query_spans(
+                &self,
+                tenant: &TenantId,
+                filter: &SpanFilter,
+                page: &PageRequest,
+            ) -> Result<Page<SpanRecord>> {
+                (**self).query_spans(tenant, filter, page).await
+            }
+            async fn aggregate(
+                &self,
+                tenant: &TenantId,
+                query: &AggregateQuery,
+            ) -> Result<AggregateResult> {
+                (**self).aggregate(tenant, query).await
+            }
+            async fn prune(&self, before: UnixNanos, limit: u32) -> Result<u64> {
+                (**self).prune(before, limit).await
             }
         }
 

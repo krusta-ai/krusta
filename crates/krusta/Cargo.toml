@@ -46,6 +46,8 @@ mcp = ["dep:krusta-mcp"]
 otlp = ["dep:krusta-otlp"]
 # Code execution and workspace file tools for agents, on any SandboxProvider.
 sandbox = ["dep:krusta-sandbox"]
+# Scorers, LLM judges and evals that run under `cargo test` (RFC 0016).
+evals = ["dep:krusta-evals"]
 # Built-in tools: `http_fetch` (GET a public URL, with SSRF protection) and `ask_user`.
 tools = ["dep:krusta-tools"]
 
@@ -75,6 +77,7 @@ krusta-sqlite = { workspace = true, optional = true }
 krusta-server = { workspace = true, optional = true }
 krusta-client = { workspace = true, optional = true }
 krusta-studio = { workspace = true, optional = true }
+krusta-evals = { workspace = true, optional = true }
 krusta-tools = { workspace = true, optional = true }
 # Re-exported, so that typed tools need no direct dependency (already in the graph
 # through krusta-core).

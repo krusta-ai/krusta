@@ -1,0 +1,15 @@
+//! Scorers and evals for [Krusta](https://krusta.ai) agents (RFC 0016).
+//!
+//! A scorer grades one agent run and returns a score from 0 to 1 with a reason. The
+//! [`Scorer`](krusta_core::score::Scorer) trait and the score types live in
+//! `krusta_core::score`; this crate builds scorers on top of them:
+//!
+//! - [`judge`]: how a scorer asks a language model for a verdict, with typed and checked
+//!   answers, retries and timeouts.
+//! - [`pipeline`]: scorers made of steps (`preprocess`, `analyze`, `generate_score`,
+//!   `generate_reason`), each a Rust function or a judge prompt.
+//! - [`prepare`]: narrowing a run before a scorer sees it.
+
+pub mod judge;
+pub mod pipeline;
+pub mod prepare;

@@ -1,0 +1,94 @@
+name: Docker image
+
+# Builds the `krusta` image (Dockerfile) for linux/amd64 and linux/arm64 and smoke-tests
+# it. A `vX.Y.Z` tag also pushes it to ghcr.io/krusta-ai/krusta, from a separate job that
+# is the only one with `packages: write`.
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - crates/**
+      - ui/**
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - .github/workflows/docker.yml
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - crates/**
+      - ui/**
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - .github/workflows/docker.yml
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions: {}
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Docker image (amd64, arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Builder
+        run: docker buildx create --use --name krusta
+      - name: Build for amd64 and smoke-test
+        run: |
+          docker buildx build --platform linux/amd64 --load -t krusta:ci .
+          docker run -d --name studio -p 4200:4200 krusta:ci --server https://agents.example.com
+          trap 'docker logs studio' EXIT
+          for _ in $(seq 1 30); do curl -fs http://127.0.0.1:4200/ -o index.html && break; sleep 1; done
+          grep -q '<meta name="krusta-studio-api-urls" content="https://agents.example.com/v1">' index.html
+          curl -fsI http://127.0.0.1:4200/ | grep -qi "connect-src 'self' https://agents.example.com;"
+          docker stop --timeout 5 studio
+          test "$(docker inspect studio --format '{{.State.ExitCode}}')" = 0
+      - name: Build for arm64 (cross-compiled)
+        run: docker buildx build --platform linux/arm64 -t krusta:ci-arm64 .
+
+  publish:
+    name: Push the release image
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Builder
+        run: docker buildx create --use --name krusta
+      - name: Push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            -t "ghcr.io/krusta-ai/krusta:${VERSION#v}" .

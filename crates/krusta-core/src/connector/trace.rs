@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::api::{TraceDetail, TraceSummary};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::id::TenantId;
 use crate::observe::{AggregateQuery, AggregateResult, SpanFilter, TraceFilter};
 use crate::page::{Page, PageRequest};
-use crate::trace::{Sampler, SamplingContext, SpanRecord, TraceId, UnixNanos};
+use crate::trace::{Sampler, SamplingContext, SpanRecord, TraceId, UnixNanos, attr};
 
 /// Sends finished spans somewhere (Krusta Observe, any OTLP endpoint, Langfuse, ...).
 ///
@@ -102,6 +104,88 @@ pub trait TraceStore: Send + Sync {
 
     /// Deletes up to `limit` traces, of any tenant, whose root started before `before`.
     async fn prune(&self, before: UnixNanos, limit: u32) -> Result<u64>;
+}
+
+/// A [`TraceExporter`] that writes to a [`TraceStore`] (RFC 0013): groups each batch by
+/// the `krusta.tenant.id` attribute of its spans (`default` when absent) and writes each
+/// group under its tenant, in chunks of at most [`MAX_WRITE_SPANS`].
+///
+/// A span whose tenant attribute is not a string or not a valid tenant id fails the
+/// export with `backend` (the agent recorded bad data; it is not the caller's input) and
+/// nothing of the batch is written. Once the batch is checked, groups are written one
+/// after another: a store error on a later group leaves the earlier groups written.
+///
+/// ```
+/// use std::sync::Arc;
+/// use krusta_core::connector::{StoreExporter, TraceExporter, TraceStore};
+/// use krusta_core::memory::MemoryTraceStore;
+///
+/// let store = Arc::new(MemoryTraceStore::default());
+/// let exporter: Arc<dyn TraceExporter> = Arc::new(StoreExporter::new(store.clone()));
+/// ```
+pub struct StoreExporter<S: ?Sized> {
+    store: Arc<S>,
+}
+
+impl<S: ?Sized> fmt::Debug for StoreExporter<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreExporter").finish_non_exhaustive()
+    }
+}
+
+impl<S: TraceStore + ?Sized> StoreExporter<S> {
+    /// Exports to `store`.
+    pub fn new(store: Arc<S>) -> Self {
+        Self { store }
+    }
+
+    /// The store.
+    #[must_use]
+    pub fn store(&self) -> &Arc<S> {
+        &self.store
+    }
+}
+
+/// The tenant a span was recorded under: its `krusta.tenant.id`, or `default`.
+fn span_tenant(span: &SpanRecord) -> Result<TenantId> {
+    match span.attributes.get(attr::KRUSTA_TENANT_ID) {
+        None => Ok(TenantId::local()),
+        Some(serde_json::Value::String(t)) => TenantId::try_from(t.as_str()).map_err(|err| {
+            Error::new(
+                ErrorCode::Backend,
+                format!("span {} carries an invalid tenant id", span.span_id),
+            )
+            .with_source(err)
+        }),
+        Some(_) => Err(Error::new(
+            ErrorCode::Backend,
+            format!(
+                "span {} carries a tenant id that is not a string",
+                span.span_id
+            ),
+        )),
+    }
+}
+
+#[async_trait]
+impl<S: TraceStore + ?Sized> TraceExporter for StoreExporter<S> {
+    async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
+        // Check every span before writing any, so a bad span writes nothing.
+        let mut groups: Vec<(TenantId, Vec<SpanRecord>)> = Vec::new();
+        for span in spans {
+            let tenant = span_tenant(span)?;
+            match groups.iter_mut().find(|(t, _)| *t == tenant) {
+                Some((_, group)) => group.push(span.clone()),
+                None => groups.push((tenant, vec![span.clone()])),
+            }
+        }
+        for (tenant, group) in &groups {
+            for chunk in group.chunks(MAX_WRITE_SPANS) {
+                self.store.write_spans(tenant, chunk).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Wraps a [`TraceExporter`] and forwards only the spans of the traces its
@@ -214,6 +298,72 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SampledExporter<std::sync::Arc<dyn TraceExporter>>>();
 };
+
+#[cfg(test)]
+#[cfg(feature = "memory")]
+mod store_exporter_tests {
+    use super::*;
+    use crate::memory::MemoryTraceStore;
+    use crate::trace::{SpanId, SpanKind, SpanStatus};
+    use serde_json::json;
+
+    fn span(trace: u128, tenant: Option<serde_json::Value>) -> SpanRecord {
+        let mut attributes = serde_json::Map::new();
+        if let Some(t) = tenant {
+            attributes.insert(attr::KRUSTA_TENANT_ID.into(), t);
+        }
+        SpanRecord {
+            trace_id: TraceId::from_u128(trace),
+            span_id: SpanId::from_u64(1),
+            parent_span_id: None,
+            name: "root".into(),
+            kind: SpanKind::Agent,
+            start_time_unix_nano: UnixNanos(1),
+            end_time_unix_nano: UnixNanos(2),
+            status: SpanStatus::Ok,
+            attributes,
+        }
+    }
+
+    async fn has(store: &MemoryTraceStore, tenant: &str, trace: u128) -> bool {
+        let tenant = TenantId::try_from(tenant).unwrap();
+        store
+            .get_trace(&tenant, &TraceId::from_u128(trace))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn writes_each_span_under_its_tenant() {
+        let store = Arc::new(MemoryTraceStore::default());
+        let exporter = StoreExporter::new(store.clone());
+        exporter
+            .export(&[span(1, Some(json!("acme"))), span(2, None)])
+            .await
+            .unwrap();
+        assert!(has(&store, "acme", 1).await);
+        assert!(!has(&store, "default", 1).await);
+        assert!(has(&store, "default", 2).await);
+    }
+
+    #[tokio::test]
+    async fn a_bad_tenant_writes_nothing() {
+        let store = Arc::new(MemoryTraceStore::default());
+        let exporter = StoreExporter::new(store.clone());
+        for bad in [json!(7), json!("")] {
+            let err = exporter
+                .export(&[span(1, None), span(2, Some(bad))])
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Backend);
+            assert!(
+                !has(&store, "default", 1).await,
+                "nothing of the batch is written"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

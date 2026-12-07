@@ -34,6 +34,11 @@ enum Script {
     Channel(Mutex<Option<mpsc::UnboundedReceiver<RunEvent>>>),
     /// Fails to start.
     Fails,
+    /// Waits for the gate to open, then streams these events.
+    Gated(
+        Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        Vec<RunEvent>,
+    ),
 }
 
 struct FakeAgent {
@@ -92,6 +97,11 @@ impl AgentRunner for FakeAgent {
                 .boxed())
             }
             Script::Fails => Err(Error::new(ErrorCode::Model, "the model is down")),
+            Script::Gated(gate, events) => {
+                let gate = gate.lock().unwrap().take().expect("gated agent runs once");
+                drop(gate.await);
+                Ok(futures_util::stream::iter(events.clone()).boxed())
+            }
         }
     }
 
@@ -1569,7 +1579,7 @@ async fn two_servers_on_one_store_start_a_run_once_and_keep_its_claim() {
     // The finished run's claim was released: no lapsed claim is left for recovery.
     assert!(
         store
-            .list_lapsed_claims(Duration::ZERO, 100)
+            .list_lapsed_claims(Duration::ZERO, None, 100)
             .await
             .unwrap()
             .iter()
@@ -1638,6 +1648,13 @@ struct FaultyClaims {
     renewals: Mutex<Renewals>,
     /// `transition_fenced_run` to this status fails with `backend`.
     failing_writes: Mutex<Option<RunStatus>>,
+    /// `list_lapsed_claims` releases the claims it lists, as their workers would have
+    /// just after the listing.
+    release_listed: Mutex<bool>,
+    /// `get_queued_run` fails with `backend`.
+    failing_queued_reads: Mutex<bool>,
+    /// `release_lease` never answers.
+    stalled_lease_releases: Mutex<bool>,
 }
 
 impl FaultyClaims {
@@ -1646,6 +1663,9 @@ impl FaultyClaims {
             inner: MemoryStore::new(),
             renewals: Mutex::new(Renewals::Work),
             failing_writes: Mutex::new(None),
+            release_listed: Mutex::new(false),
+            failing_queued_reads: Mutex::new(false),
+            stalled_lease_releases: Mutex::new(false),
         })
     }
 
@@ -1661,7 +1681,7 @@ impl FaultyClaims {
     /// Whether `run`'s claim is among the lapsed ones.
     async fn lapsed(&self, run: &RunId) -> bool {
         self.inner
-            .list_lapsed_claims(Duration::ZERO, 100)
+            .list_lapsed_claims(Duration::ZERO, None, 100)
             .await
             .unwrap()
             .iter()
@@ -1742,6 +1762,9 @@ impl RunStore for FaultyClaims {
         self.inner.put_queued_run(tenant, id, queued).await
     }
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        if *self.failing_queued_reads.lock().unwrap() {
+            return Err(Error::backend(std::io::Error::other("the store is down")));
+        }
         self.inner.get_queued_run(tenant, id).await
     }
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
@@ -1805,9 +1828,36 @@ impl RunStore for FaultyClaims {
     async fn list_lapsed_claims(
         &self,
         grace: Duration,
+        after: Option<&krusta_core::claim::LapsedCursor>,
         limit: u32,
     ) -> Result<Vec<krusta_core::claim::RunClaim>> {
-        self.inner.list_lapsed_claims(grace, limit).await
+        let listed = self.inner.list_lapsed_claims(grace, after, limit).await?;
+        if *self.release_listed.lock().unwrap() {
+            for claim in &listed {
+                self.inner
+                    .release_claim(&claim.tenant_id, &claim.fence())
+                    .await?;
+            }
+        }
+        Ok(listed)
+    }
+    async fn hold_lease(
+        &self,
+        name: &krusta_core::id::LeaseName,
+        owner: &krusta_core::id::WorkerId,
+        ttl: krusta_core::claim::ClaimTtl,
+    ) -> Result<Option<krusta_core::claim::NamedLease>> {
+        self.inner.hold_lease(name, owner, ttl).await
+    }
+    async fn release_lease(
+        &self,
+        name: &krusta_core::id::LeaseName,
+        owner: &krusta_core::id::WorkerId,
+    ) -> Result<()> {
+        if *self.stalled_lease_releases.lock().unwrap() {
+            return std::future::pending().await;
+        }
+        self.inner.release_lease(name, owner).await
     }
 }
 
@@ -1896,7 +1946,10 @@ async fn a_run_whose_final_write_fails_keeps_its_claim_for_recovery() {
         RunStatus::Running
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let lapsed = store.list_lapsed_claims(Duration::ZERO, 100).await.unwrap();
+    let lapsed = store
+        .list_lapsed_claims(Duration::ZERO, None, 100)
+        .await
+        .unwrap();
     assert!(
         lapsed.iter().any(|claim| claim.run_id == id),
         "the claim of a run left running was released: {lapsed:?}"
@@ -1981,4 +2034,479 @@ async fn a_failed_start_that_cannot_be_stored_keeps_its_claim_for_recovery() {
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(store.lapsed(&id).await, "the claim was released");
+}
+
+/// A server on `store` with `agent`, claims of `ttl` and recovery with no grace.
+fn recovering_server(
+    store: Arc<dyn krusta_core::connector::Store>,
+    agent: &Arc<FakeAgent>,
+    ttl: Duration,
+) -> Server {
+    Server::builder()
+        .store(store)
+        .agent(as_runner(agent))
+        .streams(
+            StreamConfig::default().claim_ttl(krusta_core::claim::ClaimTtl::try_from(ttl).unwrap()),
+        )
+        .recovery(krusta_server::RecoveryConfig::default().grace(Duration::ZERO))
+        .build()
+        .unwrap()
+}
+
+/// A stored run that a worker started and then died with: `running`, with a claim of
+/// `ttl` held by a worker that will never renew it.
+async fn orphaned_run(
+    store: &impl RunStore,
+    runs: &RunManager,
+    agent: &Arc<FakeAgent>,
+    ttl: Duration,
+) -> RunId {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::id::WorkerId;
+    let id = runs
+        .store_pending(&as_runner(agent), request(), caller())
+        .await
+        .unwrap();
+    let local = TenantId::local();
+    let outcome = store
+        .claim_run(
+            &local,
+            &id,
+            &WorkerId::generate(),
+            ClaimTtl::try_from(ttl).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ClaimOutcome::Claimed(_)));
+    let mut run = store.get_run(&local, &id).await.unwrap().unwrap();
+    run.transition(RunStatus::Running).unwrap();
+    store.put_run(&run).await.unwrap();
+    id
+}
+
+/// A run whose worker died is restarted once its claim lapses: from its queued-run
+/// record, with the claim's TTL doubled for the takeover, and it then finishes normally.
+#[tokio::test]
+async fn a_run_whose_worker_died_is_restarted_with_a_longer_claim() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(500);
+    let (agent, events) = FakeAgent::channel();
+    let server = recovering_server(store.clone(), &agent, ttl);
+    let id = orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+
+    assert_eq!(
+        server.recover_lapsed_runs().await.unwrap(),
+        0,
+        "a live claim was restarted"
+    );
+    tokio::time::sleep(ttl * 2).await;
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.starts(), 1);
+    assert_eq!(agent.seen.lock().unwrap()[0].run_id, id);
+
+    let claim = held_claim(&store, &id).await;
+    assert_eq!((claim.generation, claim.takeovers), (2, 1));
+    let left = claim.expires_at.as_millis() - krusta_core::time::Timestamp::now().as_millis();
+    assert!(left > 500, "the claim was not doubled: {left} ms left");
+    assert_eq!(
+        server.recover_lapsed_runs().await.unwrap(),
+        0,
+        "a restarted run was restarted again"
+    );
+
+    events.send(finished()).unwrap();
+    let done = eventually(&server, &id, |run| run.status() == RunStatus::Completed).await;
+    assert_eq!(done.status(), RunStatus::Completed);
+}
+
+/// Of two servers on one store, only the one that holds the `run_recovery` lease restarts
+/// lapsed runs.
+#[tokio::test]
+async fn only_the_recovery_leader_restarts_runs() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let leader = recovering_server(store.clone(), &agent, ttl);
+    let other = recovering_server(store.clone(), &agent, ttl);
+    assert_eq!(leader.recover_lapsed_runs().await.unwrap(), 0);
+
+    orphaned_run(&store, leader.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+    assert_eq!(other.recover_lapsed_runs().await.unwrap(), 0);
+    assert_eq!(
+        agent.starts(),
+        0,
+        "a server without the lease restarted a run"
+    );
+    assert_eq!(leader.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.starts(), 1);
+}
+
+/// A store without run claims cannot recover runs.
+#[tokio::test]
+async fn recovery_needs_a_store_with_claims() {
+    let (agent, _events) = FakeAgent::channel();
+    let server = Server::builder()
+        .store(Arc::new(PlainStore(MemoryStore::new())))
+        .agent(as_runner(&agent))
+        .build()
+        .unwrap();
+    let err = server.recover_lapsed_runs().await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+}
+
+/// The run claim of `id` as the store lists it once lapsed, if it is.
+async fn listed_lapsed(store: &MemoryStore, id: &RunId) -> Option<krusta_core::claim::RunClaim> {
+    store
+        .list_lapsed_claims(Duration::ZERO, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|claim| &claim.run_id == id)
+}
+
+/// A leader at capacity leaves a lapsed run alone, listed for a later round, rather than
+/// taking its claim and giving it up.
+#[tokio::test]
+async fn a_leader_at_capacity_leaves_lapsed_runs_for_a_later_round() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let server = Server::builder()
+        .store(store.clone())
+        .agent(as_runner(&agent))
+        .streams(
+            StreamConfig::default()
+                .max_live_runs(1)
+                .claim_ttl(krusta_core::claim::ClaimTtl::try_from(ttl).unwrap()),
+        )
+        .recovery(krusta_server::RecoveryConfig::default().grace(Duration::ZERO))
+        .build()
+        .unwrap();
+    let runs = Arc::clone(server.state().runs());
+    let (busy, _busy_events) = FakeAgent::channel();
+    let first = runs
+        .store_pending(&as_runner(&busy), request(), caller())
+        .await
+        .unwrap();
+    let _guard = runs
+        .start_stored(as_runner(&busy), &TenantId::local(), &first)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = orphaned_run(&store, &runs, &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 0);
+    assert_eq!(agent.starts(), 0);
+    let claim = listed_lapsed(&store, &id)
+        .await
+        .expect("the run left the list");
+    assert_eq!(claim.generation, 1, "the claim was taken");
+
+    // The full leader gave the lease up: a server with room leads and restarts the run.
+    let (spare, _spare_events) = FakeAgent::channel();
+    let other = recovering_server(store.clone(), &spare, ttl);
+    assert_eq!(other.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(spare.starts(), 1);
+}
+
+/// A run whose queued-run record is gone can never restart: recovery stores it as failed
+/// and gives up its claim, so it leaves the list.
+#[tokio::test]
+async fn a_lapsed_run_without_its_record_is_failed() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let server = recovering_server(store.clone(), &agent, ttl);
+    let id = orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+    store
+        .delete_queued_run(&TenantId::local(), &id)
+        .await
+        .unwrap();
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 0);
+    let run = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert_eq!(run.error().unwrap().code, ErrorCode::Backend);
+    assert!(listed_lapsed(&store, &id).await.is_none());
+    assert_eq!(agent.starts(), 0);
+}
+
+/// A leader without the agent of a lapsed run gives the lease up, so a server that has the
+/// agent leads the next round and restarts it.
+#[tokio::test]
+async fn a_leader_without_the_agent_hands_the_lease_on() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let other_agent = FakeAgent::new("other", Script::Events(hello_script()));
+    let without = recovering_server(store.clone(), &other_agent, ttl);
+    let with = recovering_server(store.clone(), &agent, ttl);
+    orphaned_run(&store, with.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(without.recover_lapsed_runs().await.unwrap(), 0);
+    assert_eq!(with.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.starts(), 1);
+}
+
+/// A round dropped while it restarts a run (a caller's timeout, a server stopping) never
+/// cuts the restart short: the run still starts and completes.
+#[tokio::test]
+async fn a_dropped_round_still_restarts_the_run() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (open, gate) = tokio::sync::oneshot::channel();
+    let agent = FakeAgent::new(
+        "hello",
+        Script::Gated(Mutex::new(Some(gate)), hello_script()),
+    );
+    let server = recovering_server(store.clone(), &agent, ttl);
+    let id = orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    let round = tokio::time::timeout(Duration::from_millis(100), server.recover_lapsed_runs());
+    assert!(
+        round.await.is_err(),
+        "the round ended before the gate opened"
+    );
+    for _ in 0..100 {
+        if agent.starts() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(agent.starts(), 1);
+    open.send(()).unwrap();
+    let done = eventually(&server, &id, |run| run.status().is_terminal()).await;
+    assert_eq!(done.status(), RunStatus::Completed);
+}
+
+/// The lease a test server holds, as another worker sees it: `true` when it cannot take it.
+async fn lease_is_held(store: &MemoryStore) -> bool {
+    use krusta_core::claim::ClaimTtl;
+    use krusta_core::id::{LeaseName, WorkerId};
+    let name = LeaseName::try_from("run_recovery").unwrap();
+    let worker = WorkerId::generate();
+    let held = store
+        .hold_lease(&name, &worker, ClaimTtl::MIN)
+        .await
+        .unwrap()
+        .is_none();
+    if !held {
+        store.release_lease(&name, &worker).await.unwrap();
+    }
+    held
+}
+
+/// `serve` runs a recovery round at boot, and gives the leader lease up when it stops.
+#[tokio::test]
+async fn serving_recovers_at_boot_and_hands_the_lease_on_when_stopping() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let server = recovering_server(store.clone(), &agent, ttl);
+    orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve_with_shutdown("127.0.0.1:0", async move {
+        drop(stopped.await);
+    }));
+    for _ in 0..100 {
+        if agent.starts() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(agent.starts(), 1, "no round ran at boot");
+    assert!(lease_is_held(&store).await);
+
+    stop.send(()).unwrap();
+    for _ in 0..100 {
+        if !lease_is_held(&store).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !lease_is_held(&store).await,
+        "the lease was kept after the stop"
+    );
+    serving.abort();
+}
+
+/// With recovery disabled, `serve` restarts nothing.
+#[tokio::test]
+async fn a_server_with_recovery_disabled_restarts_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let server = Server::builder()
+        .store(store.clone())
+        .agent(as_runner(&agent))
+        .recovery(krusta_server::RecoveryConfig::disabled())
+        .build()
+        .unwrap();
+    orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    let serving = tokio::spawn(server.serve_with_shutdown("127.0.0.1:0", std::future::pending()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(agent.starts(), 0);
+    assert!(!lease_is_held(&store).await);
+    serving.abort();
+}
+
+/// A server on the faulty `store` with a fresh channel agent, claims of `ttl` and
+/// recovery with no grace.
+fn recovering_faulty(store: &Arc<FaultyClaims>, ttl: Duration) -> (Server, Arc<FakeAgent>) {
+    let (agent, _events) = FakeAgent::channel();
+    let server = recovering_server(
+        Arc::clone(store) as Arc<dyn krusta_core::connector::Store>,
+        &agent,
+        ttl,
+    );
+    (server, agent)
+}
+
+/// A claim released between the listing and the restart (its worker stored the run's last
+/// state) is a fresh claim, not a takeover: recovery gives it back and starts nothing.
+#[tokio::test]
+async fn a_claim_released_after_the_listing_is_left_alone() {
+    let store = FaultyClaims::new();
+    let ttl = Duration::from_millis(200);
+    let (server, agent) = recovering_faulty(&store, ttl);
+    let id = orphaned_run(&store.inner, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+    *store.release_listed.lock().unwrap() = true;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 0);
+    assert_eq!(agent.starts(), 0);
+    // Recovery took a fresh claim (generation 2) and gave it back: a third worker gets one
+    // at once, again with no takeover.
+    let outcome = store
+        .inner
+        .claim_run(
+            &TenantId::local(),
+            &id,
+            &krusta_core::id::WorkerId::generate(),
+            krusta_core::claim::ClaimTtl::DEFAULT,
+        )
+        .await
+        .unwrap();
+    let krusta_core::claim::ClaimOutcome::Claimed(claim) = outcome else {
+        panic!("the fresh claim was kept: {outcome:?}");
+    };
+    assert_eq!((claim.generation, claim.takeovers), (3, 0));
+}
+
+/// A read that fails after the claim was taken leaves the claim to lapse again, so a later
+/// round retries the run.
+#[tokio::test]
+async fn a_restart_that_fails_after_the_claim_leaves_it_to_lapse() {
+    let store = FaultyClaims::new();
+    let ttl = Duration::from_millis(200);
+    let (server, agent) = recovering_faulty(&store, ttl);
+    let id = orphaned_run(&store.inner, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+    *store.failing_queued_reads.lock().unwrap() = true;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 0);
+    assert_eq!(agent.starts(), 0);
+    // The claim taken by the restart has twice the TTL; it lapses after that.
+    tokio::time::sleep(ttl * 3).await;
+    assert!(store.lapsed(&id).await, "the claim was released");
+    let run = store
+        .inner
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Running);
+}
+
+/// A run whose queued-run record is corrupt can never restart: recovery stores it as
+/// failed and deletes the record.
+#[tokio::test]
+async fn a_lapsed_run_with_a_corrupt_record_is_failed() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let server = recovering_server(store.clone(), &agent, ttl);
+    let id = orphaned_run(&store, server.state().runs(), &agent, ttl).await;
+    let mut broken = request();
+    broken.messages.clear();
+    store
+        .put_queued_run(&TenantId::local(), &id, &QueuedRun::new(broken, caller()))
+        .await
+        .unwrap();
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 0);
+    let run = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status(), RunStatus::Failed);
+    assert_eq!(run.error().unwrap().code, ErrorCode::Backend);
+    assert!(
+        store
+            .get_queued_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(listed_lapsed(&store, &id).await.is_none());
+    assert_eq!(agent.starts(), 0);
+}
+
+/// A store that never answers a lease release does not hold a stopping server up: the
+/// lease is given up within a bound, and otherwise left to lapse.
+#[tokio::test]
+async fn a_hung_lease_release_does_not_hold_the_shutdown_up() {
+    let store = FaultyClaims::new();
+    *store.stalled_lease_releases.lock().unwrap() = true;
+    let (server, _agent) = recovering_faulty(&store, Duration::from_millis(200));
+    let serving = server.serve_with_shutdown("127.0.0.1:0", std::future::ready(()));
+    let stopped = tokio::time::timeout(Duration::from_secs(6), serving).await;
+    assert!(stopped.is_ok(), "the shutdown waited on the lease release");
+}
+
+/// Lapsed runs this server cannot restart never hide the ones it can: with a batch of one
+/// claim, the older run of an agent it does not have is paged past.
+#[tokio::test]
+async fn runs_nobody_here_can_restart_do_not_block_recovery() {
+    let store = Arc::new(MemoryStore::new());
+    let ttl = Duration::from_millis(200);
+    let (agent, _events) = FakeAgent::channel();
+    let unknown = FakeAgent::new("unknown", Script::Events(hello_script()));
+    let server = Server::builder()
+        .store(store.clone())
+        .agent(as_runner(&agent))
+        .streams(
+            StreamConfig::default().claim_ttl(krusta_core::claim::ClaimTtl::try_from(ttl).unwrap()),
+        )
+        .recovery(
+            krusta_server::RecoveryConfig::default()
+                .grace(Duration::ZERO)
+                .batch(1),
+        )
+        .build()
+        .unwrap();
+    let stuck = orphaned_run(&*store, server.state().runs(), &unknown, ttl).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let id = orphaned_run(&*store, server.state().runs(), &agent, ttl).await;
+    tokio::time::sleep(ttl * 2).await;
+
+    assert_eq!(server.recover_lapsed_runs().await.unwrap(), 1);
+    assert_eq!(agent.seen.lock().unwrap()[0].run_id, id);
+    assert!(listed_lapsed(&store, &stuck).await.is_some());
 }
