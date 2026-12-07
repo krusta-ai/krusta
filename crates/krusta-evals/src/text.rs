@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | [`content_similarity`] | higher | no `expected` text |
 //! | [`textual_difference`] | lower | no `expected` text |
-//! | [`keyword_coverage`] | higher | no keywords (an empty list and no content word in the input) |
+//! | [`keyword_coverage`] | higher | no keywords (an empty list and no content word in the input, or only keywords without letters or digits) |
 //! | [`tone_consistency`] | higher | no sentiment word |
 //!
 //! ```
@@ -162,8 +162,8 @@ const STOP_WORDS: &[&str] = &[
 ///
 /// Keywords are split into words like the answer is (letters and digits), so `node.js`
 /// looks for `node js`. Symbols are dropped: `c++` looks for `c`, and a keyword with no
-/// letter or digit, such as `++`, matches nothing; a list of only such keywords is not
-/// scorable.
+/// letter or digit, such as `++`, is ignored (not counted, not in `missing`); a list of
+/// only such keywords is not scorable.
 ///
 /// With an empty list, the keywords are the content words of the first turn's input
 /// (words of three letters or more that are not common English stop words). Not scorable
@@ -244,7 +244,12 @@ impl Scorer for KeywordCoverage {
     async fn score(&self, input: &ScoreInput) -> Result<ScoreResult> {
         let keywords = self.keywords(input);
         if keywords.is_empty() {
-            return Ok(self.info.not_scorable("no keywords"));
+            let reason = if self.keywords.is_some() {
+                "no keyword has a letter or digit"
+            } else {
+                "no keywords"
+            };
+            return Ok(self.info.not_scorable(reason));
         }
         let answer = format!(
             " {} ",

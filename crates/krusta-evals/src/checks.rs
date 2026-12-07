@@ -544,6 +544,34 @@ mod tests {
         assert_eq!(value(&similarity("Goodbye", half), &run).await, 0.0);
         let exact = similarity("hello   world", ScoreValue::ONE).case_insensitive();
         assert_eq!(value(&exact, &run).await, 1.0);
+        let result = similarity("Goodbye", half).score(&run).await.unwrap();
+        let reason = result.score().unwrap().reason.clone().unwrap();
+        assert!(reason.starts_with("failed: "), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn equals_quotes_at_most_200_characters() {
+        let reason = |answer: String| async move {
+            let run = ScoreInput::builder()
+                .user("q")
+                .assistant(answer)
+                .build()
+                .unwrap();
+            let result = equals("x").score(&run).await.unwrap();
+            result.score().unwrap().reason.clone().unwrap()
+        };
+        let long = reason("é".repeat(300)).await;
+        assert!(
+            long.contains(&format!("\"{}...\"", "é".repeat(200))),
+            "{long}"
+        );
+        assert!(!long.contains(&"é".repeat(201)));
+        let exact = reason("é".repeat(200)).await;
+        assert!(
+            exact.contains(&format!("\"{}\"", "é".repeat(200))),
+            "{exact}"
+        );
+        assert!(!exact.contains("..."));
     }
 
     #[tokio::test]
