@@ -30,6 +30,7 @@
 //! ```
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
 use async_trait::async_trait;
@@ -99,7 +100,8 @@ impl TryFrom<f64> for ScoreValue {
     type Error = Error;
     fn try_from(value: f64) -> Result<Self> {
         if value.is_finite() && (0.0..=1.0).contains(&value) {
-            Ok(Self(value))
+            // `+ 0.0` turns `-0.0` into `0.0`, so a score is stored one way.
+            Ok(Self(value + 0.0))
         } else {
             Err(Error::invalid_input(format!(
                 "a score must be a finite number from 0 to 1, got {value}"
@@ -350,6 +352,7 @@ impl ScoreTurn {
 /// that grade turn by turn read [`turns`](Self::turns).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "RawScoreInput")]
+#[non_exhaustive]
 pub struct ScoreInput {
     /// The conversation, one entry per user turn; never empty.
     turns: Vec<ScoreTurn>,
@@ -507,12 +510,6 @@ impl ScoreInput {
         &self.turns
     }
 
-    /// Mutable access to the turns, for code that narrows a run (it cannot remove them
-    /// all, since a slice cannot shrink).
-    pub fn turns_mut(&mut self) -> &mut [ScoreTurn] {
-        &mut self.turns
-    }
-
     /// The input of the first turn.
     pub fn input(&self) -> &[Message] {
         self.turns.first().map_or(&[], |turn| &turn.input)
@@ -574,7 +571,9 @@ impl ScoreInput {
             .collect()
     }
 
-    /// Every tool call of every turn, matched with its result by call id.
+    /// Every tool call of every turn, matched with its result by call id. Results are read
+    /// from the turns' outputs, where runs put them; a result with an id used twice answers
+    /// the latest unanswered call with that id.
     pub fn tool_calls(&self) -> Vec<ToolCallRecord> {
         let mut calls: Vec<ToolCallRecord> = Vec::new();
         for (index, turn) in self.turns.iter().enumerate() {
@@ -661,7 +660,9 @@ pub struct ScoreInputBuilder {
     system: Option<String>,
     expected: Option<Value>,
     context: Vec<String>,
-    pending_calls: Vec<ToolCallId>,
+    pending_calls: VecDeque<ToolCallId>,
+    /// A result added without a pending call: `build()` reports it.
+    unmatched_result: bool,
 }
 
 impl ScoreInputBuilder {
@@ -669,6 +670,7 @@ impl ScoreInputBuilder {
         if self.turns.is_empty() {
             self.turns.push(ScoreTurn::new(Vec::new(), Vec::new()));
         }
+        // Not empty: a turn was pushed above if there was none.
         let last = self.turns.len() - 1;
         &mut self.turns[last]
     }
@@ -698,7 +700,7 @@ impl ScoreInputBuilder {
     #[must_use]
     pub fn tool_call(mut self, name: ToolName, arguments: Value) -> Self {
         let call_id = ToolCallId::generate();
-        self.pending_calls.push(call_id.clone());
+        self.pending_calls.push_back(call_id.clone());
         let message = Message::new(
             Role::Assistant,
             vec![ContentPart::ToolCall {
@@ -711,8 +713,8 @@ impl ScoreInputBuilder {
         self
     }
 
-    /// Answers the oldest unanswered call of [`tool_call`](Self::tool_call). Does nothing
-    /// when every call was answered.
+    /// Answers the oldest unanswered call of [`tool_call`](Self::tool_call).
+    /// [`build`](Self::build) fails when no call was waiting for it.
     #[must_use]
     pub fn tool_result(self, output: Value) -> Self {
         self.tool_result_with(output, false)
@@ -725,10 +727,10 @@ impl ScoreInputBuilder {
     }
 
     fn tool_result_with(mut self, output: Value, is_error: bool) -> Self {
-        if self.pending_calls.is_empty() {
+        let Some(call_id) = self.pending_calls.pop_front() else {
+            self.unmatched_result = true;
             return self;
-        }
-        let call_id = self.pending_calls.remove(0);
+        };
         let message = Message::new(
             Role::Tool,
             vec![ContentPart::ToolResult {
@@ -769,8 +771,14 @@ impl ScoreInputBuilder {
         self
     }
 
-    /// The input. Fails with `invalid_input` when nothing was added.
+    /// The input. Fails with `invalid_input` when nothing was added, or when a tool result
+    /// had no pending tool call.
     pub fn build(self) -> Result<ScoreInput> {
+        if self.unmatched_result {
+            return Err(Error::invalid_input(
+                "a tool result was added without a pending tool call",
+            ));
+        }
         let mut input = ScoreInput::from_turns(self.turns)?;
         input.system = self.system;
         input.expected = self.expected;
@@ -911,7 +919,6 @@ pub struct ScoreThreshold {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawThreshold {
     #[serde(default)]
     min: Option<ScoreValue>,
@@ -992,7 +999,6 @@ impl JsonSchema for ScoreThreshold {
             "type": "object",
             "description": "Bounds a scorer's average must stay in: at least one of `min` and `max`, with min <= max.",
             "properties": { "min": value, "max": value },
-            "additionalProperties": false,
             "anyOf": [ { "required": ["min"] }, { "required": ["max"] } ]
         })
     }
@@ -1142,6 +1148,56 @@ mod tests {
         assert_eq!(input.input_text(), "q1");
         assert_eq!(input.output_text(), "done");
         assert_eq!(input.user_messages().count(), 2);
+    }
+
+    #[test]
+    fn builder_rejects_a_result_without_a_call() {
+        let built = ScoreInput::builder()
+            .user("q")
+            .tool_result(json!(1))
+            .assistant("a")
+            .build();
+        assert!(built.is_err());
+    }
+
+    #[test]
+    fn a_reused_call_id_answers_the_latest_open_call() {
+        let id = ToolCallId::try_from("c1").unwrap();
+        let call = |n: i32| {
+            Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    call_id: id.clone(),
+                    name: ToolName::from_static("t"),
+                    arguments: json!(n),
+                }],
+            )
+        };
+        let result = Message::new(
+            Role::Tool,
+            vec![ContentPart::ToolResult {
+                call_id: id.clone(),
+                output: json!("r"),
+                is_error: false,
+            }],
+        );
+        let input = ScoreInput::new(vec![Message::user("q")], vec![call(1), call(2), result]);
+        let calls = input.tool_calls();
+        assert_eq!(calls[0].output, None);
+        assert_eq!(calls[1].output, Some(json!("r")));
+    }
+
+    #[test]
+    fn negative_zero_is_stored_as_zero() {
+        let zero = ScoreValue::try_from(-0.0).unwrap();
+        assert_eq!(serde_json::to_string(&zero).unwrap(), "0.0");
+    }
+
+    #[test]
+    fn invalid_scorer_names_are_rejected_on_deserialization() {
+        assert!(serde_json::from_value::<ScorerName>(json!("has space")).is_err());
+        assert!(serde_json::from_value::<ScorerName>(json!("a".repeat(65))).is_err());
+        assert!(serde_json::from_value::<ScorerName>(json!("ok_name-1")).is_ok());
     }
 
     #[test]

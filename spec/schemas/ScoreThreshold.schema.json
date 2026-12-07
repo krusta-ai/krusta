@@ -9,7 +9,6 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/ScoreThreshold.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
   "anyOf": [
     {
       "required": [
