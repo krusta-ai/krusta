@@ -1,7 +1,8 @@
 //! In-process reference backends.
 //!
 //! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`],
-//! [`MemoryQueue`], [`MemoryAuditSink`], [`MemoryTraceStore`] and [`MemoryDatasetStore`] keep everything in the process memory. They are
+//! [`MemoryQueue`], [`MemoryAuditSink`], [`MemoryTraceStore`], [`MemoryDatasetStore`] and
+//! [`MemoryScoreStore`] keep everything in the process memory. They are
 //! the default for `krusta dev` and tests, and the reference the conformance suite is
 //! written against: a new backend should behave exactly like them.
 
@@ -13,9 +14,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 mod dataset;
+mod score;
 mod trace;
 
 pub use dataset::MemoryDatasetStore;
+pub use score::MemoryScoreStore;
 pub use trace::{DEFAULT_MEMORY_TRACES, MemoryTraceStore};
 
 use serde_json::{Map, Value};

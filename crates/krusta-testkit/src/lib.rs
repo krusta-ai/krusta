@@ -36,6 +36,7 @@ pub mod observe;
 pub mod queue;
 pub mod sandbox;
 pub mod sandbox_tools;
+pub mod score_store;
 pub mod scorer;
 pub mod store;
 pub mod trace;

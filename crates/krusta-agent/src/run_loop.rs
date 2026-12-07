@@ -225,6 +225,7 @@ impl RunState {
             .traces
             .as_ref()
             .map(|exporter| Arc::new(RunTracer::start(Arc::clone(exporter), &config.id, &run)));
+        record_trace(&mut run, tracer.as_deref());
         Ok(Self {
             tracer,
             model: options.model.unwrap_or_else(|| Arc::clone(&config.model)),
@@ -255,6 +256,19 @@ impl RunState {
     /// The id of the run's current trace, `None` without tracing.
     fn trace_id(&self) -> Option<TraceId> {
         self.tracer.as_ref().map(|tracer| tracer.trace_id().clone())
+    }
+
+    /// Sends [`RunEvent::TraceStarted`] for the current segment, when it is traced: right
+    /// after `RunStarted`, and by [`resume_steps`](Self::resume_steps) for a resumed
+    /// segment.
+    pub(crate) async fn announce_trace(&self, sink: &Sink) {
+        if let (Some(trace_id), Some(root_span_id)) = (&self.run.trace_id, &self.run.root_span_id) {
+            sink.emit(RunEvent::TraceStarted {
+                trace_id: trace_id.clone(),
+                root_span_id: root_span_id.clone(),
+            })
+            .await;
+        }
     }
 
     /// The run's tracer, to [`end`](RunTracer::end) it once the run's outcome is known
@@ -507,6 +521,8 @@ impl RunState {
                 &self.config.id,
                 &self.run,
             )));
+            record_trace(&mut self.run, self.tracer.as_deref());
+            self.announce_trace(sink).await;
         }
         let decided = pending
             .calls
@@ -789,6 +805,13 @@ pub(crate) async fn stream_model(
     Err(Error::model(
         "the model stream ended without a finish event",
     ))
+}
+
+/// Records the trace of the segment `tracer` opened on `run` (RFC 0017): both ids, or
+/// neither without tracing.
+fn record_trace(run: &mut Run, tracer: Option<&RunTracer>) {
+    run.trace_id = tracer.map(|tracer| tracer.trace_id().clone());
+    run.root_span_id = tracer.map(|tracer| tracer.root_span_id().clone());
 }
 
 /// The decision for a call that needed approval, from a person's `response`.

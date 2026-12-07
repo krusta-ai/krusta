@@ -18,6 +18,10 @@
 //!   a runner emits them, the caller sums them for the run's usage (so a cancelled run keeps
 //!   the usage of finished calls) and the `usage` of `RunFinished` is informational; a
 //!   runner that emits none reports its usage only in `RunFinished`.
+//! - A traced runner emits [`RunEvent::TraceStarted`] right after `RunStarted`, and first in
+//!   a resumed stream, with the trace and root span of that segment (RFC 0017). The caller
+//!   copies both ids to [`Run::trace_id`](crate::run::Run::trace_id) and
+//!   [`Run::root_span_id`](crate::run::Run::root_span_id).
 //! - Dropping the stream cancels the run.
 //! - **The runner persists messages**, not the caller: when `thread_id` is set, the runner
 //!   (through its memory) appends the input messages and every [`RunEvent::Message`] to the

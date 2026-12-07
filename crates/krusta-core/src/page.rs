@@ -11,6 +11,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::connector::Thread;
+use crate::feedback::ScoreRecord;
+use crate::id::ScoreId;
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId, UnixNanos};
 use crate::{Error, Result};
@@ -358,6 +360,76 @@ impl TryFrom<&str> for SpanCursor {
 impl fmt::Display for SpanCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "s:{}:{}:{}", self.start, self.trace_id, self.span_id)
+    }
+}
+
+/// Keyset cursor of [`ScoreStore::list_scores`](crate::connector::ScoreStore::list_scores):
+/// the `created_at` and id of the last record of a page. Records are listed newest first,
+/// then by id. Encoded as `<created_at millis>:<score id>`.
+///
+/// ```
+/// use krusta_core::page::ScoreCursor;
+/// use krusta_core::id::ScoreId;
+/// use krusta_core::time::Timestamp;
+///
+/// let cursor = ScoreCursor { created_at: Timestamp(42), id: ScoreId::try_from("sc_1")? };
+/// assert_eq!(cursor.to_string(), "42:sc_1");
+/// assert_eq!(ScoreCursor::try_from("42:sc_1")?, cursor);
+/// assert!(ScoreCursor::try_from("sc_1").is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreCursor {
+    /// `created_at` of the last record of the previous page.
+    pub created_at: Timestamp,
+    /// Id of the last record of the previous page.
+    pub id: ScoreId,
+}
+
+impl ScoreCursor {
+    /// The cursor that continues after `record`.
+    #[must_use]
+    pub fn after(record: &ScoreRecord) -> Self {
+        Self {
+            created_at: record.created_at,
+            id: record.id.clone(),
+        }
+    }
+
+    /// Whether a record with this `created_at` and id is listed after the cursor (newest
+    /// first, then by id), so on the next page. Named like [`TraceCursor::is_before`]:
+    /// the record sorts before the cursor in time.
+    #[must_use]
+    pub fn is_before(&self, created_at: Timestamp, id: &ScoreId) -> bool {
+        created_at < self.created_at || (created_at == self.created_at && *id > self.id)
+    }
+}
+
+impl TryFrom<&str> for ScoreCursor {
+    type Error = Error;
+
+    /// Parses `<created_at millis>:<score id>`; anything else is `invalid_input`.
+    fn try_from(cursor: &str) -> Result<Self> {
+        let invalid = || Error::invalid_input("invalid score cursor");
+        let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
+        Ok(Self {
+            created_at: Timestamp(millis.parse().map_err(|_| invalid())?),
+            id: ScoreId::try_from(id).map_err(|_| invalid())?,
+        })
+    }
+}
+
+impl FromStr for ScoreCursor {
+    type Err = Error;
+
+    fn from_str(cursor: &str) -> Result<Self> {
+        Self::try_from(cursor)
+    }
+}
+
+impl fmt::Display for ScoreCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.created_at.as_millis(), self.id)
     }
 }
 

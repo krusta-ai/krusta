@@ -32,17 +32,23 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// Runs one `krusta traces` command and prints its answer on stdout.
-pub(crate) fn run(args: &TracesArgs) -> Result<()> {
-    let server = args
-        .server
-        .clone()
+/// A client of `server` (`--server`), else `KRUSTA_URL`, else [`DEFAULT_SERVER`], with
+/// `KRUSTA_API_KEY` as its bearer token when set.
+pub(crate) fn client(server: Option<&str>) -> Result<Client> {
+    let server = server
+        .map(str::to_owned)
         .or_else(|| env(SERVER_VAR))
         .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
-    let mut client = Client::new(&server)?;
-    if let Some(token) = env(TOKEN_VAR) {
-        client = client.with_token(&token)?;
+    let client = Client::new(&server)?;
+    match env(TOKEN_VAR) {
+        Some(token) => client.with_token(&token),
+        None => Ok(client),
     }
+}
+
+/// Runs one `krusta traces` command and prints its answer on stdout.
+pub(crate) fn run(args: &TracesArgs) -> Result<()> {
+    let client = client(args.server.as_deref())?;
     let format = args.format.unwrap_or_else(|| {
         if std::io::stdout().is_terminal() {
             Format::Table

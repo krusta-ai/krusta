@@ -38,6 +38,9 @@ use crate::trace::{SpanId, TraceId};
 pub const MAX_TEXT_CHARS: usize = 4096;
 /// Most feedback entries in one `POST /v1/feedback`.
 pub const MAX_FEEDBACK_BATCH: usize = 100;
+/// Most records in one [`ScoreStore::put_scores`](crate::connector::ScoreStore::put_scores),
+/// experiments in one `delete_item_scores`, and records one `prune_scores` deletes.
+pub const MAX_SCORE_BATCH: usize = 1000;
 
 /// A stored score: one [`Score`] of RFC 0016, what it is about and who gave it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -337,6 +340,53 @@ pub fn score_id(
     }
     let digest = hasher.finalize();
     ScoreId::try_from(format!("sc_{}", crate::journal::hex(&digest[..16])))
+}
+
+/// The checks of [`ScoreStore::put_scores`](crate::connector::ScoreStore::put_scores) that
+/// need no store, so every backend applies the same ones (rule 34): at most
+/// [`MAX_SCORE_BATCH`] records, every record valid ([`ScoreRecord::validate`]) and no id
+/// twice (`invalid_input`), every record of `tenant` (`internal`: a caller's bug).
+pub fn check_score_batch(tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()> {
+    if scores.len() > MAX_SCORE_BATCH {
+        return Err(Error::invalid_input(format!(
+            "at most {MAX_SCORE_BATCH} scores in one write, got {}",
+            scores.len()
+        )));
+    }
+    let mut ids = std::collections::HashSet::with_capacity(scores.len());
+    for score in scores {
+        crate::connector::ensure_same_tenant(tenant, &score.tenant_id)?;
+        score.validate()?;
+        if !ids.insert(&score.id) {
+            return Err(Error::invalid_input(format!(
+                "score `{}` is twice in one write",
+                score.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `invalid_input` unless `limit` is 1 to [`MAX_SCORE_BATCH`], for `prune_scores`.
+pub fn check_prune_limit(limit: u32) -> Result<()> {
+    if !(1..=MAX_SCORE_BATCH).contains(&usize::try_from(limit).unwrap_or(usize::MAX)) {
+        return Err(Error::invalid_input(format!(
+            "a prune deletes 1 to {MAX_SCORE_BATCH} scores, got {limit}"
+        )));
+    }
+    Ok(())
+}
+
+/// `invalid_input` for more than [`MAX_SCORE_BATCH`] experiments, for
+/// `delete_item_scores`.
+pub fn check_experiment_batch(experiments: &[ExperimentId]) -> Result<()> {
+    if experiments.len() > MAX_SCORE_BATCH {
+        return Err(Error::invalid_input(format!(
+            "at most {MAX_SCORE_BATCH} experiments, got {}",
+            experiments.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Which scores to list. Every field set must match.

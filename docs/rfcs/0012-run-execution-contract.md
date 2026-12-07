@@ -284,7 +284,8 @@ pub trait RunStore: Send + Sync {
 ### The journal (`krusta_core::journal`)
 
 ```rust
-/// One effect of a run. Keyed by `(tenant_id, run_id, seq)`.
+/// One effect of a run. Keyed by `(tenant_id, run_id, seq)`. A store-only record, like
+/// the types it holds: not a wire type of the HTTP API.
 #[non_exhaustive]
 pub struct StepRecord {
     pub tenant_id: TenantId,
@@ -744,6 +745,12 @@ pub struct Run {
     pub agent_version: Option<AgentVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_through_seq: Option<u64>,
+    /// The trace and root `invoke_agent` span of the run's latest segment, copied from
+    /// `RunEvent::TraceStarted` (RFC 0017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_span_id: Option<SpanId>,
 }
 
 /// What a worker does with a run started by another agent version. Builder setting, not a

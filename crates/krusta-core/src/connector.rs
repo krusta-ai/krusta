@@ -5,7 +5,8 @@
 //! crates (`krusta-postgres`, `krusta-redis`, `krusta-sqlite`, `krusta-cloudflare`,
 //! `krusta-daytona`, `krusta-otlp`, ...) and must pass the matching conformance suite in
 //! `krusta-testkit`, named after the trait (`krusta_testkit::store`, `cache`, `vector`,
-//! `blob`, `queue`, `sandbox`, `model`, `embedding`, `trace`, `observe` and `dataset_store`).
+//! `blob`, `queue`, `sandbox`, `model`, `embedding`, `trace`, `observe`, `dataset_store` and
+//! `score_store`).
 //!
 //! All traits are *object-safe* (usable as `Arc<dyn Store>`), `Send + Sync`, and async
 //! through [`async_trait`]. Rust 1.75+ supports `async fn` in traits natively, but those
@@ -25,6 +26,7 @@
 //! | [`EventExporter`] | sending observability events (spans as they start and end; RFC 0015) |
 //! | [`AuditSink`] | the append-only audit log |
 //! | [`DatasetStore`] | datasets, their versioned items and item history (RFC 0017) |
+//! | [`ScoreStore`] | scores of experiments, online scoring, feedback and reviews (RFC 0017) |
 //!
 //! `Arc<T>` and `Box<T>` implement each trait whenever `T` does, so `Arc<dyn Store>` is a
 //! `Store`.
@@ -38,6 +40,7 @@ mod model;
 mod observe;
 mod queue;
 mod sandbox;
+mod score;
 mod store;
 mod tenant;
 mod trace;
@@ -54,6 +57,7 @@ pub use model::{
 pub use observe::{EventExporter, ObserveSink, Signal, TraceExporterAdapter};
 pub use queue::{Job, Lease, NewJob, Queue};
 pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
+pub use score::ScoreStore;
 pub use store::{
     Checkpoint, QueuedRun, Resource, RunStore, Store, SubthreadKind, Thread, ThreadParent,
     ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,

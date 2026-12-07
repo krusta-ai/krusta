@@ -10,9 +10,10 @@ function run(events: object[]) {
 }
 
 describe("applyEvent", () => {
-  it("does not show journal step and version events as raw events", () => {
+  it("does not show trace, journal step and version events as raw events", () => {
     const turn = run([
       { type: "run_started" },
+      { type: "trace_started", trace_id: "0af7651916cd43dd8448eb211c80319c", root_span_id: "b7ad6b7169203331" },
       { type: "step_started", step_seq: 0, kind: "model_call" },
       { type: "text_delta", text: "Oi" },
       { type: "step_retracted", step_seq: 0 },

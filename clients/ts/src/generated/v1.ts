@@ -841,6 +841,8 @@ export interface components {
             /** @constant */
             type: "unknown";
         };
+        /** @description OpenTelemetry span id: 16 lowercase hex characters. */
+        SpanId: string;
         /**
          * @description Lifecycle of a run.
          *
@@ -869,6 +871,8 @@ export interface components {
         };
         /** @description Identifier of a tenant. */
         TenantId: string;
+        /** @description OpenTelemetry trace id: 32 lowercase hex characters. */
+        TraceId: string;
         /** @description Token usage, summed over every model call of a run. */
         Usage: {
             /**
@@ -933,6 +937,12 @@ export interface components {
             pause?: components["schemas"]["RunPause"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
+            /**
+             * @description The root `invoke_agent` span of that segment: the span feedback and online scores
+             *     of the run are attached to (RFC 0017). Set together with
+             *     [`trace_id`](Self::trace_id).
+             */
+            root_span_id?: components["schemas"]["SpanId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
@@ -944,6 +954,12 @@ export interface components {
             tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
+            /**
+             * @description The trace of the run's latest segment, when it is traced (RFC 0017). A run resumed
+             *     after approval opens a new trace for the resumed segment (RFC 0004), so this moves
+             *     to it.
+             */
+            trace_id?: components["schemas"]["TraceId"] | null;
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
@@ -1071,6 +1087,13 @@ export interface components {
             /** @constant */
             type: "agent_version_changed";
         } | {
+            /** @description Its root `invoke_agent` span. */
+            root_span_id: components["schemas"]["SpanId"];
+            /** @description The segment's trace. */
+            trace_id: components["schemas"]["TraceId"];
+            /** @constant */
+            type: "trace_started";
+        } | {
             /** @constant */
             type: "unknown";
         });
@@ -1153,6 +1176,12 @@ export interface components {
             pause?: components["schemas"]["RunPause"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
+            /**
+             * @description The root `invoke_agent` span of that segment: the span feedback and online scores
+             *     of the run are attached to (RFC 0017). Set together with
+             *     [`trace_id`](Self::trace_id).
+             */
+            root_span_id?: components["schemas"]["SpanId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
@@ -1164,6 +1193,12 @@ export interface components {
             tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
+            /**
+             * @description The trace of the run's latest segment, when it is traced (RFC 0017). A run resumed
+             *     after approval opens a new trace for the resumed segment (RFC 0004), so this moves
+             *     to it.
+             */
+            trace_id?: components["schemas"]["TraceId"] | null;
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
@@ -1265,6 +1300,12 @@ export interface components {
             pause?: components["schemas"]["RunPause"] | null;
             /** @description Resource of the thread (whose memory the conversation feeds), scoped by its owner, if any. */
             resource_id?: components["schemas"]["ResourceId"] | null;
+            /**
+             * @description The root `invoke_agent` span of that segment: the span feedback and online scores
+             *     of the run are attached to (RFC 0017). Set together with
+             *     [`trace_id`](Self::trace_id).
+             */
+            root_span_id?: components["schemas"]["SpanId"] | null;
             /** @description Current status. Read with [`Run::status`], change with [`Run::transition`]. */
             status: components["schemas"]["RunStatus"];
             /** @description What runs. */
@@ -1276,6 +1317,12 @@ export interface components {
             tenant_id: components["schemas"]["TenantId"];
             /** @description Conversation the run reads and writes, if any. */
             thread_id?: components["schemas"]["ThreadId"] | null;
+            /**
+             * @description The trace of the run's latest segment, when it is traced (RFC 0017). A run resumed
+             *     after approval opens a new trace for the resumed segment (RFC 0004), so this moves
+             *     to it.
+             */
+            trace_id?: components["schemas"]["TraceId"] | null;
             /** @description Time of the last change. */
             updated_at: components["schemas"]["Timestamp"];
             /**
@@ -1396,8 +1443,6 @@ export interface components {
             /** @constant */
             type: "error";
         };
-        /** @description OpenTelemetry trace id: 32 lowercase hex characters. */
-        TraceId: string;
         /**
          * TraceSummary
          * @description One trace in `GET /v1/traces`, newest first.
@@ -1839,8 +1884,6 @@ export interface components {
              */
             truncated: boolean;
         };
-        /** @description OpenTelemetry span id: 16 lowercase hex characters. */
-        SpanId: string;
         /** @description A finished span. */
         SpanRecord: {
             /** @description Attributes. Keys follow OpenTelemetry conventions; see [`attr`]. */

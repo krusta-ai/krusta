@@ -140,8 +140,13 @@ const MESSAGE_CHUNK: usize = 500;
 ///   as `backend` (and `InnoDB` rolls back the enclosing transaction).
 ///
 /// Timeouts and pool sizes are the connection's own (`acquire_timeout` and
-/// `max_connections` in `src/config/database.rs`). Cloning is cheap: clones share the
-/// connection's pools.
+/// `max_connections` in `src/config/database.rs`). A call that runs out of time fails with
+/// [`ErrorCode::Timeout`]: getting a connection past `acquire_timeout`, a statement
+/// PostgreSQL cancelled (`statement_timeout`), a MySQL or MariaDB lock wait past
+/// `innodb_lock_wait_timeout`, and SQLite still busy after its busy timeout (the last two
+/// after the retries of a write that retries). Every other database error is
+/// [`ErrorCode::Backend`].
+/// Cloning is cheap: clones share the connection's pools.
 ///
 /// ```no_run
 /// use std::sync::Arc;
@@ -251,10 +256,64 @@ impl Dialect {
     }
 }
 
-/// A database failure: the store's own SQL is fixed, so every error is the backend's.
+/// A database failure: the store's own SQL is fixed, so every error is the backend's,
+/// except one that ran out of time, which is [`ErrorCode::Timeout`] (see [`timed_out`]).
 fn backend(error: laravel::Error) -> Error {
-    Error::backend(error)
+    match timed_out(&error) {
+        Some(what) => {
+            Error::new(ErrorCode::Timeout, format!("timed out {what}")).with_source(error)
+        }
+        None => Error::backend(error),
+    }
 }
+
+/// What `error` timed out doing, when it is one of the database's timeouts:
+///
+/// - no connection could be taken from the pool or opened within the connection's
+///   `acquire_timeout` (`PoolTimedOut`);
+/// - PostgreSQL cancelled a statement (`query_canceled`, SQLSTATE 57014, raised by
+///   `statement_timeout`, and also by an explicit cancel, which this cannot tell apart);
+/// - MySQL or MariaDB gave up waiting for a row lock (error 1205,
+///   `innodb_lock_wait_timeout`);
+/// - SQLite was still locked by another connection after its busy timeout (`SQLITE_BUSY`).
+fn timed_out(error: &laravel::Error) -> Option<&'static str> {
+    use laravel::db::sqlx;
+
+    let error = error.downcast_ref::<sqlx::Error>()?;
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        return Some("getting a database connection");
+    }
+    let database = error.as_database_error()?;
+    #[cfg(feature = "postgres")]
+    if database
+        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+        .is_some_and(|error| error.code() == "57014")
+    {
+        return Some("running a statement: PostgreSQL cancelled it");
+    }
+    #[cfg(feature = "mysql")]
+    if database
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .is_some_and(|error| error.number() == 1205)
+    {
+        return Some("waiting for a row lock");
+    }
+    #[cfg(feature = "sqlite")]
+    if database
+        .try_downcast_ref::<sqlx::sqlite::SqliteError>()
+        .and_then(sqlx::error::DatabaseError::code)
+        .and_then(|code| code.parse::<i32>().ok())
+        // An extended result code keeps its primary code in the low byte.
+        .is_some_and(|code| code & 0xff == SQLITE_BUSY)
+    {
+        return Some("waiting for another connection to release the SQLite database");
+    }
+    None
+}
+
+/// SQLite's primary result code for a database locked by another connection.
+#[cfg(feature = "sqlite")]
+const SQLITE_BUSY: i32 = 5;
 
 fn get<T: db::Decode>(row: &AnyRow, index: usize) -> Result<T> {
     row.try_get(index).map_err(backend)

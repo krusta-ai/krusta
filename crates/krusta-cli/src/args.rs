@@ -38,6 +38,7 @@ Usage:
   krusta traces aggregate --query <json|@file>
                 (each with [--server <url>] [--format table|json];
                  list and query with [--limit <n>] [--cursor <c>])
+  krusta observe mcp [--server <url>]
   krusta help | --help | -h      (also: krusta <command> --help)
   krusta version | --version
 
@@ -67,6 +68,10 @@ Commands:
            when the server checks tokens. --format defaults to table on a terminal
            and json otherwise.
 
+  observe  `observe mcp` serves the Observe MCP tools over stdio for coding agents:
+           search_traces, get_trace, list_errors and aggregate, read from the
+           server (same --server, KRUSTA_URL and KRUSTA_API_KEY as traces).
+
 Run dev and build inside a Krusta project (a directory with krusta.json and
 Cargo.toml).
 ";
@@ -84,6 +89,8 @@ pub(crate) enum Command {
     Studio(StudioArgs),
     /// `krusta traces` (boxed: its filters are much larger than the other commands).
     Traces(Box<TracesArgs>),
+    /// `krusta observe mcp`.
+    ObserveMcp(ObserveMcpArgs),
     /// `krusta help`, or `-h`/`--help` after any command.
     Help,
     /// No command at all: a usage error.
@@ -177,6 +184,13 @@ pub(crate) struct BuildArgs {
     pub(crate) target: Option<String>,
 }
 
+/// Options of `krusta observe mcp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObserveMcpArgs {
+    /// `--server`, as for `krusta traces`.
+    pub(crate) server: Option<String>,
+}
+
 /// Options of `krusta traces`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TracesArgs {
@@ -236,7 +250,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let args: Vec<String> = args.collect();
     let known = matches!(
         command.as_str(),
-        "new" | "dev" | "build" | "studio" | "traces" | "help" | "version"
+        "new" | "dev" | "build" | "studio" | "traces" | "observe" | "help" | "version"
     );
     if known && args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Ok(Command::Help);
@@ -251,6 +265,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command> {
     }
     if command == "traces" {
         return parse_traces(args);
+    }
+    if command == "observe" {
+        return parse_observe(args);
     }
     let flags = Flags::split(args)?;
     match command.as_str() {
@@ -438,6 +455,23 @@ fn parse_traces(mut args: impl Iterator<Item = String>) -> Result<Command> {
         format,
         action,
     })))
+}
+
+fn parse_observe(mut args: impl Iterator<Item = String>) -> Result<Command> {
+    match args.next().as_deref() {
+        Some("mcp") => {
+            let mut flags = Flags::split(args)?;
+            let server = flags.value("--server");
+            flags.none_left()?;
+            Ok(Command::ObserveMcp(ObserveMcpArgs { server }))
+        }
+        Some(other) => Err(Error::invalid_input(format!(
+            "unknown `krusta observe` command {other:?}; use mcp"
+        ))),
+        None => Err(Error::invalid_input(
+            "`krusta observe` needs a command: mcp",
+        )),
+    }
 }
 
 /// The root conditions of `krusta traces list`.
@@ -818,6 +852,28 @@ mod tests {
         };
         assert_eq!(query.measures().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn observe_mcp() {
+        assert_eq!(
+            parse_str("observe mcp --server http://example.test").unwrap(),
+            Command::ObserveMcp(ObserveMcpArgs {
+                server: Some("http://example.test".into())
+            })
+        );
+        assert_eq!(
+            parse_str("observe mcp").unwrap(),
+            Command::ObserveMcp(ObserveMcpArgs { server: None })
+        );
+        for bad in [
+            "observe",
+            "observe serve",
+            "observe mcp --format json",
+            "observe mcp x",
+        ] {
+            assert!(parse_str(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -31,6 +31,12 @@ use crate::tool::ToolEffect;
 
 /// One effect of a run. Keyed by `(tenant_id, run_id, seq)`.
 ///
+/// A store-only record, not a wire type of the HTTP API, so `cargo xtask schema` does not
+/// export it; so are the types it holds ([`StepKind`], [`StepState`], [`Payload`],
+/// [`WaitKind`] and [`OnWaitTimeout`]). Stores keep it as JSON or columns and read records
+/// of earlier releases, so it keeps the wire rules anyway: a field added later needs
+/// `#[serde(default)]`, and those enums read a variant of a newer release as `unknown`.
+///
 /// ```
 /// use krusta_core::id::{RunId, TenantId};
 /// use krusta_core::journal::{StepKind, StepRecord, StepState};
@@ -567,6 +573,36 @@ pub fn check_begin_step(tenant: &TenantId, record: &StepRecord, fence: &Fence) -
 /// # Errors
 ///
 /// As above.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::claim::Fence;
+/// use krusta_core::id::{AgentId, TenantId};
+/// use krusta_core::journal::{StepKind, StepRecord, StepState, check_finish_step};
+/// use krusta_core::run::Run;
+/// use krusta_core::time::Timestamp;
+///
+/// let run = Run::for_agent(AgentId::try_from("support")?);
+/// let fence = Fence::new(run.id.clone(), 1);
+/// let mut record = StepRecord::started(
+///     TenantId::local(),
+///     run.id.clone(),
+///     0,
+///     StepKind::ModelCall { model: "m".into() },
+///     Timestamp::now(),
+/// );
+/// // Still `started`: there is no outcome to write.
+/// let err = check_finish_step(&TenantId::local(), &record, &run, &fence).unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::InvalidInput);
+/// record.state = StepState::Cancelled;
+/// record.finished_at = Some(Timestamp::now());
+/// check_finish_step(&TenantId::local(), &record, &run, &fence)?;
+/// // A `run` other than the record's is the caller's mistake.
+/// let other = Run::for_agent(AgentId::try_from("support")?);
+/// let err = check_finish_step(&TenantId::local(), &record, &other, &fence).unwrap_err();
+/// assert_eq!(err.code(), ErrorCode::InvalidInput);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
 pub fn check_finish_step(
     tenant: &TenantId,
     record: &StepRecord,
