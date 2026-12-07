@@ -1628,7 +1628,7 @@ async fn traces_of_another_tenant_are_hidden_even_for_the_owner_of_the_run() {
     use krusta_core::connector::TraceExporter;
     use krusta_core::trace::attr::KRUSTA_TENANT_ID;
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(100));
+    let traces = Arc::new(krusta_server::MemoryTraces::new(100).unwrap());
     let router = Server::builder()
         .auth(Arc::new(TenantAuth))
         .tenancy(krusta_server::TenancyMode::Multi)
