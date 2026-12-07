@@ -78,6 +78,14 @@ impl McpTool {
     pub(crate) fn remote_name(&self) -> &str {
         &self.remote_name
     }
+
+    /// The error for arguments that are neither a JSON object nor `null`.
+    fn not_an_object(&self, input: &Value) -> Error {
+        Error::invalid_input(format!(
+            "arguments of `{}` must be a JSON object, got {input}",
+            self.spec.name
+        ))
+    }
 }
 
 #[async_trait::async_trait]
@@ -86,17 +94,19 @@ impl Tool for McpTool {
         self.spec.clone()
     }
 
+    fn check_input(&self, input: &Value) -> Result<()> {
+        match input {
+            Value::Object(_) | Value::Null => Ok(()),
+            other => Err(self.not_an_object(other)),
+        }
+    }
+
     async fn call(&self, _ctx: &ToolContext, input: Value) -> Result<Value> {
         let mut params = CallToolRequestParams::new(self.remote_name.clone());
         match input {
             Value::Object(arguments) => params = params.with_arguments(arguments),
             Value::Null => {}
-            other => {
-                return Err(Error::invalid_input(format!(
-                    "arguments of `{}` must be a JSON object, got {other}",
-                    self.spec.name
-                )));
-            }
+            other => return Err(self.not_an_object(&other)),
         }
         let timeout = self.shared.call_timeout;
         // Dropping the request on timeout sends `notifications/cancelled` to the server.
