@@ -40,6 +40,7 @@
 //! and one event of an event stream ([`DEFAULT_MAX_EVENT_BYTES`]). A body past its limit
 //! fails with `backend`.
 
+mod datasets;
 mod sse;
 mod stream;
 
@@ -385,7 +386,7 @@ impl Client {
     }
 
     /// A request limited to [`Client::with_request_timeout`] as a whole.
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+    pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.untimed_request(method, path)
             .timeout(self.request_timeout)
     }
@@ -629,7 +630,7 @@ fn non_zero_size(bytes: usize, what: &str) -> Result<usize> {
     Ok(bytes)
 }
 
-fn page_query(page: &PageRequest) -> Vec<(&'static str, String)> {
+pub(crate) fn page_query(page: &PageRequest) -> Vec<(&'static str, String)> {
     let mut query = vec![("limit", page.limit.to_string())];
     if let Some(cursor) = &page.cursor {
         query.push(("cursor", cursor.clone()));
@@ -646,7 +647,7 @@ pub(crate) fn run_id_header(headers: &HeaderMap) -> Option<RunId> {
 
 impl Client {
     /// Sends the request and turns a non-success status into an error.
-    async fn send(&self, builder: RequestBuilder) -> Result<Response> {
+    pub(crate) async fn send(&self, builder: RequestBuilder) -> Result<Response> {
         let response = builder.send().await.map_err(network_error)?;
         if response.status().is_success() {
             Ok(response)
@@ -661,7 +662,10 @@ impl Client {
     /// A `404` without the envelope (a proxy, or a base URL that misses the server) and the
     /// server's `route_not_found` (a base URL that lands on the server but on no route)
     /// stay errors, so a wrong base URL never reads as absence.
-    async fn optional<T: DeserializeOwned>(&self, builder: RequestBuilder) -> Result<Option<T>> {
+    pub(crate) async fn optional<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+    ) -> Result<Option<T>> {
         let response = builder.send().await.map_err(network_error)?;
         let status = response.status();
         if status.is_success() {
@@ -676,7 +680,7 @@ impl Client {
     }
 
     /// The JSON body of `response`, read up to the response size limit.
-    async fn json<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
+    pub(crate) async fn json<T: DeserializeOwned>(&self, response: Response) -> Result<T> {
         let limit = self.max_response_bytes;
         let bytes = read_limited(response, limit).await?.ok_or_else(|| {
             Error::new(
