@@ -93,10 +93,11 @@ pub enum ItemFailureKind {
 }
 
 impl ItemFailureKind {
-    /// Whether the failure comes from [`MockSet::take`](crate::dataset::MockSet::take)
-    /// (`mock_mismatch`, `mock_exhausted` or `tool_not_mocked`), so the run failed with
-    /// [`ErrorCode::MockFailed`]. Running the item again gives the same answer, so it is
-    /// never retried.
+    /// Whether the failure comes from the item's
+    /// [`MockSet`](crate::dataset::MockSet) (`mock_mismatch`, `mock_exhausted` or
+    /// `tool_not_mocked`). A run that stopped on one failed with
+    /// [`ErrorCode::MockFailed`]; an unreadable mock fails the item before any run.
+    /// Running the item again gives the same answer, so it is never retried.
     ///
     /// ```
     /// use krusta_core::experiment::ItemFailureKind;

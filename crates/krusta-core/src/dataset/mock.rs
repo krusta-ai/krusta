@@ -51,7 +51,7 @@ const MAX_NAMED_KEYS: usize = 8;
 /// assert!(matches!(mocks.take(&search, &json!({"q": "x"})), MockDecision::Mocked(_)));
 /// // The only mock is used up.
 /// assert!(matches!(mocks.take(&search, &json!({"q": "x"})), MockDecision::Fail(_)));
-/// assert_eq!(mocks.failure(), Some(ItemFailureKind::MockExhausted));
+/// assert_eq!(mocks.failure().map(|f| f.kind), Some(ItemFailureKind::MockExhausted));
 /// assert_eq!(mocks.report().used, vec![0]);
 /// # Ok::<(), krusta_core::Error>(())
 /// ```
@@ -195,9 +195,11 @@ impl MockSet {
         }
     }
 
-    /// The first failure [`take`](Self::take) returned, if any.
-    pub fn failure(&self) -> Option<ItemFailureKind> {
-        self.lock().failure.as_ref().map(|failure| failure.kind)
+    /// The first failure, if any: an unreadable mock found by [`new`](Self::new) (the
+    /// item fails before its target runs), or the first one [`take`](Self::take)
+    /// returned. The runner copies it to the item's result.
+    pub fn failure(&self) -> Option<ItemFailure> {
+        self.lock().failure.clone()
     }
 
     /// The state stays consistent at every step, so a panic elsewhere while it was locked
@@ -435,7 +437,10 @@ mod tests {
             failure.message
         );
         assert!(!failure.message.contains("secret"));
-        assert_eq!(mocks.failure(), Some(ItemFailureKind::MockMismatch));
+        assert_eq!(
+            mocks.failure().map(|f| f.kind),
+            Some(ItemFailureKind::MockMismatch)
+        );
         assert_eq!(mocks.report().used, Vec::<u32>::new());
         Ok(())
     }
@@ -509,8 +514,16 @@ mod tests {
             ],
             UnmockedToolPolicy::Allow,
         );
-        // The runner sees it before the target runs.
-        assert_eq!(mocks.failure(), Some(ItemFailureKind::MockMismatch));
+        // The runner sees it, with its message, before the target runs.
+        let up_front = mocks
+            .failure()
+            .ok_or_else(|| crate::Error::internal("expected a failure"))?;
+        assert_eq!(up_front.kind, ItemFailureKind::MockMismatch);
+        assert!(
+            up_front.message.contains("mock 1 of `fetch`"),
+            "{}",
+            up_front.message
+        );
         // A call the readable mock would serve still fails.
         let failure = failed(mocks.take(&search, &json!({})));
         let failure = failure.ok_or_else(|| crate::Error::internal("expected a failure"))?;
@@ -546,7 +559,10 @@ mod tests {
         let later = failed(mocks.take(&search, &json!({})));
         // A later call reports the first failure's kind, not its own (`mock_exhausted`).
         assert_eq!(later.map(|f| f.kind), Some(ItemFailureKind::ToolNotMocked));
-        assert_eq!(mocks.failure(), Some(ItemFailureKind::ToolNotMocked));
+        assert_eq!(
+            mocks.failure().map(|f| f.kind),
+            Some(ItemFailureKind::ToolNotMocked)
+        );
         Ok(())
     }
 

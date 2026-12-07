@@ -414,8 +414,8 @@ Matching, for each call the model makes during an item:
 
 How a mock failure ends the run: the tool loop fails the run with a new error code,
 `ErrorCode::MockFailed` (additive, wire name `mock_failed`, HTTP 422, not retryable), and the `MockSet` keeps which rule
-failed. The runner reads `MockSet::failure()` to set the item's `ItemFailureKind`
-(`MockMismatch`, `MockExhausted` or `ToolNotMocked`); the stored `Run.error` carries the
+failed. The runner reads `MockSet::failure()` to set the item's `ItemFailure`, whose kind is
+`MockMismatch`, `MockExhausted` or `ToolNotMocked`; the stored `Run.error` carries the
 code and a message naming the tool. The same PR adds `Error::mock_failed` and puts
 `MockFailed` on krusta-server's list of codes whose message reaches clients.
 
@@ -481,8 +481,10 @@ impl MockSet {
     /// The decision for one call; records it in the report.
     pub fn take(&self, tool: &ToolName, arguments: &Value) -> MockDecision;
     pub fn report(&self) -> ToolMockReport;
-    /// The first failure `take` returned, if any.
-    pub fn failure(&self) -> Option<ItemFailureKind>;
+    /// The first failure, if any: an unreadable mock found by `new` (the item fails
+    /// before its target runs), or the first one `take` returned. Once failed, every
+    /// `take` returns it again and uses no mock.
+    pub fn failure(&self) -> Option<ItemFailure>;
 }
 
 #[non_exhaustive]
