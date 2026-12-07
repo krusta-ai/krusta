@@ -136,6 +136,13 @@ async fn lists_and_calls_over_http_with_bearer() {
         add.call(&ctx(), json!({"a": 20, "b": 22})).await.unwrap(),
         json!({"sum": 42})
     );
+    // Before approval: an object or `null` passes, like `call`; anything else is refused.
+    assert!(add.check_input(&json!({"a": 1})).is_ok());
+    assert!(add.check_input(&json!(null)).is_ok());
+    assert_eq!(
+        add.check_input(&json!("x")).unwrap_err().code(),
+        ErrorCode::InvalidInput
+    );
     let err = tool(&client, "remote_fail")
         .call(&ctx(), json!({}))
         .await
