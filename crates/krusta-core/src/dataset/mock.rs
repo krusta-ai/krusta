@@ -322,8 +322,9 @@ pub enum MockDecision {
     Fail(ItemFailure),
 }
 
-/// Per item: which mocks were used, which were left, and which calls ran for real. Unused
-/// mocks do not fail the item; scorers that check the trajectory see them here.
+/// Per item: which mocks were used, which were left, and which calls were allowed to run
+/// for real. Unused mocks do not fail the item; scorers that check the trajectory see them
+/// here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct ToolMockReport {
