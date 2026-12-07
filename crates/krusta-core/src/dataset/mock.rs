@@ -274,6 +274,11 @@ impl fmt::Debug for MockSet {
     }
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MockSet>();
+};
+
 /// What [`MockSet::take`] decided for one tool call.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -670,11 +675,5 @@ mod tests {
         used.sort_unstable();
         assert_eq!(used, (0..16).collect::<Vec<u32>>());
         Ok(())
-    }
-
-    #[test]
-    fn mock_sets_are_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<MockSet>();
     }
 }
