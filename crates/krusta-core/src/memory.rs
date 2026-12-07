@@ -1,9 +1,9 @@
 //! In-process reference backends.
 //!
-//! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`] and
-//! [`MemoryQueue`] keep everything in the process memory. They are the
-//! default for `krusta dev` and tests, and the reference the conformance suite is written
-//! against: a new backend should behave exactly like them.
+//! [`MemoryStore`], [`MemoryCache`], [`MemoryVectorStore`], [`MemoryBlobStore`],
+//! [`MemoryQueue`] and [`MemoryAuditSink`] keep everything in the process memory. They are
+//! the default for `krusta dev` and tests, and the reference the conformance suite is
+//! written against: a new backend should behave exactly like them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -14,12 +14,13 @@ use async_trait::async_trait;
 
 use serde_json::{Map, Value};
 
+use crate::audit::AuditEvent;
 use crate::claim::{
     ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
 };
 use crate::connector::{
-    Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
-    Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
+    AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease,
+    NewJob, Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
     VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
 };
 use crate::error::{Error, Result};
@@ -909,6 +910,77 @@ impl Queue for MemoryQueue {
         Ok(())
     }
 }
+
+/// An [`AuditSink`] in process memory. Events are lost on exit, so it suits tests and
+/// `krusta dev`, not an audit trail that must outlive the process.
+///
+/// ```
+/// use krusta_core::audit::{AuditAction, AccessDecision, AuditEvent, AuditTarget};
+/// use krusta_core::connector::AuditSink;
+/// use krusta_core::id::{TenantId, UserId};
+/// use krusta_core::memory::MemoryAuditSink;
+/// use krusta_core::page::PageRequest;
+/// use krusta_core::principal::Principal;
+///
+/// # let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+/// # runtime.block_on(async {
+/// let sink = MemoryAuditSink::new();
+/// let acme = TenantId::try_from("acme")?;
+/// let event = AuditEvent::new(
+///     acme.clone(),
+///     Principal::User { user_id: UserId::try_from("ana")? },
+///     AuditAction::ChangePolicy,
+///     AuditTarget::Tenant,
+///     AccessDecision::Allow,
+/// );
+/// sink.record(&event).await?;
+/// let page = sink.list(&acme, &PageRequest::first(10)).await?;
+/// assert_eq!(page.items, vec![event]);
+/// # Ok::<(), krusta_core::Error>(())
+/// # })?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Default)]
+pub struct MemoryAuditSink {
+    events: Mutex<HashMap<TenantId, Vec<AuditEvent>>>,
+}
+
+impl fmt::Debug for MemoryAuditSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryAuditSink").finish_non_exhaustive()
+    }
+}
+
+impl MemoryAuditSink {
+    /// An empty sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl AuditSink for MemoryAuditSink {
+    async fn record(&self, event: &AuditEvent) -> Result<()> {
+        event.validate()?;
+        lock(&self.events)?
+            .entry(event.tenant_id.clone())
+            .or_default()
+            .push(event.clone());
+        Ok(())
+    }
+
+    async fn list(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AuditEvent>> {
+        let events = lock(&self.events)?;
+        let events = events.get(tenant).map(Vec::as_slice).unwrap_or_default();
+        paginate(events, page)
+    }
+}
+
+// Shared handles are `Send + Sync` (rule 35).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MemoryAuditSink>();
+};
 
 #[cfg(test)]
 mod tests {
