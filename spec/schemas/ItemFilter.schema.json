@@ -1,7 +1,7 @@
 {
   "$defs": {
     "ItemSourceKind": {
-      "description": "[`ItemSource`] without its fields, for filters.",
+      "description": "[`ItemSource`] without its fields, for filters. Request-only: no fallback variant, so\nan unknown kind is refused when the filter is read.",
       "oneOf": [
         {
           "const": "manual",

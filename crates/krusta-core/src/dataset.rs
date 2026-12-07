@@ -46,6 +46,8 @@ pub const MAX_WRITE_ITEMS: usize = 1000;
 pub const MAX_DESCRIPTION_CHARS: usize = 4096;
 /// Most entries in a list field of an item (`tool_mocks`, `scorers`).
 pub const MAX_LIST_ENTRIES: usize = 100;
+/// Longest free-text name (an import's file name), in characters.
+pub const MAX_NAME_CHARS: usize = 200;
 /// Longest search text of an [`ItemFilter`], in characters.
 pub const MAX_SEARCH_CHARS: usize = 200;
 
@@ -158,9 +160,15 @@ pub struct Dataset {
 
 impl Dataset {
     /// A dataset made from `new` in `tenant`, with no version yet. Stores call this in
-    /// `create_dataset`, after [`NewDataset::validate`].
-    pub fn create(tenant: TenantId, id: DatasetId, new: NewDataset, now: Timestamp) -> Self {
-        Self {
+    /// `create_dataset`, after [`NewDataset::validate`]. `invalid_input` when the record
+    /// (ids and timestamps included) is larger than [`MAX_DATASET_BYTES`].
+    pub fn create(
+        tenant: TenantId,
+        id: DatasetId,
+        new: NewDataset,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let dataset = Self {
             tenant_id: tenant,
             id,
             name: new.name,
@@ -172,7 +180,9 @@ impl Dataset {
             metadata: new.metadata,
             created_at: now,
             updated_at: now,
-        }
+        };
+        check_size("dataset", &dataset, MAX_DATASET_BYTES)?;
+        Ok(dataset)
     }
 
     /// Applies `patch` (after [`DatasetPatch::validate`]) and checks that the record still
@@ -285,7 +295,7 @@ impl NewDataset {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct DatasetPatch {
-    /// New name.
+    /// New name. A name cannot be cleared: `null` is the same as absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<DatasetName>,
     /// New description; `null` clears it.
@@ -309,7 +319,7 @@ pub struct DatasetPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub ground_truth_schema: Option<Option<Value>>,
-    /// New metadata, replacing the old.
+    /// New metadata, replacing the old; `{}` clears it, and `null` is the same as absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
 }
@@ -377,15 +387,17 @@ pub struct DatasetItem {
 
 impl DatasetItem {
     /// The revision that `new` (after [`NewItem::validate`]) writes as item `id` of
-    /// `dataset` at `version`.
+    /// `dataset` at `version`. `invalid_input` when the item, ids and timestamp included,
+    /// is larger than [`MAX_ITEM_BYTES`]: the size of its snapshot line, so every stored
+    /// item exports and imports again.
     pub fn from_new(
         new: NewItem,
         id: DatasetItemId,
         dataset: DatasetId,
         version: DatasetVersion,
         now: Timestamp,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let item = Self {
             id,
             dataset_id: dataset,
             version,
@@ -397,7 +409,9 @@ impl DatasetItem {
             source: new.source,
             metadata: new.metadata,
             created_at: now,
-        }
+        };
+        check_size("item", &item, MAX_ITEM_BYTES)?;
+        Ok(item)
     }
 
     /// Size of the item as one snapshot line, in bytes, without the line break.
@@ -433,18 +447,20 @@ pub enum ItemSource {
 }
 
 impl ItemSource {
-    /// The kind of source, without its fields.
-    pub const fn kind(&self) -> ItemSourceKind {
+    /// The kind of source, without its fields; `None` for `Unknown`, which no filter can
+    /// name.
+    pub const fn kind(&self) -> Option<ItemSourceKind> {
         match self {
-            Self::Manual => ItemSourceKind::Manual,
-            Self::Trace { .. } => ItemSourceKind::Trace,
-            Self::Import { .. } => ItemSourceKind::Import,
-            Self::Unknown => ItemSourceKind::Unknown,
+            Self::Manual => Some(ItemSourceKind::Manual),
+            Self::Trace { .. } => Some(ItemSourceKind::Trace),
+            Self::Import { .. } => Some(ItemSourceKind::Import),
+            Self::Unknown => None,
         }
     }
 }
 
-/// [`ItemSource`] without its fields, for filters.
+/// [`ItemSource`] without its fields, for filters. Request-only: no fallback variant, so
+/// an unknown kind is refused when the filter is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -455,10 +471,6 @@ pub enum ItemSourceKind {
     Trace,
     /// [`ItemSource::Import`].
     Import,
-    /// [`ItemSource::Unknown`]: never deserialized (filters are requests), only produced
-    /// by [`ItemSource::kind`].
-    #[serde(skip)]
-    Unknown,
 }
 
 /// One revision in an item's history.
@@ -611,6 +623,15 @@ impl NewItem {
     pub fn validate(&self) -> Result<()> {
         if self.source == ItemSource::Unknown {
             return Err(Error::invalid_input("unknown item source type"));
+        }
+        if let ItemSource::Import {
+            file_name: Some(name),
+        } = &self.source
+            && name.chars().count() > MAX_NAME_CHARS
+        {
+            return Err(Error::invalid_input(format!(
+                "a file name is at most {MAX_NAME_CHARS} characters"
+            )));
         }
         if self.unmocked_tool_policy == Some(UnmockedToolPolicy::Unknown) {
             return Err(Error::invalid_input("unknown unmocked_tool_policy"));
@@ -800,6 +821,14 @@ impl ItemWrite {
                 "a write has at most {MAX_WRITE_ITEMS} items to upsert and {MAX_WRITE_ITEMS} to delete"
             )));
         }
+        if self
+            .expected_version
+            .is_some_and(|version| version > MAX_VERSION)
+        {
+            return Err(Error::invalid_input(format!(
+                "expected_version is 0 to {MAX_VERSION}"
+            )));
+        }
         let mut seen = std::collections::HashSet::new();
         let upsert_ids = self.upsert.iter().filter_map(|item| item.id.as_ref());
         for id in upsert_ids.chain(&self.delete) {
@@ -901,7 +930,7 @@ impl ItemFilter {
     /// ```
     pub fn matches(&self, item: &DatasetItem) -> bool {
         if let Some(kind) = self.source
-            && item.source.kind() != kind
+            && item.source.kind() != Some(kind)
         {
             return false;
         }
@@ -995,9 +1024,9 @@ impl SnapshotHeader {
 /// use serde_json::json;
 ///
 /// let dataset = Dataset::create(TenantId::local(), DatasetId::generate(),
-///     NewDataset::new(DatasetName::try_from("golden")?), Timestamp(0));
+///     NewDataset::new(DatasetName::try_from("golden")?), Timestamp(0))?;
 /// let item = DatasetItem::from_new(NewItem::new(json!("hi")), DatasetItemId::generate(),
-///     dataset.id.clone(), DatasetVersion::FIRST, Timestamp(0));
+///     dataset.id.clone(), DatasetVersion::FIRST, Timestamp(0))?;
 ///
 /// let mut file = Vec::new();
 /// Snapshot::write(&SnapshotHeader::new(dataset, DatasetVersion::FIRST, 1), [item.clone()], &mut file)?;
@@ -1019,6 +1048,11 @@ impl Snapshot {
         items: impl IntoIterator<Item = DatasetItem>,
         mut out: impl Write,
     ) -> Result<()> {
+        if header.item_count > MAX_ITEMS {
+            return Err(Error::invalid_input(format!(
+                "a snapshot holds at most {MAX_ITEMS} items"
+            )));
+        }
         write_line(&mut out, header, MAX_DATASET_BYTES + HEADER_SLACK)?;
         let mut count = 0_u64;
         for item in items {
@@ -1041,10 +1075,16 @@ impl Snapshot {
     /// is `backend`.
     pub fn read<R: BufRead>(mut input: R) -> Result<(SnapshotHeader, SnapshotItems<R>)> {
         let line = read_line(&mut input, MAX_DATASET_BYTES + HEADER_SLACK)?
-            .ok_or_else(|| Error::invalid_input("the snapshot is empty"))?;
+            .filter(|line| !line.is_empty())
+            .ok_or_else(|| Error::invalid_input("the snapshot has no header on its first line"))?;
         let header: SnapshotHeader = serde_json::from_slice(&line).map_err(|err| {
             Error::invalid_input("the first line is not a snapshot header").with_source(err)
         })?;
+        if header.format_version == 0 {
+            return Err(Error::invalid_input(
+                "snapshot format version 0 does not exist",
+            ));
+        }
         if header.format_version > SNAPSHOT_FORMAT_VERSION {
             return Err(Error::invalid_input(format!(
                 "snapshot format version {} is newer than this reader ({SNAPSHOT_FORMAT_VERSION})",
@@ -1063,6 +1103,7 @@ impl Snapshot {
                 input,
                 expected,
                 read: 0,
+                line: 1,
                 done: false,
             },
         ))
@@ -1078,7 +1119,22 @@ pub struct SnapshotItems<R> {
     input: R,
     expected: u64,
     read: u64,
+    /// Physical line number of the last line read; the header is line 1.
+    line: u64,
     done: bool,
+}
+
+impl<R: BufRead> SnapshotItems<R> {
+    /// Reads the rest of the input; `true` when every line left is blank (a trailing
+    /// blank line), `false` at the first line that is not.
+    fn only_blank_lines_left(&mut self) -> Result<bool> {
+        while let Some(line) = read_line(&mut self.input, MAX_ITEM_BYTES)? {
+            if !line.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl<R: BufRead> Iterator for SnapshotItems<R> {
@@ -1094,6 +1150,24 @@ impl<R: BufRead> Iterator for SnapshotItems<R> {
                 self.done = true;
                 return Some(Err(err));
             }
+        };
+        self.line += 1;
+        let line = match line {
+            Some(line) if line.is_empty() => match self.only_blank_lines_left() {
+                Ok(true) => None,
+                Ok(false) => {
+                    self.done = true;
+                    return Some(Err(Error::invalid_input(format!(
+                        "line {} is blank",
+                        self.line
+                    ))));
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            },
+            other => other,
         };
         let Some(line) = line else {
             self.done = true;
@@ -1113,7 +1187,7 @@ impl<R: BufRead> Iterator for SnapshotItems<R> {
             ))));
         }
         let item = serde_json::from_slice(&line).map_err(|err| {
-            Error::invalid_input(format!("line {} is not a dataset item", self.read + 1))
+            Error::invalid_input(format!("line {} is not a dataset item", self.line))
                 .with_source(err)
         });
         if item.is_err() {
@@ -1137,34 +1211,30 @@ fn write_line(out: &mut impl Write, value: &impl Serialize, cap: usize) -> Resul
     out.write_all(&line).map_err(Error::backend)
 }
 
-/// Reads one line without its line break, reading at most `cap + 1` bytes of it; `None`
-/// at the end of the input. A line longer than `cap` is `invalid_input`. Empty lines (a
-/// trailing blank line) are skipped.
+/// Reads one line without its line break (`\n` or `\r\n`), reading at most `cap + 2`
+/// bytes of it; `None` at the end of the input, an empty vector for a blank line. A line
+/// longer than `cap` is `invalid_input`.
 fn read_line(input: &mut impl BufRead, cap: usize) -> Result<Option<Vec<u8>>> {
-    loop {
-        let mut line = Vec::new();
-        let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(2);
-        let read = Read::take(&mut *input, limit)
-            .read_until(b'\n', &mut line)
-            .map_err(Error::backend)?;
-        if read == 0 {
-            return Ok(None);
-        }
-        if line.last() == Some(&b'\n') {
+    let mut line = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(2);
+    let read = Read::take(&mut *input, limit)
+        .read_until(b'\n', &mut line)
+        .map_err(Error::backend)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
             line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-        }
-        if line.len() > cap {
-            return Err(Error::invalid_input(format!(
-                "a snapshot line is longer than {cap} bytes"
-            )));
-        }
-        if !line.is_empty() {
-            return Ok(Some(line));
         }
     }
+    if line.len() > cap {
+        return Err(Error::invalid_input(format!(
+            "a snapshot line is longer than {cap} bytes"
+        )));
+    }
+    Ok(Some(line))
 }
 
 /// `invalid_input` when `value` serializes to more than `cap` bytes.
@@ -1237,6 +1307,7 @@ mod tests {
             NewDataset::new(DatasetName::try_from("golden").unwrap()),
             Timestamp(5),
         )
+        .unwrap()
     }
 
     fn item(n: u32) -> DatasetItem {
@@ -1247,6 +1318,7 @@ mod tests {
             DatasetVersion::FIRST,
             Timestamp(7),
         )
+        .unwrap()
     }
 
     fn snapshot(items: &[DatasetItem], announced: u64) -> Vec<u8> {
@@ -1546,5 +1618,113 @@ mod tests {
             + "\r\n";
         let (_, read) = Snapshot::read(file.as_bytes()).unwrap();
         assert_eq!(read.collect::<Result<Vec<_>>>().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_item_at_the_limit_is_refused_when_it_becomes_too_large() {
+        let mut new = NewItem::new(json!(""));
+        let overhead = serde_json::to_vec(&new).unwrap().len() - 2;
+        new.input = json!("x".repeat(MAX_ITEM_BYTES - overhead - 2));
+        new.validate().unwrap();
+        let err = DatasetItem::from_new(
+            new,
+            DatasetItemId::try_from("dsi_1").unwrap(),
+            DatasetId::try_from("ds_1").unwrap(),
+            DatasetVersion::FIRST,
+            Timestamp(7),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn a_new_dataset_at_the_limit_is_refused_when_it_becomes_too_large() {
+        let mut new = NewDataset::new(DatasetName::try_from("golden").unwrap());
+        let overhead = serde_json::to_vec(&new).unwrap().len();
+        let mut metadata = Map::new();
+        metadata.insert(
+            "a".into(),
+            json!("x".repeat(MAX_DATASET_BYTES - overhead - 20)),
+        );
+        new.metadata = metadata;
+        new.validate().unwrap();
+        let err = Dataset::create(
+            TenantId::local(),
+            DatasetId::try_from("ds_1").unwrap(),
+            new,
+            Timestamp(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn unknown_sources_have_no_kind_and_match_no_source_filter() {
+        assert_eq!(ItemSource::Unknown.kind(), None);
+        let mut unknown = item(1);
+        unknown.source = ItemSource::Unknown;
+        assert!(
+            !ItemFilter::default()
+                .with_source(ItemSourceKind::Manual)
+                .matches(&unknown)
+        );
+        assert!(ItemFilter::default().matches(&unknown));
+    }
+
+    #[test]
+    fn long_file_names_and_huge_expected_versions_are_refused() {
+        let import = NewItem::new(json!("x")).with_source(ItemSource::Import {
+            file_name: Some("f".repeat(MAX_NAME_CHARS + 1)),
+        });
+        assert!(import.validate().is_err());
+        let write = ItemWrite::default()
+            .with_upsert(vec![NewItem::new(json!(1))])
+            .expecting(MAX_VERSION + 1);
+        assert!(write.validate().is_err());
+    }
+
+    #[test]
+    fn snapshot_headers_are_checked_on_both_sides() {
+        let mut file = Vec::new();
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, MAX_ITEMS + 1);
+        assert!(Snapshot::write(&header, [], &mut file).is_err());
+        assert_eq!(file.len(), 0);
+
+        let mut header =
+            serde_json::to_value(SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 0)).unwrap();
+        header["format_version"] = json!(0);
+        assert!(Snapshot::read(format!("{header}\n").as_bytes()).is_err());
+        assert!(Snapshot::read(format!("\n{header}\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn blank_lines_between_items_are_refused_with_their_line_number() {
+        let mut file = snapshot(&[item(1)], 2);
+        file.push(b'\n');
+        file.extend(serde_json::to_vec(&item(2)).unwrap());
+        file.push(b'\n');
+        let (_, read) = Snapshot::read(file.as_slice()).unwrap();
+        let err = read.collect::<Result<Vec<_>>>().unwrap_err();
+        assert!(
+            err.message().contains("line 3 is blank"),
+            "{}",
+            err.message()
+        );
+
+        let mut bad = snapshot(&[], 1);
+        bad.extend(b"\n\nnot json\n");
+        let (_, read) = Snapshot::read(bad.as_slice()).unwrap();
+        let err = read.collect::<Result<Vec<_>>>().unwrap_err();
+        assert!(
+            err.message().contains("line 2 is blank"),
+            "{}",
+            err.message()
+        );
+
+        let mut wrong = snapshot(&[], 1);
+        wrong.extend(b"not json\n");
+        let (_, read) = Snapshot::read(wrong.as_slice()).unwrap();
+        let err = read.collect::<Result<Vec<_>>>().unwrap_err();
+        assert!(err.message().contains("line 2 is not"), "{}", err.message());
     }
 }

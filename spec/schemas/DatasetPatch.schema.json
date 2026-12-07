@@ -27,7 +27,7 @@
     },
     "metadata": {
       "additionalProperties": true,
-      "description": "New metadata, replacing the old.",
+      "description": "New metadata, replacing the old; `{}` clears it, and `null` is the same as absent.",
       "type": [
         "object",
         "null"
@@ -42,7 +42,7 @@
           "type": "null"
         }
       ],
-      "description": "New name."
+      "description": "New name. A name cannot be cleared: `null` is the same as absent."
     }
   },
   "title": "DatasetPatch",
