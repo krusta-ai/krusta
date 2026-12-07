@@ -103,6 +103,15 @@ cancelled or failed run keeps the usage of the calls that finished, and the `usa
 `RunFinished` is informational. A runner that sends none reports its usage only in
 `RunFinished`.
 
+`RunEvent::TraceStarted { trace_id, root_span_id }` (additive, RFC 0017) names the trace
+and root `invoke_agent` span of the run's current segment. A runner whose agent has a
+trace exporter sends it right after `RunStarted`, and first in the stream of a run resumed
+after approval, before any other event of that stream: the resumed segment has a new root
+span, in a new trace unless an RFC 0014 trace parent applies (RFC 0004). The server copies both ids to
+`Run.trace_id` and `Run.root_span_id` when the event arrives, as it sums `Usage`, so the
+stored run names its latest segment and feedback can name the run's root span. A runner
+that sends none leaves both absent. Older clients read it as `unknown` and skip it.
+
 **Who persists messages:** the runner. When `thread_id` is set, the `AgentRunner` (through
 its memory, RFC 0004 in progress) appends the input messages and every `RunEvent::Message`
 to the thread. The server never writes messages; it stores the `Run` record and the event

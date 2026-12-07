@@ -1067,6 +1067,10 @@ Order of PRs, each small and with a test that fails without it:
   estimate settled afterwards. How rough may it be before a tenant's limit becomes unfair?
 - **`ResumeVersion::Pinned` routing.** A pinned run waits for a worker with its version.
   How long, and what happens to it when that version is retired?
+- **Traces of recovered attempts.** A run resumed after approval opens a new root span
+  and sends `RunEvent::TraceStarted` (RFC 0004, RFC 0017). Should an attempt recovered
+  after a crash keep the trace of the segment it continues, or open a new root span and
+  send `TraceStarted` again, so `Run.trace_id` and `Run.root_span_id` follow it?
 - **Blob threshold.** 256 KiB is a guess; measure against the backends' record limits.
 - **Hashing in `krusta-core`.** `EffectKey`, `ArgumentsHash` and `AgentVersion` need
   SHA-256 and RFC 8785 canonical JSON in `krusta-core`, which has no hashing dependency
