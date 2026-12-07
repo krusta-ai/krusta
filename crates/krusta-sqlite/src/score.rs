@@ -4,7 +4,9 @@
 //!
 //! Every call runs on the blocking thread pool, the batch checks and JSON included.
 //! `put_scores` writes in one `BEGIN IMMEDIATE` transaction, so a batch is written whole
-//! or not at all.
+//! or not at all. Every write goes through [`SqliteStore::write`], so a write that waits
+//! too long for the database lock answers `timeout`. `prune_scores` deletes the oldest
+//! scores first, ties broken by tenant then id, like the memory store.
 
 use async_trait::async_trait;
 use krusta_core::connector::ScoreStore;
@@ -15,7 +17,7 @@ use krusta_core::feedback::{
 use krusta_core::id::{DatasetItemId, ExperimentId, ScoreId, TenantId};
 use krusta_core::page::{Page, PageRequest, ScoreCursor};
 use krusta_core::time::Timestamp;
-use krusta_core::{Error, ErrorCode, Result};
+use krusta_core::{Error, Result};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 
@@ -160,20 +162,16 @@ fn list_query(
         values.push(SqlValue::from(to.as_millis()));
     }
     if let Some(cursor) = cursor {
-        sql.push_str(" AND (created_at < ? OR (created_at = ? AND id > ?))");
+        // Same rows as `created_at < ? OR (created_at = ? AND id > ?)`, written so the
+        // leading `created_at <= ?` gives SQLite an index range instead of a scan from the
+        // newest score.
+        sql.push_str(" AND created_at <= ? AND (created_at < ? OR id > ?)");
         values.push(SqlValue::from(cursor.created_at.as_millis()));
         values.push(SqlValue::from(cursor.created_at.as_millis()));
         values.push(SqlValue::from(cursor.id.as_str().to_owned()));
     }
     sql.push_str(" ORDER BY created_at DESC, id LIMIT ?");
     (sql, values)
-}
-
-/// A number as `SQLite` stores it; `limit` values are checked far below `i64::MAX`.
-fn int(value: usize) -> Result<i64> {
-    i64::try_from(value).map_err(|err| {
-        Error::new(ErrorCode::Internal, format!("{value} is above i64::MAX")).with_source(err)
-    })
 }
 
 #[async_trait]
@@ -258,15 +256,15 @@ impl ScoreStore for SqliteStore {
 
     async fn delete_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<()> {
         let (tenant, id) = (tenant.clone(), id.clone());
-        self.call(move |conn| {
-            conn.execute(
+        self.write(move |tx| {
+            tx.execute(
                 "DELETE FROM krusta_scores WHERE tenant_id = ?1 AND id = ?2",
                 params![tenant.as_str(), id.as_str()],
             )
-            .map_err(Error::backend)
+            .map_err(Error::backend)?;
+            Ok(())
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn delete_experiment_scores(
@@ -275,15 +273,15 @@ impl ScoreStore for SqliteStore {
         experiment: &ExperimentId,
     ) -> Result<()> {
         let (tenant, experiment) = (tenant.clone(), experiment.clone());
-        self.call(move |conn| {
-            conn.execute(
+        self.write(move |tx| {
+            tx.execute(
                 "DELETE FROM krusta_scores WHERE tenant_id = ?1 AND experiment_id = ?2",
                 params![tenant.as_str(), experiment.as_str()],
             )
-            .map_err(Error::backend)
+            .map_err(Error::backend)?;
+            Ok(())
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn delete_item_scores(
@@ -315,17 +313,111 @@ impl ScoreStore for SqliteStore {
 
     async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
         check_prune_limit(limit)?;
-        let limit = int(usize::try_from(limit).unwrap_or(usize::MAX))?;
         let deleted = self
-            .call(move |conn| {
-                conn.execute(
+            .write(move |tx| {
+                tx.execute(
                     "DELETE FROM krusta_scores WHERE rowid IN (SELECT rowid FROM krusta_scores \
-                     WHERE created_at < ?1 ORDER BY created_at LIMIT ?2)",
-                    params![before.as_millis(), limit],
+                     WHERE created_at < ?1 ORDER BY created_at, tenant_id, id LIMIT ?2)",
+                    params![before.as_millis(), i64::from(limit)],
                 )
                 .map_err(Error::backend)
             })
             .await?;
         Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use krusta_core::ErrorCode;
+    use krusta_core::id::{RunId, ScorerName};
+    use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+
+    use super::*;
+
+    fn record(tenant: &TenantId, run: &str, at: i64) -> ScoreRecord {
+        let score = Score::new(
+            ScorerName::try_from("relevance").unwrap(),
+            ScoreValue::try_from(0.5).unwrap(),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Code,
+        );
+        let target = ScoreTarget::Run {
+            run_id: RunId::try_from(run).unwrap(),
+        };
+        ScoreRecord::new(
+            tenant.clone(),
+            target,
+            ScoreSource::Online,
+            score,
+            None,
+            Timestamp(at),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn corrupt_stored_scores_are_backend_errors() {
+        let store = SqliteStore::in_memory().unwrap();
+        let tenant = TenantId::local();
+        let stored = record(&tenant, "run_a", 10);
+        store
+            .put_scores(&tenant, std::slice::from_ref(&stored))
+            .await
+            .unwrap();
+        store
+            .call(|conn| {
+                conn.execute("UPDATE krusta_scores SET record = 'not json'", [])
+                    .map_err(Error::backend)
+            })
+            .await
+            .unwrap();
+        let err = store.get_score(&tenant, &stored.id).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
+        let err = store
+            .list_scores(&tenant, &ScoreFilter::default(), &PageRequest::first(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Backend);
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[tokio::test]
+    async fn prune_breaks_created_ties_by_tenant_then_id() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = TenantId::try_from("a").unwrap();
+        let b = TenantId::try_from("b").unwrap();
+        let (b1, a1, a2) = (
+            record(&b, "run_1", 10),
+            record(&a, "run_1", 10),
+            record(&a, "run_2", 10),
+        );
+        // The prune takes the smaller id of tenant `a` first and keeps the other.
+        let kept = if a1.id.as_str() < a2.id.as_str() {
+            a2.id.clone()
+        } else {
+            a1.id.clone()
+        };
+        store
+            .put_scores(&b, std::slice::from_ref(&b1))
+            .await
+            .unwrap();
+        store.put_scores(&a, &[a2, a1]).await.unwrap();
+        let left = |tenant: TenantId| {
+            let store = store.clone();
+            async move {
+                let page = store
+                    .list_scores(&tenant, &ScoreFilter::default(), &PageRequest::first(10))
+                    .await
+                    .unwrap();
+                page.items.into_iter().map(|s| s.id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(store.prune_scores(Timestamp(11), 1).await.unwrap(), 1);
+        assert_eq!(left(a.clone()).await, [kept]);
+        assert_eq!(store.prune_scores(Timestamp(11), 1).await.unwrap(), 1);
+        assert_eq!(left(a).await, []);
+        assert_eq!(left(b).await, [b1.id]);
     }
 }

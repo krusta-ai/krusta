@@ -71,6 +71,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   and deleted with its run. Each journal write checks the fence and writes in one
 ///   `BEGIN IMMEDIATE` transaction, and `finish_step` writes the step and the run
 ///   together. `retry_step` starts the new attempt at the process clock.
+/// - Scores (RFC 0017) are JSON rows in `krusta_scores`, keyed by `(tenant_id, id)`.
+///   `put_scores` writes a batch in one `BEGIN IMMEDIATE` transaction, and a write that
+///   replaces a score keeps its stored `created_at`.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// Cloning is cheap: clones share the connection. Dropping the last clone of a store on a
