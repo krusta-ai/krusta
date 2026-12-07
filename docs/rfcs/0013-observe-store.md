@@ -348,6 +348,22 @@ A trace's root can change when an earlier span without a parent arrives late, wh
 moves the trace's sort key. Paging during such a write may then repeat or skip that
 trace once; listings are not snapshots, as for threads.
 
+### Shared semantics
+
+The meaning of every filter, the summary and every aggregation is written once, in Rust,
+in `krusta_core::observe` (rule 34): `SpanFilter::matches`, `TraceFilter::matches`,
+`trace_root`, `summarize`, `aggregate` and `check_write`. `MemoryTraceStore` calls them;
+SQL backends compute the same in SQL, and `krusta_testkit::trace_store` compares their
+aggregations with `aggregate` over the same spans.
+
+The summary takes `agent_id` and `run_id` from the root, or when the root has none from
+the earliest span (by start time, then span id) that has one; `thread_id` from the root
+only. `run_ids` lists the root's run first, then the others by start time.
+
+`MemoryTraceStore` keeps the latest 1000 traces by default (`MemoryTraceStore::new(n)`
+for another bound) across all tenants, and at most 10 000 spans per trace; a span beyond
+that is dropped and the trace is returned with `truncated`.
+
 ### `StoreExporter`
 
 ```rust
@@ -463,6 +479,11 @@ Buckets are aligned at multiples of `bucket_ms` since the Unix epoch (UTC), not 
 
 Buckets and groups multiply: a query that could produce more than 10 000 rows (buckets
 times `limit`) answers `invalid_input` before running.
+
+Groups are formed by value: numbers that are equal as `f64` (`1` and `1.0`) are one
+group, while a number and a string (`1` and `"1"`) are two. Among groups tied on the
+first measure the order is up to the backend, including which tied groups make the
+`limit`; the conformance suite compares tied rows without regard to their order.
 
 `limit` picks the top groups over the whole time range (by the first measure), then
 splits those groups into buckets, so a group is either in every bucket or in none. SQL

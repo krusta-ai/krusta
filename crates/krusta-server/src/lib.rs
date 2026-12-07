@@ -32,6 +32,7 @@ mod access;
 mod auth;
 mod claims;
 mod error;
+mod recovery;
 mod routes;
 mod runs;
 mod scoped;
@@ -61,6 +62,7 @@ use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 
 pub use auth::{API_KEY_ENV, Authenticator, CallerContext, SimpleAuth, TenancyMode};
 pub use error::ApiError;
+pub use recovery::RecoveryConfig;
 pub use routes::RUN_ID_HEADER;
 pub use runs::{RunManager, StoredRunGuard, StreamConfig};
 pub use scoped::Scoped;
@@ -120,6 +122,7 @@ pub struct ServerBuilder {
     auth: Option<Arc<dyn Authenticator>>,
     tenancy: TenancyMode,
     streams: StreamConfig,
+    recovery: RecoveryConfig,
     cors: CorsConfig,
     routes: Vec<Router<ServerState>>,
     merged: Vec<Router>,
@@ -223,6 +226,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets how the server restarts runs whose worker died ([`RecoveryConfig`]).
+    pub fn recovery(mut self, config: RecoveryConfig) -> Self {
+        self.recovery = config;
+        self
+    }
+
     /// Cross-origin access for browsers.
     pub fn cors(mut self, cors: CorsConfig) -> Self {
         self.cors = cors;
@@ -277,6 +286,7 @@ impl ServerBuilder {
     /// [`require_store`](Self::require_store) was called without a store.
     pub fn build(self) -> Result<Server> {
         self.streams.validate()?;
+        self.recovery.validate()?;
         let store: Arc<dyn Store> = match self.store {
             StoreChoice::Given(store) => store,
             StoreChoice::InMemory => Arc::new(MemoryStore::default()),
@@ -344,6 +354,7 @@ impl ServerBuilder {
             state,
             router,
             has_auth,
+            recovery: self.recovery,
         })
     }
 }
@@ -392,6 +403,7 @@ pub struct Server {
     state: ServerState,
     router: Router,
     has_auth: bool,
+    recovery: RecoveryConfig,
 }
 
 impl std::fmt::Debug for Server {
@@ -414,6 +426,7 @@ impl Server {
             auth: None,
             tenancy: TenancyMode::default(),
             streams: StreamConfig::default(),
+            recovery: RecoveryConfig::default(),
             cors: CorsConfig::default(),
             routes: Vec::new(),
             merged: Vec::new(),
@@ -431,7 +444,23 @@ impl Server {
         &self.state
     }
 
+    /// Runs one round of run recovery (RFC 0012): when this server holds the store's
+    /// `run_recovery` lease, restarts the runs whose claim lapsed while they were active and
+    /// whose agent it has, from their queued-run records. Returns how many it restarted.
+    ///
+    /// [`Server::serve`] runs a round at boot and then every [`RecoveryConfig::interval`]
+    /// unless recovery is disabled. An app that only embeds [`Server::router`] calls this
+    /// itself; a call runs a round even when [`RecoveryConfig::enabled`] is `false`. Fails
+    /// with `unsupported` when the store cannot recover runs.
+    pub async fn recover_lapsed_runs(&self) -> Result<usize> {
+        recovery::round(&self.state, &self.recovery).await
+    }
+
     /// Serves on `addr` until SIGINT or SIGTERM.
+    ///
+    /// While it serves, it runs run recovery ([`RecoveryConfig`]): a round at boot and then
+    /// one every interval, unless recovery is disabled. When it stops, it gives the
+    /// recovery lease up (waiting at most 2 seconds), so another server can lead at once.
     pub async fn serve(self, addr: impl tokio::net::ToSocketAddrs) -> Result<()> {
         self.serve_with_shutdown(addr, shutdown_signal()).await
     }
@@ -447,7 +476,8 @@ impl Server {
     }
 
     /// Serves on `addr` until `signal` completes, then stops accepting connections and
-    /// waits up to 10 seconds for open requests.
+    /// waits up to 10 seconds for open requests. Runs recovery like [`Server::serve`], and
+    /// then gives the recovery lease up, waiting at most 2 more seconds.
     ///
     /// Binding fails with `conflict` when the address is in use, `invalid_input` when it is
     /// malformed, and `backend` otherwise (for example permission denied).
@@ -475,12 +505,20 @@ impl Server {
             signal.await;
             stop_tx.send_replace(true);
         }));
+        // Stops when the shutdown starts, and is aborted with the server like the signal
+        // handler. A restart it began runs on a task of its own.
+        let recovery_task = AbortOnDrop(tokio::spawn(recovery::run(
+            self.state.clone(),
+            self.recovery.clone(),
+            stop_rx.clone(),
+        )));
+        let (state, recovering) = (self.state.clone(), self.recovery.enabled);
         let mut graceful = stop_rx.clone();
         let serve = axum::serve(listener, self.router).with_graceful_shutdown(async move {
             let _ = graceful.wait_for(|stop| *stop).await;
         });
         let mut deadline = stop_rx;
-        tokio::select! {
+        let result = tokio::select! {
             result = serve => result.map_err(Error::backend),
             () = async move {
                 let _ = deadline.wait_for(|stop| *stop).await;
@@ -489,7 +527,13 @@ impl Server {
                 tracing::warn!("closing requests still open after the shutdown grace period");
                 Ok(())
             }
+        };
+        // Stopped first, so it cannot take the lease again: another server can lead at once.
+        recovery_task.stop().await;
+        if recovering {
+            recovery::release_lease(&state).await;
         }
+        result
     }
 
     fn warn_if_open(&self, addr: SocketAddr) {
@@ -504,6 +548,15 @@ impl Server {
 
 /// Aborts a task when dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    /// Aborts the task and waits until it has stopped.
+    async fn stop(mut self) {
+        self.0.abort();
+        // Cancelled, or ended before the abort: either way it no longer runs.
+        drop((&mut self.0).await);
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

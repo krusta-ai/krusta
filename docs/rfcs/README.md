@@ -20,6 +20,7 @@ review checks the code against it.
 | [0015](0015-observe-event-export.md) | Observability event export, OTLP ingestion, logs and metrics | Proposed |
 | [0016](0016-scorers-and-evals.md) | Scorers and evals | Proposed |
 | [0017](0017-datasets-experiments-feedback.md) | Datasets, experiments, online scoring and feedback | Proposed |
+| [0018](0018-studio-api.md) | Studio API for tools, MCP servers, request context and model settings | Proposed |
 
 Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as
 `Accepted`. Changing an accepted RFC needs a new PR that says what changed and why.

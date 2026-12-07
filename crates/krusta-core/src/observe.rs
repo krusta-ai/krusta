@@ -26,7 +26,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
 use crate::id::{AgentId, RunId, ThreadId, ToolName};
+
+mod eval;
+
 use crate::trace::{SpanKind, TraceId, UnixNanos};
+pub use eval::{aggregate, check_write, summarize, trace_root};
 
 /// Largest time or duration in a filter, in nanoseconds: SQL backends store them as
 /// signed 64-bit integers (year 2262).

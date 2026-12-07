@@ -56,5 +56,7 @@ pub use store::{
     ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
 };
 pub use tenant::{TenantCache, TenantQueue, tenant_key};
-pub use trace::{MAX_TRACE_SPANS, MAX_WRITE_SPANS, SampledExporter, TraceExporter, TraceStore};
+pub use trace::{
+    MAX_TRACE_SPANS, MAX_WRITE_SPANS, SampledExporter, StoreExporter, TraceExporter, TraceStore,
+};
 pub use vector::{DistanceMetric, Filter, VectorMatch, VectorQuery, VectorRecord, VectorStore};
