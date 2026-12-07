@@ -26,8 +26,7 @@
 //! migrations newer than the version recorded for that component in the
 //! `krusta_schema_versions` table (one row per component: `store`, `vector`, `queue`,
 //! `trace`, `dataset`, `score` and `experiment`, the trace, dataset, score and experiment
-//! tables that
-//! [`PostgresStore::migrate`] applies after `store`). The first three store migrations only use `CREATE ... IF NOT EXISTS` or
+//! tables that [`PostgresStore::migrate`] applies after `store`). The first three store migrations only use `CREATE ... IF NOT EXISTS` or
 //! `ADD COLUMN IF NOT EXISTS`, so databases created before versions were recorded are
 //! adopted as they are. A database whose
 //! recorded version is newer than this crate knows is an error instead of a guess.

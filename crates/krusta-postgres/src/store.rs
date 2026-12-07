@@ -64,6 +64,11 @@ mod journal;
 /// - Scores (RFC 0017) are JSON rows in `krusta_scores`, keyed by `(tenant_id, id)`.
 ///   `put_scores` writes a batch in one statement, and a write that replaces a score keeps
 ///   its stored `created_at`.
+/// - Experiments (RFC 0017) are JSON rows in `krusta_experiments`, with their lease and
+///   the last `seq` they gave; item results are rows of `krusta_experiment_results`
+///   (output apart) and purge tombstones rows of `krusta_experiment_tombstones`. Writes
+///   lock the experiment row until they commit, so results become visible in `seq`
+///   order.
 /// - Pagination uses keyset cursors (stable while rows are added).
 ///
 /// See the [crate docs](crate) for constructors and migrations.

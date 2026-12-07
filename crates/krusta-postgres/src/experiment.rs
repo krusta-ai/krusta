@@ -8,8 +8,10 @@
 //! each other. `put_item_result` takes the next `seq` with one conditional `UPDATE` of the
 //! experiment row, which it holds until the result is written and committed, so results
 //! become visible in `seq` order. Leases expire by the server's clock
-//! (`clock_timestamp()`), like run claims. A comparison reads every list in one
-//! `REPEATABLE READ` transaction, then computes on the blocking pool.
+//! (`clock_timestamp()`), like run claims, read after the row lock; an experiment without
+//! a lease lapses by its `created_at`, which the creating process set. A comparison reads
+//! every list in one `REPEATABLE READ` transaction as text, then decodes and computes on
+//! the blocking pool.
 
 use std::time::Duration;
 
@@ -37,7 +39,7 @@ use crate::{PostgresStore, db_error, get, pool_error};
 /// The server's clock in milliseconds, as leases use it.
 const NOW: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT";
 
-/// An experiment row: the record, its lease, and the server's clock when it was read.
+/// An experiment row: the record, its lease, and the server's clock read after the lock.
 struct Stored {
     experiment: Experiment,
     lease: Option<ExperimentLease>,
@@ -52,10 +54,8 @@ async fn lock(
 ) -> Result<Option<Stored>> {
     let row = tx
         .query_opt(
-            &format!(
-                "SELECT record, lease_owner, lease_expires_at, {NOW} FROM krusta_experiments \
-                 WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
-            ),
+            "SELECT record, lease_owner, lease_expires_at FROM krusta_experiments \
+             WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await
@@ -80,10 +80,15 @@ async fn lock(
             ));
         }
     };
+    // After the lock, so time spent waiting for it is not lost.
+    let clock = tx
+        .query_one(&format!("SELECT {NOW}"), &[])
+        .await
+        .map_err(db_error)?;
     Ok(Some(Stored {
         experiment,
         lease,
-        now: Timestamp(get(&row, 3)?),
+        now: Timestamp(get(&clock, 0)?),
     }))
 }
 
@@ -137,6 +142,20 @@ fn decode_status(status: String) -> Result<ExperimentStatus> {
 fn stored_seq(seq: i64) -> Result<u64> {
     u64::try_from(seq).map_err(|err| {
         Error::new(ErrorCode::Backend, "corrupt experiment seq in Postgres").with_source(err)
+    })
+}
+
+/// A stored experiment, read as text; text that does not decode is corrupt data.
+fn decode_experiment(text: &str) -> Result<Experiment> {
+    serde_json::from_str(text).map_err(|err| {
+        Error::new(ErrorCode::Backend, "corrupt experiment in Postgres").with_source(err)
+    })
+}
+
+/// A stored item result, read as text; text that does not decode is corrupt data.
+fn decode_result(text: &str) -> Result<ItemResult> {
+    serde_json::from_str(text).map_err(|err| {
+        Error::new(ErrorCode::Backend, "corrupt item result in Postgres").with_source(err)
     })
 }
 
@@ -297,7 +316,7 @@ impl ExperimentStore for PostgresStore {
                 &format!(
                     "SELECT tenant_id, id FROM krusta_experiments \
                      WHERE status IN ('pending', 'running') \
-                     AND COALESCE(lease_expires_at, created_at) <= {NOW} - $1::BIGINT \
+                     AND COALESCE(lease_expires_at, created_at) <= (SELECT {NOW} - $1::BIGINT) \
                      ORDER BY COALESCE(lease_expires_at, created_at), tenant_id, id \
                      LIMIT $2::BIGINT"
                 ),
@@ -591,38 +610,50 @@ impl ExperimentStore for PostgresStore {
             .start()
             .await
             .map_err(db_error)?;
-        let mut experiments = Vec::with_capacity(others.len() + 1);
-        let mut results = Vec::with_capacity(others.len() + 1);
+        // Rows as text: decoding them is CPU work for the blocking pool.
+        let mut stored: Vec<(String, Vec<(String, i64)>)> = Vec::with_capacity(others.len() + 1);
         for id in std::iter::once(baseline).chain(others) {
             let row = tx
                 .query_opt(
-                    "SELECT record FROM krusta_experiments WHERE tenant_id = $1 AND id = $2",
+                    "SELECT record::text FROM krusta_experiments \
+                     WHERE tenant_id = $1 AND id = $2",
                     &[&tenant.as_str(), &id.as_str()],
                 )
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| Error::not_found("experiment", id))?;
-            let Json(experiment): Json<Experiment> = get(&row, 0)?;
-            experiments.push(experiment);
             let rows = tx
                 .query(
-                    "SELECT record, NULL::json, seq FROM krusta_experiment_results \
+                    "SELECT record::text, seq FROM krusta_experiment_results \
                      WHERE tenant_id = $1 AND experiment_id = $2 ORDER BY item_id",
                     &[&tenant.as_str(), &id.as_str()],
                 )
                 .await
                 .map_err(db_error)?;
-            results.push(
-                rows.iter()
-                    .map(result_from_row)
-                    .collect::<Result<Vec<_>>>()?,
-            );
+            let results = rows
+                .iter()
+                .map(|row| Ok((get(row, 0)?, get(row, 1)?)))
+                .collect::<Result<Vec<_>>>()?;
+            stored.push((get(&row, 0)?, results));
         }
         tx.commit().await.map_err(db_error)?;
         drop(client);
         let page = page.clone();
-        // CPU work over every result: on the blocking pool, off the runtime.
         tokio::task::spawn_blocking(move || {
+            let mut experiments = Vec::with_capacity(stored.len());
+            let mut results = Vec::with_capacity(stored.len());
+            for (record, rows) in stored {
+                experiments.push(decode_experiment(&record)?);
+                let list = rows
+                    .into_iter()
+                    .map(|(record, seq)| {
+                        let mut result = decode_result(&record)?;
+                        result.seq = stored_seq(seq)?;
+                        Ok(result)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                results.push(list);
+            }
             ExperimentComparison::compute(experiments, &results, &page)
         })
         .await

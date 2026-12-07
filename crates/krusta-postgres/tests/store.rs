@@ -1860,6 +1860,12 @@ async fn corrupt_stored_experiments_are_backend_errors() {
             .await
             .unwrap_err(),
     );
+    backend(
+        store
+            .compare_experiments(&tenant, &base.id, std::slice::from_ref(&other.id), &page)
+            .await
+            .unwrap_err(),
+    );
     client
         .execute("UPDATE krusta_experiments SET record = '{}'::json", &[])
         .await
