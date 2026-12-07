@@ -278,6 +278,11 @@
           "type": "string"
         },
         {
+          "const": "mock_failed",
+          "description": "A run that serves tool calls from recorded mocks (an experiment item, RFC 0017)\nmade a call no mock covers, used up a tool's mocks, or called a tool without mocks\nwhile unmocked tools are denied. Running it again gives the same answer.",
+          "type": "string"
+        },
+        {
           "const": "model",
           "description": "The model provider failed or returned something unusable.",
           "type": "string"

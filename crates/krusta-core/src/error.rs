@@ -47,6 +47,10 @@ pub enum ErrorCode {
     /// A run or task reached a budget limit (RFC 0010). Retrying does not help; raise the
     /// budget.
     BudgetExceeded,
+    /// A run that serves tool calls from recorded mocks (an experiment item, RFC 0017)
+    /// made a call no mock covers, used up a tool's mocks, or called a tool without mocks
+    /// while unmocked tools are denied. Running it again gives the same answer.
+    MockFailed,
     /// The model provider failed or returned something unusable.
     Model,
     /// A tool failed while running.
@@ -78,6 +82,7 @@ impl ErrorCode {
             Self::PolicyDenied => 403,
             Self::NotFound | Self::RouteNotFound => 404,
             Self::Conflict => 409,
+            Self::MockFailed => 422,
             Self::RateLimited => 429,
             Self::Cancelled => 499,
             Self::Unsupported => 501,
@@ -100,6 +105,7 @@ impl ErrorCode {
             Self::RateLimited => "rate_limited",
             Self::PolicyDenied => "policy_denied",
             Self::BudgetExceeded => "budget_exceeded",
+            Self::MockFailed => "mock_failed",
             Self::Model => "model",
             Self::Tool => "tool",
             Self::Backend => "backend",
@@ -282,6 +288,20 @@ impl Error {
     /// ```
     pub fn budget_exceeded(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::BudgetExceeded, message)
+    }
+
+    /// A tool call of a run served from mocks matched no mock (RFC 0017).
+    ///
+    /// ```
+    /// use krusta_core::{Error, ErrorCode};
+    ///
+    /// let err = Error::mock_failed("`search` has no unused mock for these arguments");
+    /// assert_eq!(err.code(), ErrorCode::MockFailed);
+    /// assert!(!err.code().is_retryable());
+    /// assert_eq!(err.code().http_status(), 422);
+    /// ```
+    pub fn mock_failed(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MockFailed, message)
     }
 
     /// The model provider failed or returned something unusable.
@@ -471,6 +491,7 @@ mod tests {
             RateLimited,
             PolicyDenied,
             BudgetExceeded,
+            MockFailed,
             Model,
             Tool,
             Backend,
@@ -501,6 +522,7 @@ mod tests {
             (Error::rate_limited("m"), ErrorCode::RateLimited),
             (Error::policy_denied("m"), ErrorCode::PolicyDenied),
             (Error::budget_exceeded("m"), ErrorCode::BudgetExceeded),
+            (Error::mock_failed("m"), ErrorCode::MockFailed),
             (Error::model("m"), ErrorCode::Model),
             (Error::tool("m"), ErrorCode::Tool),
             (Error::unsupported("m"), ErrorCode::Unsupported),

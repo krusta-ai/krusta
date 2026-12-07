@@ -55,6 +55,7 @@ pub(crate) fn public_body(error: &Error) -> ErrorBody {
         | ErrorCode::RateLimited
         | ErrorCode::PolicyDenied
         | ErrorCode::BudgetExceeded
+        | ErrorCode::MockFailed
         | ErrorCode::Unsupported => return error.to_body(),
         // `ErrorCode` is non-exhaustive: hide anything added later until it is reviewed.
         _ => "error".to_owned(),
