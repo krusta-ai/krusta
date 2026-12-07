@@ -3,12 +3,13 @@
 //!
 //! The package migrations in `database/migrations` call [`create_tables`],
 //! [`create_queued_runs_table`], [`add_tenants`] and [`create_run_claims_tables`]; tests call
-//! them directly on a connection made without an app. A released migration never changes, so a table added later gets its
-//! own statements and its own migration.
+//! them directly on a connection made without an app. A released migration never changes,
+//! so a table added later gets its own statements and its own migration.
 //!
-//! The first two use `IF NOT EXISTS` and [`add_tenants`] skips tables that already have
-//! tenants, so the migrations also run on a PostgreSQL database where `krusta-postgres`
-//! already created the same tables. Timestamps are integer milliseconds everywhere.
+//! [`create_tables`], [`create_queued_runs_table`] and [`create_run_claims_tables`] use
+//! `IF NOT EXISTS` and [`add_tenants`] skips tables that already have tenants, so the
+//! migrations also run on a PostgreSQL database where `krusta-postgres` already created the
+//! same tables. Timestamps are integer milliseconds everywhere.
 
 use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode};

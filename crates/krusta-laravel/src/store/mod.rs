@@ -19,6 +19,37 @@ use krusta_core::{Error, ErrorCode, Result};
 use laravel::db::{self, AnyConnection, AnyRow, Driver, Json, Value};
 use serde_json::Map;
 
+/// The `UPDATE` of [`RunStore::transition_run`] on `$executor` (a connection or a
+/// transaction): replaces run `$id` of `$tenant` with `$to` when its stored status is
+/// `$from`. The status is a top-level string of the stored run (`RunStatus::as_str`).
+macro_rules! transition_query {
+    ($executor:expr, $dialect:expr, $tenant:expr, $id:expr, $from:expr, $to:expr) => {{
+        let (tenant, id) = ($tenant.as_str(), $id.as_str());
+        let from = $from.as_str();
+        let body = ::laravel::db::Value::json($to);
+        match $dialect {
+            Dialect::Postgres => ::laravel::db::query!(
+                $executor,
+                "UPDATE krusta_runs SET body = {body} \
+                 WHERE tenant_id = {tenant} AND id = {id} AND body ->> 'status' = {from}"
+            ),
+            // `JSON_UNQUOTE(JSON_EXTRACT(...))`: MariaDB has no `->>`.
+            Dialect::MySql => ::laravel::db::query!(
+                $executor,
+                "UPDATE krusta_runs SET body = {body} \
+                 WHERE tenant_id = {tenant} AND id = {id} \
+                   AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
+            ),
+            Dialect::Sqlite => ::laravel::db::query!(
+                $executor,
+                "UPDATE krusta_runs SET body = {body} \
+                 WHERE tenant_id = {tenant} AND id = {id} \
+                   AND json_extract(body, '$.status') = {from}"
+            ),
+        }
+    }};
+}
+
 mod claims;
 pub(crate) mod schema;
 #[cfg(test)]
@@ -62,9 +93,10 @@ const MESSAGE_CHUNK: usize = 500;
 ///   `true`. A connection built with `found_rows(false)` would answer `false` there.
 /// - Run claims (RFC 0012) are one row per run in `krusta_run_claims`, kept after a release
 ///   so generations keep growing. Every claim method that reads before it writes runs in
-///   one transaction (retried like checkpoints) that locks the run row, then the claim row,
-///   so a takeover and a fenced write never interleave; of several workers claiming one
-///   run, exactly one wins. SQLite has no row locks: there the transaction takes the
+///   one transaction (retried like checkpoints) that locks what it reads: `claim_run` and
+///   `transition_fenced_run` the run row, then the claim row; `renew_claim` and
+///   `put_fenced_checkpoint` the claim row. So a takeover and a fenced write never
+///   interleave, and of several workers claiming one run, exactly one wins. SQLite has no row locks: there the transaction takes the
 ///   database's write lock first. Expiry is read from the database clock on PostgreSQL,
 ///   MySQL and MariaDB, and from the process clock on SQLite. Named leases are rows of
 ///   `krusta_leases`.
@@ -623,43 +655,14 @@ impl RunStore for LaravelStore {
         from: RunStatus,
         to: &Run,
     ) -> Result<bool> {
-        if to.id != *id {
-            return Err(Error::invalid_input(format!(
-                "transition_run: run `{}` given for id `{id}`",
-                to.id
-            )));
-        }
-        ensure_same_tenant(tenant, &to.tenant_id)?;
+        claims::check_transition(tenant, id, to)?;
         let conn = &self.connection;
-        let (tenant, id) = (tenant.as_str(), id.as_str());
-        let from = from.as_str();
-        let body = Value::json(to);
         // One statement: the database compares the stored status and replaces the body
-        // atomically, under the row lock it takes for the update. The status is a top-level
-        // string of the stored run (`RunStatus::as_str`).
-        let updated = match self.dialect() {
-            Dialect::Postgres => db::query!(
-                conn,
-                "UPDATE krusta_runs SET body = {body} \
-                 WHERE tenant_id = {tenant} AND id = {id} AND body ->> 'status' = {from}"
-            ),
-            // `JSON_UNQUOTE(JSON_EXTRACT(...))`: MariaDB has no `->>`.
-            Dialect::MySql => db::query!(
-                conn,
-                "UPDATE krusta_runs SET body = {body} \
-                 WHERE tenant_id = {tenant} AND id = {id} \
-                   AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
-            ),
-            Dialect::Sqlite => db::query!(
-                conn,
-                "UPDATE krusta_runs SET body = {body} \
-                 WHERE tenant_id = {tenant} AND id = {id} \
-                   AND json_extract(body, '$.status') = {from}"
-            ),
-        }
-        .update()
-        .await
-        .map_err(backend)?;
+        // atomically, under the row lock it takes for the update.
+        let updated = transition_query!(conn, self.dialect(), tenant, id, from, to)
+            .update()
+            .await
+            .map_err(backend)?;
         // The primary key matches at most one row. MySQL counts matched rows (see the type's
         // docs), so writing an identical run is still `1`.
         Ok(updated == 1)
@@ -786,6 +789,6 @@ impl RunStore for LaravelStore {
     }
 
     async fn release_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
-        self.release_lease_of(name, owner).await
+        self.free_lease(name, owner).await
     }
 }

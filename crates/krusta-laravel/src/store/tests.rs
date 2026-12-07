@@ -228,6 +228,49 @@ async fn store_keeps_run_claims() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_claims_of_many_runs_all_win() {
+    for db in databases().await {
+        let tenant = TenantId::local();
+        let mut runs = Vec::new();
+        for _ in 0..32 {
+            let run = Run::for_agent(AgentId::try_from("agent").unwrap());
+            db.store.put_run(&run).await.unwrap();
+            runs.push(run.id);
+        }
+        let claims = runs.into_iter().enumerate().map(|(index, id)| {
+            let store = db.store.clone();
+            let tenant = tenant.clone();
+            tokio::spawn(async move {
+                let owner = WorkerId::try_from(format!("worker-{index}")).unwrap();
+                store
+                    .claim_run(&tenant, &id, &owner, ClaimTtl::DEFAULT)
+                    .await
+            })
+        });
+        for claim in futures_util::future::join_all(claims).await {
+            assert!(matches!(claim.unwrap(), Ok(ClaimOutcome::Claimed(_))));
+        }
+        db.drop().await;
+    }
+}
+
+#[test]
+fn postgres_claims_tables_match_krusta_postgres() {
+    // Statements without comments or blank lines, so only the SQL is compared.
+    fn statements(sql: &str) -> String {
+        sql.lines()
+            .filter(|line| !line.trim_start().starts_with("--") && !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let ours = statements(include_str!("sql/postgres_run_claims.sql"));
+    let theirs = statements(include_str!(
+        "../../../krusta-postgres/src/sql/store_0005_run_claims.sql"
+    ));
+    assert!(ours.starts_with(&theirs), "{ours}\n---\n{theirs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creating_the_claims_tables_again_keeps_the_claims() {
     for db in databases().await {
         let tenant = TenantId::local();

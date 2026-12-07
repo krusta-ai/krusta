@@ -1,12 +1,15 @@
 //! Run claims and named leases (RFC 0012) of [`LaravelStore`](super::LaravelStore).
 //!
 //! Every claim method that reads before it writes runs in one transaction and locks the
-//! rows it reads: the run row first, then the claim row, the order of `krusta-postgres`, so
-//! a claim and a fenced write never wait on each other in a cycle. PostgreSQL, MySQL and
-//! MariaDB lock with `SELECT ... FOR UPDATE` (or a shared lock where the row only has to stay
-//! current). SQLite has no row locks: a first statement that writes takes the database's
-//! write lock for the whole transaction, so two writers never both read and then fail to
-//! upgrade.
+//! rows it reads. `claim_run` and `transition_fenced_run` lock the run row, then the claim
+//! row (the order of `krusta-postgres`); `renew_claim` and `put_fenced_checkpoint` lock only
+//! the claim row. So a takeover and a fenced write never wait on each other in a cycle.
+//! PostgreSQL, MySQL and MariaDB lock with `SELECT ... FOR UPDATE`, or a shared lock where
+//! the claim only has to stay current. On MySQL and MariaDB a claim row is locked only once
+//! a plain read found it: a locking read of a missing row takes a gap lock, and two first
+//! claims of runs in the same gap would then deadlock on their inserts. SQLite has no row
+//! locks: a first statement that may write takes the database's write lock for the whole
+//! transaction, so two writers never both read and then fail to upgrade.
 //!
 //! Expiry is read from the database clock on PostgreSQL, MySQL and MariaDB, so every app
 //! server compares against one clock, and from the process clock on SQLite, whose database
@@ -103,7 +106,11 @@ fn stale(fence: &Fence) -> Error {
 async fn now(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::Result<Result<Timestamp>> {
     let sql = match dialect {
         Dialect::Postgres => "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT",
-        Dialect::MySql => "SELECT CAST(ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) AS SIGNED)",
+        // UTC and integer arithmetic: independent of the session time zone (a repeated
+        // daylight-saving hour) and of the 2038 limit of `UNIX_TIMESTAMP` on MariaDB.
+        Dialect::MySql => {
+            "SELECT TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000"
+        }
         Dialect::Sqlite => return Ok(Ok(Timestamp::now())),
     };
     let Some(row) = tx.query(sql).select_one().await? else {
@@ -163,6 +170,20 @@ async fn lock_claim(
 ) -> laravel::Result<Result<Option<StoredClaim>>> {
     lock_sqlite(tx, dialect).await?;
     let (tenant_id, run_id) = (tenant.as_str(), id.as_str());
+    if dialect == Dialect::MySql {
+        // A plain read first: a missing row is answered without a gap lock. The run row's
+        // lock (in `claim`) keeps another claim from inserting it meanwhile, and a fence of
+        // a run never claimed is never current.
+        let found = db::query!(
+            tx,
+            "SELECT 1 FROM krusta_run_claims WHERE tenant_id = {tenant_id} AND run_id = {run_id}"
+        )
+        .select_one()
+        .await?;
+        if found.is_none() {
+            return Ok(Ok(None));
+        }
+    }
     let query = match (dialect, share) {
         (Dialect::Postgres, true) => db::query!(
             tx,
@@ -211,7 +232,7 @@ async fn lock_current(
 }
 
 /// The `invalid_input` of a transition whose `to` is not run `id`, then the tenant check.
-fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
+pub(super) fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
     if to.id != *id {
         return Err(Error::invalid_input(format!(
             "transition_run: run `{}` given for id `{id}`",
@@ -219,46 +240,6 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
         )));
     }
     krusta_core::connector::ensure_same_tenant(tenant, &to.tenant_id)
-}
-
-/// Replaces run `id` with `body` when its stored status is `from`; whether it did. The
-/// statement of [`RunStore::transition_run`](krusta_core::connector::RunStore::transition_run),
-/// which runs it outside a transaction.
-async fn transition_in(
-    tx: &mut AnyTransaction<'_>,
-    dialect: Dialect,
-    tenant: &str,
-    id: &str,
-    from: RunStatus,
-    body: Value<'_>,
-) -> laravel::Result<bool> {
-    let from = from.as_str();
-    // The status is a top-level string of the stored run (`RunStatus::as_str`).
-    let updated = match dialect {
-        Dialect::Postgres => db::query!(
-            tx,
-            "UPDATE krusta_runs SET body = {body} \
-             WHERE tenant_id = {tenant} AND id = {id} AND body ->> 'status' = {from}"
-        ),
-        // `JSON_UNQUOTE(JSON_EXTRACT(...))`: MariaDB has no `->>`.
-        Dialect::MySql => db::query!(
-            tx,
-            "UPDATE krusta_runs SET body = {body} \
-             WHERE tenant_id = {tenant} AND id = {id} \
-               AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
-        ),
-        Dialect::Sqlite => db::query!(
-            tx,
-            "UPDATE krusta_runs SET body = {body} \
-             WHERE tenant_id = {tenant} AND id = {id} \
-               AND json_extract(body, '$.status') = {from}"
-        ),
-    }
-    .update()
-    .await?;
-    // The primary key matches at most one row. MySQL counts matched rows, so writing an
-    // identical run is still `1`.
-    Ok(updated == 1)
 }
 
 /// Inserts `checkpoint` when its `seq` is the next one of its run; how many rows it wrote.
@@ -329,6 +310,7 @@ pub(super) fn checkpoint_written(
 }
 
 impl LaravelStore {
+    /// Claims run `id` for `owner` (see `RunStore::claim_run`).
     pub(super) async fn claim(
         &self,
         tenant: &TenantId,
@@ -403,6 +385,7 @@ impl LaravelStore {
             .map_err(backend)?
     }
 
+    /// Extends the claim of `fence` by `ttl` from now.
     pub(super) async fn renew(
         &self,
         tenant: &TenantId,
@@ -448,6 +431,7 @@ impl LaravelStore {
             .map_err(backend)?
     }
 
+    /// Gives up the claim of `fence`; nothing when it is no longer held.
     pub(super) async fn release(&self, tenant: &TenantId, fence: &Fence) -> Result<()> {
         let conn = &self.connection;
         let (tenant, run_id) = (tenant.as_str(), fence.run_id().as_str());
@@ -465,6 +449,7 @@ impl LaravelStore {
         Ok(())
     }
 
+    /// Writes the next checkpoint while `fence` is current.
     pub(super) async fn fenced_checkpoint(
         &self,
         tenant: &TenantId,
@@ -488,6 +473,7 @@ impl LaravelStore {
         checkpoint_written(result, checkpoint)
     }
 
+    /// Transitions run `id` while `fence` is current.
     pub(super) async fn transition_fenced(
         &self,
         tenant: &TenantId,
@@ -505,15 +491,16 @@ impl LaravelStore {
                 // took its claim with it, so the fence check answers for it.
                 lock_run(tx, dialect, tenant.as_str(), id.as_str()).await?;
                 check!(lock_current(tx, dialect, tenant, fence).await?);
-                let body = Value::json(to);
-                transition_in(tx, dialect, tenant.as_str(), id.as_str(), from, body)
-                    .await
-                    .map(Ok)
+                let updated = transition_query!(tx, dialect, tenant, id, from, to)
+                    .update()
+                    .await?;
+                Ok(Ok(updated == 1))
             })
             .await
             .map_err(backend)?
     }
 
+    /// Claims that lapsed at least `grace` ago, after `after`, oldest first.
     pub(super) async fn lapsed_claims(
         &self,
         grace: Duration,
@@ -596,82 +583,67 @@ impl LaravelStore {
             .collect()
     }
 
+    /// Takes a free or expired lease, or keeps one `owner` holds; changes nothing while
+    /// another owner holds it live.
     pub(super) async fn hold(
         &self,
         name: &LeaseName,
         owner: &WorkerId,
         ttl: ClaimTtl,
     ) -> Result<Option<NamedLease>> {
-        // Two workers taking a new name both find no row and insert: the primary key fails
-        // one of them, and its second attempt finds the winner's row.
-        match self.hold_once(name, owner, ttl).await {
-            Err(error) if db::is_unique_violation(&error) => {
-                self.hold_once(name, owner, ttl).await.map_err(backend)?
-            }
-            result => result.map_err(backend)?,
-        }
-    }
-
-    /// Takes a free or expired lease, or keeps one `owner` holds; changes nothing while
-    /// another owner holds it live.
-    async fn hold_once(
-        &self,
-        name: &LeaseName,
-        owner: &WorkerId,
-        ttl: ClaimTtl,
-    ) -> laravel::Result<Result<Option<NamedLease>>> {
         let dialect = self.dialect();
         self.connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
-                lock_sqlite(tx, dialect).await?;
-                let lease_name = name.as_str();
-                let held = match dialect {
-                    Dialect::Postgres | Dialect::MySql => db::query!(
-                        tx,
-                        "SELECT owner, expires_at FROM krusta_leases WHERE name = {lease_name} \
-                         FOR UPDATE"
-                    ),
-                    Dialect::Sqlite => db::query!(
-                        tx,
-                        "SELECT owner, expires_at FROM krusta_leases WHERE name = {lease_name}"
-                    ),
-                }
-                .select_one()
-                .await?;
                 let now = check!(now(tx, dialect).await?);
                 let lease = NamedLease::new(name.clone(), owner.clone(), ttl.expires_at(now));
-                let (holder, expires_at) = (owner.as_str(), lease.expires_at.as_millis());
-                match held {
-                    None => {
-                        db::query!(
-                            tx,
-                            "INSERT INTO krusta_leases (name, owner, expires_at) \
-                             VALUES ({lease_name}, {holder}, {expires_at})"
-                        )
-                        .insert()
-                        .await?;
-                    }
-                    Some(row) => {
-                        let stored_owner: String = check!(get(&row, 0));
-                        let stored_expiry: i64 = check!(get(&row, 1));
-                        if stored_owner != holder && now.as_millis() < stored_expiry {
-                            return Ok(Ok(None));
-                        }
-                        db::query!(
-                            tx,
-                            "UPDATE krusta_leases SET owner = {holder}, \
-                             expires_at = {expires_at} WHERE name = {lease_name}"
-                        )
-                        .update()
-                        .await?;
-                    }
+                let (lease_name, holder) = (name.as_str(), owner.as_str());
+                let (expires_at, now) = (lease.expires_at.as_millis(), now.as_millis());
+                // One upsert, like `krusta-postgres`: two workers taking a new name both
+                // insert, and the primary key makes one of them update instead.
+                match dialect {
+                    Dialect::Postgres | Dialect::Sqlite => db::query!(
+                        tx,
+                        "INSERT INTO krusta_leases (name, owner, expires_at) \
+                         VALUES ({lease_name}, {holder}, {expires_at}) \
+                         ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, \
+                         expires_at = excluded.expires_at \
+                         WHERE krusta_leases.owner = excluded.owner \
+                         OR krusta_leases.expires_at <= {now}"
+                    ),
+                    // Assignments run left to right: once `owner` is ours (kept or taken),
+                    // `expires_at` moves; otherwise both stay.
+                    Dialect::MySql => db::query!(
+                        tx,
+                        "INSERT INTO krusta_leases (name, owner, expires_at) \
+                         VALUES ({lease_name}, {holder}, {expires_at}) \
+                         ON DUPLICATE KEY UPDATE \
+                         owner = IF(owner = VALUES(owner) OR expires_at <= {now}, \
+                                    VALUES(owner), owner), \
+                         expires_at = IF(owner = VALUES(owner), VALUES(expires_at), expires_at)"
+                    ),
                 }
-                Ok(Ok(Some(lease)))
+                .statement()
+                .await?;
+                // The upsert's row count differs between databases (MySQL counts an update
+                // as 2), so the row says who holds the lease now.
+                let held = db::query!(
+                    tx,
+                    "SELECT owner FROM krusta_leases WHERE name = {lease_name}"
+                )
+                .select_one()
+                .await?;
+                let Some(row) = held else {
+                    return Ok(Err(Error::internal("the lease upsert left no row")));
+                };
+                let held_by: String = check!(get(&row, 0));
+                Ok(Ok((held_by == holder).then_some(lease)))
             })
             .await
+            .map_err(backend)?
     }
 
-    pub(super) async fn release_lease_of(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
+    /// Frees lease `name` if `owner` holds it.
+    pub(super) async fn free_lease(&self, name: &LeaseName, owner: &WorkerId) -> Result<()> {
         let conn = &self.connection;
         let (name, owner) = (name.as_str(), owner.as_str());
         db::query!(
