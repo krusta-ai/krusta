@@ -13,9 +13,10 @@ use futures_util::FutureExt;
 use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
 use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
+use krusta_core::claim::{ClaimOutcome, ClaimTtl};
 use krusta_core::connector::{AuditSink, QueuedRun, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::Principal;
@@ -31,6 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use crate::access;
+use crate::claims::{self, HeldClaim};
 use crate::error::public_error_body;
 use crate::scoped::Scoped;
 
@@ -50,6 +52,9 @@ pub struct StreamConfig {
     /// until they are resumed to completion or cancelled, except runs started with
     /// [`RunManager::start_stored`], which leave when their segment ends.
     pub max_live_runs: usize,
+    /// How long the claim of a run started with [`RunManager::start_stored`] lasts unless
+    /// renewed (RFC 0012); renewed every third of it. Default 15 seconds.
+    pub claim_ttl: ClaimTtl,
 }
 
 impl Default for StreamConfig {
@@ -59,6 +64,7 @@ impl Default for StreamConfig {
             retain_finished_for: Duration::from_secs(300),
             keep_alive: Duration::from_secs(15),
             max_live_runs: 10_000,
+            claim_ttl: ClaimTtl::DEFAULT,
         }
     }
 }
@@ -88,6 +94,13 @@ impl StreamConfig {
     #[must_use]
     pub fn max_live_runs(mut self, max: usize) -> Self {
         self.max_live_runs = max;
+        self
+    }
+
+    /// Sets [`StreamConfig::claim_ttl`].
+    #[must_use]
+    pub fn claim_ttl(mut self, ttl: ClaimTtl) -> Self {
+        self.claim_ttl = ttl;
         self
     }
 
@@ -143,6 +156,8 @@ struct EntryState {
     usage_source: UsageSource,
     /// Whether a queued run's final state was stored and the run left the table.
     release: Release,
+    /// The status of the run as this server last stored it: the `from` of a fenced write.
+    stored_status: RunStatus,
 }
 
 /// Where a run started from a queue is in leaving the table. Runs started by requests
@@ -339,6 +354,9 @@ struct Entry {
     cancel: watch::Sender<bool>,
     /// Serializes writes to the store; each write takes the latest snapshot.
     persist: tokio::sync::Mutex<()>,
+    /// The run's claim, for a run started from a queue on a store that keeps claims. Every
+    /// write of the run then carries its fence.
+    claim: Option<HeldClaim>,
 }
 
 impl Entry {
@@ -366,6 +384,8 @@ pub struct RunManager {
     runs: Mutex<HashMap<LiveKey, Arc<Entry>>>,
     /// Where approvals and denied accesses are recorded, when configured.
     audit: Option<Arc<dyn AuditSink>>,
+    /// This server's identity when it claims runs.
+    worker: WorkerId,
 }
 
 /// How long the server waits for an [`AuditSink`] to record one event.
@@ -375,6 +395,7 @@ impl std::fmt::Debug for RunManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunManager")
             .field("config", &self.config)
+            .field("worker", &self.worker)
             .finish_non_exhaustive()
     }
 }
@@ -390,6 +411,7 @@ impl RunManager {
             config,
             runs: Mutex::new(HashMap::new()),
             audit,
+            worker: WorkerId::generate(),
         }
     }
 
@@ -560,7 +582,7 @@ impl RunManager {
         run.transition(RunStatus::Running)?;
 
         let run_id = run.id.clone();
-        let entry = self.insert(run, agent, Origin::Request);
+        let entry = self.insert(run, agent, Origin::Request, None);
         // The drive task runs on its own; nothing waits for it.
         drop(self.spawn_drive(Arc::clone(&entry), stream));
         self.persist(&entry).await;
@@ -577,9 +599,16 @@ impl RunManager {
     }
 
     /// Puts a run that was just started into the table.
-    fn insert(&self, run: Run, agent: Arc<dyn AgentRunner>, origin: Origin) -> Arc<Entry> {
+    fn insert(
+        &self,
+        run: Run,
+        agent: Arc<dyn AgentRunner>,
+        origin: Origin,
+        claim: Option<HeldClaim>,
+    ) -> Arc<Entry> {
         let run_id = run.id.clone();
         let tenant_id = run.tenant_id.clone();
+        let stored_status = run.status();
         let entry = Arc::new(Entry {
             tenant_id: tenant_id.clone(),
             owner: run.owner.clone(),
@@ -596,10 +625,12 @@ impl RunManager {
                 suspension: None,
                 usage_source: UsageSource::RunFinished,
                 release: Release::InTable,
+                stored_status,
             }),
             version: watch::Sender::new(0),
             cancel: watch::Sender::new(false),
             persist: tokio::sync::Mutex::new(()),
+            claim,
         });
         self.runs().insert((tenant_id, run_id), Arc::clone(&entry));
         entry
@@ -667,6 +698,13 @@ impl RunManager {
     /// The work runs in its own task, like [`RunManager::start`]: a caller that goes away
     /// never leaves the run `running` with nothing driving it.
     ///
+    /// On a store that keeps run claims (RFC 0012), the run is claimed first and only the
+    /// worker that claims it starts it (`Ok(None)` for the others). The claim lasts
+    /// [`StreamConfig::claim_ttl`] and is renewed on a task of its own every third of it;
+    /// every write of the run carries the claim's fence, and the claim is released once the
+    /// run is stored at the end of its segment. If another worker takes the run, this one
+    /// stops it, stores nothing more, and [`StoredRunGuard::wait`] fails with `conflict`.
+    ///
     /// [`RunStore::transition_run`]: krusta_core::connector::RunStore::transition_run
     pub async fn start_stored(
         self: &Arc<Self>,
@@ -722,13 +760,27 @@ impl RunManager {
         })?;
         self.check_capacity()?;
 
-        let mut running = run;
-        running.transition(RunStatus::Running)?;
-        if !store
-            .transition_run(&run_id, RunStatus::Pending, &running)
-            .await?
-        {
+        let Some(claim) = self.claim_stored(&tenant, &run_id).await? else {
             return Ok(None);
+        };
+
+        let mut running = run;
+        if let Err(err) = running.transition(RunStatus::Running) {
+            if let Some(held) = &claim {
+                held.release(self.store.as_ref()).await;
+            }
+            return Err(err);
+        }
+        let moved = self
+            .transition_stored(&tenant, &running, RunStatus::Pending, claim.as_ref())
+            .await;
+        if !matches!(moved, Ok(true)) {
+            // Not moved: the run is unchanged, so the claim is released. An error may hide
+            // a write that went through: the claim is left to lapse, for recovery.
+            if let Some(held) = &claim {
+                held.finish(self.store.as_ref(), moved.is_ok()).await;
+            }
+            return moved.map(|_| None);
         }
 
         let input = RunInput::new(run_id.clone(), messages)
@@ -738,25 +790,11 @@ impl RunManager {
         let stream = match start_agent(agent.as_ref(), input).await {
             Ok(stream) => stream,
             Err(err) => {
-                let mut failed = running;
-                failed.fail(&Error::from(crate::error::public_body(&err)))?;
-                // Conditional: a run cancelled meanwhile stays cancelled. A cleanup error is
-                // logged and never hides the agent's error.
-                match store
-                    .transition_run(&run_id, RunStatus::Running, &failed)
-                    .await
-                {
-                    Ok(_) => self.delete_queued_run(&tenant, &run_id).await,
-                    // The run stays `running`: keep its record, like any unfinished run.
-                    Err(store_err) => {
-                        log_store_error(&run_id, &store_err, "could not store the failed run");
-                    }
-                }
-                return Err(err);
+                return Err(self.fail_start(&tenant, running, err, claim.as_ref()).await);
             }
         };
         // The run is already stored as `running`: nothing to persist yet.
-        let entry = self.insert(running, agent, Origin::Queued);
+        let entry = self.insert(running, agent, Origin::Queued, claim);
         let drive = self.spawn_drive(Arc::clone(&entry), stream);
         Ok(Some(StoredRunGuard {
             manager: self,
@@ -764,6 +802,88 @@ impl RunManager {
             drive: Some(drive),
             span: tracing::Span::current(),
         }))
+    }
+
+    /// Stores `running` as failed with the agent's start error `err`, deletes its queued-run
+    /// record, gives up its claim, and returns `err`. Conditional: a run cancelled meanwhile
+    /// stays cancelled. A cleanup error is logged and never hides the agent's error. When
+    /// the failed run cannot be stored, the run stays `running` with its record, like any
+    /// unfinished run, and its claim is left to lapse so recovery restarts it.
+    async fn fail_start(
+        &self,
+        tenant: &TenantId,
+        running: Run,
+        err: Error,
+        claim: Option<&HeldClaim>,
+    ) -> Error {
+        let run_id = running.id.clone();
+        let mut failed = running;
+        if let Err(fail_err) = failed.fail(&Error::from(crate::error::public_body(&err))) {
+            if let Some(held) = claim {
+                held.abandon();
+            }
+            return fail_err;
+        }
+        let stored = match self
+            .transition_stored(tenant, &failed, RunStatus::Running, claim)
+            .await
+        {
+            Ok(_) => {
+                self.delete_queued_run(tenant, &run_id).await;
+                true
+            }
+            Err(store_err) => {
+                log_store_error(&run_id, &store_err, "could not store the failed run");
+                false
+            }
+        };
+        if let Some(held) = claim {
+            held.finish(self.store.as_ref(), stored).await;
+        }
+        err
+    }
+
+    /// Claims a stored run before it starts, so of two workers given the same job only one
+    /// runs it, and a worker that loses the run later cannot overwrite it (RFC 0012).
+    /// `Ok(None)` when another worker holds the run or it finished; `Ok(Some(None))` when
+    /// the store cannot keep claims, so the run runs unclaimed.
+    async fn claim_stored(
+        &self,
+        tenant: &TenantId,
+        run_id: &RunId,
+    ) -> Result<Option<Option<HeldClaim>>> {
+        let ttl = self.config.claim_ttl;
+        let taken_at = tokio::time::Instant::now();
+        match claims::claim(self.store.as_ref(), tenant, run_id, &self.worker, ttl).await? {
+            None => Ok(Some(None)),
+            Some(ClaimOutcome::Claimed(claim)) => Ok(Some(Some(HeldClaim::keep(
+                Arc::clone(&self.store),
+                &claim,
+                ttl,
+                taken_at,
+            )))),
+            Some(_) => Ok(None),
+        }
+    }
+
+    /// Replaces the stored run with `to` if its status is `from`, under `claim`'s fence
+    /// when the run has one. Bound to `tenant`, the entry's tenant, not `to`'s own field.
+    async fn transition_stored(
+        &self,
+        tenant: &TenantId,
+        to: &Run,
+        from: RunStatus,
+        claim: Option<&HeldClaim>,
+    ) -> Result<bool> {
+        match claim {
+            Some(held) if held.is_lost() => Err(claims::lost_error(held.fence())),
+            Some(held) => {
+                self.store
+                    .transition_fenced_run(tenant, &to.id, from, to, held.fence())
+                    .await
+            }
+            None => self.store_in(tenant).transition_run(&to.id, from, to).await,
+        }
     }
 
     /// Cleans up after a guard dropped before `wait` returned, or a drive task that died:
@@ -1358,6 +1478,12 @@ impl RunManager {
             return;
         }
         let write_error = self.write(entry).await.err();
+        // A run whose final state could not be stored stays active in the store: its claim
+        // is left to lapse, so recovery restarts it, instead of released.
+        if let Some(held) = &entry.claim {
+            held.finish(self.store.as_ref(), write_error.is_none())
+                .await;
+        }
         let key = {
             let mut state = entry.lock();
             state.release = Release::Left { write_error };
@@ -1372,10 +1498,28 @@ impl RunManager {
     /// Writes the entry's latest snapshot; the caller holds the write turn. A failed write
     /// is logged and returned.
     async fn write(&self, entry: &Entry) -> Result<()> {
-        let run = entry.lock().run.clone();
-        // Bound to the entry's copy of the tenant, not the snapshot's own field, so a
-        // snapshot whose tenant changed is refused instead of written.
-        if let Err(err) = self.store_in(&entry.tenant_id).put_run(&run).await {
+        let (run, from) = {
+            let state = entry.lock();
+            (state.run.clone(), state.stored_status)
+        };
+        let written = match &entry.claim {
+            // Bound to the entry's copy of the tenant, not the snapshot's own field, so a
+            // snapshot whose tenant changed is refused instead of written.
+            None => self.store_in(&entry.tenant_id).put_run(&run).await,
+            // Fenced: refused once another worker took the run, and conditional on the
+            // status this server stored last, so a cancel from another process is kept.
+            Some(held) => self
+                .transition_stored(&entry.tenant_id, &run, from, Some(held))
+                .await
+                .map(|moved| {
+                    if moved {
+                        entry.lock().stored_status = run.status();
+                    } else {
+                        tracing::warn!(run_id = %run.id, "the stored run changed meanwhile; kept it");
+                    }
+                }),
+        };
+        if let Err(err) = written {
             log_store_error(&run.id, &err, "could not store run");
             return Err(err);
         }
@@ -1410,6 +1554,14 @@ impl RunManager {
             let next = tokio::select! {
                 biased;
                 () = cancelled(&mut cancel) => break Outcome::Cancelled,
+                () = claim_lost(entry.claim.as_ref()) => {
+                    let fence = entry.claim.as_ref().map(HeldClaim::fence);
+                    let err = fence.map_or_else(
+                        || Error::internal("the run lost a claim it did not hold"),
+                        claims::lost_error,
+                    );
+                    break Outcome::Failed(err.to_body(), None);
+                }
                 next = AssertUnwindSafe(stream.next()).catch_unwind() => next,
             };
             let event = match next {
@@ -1693,6 +1845,14 @@ enum Outcome {
     Cancelled,
     Failed(ErrorBody, Option<Usage>),
     Suspended { reason: String, payload: Value },
+}
+
+/// Completes when the run's claim is lost; never for a run without a claim.
+async fn claim_lost(claim: Option<&HeldClaim>) {
+    match claim {
+        Some(held) => held.lost().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Completes once the cancel flag is set.

@@ -1,0 +1,86 @@
+{
+  "$defs": {
+    "AggregateRow": {
+      "description": "One group in one bucket.",
+      "properties": {
+        "bucket_start_ms": {
+          "description": "Bucket start in milliseconds since the Unix epoch; absent without buckets.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "group": {
+          "description": "One value per dimension, in order; `null` when the span had no value.",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GroupValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "values": {
+          "description": "One value per measure, in order; `null` when no span had a value.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "group",
+        "values"
+      ],
+      "type": "object"
+    },
+    "GroupValue": {
+      "anyOf": [
+        {
+          "description": "A boolean.",
+          "type": "boolean"
+        },
+        {
+          "description": "A number.",
+          "type": "number"
+        },
+        {
+          "description": "A string.",
+          "type": "string"
+        }
+      ],
+      "description": "A value in an aggregation result: a JSON scalar of any length, or `null` when the\nspan had no value for the dimension."
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AggregateResult.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to an [`AggregateQuery`].",
+  "properties": {
+    "rows": {
+      "description": "One row per group and bucket, by bucket start, then by the first measure\ndescending.",
+      "items": {
+        "$ref": "#/$defs/AggregateRow"
+      },
+      "type": "array"
+    },
+    "truncated": {
+      "default": false,
+      "description": "Whether groups beyond `limit` were left out.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "rows"
+  ],
+  "title": "AggregateResult",
+  "type": "object"
+}
