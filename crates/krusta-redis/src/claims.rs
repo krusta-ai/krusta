@@ -169,30 +169,55 @@ return 1
     )
 });
 
-/// Lists lapsed claims, oldest expiry first: unreleased claims (the members of the lapsed
-/// index) that expired `grace` ago or more, of runs that exist and are not terminal. A
-/// member whose run is gone or terminal leaves the index on the way, so the scan does not
-/// grow with finished runs whose worker died before releasing.
+/// Lists lapsed claims, oldest expiry first, then by member: unreleased claims (the
+/// members of the lapsed index) that expired `grace` ago or more, of runs that exist and
+/// are not terminal. With a cursor, only the members after it: a later expiry, or the same
+/// expiry and a later member. A member whose run is gone or terminal leaves the index on
+/// the way, so the scan does not grow with finished runs whose worker died before
+/// releasing.
 ///
-/// KEYS: lapsed index. ARGV: grace (ms), limit, store prefix, then the terminal statuses.
-/// Returns `{member, owner, generation, expires_at, takeovers}` for each, where a member
-/// is `<tenant>/<run_id>`.
+/// KEYS: lapsed index. ARGV: grace (ms), limit, store prefix, the cursor's expiry and
+/// member (both empty without a cursor), then the terminal statuses. Returns
+/// `{member, owner, generation, expires_at, takeovers}` for each, where a member is
+/// `<tenant>/<run_id>`.
 pub(crate) static LIST_LAPSED_CLAIMS: LazyLock<Script> = LazyLock::new(|| {
     script(
         r"
 local cutoff = int(now - tonumber(ARGV[1]))
 local limit = tonumber(ARGV[2])
+local after_score = tonumber(ARGV[4])
+local after_member = ARGV[5]
+-- Byte order, as the index orders members of one score; `<` on strings follows the
+-- server's locale.
+local function not_after(a, b)
+  local n = math.min(#a, #b)
+  for k = 1, n do
+    local x, y = string.byte(a, k), string.byte(b, k)
+    if x ~= y then
+      return x < y
+    end
+  end
+  return #a <= #b
+end
+local min = '-inf'
+if after_score then
+  min = int(after_score)
+end
 local out = {}
 local offset = 0
 while #out < limit do
-  local batch = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', cutoff, 'LIMIT', offset, 100)
+  local batch = redis.call('ZRANGEBYSCORE', KEYS[1], min, cutoff, 'WITHSCORES', 'LIMIT', offset, 100)
   if #batch == 0 then
     break
   end
+  local seen = #batch / 2
   local removed = 0
-  for _, member in ipairs(batch) do
+  for i = 1, #batch, 2 do
+    local member = batch[i]
+    local score = tonumber(batch[i + 1])
     local slash = string.find(member, '/', 1, true)
-    if slash then
+    local skipped = after_score and score == after_score and not_after(member, after_member)
+    if slash and not skipped then
       local base = ARGV[3] .. 't/' .. string.sub(member, 1, slash - 1) .. '/'
       local id = string.sub(member, slash + 1)
       local stored = redis.call('GET', base .. 'run:' .. id)
@@ -200,8 +225,8 @@ while #out < limit do
       if active then
         local ok, run = pcall(cjson.decode, stored)
         if ok and type(run) == 'table' then
-          for i = 4, #ARGV do
-            if run.status == ARGV[i] then
+          for j = 6, #ARGV do
+            if run.status == ARGV[j] then
               active = false
             end
           end
@@ -223,7 +248,7 @@ while #out < limit do
       end
     end
   end
-  offset = offset + #batch - removed
+  offset = offset + seen - removed
 end
 return out
 ",

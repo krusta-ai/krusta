@@ -20,7 +20,8 @@ use serde_json::{Map, Value};
 
 use crate::audit::AuditEvent;
 use crate::claim::{
-    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+    ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim, ensure_fence_for,
+    lapse_grace,
 };
 use crate::connector::{
     AuditSink, Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease,
@@ -466,7 +467,12 @@ impl RunStore for MemoryStore {
         Ok(state.transition(tenant, id, from, to))
     }
 
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
         let grace = lapse_grace(grace)?;
         let state = lock(&self.state)?;
         let now = Timestamp::now().as_millis();
@@ -483,6 +489,12 @@ impl RunStore for MemoryStore {
                     .is_some_and(|run| !run.status().is_terminal())
             })
             .map(|(_, stored)| stored.claim.clone())
+            .filter(|claim| {
+                after.is_none_or(|after| {
+                    (claim.expires_at, &claim.tenant_id, &claim.run_id)
+                        > (after.expires_at, &after.tenant_id, &after.run_id)
+                })
+            })
             .collect();
         lapsed.sort_by(|a, b| {
             (a.expires_at, &a.tenant_id, &a.run_id).cmp(&(b.expires_at, &b.tenant_id, &b.run_id))

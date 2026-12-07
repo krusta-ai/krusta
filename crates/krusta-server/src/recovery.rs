@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use krusta_core::claim::{ClaimTtl, RunClaim};
+use krusta_core::claim::{ClaimTtl, LapsedCursor, RunClaim};
 use krusta_core::id::{LeaseName, RunId};
 use krusta_core::run::RunTarget;
 use krusta_core::{Error, ErrorCode, Result};
@@ -50,8 +50,8 @@ pub struct RecoveryConfig {
     /// How long after a claim expires its run is restarted, at most one day. Default 30
     /// seconds.
     pub grace: Duration,
-    /// Most lapsed claims a round looks at, oldest first, whether or not this server can
-    /// restart their runs. Default 100.
+    /// How many lapsed claims a round reads at a time, oldest first. A round pages
+    /// through all of them, past those whose runs this server cannot restart. Default 100.
     pub batch: u32,
 }
 
@@ -186,10 +186,12 @@ fn log_failed_round(err: &Error) {
 /// One round: takes or keeps the leader lease and, holding it, restarts the lapsed runs
 /// this server has the agent for. Returns how many it restarted.
 ///
-/// A leader that skipped a run, for want of its agent or because it is at capacity (which
-/// ends the round), gives the lease up after the round, so that another server can lead
-/// the next one and restart it. Restarts run one after another: a round that outlasts the
-/// lease may overlap the next leader's, which is harmless since `claim_run` decides.
+/// The round pages through every lapsed claim, so runs that this server cannot restart
+/// never hide the ones it can. A leader that skipped a run, for want of its agent or
+/// because it is at capacity (which ends the round), gives the lease up after the round,
+/// so that another server can lead the next one and restart it. Restarts run one after
+/// another: a round that outlasts the lease may overlap the next leader's, which is
+/// harmless since `claim_run` decides.
 pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Result<usize> {
     let store = state.store();
     let runs = state.runs();
@@ -201,22 +203,60 @@ pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Resul
     {
         return Ok(0);
     }
-    let (mut restarted, mut skipped) = (0, false);
-    for lapsed in store.list_lapsed_claims(config.grace, config.batch).await? {
+    let mut tally = Tally::default();
+    let listed = restart_all(state, config, &mut tally).await;
+    if tally.skipped {
+        release_lease(state).await;
+    }
+    listed.map(|()| tally.restarted)
+}
+
+/// What a round did so far.
+#[derive(Default)]
+struct Tally {
+    /// Runs restarted here.
+    restarted: usize,
+    /// Whether a run was left for another server.
+    skipped: bool,
+}
+
+/// Restarts the lapsed runs this server can, page by page of [`RecoveryConfig::batch`]
+/// claims, oldest first. Claims it cannot restart are paged past, so they never hide the
+/// newer ones. Stops at the end of the list, or when this server is at capacity.
+async fn restart_all(
+    state: &ServerState,
+    config: &RecoveryConfig,
+    tally: &mut Tally,
+) -> Result<()> {
+    let mut after: Option<LapsedCursor> = None;
+    loop {
+        let page = state
+            .store()
+            .list_lapsed_claims(config.grace, after.as_ref(), config.batch)
+            .await?;
+        let full_page = u32::try_from(page.len()).is_ok_and(|len| len >= config.batch);
+        after = page.last().map(LapsedCursor::after);
+        if !restart_page(state, page, tally).await || !full_page {
+            return Ok(());
+        }
+    }
+}
+
+/// Restarts the runs of one page of lapsed claims. `false` when this server is at
+/// capacity, which ends the round.
+async fn restart_page(state: &ServerState, page: Vec<RunClaim>, tally: &mut Tally) -> bool {
+    for lapsed in page {
         match restart_detached(state, lapsed).await {
-            Restart::Started => restarted += 1,
+            Restart::Started => tally.restarted += 1,
             Restart::NotNeeded | Restart::Failed => {}
-            Restart::NoAgent => skipped = true,
+            Restart::NoAgent => tally.skipped = true,
             Restart::Full => {
-                skipped = true;
-                break;
+                tally.skipped = true;
+                return false;
             }
         }
     }
-    if skipped {
-        release_lease(state).await;
-    }
-    Ok(restarted)
+    true
 }
 
 /// How long [`Server::serve`](crate::Server::serve) waits to give the leader lease up
