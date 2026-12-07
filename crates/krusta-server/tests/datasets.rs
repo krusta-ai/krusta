@@ -534,3 +534,53 @@ async fn a_write_may_be_larger_than_the_default_body_limit() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_input");
 }
+
+#[tokio::test]
+async fn a_write_must_be_declared_as_json() {
+    let router = server();
+    let id = create(&router, "faq").await;
+    let uri = format!("/v1/datasets/{id}/items");
+    let body = json!({"upsert": [{"input": "hi"}]}).to_string();
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, "Bearer acme:owner");
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = router
+            .clone()
+            .oneshot(builder.body(Body::from(body.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{content_type:?}"
+        );
+    }
+    // Nothing was written; a JSON type with parameters is accepted.
+    let (_, dataset) = call(
+        &router,
+        OWNER,
+        Method::GET,
+        &format!("/v1/datasets/{id}"),
+        None,
+    )
+    .await;
+    assert!(dataset.get("latest_version").is_none());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(&uri)
+        .header(header::AUTHORIZATION, "Bearer acme:owner")
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}

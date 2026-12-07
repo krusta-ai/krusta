@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,11 +28,11 @@ use crate::access::require_tenant_owner;
 use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+use crate::state::ServerState;
 
 /// Largest body of a batch write (`POST /v1/datasets/{id}/items`): 64 MiB (RFC 0017).
 /// Other dataset routes keep Axum's default limit (2 MiB).
 const MAX_WRITE_BODY_BYTES: usize = 64 * 1024 * 1024;
-use crate::state::ServerState;
 
 /// The dataset routes, under `/v1`.
 pub(crate) fn routes() -> Router<ServerState> {
@@ -75,9 +75,9 @@ async fn tenant_owner_only(
     }
 }
 
-/// The dataset store and the caller's tenant, once the caller may use datasets. The
-/// role is checked first, so a caller without it learns nothing, not even whether the
-/// server keeps datasets.
+/// The dataset store and the caller's tenant. [`tenant_owner_only`] has already checked
+/// the role before any extractor ran; checking it again here is a cheap backstop, so a
+/// handler can never be reached without it (for example if the layer were dropped).
 fn datasets(
     state: &ServerState,
     context: &RequestContext,
@@ -202,10 +202,12 @@ async fn write_items(
     State(state): State<ServerState>,
     ApiPath(dataset_id): ApiPath<String>,
     CallerContext(context): CallerContext,
+    headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<ItemWriteResult>> {
     let (store, tenant) = datasets(&state, &context)?;
     let dataset_id: DatasetId = id(dataset_id)?;
+    require_json(&headers)?;
     let write = parse_write(body).await?;
     // The store validates the write (`ItemWrite::validate`), off the runtime where it can.
     let version = store.write_items(&tenant, &dataset_id, &write).await?;
@@ -262,4 +264,27 @@ async fn parse_write(body: Result<Bytes, BytesRejection>) -> ApiResult<ItemWrite
         .map_err(|err| {
             ApiError(Error::invalid_input(format!("invalid write: {err}")).with_source(err))
         })
+}
+
+/// Refuses a body that is not declared as JSON (`application/json` or a `+json` type),
+/// as the other JSON routes do through Axum's `Json`: a browser sends a cross-origin
+/// `text/plain` POST without a preflight, so accepting it would let another site write
+/// through a caller's cookies. `invalid_input` otherwise.
+fn require_json(headers: &HeaderMap) -> ApiResult<()> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|mime| mime.trim().to_ascii_lowercase())
+        .is_some_and(|mime| {
+            mime == "application/json"
+                || (mime.starts_with("application/") && mime.ends_with("+json"))
+        });
+    if is_json {
+        Ok(())
+    } else {
+        Err(ApiError(Error::invalid_input(
+            "expected request with `Content-Type: application/json`",
+        )))
+    }
 }
