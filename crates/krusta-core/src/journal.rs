@@ -31,10 +31,10 @@ use crate::tool::ToolEffect;
 /// One effect of a run. Keyed by `(tenant_id, run_id, seq)`.
 ///
 /// A store-only record, not a wire type of the HTTP API, so `cargo xtask schema` does not
-/// export it; [`StepKind`], [`StepState`] and [`Payload`] are store-only too. Stores keep
-/// it as JSON or columns and read records of earlier releases, so it keeps the wire rules
-/// anyway: a field added later needs `#[serde(default)]`, and the enums read a variant of
-/// a newer release as `unknown`.
+/// export it; so are the types it holds ([`StepKind`], [`StepState`], [`Payload`],
+/// [`WaitKind`] and [`OnWaitTimeout`]). Stores keep it as JSON or columns and read records
+/// of earlier releases, so it keeps the wire rules anyway: a field added later needs
+/// `#[serde(default)]`, and those enums read a variant of a newer release as `unknown`.
 ///
 /// ```
 /// use krusta_core::id::{RunId, TenantId};

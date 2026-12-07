@@ -284,7 +284,8 @@ pub trait RunStore: Send + Sync {
 ### The journal (`krusta_core::journal`)
 
 ```rust
-/// One effect of a run. Keyed by `(tenant_id, run_id, seq)`.
+/// One effect of a run. Keyed by `(tenant_id, run_id, seq)`. A store-only record, like
+/// the types it holds: not a wire type of the HTTP API.
 #[non_exhaustive]
 pub struct StepRecord {
     pub tenant_id: TenantId,
