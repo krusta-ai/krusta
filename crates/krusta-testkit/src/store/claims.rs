@@ -7,7 +7,7 @@
 //! gives, so the suite does not depend on an async runtime.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use krusta_core::ErrorCode;
 use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, RunClaim};
@@ -1089,12 +1089,18 @@ pub async fn a_named_lease_has_one_holder(store: impl Store) {
 
 /// The holder that holds its lease again extends it to `ttl` from then: once the first
 /// expiry has passed, another owner still cannot take it.
+///
+/// The first expiry is at most `LEASE` after the first hold returned, and the renewed one
+/// at least `LEASE` after the renewal started, a whole `RENEW_AFTER` later. The check runs
+/// just past the first expiry, measured from when the first hold returned, so slow store
+/// calls only shorten a margin of about `RENEW_AFTER - 150 ms`.
 pub async fn holding_a_lease_again_extends_it<W, Fut>(store: impl Store, wait: &W)
 where
     W: Fn(Duration) -> Fut,
     Fut: Future<Output = ()>,
 {
-    const LEASE: Duration = Duration::from_millis(600);
+    const LEASE: Duration = Duration::from_secs(2);
+    const RENEW_AFTER: Duration = Duration::from_secs(1);
     let name =
         LeaseName::try_from(format!("test_{}", WorkerId::generate())).expect("LeaseName::try_from");
     let (a, b) = (WorkerId::generate(), WorkerId::generate());
@@ -1103,14 +1109,14 @@ where
         return;
     }
     first.expect("hold_lease").expect("a free lease is taken");
-    wait(Duration::from_millis(400)).await;
+    let past_first_expiry = Instant::now() + LEASE + Duration::from_millis(150);
+    wait(RENEW_AFTER).await;
     store
         .hold_lease(&name, &a, ttl(LEASE))
         .await
         .expect("hold_lease (a again)")
         .expect("the holder keeps its lease");
-    // Past the first expiry (600 ms), before the second (1000 ms).
-    wait(Duration::from_millis(350)).await;
+    wait(past_first_expiry.saturating_duration_since(Instant::now())).await;
     assert_eq!(
         store
             .hold_lease(&name, &b, ttl(LEASE))
