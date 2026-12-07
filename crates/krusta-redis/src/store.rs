@@ -13,6 +13,7 @@ use krusta_core::connector::{
     resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
+use krusta_core::journal::{StepRecord, check_begin_step, check_finish_step};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::PrincipalKey;
@@ -26,7 +27,8 @@ use crate::claims::{
     RENEW_CLAIM, TRANSITION_FENCED_RUN, claim_from, lapsed_from, lapsed_member, lease_from,
     terminal,
 };
-use crate::{ORDER_DIGITS, decode, encode};
+use crate::journal::{BEGIN_STEP, FINISH_STEP, RETRY_STEP};
+use crate::{ORDER_DIGITS, decode, encode, journal};
 
 /// Default key prefix of [`RedisStore`].
 const DEFAULT_PREFIX: &str = "krusta:";
@@ -145,6 +147,7 @@ return 1
 /// | `P t/T/queued_run:<run_id>` | string | the run's [`QueuedRun`] record, as JSON |
 /// | `P t/T/resources:<resource_id>` | hash | the [`Resource`]s of that id, as JSON, by owner key (empty for no owner) |
 /// | `P t/T/run_claim:<run_id>` | hash | the run's latest claim (RFC 0012): `owner`, `generation`, `expires_at`, `takeovers`, `released` |
+/// | `P t/T/run_steps:<run_id>` | hash | the run's journal (RFC 0012): `next`, and `<seq>.kind`, `<seq>.state`, `<seq>.type`, `<seq>.attempt`, `<seq>.started_at`, `<seq>.finished_at`, `<seq>.usage` for each record |
 /// | `P run_claims` | sorted set | unreleased claims of every tenant by `expires_at`, as `<tenant>/<run_id>`, for recovery |
 /// | `P lease:<name>` | hash | a named lease: `owner`, `expires_at` |
 /// | `P store_version` | string | the version of this layout ([`migrate`](Self::migrate)) |
@@ -157,7 +160,9 @@ return 1
 /// expiry or the holder and writes in one atomic step, by the Redis server's clock
 /// (`TIME`), so workers' clocks never have to agree. A claim is kept after a release so its
 /// generation keeps growing; the `run_claims` index holds only unreleased claims, and the
-/// recovery listing skips runs that are gone or finished.
+/// recovery listing skips runs that are gone or finished. The run journal's writes are
+/// scripts as well, fenced the same way; `retry_step` starts the new attempt at the
+/// server's clock, and `finish_step` writes the step and the run in one step.
 ///
 /// A queued-run record is independent of the run key: writing, replacing or deleting one
 /// never touches the other. `transition_run` is a Lua script that compares the stored
@@ -252,6 +257,10 @@ impl RedisStore {
         self.key(tenant, "run_claim", run.as_str())
     }
 
+    fn steps_key(&self, tenant: &TenantId, run: &RunId) -> String {
+        self.key(tenant, "run_steps", run.as_str())
+    }
+
     /// The index of unreleased claims by expiry, across tenants (RFC 0012 recovery).
     fn lapsed_index_key(&self) -> String {
         format!("{}run_claims", self.prefix)
@@ -265,6 +274,25 @@ impl RedisStore {
 /// The `conflict` of a fence that is no longer current.
 fn stale(fence: &Fence) -> Error {
     Error::conflict(format!("the claim {fence} is no longer held"))
+}
+
+/// The answer of [`RETRY_STEP`] or [`FINISH_STEP`] for record `seq` at `attempt`.
+fn step_written(answer: &str, fence: &Fence, run: &RunId, seq: u64, attempt: u32) -> Result<()> {
+    match answer {
+        "ok" => Ok(()),
+        "stale" => Err(stale(fence)),
+        "missing" => Err(Error::not_found("step", format!("{run}/{seq}"))),
+        "conflict" => Err(Error::conflict(format!(
+            "step {seq} of run `{run}` is no longer started at attempt {attempt}"
+        ))),
+        "exhausted" => Err(Error::conflict(format!(
+            "step {seq} of run `{run}` has no attempts left"
+        ))),
+        other => Err(Error::new(
+            ErrorCode::Backend,
+            format!("an unexpected answer `{other}` from a Redis journal script"),
+        )),
+    }
 }
 
 /// The answer of a checkpoint script: -1 on success, otherwise the expected seq.
@@ -735,6 +763,145 @@ impl RunStore for RedisStore {
             return Err(stale(fence));
         }
         transitioned(replaced, id)
+    }
+
+    async fn begin_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_begin_step(tenant, record, fence)?;
+        let kind = encode(&record.kind)?;
+        let (state, state_type) = journal::encode_state(&record.state)?;
+        let mut conn = self.conn.clone();
+        let answer: String = BEGIN_STEP
+            .key(self.claim_key(tenant, &record.run_id))
+            .key(self.steps_key(tenant, &record.run_id))
+            .arg(fence.generation())
+            .arg(record.seq)
+            .arg(kind)
+            .arg(state)
+            .arg(state_type)
+            .arg(record.started_at.as_millis())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        match answer.as_str() {
+            "ok" => Ok(()),
+            "stale" => Err(stale(fence)),
+            expected => Err(Error::conflict(format!(
+                "step seq {} for run `{}`, expected {expected}",
+                record.seq, record.run_id
+            ))),
+        }
+    }
+
+    async fn retry_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+        expected_attempt: u32,
+        fence: &Fence,
+    ) -> Result<()> {
+        ensure_fence_for(fence, run)?;
+        // No next attempt after `u32::MAX`: the script answers `conflict` once it has
+        // found the record started at that attempt.
+        let next = expected_attempt
+            .checked_add(1)
+            .map_or_else(String::new, |next| next.to_string());
+        let mut conn = self.conn.clone();
+        let answer: String = RETRY_STEP
+            .key(self.claim_key(tenant, run))
+            .key(self.steps_key(tenant, run))
+            .arg(fence.generation())
+            .arg(seq)
+            .arg(expected_attempt)
+            .arg(next)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        step_written(&answer, fence, run, seq, expected_attempt)
+    }
+
+    async fn finish_step(
+        &self,
+        tenant: &TenantId,
+        record: &StepRecord,
+        run: &Run,
+        fence: &Fence,
+    ) -> Result<()> {
+        check_finish_step(tenant, record, run, fence)?;
+        let (state, state_type) = journal::encode_state(&record.state)?;
+        let usage = record.usage.as_ref().map(encode).transpose()?;
+        let run_json = encode(run)?;
+        let mut conn = self.conn.clone();
+        let answer: String = FINISH_STEP
+            .key(self.claim_key(tenant, &record.run_id))
+            .key(self.steps_key(tenant, &record.run_id))
+            .key(self.key(tenant, "run", record.run_id.as_str()))
+            .arg(fence.generation())
+            .arg(record.seq)
+            .arg(record.attempt)
+            .arg(state)
+            .arg(state_type)
+            .arg(
+                record
+                    .finished_at
+                    .map_or_else(String::new, |at| at.as_millis().to_string()),
+            )
+            .arg(usage.unwrap_or_default())
+            .arg(run_json)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        step_written(&answer, fence, &record.run_id, record.seq, record.attempt)
+    }
+
+    async fn get_step(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        seq: u64,
+    ) -> Result<Option<StepRecord>> {
+        let mut conn = self.conn.clone();
+        let values: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(self.steps_key(tenant, run))
+            .arg(journal::fields(seq).collect::<Vec<_>>())
+            .query_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        journal::record(tenant, run, seq, &values)
+    }
+
+    async fn list_steps(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+        after: Option<u64>,
+        page: &PageRequest,
+    ) -> Result<Page<StepRecord>> {
+        let seqs = journal::listed_seqs(after, page)?;
+        if seqs.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let mut conn = self.conn.clone();
+        let values: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(self.steps_key(tenant, run))
+            .arg(
+                seqs.iter()
+                    .flat_map(|seq| journal::fields(*seq))
+                    .collect::<Vec<_>>(),
+            )
+            .query_async(&mut conn)
+            .await
+            .map_err(crate::redis_error)?;
+        let records = journal::records(tenant, run, &seqs, &values)?;
+        Ok(journal::page_of(page, records))
     }
 
     async fn list_lapsed_claims(

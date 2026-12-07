@@ -213,10 +213,11 @@ The contract is written in full in the `RunStore` rustdoc; in short:
   `claim_run` locks the run row before it reads the status, which also covers a
   first claim with no claim row yet, then the claim row (`FOR UPDATE`), so a renewal or
   release committed meanwhile is seen, not overwritten. A fenced write that also changes
-  the run row locks the run row before the claim row, in the order `claim_run` takes
-  them, so the two never deadlock; SQLite writes in `BEGIN IMMEDIATE`; Redis checks and writes in one script, by the
+  the run row, or inserts a row whose foreign key references it (a new journal record),
+  locks the run row before the claim row, in the order `claim_run` takes them, so the two
+  never deadlock; SQLite writes in `BEGIN IMMEDIATE`; Redis checks and writes in one script, by the
   server's clock (`TIME`); like the rest of `RedisStore`, it needs a single Redis node, not
-  Redis Cluster, since a script touches the run, its claim and the index of claims.
+  Redis Cluster, since a script touches the run, its claim, its journal and the index of claims.
 
 The engine side, in `krusta-agent` and the workflow crate:
 
