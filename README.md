@@ -113,7 +113,7 @@ published so that features and backends can be built separately.
 | [`krusta-tools`](crates/krusta-tools) | Built-in tools: `http_fetch` and `ask_user` (feature `tools`) |
 | [`krusta-mcp`](crates/krusta-mcp) | The tools of MCP servers as agent tools (feature `mcp`) |
 | [`krusta-sandbox`](crates/krusta-sandbox) | Code execution and workspace file tools on any sandbox (feature `sandbox`) |
-| [`krusta-sqlite`](crates/krusta-sqlite), [`krusta-postgres`](crates/krusta-postgres), [`krusta-redis`](crates/krusta-redis), [`krusta-cloudflare`](crates/krusta-cloudflare) | Storage backends: SQLite; Postgres with pgvector; Redis; Cloudflare D1, R2 and Vectorize |
+| [`krusta-sqlite`](crates/krusta-sqlite), [`krusta-postgres`](crates/krusta-postgres), [`krusta-redis`](crates/krusta-redis), [`krusta-cloudflare`](crates/krusta-cloudflare) | Storage backends: SQLite (feature `sqlite`); Postgres with pgvector (feature `postgres`); Redis (feature `redis`); Cloudflare D1, R2 and Vectorize (feature `cloudflare`) |
 | [`krusta-daytona`](crates/krusta-daytona) | Daytona sandboxes (feature `daytona`) |
 | [`krusta-otlp`](crates/krusta-otlp) | Trace export over OTLP/HTTP (feature `otlp`) |
 | [`krusta-laravel`](crates/krusta-laravel) | Krusta inside a Laravel Rust app (feature `laravel`) |

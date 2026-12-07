@@ -129,7 +129,7 @@ pub(crate) fn public() -> Router<ServerState> {
     Router::new().route("/health", get(health))
 }
 
-/// Answer for unknown paths under `/v1`.
+/// Answer for unknown paths under `/v1`, and for known paths with a method they lack.
 pub(crate) async fn not_found() -> ApiError {
     ApiError(Error::route_not_found("no such route"))
 }

@@ -249,17 +249,7 @@ fn expand(options: Options, function: &ItemFn) -> syn::Result<TokenStream2> {
         .transpose()?;
     let vis = &function.vis;
     let fn_ident = &sig.ident;
-    let struct_name = upper_camel_case(&sig.ident.unraw().to_string());
-    if sig.ident.unraw() == struct_name {
-        return Err(syn::Error::new(
-            sig.ident.span(),
-            format!(
-                "`#[tool]` generates a struct named `{struct_name}`, the same name as this \
-                 function; name the function in `snake_case`"
-            ),
-        ));
-    }
-    let struct_ident = Ident::new(&struct_name, sig.ident.span());
+    let struct_ident = struct_ident(&sig.ident)?;
     let span = sig.ident.span();
 
     Ok(quote_spanned! {span=>
@@ -428,6 +418,35 @@ fn check_tool_name(name: &str, span: Span) -> syn::Result<()> {
             ),
         ))
     }
+}
+
+/// The name of the struct `#[tool]` generates for the function `fn_name`, in
+/// `UpperCamelCase`, or a compile error when it is not a new, valid identifier.
+fn struct_ident(fn_name: &Ident) -> syn::Result<Ident> {
+    let struct_name = upper_camel_case(&fn_name.unraw().to_string());
+    if fn_name.unraw() == struct_name {
+        return Err(syn::Error::new(
+            fn_name.span(),
+            format!(
+                "`#[tool]` generates a struct named `{struct_name}`, the same name as this \
+                 function; name the function in `snake_case`"
+            ),
+        ));
+    }
+    // `Ident::new` panics on a name that is not an identifier (`_2fa_check` gives
+    // `2faCheck`, `__` gives an empty name), so check it first.
+    let Ok(mut ident) = syn::parse_str::<Ident>(&struct_name) else {
+        return Err(syn::Error::new(
+            fn_name.span(),
+            format!(
+                "`#[tool]` cannot build a struct name from `{}` (got `{struct_name}`); name \
+                 the function in `snake_case`, starting with a letter",
+                fn_name.unraw()
+            ),
+        ));
+    };
+    ident.set_span(fn_name.span());
+    Ok(ident)
 }
 
 /// `get_weather` -> `GetWeather`.

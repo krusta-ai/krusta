@@ -21,7 +21,8 @@ On a `chore/<issue>-release-<version>` branch from `main`:
    pre-release, pin it exactly (`version = "=0.1.0-alpha.N"`), so a published crate never
    resolves a sibling from another pre-release. A crate added since the last release needs
    its entry too. Then run `cargo update --workspace` and refresh the starter kit's lock
-   file (`templates/laravel/Cargo.lock`).
+   file (`templates/laravel/Cargo.lock`) with
+   `cargo update --workspace --manifest-path templates/laravel/Cargo.toml`.
 2. **Write the changelog.** Add a `## <version> - Unreleased` section to `CHANGELOG.md`
    from the pull requests merged since the last release, grouped by their `type:*` label,
    breaking changes first, one line per crate or area, each with its pull request numbers.
@@ -72,8 +73,8 @@ From an up-to-date, clean checkout of `main` at the merge commit:
 
 1. **Tag** the merge commit and push the tag:
    `git tag -a v<version> -m "v<version>" && git push origin v<version>`
-   (for example `v0.1.0-alpha.1`). `cargo-semver-checks` in the quality gate compares
-   against the latest `vX.Y.Z` tag from then on.
+   (for example `v0.1.0-alpha.1`). Pre-release tags are not semver baselines: `cargo xtask
+   quality` keeps skipping `cargo-semver-checks` until the first `vX.Y.Z` release (0.1.0).
 2. **GitHub release.** Create it from the tag, titled `v<version>`, with the version's
    `CHANGELOG.md` section as its notes; mark a pre-release as such:
    `gh release create v<version> --prerelease --title v<version> --notes-file <section.md>`.
