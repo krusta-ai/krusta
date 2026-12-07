@@ -152,9 +152,9 @@ breaking. This is the only breaking change of the RFC (`semver:breaking`); no `v
 tag exists yet, and the callers in the workspace move to `SpanRecord::new`: the
 `krusta-agent` tracer and tests, `krusta-server` (`src/traces.rs`, `examples/dev_server.rs`,
 tests), `krusta-laravel` tests, `krusta-otlp`, `krusta-testkit` and the tests of
-`connector/trace.rs`. Code that finds roots by "no parent" moves to `is_run_root`:
-`MemoryTraces` in `krusta-server/src/traces.rs` and the trace suite in
-`krusta-testkit/src/trace.rs`. `RequestContextRepr` gets a `#[serde(default)]`
+`connector/trace.rs`. Code that finds roots by "no parent" moves to `is_run_root`: the
+`TraceStore` summary computation of RFC 0013 (`MemoryTraceStore` and the SQL backends),
+`MemoryTraces` while it exists, and the trace suite in `krusta-testkit/src/trace.rs`. `RequestContextRepr` gets a `#[serde(default)]`
 `trace_parent`.
 
 `metadata` and `attributes` stay separate: `attributes` hold the keys Krusta and the
@@ -380,7 +380,11 @@ Rules:
 | Uncertain effect (RFC 0012 engine) | `suspend` | `ok` | `uncertain_effect` | none |
 | Worker stopped or lease lost (RFC 0012 engine) | `interrupted` | `error` | `shutdown` | none |
 
-Error codes map to outcomes in one function, next to `span_error_status`:
+Error codes map to outcomes in one public function of `krusta_core::trace`,
+`SpanOutcome::from_error_code(ErrorCode)`, and the code-only status messages move there
+too (`SpanStatus::for_error(SpanErrorKind, &Error)`, with `SpanErrorKind` = model, tool,
+run, custom), so the agent and `ActiveSpan::end_with_error` share them (rule 34); the
+agent's private `span_error_status` calls them:
 
 | Error code | Outcome |
 |---|---|
@@ -460,9 +464,8 @@ impl GenerateOptions {
   Explicit metadata wins over a copied value with the same key.
 - Metadata values pass through the processors like any other value, so the sensitive-data
   filter applies to them.
-- Metadata keys are `krusta_core::observe::AttributeKey`s (RFC 0013): 1 to 256 bytes of
-  `[A-Za-z0-9_.-]`. The type lives in one place (rule 34): whichever types PR (RFC 0013's
-  or this one's) adds it. The 32-tag and 128-key caps here are the same numbers as `SpanLimits`'
+- Metadata keys are `krusta_core::observe::AttributeKey`s (RFC 0013, already in the
+  code): 1 to 256 bytes of `[A-Za-z0-9_.-]`. The 32-tag and 128-key caps here are the same numbers as `SpanLimits`'
   caps, which only guard spans from other sources (OTLP ingestion).
 
 ### Custom child spans
@@ -513,6 +516,8 @@ pub struct ParentSpan {
     pub content: ContentPolicy,
     /// The parent run's external `sampled` flag, if it has an external parent.
     pub sampled: Option<bool>,
+    /// The parent run's top-level run (`krusta.run.top_id`).
+    pub top_run_id: RunId,
 }
 
 /// Where an `ActiveSpan` goes when it ends. The agent's tracer implements it.
@@ -549,10 +554,17 @@ pub struct ToolSpan {
     pub content: ContentPolicy,
     /// The run's external parent's `sampled` flag, if any.
     pub sampled: Option<bool>,
+    /// The run's top-level run.
+    pub top_run_id: RunId,
 }
 
 impl ToolSpan {
-    pub fn new(sink: Weak<dyn SpanSink>, context: SpanContext, content: ContentPolicy) -> Self;
+    pub fn new(
+        sink: Weak<dyn SpanSink>,
+        context: SpanContext,
+        content: ContentPolicy,
+        top_run_id: RunId,
+    ) -> Self;
     pub fn with_sampled(self, sampled: bool) -> Self;
 }
 
@@ -714,8 +726,8 @@ Dropping:
   it are re-parented at start already, so start events and the final batch agree. A span
   kept at start may still be dropped at end; RFC 0015 then sends no `SpanEnded` for it.
 
-Reserved attributes: `krusta.tenant.id`, `krusta.run.id`, `krusta.span.kind` and
-`krusta.parent.kind` (`attr::RESERVED`) decide where a span is stored and how it is read.
+Reserved attributes: `krusta.tenant.id`, `krusta.run.id`, `krusta.run.top_id`,
+`krusta.span.kind` and `krusta.parent.kind` (`attr::RESERVED`) decide where a span is stored and how it is read.
 `SpanProcessors::process` and `process_start` take them out of the span before the
 first processor and put them back after `SpanLimits`, so no processor, redaction rule
 (`add_fields(["id"])` would match `krusta.tenant.id`) or limit (they do not count toward
@@ -731,9 +743,13 @@ Where the chain runs:
   export. With `Full` it walks every message of the run, so the agent runs it in
   `tokio::task::spawn_blocking`, once per batch; `RunTracer::drop` already spawns its
   export task and does the same there.
-- `on_start` runs only when a start-event consumer is configured (RFC 0015); without one
-  no `SpanStart` is built. With `Full`, start processing also goes through
-  `spawn_blocking`, and the start event is sent from that task.
+- `on_start` processors run only when a start-event consumer is configured (RFC 0015).
+  Start events of one run are processed one at a time, in the order the spans started:
+  the tracer queues them, and with `Full` one task per run drains the queue, running each
+  item in `spawn_blocking` and awaiting it before the next. A drop decision is recorded
+  before the next start is handled, so a child never starts (or ends) before its
+  parent's decision is known, and start events leave in order. The end-of-run batch
+  waits for that queue to drain.
 - `krusta_otlp::ProcessedExporter::export` always runs the chain in `spawn_blocking`: it cannot know
   how large ingested spans are.
 - Each processor call runs under `std::panic::catch_unwind`. A panic drops the whole
@@ -920,8 +936,9 @@ precedence:
    queued run keeps its parent). `krusta-server` fills it from the `traceparent` header
    of `POST /v1/agents/{agent_id}/runs` when `ServerBuilder::accept_trace_context(true)`
    is set. It is **off by default**: a client chooses the trace id, and inside a tenant a
-   caller who knows another caller's trace id could add a run to that trace (RFC 0013
-   checks access per run, so the owner would see a foreign run in it). Turn it on when
+   caller who knows another caller's trace id could add a run to that trace. RFC 0006 and
+   RFC 0013 show a trace only to a caller who owns every top-level run in it, so the
+   injected run would hide the trace from its owner (it never exposes it). Turn it on when
    the callers are your own services. An invalid header is ignored and logged at
    `debug`, as W3C requires; it never fails the request. `tracestate` is not read yet.
 3. `AgentBuilder::trace_parent_provider(impl TraceParentProvider + 'static)`, called when
@@ -941,7 +958,8 @@ is the parent id, and its `parent_kind` is `external`.
 `ToolContext::parent_span`) nests a run under a tool call of another run (an agent used
 as a tool): same trace id, the root's parent is the tool call's span, its `parent_kind` is
 `run`, and the content policies merge as in "Inputs and outputs". `AgentOutput` gets
-`root_span_id: Option<SpanId>` and `content: ContentPolicy` next to `trace_id`, and
+`root_span_id: Option<SpanId>`, `content: ContentPolicy` and `top_run_id: RunId` next to
+`trace_id`, and
 `GenerateOptions::with_parent_run(&AgentOutput)` nests a follow-up run under a finished
 one the same way, with the same merge. Precedence: a Krusta parent wins over all external
 ones.
@@ -1115,11 +1133,22 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   `ServerBuilder::accept_trace_context(true)` is set; a short amendment PR.
 - **RFC 0013**: stores the new fields; `tags`, `metadata`, `outcome` and `stop_reason` are
   filter fields and aggregation dimensions there. Metadata keys reuse its `AttributeKey`.
-  A trace's root is the span for which `SpanRecord::is_run_root` holds (earliest first,
-  when nested runs give a trace several), not only a span without a parent (#719 changes
-  RFC 0013 to say so). A trace joined from outside mixes runs of different callers only
-  when the server accepts trace context; access stays checked per run. A trace's summary
-  name is `krusta.trace.name` when its root has it, otherwise the root's name.
+  An amendment PR (rule 36, RFC 0013 is Proposed) changes three things there: a trace's
+  root is the earliest span for which `SpanRecord::is_run_root` holds, not the earliest
+  span without a parent; a trace's summary name is `krusta.trace.name` when its root has
+  it, otherwise the root's name; and trace visibility counts top-level runs only (see
+  below).
+- **Visibility of traces with nested runs** (RFC 0006 and RFC 0013 amendments). Today a
+  trace is visible only to a caller who owns every run named by `krusta.run.id` in it,
+  and a run the server cannot read back counts as not owned. A run nested under a Krusta
+  parent (an agent used as a tool) is started inside the tool, never stored by the
+  server's `RunManager`, so its spans would hide the whole trace. Every span therefore
+  also carries the reserved attribute `krusta.run.top_id`: the id of the top-level run
+  it belongs to (its own run for a top-level run; for a nested run, the parent run's
+  `top_id`, passed in `ParentSpan` and `AgentOutput`). Ownership checks use
+  `krusta.run.top_id` (falling back to `krusta.run.id` for spans written before it), so a
+  nested run is visible exactly when its top-level run is. A run joined through an
+  external parent is a top-level run of its own caller.
   Its query filter is `observe::SpanFilter`, so the exclusion processor here is named
   `SpanExclusion`.
 - **RFC 0015**: uses `SpanStart`, runs its event exporters after the processor chain, and
@@ -1129,7 +1158,7 @@ know are kept in `krusta.input` / `krusta.output` as they came.
 Pull requests, one concern each:
 
 1. This RFC.
-2. RFC 0004 and RFC 0006 amendments.
+2. RFC 0004, RFC 0006 and RFC 0013 amendments.
 3. `krusta-core` types: `SpanRecord` constructor and new fields, `SpanStart`, kinds,
    outcome, stop reason, tags, `ContextKeyPath`, `TraceParent`, `SpanContext`, id
    generation; `cargo xtask schema` (types first, rule 2).
