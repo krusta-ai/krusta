@@ -1220,3 +1220,93 @@ async fn migrate_records_the_trace_version() {
     assert_eq!(row.get::<_, i64>(0), 1);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn dataset_store_conforms() {
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    krusta_testkit::dataset_store::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+/// A delete that waits for a write holding the dataset row removes what that write
+/// committed too, so no row is left behind.
+#[tokio::test]
+async fn deleting_a_dataset_during_a_write_leaves_nothing() {
+    use krusta_core::connector::DatasetStore;
+    use krusta_core::dataset::NewDataset;
+    use krusta_core::id::DatasetName;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let new = NewDataset::new(DatasetName::try_from("faq").unwrap());
+    let dataset = store.create_dataset(&tenant, &new).await.unwrap();
+
+    // A writer: holds the dataset row and adds a version row, not yet committed.
+    let mut writer = db.pool.get().await.unwrap();
+    let tx = writer.transaction().await.unwrap();
+    tx.execute(
+        "SELECT 1 FROM krusta_datasets WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+        &[&tenant.as_str(), &dataset.id.as_str()],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO krusta_dataset_versions (tenant_id, dataset_id, version, created_at, changed) \
+         VALUES ($1, $2, 1, 0, 0)",
+        &[&tenant.as_str(), &dataset.id.as_str()],
+    )
+    .await
+    .unwrap();
+
+    let delete = tokio::spawn({
+        let store = store.clone();
+        let (tenant, id) = (tenant.clone(), dataset.id.clone());
+        async move { store.delete_dataset(&tenant, &id).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tx.commit().await.unwrap();
+    delete.await.unwrap().unwrap();
+
+    let client = db.pool.get().await.unwrap();
+    let left: i64 = client
+        .query_one(
+            "SELECT count(*) FROM krusta_dataset_versions WHERE dataset_id = $1",
+            &[&dataset.id.as_str()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0, "the delete saw the write's rows");
+    db.drop().await;
+}
+
+/// Records that do not decode are corrupt stored data: `backend`, not `invalid_input`.
+#[tokio::test]
+async fn corrupt_stored_datasets_are_backend_errors() {
+    use krusta_core::connector::DatasetStore;
+    use krusta_core::dataset::NewDataset;
+    use krusta_core::id::DatasetName;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let new = NewDataset::new(DatasetName::try_from("faq").unwrap());
+    let dataset = store.create_dataset(&tenant, &new).await.unwrap();
+    let client = db.pool.get().await.unwrap();
+    client
+        .execute("UPDATE krusta_datasets SET record = '{}'::json", &[])
+        .await
+        .unwrap();
+    let err = store.get_dataset(&tenant, &dataset.id).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Backend);
+    assert!(std::error::Error::source(&err).is_some());
+    db.drop().await;
+}
