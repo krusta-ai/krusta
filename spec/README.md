@@ -31,4 +31,4 @@ Rules:
   except in the trace and span query requests (`TraceQueryRequest`, `SpanQueryRequest`,
   `AggregateQuery` and the filters inside them), which answer `invalid_input` naming the
   field: a condition the server dropped would widen the answer. Their schemas say
-  `additionalProperties: false`.
+  `additionalProperties: false`. `GET /v1/traces` refuses unknown query parameters too.
