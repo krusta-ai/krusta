@@ -2366,6 +2366,7 @@ name = "krusta-studio"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "krusta-core",
  "rust-embed",
  "tokio",
  "tower",

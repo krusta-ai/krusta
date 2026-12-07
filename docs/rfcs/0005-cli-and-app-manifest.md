@@ -184,6 +184,56 @@ templates. `--krusta-git` depends on the `main` branch of the Git repository ins
 `--krusta-path` on a local checkout (used by tests and by contributors); the two flags are
 exclusive.
 
+### Standalone Studio (`krusta studio`, issue #448)
+
+Teams host one Studio and point it at several Krusta servers, so the Studio also runs
+without an app. `krusta-studio` gets a settings type next to `router()`, which keeps its
+behaviour (`/studio`, the API of its own origin):
+
+```rust
+pub const DEFAULT_BASE_PATH: &str = "/studio";
+pub const DEFAULT_API_PREFIX: &str = "/v1";
+
+pub struct Studio { /* private */ }          // Debug, Clone, PartialEq, Eq, Default
+impl Studio {
+    pub fn builder() -> StudioBuilder;
+    pub fn router<S: Clone + Send + Sync + 'static>(&self) -> axum::Router<S>;
+    pub fn base_path(&self) -> &str;           // "/" or "/a/b"
+    pub fn api_urls(&self) -> &[String];       // default first
+}
+
+#[must_use]
+pub struct StudioBuilder { /* private */ }   // Debug, Clone, Default
+impl StudioBuilder {
+    pub fn base_path(self, path: impl Into<String>) -> Self;   // "/studio", "/tools/studio", "/"
+    pub fn api_prefix(self, prefix: impl Into<String>) -> Self; // default "/v1"
+    pub fn server_url(self, url: impl Into<String>) -> Self;   // repeatable; first is the default
+    pub fn asset_url(self, url: impl Into<String>) -> Self;    // CDN copy of the built folder
+    pub fn build(self) -> krusta_core::Result<Studio>;          // invalid_input on a bad value
+}
+```
+
+- Paths start with `/`, lose one trailing slash and hold segments of ASCII letters, digits,
+  `-`, `.`, `_` and `~`. URLs are `http` or `https`, without user name, query or fragment,
+  with the same rule for their path. Nothing is corrected silently.
+- Vite builds the UI with relative links (`./assets/...`). The server rewrites them in
+  `index.html` to the base path, or to the asset URL, and adds two `<meta>` tags that the
+  UI reads at start: `krusta-studio-base-path` and `krusta-studio-api-urls` (server URL
+  plus API prefix, space-separated; `/v1` when no server is given). Tags, not an inline
+  script, because the policy forbids inline scripts.
+- The `Content-Security-Policy` adds each server origin to `connect-src` and the asset
+  origin to `default-src`, `script-src`, `style-src` and `img-src`. The UI can only call the
+  servers the Studio was started with.
+- The UI keeps the chosen server and one access token per server in local storage. When
+  the server in use does not answer, a connect form replaces the page: it names the URL,
+  says that a remote server must allow the Studio's origin in its CORS settings
+  (`CorsConfig::allow_origin` in `krusta-server`), and lets the user pick another server.
+
+`krusta studio [--addr <host:port>] [--base-path <path>] [--server <url>]... [--api-prefix <path>] [--asset-url <url>]`
+serves this router on its own (default address `127.0.0.1:4200`, base path `/`). It is the one command that needs an async
+runtime, so the CLI depends on `krusta-studio`, `tokio` and `axum` (all already in the
+workspace) for it.
+
 ### Dev-loop budget
 
 Measured on the `basic` template (server, Studio and model providers) on a 4-core Linux

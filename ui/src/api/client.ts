@@ -1,8 +1,10 @@
-// Small fetch client for the Krusta API. The Studio is served by the same server as the
-// API, so requests use relative URLs. The bearer token comes from `?token=` in the URL
-// (then removed from the address bar) or from the Settings form.
+// Small fetch client for the Krusta API. The server that serves the Studio names the API
+// URLs it may call (its own origin, `/v1`, by default; see `lib/servers.ts`), and the user
+// picks one in Settings or the connect form. The bearer token of each server comes from
+// `?token=` in the URL (then removed from the address bar) or from the Settings form.
 
 import { parseEnvelope, type StreamEvent } from "../lib/events";
+import { apiPath, chooseServer, parseConfig, tokenKey, type StudioConfig } from "../lib/servers";
 import { SseParser } from "../lib/sse";
 import type {
   AgentInfo,
@@ -17,7 +19,27 @@ import type {
   TraceSummary,
 } from "./types";
 
-const TOKEN_KEY = "krusta.studio.token";
+const SERVER_KEY = "krusta.studio.server";
+
+function readConfig(): StudioConfig {
+  // Unit tests import this module outside a browser.
+  if (typeof document === "undefined") return parseConfig(null, null);
+  const meta = (name: string) => document.querySelector<HTMLMetaElement>(`meta[name="${name}"]`)?.content;
+  return parseConfig(meta("krusta-studio-base-path"), meta("krusta-studio-api-urls"));
+}
+
+/** The settings the server wrote into the page: base path and API URLs. */
+export const studioConfig: StudioConfig = readConfig();
+
+/** The API URL in use: the one picked in this browser, or the server's default. */
+export function getServer(): string {
+  return chooseServer(studioConfig.apiUrls, window.localStorage.getItem(SERVER_KEY));
+}
+
+/** Switches to another of the offered API URLs; an unknown one is ignored. */
+export function setServer(apiUrl: string): void {
+  if (studioConfig.apiUrls.includes(apiUrl)) window.localStorage.setItem(SERVER_KEY, apiUrl);
+}
 
 /** Reads `?token=` once, stores it and removes it from the address bar. */
 export function captureTokenFromUrl(): void {
@@ -29,15 +51,16 @@ export function captureTokenFromUrl(): void {
   window.history.replaceState(window.history.state, "", url);
 }
 
-/** The stored bearer token, if any. */
+/** The stored bearer token of the server in use, if any. */
 export function getToken(): string | null {
-  return window.localStorage.getItem(TOKEN_KEY);
+  return window.localStorage.getItem(tokenKey(getServer()));
 }
 
-/** Stores the bearer token, or clears it when empty. */
+/** Stores the bearer token of the server in use, or clears it when empty. */
 export function setToken(token: string): void {
-  if (token.trim() === "") window.localStorage.removeItem(TOKEN_KEY);
-  else window.localStorage.setItem(TOKEN_KEY, token.trim());
+  const key = tokenKey(getServer());
+  if (token.trim() === "") window.localStorage.removeItem(key);
+  else window.localStorage.setItem(key, token.trim());
 }
 
 /** An error answered by the API (`{"error": ErrorBody}`) or a network failure. */
@@ -87,7 +110,7 @@ async function errorFrom(response: Response): Promise<ApiError> {
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
   let response: Response;
   try {
-    response = await fetch(path, init);
+    response = await fetch(apiPath(getServer(), path), init);
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     throw new ApiError(0, undefined, "Cannot reach the Krusta server.");
@@ -108,14 +131,14 @@ function query(params: Record<string, string | number | undefined>): string {
   return s ? `?${s}` : "";
 }
 
-/** `GET /v1/health`. */
+/** `GET /v1/health` (paths below are relative to the API URL in use). */
 export function health(signal?: AbortSignal): Promise<{ status: "ok"; wire_version: "v1" }> {
-  return getJson("/v1/health", signal);
+  return getJson("/health", signal);
 }
 
 /** `GET /v1/agents`. */
 export function listAgents(signal?: AbortSignal): Promise<Page<AgentInfo>> {
-  return getJson("/v1/agents", signal);
+  return getJson("/agents", signal);
 }
 
 /** `GET /v1/traces`, newest first. */
@@ -123,12 +146,12 @@ export function listTraces(
   params: { limit?: number; cursor?: string | undefined; agent_id?: string | undefined },
   signal?: AbortSignal,
 ): Promise<Page<TraceSummary>> {
-  return getJson(`/v1/traces${query(params)}`, signal);
+  return getJson(`/traces${query(params)}`, signal);
 }
 
 /** `GET /v1/traces/{trace_id}`. */
 export function getTrace(traceId: string, signal?: AbortSignal): Promise<TraceDetail> {
-  return getJson(`/v1/traces/${encodeURIComponent(traceId)}`, signal);
+  return getJson(`/traces/${encodeURIComponent(traceId)}`, signal);
 }
 
 /** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */
@@ -136,12 +159,12 @@ export function listRuns(
   params: { status?: RunStatus | undefined; agent_id?: string | undefined; limit?: number; cursor?: string | undefined },
   signal?: AbortSignal,
 ): Promise<Page<RunInfo>> {
-  return getJson(`/v1/runs${query(params)}`, signal);
+  return getJson(`/runs${query(params)}`, signal);
 }
 
 /** `POST /v1/runs/{run_id}/resume` with tool decisions. */
 export async function resumeRun(runId: string, decisions: ToolDecision[]): Promise<Run> {
-  const response = await send(`/v1/runs/${encodeURIComponent(runId)}/resume`, {
+  const response = await send(`/runs/${encodeURIComponent(runId)}/resume`, {
     method: "POST",
     headers: headers({ "Content-Type": "application/json" }),
     body: JSON.stringify({ payload: { decisions } }),
@@ -151,7 +174,7 @@ export async function resumeRun(runId: string, decisions: ToolDecision[]): Promi
 
 /** `POST /v1/runs/{run_id}/cancel`. */
 export async function cancelRun(runId: string): Promise<void> {
-  await send(`/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST", headers: headers() });
+  await send(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST", headers: headers() });
 }
 
 /** Response header that carries the run id before any event arrives. */
@@ -168,7 +191,7 @@ export async function streamRun(
   handlers: { onRunId: (runId: string) => void; onEvent: (event: StreamEvent) => void },
   signal: AbortSignal,
 ): Promise<void> {
-  const response = await send(`/v1/agents/${encodeURIComponent(agentId)}/runs`, {
+  const response = await send(`/agents/${encodeURIComponent(agentId)}/runs`, {
     method: "POST",
     headers: headers({ Accept: "text/event-stream", "Content-Type": "application/json" }),
     body: JSON.stringify(request),

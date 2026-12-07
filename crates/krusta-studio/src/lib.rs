@@ -1,28 +1,36 @@
 //! # Krusta Studio
 //!
 //! The web UI for Krusta (agents, runs and traces), embedded in the Rust binary and served
-//! as an [`axum::Router`] under `/studio`.
+//! as an [`axum::Router`], by default under `/studio`.
 //!
 //! The single-page app lives in `ui/` at the repository root. Vite builds it into
 //! `crates/krusta-studio/assets/`, which this crate embeds with `rust-embed`. Build it
 //! with `cargo xtask studio` (or `pnpm --dir ui build`). Without a build the crate still
-//! compiles and `/studio/` explains how to build the UI.
+//! compiles and the Studio explains how to build the UI.
 //!
-//! Routes:
+//! [`router`] serves the Studio under `/studio`, calling the API of its own origin. A
+//! [`Studio`] built with [`Studio::builder`] changes that: another base path (behind a
+//! proxy, or `/`), one or more remote Krusta servers, and the built files from a CDN.
 //!
-//! - `GET /studio` redirects (`308 Permanent Redirect`) to `/studio/`.
-//! - `GET /studio/<path>` returns the embedded file at `<path>` with its MIME type. Files
-//!   under `/studio/assets/` have content-hashed names, so they are cached forever
+//! Routes, with `<base>` the base path (`/studio` by default):
+//!
+//! - `GET <base>` redirects (`308 Permanent Redirect`) to `<base>/`.
+//! - `GET <base>/<path>` returns the embedded file at `<path>` with its MIME type. Files
+//!   under `<base>/assets/` have content-hashed names, so they are cached forever
 //!   (`Cache-Control: public, max-age=31536000, immutable`).
-//! - Any other path under `/studio/` returns `index.html` with `Cache-Control: no-cache`,
+//! - Any other path under `<base>/` returns `index.html` with `Cache-Control: no-cache`,
 //!   so deep links such as `/studio/traces/abc` work in the client-side router. Missing
-//!   files under `/studio/assets/` are a `404` instead, so broken asset links fail loudly.
-//! - When the UI was not built, `/studio/` returns `503 Service Unavailable` with a short
+//!   files under `<base>/assets/` are a `404` instead, so broken asset links fail loudly.
+//!   `index.html` is rewritten on the way out: its links point at the asset base, and two
+//!   `<meta>` tags carry the base path and the API URLs to the UI.
+//! - When the UI was not built, `<base>/` returns `503 Service Unavailable` with a short
 //!   page that says how to build it.
 //!
 //! Every response carries `X-Content-Type-Options: nosniff`, a strict
-//! `Content-Security-Policy` (same origin only) and `Referrer-Policy: no-referrer`. `HEAD` works on every route.
-//! The router registers no fallback, so it can be merged next to other routes.
+//! `Content-Security-Policy` (the Studio's own origin, plus the configured servers and asset
+//! URL) and `Referrer-Policy: no-referrer`. `HEAD` works on every route.
+//! Under any base path but `/` the router registers no fallback, so it can be merged next
+//! to other routes.
 //!
 //! ## Example
 //!
@@ -38,6 +46,23 @@
 //!     .merge(krusta_studio::router());
 //! # let _ = app;
 //! ```
+//!
+//! Serve it on its own, at the root, for two remote servers:
+//!
+//! ```
+//! use krusta_studio::Studio;
+//!
+//! let studio = Studio::builder()
+//!     .base_path("/")
+//!     .server_url("https://agents.example.com")
+//!     .server_url("https://staging.example.com")
+//!     .build()?;
+//! let app: axum::Router = studio.router();
+//! # let _ = app;
+//! # Ok::<(), krusta_core::Error>(())
+//! ```
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -47,23 +72,23 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
 
+mod config;
+
+pub use config::{DEFAULT_API_PREFIX, DEFAULT_BASE_PATH, Studio, StudioBuilder};
+
 /// The built UI. `allow_missing` keeps the crate compiling when `assets/` was not built.
 #[derive(RustEmbed)]
 #[folder = "assets/"]
 #[allow_missing = true]
 struct Assets;
 
-/// Path prefix the Studio is served under.
-const PREFIX: &str = "/studio";
 /// Cache policy for content-hashed files under `assets/`.
 const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// Cache policy for everything else: always revalidate, so a new deploy shows up at once.
 const CACHE_REVALIDATE: &str = "no-cache";
-/// The app only talks to its own origin. Inline styles are allowed for the not-built page
-/// and React `style` props; scripts must come from the embedded files.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
-    style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
-    object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+/// What the build writes in front of every file it links from `index.html` (Vite's
+/// relative `base`). The server replaces it with the asset base.
+const RELATIVE_LINK: &str = "=\"./";
 
 /// Page shown at `/studio/` when the UI was not built into `assets/`.
 const NOT_BUILT_PAGE: &str = r#"<!doctype html>
@@ -85,7 +110,8 @@ code { background: rgba(127, 127, 127, 0.15); padding: 0.1rem 0.3rem; border-rad
 </html>
 "#;
 
-/// The Studio router: serves the embedded UI under `/studio`.
+/// The Studio router with the default settings ([`Studio::default`]): serves the embedded
+/// UI under `/studio` and calls the API of its own origin under `/v1`.
 ///
 /// Generic over the router state, so it can be merged into a stateful router. It registers
 /// no fallback: requests outside `/studio` are left to the router it is merged into.
@@ -98,32 +124,54 @@ pub fn router<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    router_for::<Assets, S>()
+    Studio::default().router()
+}
+
+impl Studio {
+    /// The router that serves this Studio under its base path.
+    ///
+    /// With a base path other than `/` it registers no fallback, like [`router`]. With
+    /// `/` every path that no other merged route claims is the Studio's: unknown paths
+    /// answer `index.html`, for the client-side router.
+    pub fn router<S>(&self) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        router_for::<Assets, S>(self)
+    }
 }
 
 /// The router over any embedded folder `E`, so tests can use fixture folders.
-fn router_for<E, S>() -> Router<S>
+fn router_for<E, S>(studio: &Studio) -> Router<S>
 where
     E: RustEmbed + 'static,
     S: Clone + Send + Sync + 'static,
 {
-    let index = format!("{PREFIX}/");
-    let redirect = Redirect::permanent(&index);
-    Router::new()
-        .route(PREFIX, get(move || async move { redirect }))
-        .route(&index, get(serve_index::<E>))
-        .route(&format!("{PREFIX}/{{*path}}"), get(serve_path::<E>))
+    let studio = Arc::new(studio.clone());
+    let prefix = studio.route_prefix().to_owned();
+    let index = format!("{prefix}/");
+    let wildcard = format!("{prefix}/{{*path}}");
+    let on_index = {
+        let studio = Arc::clone(&studio);
+        move || async move { index_response::<E>(&studio).await }
+    };
+    let on_path =
+        move |Path(path): Path<String>| async move { serve_path::<E>(&studio, path).await };
+    let mut router = Router::new()
+        .route(&index, get(on_index))
+        .route(&wildcard, get(on_path));
+    if !prefix.is_empty() {
+        let redirect = Redirect::permanent(&index);
+        router = router.route(&prefix, get(move || async move { redirect }));
+    }
+    router
 }
 
-/// `GET /studio/`: the app shell.
-async fn serve_index<E: RustEmbed + 'static>() -> Response {
-    index::<E>().await
-}
-
-/// `GET /studio/<path>`: an embedded file, or the app shell for client-side routes.
-async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Response {
+/// `GET <base>/<path>`: an embedded file, or the app shell for client-side routes.
+async fn serve_path<E: RustEmbed + 'static>(studio: &Studio, path: String) -> Response {
     if !is_safe(&path) {
         return respond(
+            studio,
             StatusCode::BAD_REQUEST,
             "text/plain; charset=utf-8",
             CACHE_REVALIDATE,
@@ -131,13 +179,17 @@ async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Respons
         );
     }
     let is_asset = path.starts_with("assets/");
-    if let Some(file) = load::<E>(path).await {
+    // `index.html` is rewritten for this Studio; never serve the raw build output.
+    if path != "index.html"
+        && let Some(file) = load::<E>(path).await
+    {
         let cache = if is_asset {
             CACHE_IMMUTABLE
         } else {
             CACHE_REVALIDATE
         };
         return respond(
+            studio,
             StatusCode::OK,
             file.metadata.mimetype(),
             cache,
@@ -146,13 +198,14 @@ async fn serve_path<E: RustEmbed + 'static>(Path(path): Path<String>) -> Respons
     }
     if is_asset {
         return respond(
+            studio,
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
             CACHE_REVALIDATE,
             Body::from("not found"),
         );
     }
-    index::<E>().await
+    index_response::<E>(studio).await
 }
 
 /// Reads an embedded file. In debug builds `rust-embed` reads it from disk, which is
@@ -166,22 +219,61 @@ async fn load<E: RustEmbed + 'static>(path: String) -> Option<rust_embed::Embedd
         .flatten()
 }
 
-/// `index.html`, or the "not built" page when the UI was not built.
-async fn index<E: RustEmbed + 'static>() -> Response {
+/// `index.html` rewritten for `studio`, or the "not built" page when the UI was not built.
+async fn index_response<E: RustEmbed + 'static>(studio: &Studio) -> Response {
     match load::<E>("index.html".to_owned()).await {
         Some(file) => respond(
+            studio,
             StatusCode::OK,
             "text/html; charset=utf-8",
             CACHE_REVALIDATE,
-            Body::from(file.data),
+            Body::from(render_index(&String::from_utf8_lossy(&file.data), studio)),
         ),
         None => respond(
+            studio,
             StatusCode::SERVICE_UNAVAILABLE,
             "text/html; charset=utf-8",
             CACHE_REVALIDATE,
             Body::from(NOT_BUILT_PAGE),
         ),
     }
+}
+
+/// Points the links of the built `index.html` at the asset base and hands the settings
+/// to the UI in `<meta>` tags (the policy forbids inline scripts):
+///
+/// - `krusta-studio-base-path`: the base path, `/` for the root;
+/// - `krusta-studio-api-urls`: the API URLs, space-separated, the default first.
+fn render_index(html: &str, studio: &Studio) -> String {
+    let links = format!("=\"{}/", escape_attribute(studio.asset_base()));
+    let html = html.replace(RELATIVE_LINK, &links);
+    let meta = format!(
+        "<meta name=\"krusta-studio-base-path\" content=\"{}\">\
+         <meta name=\"krusta-studio-api-urls\" content=\"{}\">",
+        escape_attribute(studio.base_path()),
+        escape_attribute(&studio.api_urls().join(" ")),
+    );
+    match html.find("</head>") {
+        Some(at) => format!("{}{meta}{}", &html[..at], &html[at..]),
+        None => format!("{meta}{html}"),
+    }
+}
+
+/// Escapes a value for a double-quoted HTML attribute. Validated paths and URLs never
+/// hold these characters; this is a second line of defence.
+fn escape_attribute(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Whether a request path (already percent-decoded) is a plain relative path: no empty,
@@ -196,7 +288,13 @@ fn is_safe(path: &str) -> bool {
 }
 
 /// A response with the headers every Studio response carries.
-fn respond(status: StatusCode, content_type: &str, cache: &'static str, body: Body) -> Response {
+fn respond(
+    studio: &Studio,
+    status: StatusCode,
+    content_type: &str,
+    cache: &'static str,
+    body: Body,
+) -> Response {
     let content_type = HeaderValue::from_str(content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     (
@@ -208,10 +306,7 @@ fn respond(status: StatusCode, content_type: &str, cache: &'static str, body: Bo
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(CONTENT_SECURITY_POLICY),
-            ),
+            (header::CONTENT_SECURITY_POLICY, studio.csp().clone()),
             // The CLI opens the Studio with `?token=`: never send it on in a Referer.
             (
                 header::REFERRER_POLICY,
@@ -249,7 +344,10 @@ mod tests {
             .uri(uri)
             .body(Body::empty())
             .unwrap();
-        router_for::<E, ()>().oneshot(request).await.unwrap()
+        router_for::<E, ()>(&Studio::default())
+            .oneshot(request)
+            .await
+            .unwrap()
     }
 
     async fn get<E: RustEmbed + 'static>(uri: &str) -> Response {
@@ -409,6 +507,135 @@ mod tests {
             let response = get::<Fixture>(uri).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
+    }
+
+    async fn get_with<E: RustEmbed + 'static>(studio: &Studio, uri: &str) -> Response {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        router_for::<E, ()>(studio).oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn index_carries_the_settings_and_relative_links() {
+        let response = get::<Fixture>("/studio/").await;
+        let html = body(response).await;
+        assert!(
+            html.contains(r#"src="/studio/assets/app-abc123.js""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"href="/studio/favicon.svg""#), "{html}");
+        assert!(!html.contains("\"./"), "{html}");
+        assert!(
+            html.contains(r#"<meta name="krusta-studio-base-path" content="/studio">"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<meta name="krusta-studio-api-urls" content="/v1">"#),
+            "{html}"
+        );
+        // The meta tags go in the head, before the page's own content.
+        assert!(html.find("krusta-studio-base-path") < html.find("</head>"));
+    }
+
+    #[tokio::test]
+    async fn index_html_by_name_is_rewritten_too() {
+        let html = body(get::<Fixture>("/studio/index.html").await).await;
+        assert!(
+            html.contains(r#"src="/studio/assets/app-abc123.js""#),
+            "{html}"
+        );
+        assert!(html.contains("krusta-studio-base-path"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn serves_under_another_base_path() {
+        let studio = Studio::builder()
+            .base_path("/tools/studio")
+            .build()
+            .unwrap();
+        let response = get_with::<Fixture>(&studio, "/tools/studio").await;
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(header_of(&response, header::LOCATION), "/tools/studio/");
+
+        let response = get_with::<Fixture>(&studio, "/tools/studio/traces/abc").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        assert!(
+            html.contains(r#"src="/tools/studio/assets/app-abc123.js""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"content="/tools/studio""#), "{html}");
+
+        let response = get_with::<Fixture>(&studio, "/tools/studio/assets/app-abc123.js").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        for uri in ["/studio/", "/tools/", "/tools/studiox"] {
+            let response = get_with::<Fixture>(&studio, uri).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_at_the_root() {
+        let studio = Studio::builder().base_path("/").build().unwrap();
+        let html = body(get_with::<Fixture>(&studio, "/").await).await;
+        assert!(html.contains(r#"src="/assets/app-abc123.js""#), "{html}");
+        assert!(html.contains(r#"content="/""#), "{html}");
+        let response = get_with::<Fixture>(&studio, "/traces/abc").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = get_with::<Fixture>(&studio, "/assets/app-abc123.js").await;
+        assert!(header_of(&response, header::CONTENT_TYPE).contains("javascript"));
+    }
+
+    #[tokio::test]
+    async fn remote_servers_and_cdn() {
+        let studio = Studio::builder()
+            .server_url("https://agents.example.com")
+            .server_url("https://staging.example.com/krusta")
+            .asset_url("https://cdn.example.com/studio/1")
+            .build()
+            .unwrap();
+        let response = get_with::<Fixture>(&studio, "/studio/").await;
+        let csp = header_of(&response, header::CONTENT_SECURITY_POLICY).to_owned();
+        assert!(
+            csp.contains(
+                "connect-src 'self' https://agents.example.com https://staging.example.com;"
+            ),
+            "{csp}"
+        );
+        assert!(
+            csp.contains("script-src 'self' https://cdn.example.com;"),
+            "{csp}"
+        );
+        let html = body(response).await;
+        assert!(
+            html.contains(r#"src="https://cdn.example.com/studio/1/assets/app-abc123.js""#),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                r#"content="https://agents.example.com/v1 https://staging.example.com/krusta/v1""#
+            ),
+            "{html}"
+        );
+        // Every response carries the same policy, assets included.
+        let response = get_with::<Fixture>(&studio, "/studio/assets/app-abc123.js").await;
+        assert_eq!(header_of(&response, header::CONTENT_SECURITY_POLICY), csp);
+    }
+
+    #[test]
+    fn escapes_attributes() {
+        assert_eq!(
+            escape_attribute(r#"a&b"c<d>e'f"#),
+            "a&amp;b&quot;c&lt;d&gt;e&#39;f"
+        );
+    }
+
+    #[test]
+    fn meta_tags_without_a_head_go_first() {
+        let html = render_index("<p>x</p>", &Studio::default());
+        assert!(
+            html.starts_with("<meta name=\"krusta-studio-base-path\""),
+            "{html}"
+        );
     }
 
     #[test]
