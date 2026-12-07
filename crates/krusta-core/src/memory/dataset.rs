@@ -124,7 +124,9 @@ struct Built {
 /// A [`DatasetStore`] in process memory. Data is lost on exit. For `krusta dev`, tests and
 /// the Studio; production uses `krusta-sqlite` or `krusta-postgres`.
 ///
-/// Writes take an async writer gate, so they run one at a time; each builds and sizes its
+/// `write_items` and `import_items` take an async writer gate, so they run one at a time
+/// and each gets the next version; the other methods change no version and `apply`
+/// recomputes counts and sizes under the lock, so they need no gate. A write builds and sizes its
 /// items without holding the data lock, then applies them under it, so reads are not
 /// blocked while a large write is built. Reads scan the items of one dataset under the
 /// lock, which [`MAX_ITEMS`] bounds. `krusta-core` has no runtime, so that work runs on
@@ -480,7 +482,7 @@ impl DatasetStore for MemoryDatasetStore {
         let mut seen = HashSet::new();
         for (index, item) in items.iter().enumerate() {
             item.validate().map_err(|err| {
-                Error::invalid_input(format!("item {index}: {}", err.message())).with_source(err)
+                Error::new(err.code(), format!("item {index}: {}", err.message())).with_source(err)
             })?;
             if let Some(id) = &item.id
                 && !seen.insert(id)

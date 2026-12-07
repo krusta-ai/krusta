@@ -47,6 +47,7 @@ async fn write_checks<S: DatasetStore, F: Fn() -> S>(make: &F) {
     writes_create_versions(make()).await;
     broken_writes_change_nothing(make()).await;
     expected_version_guards_writes(make()).await;
+    concurrent_writes_get_consecutive_versions(make()).await;
     import_keeps_ids(make()).await;
     item_limit_is_invalid_input(make()).await;
     byte_limit_is_invalid_input(make()).await;
@@ -542,6 +543,33 @@ async fn expected_version_guards_writes(store: impl DatasetStore) {
     assert_eq!(read.item_count, 2, "only the matching writes landed");
 }
 
+async fn concurrent_writes_get_consecutive_versions(store: impl DatasetStore) {
+    let t = tenant("ds-concurrent");
+    let dataset = create(&store, &t, "faq").await;
+    let writes: Vec<_> = (0..8)
+        .map(|n| upsert(vec![NewItem::new(json!(n))]))
+        .collect();
+    let results = futures_util::future::join_all(
+        writes
+            .iter()
+            .map(|write| store.write_items(&t, &dataset.id, write)),
+    )
+    .await;
+    let mut versions: Vec<u64> = results
+        .into_iter()
+        .map(|result| result.expect("concurrent writes all succeed").get())
+        .collect();
+    versions.sort_unstable();
+    assert_eq!(versions, (1..=8).collect::<Vec<_>>());
+    let read = store.get_dataset(&t, &dataset.id).await.unwrap().unwrap();
+    assert_eq!(read.item_count, 8);
+    let listed = store
+        .list_versions(&t, &dataset.id, &first(100))
+        .await
+        .unwrap();
+    assert_eq!(listed.items.len(), 8);
+}
+
 async fn import_keeps_ids(store: impl DatasetStore) {
     let t = tenant("ds-import");
     let dataset = create(&store, &t, "faq").await;
@@ -642,7 +670,17 @@ async fn byte_limit_is_invalid_input(store: impl DatasetStore) {
         .map(|n| NewItem::new(json!(format!("{n:04}{}", "x".repeat(big - 16)))))
         .collect();
     store.import_items(&t, &dataset.id, &items).await.unwrap();
-    drop(items);
+    let mut too_much = items;
+    too_much.push(NewItem::new(json!("y".repeat(MAX_ITEM_BYTES / 2))));
+    let other = create(&store, &t, "too-large").await;
+    assert_eq!(
+        code(store.import_items(&t, &other.id, &too_much).await),
+        ErrorCode::InvalidInput,
+        "an import past the byte limit"
+    );
+    drop(too_much);
+    let read = store.get_dataset(&t, &other.id).await.unwrap().unwrap();
+    assert_eq!(read.latest_version, None, "a failed import writes nothing");
     let half = || NewItem::new(json!("y".repeat(MAX_ITEM_BYTES / 2)));
     assert_eq!(
         code(

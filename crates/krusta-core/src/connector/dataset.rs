@@ -36,7 +36,9 @@ use crate::page::{Page, PageRequest};
 ///     latest version above [`MAX_ITEMS`](crate::dataset::MAX_ITEMS) items or
 ///     [`MAX_DATASET_ITEM_BYTES`](crate::dataset::MAX_DATASET_ITEM_BYTES) of serialized
 ///     items, is `invalid_input`;
-///   - any error writes nothing and creates no version.
+///   - any error writes nothing and creates no version;
+///   - without `expected_version`, concurrent writes all succeed, as consecutive
+///     versions.
 /// - `list_datasets` lists by name; `list_items` by item id in byte order (the `Ord` of
 ///   [`DatasetItemId`]; SQL stores sort with a binary collation such as `COLLATE "C"`);
 ///   `item_history` oldest first; `list_versions` newest first. Cursors survive writes

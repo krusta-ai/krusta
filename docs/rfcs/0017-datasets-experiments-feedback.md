@@ -1316,7 +1316,7 @@ pub trait DatasetStore: Send + Sync {
     /// items; atomic. Backends may write in chunks inside one transaction.
     async fn import_items(&self, tenant: &TenantId, dataset: &DatasetId, items: &[NewItem])
         -> Result<DatasetVersion>;
-    /// The item as of `version` (latest when `None`); `None` when absent or deleted then.
+    /// The item as of `version` (latest when `None`); `None` when absent, deleted or hidden then.
     async fn get_item(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         version: Option<DatasetVersion>) -> Result<Option<DatasetItem>>;
     /// Items as of `version` (latest when `None`), by item id in byte order (SQL stores
@@ -1389,10 +1389,12 @@ pub struct VersionInfo { pub version: DatasetVersion, pub created_at: Timestamp,
 - An empty write (no upsert, no delete) is `invalid_input`; so is an id that appears twice
   in `upsert`, twice in `delete`, or in both.
 - A `NewItem` without `id` creates an item with a new id. With an `id`, it updates that
-  item; an id the dataset never had, or one deleted at the latest version, is
+  item; an id the dataset never had, or one deleted or hidden at the latest version, is
   `not_found` (`import_items` is the only way to choose ids; a deleted item is not
   revived, write a new one).
-- Deleting an id that is absent or already deleted at the latest version is `not_found`.
+- Deleting an id that is absent, already deleted or hidden at the latest version is
+  `not_found`.
+- Without `expected_version`, concurrent writes all succeed, as consecutive versions.
 - A schema set on the dataset is checked for every upserted item; a failure is
   `invalid_input` naming the item's index, and nothing is written.
 - Any error writes nothing and creates no version.
