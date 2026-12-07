@@ -87,6 +87,11 @@ pub use krusta_core::{
     principal, run, runner, scope, time, tool, trace,
 };
 
+/// Run claims: the lease a worker holds on a durable run while it executes it
+/// (`WorkerId` lives in [`id`](mod@id)). [`RunStore`](connector::RunStore) takes, renews
+/// and releases them.
+pub use krusta_core::claim;
+
 /// The `schemars` crate (1.x) Krusta derives JSON Schemas with. See
 /// [Serde and schemars](crate#serde-and-schemars) for the `#[schemars(crate = ...)]`
 /// attribute.
