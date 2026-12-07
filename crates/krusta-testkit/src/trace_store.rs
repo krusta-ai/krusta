@@ -941,6 +941,80 @@ fn aggregate_queries(time: TimeRange) -> Vec<AggregateQuery> {
             .with_limit(Some(1))
             .expect("limit"),
     ]
+    .into_iter()
+    .chain(more_aggregate_queries(time))
+    .collect()
+}
+
+/// Percentile ranks, measures that skip spans, `null` group parts, and buckets under a
+/// limit.
+fn more_aggregate_queries(time: TimeRange) -> Vec<AggregateQuery> {
+    vec![
+        // Nearest rank over 18 durations, six each of 20, 40 and 100 ms: p34 is the 7th
+        // value (40 ms) and p67 the 13th (100 ms); a rank off by one gives 20 and 40.
+        AggregateQuery::new(
+            time,
+            vec![
+                Measure::Duration { agg: pct(34) },
+                Measure::Duration { agg: pct(67) },
+                Measure::Duration {
+                    agg: NumericAgg::Min,
+                },
+                Measure::Duration {
+                    agg: NumericAgg::Max,
+                },
+            ],
+        )
+        .expect("query"),
+        // `retries` is a number on model spans and a string on tool spans: only numbers
+        // count. Tokens count on model spans only.
+        AggregateQuery::new(
+            time,
+            vec![
+                Measure::Attribute {
+                    key: key("retries"),
+                    agg: NumericAgg::Sum,
+                },
+                Measure::OutputTokens {
+                    agg: NumericAgg::Max,
+                },
+            ],
+        )
+        .expect("query")
+        .with_group_by(vec![Dimension::Status, Dimension::Name])
+        .expect("group"),
+        // Three dimensions, most spans missing some of them (`null` parts).
+        AggregateQuery::new(time, vec![Measure::Count])
+            .expect("query")
+            .with_group_by(vec![
+                Dimension::Model,
+                Dimension::Tool,
+                Dimension::Attribute { key: key("region") },
+            ])
+            .expect("group"),
+        // The top two groups over the range by p67, then split into hours.
+        AggregateQuery::new(
+            time,
+            vec![Measure::Duration { agg: pct(67) }, Measure::Count],
+        )
+        .expect("query")
+        .with_group_by(vec![Dimension::Agent, Dimension::Kind])
+        .expect("group")
+        .with_bucket_ms(Some(3_600_000))
+        .expect("buckets")
+        .with_limit(Some(2))
+        .expect("limit"),
+    ]
+}
+
+fn pct(p: u8) -> NumericAgg {
+    NumericAgg::Percentile {
+        p: Percentile::try_from(p).expect("percentile"),
+    }
+}
+
+fn key(name: &str) -> AttributeKey {
+    AttributeKey::try_from(name).expect("key")
 }
 
 async fn aggregate_matches_the_reference<S: TraceStore>(store: S) {

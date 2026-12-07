@@ -3,8 +3,8 @@
 //!
 //! Summaries are computed in Rust with [`krusta_core::observe::summarize`] on every write
 //! to a trace, so they follow the shared rules exactly. Filters are translated to SQL
-//! (attribute keys and values are always bound as parameters). Aggregation is not
-//! implemented yet and answers `unsupported` (issue #57 tracks aggregation in SQL).
+//! (attribute keys and values are always bound as parameters), and so is aggregation
+//! (see `aggregate`).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -14,8 +14,8 @@ use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{MAX_TRACE_SPANS, TraceStore};
 use krusta_core::id::{AgentId, RunId, TenantId, ThreadId, ToolName};
 use krusta_core::observe::{
-    AttributeFilter, FilterOp, FilterText, ScalarValue, SpanFilter, StatusFilter, TraceFilter,
-    check_write, summarize, trace_root,
+    AggregateQuery, AggregateResult, AttributeFilter, FilterOp, FilterText, ScalarValue,
+    SpanFilter, StatusFilter, TraceFilter, check_write, summarize, trace_root,
 };
 use krusta_core::page::{Page, PageRequest, SpanCursor, TraceCursor};
 use krusta_core::trace::{SpanId, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
@@ -25,6 +25,8 @@ use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 use serde_json::{Map, Value};
 
 use crate::SqliteStore;
+
+mod aggregate;
 
 /// Attribute holding the project of a span (RFC 0011).
 const PROJECT_ID: &str = "krusta.project.id";
@@ -622,6 +624,14 @@ impl TraceStore for SqliteStore {
             .to_string()
         });
         Ok(Page { items, next_cursor })
+    }
+
+    async fn aggregate(
+        &self,
+        tenant: &TenantId,
+        query: &AggregateQuery,
+    ) -> Result<AggregateResult> {
+        aggregate::aggregate(self, tenant.as_str(), query).await
     }
 
     async fn prune(&self, before: UnixNanos, limit: u32) -> Result<u64> {
