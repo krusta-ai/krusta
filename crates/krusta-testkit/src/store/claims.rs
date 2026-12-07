@@ -9,7 +9,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use krusta_core::ErrorCode;
-use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, RunClaim};
+use krusta_core::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, RunClaim};
 use krusta_core::connector::{Checkpoint, Store};
 use krusta_core::id::{AgentId, LeaseName, RunId, TenantId, WorkerId};
 use krusta_core::run::{Run, RunStatus};
@@ -835,7 +835,7 @@ async fn four_claims_of_each_kind(store: &impl Store) -> [Run; 4] {
 /// The lapsed claims among `runs`, in the order the store listed them.
 async fn lapsed_among(store: &impl Store, grace: Duration, runs: &[&RunId]) -> Vec<RunId> {
     store
-        .list_lapsed_claims(grace, 10_000)
+        .list_lapsed_claims(grace, None, 10_000)
         .await
         .expect("list_lapsed_claims")
         .into_iter()
@@ -867,7 +867,7 @@ where
     W: Fn(Duration) -> Fut,
     Fut: Future<Output = ()>,
 {
-    if unsupported(&store.list_lapsed_claims(Duration::ZERO, 1).await) {
+    if unsupported(&store.list_lapsed_claims(Duration::ZERO, None, 1).await) {
         return;
     }
     let [lapsed, live, finished, released] = four_claims_of_each_kind(&store).await;
@@ -904,7 +904,7 @@ where
     W: Fn(Duration) -> Fut,
     Fut: Future<Output = ()>,
 {
-    if unsupported(&store.list_lapsed_claims(Duration::ZERO, 1).await) {
+    if unsupported(&store.list_lapsed_claims(Duration::ZERO, None, 1).await) {
         return;
     }
     // The run created and claimed first expires last, and its tenant (`acme`) sorts before
@@ -930,6 +930,7 @@ where
         vec![second.id.clone(), first.id.clone()]
     );
     let all = limits_and_order_hold(&store).await;
+    pages_resume_after_their_cursor(&store, &second.id, &first.id).await;
     let first_claim = all
         .iter()
         .find(|claim| claim.run_id == first.id)
@@ -941,7 +942,7 @@ where
 /// is oldest first. Returns the whole list.
 async fn limits_and_order_hold(store: &impl Store) -> Vec<RunClaim> {
     let all = store
-        .list_lapsed_claims(Duration::ZERO, 10_000)
+        .list_lapsed_claims(Duration::ZERO, None, 10_000)
         .await
         .expect("list_lapsed_claims");
     assert!(
@@ -950,12 +951,12 @@ async fn limits_and_order_hold(store: &impl Store) -> Vec<RunClaim> {
         "lapsed claims are not oldest first"
     );
     let none = store
-        .list_lapsed_claims(Duration::ZERO, 0)
+        .list_lapsed_claims(Duration::ZERO, None, 0)
         .await
         .expect("list_lapsed_claims (limit 0)");
     assert_eq!(none, Vec::new());
     let oldest = store
-        .list_lapsed_claims(Duration::ZERO, 1)
+        .list_lapsed_claims(Duration::ZERO, None, 1)
         .await
         .expect("list_lapsed_claims (limit 1)");
     assert_eq!(
@@ -967,6 +968,68 @@ async fn limits_and_order_hold(store: &impl Store) -> Vec<RunClaim> {
         "limit 1 did not keep the oldest lapsed claim"
     );
     all
+}
+
+/// Every lapsed claim, read one page of one claim at a time through the cursor.
+async fn paged_lapsed(store: &impl Store) -> Vec<RunClaim> {
+    let mut all: Vec<RunClaim> = Vec::new();
+    loop {
+        let after = all.last().map(LapsedCursor::after);
+        let page = store
+            .list_lapsed_claims(Duration::ZERO, after.as_ref(), 1)
+            .await
+            .expect("list_lapsed_claims (page)");
+        match page.as_slice() {
+            [] => return all,
+            [claim] => {
+                assert!(
+                    !all.iter().any(|seen| seen.run_id == claim.run_id),
+                    "a page repeated the claim of run `{}`",
+                    claim.run_id
+                );
+                all.push(claim.clone());
+            }
+            more => panic!("a page of limit 1 had {} claims", more.len()),
+        }
+    }
+}
+
+/// Paging with [`LapsedCursor`] walks the lapsed claims in order, `older` before `newer`,
+/// with no claim twice, and a page starts just after its cursor's claim.
+async fn pages_resume_after_their_cursor(store: &impl Store, older: &RunId, newer: &RunId) {
+    let paged = paged_lapsed(store).await;
+    assert!(
+        paged
+            .windows(2)
+            .all(|pair| pair[0].expires_at <= pair[1].expires_at),
+        "paged lapsed claims are not oldest first"
+    );
+    let ours: Vec<&RunId> = paged
+        .iter()
+        .map(|claim| &claim.run_id)
+        .filter(|run| *run == older || *run == newer)
+        .collect();
+    assert_eq!(ours, vec![older, newer], "paging lost or reordered a claim");
+    let older_claim = paged
+        .iter()
+        .find(|claim| &claim.run_id == older)
+        .expect("the older claim is paged");
+    let rest = store
+        .list_lapsed_claims(
+            Duration::ZERO,
+            Some(&LapsedCursor::after(older_claim)),
+            10_000,
+        )
+        .await
+        .expect("list_lapsed_claims (after the older claim)");
+    assert!(
+        !rest.iter().any(|claim| &claim.run_id == older),
+        "a page included its cursor's claim"
+    );
+    assert!(
+        rest.iter().any(|claim| &claim.run_id == newer),
+        "a page skipped the claim after its cursor"
+    );
 }
 
 /// One owner at a time holds a named lease: another gets `None` until the holder releases
@@ -1094,19 +1157,19 @@ where
 /// `list_lapsed_claims` returns at most `limit` claims, none for 0, and refuses a grace
 /// over a day.
 pub async fn lapsed_claim_lists_are_limited(store: impl Store) {
-    if unsupported(&store.list_lapsed_claims(Duration::ZERO, 1).await) {
+    if unsupported(&store.list_lapsed_claims(Duration::ZERO, None, 1).await) {
         return;
     }
     assert_eq!(
         store
-            .list_lapsed_claims(Duration::ZERO, 0)
+            .list_lapsed_claims(Duration::ZERO, None, 0)
             .await
             .expect("list_lapsed_claims (limit 0)"),
         Vec::new()
     );
     assert!(
         store
-            .list_lapsed_claims(Duration::ZERO, 1)
+            .list_lapsed_claims(Duration::ZERO, None, 1)
             .await
             .expect("list_lapsed_claims (limit 1)")
             .len()
@@ -1114,7 +1177,7 @@ pub async fn lapsed_claim_lists_are_limited(store: impl Store) {
     );
     assert_code(
         store
-            .list_lapsed_claims(Duration::from_secs(86_401), 1)
+            .list_lapsed_claims(Duration::from_secs(86_401), None, 1)
             .await,
         ErrorCode::InvalidInput,
         "list_lapsed_claims (grace over a day)",

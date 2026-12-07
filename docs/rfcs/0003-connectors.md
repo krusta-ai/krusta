@@ -24,6 +24,7 @@ features and code (not config files), and must pass the trait's conformance suit
 | `SandboxProvider` / `Sandbox` | isolated code execution | commands are argv, never a shell string; `destroy` idempotent |
 | `ModelProvider` / `EmbeddingModel` | models | Krusta-owned types in front of `rig-core`; a stream ends with one `Finish`, or with one `Err` item and no `Finish` when it fails part-way; `embed` returns one vector per input, in input order; default `stream` replays `generate` |
 | `TraceExporter` | sending spans | one batch per run, bounded time, no endless retries |
+| `EventExporter` | sending observability events (RFC 0015) | one attempt per call, the pipeline retries what `Error::is_retryable` allows; accepts `span_ended` without a start and skips unknown events; `shutdown` twice succeeds and `export` after it is `conflict`; `TraceExporterAdapter` turns any `TraceExporter` into one |
 | `AuditSink` | the audit log (RFC 0011) | `record` only appends (recording twice keeps both) and refuses events with an `unknown` value (`invalid_input`); `list(tenant, page)` returns only that tenant's events, oldest first in record order, a cursor that does not decode is `invalid_input` and no cursor reaches another tenant's events; a write-only sink answers `list` with `unsupported` |
 
 The complete signatures are in `crates/krusta-core/src/connector/`; the rustdoc of each
@@ -70,6 +71,9 @@ checks what every exporter must accept: empty batches, every span kind and statu
 trace split over two batches, `shutdown` twice); `krusta-otlp` runs it against a fake OTLP
 collector and checks the requests it received itself, and `krusta-core` runs it against
 `StoreExporter` over `MemoryTraceStore` (RFC 0013).
+`krusta_testkit::observe` checks `EventExporter` the same way (span events of a run, an
+end or an update without a start, unknown events, `flush`, `shutdown` then `conflict`);
+`krusta-testkit` runs it against `TraceExporterAdapter`.
 `krusta_testkit::audit` checks `AuditSink` (append only, unknown values refused, tenants
 never cross on any page, record order over pages, broken cursors) against
 `MemoryAuditSink`; for a write-only sink it checks `record`, and that `list` stays `unsupported`.
