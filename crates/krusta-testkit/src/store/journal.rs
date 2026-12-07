@@ -2,7 +2,8 @@
 //! `list_steps`.
 //!
 //! The journal is optional and needs run claims: each check passes without checking more
-//! when the store answers `unsupported` for a claim or for the first journal write.
+//! when the store answers `unsupported` for a claim or for the first journal write, and
+//! the tenant checks skip on a store that keeps one tenant.
 
 use krusta_core::claim::{ClaimOutcome, ClaimTtl, RunClaim};
 use krusta_core::connector::Store;
@@ -236,8 +237,8 @@ pub async fn seqs_past_the_end_are_missing(store: impl Store) {
     assert_untouched(&store, &run, "a seq past the end").await;
 }
 
-/// Adds tool calls 1 to 4 after the model call 0 of `journaled_run`, finishes step 2, and
-/// returns the five records as stored.
+/// Adds tool calls 1 to 4 after the model call 0 of `journaled_run`, finishes step 2
+/// (completed), 3 (failed) and 4 (cancelled), and returns the five records as stored.
 async fn write_tool_steps(store: &impl Store, run: &Run, claim: &RunClaim) -> Vec<StepRecord> {
     let fence = claim.fence();
     let mut written = vec![
@@ -394,9 +395,9 @@ pub async fn begin_step_takes_only_first_attempts(store: impl Store) {
 }
 
 /// `retry_step` raises the attempt of a `started` record by one and restarts its
-/// `started_at`, changing nothing else, once per attempt: a
-/// second retry of the same attempt is `conflict`, a missing record `not_found`, and a
-/// finished record cannot be retried.
+/// `started_at`, changing nothing else, once per attempt: a second retry of the same
+/// attempt is `conflict`, a missing record `not_found`, and a finished record cannot be
+/// retried.
 pub async fn retry_step_has_one_winner_per_attempt(store: impl Store) {
     let Some((run, claim)) = claimed_run(&store).await else {
         return;
@@ -740,6 +741,7 @@ async fn acme_twin_with_a_step(store: &impl Store, ours: &Run) -> Option<Run> {
         ClaimOutcome::Claimed(claim) => claim,
         other => panic!("the first acme claim was not taken: {other:?}"),
     };
+    assert_eq!(claim.generation, 1, "the acme run saw the default claim");
     let began = store
         .begin_step(&acme(), &acme_step(&theirs, 0), &claim.fence())
         .await;
@@ -780,7 +782,10 @@ pub async fn journal_writes_stay_in_their_tenant(store: impl Store) {
         .await
         .expect("claim_run (default, again)")
     {
-        ClaimOutcome::Claimed(claim) => claim.fence(),
+        ClaimOutcome::Claimed(claim) => {
+            assert_eq!(claim.generation, 2, "the default run was not claimed again");
+            claim.fence()
+        }
         other => panic!("the default run was not claimed again: {other:?}"),
     };
     let mut finished = acme_step(&theirs, 0);
@@ -820,11 +825,21 @@ pub async fn journal_writes_stay_in_their_tenant(store: impl Store) {
         vec![(0, 1, &StepState::Started)],
         "a default fence changed the acme journal"
     );
+    assert_run_is(&store, &theirs).await;
+    assert_eq!(seqs(&store, &ours.id, None).await, Vec::<u64>::new());
+    assert_run_is(&store, &ours).await;
+}
+
+/// Asserts that the stored copy of `run` in its tenant is still `run`.
+async fn assert_run_is(store: &impl Store, run: &Run) {
     assert_eq!(
         store
-            .get_run(&acme(), &theirs.id)
+            .get_run(&run.tenant_id, &run.id)
             .await
-            .expect("get_run (acme)"),
-        Some(theirs)
+            .expect("get_run")
+            .as_ref(),
+        Some(run),
+        "a write in another tenant changed run `{}`",
+        run.id
     );
 }
