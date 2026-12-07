@@ -537,3 +537,36 @@ fn studio_rejects_a_bad_server_url_as_usage_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("server URL"), "{stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn studio_stops_on_sigterm() {
+    let mut studio = Command::new(KRUSTA)
+        .args(["studio", "--addr", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = studio.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(b"\n") && stderr.read(&mut byte).unwrap() == 1 {
+        seen.push(byte[0]);
+    }
+    let status = Command::new("kill")
+        .args(["-TERM", &studio.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let started = Instant::now();
+    loop {
+        if let Some(status) = studio.try_wait().unwrap() {
+            assert!(status.success(), "{status:?}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "krusta studio ignored SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
