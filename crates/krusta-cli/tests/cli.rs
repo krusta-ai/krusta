@@ -553,7 +553,7 @@ fn studio_serves_the_ui_for_remote_servers() {
 }
 
 #[test]
-fn studio_warns_in_the_terminal_when_the_ui_is_not_built() {
+fn studio_terminal_warning_matches_what_it_serves() {
     let (_studio, addr, lines) = start_studio_with_lines(&[]);
     let index = get_raw(addr, "/");
     // The lines printed at startup. `krusta studio` prints them all synchronously as it

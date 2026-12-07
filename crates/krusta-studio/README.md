@@ -33,7 +33,7 @@ cargo xtask studio        # pnpm install --frozen-lockfile && pnpm --dir ui buil
 
 Without a build the crate still compiles, and `/studio/` answers `503` with a page that
 explains how to build the UI. `krusta_studio::ui_built()` tells a program so at startup
-(`krusta studio` and `krusta dev` print `NOT_BUILT_HINT`), and `KRUSTA_STUDIO_REQUIRE_UI=1`
+(`krusta studio` prints `NOT_BUILT_HINT`), and `KRUSTA_STUDIO_REQUIRE_UI=1`
 turns a missing UI into a build error, for release builds.
 
 `cargo install --git` and Git dependencies on krusta build without the UI, because the

@@ -273,6 +273,13 @@ fn wait_ready(target: SocketAddr, app: &mut App) -> Ready {
     Ready::TimedOut
 }
 
+/// What `krusta dev` says when the app's Studio has no UI. Unlike `krusta studio`, the
+/// cause is the app's krusta dependency, not the `krusta` binary.
+const APP_STUDIO_NOT_BUILT: &str = "the app's Studio answers 503: its krusta dependency \
+was built without the Studio UI (Git dependencies cannot build it). Run `cargo xtask studio` \
+in a checkout of the krusta repository and depend on that checkout with a `path` dependency \
+(`krusta new --krusta-path <checkout>` writes one).";
+
 /// Whether the app's Studio has its UI, as far as `krusta dev` can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StudioUi {
@@ -303,7 +310,7 @@ fn report_studio_ui(target: SocketAddr) -> bool {
         StudioUi::Unknown => false,
         StudioUi::Built => true,
         StudioUi::Missing => {
-            crate::say(krusta_studio::NOT_BUILT_HINT);
+            crate::say(APP_STUDIO_NOT_BUILT);
             true
         }
     }

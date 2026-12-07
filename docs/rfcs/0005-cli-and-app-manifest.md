@@ -249,7 +249,7 @@ CLI depends on `krusta-studio`, `tokio` and `axum` (all already in the workspace
 The built UI is gitignored, so `cargo install --git` and Git dependencies on krusta compile
 without it, and every Studio page answers `503` (issue #744). The terminal says so instead
 of the browser: `krusta studio` prints `NOT_BUILT_HINT` after its URL when `ui_built()` is
-false, and `krusta dev` prints it once when the app's `GET /studio/` answers `503`. Release
+false, and `krusta dev` prints a similar line once when the app's `GET /studio/` answers `503`. Release
 builds (the Docker image, `cargo publish`) set `KRUSTA_STUDIO_REQUIRE_UI=1`, which makes the
 `krusta-studio` build script fail when `assets/index.html` is missing, so published crates
 include the built UI.
