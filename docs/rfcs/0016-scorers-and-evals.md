@@ -22,7 +22,7 @@ worse fails CI like any other test.
   thresholds.
 - **Judges are pipelines.** A scorer built from steps (`preprocess`, `analyze`,
   `generate_score`, `generate_reason`) where each step is a Rust function or a judge
-  prompt with a typed, schema-checked output. The judge has one configuration (model,
+  prompt with a typed, schema-checked output (`generate_score` is always a function). The judge has one configuration (model,
   instructions, retries, timeout); rubric scorers add an anchored scale.
 - **Evals are tests.** `Eval` runs a target (an `AgentRunner` or a closure) on every case,
   multi-turn included, with a concurrency limit, and returns an `EvalReport` with a
@@ -307,7 +307,8 @@ impl ScorerInfo {
 /// - Errors: the graded run is data, not caller input, so nothing in it ever causes
 ///   `invalid_input` (that code is only for a scorer built with bad settings, and the
 ///   builders already reject those). A judge model that fails keeps the provider's code
-///   (`model`, `timeout`, `rate_limited`, `unauthorized`, ...); a judge answer that does
+///   (`model`, `timeout`, `rate_limited`, `unauthorized`, ...) except `invalid_input`, which
+///   becomes `model`; a judge answer that does
 ///   not parse or is rejected after the retries is `model` (rule 31).
 /// - Deterministic scorers (`kind == Code`) return the same result for the same input.
 /// - The future is `Send` and cancel-safe: dropping it leaves nothing behind.
@@ -348,12 +349,11 @@ impl ScoreThreshold {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EvalVerdict {
-    /// The pass rate was met, every threshold held, and every gate and threshold scorer
-    /// was perfect (every gate passed every case; every threshold average is 1 for
-    /// higher-is-better, 0 for lower-is-better). Report-only scorers do not count.
+    /// Every case passed and every threshold average is perfect (1 for higher-is-better,
+    /// 0 for lower-is-better). Report-only scorers do not count.
     Passed,
-    /// The pass rate was met and every threshold held, but some gate failed a case or
-    /// some threshold average was not perfect. Report-only scorers do not count.
+    /// Any other outcome that is not `Failed`: the pass rate was met and every threshold
+    /// held, but some case did not pass or some threshold average was not perfect.
     /// Informative only.
     Scored,
     /// The pass rate was missed, a threshold failed, a gate had no scored result, or (in
@@ -454,7 +454,7 @@ impl<I, O: DeserializeOwned + JsonSchema> JudgePrompt<I, O> {
 }
 
 /// The answer of a judge reason step.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct Reason { pub reason: String }
 ```
 
@@ -465,8 +465,11 @@ and returns `invalid_input` otherwise. An answer that does not parse as `O`, or 
 prompt's `validate` rejects, is retried with the same request until `max_attempts`; then the step fails
 with `model` (a parse failure keeps the `serde_json::Error` as its source). A model error
 that is `rate_limited` or `timeout` is also retried, after a backoff of 1 s that doubles
-per attempt; other errors fail at once. Provider errors keep their code: a `rate_limited`
-that outlasts the retries stays `rate_limited`, an `unauthorized` stays `unauthorized`. Each attempt runs under the config's timeout; an attempt that runs out is
+per attempt; other errors fail at once. Provider errors keep their code (a `rate_limited`
+that outlasts the retries stays `rate_limited`, an `unauthorized` stays `unauthorized`),
+except `invalid_input`: the judge request was built from the graded run, so a provider
+that rejects it (context too long, a part it cannot express) fails the step with `model`,
+keeping the provider's error with `.with_source(err)`. Each attempt runs under the config's timeout; an attempt that runs out is
 retried like a provider `timeout`, and the last one fails the step with `timeout`.
 
 ### Pipeline scorers (`krusta_evals::pipeline`)
@@ -556,8 +559,9 @@ return the scorer itself (see the next section for the few that validate an argu
 ### Preparing the run (`krusta_evals::prepare`)
 
 ```rust
-/// Narrows what a scorer sees, before its first step. Private fields, chained setters
-/// (RFC 0002 rule 13); nothing in it can be invalid, so there is no `build()`. `Debug` is
+/// Narrows what a scorer sees, before its first step. Private fields and chained setters;
+/// an exception to RFC 0002 rule 13: nothing in it can be invalid, so there is no
+/// `build()`. `Debug` is
 /// written by hand.
 #[derive(Clone, Default)]
 pub struct Prepare { /* keep_parts, keep_tools, last_turns, drop_metadata, custom */ }
@@ -627,7 +631,8 @@ even when the name was not changed.
 Edit distance costs O(n·m): when the two texts together exceed 4,096 characters the
 comparison runs in `spawn_blocking` (rule 13).
 
-**LLM judges, first batch (#64)**, kind `judge`, each with a reason step:
+**LLM judges, first batch (#64)**, kind `judge`, each with a reason step. Every judge
+constructor takes a `JudgeConfig` as its first argument (left out of the tables):
 
 | Scorer | Direction | Needs | How |
 |---|---|---|---|
@@ -715,7 +720,8 @@ turn with `AgentRunner::start` and a fresh `RunId`:
   turn's, with no thread, so agents without memory see the conversation.
   `.with_thread()` instead gives each case a fresh `ThreadId` and `ResourceId` and sends
   only this turn's messages, for agents whose memory keeps the history.
-- **Output.** The messages of the `message` events. A run that ends `suspended` (approval)
+- **Output.** The messages of the `message` events; messages of a step that is then
+  retracted (`step_retracted`) are dropped, so a retried step is not counted twice. A run that ends `suspended` (approval)
   ends the turn with what it produced; its pending calls are tool calls without a result.
   A run that ends `failed` fails the case with the run's error; `cancelled` fails it with
   `cancelled`.
