@@ -853,7 +853,7 @@ async fn graces_are_counted_from_the_expiry(store: &impl Store, lapsed: &RunId, 
         "a grace read in the wrong unit"
     );
     assert_eq!(
-        lapsed_among(store, Duration::from_secs(3_600), ours).await,
+        lapsed_among(store, Duration::from_secs(30), ours).await,
         Vec::<RunId>::new(),
         "a claim inside the grace period was listed"
     );
@@ -907,45 +907,39 @@ where
     if unsupported(&store.list_lapsed_claims(Duration::ZERO, 1).await) {
         return;
     }
-    // The run created and claimed first expires last, so the order is the expiry's, not
-    // the run id's or the insertion's.
+    // The run created and claimed first expires last, and its tenant (`acme`) sorts before
+    // the other's: only the expiry's order lists `second` first, not the run id's, the
+    // insertion's or the tenant's.
     let worker = WorkerId::generate();
-    let first = pending_run();
-    claimed(&store, &first, &worker, ttl(SHORT * 2))
+    let mut first = pending_run();
+    first.tenant_id = acme();
+    if unsupported(&store.put_run(&first).await) {
+        first.tenant_id = local();
+    }
+    claimed(&store, &first, &worker, ttl(SHORT * 3))
         .await
         .expect("claim_run (first)");
-    let mut second = pending_run();
-    second.tenant_id = acme();
-    if unsupported(&store.put_run(&second).await) {
-        second.tenant_id = local();
-    }
+    let second = pending_run();
     claimed(&store, &second, &worker, ttl(SHORT))
         .await
         .expect("claim_run (second)");
-    wait(PAST_SHORT).await;
+    wait(SHORT * 3 + Duration::from_millis(150)).await;
     let ours = [&first.id, &second.id];
     assert_eq!(
         lapsed_among(&store, Duration::ZERO, &ours).await,
         vec![second.id.clone(), first.id.clone()]
     );
     let all = limits_and_order_hold(&store).await;
-    let second_claim = all
+    let first_claim = all
         .iter()
-        .find(|claim| claim.run_id == second.id)
-        .expect("the second claim is listed");
-    assert_eq!(second_claim.tenant_id, second.tenant_id);
+        .find(|claim| claim.run_id == first.id)
+        .expect("the first claim is listed");
+    assert_eq!(first_claim.tenant_id, first.tenant_id);
 }
 
-/// With two lapsed claims or more, `limit` caps the list and every list is oldest first.
-/// Returns the whole list.
+/// With two lapsed claims or more, `limit` caps the list, after sorting it, and every list
+/// is oldest first. Returns the whole list.
 async fn limits_and_order_hold(store: &impl Store) -> Vec<RunClaim> {
-    for (limit, len) in [(0, 0), (1, 1)] {
-        let listed = store
-            .list_lapsed_claims(Duration::ZERO, limit)
-            .await
-            .expect("list_lapsed_claims (limited)");
-        assert_eq!(listed.len(), len, "limit {limit} with two lapsed claims");
-    }
     let all = store
         .list_lapsed_claims(Duration::ZERO, 10_000)
         .await
@@ -954,6 +948,23 @@ async fn limits_and_order_hold(store: &impl Store) -> Vec<RunClaim> {
         all.windows(2)
             .all(|pair| pair[0].expires_at <= pair[1].expires_at),
         "lapsed claims are not oldest first"
+    );
+    let none = store
+        .list_lapsed_claims(Duration::ZERO, 0)
+        .await
+        .expect("list_lapsed_claims (limit 0)");
+    assert_eq!(none, Vec::new());
+    let oldest = store
+        .list_lapsed_claims(Duration::ZERO, 1)
+        .await
+        .expect("list_lapsed_claims (limit 1)");
+    assert_eq!(
+        oldest
+            .iter()
+            .map(|claim| claim.expires_at)
+            .collect::<Vec<_>>(),
+        vec![all[0].expires_at],
+        "limit 1 did not keep the oldest lapsed claim"
     );
     all
 }
