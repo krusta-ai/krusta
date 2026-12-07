@@ -1126,8 +1126,9 @@ export interface components {
              */
             owner?: components["schemas"]["Thread.schema_$defs-Principal"] | null;
             /**
-             * @description Resource the thread belongs to (for example a user's memory scope). Threads are
-             *     always listed per resource.
+             * @description Resource the thread belongs to (for example a user's memory scope). With
+             *     [`owner`](Self::owner) it names the stored resource `(tenant_id, owner key,
+             *     resource_id)`; threads are listed per resource ([`ThreadFilter`]).
              */
             resource_id: components["schemas"]["ResourceId"];
             /**
