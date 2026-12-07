@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use krusta_core::connector::{AuditSink, DatasetStore, ScoreStore, Store, TraceStore};
+use krusta_core::connector::{
+    AuditSink, DatasetStore, ExperimentStore, ScoreStore, Store, TraceStore,
+};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
@@ -23,6 +25,7 @@ pub(crate) struct TraceConfig {
 pub(crate) struct EvalStores {
     pub(crate) datasets: Option<Arc<dyn DatasetStore>>,
     pub(crate) scores: Option<Arc<dyn ScoreStore>>,
+    pub(crate) experiments: Option<Arc<dyn ExperimentStore>>,
 }
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
@@ -44,6 +47,7 @@ struct Inner {
     audit: Option<Arc<dyn AuditSink>>,
     datasets: Option<Arc<dyn DatasetStore>>,
     scores: Option<Arc<dyn ScoreStore>>,
+    experiments: Option<Arc<dyn ExperimentStore>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -63,7 +67,11 @@ impl ServerState {
         audit: Option<Arc<dyn AuditSink>>,
         evals: EvalStores,
     ) -> Self {
-        let EvalStores { datasets, scores } = evals;
+        let EvalStores {
+            datasets,
+            scores,
+            experiments,
+        } = evals;
         let TraceConfig {
             store: traces,
             timeout: trace_timeout,
@@ -78,6 +86,7 @@ impl ServerState {
                 audit,
                 datasets,
                 scores,
+                experiments,
             }),
         }
     }
@@ -140,5 +149,12 @@ impl ServerState {
     /// to every call.
     pub fn scores(&self) -> Option<&Arc<dyn ScoreStore>> {
         self.inner.scores.as_ref()
+    }
+
+    /// The experiment store given to
+    /// [`ServerBuilder::experiments`](crate::ServerBuilder::experiments), when configured.
+    /// Not bound to a tenant: pass the caller's (`caller.scope.tenant_id`) to every call.
+    pub fn experiments(&self) -> Option<&Arc<dyn ExperimentStore>> {
+        self.inner.experiments.as_ref()
     }
 }

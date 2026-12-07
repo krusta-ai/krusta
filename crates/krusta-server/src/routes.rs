@@ -141,6 +141,7 @@ pub(crate) fn protected() -> Router<ServerState> {
         )
         .merge(crate::datasets::routes())
         .merge(crate::scores::routes())
+        .merge(crate::experiments::routes())
 }
 
 /// The public routes under `/v1`.

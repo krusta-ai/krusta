@@ -629,6 +629,125 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/PolicyDenied" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/experiments:
+    get:
+      operationId: listExperiments
+      summary: List experiments
+      description: >
+        Experiments of the caller's tenant, newest first. Like every experiment route, it
+        needs the `owner` role at the tenant level when authentication is on (403
+        policy_denied otherwise), and answers 501 unsupported when the server keeps no
+        experiments.
+      parameters:
+        - { name: dataset_id, in: query, description: Only this dataset's experiments., schema: { $ref: "#/components/schemas/Id" } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Experiments, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/Experiment.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/experiments/compare:
+    post:
+      operationId: compareExperiments
+      summary: Compare experiments
+      description: >
+        Compares 1 to 9 experiments of the same dataset with a baseline, with one page of
+        items by item id (outputs left out). A running experiment shows its current
+        state. An unknown experiment is 404 not_found.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/CompareExperimentsRequest.schema.json" }
+      responses:
+        "200":
+          description: The comparison.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/ExperimentComparison.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/experiments/{experiment_id}:
+    parameters:
+      - { $ref: "#/components/parameters/ExperimentId" }
+    get:
+      operationId: getExperiment
+      summary: Get an experiment
+      responses:
+        "200":
+          description: The experiment.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Experiment.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteExperiment
+      summary: Delete an experiment
+      description: >
+        Deletes the experiment, the results of its items and their score records. An
+        experiment that is still pending or running is 409 conflict while a live server
+        runs it (cancel it first); one whose server stopped is deleted. Retrying a delete
+        that failed finishes it, score records included.
+      responses:
+        "204": { description: "Deleted (also when it did not exist)." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/experiments/{experiment_id}/cancel:
+    parameters:
+      - { $ref: "#/components/parameters/ExperimentId" }
+    post:
+      operationId: cancelExperiment
+      summary: Cancel an experiment
+      description: >
+        Sets `cancel_requested`; the server that runs the experiment sees it when it
+        renews its lease, cancels the running items and moves the experiment to
+        `cancelled`. A finished experiment is 409 conflict.
+      responses:
+        "200":
+          description: The experiment, with `cancel_requested` set.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/Experiment.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/experiments/{experiment_id}/items:
+    parameters:
+      - { $ref: "#/components/parameters/ExperimentId" }
+    get:
+      operationId: listExperimentItems
+      summary: List the results of an experiment's items
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Item results by item id, each with its scores.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/ItemResult.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/feedback:
     post:
       operationId: sendFeedback
@@ -823,6 +942,7 @@ components:
     ThreadId: { name: thread_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     DatasetId: { name: dataset_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     DatasetItemId: { name: item_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    ExperimentId: { name: experiment_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     ScoreId: { name: score_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     DatasetVersion:
       name: version
