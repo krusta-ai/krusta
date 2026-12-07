@@ -17,6 +17,7 @@ review checks the code against it.
 | [0011](0011-tenancy-scopes-identity.md) | Tenancy, scopes and identity | Proposed |
 | [0012](0012-run-execution-contract.md) | Run execution contract | Proposed |
 | [0013](0013-observe-store.md) | Observe store and trace queries | Proposed |
+| [0015](0015-observe-event-export.md) | Observability event export, OTLP ingestion, logs and metrics | Proposed |
 | [0016](0016-scorers-and-evals.md) | Scorers and evals | Proposed |
 | [0017](0017-datasets-experiments-feedback.md) | Datasets, experiments, online scoring and feedback | Proposed |
 
