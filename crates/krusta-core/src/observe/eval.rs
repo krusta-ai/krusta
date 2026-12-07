@@ -356,7 +356,8 @@ fn group_value(value: Option<&Value>) -> Option<GroupValue> {
     }
 }
 
-/// A number as SQL groups it: by value, so `1` and `1.0` are one group (written `1`).
+/// A number as SQL groups it: by its `f64` value, so `1` and `1.0` are one group (written
+/// `1`), and so are integers too large for an `f64` to tell apart (written as that `f64`).
 fn normalize_number(n: &serde_json::Number) -> serde_json::Number {
     match n.as_f64() {
         Some(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
@@ -367,7 +368,8 @@ fn normalize_number(n: &serde_json::Number) -> serde_json::Number {
             let i = f as i64;
             i.into()
         }
-        _ => n.clone(),
+        Some(f) => serde_json::Number::from_f64(f).unwrap_or_else(|| n.clone()),
+        None => n.clone(),
     }
 }
 

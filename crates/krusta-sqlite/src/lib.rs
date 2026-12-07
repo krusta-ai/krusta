@@ -1,8 +1,9 @@
 //! `SQLite` backend for [Krusta](https://krusta.ai).
 //!
 //! [`SqliteStore`] keeps threads, messages, runs, checkpoints, queued-run records, run
-//! claims and the run journal ([`Store`](krusta_core::connector::Store)), and traces
-//! ([`TraceStore`](krusta_core::connector::TraceStore)), in a single `SQLite` file, or in
+//! claims and the run journal ([`Store`](krusta_core::connector::Store)), traces
+//! ([`TraceStore`](krusta_core::connector::TraceStore)) and datasets
+//! ([`DatasetStore`](krusta_core::connector::DatasetStore)), in a single `SQLite` file, or in
 //! memory. It suits local apps, CLIs, tests and single-node servers that want durable
 //! state without running a database server.
 //!
@@ -31,7 +32,10 @@
 //! the trace store of RFC 0013 ([`TraceStore`](krusta_core::connector::TraceStore)).
 //! Schema version 7 adds `journal_seq` and `state_version` to `krusta_checkpoints`
 //! (RFC 0012); checkpoints written before it read with no journal position and version 0.
-//! Schema version 8 adds `krusta_steps`, the run journal of RFC 0012, deleted with its
+//! Schema version 8 adds `krusta_datasets`, `krusta_dataset_items`,
+//! `krusta_dataset_revisions` and `krusta_dataset_versions`, the dataset store of RFC 0017
+//! ([`DatasetStore`](krusta_core::connector::DatasetStore)).
+//! Schema version 9 adds `krusta_steps`, the run journal of RFC 0012, deleted with its
 //! run.
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
@@ -94,6 +98,7 @@
 //! }
 //! ```
 
+mod dataset;
 mod store;
 mod trace;
 
