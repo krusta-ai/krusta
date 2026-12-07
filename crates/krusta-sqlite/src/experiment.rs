@@ -3,7 +3,9 @@
 //! item results in `krusta_experiment_results` (output apart) and purge tombstones in
 //! `krusta_experiment_tombstones`.
 //!
-//! Every call runs on the blocking thread pool, the comparison included. Every write runs
+//! Every call runs on the blocking thread pool. A comparison reads under the connection
+//! lock, then computes in its own blocking task, so other calls need not wait for it. Every
+//! write runs
 //! in one `BEGIN IMMEDIATE` transaction through [`SqliteStore::write`], so a status change
 //! reads and writes the record without another writer in between, and `put_item_result`
 //! checks the status, takes the next `seq` and writes the result atomically. Leases expire
@@ -24,7 +26,7 @@ use krusta_core::id::{DatasetId, DatasetItemId, ExperimentId, TenantId, WorkerId
 use krusta_core::page::{ExperimentCursor, Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::trace::TraceId;
-use krusta_core::{Error, Result};
+use krusta_core::{Error, ErrorCode, Result};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde_json::Value;
@@ -59,7 +61,13 @@ fn read(conn: &Connection, tenant: &TenantId, id: &ExperimentId) -> Result<Optio
             decode_stored::<WorkerId>(owner, "lease owner", "SQLite")?,
             Timestamp(expires_at),
         )),
-        _ => None,
+        (None, None) => None,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Backend,
+                "corrupt experiment lease in SQLite: owner and expiry must be set together",
+            ));
+        }
     };
     Ok(Some(Stored { experiment, lease }))
 }
@@ -426,15 +434,19 @@ impl ExperimentStore for SqliteStore {
                 .optional()
                 .map_err(Error::backend)?;
             let (status, last_seq) = row.ok_or_else(|| Error::not_found("experiment", &id))?;
-            if !matches!(status.as_str(), "pending" | "running") {
-                return Err(Error::conflict(format!("experiment `{id}` is {status}")));
+            let status = decode_status(status)?;
+            if status.is_terminal() {
+                return Err(Error::conflict(format!(
+                    "experiment `{id}` is {}",
+                    status.as_str()
+                )));
             }
-            let seq = last_seq
+            let seq = stored_seq(last_seq)?
                 .checked_add(1)
                 .ok_or_else(|| Error::internal("experiment result sequence overflowed"))?;
             tx.execute(
                 "UPDATE krusta_experiments SET last_seq = ?3 WHERE tenant_id = ?1 AND id = ?2",
-                params![tenant.as_str(), id.as_str(), seq],
+                params![tenant.as_str(), id.as_str(), sql_seq(seq)?],
             )
             .map_err(Error::backend)?;
             // The stored record keeps `seq` 0: the column is the source of truth.
@@ -446,14 +458,14 @@ impl ExperimentStore for SqliteStore {
                     tenant.as_str(),
                     id.as_str(),
                     item.as_str(),
-                    seq,
+                    sql_seq(seq)?,
                     trace.as_ref().map(TraceId::as_str),
                     record,
                     output,
                 ],
             )
             .map_err(Error::backend)?;
-            u64::try_from(seq).map_err(|err| Error::internal("negative seq").with_source(err))
+            Ok(seq)
         })
         .await
     }
@@ -578,22 +590,28 @@ impl ExperimentStore for SqliteStore {
         check_compared(baseline, others)?;
         let ids: Vec<ExperimentId> = std::iter::once(baseline).chain(others).cloned().collect();
         let (tenant, page) = (tenant.clone(), page.clone());
-        // One read transaction, so every list is of the same moment; the comparison
-        // itself runs on the blocking pool too.
-        self.call(move |conn| {
-            let tx = conn.transaction().map_err(Error::backend)?;
-            let mut experiments = Vec::with_capacity(ids.len());
-            let mut results = Vec::with_capacity(ids.len());
-            for id in &ids {
-                let stored =
-                    read(&tx, &tenant, id)?.ok_or_else(|| Error::not_found("experiment", id))?;
-                experiments.push(stored.experiment);
-                results.push(all_results(&tx, &tenant, id)?);
-            }
-            drop(tx);
+        // One read transaction, so every list is of the same moment.
+        let (experiments, results) = self
+            .call(move |conn| {
+                let tx = conn.transaction().map_err(Error::backend)?;
+                let mut experiments = Vec::with_capacity(ids.len());
+                let mut results = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    let stored = read(&tx, &tenant, id)?
+                        .ok_or_else(|| Error::not_found("experiment", id))?;
+                    experiments.push(stored.experiment);
+                    results.push(all_results(&tx, &tenant, id)?);
+                }
+                drop(tx);
+                Ok((experiments, results))
+            })
+            .await?;
+        // CPU work over every result: on the blocking pool, without the connection lock.
+        tokio::task::spawn_blocking(move || {
             ExperimentComparison::compute(experiments, &results, &page)
         })
         .await
+        .map_err(|err| Error::internal("the comparison task failed").with_source(err))?
     }
 }
 
@@ -601,16 +619,30 @@ impl ExperimentStore for SqliteStore {
 fn with_seq(with_output: bool) -> impl Fn(&Row<'_>) -> Result<ItemResult> {
     move |row| {
         let mut result = read_result(row, with_output)?;
-        let seq = get::<i64>(row, 2)?;
-        result.seq = u64::try_from(seq).map_err(|err| {
-            Error::new(
-                krusta_core::ErrorCode::Backend,
-                "negative item result seq in SQLite",
-            )
-            .with_source(err)
-        })?;
+        result.seq = stored_seq(get::<i64>(row, 2)?)?;
         Ok(result)
     }
+}
+
+/// A `seq` read back from a column; a negative one is corrupt data.
+fn stored_seq(seq: i64) -> Result<u64> {
+    u64::try_from(seq).map_err(|err| {
+        Error::new(ErrorCode::Backend, "corrupt experiment seq in SQLite").with_source(err)
+    })
+}
+
+/// A `seq` as SQLite stores it.
+fn sql_seq(seq: u64) -> Result<i64> {
+    i64::try_from(seq)
+        .map_err(|err| Error::internal("experiment result sequence overflowed").with_source(err))
+}
+
+/// The `status` column. A name this version does not know reads as `unknown`, which is
+/// terminal, like the record's; anything that is not a name at all is corrupt.
+fn decode_status(status: String) -> Result<ExperimentStatus> {
+    serde_json::from_value(Value::String(status)).map_err(|err| {
+        Error::new(ErrorCode::Backend, "corrupt experiment status in SQLite").with_source(err)
+    })
 }
 
 #[cfg(test)]
@@ -687,6 +719,8 @@ mod tests {
         assert_backend(store.get_experiment(&tenant, &stored.id).await);
         corrupt(&store, "UPDATE krusta_experiments SET record = 'not json'").await;
         assert_backend(store.list_experiments(&tenant, None, &page).await);
+        corrupt(&store, "UPDATE krusta_experiments SET last_seq = -1").await;
+        assert_backend(store.put_item_result(&tenant, &result).await);
     }
 
     #[tokio::test]

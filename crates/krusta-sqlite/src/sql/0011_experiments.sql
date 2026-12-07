@@ -13,7 +13,8 @@ CREATE TABLE krusta_experiments (
     lease_expires_at INTEGER,
     last_seq         INTEGER NOT NULL DEFAULT 0,
     record           TEXT NOT NULL,
-    PRIMARY KEY (tenant_id, id)
+    PRIMARY KEY (tenant_id, id),
+    CHECK ((lease_owner IS NULL) = (lease_expires_at IS NULL))
 ) STRICT;
 
 -- `list_experiments`: newest first, then by id, optionally of one dataset.
@@ -43,8 +44,6 @@ CREATE TABLE krusta_experiment_results (
 -- `item_results_since`.
 CREATE UNIQUE INDEX krusta_experiment_results_seq
     ON krusta_experiment_results (tenant_id, experiment_id, seq);
--- `purge_item_results`: one item across the experiments of a dataset.
-CREATE INDEX krusta_experiment_results_item ON krusta_experiment_results (tenant_id, item_id);
 
 -- Purge tombstones: the run trace ids of the purged results of an item, one row each.
 CREATE TABLE krusta_experiment_tombstones (
