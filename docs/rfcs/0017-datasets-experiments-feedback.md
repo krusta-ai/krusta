@@ -627,15 +627,23 @@ pub struct ScoreAggregate {
     /// Items with a value.
     pub count: u64,
     pub not_scorable: u64,
-    /// `None` when `count` is 0 (never NaN on the wire).
+    /// `None`, and absent on the wire, when `count` is 0 (never NaN on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
 }
 ```
 
 `ExperimentConfig` is built by a builder that returns `invalid_input` for values out of
-range (rule 32); the wire form is checked the same way when the server reads it.
+range (rule 32); the wire form is checked the same way when the server reads it, and an
+`unknown` `unmocked_tool_policy` or `persistence` in a request is `invalid_input` too
+(`Unknown` stands only for a value read back from a newer version). A field missing on
+the wire takes its default. `ExperimentStatus::Unknown` counts as terminal, so a version
+never runs, claims or writes results to an experiment whose status it cannot read.
+`ScoreAggregate` counts a `ScoreResult` it cannot read like `not_scorable`.
 
 #### Item results
 
@@ -1657,6 +1665,7 @@ ids with every other such caller's.
 /// Body of `POST /v1/experiments`.
 #[non_exhaustive]
 pub struct CreateExperimentRequest {
+    /// 1 to 200 characters, like a `workflow_id` or `custom` target name.
     pub name: String,
     pub dataset_id: DatasetId,
     /// Default: the dataset's latest version; a dataset with no version is
@@ -1665,12 +1674,14 @@ pub struct CreateExperimentRequest {
     /// `agent` (registered in the app) or `scorer` (registered with `App::scorer`);
     /// `custom` and `workflow` are `unsupported` on the server.
     pub target: ExperimentTarget,
-    /// 1 to 20 scorers registered with `App::scorer`; an unknown name is `invalid_input`.
+    /// 1 to 20 distinct scorers registered with `App::scorer`; an unknown or repeated
+    /// name is `invalid_input`.
     pub scorers: Vec<ScorerName>,
     /// Defaults as in `ExperimentConfig`.
     pub config: Option<ExperimentConfig>,
     pub metadata: Map<String, Value>,
 }
+// The whole request is at most 256 KiB of JSON, metadata included (`invalid_input`).
 ```
 
 Experiments started through the server run in the server process under the run

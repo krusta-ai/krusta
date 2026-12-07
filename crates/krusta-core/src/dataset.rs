@@ -1494,7 +1494,7 @@ fn read_line(input: &mut impl BufRead, cap: usize) -> Result<Option<Vec<u8>>> {
 }
 
 /// `invalid_input` when `value` serializes to more than `cap` bytes.
-fn check_size(what: &str, value: &impl Serialize, cap: usize) -> Result<()> {
+pub(crate) fn check_size(what: &str, value: &impl Serialize, cap: usize) -> Result<()> {
     let len = serialized_len(value)?;
     if len > cap {
         return Err(Error::invalid_input(format!(
