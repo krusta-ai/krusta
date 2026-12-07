@@ -51,8 +51,13 @@ impl Authenticator for RoleAuth {
             }
             _ => return Err(Error::unauthorized("unknown role")),
         };
-        let principal = Principal::User {
-            user_id: UserId::try_from(user)?,
+        let principal = if user == "robot" {
+            // A kind of principal this version does not know.
+            serde_json::from_value(json!({"type": "robot"})).unwrap()
+        } else {
+            Principal::User {
+                user_id: UserId::try_from(user)?,
+            }
         };
         Ok(RequestContext::new(
             Caller::new(Some(principal), scope).with_roles(roles),
@@ -711,4 +716,20 @@ async fn project_owners_and_members_are_not_tenant_owners() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn an_unknown_principal_cannot_send_feedback() {
+    let fixture = fixture();
+    let run = run_of(&fixture.store, "ana", true).await;
+    let (status, body) = call(
+        &fixture.router,
+        Some("acme:member:robot"),
+        Method::POST,
+        "/v1/feedback",
+        Some(thumbs(&run, true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "policy_denied");
 }

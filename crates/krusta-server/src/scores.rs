@@ -199,6 +199,13 @@ async fn send_feedback(
         .try_for_each(FeedbackRequest::validate)
         .map_err(ApiError)?;
     let author = author(&context);
+    // A principal of a kind this version does not know is never allowed anything: with no
+    // key, its feedback would share ids with every other such caller's.
+    if context.caller.principal.is_some() && author.is_none() {
+        return Err(ApiError(Error::policy_denied(
+            "this principal cannot send feedback",
+        )));
+    }
     let now = Timestamp::now();
     let mut records = Vec::with_capacity(requests.len());
     for request in &requests {

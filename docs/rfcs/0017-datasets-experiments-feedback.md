@@ -1637,7 +1637,9 @@ change or delete answers `not_found`, like an unknown id, and `DELETE /scores/{i
 Feedback by trace id on a run's root span has the id of the same feedback sent by run id
 (the id leaves the run out); when it replaces such a record, the record keeps its
 `run_id`, so it stays in the run's scores. An agent principal acting for a user has that
-user's key (RFC 0011), so feedback it sends is stored as the user's.
+user's key (RFC 0011), so feedback it sends is stored as the user's. A principal of a kind
+the server does not know has no key and gets `policy_denied`: its feedback would share
+ids with every other such caller's.
 
 #### Starting an experiment on the server
 
