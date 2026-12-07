@@ -641,6 +641,7 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     schema::add_tenants(conn).await.unwrap();
     schema::create_run_claims_tables(conn).await.unwrap();
     schema::add_checkpoint_journal_fields(conn).await.unwrap();
+    schema::create_run_journal_table(conn).await.unwrap();
     let version: Option<i64> = conn
         .query("SELECT version FROM krusta_schema_versions WHERE component = 'store'")
         .scalar()

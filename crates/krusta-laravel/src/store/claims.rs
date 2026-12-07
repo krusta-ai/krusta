@@ -33,19 +33,6 @@ use super::{
     checkpoint_written, get, insert_checkpoint,
 };
 
-/// Returns the `Err` of a domain check from a transaction callback, which answers
-/// `laravel::Result<Result<T>>`: the outer error is the database's (it rolls back and may
-/// retry), the inner one the store's answer. Each callback writes only after its last check,
-/// so committing after an inner error writes nothing.
-macro_rules! check {
-    ($result:expr) => {
-        match $result {
-            Ok(value) => value,
-            Err(error) => return Ok(Err(error)),
-        }
-    };
-}
-
 /// The statuses for which [`RunStatus::is_terminal`] holds, for SQL that filters on the
 /// stored status (checked by `terminal_statuses_match_is_terminal`).
 const TERMINAL: [RunStatus; 3] = [
@@ -108,7 +95,10 @@ fn stale(fence: &Fence) -> Error {
 /// time spent waiting for them is not lost (except in `hold_lease`, which takes its row lock
 /// in the upsert, after the clock: a wait only shortens the lease); the process clock on
 /// SQLite.
-async fn now(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::Result<Result<Timestamp>> {
+pub(super) async fn now(
+    tx: &mut AnyTransaction<'_>,
+    dialect: Dialect,
+) -> laravel::Result<Result<Timestamp>> {
     let sql = match dialect {
         Dialect::Postgres => "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT",
         // UTC and integer arithmetic: independent of the session time zone (a repeated
@@ -125,7 +115,10 @@ async fn now(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::Result<R
 }
 
 /// Takes SQLite's write lock for the rest of `tx`; the other databases lock rows instead.
-async fn lock_sqlite(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::Result<()> {
+pub(super) async fn lock_sqlite(
+    tx: &mut AnyTransaction<'_>,
+    dialect: Dialect,
+) -> laravel::Result<()> {
     if dialect == Dialect::Sqlite {
         // Writes nothing, but a statement that may write starts the write transaction.
         tx.query("UPDATE krusta_leases SET owner = owner WHERE 0 = 1")
@@ -137,7 +130,7 @@ async fn lock_sqlite(tx: &mut AnyTransaction<'_>, dialect: Dialect) -> laravel::
 
 /// Locks run `id` until `tx` ends and returns its body, `None` when there is no such run. On
 /// SQLite the caller took the write lock first ([`lock_sqlite`]).
-async fn lock_run(
+pub(super) async fn lock_run(
     tx: &mut AnyTransaction<'_>,
     dialect: Dialect,
     tenant: &str,
@@ -234,7 +227,7 @@ async fn claim_exists(
 
 /// Locks the claim of `fence` until `tx` ends; `conflict` when `fence` is not current. On
 /// SQLite the caller took the write lock first ([`lock_sqlite`]).
-async fn lock_current(
+pub(super) async fn lock_current(
     tx: &mut AnyTransaction<'_>,
     dialect: Dialect,
     tenant: &TenantId,

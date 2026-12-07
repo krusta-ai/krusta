@@ -10,9 +10,9 @@
 //! [`LaravelAuth`] makes its user the Krusta caller, so each user sees only their own runs,
 //! threads and traces.
 //!
-//! With a database driver feature, [`LaravelStore`] keeps threads, messages, runs and
-//! checkpoints on the app's own database connection, in tables that the package migrations
-//! create when the app runs `laravel migrate`.
+//! With a database driver feature, [`LaravelStore`] keeps threads, messages, runs,
+//! checkpoints, run claims and run journals on the app's own database connection, in tables
+//! that the package migrations create when the app runs `laravel migrate`.
 //!
 //! With the `queue` feature, [`Krusta::dispatch`] runs agents on the app's queue workers.
 //!
