@@ -281,14 +281,10 @@ impl HttpUrl {
         // bracketed IPv6 literals, and a numeric port.
         let host = authority.host();
         let host_ok = if let Some(ip) = host.strip_prefix('[') {
-            ip.strip_suffix(']').is_some_and(|ip| {
-                !ip.is_empty()
-                    && ip
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-            })
+            ip.strip_suffix(']')
+                .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
         } else {
-            !host.is_empty()
+            host.bytes().any(|b| b.is_ascii_alphanumeric())
                 && host
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
@@ -296,17 +292,31 @@ impl HttpUrl {
         if !host_ok {
             return Err(invalid("has an invalid host"));
         }
-        // Without `@`, the authority is exactly `host[:port]`; `Uri` does not check the
-        // port, so it must parse as a number from 0 to 65535.
-        if authority.as_str().len() > host.len() && authority.port_u16().is_none() {
-            return Err(invalid("has an invalid port"));
-        }
+        // Without `@`, the authority is exactly `host[:port]`. `Uri` does not check the
+        // port: it must be ASCII digits for 1 to 65535, and is kept in its plain form.
+        let port = match authority.as_str().get(host.len()..) {
+            None | Some("") => None,
+            Some(rest) => {
+                let digits = rest.strip_prefix(':').unwrap_or(rest);
+                let port = digits
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| digits.parse::<u16>().ok())
+                    .flatten()
+                    .filter(|port| *port != 0);
+                let Some(port) = port else {
+                    return Err(invalid("has an invalid port"));
+                };
+                Some(port)
+            }
+        };
         if uri.query().is_some() {
             return Err(invalid("must not have a query"));
         }
         let path = parse_path(what, uri.path(), Root::Allowed)
             .map_err(|err| invalid("has an invalid path").with_source(err))?;
-        let origin = format!("{scheme}://{}", authority.as_str().to_ascii_lowercase());
+        let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+        let origin = format!("{scheme}://{}{port}", host.to_ascii_lowercase());
         Ok(Self {
             url: format!("{origin}{path}"),
             origin,
@@ -456,6 +466,12 @@ mod tests {
             "https://x.com:a'b",
             "http://[::1]:x;y",
             "https://x.com:99999",
+            "https://x.com:+80",
+            "https://x.com:0",
+            "https://[:]",
+            "https://[...]",
+            "https://..",
+            "https://-",
             "javascript:alert(1)",
         ] {
             let err = Studio::builder().server_url(input).build().unwrap_err();
@@ -469,7 +485,7 @@ mod tests {
     fn accepts_ip_hosts_and_ports() {
         let studio = Studio::builder()
             .server_url("http://[::1]:4111")
-            .server_url("http://127.0.0.1:4111/")
+            .server_url("http://127.0.0.1:004111/")
             .build()
             .unwrap();
         assert_eq!(
