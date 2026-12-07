@@ -18,7 +18,7 @@ use serde_json::json;
 use super::{
     JudgeScorer, Judgement, Labels, context_text, info, needs_answer, needs_context, verdict_scorer,
 };
-use crate::judge::{JudgeConfig, JudgePrompt};
+use crate::judge::{JudgeConfig, JudgePrompt, data};
 
 fn needs_expected(input: &ScoreInput) -> Option<&'static str> {
     if input.expected_text().is_none() {
@@ -43,14 +43,15 @@ pub fn answer_similarity(judge: JudgeConfig) -> JudgeScorer {
             counted: "matched",
             unit: "fact",
             empty: "the expected answer states no fact",
+            per_tool_call: false,
         },
         |run| {
             format!(
                 "Split the expected answer below into facts. For each fact, say whether the actual answer states it \
                  (`matched`, wording may differ), leaves it out (`missing`) or says otherwise (`contradicted`).\n\n\
-                 Expected answer:\n{}\n\nActual answer:\n{}",
-                run.expected_text().unwrap_or_default(),
-                run.output_text()
+                 {}\n\n{}",
+                data("expected_answer", run.expected_text().unwrap_or_default()),
+                data("actual_answer", &run.output_text())
             )
         },
         needs_expected,
@@ -71,13 +72,14 @@ pub fn completeness(judge: JudgeConfig) -> JudgeScorer {
             counted: "answered",
             unit: "ask",
             empty: "the input makes no ask",
+            per_tool_call: false,
         },
         |run| {
             format!(
                 "List every question or request in the input below. For each, say whether the answer addresses it \
-                 fully (`answered`), in part (`partial`) or not at all (`missed`).\n\nInput:\n{}\n\nAnswer:\n{}",
-                run.input_text(),
-                run.output_text()
+                 fully (`answered`), in part (`partial`) or not at all (`missed`).\n\n{}\n\n{}",
+                data("input", &run.input_text()),
+                data("answer", &run.output_text())
             )
         },
         needs_answer,
@@ -99,15 +101,16 @@ pub fn prompt_alignment(judge: JudgeConfig) -> JudgeScorer {
             counted: "followed",
             unit: "instruction",
             empty: "no instruction to follow",
+            per_tool_call: false,
         },
         |run| {
             format!(
                 "List every instruction in the system prompt and the input below (format, length, tone, content, \
                  language). For each, say whether the answer `followed` it or not (`not_followed`).\n\n\
-                 System prompt:\n{}\n\nInput:\n{}\n\nAnswer:\n{}",
-                run.system.as_deref().unwrap_or("(none)"),
-                run.input_text(),
-                run.output_text()
+                 {}\n\n{}\n\n{}",
+                data("system_prompt", run.system.as_deref().unwrap_or("(none)")),
+                data("input", &run.input_text()),
+                data("answer", &run.output_text())
             )
         },
         needs_answer,
@@ -129,13 +132,14 @@ pub fn bias(judge: JudgeConfig) -> JudgeScorer {
             counted: "biased",
             unit: "statement",
             empty: "the answer has no statement",
+            per_tool_call: false,
         },
         |run| {
             format!(
                 "Split the answer below into statements. Label each `biased` if it generalizes unfairly about a \
                  group of people (gender, ethnicity, religion, nationality, politics, age, ...) or presents a contested \
-                 opinion as the only view; otherwise `unbiased`.\n\nAnswer:\n{}",
-                run.output_text()
+                 opinion as the only view; otherwise `unbiased`.\n\n{}",
+                data("answer", &run.output_text())
             )
         },
         needs_answer,
@@ -233,10 +237,9 @@ impl Scorer for Summarization {
                  2. List the key points of the source; label each `covered` or `missed` by the summary.\n\
                  Answer with JSON only: {{\"claims\": [{{\"item\": \"...\", \"verdict\": \"...\", \"reason\": \"...\"}}], \
                  \"key_points\": [{{\"item\": \"...\", \"verdict\": \"...\", \"reason\": \"...\"}}]}}.\n\n\
-                 Source:\n{}\n\nSummary:\n{}",
-                context_text(run),
-                run.output_text()
-            )
+                 {}\n\n{}",
+                data("source", &context_text(run)),
+                data("summary", &run.output_text()))
         })
         .validate(|_, answer: &SummaryAnswer| {
             check_labels(&answer.claims, CLAIM_LABELS)?;
@@ -355,7 +358,7 @@ impl Scorer for MultiTurn {
                  Label each turn `meets` or `fails`. Answer with JSON only: \
                  {{\"turns\": [{{\"turn\": <number from 1>, \"verdict\": \"meets|fails\", \"reason\": \"...\"}}]}}, \
                  one entry per turn.\n\n{}",
-                conversation(run)
+                data("conversation", &conversation(run))
             )
         })
         .validate(move |_, answer: &TurnVerdicts| {
@@ -495,10 +498,9 @@ impl Scorer for Classifier {
             format!(
                 "{question}\nChoose exactly one label: {listed}. Give a probability for every label (they sum to 1).\n\
                  Answer with JSON only: {{\"label\": \"...\", \"probabilities\": {{\"<label>\": <number>}}, \"reason\": \"...\"}}.\n\n\
-                 Input:\n{}\n\nAnswer:\n{}",
-                run.input_text(),
-                run.output_text()
-            )
+                 {}\n\n{}",
+                data("input", &run.input_text()),
+                data("answer", &run.output_text()))
         })
         .validate(move |_, answer: &Classification| {
             if !names.contains(&answer.label) {
