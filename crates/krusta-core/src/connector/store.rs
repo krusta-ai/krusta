@@ -292,6 +292,16 @@ pub struct Checkpoint {
     pub state: Value,
     /// Creation time.
     pub created_at: Timestamp,
+    /// The highest journal `seq` such that every record at or below it is finished and
+    /// included in `state` (RFC 0012). `None` before the first effect finishes. With
+    /// parallel calls that finish out of order, it stays below the first one still running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_seq: Option<u64>,
+    /// Version of the shape of `state`, owned by the engine. An engine that reads a newer
+    /// version than it knows fails with `backend`; an older one is migrated by the engine.
+    /// Checkpoints written before this field existed read as 0.
+    #[serde(default)]
+    pub state_version: u32,
 }
 
 /// What a server keeps to start a stored `pending` run later, for example from a queue
@@ -410,7 +420,9 @@ pub trait ThreadStore: Send + Sync {
 /// - `put_checkpoint` fails with `conflict` unless `seq` is 0 for the first checkpoint or
 ///   the latest `seq + 1` afterwards. This is what makes two workers resuming the same run
 ///   safe: only one of them can write the next checkpoint.
-/// - `latest_checkpoint` returns the one with the highest `seq`.
+/// - `latest_checkpoint` returns the one with the highest `seq`, every field as written.
+///   A backend holds `seq` and `journal_seq` up to `i64::MAX` and may reject larger values
+///   with `invalid_input`, writing nothing.
 /// - `transition_run` first fails with `invalid_input` when `to.id` is not `id` (even for a
 ///   missing run). Then, in one atomic step, it replaces run `id` (and only it) with `to`,
 ///   stored whole, owner included, if the status `get_run` would return is `from`, and
@@ -806,6 +818,32 @@ mod tests {
         assert_eq!(source.code(), ErrorCode::InvalidInput);
     }
 
+    /// A checkpoint written before the journal fields existed reads with no journal
+    /// position and state version 0, and `journal_seq` is left out of the wire while `None`.
+    #[test]
+    fn a_checkpoint_without_journal_fields_reads_with_defaults() {
+        let body = serde_json::json!({
+            "run_id": "run_1",
+            "seq": 4,
+            "state": {"step": 4},
+            "created_at": 7,
+        });
+        let checkpoint: Checkpoint = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            (checkpoint.journal_seq, checkpoint.state_version),
+            (None, 0)
+        );
+        let mut written = serde_json::to_value(&checkpoint).unwrap();
+        assert_eq!(written.get("journal_seq"), None);
+        assert_eq!(
+            written
+                .as_object_mut()
+                .and_then(|fields| fields.remove("state_version")),
+            Some(serde_json::json!(0))
+        );
+        assert_eq!(written, body);
+    }
+
     #[test]
     fn a_valid_stored_value_decodes() {
         let id: ResourceId = decode_stored("user_1".to_owned(), "resource id", "Redis").unwrap();
@@ -852,6 +890,8 @@ mod claim_tests {
             seq: 0,
             state: Value::Null,
             created_at: Timestamp(0),
+            journal_seq: None,
+            state_version: 0,
         };
         let codes = [
             store

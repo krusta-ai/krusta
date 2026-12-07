@@ -29,8 +29,8 @@ use krusta_core::{Error, ErrorCode, Result};
 use laravel::db::{self, AnyRow, AnyTransaction, Json};
 
 use super::{
-    ATTEMPTS, Dialect, LaravelStore, backend, check_transition, checkpoint_seq, checkpoint_written,
-    get, insert_checkpoint,
+    ATTEMPTS, Dialect, LaravelStore, backend, check_transition, checkpoint_numbers,
+    checkpoint_written, get, insert_checkpoint,
 };
 
 /// Returns the `Err` of a domain check from a transaction callback, which answers
@@ -408,7 +408,7 @@ impl LaravelStore {
         fence: &Fence,
     ) -> Result<()> {
         ensure_fence_for(fence, &checkpoint.run_id)?;
-        let seq = checkpoint_seq(checkpoint)?;
+        let numbers = checkpoint_numbers(checkpoint)?;
         let dialect = self.dialect();
         let result = self
             .connection
@@ -417,7 +417,7 @@ impl LaravelStore {
                 // write to commit, and a takeover that committed first is seen here.
                 lock_sqlite(tx, dialect).await?;
                 check!(lock_current(tx, dialect, tenant, fence).await?);
-                insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, seq)
+                insert_checkpoint(tx, dialect, tenant.as_str(), checkpoint, numbers)
                     .await
                     .map(Ok)
             })

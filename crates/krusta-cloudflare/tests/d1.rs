@@ -275,6 +275,8 @@ async fn racing_checkpoint_writers_get_one_conflict() {
         seq,
         state: json!({ "seq": seq }),
         created_at: Timestamp::now(),
+        journal_seq: None,
+        state_version: 0,
     };
     store
         .put_checkpoint(&TenantId::local(), &checkpoint(0))
@@ -656,15 +658,16 @@ fn runs_before_tenants(conn: &rusqlite::Connection) {
     run("run_user", json!({ "user_id": "bia" }));
     run("run_tenant", json!({ "tenant_id": "globex" }));
     for run_id in ["run_acme", "run_gone"] {
-        let checkpoint = Checkpoint {
-            run_id: RunId::try_from(run_id).unwrap(),
-            seq: 0,
-            state: json!({}),
-            created_at: Timestamp(1),
-        };
+        // The body of an earlier release: no tenant and no journal fields.
+        let checkpoint = json!({
+            "run_id": run_id,
+            "seq": 0,
+            "state": {},
+            "created_at": 1,
+        });
         conn.execute(
             "INSERT INTO krusta_checkpoints (run_id, seq, body) VALUES (?1, 0, ?2)",
-            [run_id, &serde_json::to_string(&checkpoint).unwrap()],
+            [run_id, &checkpoint.to_string()],
         )
         .unwrap();
     }
@@ -820,7 +823,11 @@ async fn the_tenant_migration_moves_runs_to_their_owners_tenant() {
             .latest_checkpoint(&tenant, &run_id(run))
             .await
             .unwrap();
-        assert_eq!(checkpoint.map(|c| c.seq), seq, "{run} in {tenant}");
+        assert_eq!(
+            checkpoint.map(|c| (c.seq, c.journal_seq, c.state_version)),
+            seq.map(|seq| (seq, None, 0)),
+            "{run} in {tenant}"
+        );
     }
 }
 

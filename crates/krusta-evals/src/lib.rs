@@ -15,9 +15,12 @@
 //!   toxicity, rubric, tool use) and their deterministic tool siblings.
 //! - [`text`]: deterministic text scorers (content similarity, textual difference,
 //!   keyword coverage, tone consistency).
+//! - [`eval`]: evals that run an agent on cases, score every run and give a verdict, in
+//!   `cargo test`.
 
 pub mod checks;
 mod distance;
+pub mod eval;
 pub mod judge;
 pub mod judges;
 pub mod pipeline;

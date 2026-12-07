@@ -12,6 +12,7 @@ keywords = ["ai", "agents", "evals", "llm", "testing"]
 categories = ["development-tools::testing", "asynchronous"]
 
 [dependencies]
+futures-util.workspace = true
 krusta-core.workspace = true
 regex.workspace = true
 schemars.workspace = true
@@ -23,6 +24,7 @@ serde_json.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
 [dev-dependencies]
+krusta-testkit.workspace = true
 # `test-util`: paused time, to test timeouts and backoff without waiting.
 tokio = { workspace = true, features = ["test-util"] }
 

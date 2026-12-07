@@ -39,6 +39,7 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     put_run_upserts(make()).await;
     checkpoints_must_be_sequential(make()).await;
     missing_checkpoint_is_none(make()).await;
+    checkpoints_keep_their_journal_fields(make()).await;
     optional_run_store_checks(&make).await;
     tenant_isolation_checks(&make).await;
 }
@@ -315,6 +316,8 @@ pub async fn checkpoints_must_be_sequential(store: impl Store) {
         seq,
         state: serde_json::json!({ "step": seq }),
         created_at: Timestamp::now(),
+        journal_seq: None,
+        state_version: 0,
     };
     let err = store
         .put_checkpoint(&local(), &checkpoint(1))
@@ -355,6 +358,44 @@ pub async fn checkpoints_must_be_sequential(store: impl Store) {
         .expect("latest_checkpoint")
         .expect("latest_checkpoint returned None after two checkpoints");
     assert_eq!(latest.seq, 1);
+}
+
+/// A checkpoint reads back with the `journal_seq` and `state_version` it was written with
+/// (RFC 0012), including the largest values a backend must hold and no journal position.
+pub async fn checkpoints_keep_their_journal_fields(store: impl Store) {
+    let run_id = RunId::generate();
+    let checkpoint = |seq, journal_seq, state_version| Checkpoint {
+        run_id: run_id.clone(),
+        seq,
+        state: serde_json::json!({ "step": seq }),
+        created_at: Timestamp::now(),
+        journal_seq,
+        state_version,
+    };
+    let latest = async || {
+        store
+            .latest_checkpoint(&local(), &run_id)
+            .await
+            .expect("latest_checkpoint")
+            .expect("latest_checkpoint returned None after a checkpoint")
+    };
+    for (seq, journal_seq, state_version) in [
+        (0, Some(3), 2),
+        (1, Some(i64::MAX.unsigned_abs()), u32::MAX),
+        (2, None, 0),
+    ] {
+        let written = checkpoint(seq, journal_seq, state_version);
+        store
+            .put_checkpoint(&local(), &written)
+            .await
+            .expect("put_checkpoint");
+        let read = latest().await;
+        assert_eq!(
+            (read.journal_seq, read.state_version),
+            (journal_seq, state_version),
+            "checkpoint {seq} read back other journal fields"
+        );
+    }
 }
 
 /// A run without checkpoints has no latest checkpoint: `Ok(None)`, not an error.
@@ -764,6 +805,8 @@ pub async fn same_run_id_in_two_tenants_never_crosses(store: impl Store) {
         seq: 0,
         state: serde_json::json!({ "tenant": "acme" }),
         created_at: Timestamp::now(),
+        journal_seq: None,
+        state_version: 0,
     };
     store
         .put_checkpoint(&acme(), &checkpoint)
@@ -936,6 +979,8 @@ impl DefaultRecords {
             seq: 0,
             state: serde_json::json!({ "tenant": "default" }),
             created_at: Timestamp::now(),
+            journal_seq: None,
+            state_version: 0,
         };
         store
             .put_checkpoint(&local(), &checkpoint)

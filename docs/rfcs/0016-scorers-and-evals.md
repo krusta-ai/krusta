@@ -315,7 +315,8 @@ impl ScorerInfo {
 ///   (`model`, `timeout`, `rate_limited`, `unauthorized`, ...) except `invalid_input`, which
 ///   becomes `model`; a judge answer that does
 ///   not parse or is rejected after the retries is `model` (rule 31).
-/// - Deterministic scorers (`kind == Code`) return the same result for the same input.
+/// - Deterministic scorers (`kind == Code`) return the same result for the same input,
+///   and never fail: a run they cannot grade is `not_scorable`.
 /// - The future is `Send` and cancel-safe: dropping it leaves nothing behind.
 #[async_trait]
 pub trait Scorer: Send + Sync {
@@ -725,6 +726,10 @@ pub struct TargetInput {
     pub history: Vec<ScoreTurn>,
     /// This turn's messages.
     pub messages: Vec<Message>,
+    /// A thread and resource for this run of the case: fresh for every run (so concurrent
+    /// or repeated runs never share memory), the same for all its turns.
+    pub thread_id: ThreadId,
+    pub resource_id: ResourceId,
 }
 
 /// An `AgentRunner` (an `Agent` included) as a target.
@@ -740,7 +745,8 @@ turn with `AgentRunner::start` and a fresh `RunId`:
 - **History.** By default the adapter sends the earlier turns' messages followed by this
   turn's, with no thread, so agents without memory see the conversation.
   `.with_thread()` instead gives each case a fresh `ThreadId` and `ResourceId` and sends
-  only this turn's messages, for agents whose memory keeps the history.
+  only this turn's messages, for agents whose memory keeps the history. The ids come from
+  `TargetInput`, so running an eval again, or two at once, starts with empty memory.
 - **Output.** The messages of the `message` events; messages of a step that is then
   retracted (`step_retracted`) are dropped, so a retried step is not counted twice. A run that ends `suspended` (approval)
   ends the turn with what it produced; its pending calls are tool calls without a result.
@@ -779,6 +785,9 @@ impl EvalBuilder {
     pub fn case_timeout(self, timeout: Duration) -> Self;
     /// Lowers the required share of passing cases (default 1).
     pub fn pass_rate(self, min: ScoreValue) -> Self;
+    /// First wait before retrying a rate-limited turn; it doubles per retry. Default 1 s
+    /// (tests lower it).
+    pub fn retry_backoff(self, backoff: Duration) -> Self;
     /// `invalid_input` when: no target and no variant, or both; no cases; two cases with
     /// the same name; no scorer, gate or threshold at all; two scorers with the same name
     /// (at the same turn); a per-turn scorer for a turn that some case does not have.
@@ -910,7 +919,8 @@ hand; the rest derive it. Compile-time assertions: `Eval`, `PipelineScorer<P, A>
   approved, and already in the dependency graph through other crates).
 - `krusta`: feature `evals` re-exports `krusta_evals` as `krusta::evals`.
 - `krusta-testkit`: `scorer::run_all(scorer, cases)` checks the trait contract for any
-  scorer (names, direction, kind, determinism of code scorers).
+  scorer (names, direction, kind, no `invalid_input`, code scorers deterministic and never
+  failing, dropping a score is harmless).
 - `spec/schemas/`: `Score`, `ScoreResult`, `ScoreInput`, `ScoreTurn`, `ScorerInfo`,
   `ScoreThreshold`, `EvalVerdict`.
 

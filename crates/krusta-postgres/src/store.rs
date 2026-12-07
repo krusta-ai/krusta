@@ -386,7 +386,7 @@ impl RunStore for PostgresStore {
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        let seq = to_i64(checkpoint.seq, "checkpoint seq")?;
+        let (seq, journal_seq, state_version) = checkpoint_numbers(checkpoint)?;
         let inserted = execute(
             &self.pool,
             INSERT_CHECKPOINT,
@@ -396,6 +396,8 @@ impl RunStore for PostgresStore {
                 &Json(&checkpoint.state),
                 &checkpoint.created_at.as_millis(),
                 &tenant.as_str(),
+                &journal_seq,
+                &state_version,
             ],
         )
         .await?;
@@ -409,7 +411,7 @@ impl RunStore for PostgresStore {
     ) -> Result<Option<Checkpoint>> {
         let row = query_opt(
             &self.pool,
-            "SELECT seq, state, created_at FROM krusta_checkpoints \
+            "SELECT seq, state, created_at, journal_seq, state_version FROM krusta_checkpoints \
              WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT ORDER BY seq DESC LIMIT 1",
             &[&tenant.as_str(), &run.as_str()],
         )
@@ -418,6 +420,8 @@ impl RunStore for PostgresStore {
             let seq: i64 = get(&row, 0)?;
             let Json(state): Json<Value> = get(&row, 1)?;
             let created_at: i64 = get(&row, 2)?;
+            let journal_seq: Option<i64> = get(&row, 3)?;
+            let state_version: i64 = get(&row, 4)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
                 seq: u64::try_from(seq).map_err(|err| {
@@ -426,6 +430,10 @@ impl RunStore for PostgresStore {
                 })?,
                 state,
                 created_at: Timestamp(created_at),
+                journal_seq: journal_seq
+                    .map(|seq| stored_number(seq, "checkpoint journal_seq"))
+                    .transpose()?,
+                state_version: stored_number(state_version, "checkpoint state_version")?,
             })
         })
         .transpose()
@@ -627,7 +635,7 @@ impl RunStore for PostgresStore {
         fence: &Fence,
     ) -> Result<()> {
         ensure_fence_for(fence, &checkpoint.run_id)?;
-        let seq = to_i64(checkpoint.seq, "checkpoint seq")?;
+        let (seq, journal_seq, state_version) = checkpoint_numbers(checkpoint)?;
         let mut client = self.pool.get().await.map_err(Error::backend)?;
         let tx = client.transaction().await.map_err(Error::backend)?;
         lock_current(&tx, tenant, fence).await?;
@@ -640,6 +648,8 @@ impl RunStore for PostgresStore {
                 &Json(&checkpoint.state),
                 &checkpoint.created_at.as_millis(),
                 &tenant.as_str(),
+                &journal_seq,
+                &state_version,
             ],
         )
         .await?;
@@ -781,8 +791,8 @@ fn terminal_statuses() -> Vec<&'static str> {
 /// writers racing on the same `seq` both pass the check, but the primary key lets only
 /// one insert: the other waits for it to commit and then skips (`DO NOTHING`).
 const INSERT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints \
-     (tenant_id, run_id, seq, state, created_at) \
-     SELECT $5::TEXT, $1::TEXT, $2::BIGINT, $3::JSONB, $4::BIGINT \
+     (tenant_id, run_id, seq, state, created_at, journal_seq, state_version) \
+     SELECT $5::TEXT, $1::TEXT, $2::BIGINT, $3::JSONB, $4::BIGINT, $6::BIGINT, $7::BIGINT \
      WHERE $2 = (SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_checkpoints \
                  WHERE tenant_id = $5 AND run_id = $1) \
      ON CONFLICT (tenant_id, run_id, seq) DO NOTHING";
@@ -793,6 +803,32 @@ const INSERT_CHECKPOINT: &str = "INSERT INTO krusta_checkpoints \
 /// skip it if the status changed).
 const TRANSITION_RUN: &str = "UPDATE krusta_runs SET body = $3::JSONB \
      WHERE tenant_id = $4::TEXT AND id = $1::TEXT AND body->>'status' = $2::TEXT";
+
+/// The number columns of `checkpoint`: `seq`, `journal_seq` and `state_version`.
+fn checkpoint_numbers(checkpoint: &Checkpoint) -> Result<(i64, Option<i64>, i64)> {
+    Ok((
+        to_i64(checkpoint.seq, "checkpoint seq")?,
+        checkpoint
+            .journal_seq
+            .map(|seq| to_i64(seq, "checkpoint journal_seq"))
+            .transpose()?,
+        i64::from(checkpoint.state_version),
+    ))
+}
+
+/// A number column read back from storage, which must fit `T`; `backend` otherwise.
+fn stored_number<T: TryFrom<i64>>(value: i64, what: &str) -> Result<T>
+where
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    T::try_from(value).map_err(|err| {
+        Error::new(
+            ErrorCode::Backend,
+            format!("stored {what} {value} is out of range"),
+        )
+        .with_source(err)
+    })
+}
 
 /// The `conflict` of a checkpoint insert that changed no row.
 fn checkpoint_inserted(inserted: u64, checkpoint: &Checkpoint) -> Result<()> {
