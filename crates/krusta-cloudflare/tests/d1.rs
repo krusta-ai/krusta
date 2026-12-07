@@ -823,7 +823,11 @@ async fn the_tenant_migration_moves_runs_to_their_owners_tenant() {
             .latest_checkpoint(&tenant, &run_id(run))
             .await
             .unwrap();
-        assert_eq!(checkpoint.map(|c| c.seq), seq, "{run} in {tenant}");
+        assert_eq!(
+            checkpoint.map(|c| (c.seq, c.journal_seq, c.state_version)),
+            seq.map(|seq| (seq, None, 0)),
+            "{run} in {tenant}"
+        );
     }
 }
 
