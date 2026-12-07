@@ -576,7 +576,7 @@ impl ThreadStore for PlainStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.0.list_threads(tenant, resource, page).await
@@ -672,7 +672,7 @@ impl ThreadStore for OddStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.0.list_threads(tenant, resource, page).await
@@ -1235,7 +1235,7 @@ impl ThreadStore for HookStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.inner.list_threads(tenant, resource, page).await

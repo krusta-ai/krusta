@@ -258,7 +258,7 @@ impl ThreadStore for Recording {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.inner.list_threads(tenant, resource, page).await

@@ -2,7 +2,7 @@
 //! resources.
 //!
 //! The package migrations in `database/migrations` call [`create_tables`],
-//! [`create_queued_runs_table`] and [`add_tenants`]; tests call them directly on a connection
+//! [`create_queued_runs_table`], [`add_tenants`] and [`add_thread_owner_keys`]; tests call them directly on a connection
 //! made without an app. A released migration never changes, so a table added later gets its
 //! own statements and its own migration.
 //!
@@ -220,6 +220,121 @@ pub(crate) async fn add_tenants(connection: &AnyConnection) -> laravel::Result<(
         }
         Driver::MySql | Driver::MariaDb => add_tenants_mysql(connection).await,
     }
+}
+
+/// The thread owner key migration of PostgreSQL: the one of `krusta-postgres`, which also
+/// records it in `krusta_schema_versions`.
+const POSTGRES_THREAD_OWNER_KEY: &str = include_str!("sql/postgres_thread_owner_key.sql");
+
+/// The thread owner key migration of SQLite: the one of `krusta-sqlite`.
+const SQLITE_THREAD_OWNER_KEY: &str = include_str!("sql/sqlite_thread_owner_key.sql");
+
+/// MySQL and MariaDB: the `owner_key` column (as wide as in `krusta_resources`).
+const MYSQL_ADD_OWNER_KEY: &str = "ALTER TABLE krusta_threads ADD COLUMN owner_key \
+     VARCHAR(261) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL";
+
+/// MySQL and MariaDB: each thread's owner key, as in `sql/postgres_thread_owner_key.sql`.
+/// Only rows without one yet, so running it again changes nothing.
+const MYSQL_FILL_OWNER_KEY: &str = "UPDATE krusta_threads SET owner_key =
+        CASE
+            WHEN owner IS NULL OR JSON_TYPE(owner) = 'NULL' THEN ''
+            WHEN JSON_VALUE(owner, '$.type') = 'user'
+                 AND JSON_TYPE(JSON_EXTRACT(owner, '$.user_id')) = 'STRING'
+                THEN CONCAT('user:', JSON_VALUE(owner, '$.user_id'))
+            WHEN JSON_VALUE(owner, '$.type') = 'service_account'
+                 AND JSON_TYPE(JSON_EXTRACT(owner, '$.service_account_id')) = 'STRING'
+                THEN CONCAT('service_account:', JSON_VALUE(owner, '$.service_account_id'))
+        END
+    WHERE owner_key IS NULL";
+
+/// MySQL and MariaDB: the `list_threads` index with the owner key. InnoDB keys hold at most
+/// 3072 bytes, and the id columns are `VARCHAR(255)` in `utf8mb4` (1020 bytes each), so they
+/// are indexed on their first 128 characters: every valid id ([`TenantId`], `ResourceId`,
+/// `ThreadId`) has at most 128 ASCII characters, so the prefix is the whole value.
+const MYSQL_OWNER_KEY_INDEX: &str = "ALTER TABLE krusta_threads \
+     DROP INDEX krusta_threads_resource_idx, \
+     ADD INDEX krusta_threads_resource_idx \
+         (tenant_id(128), owner_key, resource_id(128), created_at DESC, id(128))";
+
+/// Adds `owner_key` to `krusta_threads` (RFC 0011): the owner part of a thread's resource
+/// key, so `list_threads` filters by owner in the query. It is the owner's key
+/// (`user:<id>`, `service_account:<id>`), an empty string for a thread with no owner, and
+/// NULL for an owner without a key, which no listing returns. Skips what is already done,
+/// such as tables migrated by `krusta-postgres`.
+///
+/// On PostgreSQL and SQLite it runs in one transaction. MySQL and MariaDB commit each DDL
+/// statement, so there every step is skipped when already done, and after a failure the
+/// migration runs again from where it stopped.
+pub(crate) async fn add_thread_owner_keys(connection: &AnyConnection) -> laravel::Result<()> {
+    match connection.driver() {
+        Driver::Postgres => {
+            connection
+                .transaction(async |tx| {
+                    // The lock `krusta-postgres` holds while it migrates, as in `add_tenants`.
+                    tx.query("SELECT pg_advisory_xact_lock(118139340944481)")
+                        .statement()
+                        .await?;
+                    if !has_owner_keys(tx).await? {
+                        tx.query(POSTGRES_THREAD_OWNER_KEY).unprepared().await?;
+                    }
+                    Ok(())
+                })
+                .await
+        }
+        Driver::Sqlite => {
+            connection
+                .transaction(async |tx| {
+                    if !has_owner_keys(tx).await? {
+                        tx.query(SQLITE_THREAD_OWNER_KEY).unprepared().await?;
+                    }
+                    Ok(())
+                })
+                .await
+        }
+        Driver::MySql | Driver::MariaDb => add_thread_owner_keys_mysql(connection).await,
+    }
+}
+
+/// [`add_thread_owner_keys`] on MySQL and MariaDB: adds the column unless the catalog shows
+/// it, fills the rows without a key, then moves the index unless it already has the column.
+async fn add_thread_owner_keys_mysql(connection: &AnyConnection) -> laravel::Result<()> {
+    let has_column = connection
+        .transaction(async |tx| has_owner_keys(tx).await)
+        .await?;
+    if !has_column {
+        connection.query(MYSQL_ADD_OWNER_KEY).statement().await?;
+    }
+    connection.query(MYSQL_FILL_OWNER_KEY).statement().await?;
+    let indexed = connection
+        .query(
+            "SELECT 1 FROM information_schema.statistics WHERE table_schema = DATABASE() \
+             AND table_name = 'krusta_threads' AND index_name = 'krusta_threads_resource_idx' \
+             AND column_name = 'owner_key'",
+        )
+        .select_one()
+        .await?;
+    if indexed.is_none() {
+        connection.query(MYSQL_OWNER_KEY_INDEX).statement().await?;
+    }
+    Ok(())
+}
+
+/// Whether `krusta_threads` already has an `owner_key` column.
+async fn has_owner_keys(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
+    let query = match tx.driver() {
+        Driver::Postgres => tx.query(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() \
+             AND table_name = 'krusta_threads' AND column_name = 'owner_key'",
+        ),
+        Driver::Sqlite => {
+            tx.query("SELECT 1 FROM pragma_table_info('krusta_threads') WHERE name = 'owner_key'")
+        }
+        Driver::MySql | Driver::MariaDb => tx.query(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() \
+             AND table_name = 'krusta_threads' AND column_name = 'owner_key'",
+        ),
+    };
+    Ok(query.select_one().await?.is_some())
 }
 
 /// Whether `krusta_threads` already has a `tenant_id` column.

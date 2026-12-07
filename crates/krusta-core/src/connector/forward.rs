@@ -14,7 +14,7 @@ use super::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, EmbeddingModel, ExecOutput,
     ExecRequest, Lease, ModelEvent, ModelInfo, ModelProvider, ModelRequest, ModelResponse, NewJob,
     Queue, QueuedRun, Resource, RunStore, Sandbox, SandboxProvider, SandboxSpec, Thread,
-    ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
+    ThreadFilter, ThreadStore, TraceExporter, VectorMatch, VectorQuery, VectorRecord, VectorStore,
 };
 use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
 use crate::error::Result;
@@ -38,10 +38,10 @@ macro_rules! forward {
             async fn list_threads(
                 &self,
                 tenant: &TenantId,
-                resource: &ResourceId,
+                filter: &ThreadFilter,
                 page: &PageRequest,
             ) -> Result<Page<Thread>> {
-                (**self).list_threads(tenant, resource, page).await
+                (**self).list_threads(tenant, filter, page).await
             }
             async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
                 (**self).delete_thread(tenant, id).await

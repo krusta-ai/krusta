@@ -4,7 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadFilter, ThreadStore, decode_stored,
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
@@ -229,15 +229,17 @@ impl ThreadStore for LaravelStore {
         let created_at = thread.created_at.as_millis();
         // SQL NULL, not JSON `null`, for a thread without an owner.
         let owner = thread.owner.as_ref().map_or(Value::Json(None), Value::json);
+        let owner_key = thread.owner_key();
+        let owner_key = owner_key.as_deref();
         let result = match self.dialect() {
             // `DO NOTHING` instead of an error: on PostgreSQL a failed statement would also
             // abort a Laravel transaction that the caller has open on this connection.
             Dialect::Postgres | Dialect::Sqlite => db::query!(
                 conn,
                 "INSERT INTO krusta_threads \
-                 (tenant_id, id, resource_id, title, metadata, created_at, owner) \
+                 (tenant_id, id, resource_id, title, metadata, created_at, owner, owner_key) \
                  VALUES ({tenant}, {id}, {resource_id}, {title}, {metadata}, {created_at}, \
-                         {owner}) \
+                         {owner}, {owner_key}) \
                  ON CONFLICT (tenant_id, id) DO NOTHING"
             ),
             // A plain insert that the primary key rejects: an `ON DUPLICATE KEY` no-op cannot
@@ -246,9 +248,9 @@ impl ThreadStore for LaravelStore {
             Dialect::MySql => db::query!(
                 conn,
                 "INSERT INTO krusta_threads \
-                 (tenant_id, id, resource_id, title, metadata, created_at, owner) \
+                 (tenant_id, id, resource_id, title, metadata, created_at, owner, owner_key) \
                  VALUES ({tenant}, {id}, {resource_id}, {title}, {metadata}, {created_at}, \
-                         {owner})"
+                         {owner}, {owner_key})"
             ),
         }
         .insert()
@@ -283,7 +285,7 @@ impl ThreadStore for LaravelStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         let after = page
@@ -292,10 +294,11 @@ impl ThreadStore for LaravelStore {
             .map(ThreadCursor::try_from)
             .transpose()?;
         let conn = &self.connection;
-        let (tenant, resource) = (tenant.as_str(), resource.as_str());
+        let (tenant, resource) = (tenant.as_str(), filter.resource_id.as_str());
+        let owner_key = filter.owner_key();
         let limit = page.limit_plus_one();
         // Newest first, the id breaks ties, served by the index on
-        // (tenant_id, resource_id, created_at DESC, id). Ties follow the column's
+        // (tenant_id, owner_key, resource_id, created_at DESC, id). Ties follow the column's
         // collation: bytes on SQLite and MySQL (`utf8mb4_bin`), the database's default on
         // PostgreSQL (like `krusta-postgres`). The cursor compares with the same collation,
         // so pages never skip or repeat a thread.
@@ -303,7 +306,8 @@ impl ThreadStore for LaravelStore {
             None => db::query!(
                 conn,
                 "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
-                 FROM krusta_threads WHERE tenant_id = {tenant} AND resource_id = {resource} \
+                 FROM krusta_threads WHERE tenant_id = {tenant} AND owner_key = {owner_key} \
+                   AND resource_id = {resource} \
                  ORDER BY created_at DESC, id ASC LIMIT {limit}"
             ),
             Some(ThreadCursor { created_at, id }) => {
@@ -311,7 +315,8 @@ impl ThreadStore for LaravelStore {
                 db::query!(
                     conn,
                     "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
-                     FROM krusta_threads WHERE tenant_id = {tenant} AND resource_id = {resource} \
+                     FROM krusta_threads WHERE tenant_id = {tenant} AND owner_key = {owner_key} \
+                       AND resource_id = {resource} \
                        AND (created_at < {created_at} \
                             OR (created_at = {created_at} AND id > {id})) \
                      ORDER BY created_at DESC, id ASC LIMIT {limit}"

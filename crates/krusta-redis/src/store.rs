@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
-    resource_owner_key,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadFilter, ThreadStore,
+    ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -21,17 +21,20 @@ use crate::{ORDER_DIGITS, decode, encode};
 /// Default key prefix of [`RedisStore`].
 const DEFAULT_PREFIX: &str = "krusta:";
 
-/// Inserts a thread unless its id exists, indexes it under its resource, and records
-/// where it is indexed.
+/// Inserts a thread unless its id exists, indexes it under its resource and owner, and
+/// records where it is indexed. A thread whose owner has no key gets no index: no listing
+/// returns it.
 ///
-/// KEYS: thread, resource index, index entry. ARGV: thread JSON, index member. Returns 1
-/// or 0.
+/// KEYS: thread, index entry, then the index (absent when the owner has no key). ARGV:
+/// thread JSON, index member. Returns 1 or 0.
 static CREATE_THREAD: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
 if redis.call('SET', KEYS[1], ARGV[1], 'NX') then
-  redis.call('ZADD', KEYS[2], 0, ARGV[2])
-  redis.call('HSET', KEYS[3], 'index', KEYS[2], 'member', ARGV[2])
+  if KEYS[3] then
+    redis.call('ZADD', KEYS[3], 0, ARGV[2])
+    redis.call('HSET', KEYS[2], 'index', KEYS[3], 'member', ARGV[2])
+  end
   return 1
 end
 return 0
@@ -128,7 +131,7 @@ return 1
 /// |---|---|---|
 /// | `P t/T/thread:<thread_id>` | string | the thread, as JSON |
 /// | `P t/T/messages:<thread_id>` | list | the thread's messages, as JSON, oldest first |
-/// | `P t/T/threads:<resource_id>` | sorted set | index of the resource's threads (see below) |
+/// | `P t/T/threads:<resource_id>/<owner_key>` | sorted set | index of the threads of the resource of that id and owner (empty owner key for no owner; see below) |
 /// | `P t/T/thread_index:<thread_id>` | hash | the thread's index key (`index`) and member (`member`) |
 /// | `P t/T/run:<run_id>` | string | the run, as JSON |
 /// | `P t/T/checkpoints:<run_id>` | list | the run's checkpoints, as JSON; index = `seq` |
@@ -225,9 +228,21 @@ impl RedisStore {
         self.key(tenant, "thread_index", id.as_str())
     }
 
-    fn index_key(&self, tenant: &TenantId, resource: &ResourceId) -> String {
-        self.key(tenant, "threads", resource.as_str())
+    fn index_key(&self, tenant: &TenantId, resource: &ResourceId, owner_key: &str) -> String {
+        thread_index_key(&self.prefix, tenant, resource, owner_key)
     }
+}
+
+/// The index of the threads of one resource: `<prefix>t/<tenant>/threads:<resource_id>/<owner
+/// key>` (empty owner key for no owner). Resource ids never hold `/`, so the owner key
+/// starts after the first one.
+pub(crate) fn thread_index_key(
+    prefix: &str,
+    tenant: &TenantId,
+    resource: &ResourceId,
+    owner_key: &str,
+) -> String {
+    format!("{prefix}t/{tenant}/threads:{resource}/{owner_key}")
 }
 
 /// The member of `thread` in its resource index: newest first, then by id.
@@ -270,10 +285,14 @@ impl ThreadStore for RedisStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         let json = encode(thread)?;
         let mut conn = self.conn.clone();
-        let created: i64 = CREATE_THREAD
+        let mut invocation = CREATE_THREAD.prepare_invoke();
+        invocation
             .key(self.thread_key(&thread.tenant_id, &thread.id))
-            .key(self.index_key(&thread.tenant_id, &thread.resource_id))
-            .key(self.index_entry_key(&thread.tenant_id, &thread.id))
+            .key(self.index_entry_key(&thread.tenant_id, &thread.id));
+        if let Some(owner_key) = thread.owner_key() {
+            invocation.key(self.index_key(&thread.tenant_id, &thread.resource_id, &owner_key));
+        }
+        let created: i64 = invocation
             .arg(json)
             .arg(index_member(thread))
             .invoke_async(&mut conn)
@@ -301,7 +320,7 @@ impl ThreadStore for RedisStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         let start = match &page.cursor {
@@ -313,7 +332,7 @@ impl ThreadStore for RedisStore {
         };
         let mut conn = self.conn.clone();
         let members: Vec<String> = redis::cmd("ZRANGE")
-            .arg(self.index_key(tenant, resource))
+            .arg(self.index_key(tenant, &filter.resource_id, filter.owner_key()))
             .arg(start)
             .arg("+")
             .arg("BYLEX")

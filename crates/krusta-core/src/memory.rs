@@ -19,8 +19,8 @@ use crate::claim::{
 };
 use crate::connector::{
     Blob, BlobMeta, BlobStore, Cache, Checkpoint, DistanceMetric, Filter, Job, Lease, NewJob,
-    Queue, QueuedRun, Resource, RunStore, Thread, ThreadStore, VectorMatch, VectorQuery,
-    VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
+    Queue, QueuedRun, Resource, RunStore, Thread, ThreadFilter, ThreadStore, VectorMatch,
+    VectorQuery, VectorRecord, VectorStore, ensure_same_tenant, resource_owner_key,
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
@@ -212,14 +212,14 @@ impl ThreadStore for MemoryStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         let state = lock(&self.state)?;
         let mut threads: Vec<Thread> = state
             .threads
             .values()
-            .filter(|t| &t.tenant_id == tenant && &t.resource_id == resource)
+            .filter(|t| &t.tenant_id == tenant && filter.matches(t))
             .cloned()
             .collect();
         // Newest first; the id breaks ties so the order is stable across calls.

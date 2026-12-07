@@ -17,7 +17,7 @@ use krusta_core::Result;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, RunStore, Thread, ThreadStore};
 use krusta_core::event::RunEvent;
-use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::id::{AgentId, RunId, TenantId, ThreadId};
 use krusta_core::memory::MemoryStore;
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -241,7 +241,7 @@ impl ThreadStore for LoggingStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.inner.list_threads(tenant, resource, page).await

@@ -1388,6 +1388,86 @@ async fn threads_of_other_users_are_hidden() {
     assert_eq!(page.items.len(), 1);
 }
 
+/// RFC 0011: a new thread records its owner's resource, and `GET /v1/threads` lists the
+/// caller's resource in full pages, even when another caller's threads of the same
+/// resource id come between its own.
+#[tokio::test]
+async fn threads_are_listed_per_owner_in_full_pages_and_record_resources() {
+    use krusta_core::connector::ThreadStore;
+    use krusta_core::id::{ResourceId, UserId};
+    use krusta_core::memory::MemoryStore;
+
+    let store = Arc::new(MemoryStore::new());
+    let auth = SimpleAuth::new()
+        .token(TOKEN, "tester")
+        .unwrap()
+        .token(OTHER_TOKEN, "intruder")
+        .unwrap();
+    let router = Server::builder()
+        .auth(Arc::new(auth))
+        .store(store.clone())
+        .agent(Arc::new(FakeAgent::new("hello", hello_script())))
+        .build()
+        .unwrap()
+        .router();
+    // Interleaved: each of the caller's threads is followed by two of the other's.
+    for i in 0..3 {
+        let mine = format!("t_mine_{i}");
+        assert_eq!(
+            run_in_thread(&router, TOKEN, Some(&mine), Some("r1")).await,
+            StatusCode::OK
+        );
+        for j in 0..2 {
+            let theirs = format!("t_theirs_{i}_{j}");
+            assert_eq!(
+                run_in_thread(&router, OTHER_TOKEN, Some(&theirs), Some("r1")).await,
+                StatusCode::OK
+            );
+        }
+    }
+
+    let mut seen = Vec::new();
+    let mut uri = "/v1/threads?resource_id=r1&limit=2".to_owned();
+    loop {
+        let res = send(&router, request(Method::GET, &uri, None)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+        let full = page.items.len() == 2;
+        seen.extend(page.items.iter().map(|thread| thread["id"].clone()));
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        assert!(full, "a page before the last is short: {seen:?}");
+        uri = format!("/v1/threads?resource_id=r1&limit=2&cursor={cursor}");
+    }
+    assert_eq!(
+        seen,
+        [json!("t_mine_2"), json!("t_mine_1"), json!("t_mine_0")]
+    );
+
+    let user = |id: &str| Principal::User {
+        user_id: UserId::try_from(id).unwrap(),
+    };
+    let r1 = ResourceId::try_from("r1").unwrap();
+    for id in ["tester", "intruder"] {
+        let owner = user(id);
+        let resource = store
+            .get_resource(&TenantId::local(), owner.key().as_ref(), &r1)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no resource of {id}"));
+        assert_eq!(resource.owner, Some(owner));
+    }
+    assert_eq!(
+        store
+            .get_resource(&TenantId::local(), None, &r1)
+            .await
+            .unwrap(),
+        None,
+        "no resource without an owner"
+    );
+}
+
 /// A store whose first `get_thread` misses a thread that another caller already created,
 /// as when both create the same new thread id at the same moment.
 struct RacingStore {
@@ -1415,7 +1495,7 @@ impl krusta_core::connector::ThreadStore for RacingStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        r: &krusta_core::id::ResourceId,
+        r: &krusta_core::connector::ThreadFilter,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
         if self.fail_list {
@@ -1789,7 +1869,7 @@ impl krusta_core::connector::ThreadStore for SlowStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        r: &krusta_core::id::ResourceId,
+        r: &krusta_core::connector::ThreadFilter,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
         self.0.list_threads(tenant, r, p).await
@@ -1950,7 +2030,7 @@ impl krusta_core::connector::ThreadStore for JsonRunStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        r: &krusta_core::id::ResourceId,
+        r: &krusta_core::connector::ThreadFilter,
         p: &krusta_core::page::PageRequest,
     ) -> Result<Page<krusta_core::connector::Thread>> {
         self.threads.list_threads(tenant, r, p).await

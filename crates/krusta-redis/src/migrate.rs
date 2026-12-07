@@ -3,6 +3,10 @@
 //! The store version lives in the key `<prefix>store_version`. An absent key is version 0,
 //! the layout of earlier releases, whose keys had no tenant (`<prefix>thread:<id>`, ...).
 //! Version 1 (RFC 0011) puts the tenant first: `<prefix>t/<tenant>/thread:<id>`, ....
+//! Version 2 indexes threads per resource *and owner* (RFC 0011):
+//! `<prefix>t/<tenant>/threads:<resource_id>/<owner key>` instead of
+//! `<prefix>t/<tenant>/threads:<resource_id>`, so `list_threads` reads one owner's threads.
+//! A thread whose owner has no key leaves every index, as no listing returns it.
 //!
 //! The migration to version 1 runs in two passes. The first one reads every record of the
 //! earlier layout and checks the tenant it moves to, without writing: an invalid tenant
@@ -21,6 +25,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+use krusta_core::connector::Thread;
 use krusta_core::id::TenantId;
 use krusta_core::{Error, ErrorCode, Result};
 use redis::aio::ConnectionManager;
@@ -28,7 +33,10 @@ use redis::{AsyncCommands, Script};
 use serde_json::{Map, Value, json};
 
 /// The store version this release writes and reads.
-pub(crate) const STORE_VERSION: i64 = 1;
+pub(crate) const STORE_VERSION: i64 = 2;
+
+/// The version that put the tenant first in every key.
+const TENANT_VERSION: i64 = 1;
 
 /// Key (after the prefix) of the store version.
 pub(crate) const VERSION_KEY: &str = "store_version";
@@ -136,6 +144,45 @@ return 1
     )
 });
 
+/// Moves a thread's index member from its resource index of version 1
+/// (`t/T/threads:<resource_id>`) to the index of its resource and owner (version 2), or
+/// drops the member and the entry when the owner has no key.
+///
+/// KEYS: index entry, then the new index (absent when the owner has no key). ARGV: the
+/// version 1 index the entry must still name. Returns 1 when moved, 0 when the entry is
+/// gone, incomplete or names another index (moved already, so running it twice is safe),
+/// -1 when the new index is not a sorted set (left alone: reading it fails with
+/// `backend` either way).
+static REINDEX_THREAD: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then
+  return 0
+end
+local entry = redis.call('HMGET', KEYS[1], 'index', 'member')
+if entry[1] ~= ARGV[1] or not entry[2] then
+  return 0
+end
+if KEYS[2] then
+  local target = redis.call('TYPE', KEYS[2]).ok
+  if target ~= 'zset' and target ~= 'none' then
+    return -1
+  end
+end
+if redis.call('TYPE', entry[1]).ok == 'zset' then
+  redis.call('ZREM', entry[1], entry[2])
+end
+if KEYS[2] then
+  redis.call('ZADD', KEYS[2], 0, entry[2])
+  redis.call('HSET', KEYS[1], 'index', KEYS[2])
+else
+  redis.call('DEL', KEYS[1])
+end
+return 1
+",
+    )
+});
+
 /// Moves a run or a queued-run record of the earlier layout, and the run's checkpoints.
 /// Reads and checks every key before the first write, like [`MOVE_THREAD`].
 ///
@@ -199,19 +246,23 @@ return 1
 pub(crate) async fn migrate(conn: &ConnectionManager, prefix: &str) -> Result<()> {
     let mut conn = conn.clone();
     let version_key = format!("{prefix}{VERSION_KEY}");
-    if !needs_migration(&mut conn, &version_key, prefix).await? {
+    let Some(current) = version_to_migrate(&mut conn, &version_key, prefix).await? else {
         return Ok(());
-    }
+    };
     let layout = Layout { prefix };
-    let threads = layout.earlier_ids(&mut conn, "thread").await?;
-    let runs = layout.earlier_ids(&mut conn, "run").await?;
-    let queued = layout.earlier_ids(&mut conn, "queued_run").await?;
-    // First pass: every tenant is valid, or nothing moves.
-    layout
-        .check_tenants(&mut conn, &threads, &runs, &queued)
-        .await?;
-    // Second pass: move.
-    layout.move_all(&mut conn, &threads, &runs, &queued).await?;
+    if current < TENANT_VERSION {
+        let threads = layout.earlier_ids(&mut conn, "thread").await?;
+        let runs = layout.earlier_ids(&mut conn, "run").await?;
+        let queued = layout.earlier_ids(&mut conn, "queued_run").await?;
+        // First pass: every tenant is valid, or nothing moves.
+        layout
+            .check_tenants(&mut conn, &threads, &runs, &queued)
+            .await?;
+        // Second pass: move.
+        layout.move_all(&mut conn, &threads, &runs, &queued).await?;
+    }
+    // Version 2. Version 1 above also leaves its threads in the indexes of version 1.
+    layout.reindex_threads(&mut conn).await?;
     let _: i64 = SET_VERSION
         .key(version_key)
         .arg(STORE_VERSION)
@@ -221,17 +272,18 @@ pub(crate) async fn migrate(conn: &ConnectionManager, prefix: &str) -> Result<()
     Ok(())
 }
 
-/// Whether the store under `prefix` is at an earlier version than [`STORE_VERSION`].
-/// Fails with `backend` when a newer release wrote it, or the recorded version is negative.
-async fn needs_migration(
+/// The version of the store under `prefix` when it is earlier than [`STORE_VERSION`], or
+/// `None` when it is current. Fails with `backend` when a newer release wrote it, or the
+/// recorded version is negative.
+async fn version_to_migrate(
     conn: &mut ConnectionManager,
     version_key: &str,
     prefix: &str,
-) -> Result<bool> {
+) -> Result<Option<i64>> {
     let version: Option<i64> = conn.get(version_key).await.map_err(crate::redis_error)?;
     match version.unwrap_or(0) {
-        STORE_VERSION => Ok(false),
-        0 => Ok(true),
+        STORE_VERSION => Ok(None),
+        earlier @ 0..STORE_VERSION => Ok(Some(earlier)),
         newer if newer > STORE_VERSION => Err(Error::new(
             ErrorCode::Backend,
             format!(
@@ -267,32 +319,60 @@ impl Layout<'_> {
     async fn earlier_ids(&self, conn: &mut ConnectionManager, kind: &str) -> Result<Vec<String>> {
         let start = format!("{}{kind}:", self.prefix);
         let pattern = format!("{}*", escape_glob(&start));
-        // `SCAN` may return a key more than once.
-        let mut ids = BTreeSet::new();
-        let mut cursor: u64 = 0;
-        loop {
-            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(SCAN_COUNT)
-                .query_async(conn)
+        Ok(scan(conn, &pattern)
+            .await?
+            .iter()
+            .filter_map(|key| key.strip_prefix(&start))
+            // Ids never hold `/`: such a key is not of the earlier layout.
+            .filter(|id| !id.contains('/'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Moves every thread from its resource index of version 1 to the index of its
+    /// resource and owner ([`REINDEX_THREAD`]). A thread that is gone, is not a string or
+    /// does not read as a thread keeps its entry as it is: it was never listed in a way
+    /// that worked, and still is not.
+    async fn reindex_threads(&self, conn: &mut ConnectionManager) -> Result<()> {
+        let start = format!("{}t/", self.prefix);
+        let pattern = format!("{}*/thread_index:*", escape_glob(&start));
+        for key in scan(conn, &pattern).await? {
+            let Some((tenant, id)) = key
+                .strip_prefix(&start)
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(tenant, rest)| Some((tenant, rest.strip_prefix("thread_index:")?)))
+            else {
+                continue;
+            };
+            let Ok(tenant) = TenantId::try_from(tenant) else {
+                continue;
+            };
+            let (_, value, _, _): (String, Option<String>, Option<String>, Option<String>) = READ
+                .key(self.current(&tenant, "thread", id))
+                .invoke_async(conn)
                 .await
                 .map_err(crate::redis_error)?;
-            ids.extend(
-                keys.iter()
-                    .filter_map(|key| key.strip_prefix(&start))
-                    // Ids never hold `/`: such a key is not of the earlier layout.
-                    .filter(|id| !id.contains('/'))
-                    .map(str::to_owned),
-            );
-            if next == 0 {
-                break;
+            let Some(thread) = value.and_then(|value| serde_json::from_str::<Thread>(&value).ok())
+            else {
+                continue;
+            };
+            let mut invocation = REINDEX_THREAD.prepare_invoke();
+            invocation.key(&key);
+            if let Some(owner_key) = thread.owner_key() {
+                invocation.key(crate::store::thread_index_key(
+                    self.prefix,
+                    &tenant,
+                    &thread.resource_id,
+                    &owner_key,
+                ));
             }
-            cursor = next;
+            let _: i64 = invocation
+                .arg(self.current(&tenant, "threads", thread.resource_id.as_str()))
+                .invoke_async(conn)
+                .await
+                .map_err(crate::redis_error)?;
         }
-        Ok(ids.into_iter().collect())
+        Ok(())
     }
 
     /// Reads every earlier thread, run and queued run and checks the tenant it moves to,
@@ -524,6 +604,28 @@ fn tenant_id(key: &str, tenant: &str) -> Result<TenantId> {
         )
         .with_source(err)
     })
+}
+
+/// Every key matching `pattern`, once each (`SCAN` may return a key more than once).
+async fn scan(conn: &mut ConnectionManager, pattern: &str) -> Result<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let mut cursor: u64 = 0;
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(SCAN_COUNT)
+            .query_async(conn)
+            .await
+            .map_err(crate::redis_error)?;
+        found.extend(keys);
+        if next == 0 {
+            return Ok(found);
+        }
+        cursor = next;
+    }
 }
 
 /// Escapes the glob characters of `SCAN MATCH` in a literal.

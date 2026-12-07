@@ -419,7 +419,7 @@ impl ThreadStore for StaleFirstRead {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.inner.list_threads(tenant, resource, page).await
@@ -493,7 +493,7 @@ impl ThreadStore for Scripted {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        resource: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         self.inner.list_threads(tenant, resource, page).await

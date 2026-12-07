@@ -353,7 +353,11 @@ async fn thread_cursors_walk_ties_exactly_once() {
     let mut page = PageRequest::first(2);
     loop {
         let result = store
-            .list_threads(&TenantId::local(), &resource, &page)
+            .list_threads(
+                &TenantId::local(),
+                &krusta_core::connector::ThreadFilter::resource(resource.clone()),
+                &page,
+            )
             .await
             .unwrap();
         assert!(result.items.len() <= 2);
@@ -381,7 +385,11 @@ async fn invalid_cursors_are_invalid_input() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     let err = store
-        .list_threads(&TenantId::local(), &thread.resource_id, &page)
+        .list_threads(
+            &TenantId::local(),
+            &krusta_core::connector::ThreadFilter::resource(thread.resource_id.clone()),
+            &page,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);

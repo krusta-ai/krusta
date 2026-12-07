@@ -414,7 +414,11 @@ async fn thread_pages_with_equal_timestamps_walk_every_thread_once() {
     let mut page = PageRequest::first(2);
     loop {
         let result = store
-            .list_threads(&TenantId::local(), &resource, &page)
+            .list_threads(
+                &TenantId::local(),
+                &krusta_core::connector::ThreadFilter::resource(resource.clone()),
+                &page,
+            )
             .await
             .unwrap();
         seen.extend(result.items);
@@ -746,18 +750,19 @@ async fn the_tenant_migration_moves_threads_to_their_owners_tenant() {
         let read = store.get_thread(&local, &thread(id)).await.unwrap();
         assert_eq!(read.expect(id).owner, owner, "{id}");
     }
+    // The corrupt thread has no owner key, so it is in no listing; reading it fails.
+    let unowned =
+        krusta_core::connector::ThreadFilter::resource(ResourceId::try_from("r").unwrap());
     let listed = store
-        .list_threads(
-            &local,
-            &ResourceId::try_from("r").unwrap(),
-            &PageRequest::first(10),
-        )
+        .list_threads(&local, &unowned, &PageRequest::first(10))
         .await;
-    assert_eq!(
-        listed.unwrap_err().code(),
-        ErrorCode::Backend,
-        "the corrupt thread still fails only where it is read"
-    );
+    let ids: Vec<String> = listed
+        .unwrap()
+        .items
+        .iter()
+        .map(|t| t.id.to_string())
+        .collect();
+    assert_eq!(ids, ["t_none"]);
     let err = store
         .get_thread(&local, &thread("t_corrupt"))
         .await
@@ -953,6 +958,85 @@ fn thread_indexes(fake: &FakeD1, id: &str) -> Vec<String> {
         .unwrap()
 }
 
+/// A database at schema version 2 (before owner keys) gets each thread's owner key on
+/// migrate, so `list_threads` finds every owner's threads: none for an owner it cannot
+/// read, which no listing returns.
+#[tokio::test]
+async fn a_version_2_database_gets_thread_owner_keys() {
+    use krusta_core::connector::ThreadFilter;
+    use krusta_core::principal::Principal;
+
+    let (fake, addr) = start_fake().await;
+    let store = fresh_store(&fake, addr, "v2").await;
+    let owners = [
+        ("t_ana", json!({"type": "user", "user_id": "ana"})),
+        (
+            "t_bot",
+            json!({"type": "service_account", "service_account_id": "bot"}),
+        ),
+        ("t_none", Value::Null),
+        ("t_unknown", json!({"type": "something_new"})),
+    ];
+    {
+        let databases = fake.databases.lock().unwrap();
+        let conn = &databases["v2"];
+        // Back to schema version 2: no owner key, the index without it.
+        conn.execute_batch(
+            "DROP INDEX krusta_threads_by_tenant_owner_resource;
+             ALTER TABLE krusta_threads DROP COLUMN owner_key;
+             CREATE INDEX krusta_threads_by_tenant_resource
+                 ON krusta_threads (tenant_id, resource_id, created_at DESC, id);
+             UPDATE krusta_schema SET version = 2;",
+        )
+        .unwrap();
+        for (i, (id, owner)) in owners.iter().enumerate() {
+            let mut thread = Thread::new(ResourceId::try_from("r").unwrap());
+            thread.id = ThreadId::try_from(*id).unwrap();
+            thread.created_at = Timestamp(i64::try_from(i).unwrap());
+            let mut body = serde_json::to_value(&thread).unwrap();
+            if !owner.is_null() {
+                body["owner"] = owner.clone();
+            }
+            conn.execute(
+                "INSERT INTO krusta_threads (tenant_id, id, resource_id, created_at, body) \
+                 VALUES ('default', ?1, 'r', ?2, ?3)",
+                rusqlite::params![id, thread.created_at.0, body.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    store.migrate().await.unwrap();
+    assert_eq!(
+        thread_indexes(&fake, "v2"),
+        ["krusta_threads_by_tenant_owner_resource"]
+    );
+    let listed = async |owner: Option<Principal>| {
+        let filter = ThreadFilter::resource(ResourceId::try_from("r").unwrap())
+            .owned_by(owner.as_ref().and_then(Principal::key));
+        let page = store
+            .list_threads(&TenantId::local(), &filter, &PageRequest::first(10))
+            .await
+            .unwrap();
+        page.items
+            .iter()
+            .map(|t| t.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let user = Principal::User {
+        user_id: "ana".try_into().unwrap(),
+    };
+    assert_eq!(listed(Some(user)).await, ["t_ana"]);
+    assert_eq!(listed(None).await, ["t_none"]);
+    let unknown: Option<String> = fake.databases.lock().unwrap()["v2"]
+        .query_row(
+            "SELECT owner_key FROM krusta_threads WHERE id = 't_unknown'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unknown, None);
+}
+
 /// Another process migrates between the version read and the checks: the checks only
 /// read, so the index of schema version 1 never lands on the new tables, and the
 /// migration finds the other one's version and succeeds.
@@ -973,7 +1057,7 @@ async fn a_migration_racing_the_tenant_checks_leaves_the_new_schema_alone() {
         for sql in &schema {
             conn.execute_batch(sql).unwrap();
         }
-        conn.execute_batch("INSERT INTO krusta_schema (id, version) VALUES (0, 2)")
+        conn.execute_batch("INSERT INTO krusta_schema (id, version) VALUES (0, 3)")
             .unwrap();
     });
     let store = D1Store::new(client(addr, TOKEN), "raced").unwrap();
@@ -981,7 +1065,7 @@ async fn a_migration_racing_the_tenant_checks_leaves_the_new_schema_alone() {
     assert!(keyed_by_tenant(&fake, "raced"));
     assert_eq!(
         thread_indexes(&fake, "raced"),
-        ["krusta_threads_by_tenant_resource"],
+        ["krusta_threads_by_tenant_owner_resource"],
         "no index of schema version 1 on the new table"
     );
 }

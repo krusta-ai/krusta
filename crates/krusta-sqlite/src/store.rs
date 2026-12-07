@@ -7,7 +7,7 @@ use krusta_core::claim::{
     ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
 };
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadFilter, ThreadStore, decode_stored,
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0003_queued_runs.sql"),
     include_str!("sql/0004_tenant.sql"),
     include_str!("sql/0005_run_claims.sql"),
+    include_str!("sql/0006_thread_owner_key.sql"),
 ];
 
 /// How long a write waits for another connection to release the database.
@@ -453,13 +454,15 @@ impl ThreadStore for SqliteStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
         let metadata = to_json(&thread.metadata)?;
         let owner = thread.owner.as_ref().map(to_json).transpose()?;
+        let owner_key = thread.owner_key();
         let thread = thread.clone();
         self.write(move |tx| {
             let inserted = tx
                 .prepare_cached(
                     "INSERT INTO krusta_threads \
-                     (tenant_id, id, resource_id, title, metadata, created_at, owner) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (tenant_id, id) DO NOTHING",
+                     (tenant_id, id, resource_id, title, metadata, created_at, owner, owner_key) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     ON CONFLICT (tenant_id, id) DO NOTHING",
                 )
                 .and_then(|mut stmt| {
                     stmt.execute(params![
@@ -470,6 +473,7 @@ impl ThreadStore for SqliteStore {
                         metadata,
                         thread.created_at.as_millis(),
                         owner,
+                        owner_key,
                     ])
                 })
                 .map_err(Error::backend)?;
@@ -506,7 +510,7 @@ impl ThreadStore for SqliteStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         let after = page
@@ -515,33 +519,39 @@ impl ThreadStore for SqliteStore {
             .map(ThreadCursor::try_from)
             .transpose()?;
         let tenant = tenant.clone();
-        let resource = resource.clone();
+        let filter = filter.clone();
         let fetch = page.limit_plus_one();
         let threads = self
             .call(move |conn| {
                 // Newest first, the id breaks ties (same order as `MemoryStore`). The first
                 // page and the following ones use separate statements, so the keyset bound
                 // is a plain condition the index on
-                // (tenant_id, resource_id, created_at DESC, id) serves.
+                // (tenant_id, owner_key, resource_id, created_at DESC, id) serves.
                 let mut stmt = match after {
                     None => conn.prepare_cached(&format!(
                         "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                         WHERE tenant_id = ?1 AND resource_id = ?2 \
-                         ORDER BY created_at DESC, id ASC LIMIT ?3"
+                         WHERE tenant_id = ?1 AND owner_key = ?2 AND resource_id = ?3 \
+                         ORDER BY created_at DESC, id ASC LIMIT ?4"
                     )),
                     Some(_) => conn.prepare_cached(&format!(
                         "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                         WHERE tenant_id = ?1 AND resource_id = ?2 \
-                           AND (created_at < ?3 OR (created_at = ?3 AND id > ?4)) \
-                         ORDER BY created_at DESC, id ASC LIMIT ?5"
+                         WHERE tenant_id = ?1 AND owner_key = ?2 AND resource_id = ?3 \
+                           AND (created_at < ?4 OR (created_at = ?4 AND id > ?5)) \
+                         ORDER BY created_at DESC, id ASC LIMIT ?6"
                     )),
                 }
                 .map_err(Error::backend)?;
                 let mut rows = match after {
-                    None => stmt.query(params![tenant.as_str(), resource.as_str(), fetch]),
+                    None => stmt.query(params![
+                        tenant.as_str(),
+                        filter.owner_key(),
+                        filter.resource_id.as_str(),
+                        fetch
+                    ]),
                     Some(ThreadCursor { created_at, id }) => stmt.query(params![
                         tenant.as_str(),
-                        resource.as_str(),
+                        filter.owner_key(),
+                        filter.resource_id.as_str(),
                         created_at.as_millis(),
                         id,
                         fetch
@@ -1772,7 +1782,7 @@ mod tests {
         .unwrap();
         let mut conn = conn;
         super::configure(&mut conn).unwrap();
-        assert_eq!(super::user_version(&conn).unwrap(), 5);
+        assert_eq!(super::user_version(&conn).unwrap(), super::latest_version());
         let store = SqliteStore::from_connection(conn);
         let outcome = store
             .claim_run(
@@ -1784,6 +1794,80 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, ClaimOutcome::Claimed(claim) if claim.generation == 1));
+    }
+
+    /// A database at schema version 5 (before owner keys) gets each thread's owner key on
+    /// open, so `list_threads` finds every owner's threads: none for an owner it cannot
+    /// read, which no listing returns.
+    #[tokio::test]
+    async fn a_version_5_database_gets_thread_owner_keys() {
+        use krusta_core::connector::ThreadFilter;
+        use krusta_core::page::PageRequest;
+        use krusta_core::principal::PrincipalKey;
+
+        let mut conn = database_at(5);
+        let owners = [
+            ("t_ana", Some(r#"{"type":"user","user_id":"ana"}"#)),
+            (
+                "t_bot",
+                Some(r#"{"type":"service_account","service_account_id":"bot"}"#),
+            ),
+            ("t_none", None),
+            ("t_null", Some("null")),
+            ("t_unknown", Some(r#"{"type":"something_new"}"#)),
+            ("t_corrupt", Some("not json")),
+        ];
+        for (id, owner) in owners {
+            conn.execute(
+                "INSERT INTO krusta_threads (tenant_id, id, resource_id, created_at, owner) \
+                 VALUES ('default', ?1, 'r', 1, ?2)",
+                rusqlite::params![id, owner],
+            )
+            .unwrap();
+        }
+        super::configure(&mut conn).unwrap();
+        let keys: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT id, owner_key FROM krusta_threads ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let expected = [
+            ("t_ana", Some("user:ana")),
+            ("t_bot", Some("service_account:bot")),
+            ("t_corrupt", None),
+            ("t_none", Some("")),
+            ("t_null", Some("")),
+            ("t_unknown", None),
+        ];
+        let expected: Vec<(String, Option<String>)> = expected
+            .iter()
+            .map(|(id, key)| ((*id).to_owned(), key.map(str::to_owned)))
+            .collect();
+        assert_eq!(keys, expected);
+
+        let store = SqliteStore::from_connection(conn);
+        let ana = krusta_core::principal::Principal::User {
+            user_id: krusta_core::id::UserId::try_from("ana").unwrap(),
+        };
+        let filter = ThreadFilter::resource(ResourceId::try_from("r").unwrap());
+        let listed = |filter: ThreadFilter| {
+            let store = &store;
+            async move {
+                store
+                    .list_threads(&TenantId::local(), &filter, &PageRequest::first(10))
+                    .await
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .map(|thread| thread.id.to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let ana_key: Option<PrincipalKey> = ana.key();
+        assert_eq!(listed(filter.clone().owned_by(ana_key)).await, ["t_ana"]);
+        assert_eq!(listed(filter).await, ["t_none", "t_null"]);
     }
 
     /// Corrupt claim rows are `backend` errors that keep their cause.

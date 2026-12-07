@@ -54,6 +54,11 @@
 //! `tenant_id` gets a `caller`. Messages, the thread index and checkpoints follow their
 //! thread and run. A value that is not JSON moves to `default` as it is, and reading it
 //! fails with `backend` as before.
+//! Version 2 indexes threads per resource and owner
+//! (`<prefix>t/<tenant>/threads:<resource_id>/<owner key>`, RFC 0011), so `list_threads`
+//! reads only one owner's threads: it moves each thread out of the index of version 1
+//! (`<prefix>t/<tenant>/threads:<resource_id>`), and drops from every index a thread whose
+//! owner has no key, which no listing returns.
 //!
 //! The migration first reads every earlier record and checks the tenant it moves to: an
 //! earlier tenant that is not a valid [`TenantId`](krusta_core::id::TenantId) fails it with
