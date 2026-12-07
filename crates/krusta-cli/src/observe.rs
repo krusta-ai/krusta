@@ -335,9 +335,9 @@ impl ObserveServer {
 
 /// The arguments of a call, or `invalid_input` saying what is wrong with them.
 ///
-/// The wire types refuse unknown fields at every level (RFC 0013, "HTTP routes"), so a
-/// misspelled condition (`{"root": {"agant_id": "x"}}`) is refused here as it is by the
-/// server, instead of silently widening the search.
+/// The wire types refuse unknown fields at every level (RFC 0013, "Trace and span
+/// filters"), so a misspelled condition (`{"root": {"agant_id": "x"}}`) is refused here
+/// as it is by the server, instead of silently widening the search.
 fn parse<T: DeserializeOwned>(arguments: &Value) -> Result<T> {
     serde_json::from_value(arguments.clone())
         .map_err(|err| Error::invalid_input(format!("invalid arguments: {err}")).with_source(err))
