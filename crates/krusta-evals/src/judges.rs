@@ -17,11 +17,11 @@
 //! | [`trajectory_accuracy_judge`] | higher | no tool call |
 //! | [`tool_call_accuracy`] (code) | higher | never |
 //! | [`trajectory_accuracy`] (code) | higher | never |
-//! | [`answer_similarity`] | higher | no `expected` text |
-//! | [`completeness`] | higher | the input makes no ask |
-//! | [`prompt_alignment`] | higher | no instruction |
-//! | [`bias`] | lower | the answer has no statement |
-//! | [`summarization`] | higher | no `context` (the source) |
+//! | [`answer_similarity`] | higher | no `expected` text, the answer is empty, or the expected answer states no fact |
+//! | [`completeness`] | higher | the answer is empty, or the input makes no ask |
+//! | [`prompt_alignment`] | higher | the answer is empty, or no instruction |
+//! | [`bias`] | lower | the answer is empty or has no statement |
+//! | [`summarization`] | higher | no `context` (the source), the answer is empty, or the judge finds no claim or no key point |
 //! | [`multi_turn`] | higher | never |
 //! | [`classifier`] | given | never |
 //!
@@ -807,6 +807,9 @@ const _: () = {
     assert_send_sync::<JudgeScorer>();
     assert_send_sync::<ToolCallAccuracy>();
     assert_send_sync::<TrajectoryAccuracy>();
+    assert_send_sync::<Summarization>();
+    assert_send_sync::<MultiTurn>();
+    assert_send_sync::<Classifier>();
 };
 
 #[cfg(test)]

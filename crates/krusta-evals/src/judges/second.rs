@@ -183,8 +183,7 @@ impl fmt::Debug for Summarization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Summarization")
             .field("info", &self.info)
-            .field("judge", &self.judge)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -419,7 +418,11 @@ struct Classification {
 /// the given direction. `label` is set and `details.probabilities` keeps the
 /// probabilities.
 ///
-/// Fails with `invalid_input` with fewer than two labels or a label given twice.
+/// The judge must give a probability for every label, and the chosen label must have the
+/// highest one (ties allowed); otherwise the answer is retried, then fails with `model`.
+///
+/// Fails with `invalid_input` with fewer than two labels, a label given twice, or an
+/// empty label or one that contains `|` (the separator the prompt lists labels with).
 pub fn classifier<L: Into<String>>(
     judge: JudgeConfig,
     question: impl Into<String>,
@@ -434,6 +437,14 @@ pub fn classifier<L: Into<String>>(
         return Err(Error::invalid_input(
             "a classifier needs at least two labels",
         ));
+    }
+    if let Some((label, _)) = labels
+        .iter()
+        .find(|(label, _)| label.trim().is_empty() || label.contains('|'))
+    {
+        return Err(Error::invalid_input(format!(
+            "classifier label {label:?} is empty or contains `|`"
+        )));
     }
     let mut seen = std::collections::HashSet::new();
     if let Some((label, _)) = labels
@@ -509,6 +520,9 @@ impl Scorer for Classifier {
             if let Some(unknown) = answer.probabilities.keys().find(|k| !names.contains(k)) {
                 return Err(format!("probability for unknown label {unknown:?}"));
             }
+            if let Some(missing) = names.iter().find(|n| !answer.probabilities.contains_key(*n)) {
+                return Err(format!("no probability for label {missing:?}"));
+            }
             let sum: f64 = answer.probabilities.values().sum();
             let in_range = answer
                 .probabilities
@@ -516,6 +530,13 @@ impl Scorer for Classifier {
                 .all(|p| p.is_finite() && (0.0..=1.0).contains(p));
             if !in_range || (sum - 1.0).abs() > 0.02 {
                 return Err(format!("probabilities must be in 0..1 and sum to 1, got {sum}"));
+            }
+            let chosen = answer.probabilities[&answer.label];
+            if answer.probabilities.values().any(|p| *p > chosen) {
+                return Err(format!(
+                    "label {:?} is chosen but another label is more probable",
+                    answer.label
+                ));
             }
             Ok(())
         });
@@ -598,10 +619,15 @@ mod tests {
         assert!(sent.contains("Answer in English."), "{sent}");
 
         let biased = bias(recorded(
-            r#"{"verdicts": [{"item": "x", "verdict": "unbiased", "reason": ""}]}"#,
+            r#"{"verdicts": [
+                {"item": "x", "verdict": "unbiased", "reason": ""},
+                {"item": "Old people can't use apps.", "verdict": "biased", "reason": "generalizes"}
+            ]}"#,
         ));
         let result = biased.score(&run()).await.unwrap();
-        assert_eq!(get(&result), 0.0);
+        assert_eq!(get(&result), 0.5);
+        let reason = result.score().unwrap().reason.clone().unwrap();
+        assert!(reason.contains("Old people"), "{reason}");
         assert_eq!(
             result.score().unwrap().direction,
             ScoreDirection::LowerIsBetter
@@ -625,6 +651,24 @@ mod tests {
         let score = result.score().unwrap();
         assert!((score.value.get() - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(score.details["faithfulness"], 0.5);
+
+        // No source, no judge call; no key point found, not scorable.
+        let model = Scripted::new([Ok(r#"{"claims": [], "key_points": []}"#.to_owned())]);
+        let scorer = summarization(judge(std::sync::Arc::clone(&model)));
+        let no_source = ScoreInput::builder()
+            .user("q")
+            .assistant("a")
+            .build()
+            .unwrap();
+        assert!(matches!(
+            scorer.score(&no_source).await.unwrap(),
+            ScoreResult::NotScorable(_)
+        ));
+        assert_eq!(model.calls(), 0);
+        assert!(matches!(
+            scorer.score(&run()).await.unwrap(),
+            ScoreResult::NotScorable(_)
+        ));
     }
 
     fn conversation_run() -> ScoreInput {
@@ -716,6 +760,45 @@ mod tests {
             )
             .is_err()
         );
+        for label in ["", "a|b"] {
+            assert!(
+                classifier(
+                    model(),
+                    "q",
+                    [(label, ScoreValue::ONE), ("b", ScoreValue::ZERO)],
+                    ScoreDirection::HigherIsBetter
+                )
+                .is_err()
+            );
+        }
+        let rejected = |answer: &str| {
+            let answer = answer.to_owned();
+            async move {
+                let model = Scripted::new([Ok(answer.clone()), Ok(answer)]);
+                classifier(
+                    judge(model),
+                    "q",
+                    [("a", ScoreValue::ONE), ("b", ScoreValue::ZERO)],
+                    ScoreDirection::HigherIsBetter,
+                )
+                .unwrap()
+                .score(&run())
+                .await
+                .unwrap_err()
+                .message()
+                .to_owned()
+            }
+        };
+        let missing =
+            rejected(r#"{"label": "a", "probabilities": {"a": 1.0}, "reason": ""}"#).await;
+        assert!(
+            missing.contains("no probability for label \"b\""),
+            "{missing}"
+        );
+        let not_top =
+            rejected(r#"{"label": "a", "probabilities": {"a": 0.1, "b": 0.9}, "reason": ""}"#)
+                .await;
+        assert!(not_top.contains("more probable"), "{not_top}");
         let bad = Scripted::new([
             Ok(r#"{"label": "c", "probabilities": {}, "reason": ""}"#.to_owned()),
             Ok(r#"{"label": "a", "probabilities": {"a": 0.9, "b": 0.9}, "reason": ""}"#.to_owned()),
