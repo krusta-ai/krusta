@@ -24,9 +24,9 @@ pub struct Thread {
     /// The tenant the thread lives in; records of earlier releases read as `default`.
     #[serde(default = "TenantId::local")]
     pub tenant_id: TenantId,
-    /// Resource the thread belongs to (for example a user's memory scope). With
-    /// [`owner`](Self::owner) it names the stored resource `(tenant_id, owner key,
-    /// resource_id)`; threads are listed per resource ([`ThreadFilter`]).
+    /// Resource the thread belongs to (for example a user's memory scope). With `owner` it
+    /// names the stored resource (tenant, owner, resource id); threads are listed per
+    /// resource and owner.
     pub resource_id: ResourceId,
     /// Optional display title.
     #[serde(default, skip_serializing_if = "Option::is_none")]

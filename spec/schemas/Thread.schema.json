@@ -167,7 +167,7 @@
     },
     "resource_id": {
       "$ref": "#/$defs/ResourceId",
-      "description": "Resource the thread belongs to (for example a user's memory scope). With\n[`owner`](Self::owner) it names the stored resource `(tenant_id, owner key,\nresource_id)`; threads are listed per resource ([`ThreadFilter`])."
+      "description": "Resource the thread belongs to (for example a user's memory scope). With `owner` it\nnames the stored resource (tenant, owner, resource id); threads are listed per\nresource and owner."
     },
     "tenant_id": {
       "$ref": "#/$defs/TenantId",
