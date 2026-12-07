@@ -1217,7 +1217,6 @@ fn insert_checkpoint(
     run_id: &RunId,
     row: &CheckpointRow,
 ) -> Result<()> {
-    let seq = row.seq;
     // The write transaction serializes writers, and the primary key backs the check up
     // (`DO NOTHING`).
     let inserted = tx
@@ -1233,7 +1232,7 @@ fn insert_checkpoint(
             stmt.execute(params![
                 tenant.as_str(),
                 run_id.as_str(),
-                seq,
+                row.seq,
                 row.state,
                 row.created_at,
                 row.journal_seq,
@@ -1243,7 +1242,8 @@ fn insert_checkpoint(
         .map_err(Error::backend)?;
     if inserted == 0 {
         return Err(Error::conflict(format!(
-            "checkpoint seq {seq} for run `{run_id}` is not the next one"
+            "checkpoint seq {} for run `{run_id}` is not the next one",
+            row.seq
         )));
     }
     Ok(())
@@ -1454,31 +1454,41 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
     }
 
+    /// A `seq` or `journal_seq` above `i64::MAX` is the caller's input: `invalid_input`
+    /// with the conversion error as its source, and nothing is written.
     #[tokio::test]
-    async fn a_too_large_checkpoint_seq_keeps_the_conversion_error_as_source() {
+    async fn a_too_large_checkpoint_number_keeps_the_conversion_error_as_source() {
         use krusta_core::connector::{Checkpoint, RunStore};
         use krusta_core::id::RunId;
         use krusta_core::time::Timestamp;
 
         let store = SqliteStore::in_memory().unwrap();
-        let checkpoint = Checkpoint {
-            run_id: RunId::try_from("run_1").unwrap(),
-            seq: u64::MAX,
-            state: serde_json::Value::Null,
-            created_at: Timestamp(0),
-            journal_seq: None,
-            state_version: 0,
-        };
-        let err = store
-            .put_checkpoint(&TenantId::local(), &checkpoint)
+        let run_id = RunId::try_from("run_1").unwrap();
+        for (seq, journal_seq) in [(u64::MAX, None), (0, Some(u64::MAX))] {
+            let checkpoint = Checkpoint {
+                run_id: run_id.clone(),
+                seq,
+                state: serde_json::Value::Null,
+                created_at: Timestamp(0),
+                journal_seq,
+                state_version: 0,
+            };
+            let err = store
+                .put_checkpoint(&TenantId::local(), &checkpoint)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidInput, "{err}");
+            let source = std::error::Error::source(&err).expect("the conversion error is kept");
+            assert!(
+                source.downcast_ref::<std::num::TryFromIntError>().is_some(),
+                "{source:?}"
+            );
+        }
+        let latest = store
+            .latest_checkpoint(&TenantId::local(), &run_id)
             .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidInput);
-        let source = std::error::Error::source(&err).expect("the conversion error is kept");
-        assert!(
-            source.downcast_ref::<std::num::TryFromIntError>().is_some(),
-            "{source:?}"
-        );
+            .unwrap();
+        assert_eq!(latest, None);
     }
 
     /// Stored run and queued-run JSON that does not decode is corrupt stored data:
