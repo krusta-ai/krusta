@@ -517,8 +517,8 @@ impl RunStore for PostgresStore {
         owner: &WorkerId,
         ttl: ClaimTtl,
     ) -> Result<ClaimOutcome> {
-        let mut client = self.pool.get().await.map_err(Error::backend)?;
-        let tx = client.transaction().await.map_err(Error::backend)?;
+        let mut client = self.pool.get().await.map_err(crate::pool_error)?;
+        let tx = client.transaction().await.map_err(crate::db_error)?;
         // Locks the run row, then the claim row, until commit (the order of every fenced
         // write too): claims of one run are serialized, a run that turns terminal
         // meanwhile is seen as terminal, and a renewal or release of the claim either
@@ -584,7 +584,7 @@ impl RunStore for PostgresStore {
             ],
         )
         .await?;
-        tx.commit().await.map_err(Error::backend)?;
+        tx.commit().await.map_err(crate::db_error)?;
         Ok(ClaimOutcome::Claimed(claim))
     }
 
@@ -650,8 +650,8 @@ impl RunStore for PostgresStore {
     ) -> Result<()> {
         ensure_fence_for(fence, &checkpoint.run_id)?;
         let (seq, journal_seq, state_version) = checkpoint_numbers(checkpoint)?;
-        let mut client = self.pool.get().await.map_err(Error::backend)?;
-        let tx = client.transaction().await.map_err(Error::backend)?;
+        let mut client = self.pool.get().await.map_err(crate::pool_error)?;
+        let tx = client.transaction().await.map_err(crate::db_error)?;
         lock_current(&tx, tenant, fence).await?;
         let inserted = execute_tx(
             &tx,
@@ -668,7 +668,7 @@ impl RunStore for PostgresStore {
         )
         .await?;
         checkpoint_inserted(inserted, checkpoint)?;
-        tx.commit().await.map_err(Error::backend)
+        tx.commit().await.map_err(crate::db_error)
     }
 
     async fn transition_fenced_run(
@@ -681,8 +681,8 @@ impl RunStore for PostgresStore {
     ) -> Result<bool> {
         check_transition(tenant, id, to)?;
         ensure_fence_for(fence, id)?;
-        let mut client = self.pool.get().await.map_err(Error::backend)?;
-        let tx = client.transaction().await.map_err(Error::backend)?;
+        let mut client = self.pool.get().await.map_err(crate::pool_error)?;
+        let tx = client.transaction().await.map_err(crate::db_error)?;
         // The run row first, then the claim row: the order of `claim_run`, so a takeover
         // and this write never wait on each other in a cycle.
         execute_tx(
@@ -699,7 +699,7 @@ impl RunStore for PostgresStore {
             &[&id.as_str(), &from.as_str(), &Json(to), &tenant.as_str()],
         )
         .await?;
-        tx.commit().await.map_err(Error::backend)?;
+        tx.commit().await.map_err(crate::db_error)?;
         Ok(updated > 0)
     }
 
@@ -911,16 +911,18 @@ fn stale(fence: &Fence) -> Error {
 
 /// Runs a statement inside `tx` and returns the number of rows changed.
 async fn execute_tx(tx: &Transaction<'_>, sql: &str, params: &[Param<'_>]) -> Result<u64> {
-    let statement = tx.prepare_cached(sql).await.map_err(Error::backend)?;
-    tx.execute(&statement, params).await.map_err(Error::backend)
+    let statement = tx.prepare_cached(sql).await.map_err(crate::db_error)?;
+    tx.execute(&statement, params)
+        .await
+        .map_err(crate::db_error)
 }
 
 /// Runs a query inside `tx` that returns at most one row.
 async fn query_tx(tx: &Transaction<'_>, sql: &str, params: &[Param<'_>]) -> Result<Option<Row>> {
-    let statement = tx.prepare_cached(sql).await.map_err(Error::backend)?;
+    let statement = tx.prepare_cached(sql).await.map_err(crate::db_error)?;
     tx.query_opt(&statement, params)
         .await
-        .map_err(Error::backend)
+        .map_err(crate::db_error)
 }
 
 /// A run's latest claim and whether it was released.

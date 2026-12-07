@@ -44,8 +44,8 @@ pub(super) async fn begin(
     record: &StepRecord,
     fence: &Fence,
 ) -> Result<()> {
-    let mut client = pool.get().await.map_err(Error::backend)?;
-    let tx = client.transaction().await.map_err(Error::backend)?;
+    let mut client = pool.get().await.map_err(crate::pool_error)?;
+    let tx = client.transaction().await.map_err(crate::db_error)?;
     let run = fence.run_id();
     // The lock the foreign key of the new step takes anyway, taken before the claim row.
     execute_tx(
@@ -93,7 +93,7 @@ pub(super) async fn begin(
         .unwrap_or(0);
         return Err(unexpected_step_seq(run, record.seq, next));
     }
-    tx.commit().await.map_err(Error::backend)
+    tx.commit().await.map_err(crate::db_error)
 }
 
 /// Moves the `started` record `seq` from `expected_attempt` to the next attempt, started
@@ -105,8 +105,8 @@ pub(super) async fn retry(
     expected_attempt: u32,
     fence: &Fence,
 ) -> Result<()> {
-    let mut client = pool.get().await.map_err(Error::backend)?;
-    let tx = client.transaction().await.map_err(Error::backend)?;
+    let mut client = pool.get().await.map_err(crate::pool_error)?;
+    let tx = client.transaction().await.map_err(crate::db_error)?;
     lock_current(&tx, tenant, fence).await?;
     let run = fence.run_id();
     let column = seq_column(run, seq)?;
@@ -149,7 +149,7 @@ pub(super) async fn retry(
         )
         .await);
     }
-    tx.commit().await.map_err(Error::backend)
+    tx.commit().await.map_err(crate::db_error)
 }
 
 /// Writes the outcome of the `started` record of `record` and replaces the run with `run`,
@@ -161,8 +161,8 @@ pub(super) async fn finish(
     run: &Run,
     fence: &Fence,
 ) -> Result<()> {
-    let mut client = pool.get().await.map_err(Error::backend)?;
-    let tx = client.transaction().await.map_err(Error::backend)?;
+    let mut client = pool.get().await.map_err(crate::pool_error)?;
+    let tx = client.transaction().await.map_err(crate::db_error)?;
     let id = fence.run_id();
     // The run row first, then the claim row: the order of `claim_run`, so a takeover and
     // this write never wait on each other in a cycle.
@@ -210,7 +210,7 @@ pub(super) async fn finish(
         &[&tenant.as_str(), &id.as_str(), &Json(run)],
     )
     .await?;
-    tx.commit().await.map_err(Error::backend)
+    tx.commit().await.map_err(crate::db_error)
 }
 
 /// The `seq` column of record `seq`; `not_found` above `i64::MAX`, where no record is.
