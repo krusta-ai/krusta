@@ -44,13 +44,15 @@ From an up-to-date, clean checkout of `main` at the merge commit:
 
 1. **Build the Studio UI.** `cargo xtask studio` builds `ui/` into
    `crates/krusta-studio/assets/`. The directory is gitignored but listed in the crate's
-   `include`: without it, `krusta-studio` ships an empty Studio.
+   `include`: without it, `krusta-studio` ships an empty Studio. The commands below set
+   `KRUSTA_STUDIO_REQUIRE_UI=1`, which makes the build of `krusta-studio` fail when the UI
+   is missing.
 2. **Check that the tree is clean** apart from the Studio assets:
    `git status --porcelain` prints nothing.
 3. **Dry run.**
 
    ```sh
-   cargo publish --workspace --allow-dirty --dry-run
+   KRUSTA_STUDIO_REQUIRE_UI=1 cargo publish --workspace --allow-dirty --dry-run
    ```
 
    `--workspace` packages every crate except those with `publish = false` (the examples
@@ -61,7 +63,7 @@ From an up-to-date, clean checkout of `main` at the merge commit:
 4. **Publish.**
 
    ```sh
-   cargo publish --workspace --allow-dirty
+   KRUSTA_STUDIO_REQUIRE_UI=1 cargo publish --workspace --allow-dirty
    ```
 
    Cargo uploads the crates in dependency order and waits for each to appear in the

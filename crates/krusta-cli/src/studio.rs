@@ -2,7 +2,9 @@
 //!
 //! One of the two commands with an async runtime (with `krusta traces`): it serves
 //! `krusta_studio::Studio::router` with axum until Ctrl-C or `SIGTERM`. The settings
-//! were validated while parsing the arguments.
+//! were validated while parsing the arguments. A binary built without the UI (for
+//! example by `cargo install --git`) says so right after the URL, instead of leaving the
+//! user to find a `503` page in the browser.
 
 use std::time::Duration;
 
@@ -22,17 +24,19 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Serves Studio until Ctrl-C or `SIGTERM` (or a failed listener).
 pub(crate) fn run(args: &StudioArgs) -> Result<()> {
     // Static files need no worker pool; `spawn_blocking` still has its own threads.
+    // Before the runtime starts: in debug builds the check reads the disk.
+    let ui_built = krusta_studio::ui_built();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(io_error("cannot start the async runtime"))?;
-    let result = runtime.block_on(serve(args));
+    let result = runtime.block_on(serve(args, ui_built));
     // Do not wait long for a file read still on the blocking pool.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }
 
-async fn serve(args: &StudioArgs) -> Result<()> {
+async fn serve(args: &StudioArgs, ui_built: bool) -> Result<()> {
     // Before anything is printed: a signal sent once the URL shows up must be handled.
     let mut signals = Signals::install()?;
     let listener = TcpListener::bind(args.addr)
@@ -43,9 +47,8 @@ async fn serve(args: &StudioArgs) -> Result<()> {
         .map_err(io_error("cannot read the listening address"))?;
     let base = args.studio.base_path().trim_end_matches('/');
     let url = format!("http://{}{base}/", dev::connect_addr(addr));
-    say(&format!("Studio: {url}  (Ctrl-C to stop)"));
-    for api in args.studio.api_urls() {
-        say(&format!("server: {api}"));
+    for line in startup_lines(&url, ui_built, args.studio.api_urls()) {
+        say(&line);
     }
     if args.open == Open::Browser {
         dev::open_browser(&url);
@@ -72,6 +75,17 @@ async fn serve(args: &StudioArgs) -> Result<()> {
             }
         } => Ok(()),
     }
+}
+
+/// What `krusta studio` prints once it listens: the URL, the hint when the UI is missing
+/// (right after the URL, where the user looks), then the API URLs.
+fn startup_lines(url: &str, ui_built: bool, api_urls: &[String]) -> Vec<String> {
+    let mut lines = vec![format!("Studio: {url}  (Ctrl-C to stop)")];
+    if !ui_built {
+        lines.push(krusta_studio::NOT_BUILT_HINT.to_owned());
+    }
+    lines.extend(api_urls.iter().map(|api| format!("server: {api}")));
+    lines
 }
 
 /// Maps a bind error like `krusta-server` does: a taken port is a `conflict`.
@@ -139,5 +153,28 @@ impl Signals {
             say(&format!("cannot listen for Ctrl-C: {err}"));
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_warns_right_after_the_url_when_the_ui_is_missing() {
+        let apis = vec!["/v1".to_owned()];
+        let lines = startup_lines("http://127.0.0.1:4200/", false, &apis);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("http://127.0.0.1:4200/"));
+        assert_eq!(lines[1], krusta_studio::NOT_BUILT_HINT);
+        assert_eq!(lines[2], "server: /v1");
+    }
+
+    #[test]
+    fn startup_says_nothing_more_when_the_ui_is_built() {
+        let apis = vec!["/v1".to_owned()];
+        let lines = startup_lines("http://127.0.0.1:4200/", true, &apis);
+        assert!(lines.iter().all(|line| !line.contains("not built")));
+        assert_eq!(lines.len(), 2);
     }
 }

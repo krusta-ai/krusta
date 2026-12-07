@@ -55,7 +55,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$(uname -m)" = "$(cut -d- -f1 /rust-target)" ]; then \
       unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER; \
     fi \
- && cargo build --release --locked -p krusta-cli --target "$(cat /rust-target)" \
+ && KRUSTA_STUDIO_REQUIRE_UI=1 cargo build --release --locked -p krusta-cli --target "$(cat /rust-target)" \
  && cp "target/$(cat /rust-target)/release/krusta" /krusta
 
 # 3. Runtime: glibc and nothing else, as an unprivileged user.
