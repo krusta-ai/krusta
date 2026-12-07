@@ -22,8 +22,5 @@ tokio.workspace = true
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
 
-[dev-dependencies]
-krusta-testkit.workspace = true
-
 [lints]
 workspace = true

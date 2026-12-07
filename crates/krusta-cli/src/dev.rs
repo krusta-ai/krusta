@@ -63,8 +63,6 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
     if let Some(exe) = &executable {
         app = start(&project, exe, args, target, "started");
     }
-    let mut ui_checked = false;
-    check_studio_ui(app.as_ref(), target, &mut ui_checked);
     let mut opened = false;
     if app.is_some() && args.open == Open::Browser {
         open_browser(&studio);
@@ -73,6 +71,8 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
     crate::say(&format!(
         "Studio: {studio}  (watching for changes, Ctrl-C to stop)"
     ));
+    // Checked once, after the first start that answers, right below the Studio URL.
+    let mut ui_checked = app.is_some() && report_studio_ui(target);
 
     loop {
         sleep(POLL);
@@ -121,7 +121,9 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
             // Stop first: the new process needs the port.
             drop(app.take());
             app = start(&project, exe, args, target, "restarted");
-            check_studio_ui(app.as_ref(), target, &mut ui_checked);
+            if app.is_some() && !ui_checked {
+                ui_checked = report_studio_ui(target);
+            }
             if app.is_some() && args.open == Open::Browser && !opened {
                 open_browser(&studio);
                 opened = true;
@@ -270,16 +272,38 @@ fn wait_ready(target: SocketAddr, app: &mut App) -> Ready {
     Ready::TimedOut
 }
 
-/// Once per `krusta dev`, after the first start that answers: if the app's Studio
-/// answers `503`, it was built without the UI (a Git dependency on krusta), so say how to
-/// get it instead of leaving the user to find the "not built" page in the browser.
-fn check_studio_ui(app: Option<&App>, target: SocketAddr, checked: &mut bool) {
-    if *checked || app.is_none() || !health_ok(target) {
-        return;
+/// Whether the app's Studio has its UI, as far as `krusta dev` can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StudioUi {
+    /// The app does not answer `/v1/health`: nothing to tell yet.
+    Unknown,
+    /// `GET /studio/` answers anything but `503`.
+    Built,
+    /// `GET /studio/` answers `503`: the app was built without the UI (a Git dependency
+    /// on krusta).
+    Missing,
+}
+
+fn studio_ui(target: SocketAddr) -> StudioUi {
+    if !health_ok(target) {
+        StudioUi::Unknown
+    } else if answers(target, "/studio/", 503) {
+        StudioUi::Missing
+    } else {
+        StudioUi::Built
     }
-    *checked = true;
-    if answers(target, "/studio/", 503) {
-        crate::say(krusta_studio::NOT_BUILT_HINT);
+}
+
+/// Prints the hint when the app's Studio has no UI, instead of leaving the user to find
+/// the "not built" page in the browser. Returns whether the check is done.
+fn report_studio_ui(target: SocketAddr) -> bool {
+    match studio_ui(target) {
+        StudioUi::Unknown => false,
+        StudioUi::Built => true,
+        StudioUi::Missing => {
+            crate::say(krusta_studio::NOT_BUILT_HINT);
+            true
+        }
     }
 }
 
@@ -392,13 +416,17 @@ mod tests {
         assert!(!health_ok(addr), "nothing listens any more");
     }
 
-    #[test]
-    fn status_check_matches_the_expected_code() {
+    /// Serves `connections` requests, each answered with the status `route` gives for its
+    /// path.
+    fn fake_app(
+        connections: usize,
+        route: fn(&str) -> &'static str,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for status in ["503 Service Unavailable", "200 OK"] {
+            for _ in 0..connections {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = Vec::new();
                 let mut byte = [0u8; 1];
@@ -406,14 +434,38 @@ mod tests {
                     stream.read_exact(&mut byte).unwrap();
                     request.push(byte[0]);
                 }
-                assert!(request.starts_with(b"GET /studio/ "));
-                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let response = format!("HTTP/1.1 {}\r\nContent-Length: 0\r\n\r\n", route(path));
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        assert!(answers(addr, "/studio/", 503));
-        assert!(!answers(addr, "/studio/", 503));
+        (addr, server)
+    }
+
+    #[test]
+    fn studio_ui_is_missing_when_studio_answers_503() {
+        let (addr, server) = fake_app(2, |path| match path {
+            "/v1/health" => "200 OK",
+            _ => "503 Service Unavailable",
+        });
+        assert_eq!(studio_ui(addr), StudioUi::Missing);
         server.join().unwrap();
-        assert!(!answers(addr, "/studio/", 503), "nothing listens any more");
+    }
+
+    #[test]
+    fn studio_ui_is_built_when_studio_answers_200() {
+        let (addr, server) = fake_app(2, |_| "200 OK");
+        assert_eq!(studio_ui(addr), StudioUi::Built);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn studio_ui_is_unknown_while_the_app_is_not_healthy() {
+        let (addr, server) = fake_app(1, |_| "503 Service Unavailable");
+        assert_eq!(studio_ui(addr), StudioUi::Unknown);
+        server.join().unwrap();
+        // Nothing listens any more: still unknown, so `krusta dev` checks again later.
+        assert!(!report_studio_ui(addr));
     }
 }

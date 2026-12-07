@@ -26,11 +26,6 @@ serde_json.workspace = true
 # agent never sleeps, and spawns nothing on its own otherwise.
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
-[dev-dependencies]
-krusta-core = { workspace = true, features = ["memory"] }
-tokio.workspace = true
-criterion.workspace = true
-
 [[bench]]
 name = "run_loop"
 harness = false

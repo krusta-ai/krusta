@@ -23,8 +23,5 @@ rust-embed.workspace = true
 # `spawn_blocking` for embedded-file reads, which touch the disk in debug builds.
 tokio.workspace = true
 
-[dev-dependencies]
-tower.workspace = true
-
 [lints]
 workspace = true

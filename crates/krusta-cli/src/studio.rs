@@ -47,12 +47,8 @@ async fn serve(args: &StudioArgs, ui_built: bool) -> Result<()> {
         .map_err(io_error("cannot read the listening address"))?;
     let base = args.studio.base_path().trim_end_matches('/');
     let url = format!("http://{}{base}/", dev::connect_addr(addr));
-    say(&format!("Studio: {url}  (Ctrl-C to stop)"));
-    if !ui_built {
-        say(krusta_studio::NOT_BUILT_HINT);
-    }
-    for api in args.studio.api_urls() {
-        say(&format!("server: {api}"));
+    for line in startup_lines(&url, ui_built, args.studio.api_urls()) {
+        say(&line);
     }
     if args.open == Open::Browser {
         dev::open_browser(&url);
@@ -79,6 +75,17 @@ async fn serve(args: &StudioArgs, ui_built: bool) -> Result<()> {
             }
         } => Ok(()),
     }
+}
+
+/// What `krusta studio` prints once it listens: the URL, the hint when the UI is missing
+/// (right after the URL, where the user looks), then the API URLs.
+fn startup_lines(url: &str, ui_built: bool, api_urls: &[String]) -> Vec<String> {
+    let mut lines = vec![format!("Studio: {url}  (Ctrl-C to stop)")];
+    if !ui_built {
+        lines.push(krusta_studio::NOT_BUILT_HINT.to_owned());
+    }
+    lines.extend(api_urls.iter().map(|api| format!("server: {api}")));
+    lines
 }
 
 /// Maps a bind error like `krusta-server` does: a taken port is a `conflict`.
@@ -146,5 +153,28 @@ impl Signals {
             say(&format!("cannot listen for Ctrl-C: {err}"));
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_warns_right_after_the_url_when_the_ui_is_missing() {
+        let apis = vec!["/v1".to_owned()];
+        let lines = startup_lines("http://127.0.0.1:4200/", false, &apis);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("http://127.0.0.1:4200/"));
+        assert_eq!(lines[1], krusta_studio::NOT_BUILT_HINT);
+        assert_eq!(lines[2], "server: /v1");
+    }
+
+    #[test]
+    fn startup_says_nothing_more_when_the_ui_is_built() {
+        let apis = vec!["/v1".to_owned()];
+        let lines = startup_lines("http://127.0.0.1:4200/", true, &apis);
+        assert!(lines.iter().all(|line| !line.contains("not built")));
+        assert_eq!(lines.len(), 2);
     }
 }

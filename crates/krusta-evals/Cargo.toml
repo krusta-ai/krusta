@@ -23,10 +23,5 @@ serde_json.workspace = true
 # runtime and macros.
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
-[dev-dependencies]
-krusta-testkit.workspace = true
-# `test-util`: paused time, to test timeouts and backoff without waiting.
-tokio = { workspace = true, features = ["test-util"] }
-
 [lints]
 workspace = true

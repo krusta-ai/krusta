@@ -14,9 +14,5 @@ krusta-core.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 
-[dev-dependencies]
-krusta-core = { workspace = true, features = ["memory"] }
-tokio.workspace = true
-
 [lints]
 workspace = true

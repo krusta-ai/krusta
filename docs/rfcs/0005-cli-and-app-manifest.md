@@ -251,8 +251,8 @@ without it, and every Studio page answers `503` (issue #744). The terminal says 
 of the browser: `krusta studio` prints `NOT_BUILT_HINT` after its URL when `ui_built()` is
 false, and `krusta dev` prints it once when the app's `GET /studio/` answers `503`. Release
 builds (the Docker image, `cargo publish`) set `KRUSTA_STUDIO_REQUIRE_UI=1`, which makes the
-`krusta-studio` build script fail when `assets/index.html` is missing. The crate published
-on crates.io ships the built UI.
+`krusta-studio` build script fail when `assets/index.html` is missing, so published crates
+include the built UI.
 
 ### Dev-loop budget
 

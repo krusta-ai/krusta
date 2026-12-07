@@ -22,12 +22,5 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
-krusta-core = { workspace = true, features = ["memory"] }
-krusta-testkit.workspace = true
-axum = { workspace = true, features = ["http1", "json", "tokio"] }
-rusqlite.workspace = true
-tokio = { workspace = true, features = ["net"] }
-
 [lints]
 workspace = true

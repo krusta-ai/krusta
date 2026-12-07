@@ -490,10 +490,14 @@ fn start_studio_with_lines(
     let studio = Studio(child);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // Reads every line, so later lines never block the process on a full pipe.
-        for line in std::io::BufReader::new(stderr).lines() {
-            let Ok(line) = line else { break };
-            let _ = tx.send(line);
+        // Reads every line (decoded lossily), so later lines never block the process on a
+        // full pipe.
+        let mut stderr = std::io::BufReader::new(stderr);
+        let mut line = Vec::new();
+        while stderr.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+            let _ = tx.send(text);
+            line.clear();
         }
     });
     let line = rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -552,7 +556,8 @@ fn studio_serves_the_ui_for_remote_servers() {
 fn studio_warns_in_the_terminal_when_the_ui_is_not_built() {
     let (_studio, addr, lines) = start_studio_with_lines(&[]);
     let index = get_raw(addr, "/");
-    // The lines printed at startup: the warning comes right after the URL line.
+    // The lines printed at startup. `krusta studio` prints them all synchronously as it
+    // starts listening, so one second of silence means it has printed everything.
     let mut printed = Vec::new();
     while let Ok(line) = lines.recv_timeout(Duration::from_secs(1)) {
         printed.push(line);

@@ -4,11 +4,13 @@
 //! UI built (or rebuilt) after the first compile would otherwise not be picked up. Cargo
 //! scans a directory given to `rerun-if-changed` for any modification.
 //!
-//! With `KRUSTA_STUDIO_REQUIRE_UI=1` the build fails when `assets/index.html` is missing,
+//! With `KRUSTA_STUDIO_REQUIRE_UI=1` (unset, empty or `0` turn it off; any other value
+//! is an error) the build fails when `assets/index.html` is missing,
 //! so a release build (the Docker image, `cargo publish`) cannot ship a Studio that only
 //! answers "not built". Without it a missing UI is allowed, for contributors who only work
 //! on Rust.
 
+use std::env::VarError;
 use std::path::Path;
 
 /// Set to `1` to make a missing UI a build error.
@@ -24,8 +26,15 @@ fn main() {
         println!("cargo::rerun-if-changed=.");
     }
     let required = match std::env::var(REQUIRE_UI).as_deref() {
-        Err(_) | Ok("" | "0") => false,
+        Err(VarError::NotPresent) | Ok("" | "0") => false,
         Ok("1") => true,
+        Err(VarError::NotUnicode(other)) => {
+            println!(
+                "cargo::error={REQUIRE_UI} must be `1` or `0`, not `{}`",
+                other.display()
+            );
+            return;
+        }
         Ok(other) => {
             // `cargo::error` fails the build once the script ends.
             println!("cargo::error={REQUIRE_UI} must be `1` or `0`, not `{other}`");

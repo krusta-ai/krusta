@@ -38,7 +38,7 @@ turns a missing UI into a build error, for release builds.
 
 `cargo install --git` and Git dependencies on krusta build without the UI, because the
 built files are not in the repository. Build from a checkout after `cargo xtask studio`
-instead. The crate published on crates.io ships the built UI.
+instead. Published crates include the built UI: the release steps require it.
 
 In debug builds `rust-embed` reads `assets/` from disk at request time, so a rebuilt UI
 shows up without recompiling Rust. Release builds embed the files in the binary.

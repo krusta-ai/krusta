@@ -13,11 +13,5 @@ krusta = { path = "../../crates/krusta", features = ["daytona", "sandbox"] }
 krusta-example-common = { path = "../common" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
-[dev-dependencies]
-# Checks that the local stand-in follows the `Sandbox` contract.
-krusta-testkit.workspace = true
-# The tests' local stand-in for Daytona runs real processes.
-tokio = { workspace = true, features = ["process"] }
-
 [lints]
 workspace = true

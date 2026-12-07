@@ -11,8 +11,5 @@ repository.workspace = true
 [dependencies]
 krusta = { path = "../../crates/krusta", features = ["rig"] }
 
-[dev-dependencies]
-tokio.workspace = true
-
 [lints]
 workspace = true
