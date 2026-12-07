@@ -14,7 +14,9 @@
 //! Percentiles are ranked with `ROW_NUMBER` and `COUNT(*) OVER` and the integer rank
 //! `(p * n + 99) / 100`, not with `percentile_disc`: its fraction is a `float8`, so a rank
 //! such as `0.07 * 100` lands just above 7 and picks the 8th value. `b` is materialized,
-//! so the spans are read once however many percentiles the query has.
+//! so the spans are read once however many percentiles the query has. `SUM` and `AVG`
+//! add in scan order, so sums of non-integers may differ from the Rust reference in the
+//! last bits.
 
 use krusta_core::observe::sql::{GroupedRow, Pass, aggregate_in_passes, time_bounds};
 use krusta_core::observe::{AggregateQuery, AggregateResult, Dimension, Measure, NumericAgg};
