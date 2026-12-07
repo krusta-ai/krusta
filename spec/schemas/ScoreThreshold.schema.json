@@ -1,0 +1,36 @@
+{
+  "$defs": {
+    "ScoreValue": {
+      "description": "A score from 0 to 1.",
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ScoreThreshold.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "anyOf": [
+    {
+      "required": [
+        "min"
+      ]
+    },
+    {
+      "required": [
+        "max"
+      ]
+    }
+  ],
+  "description": "Bounds a scorer's average must stay in: at least one of `min` and `max`, with min <= max.",
+  "properties": {
+    "max": {
+      "$ref": "#/$defs/ScoreValue"
+    },
+    "min": {
+      "$ref": "#/$defs/ScoreValue"
+    }
+  },
+  "title": "ScoreThreshold",
+  "type": "object"
+}

@@ -33,6 +33,7 @@ pub mod principal;
 pub mod run;
 pub mod runner;
 pub mod scope;
+pub mod score;
 pub mod time;
 pub mod tool;
 pub mod trace;
