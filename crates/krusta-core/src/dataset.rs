@@ -1,0 +1,1915 @@
+//! Datasets: named, versioned lists of items that experiments run on (RFC 0017).
+//!
+//! A [`Dataset`] holds [`DatasetItem`]s: an `input` for the target, an optional
+//! `ground_truth` for scorers, and optional [`ToolMock`]s that serve recorded tool outputs
+//! so an experiment never calls a real tool. Every write to a dataset creates a new
+//! [`DatasetVersion`], and every item keeps its history ([`ItemRevision`]), so an
+//! experiment that pinned a version reads the same items later.
+//!
+//! These are the types; the store that keeps them is `DatasetStore` (RFC 0017). A
+//! [`Snapshot`] is one dataset version as a JSON Lines file, for export and import.
+//!
+//! ```
+//! use krusta_core::dataset::{ItemSource, NewItem};
+//! use serde_json::json;
+//!
+//! let item = NewItem::new(json!("What is the refund window?"))
+//!     .with_ground_truth(json!("30 days"))
+//!     .with_source(ItemSource::Manual);
+//! item.validate()?;
+//! # Ok::<(), krusta_core::Error>(())
+//! ```
+
+use std::borrow::Cow;
+use std::io::{BufRead, Read, Write};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Result};
+use crate::id::{DatasetId, DatasetItemId, DatasetName, ScorerName, TenantId, ToolName};
+use crate::time::Timestamp;
+use crate::trace::{SpanId, TraceId};
+
+/// Largest serialized [`DatasetItem`] (one snapshot line), in bytes: 1 MiB.
+pub const MAX_ITEM_BYTES: usize = 1024 * 1024;
+/// Most items a dataset holds at its latest version.
+pub const MAX_ITEMS: u64 = 100_000;
+/// Most bytes of serialized items a dataset holds at its latest version: 256 MiB.
+pub const MAX_DATASET_ITEM_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest serialized [`Dataset`] record (schemas and metadata included): 256 KiB.
+pub const MAX_DATASET_BYTES: usize = 256 * 1024;
+/// Most items created or updated, and most deleted, in one [`ItemWrite`].
+pub const MAX_WRITE_ITEMS: usize = 1000;
+/// Longest description, in characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 4096;
+/// Most entries in a list field of an item (`tool_mocks`, `scorers`).
+pub const MAX_LIST_ENTRIES: usize = 100;
+/// Longest free-text name (an import's file name), in characters.
+pub const MAX_NAME_CHARS: usize = 200;
+/// Longest search text of an [`ItemFilter`], in characters.
+pub const MAX_SEARCH_CHARS: usize = 200;
+
+/// Largest version: every wire integer fits in 53 bits.
+const MAX_VERSION: u64 = (1 << 53) - 1;
+
+/// Version of a dataset: 1 for the first write, then one more for every write (an item
+/// added, changed or deleted; a batch is one write; a purge creates none). Built with
+/// `TryFrom<u64>`; 0 and values above 2^53 - 1 are invalid.
+///
+/// ```
+/// use krusta_core::dataset::DatasetVersion;
+///
+/// let v1 = DatasetVersion::FIRST;
+/// assert_eq!(v1.get(), 1);
+/// assert_eq!(v1.next()?.get(), 2);
+/// assert!(DatasetVersion::try_from(0).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct DatasetVersion(u64);
+
+impl DatasetVersion {
+    /// The version of a dataset's first write.
+    pub const FIRST: Self = Self(1);
+
+    /// The version as a number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The version after this one. `invalid_input` past 2^53 - 1.
+    pub fn next(self) -> Result<Self> {
+        Self::try_from(self.0 + 1)
+    }
+}
+
+impl TryFrom<u64> for DatasetVersion {
+    type Error = Error;
+    fn try_from(value: u64) -> Result<Self> {
+        if value == 0 || value > MAX_VERSION {
+            return Err(Error::invalid_input(format!(
+                "a dataset version is 1 to {MAX_VERSION}, got {value}"
+            )));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<DatasetVersion> for u64 {
+    fn from(version: DatasetVersion) -> u64 {
+        version.0
+    }
+}
+
+impl std::fmt::Display for DatasetVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl JsonSchema for DatasetVersion {
+    fn schema_name() -> Cow<'static, str> {
+        "DatasetVersion".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Version of a dataset, from 1.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_VERSION,
+        })
+    }
+}
+
+/// A named, versioned list of items in one tenant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct Dataset {
+    /// Tenant the dataset belongs to (RFC 0011).
+    pub tenant_id: TenantId,
+    /// The dataset's id.
+    pub id: DatasetId,
+    /// Name, unique in the tenant.
+    pub name: DatasetName,
+    /// What the dataset is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema that every item's `input` must match, checked on every write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    /// JSON Schema that every item's `ground_truth` must match when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_truth_schema: Option<Value>,
+    /// Version after the latest write; absent before the first write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<DatasetVersion>,
+    /// Items at `latest_version`.
+    pub item_count: u64,
+    /// Free-form data of the application.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+    /// When the dataset was created.
+    pub created_at: Timestamp,
+    /// When the dataset or its items last changed.
+    pub updated_at: Timestamp,
+}
+
+impl Dataset {
+    /// A dataset made from `new` in `tenant`, with no version yet. Stores call this in
+    /// `create_dataset`, after [`NewDataset::validate`]. `invalid_input` when the record
+    /// (ids and timestamps included) is larger than [`MAX_DATASET_BYTES`].
+    pub fn create(
+        tenant: TenantId,
+        id: DatasetId,
+        new: NewDataset,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let dataset = Self {
+            tenant_id: tenant,
+            id,
+            name: new.name,
+            description: new.description,
+            input_schema: new.input_schema,
+            ground_truth_schema: new.ground_truth_schema,
+            latest_version: None,
+            item_count: 0,
+            metadata: new.metadata,
+            created_at: now,
+            updated_at: now,
+        };
+        check_size("dataset", &dataset, MAX_DATASET_BYTES)?;
+        Ok(dataset)
+    }
+
+    /// Applies `patch` (after [`DatasetPatch::validate`]) and checks that the record still
+    /// fits in [`MAX_DATASET_BYTES`]. Never touches versions or counts. On error the
+    /// dataset is unchanged.
+    pub fn apply(&mut self, patch: DatasetPatch, now: Timestamp) -> Result<()> {
+        let mut next = self.clone();
+        if let Some(name) = patch.name {
+            next.name = name;
+        }
+        if let Some(description) = patch.description {
+            next.description = description;
+        }
+        if let Some(schema) = patch.input_schema {
+            next.input_schema = schema;
+        }
+        if let Some(schema) = patch.ground_truth_schema {
+            next.ground_truth_schema = schema;
+        }
+        if let Some(metadata) = patch.metadata {
+            next.metadata = metadata;
+        }
+        next.updated_at = now;
+        check_size("dataset", &next, MAX_DATASET_BYTES)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+/// What `create_dataset` takes: the fields a caller chooses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct NewDataset {
+    /// Name, unique in the tenant.
+    pub name: DatasetName,
+    /// What the dataset is for, at most 4096 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema for item inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    /// JSON Schema for item ground truths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_truth_schema: Option<Value>,
+    /// Free-form data of the application.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+impl NewDataset {
+    /// A dataset named `name`, with nothing else set.
+    pub fn new(name: DatasetName) -> Self {
+        Self {
+            name,
+            description: None,
+            input_schema: None,
+            ground_truth_schema: None,
+            metadata: Map::new(),
+        }
+    }
+
+    /// Sets the description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets the metadata.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Checks the description and the size of the record. Setting a schema answers
+    /// `unsupported` until a JSON Schema validator is approved (RFC 0017, open question 1).
+    ///
+    /// ```
+    /// use krusta_core::dataset::NewDataset;
+    /// use krusta_core::id::DatasetName;
+    ///
+    /// let new = NewDataset::new(DatasetName::try_from("golden")?).with_description("Answers.");
+    /// new.validate()?;
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn validate(&self) -> Result<()> {
+        check_description(self.description.as_deref())?;
+        check_no_schema(
+            self.input_schema.as_ref(),
+            self.ground_truth_schema.as_ref(),
+        )?;
+        check_size("dataset", self, MAX_DATASET_BYTES)
+    }
+}
+
+/// Fields of a dataset to change. `None` leaves a field as it is; for an optional field,
+/// `Some(None)` clears it. On the wire an absent field is `None` and `null` is
+/// `Some(None)`.
+///
+/// ```
+/// use krusta_core::dataset::DatasetPatch;
+///
+/// let clear: DatasetPatch = serde_json::from_str(r#"{"description": null}"#)?;
+/// assert_eq!(clear.description, Some(None));
+/// let keep: DatasetPatch = serde_json::from_str("{}")?;
+/// assert_eq!(keep.description, None);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct DatasetPatch {
+    /// New name. A name cannot be cleared: `null` is the same as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<DatasetName>,
+    /// New description; `null` clears it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<Option<String>>,
+    /// New input schema; `null` clears it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_schema: Option<Option<Value>>,
+    /// New ground truth schema; `null` clears it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ground_truth_schema: Option<Option<Value>>,
+    /// New metadata, replacing the old; `{}` clears it, and `null` is the same as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Map<String, Value>>,
+}
+
+impl DatasetPatch {
+    /// Checks the description and refuses schemas, as [`NewDataset::validate`].
+    pub fn validate(&self) -> Result<()> {
+        if let Some(description) = &self.description {
+            check_description(description.as_deref())?;
+        }
+        check_no_schema(
+            self.input_schema.as_ref().and_then(Option::as_ref),
+            self.ground_truth_schema.as_ref().and_then(Option::as_ref),
+        )
+    }
+}
+
+/// Deserializes a field that is present, `null` included, as `Some`: with
+/// `#[serde(default)]`, an absent field stays `None`.
+#[expect(
+    clippy::option_option,
+    reason = "absent, null and a value are three different patches (RFC 0017)"
+)]
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// One item of a dataset, as of one version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct DatasetItem {
+    /// The item's id, unique in its dataset.
+    pub id: DatasetItemId,
+    /// Dataset the item belongs to.
+    pub dataset_id: DatasetId,
+    /// Version at which this revision was written.
+    pub version: DatasetVersion,
+    /// What the target receives. For an agent: a string (one user message), or an array
+    /// of messages (a conversation, the last one from the user).
+    pub input: Value,
+    /// The expected answer, given to scorers as `ScoreInput::expected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_truth: Option<Value>,
+    /// Outputs of the tools the target will call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_mocks: Vec<ToolMock>,
+    /// Overrides the experiment's policy for calls without a mock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmocked_tool_policy: Option<UnmockedToolPolicy>,
+    /// Scorers that score this item. Empty: every scorer of the experiment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scorers: Vec<ScorerName>,
+    /// Where the item came from.
+    pub source: ItemSource,
+    /// Free-form data of the application.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+    /// When this revision was written.
+    pub created_at: Timestamp,
+}
+
+impl DatasetItem {
+    /// The revision that `new` (after [`NewItem::validate`]) writes as item `id` of
+    /// `dataset` at `version`. `invalid_input` when the item, ids and timestamp included,
+    /// is larger than [`MAX_ITEM_BYTES`]: the size of its snapshot line, so every stored
+    /// item exports and imports again.
+    pub fn from_new(
+        new: NewItem,
+        id: DatasetItemId,
+        dataset: DatasetId,
+        version: DatasetVersion,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let item = Self {
+            id,
+            dataset_id: dataset,
+            version,
+            input: new.input,
+            ground_truth: new.ground_truth,
+            tool_mocks: new.tool_mocks,
+            unmocked_tool_policy: new.unmocked_tool_policy,
+            scorers: new.scorers,
+            source: new.source,
+            metadata: new.metadata,
+            created_at: now,
+        };
+        check_size("item", &item, MAX_ITEM_BYTES)?;
+        Ok(item)
+    }
+
+    /// Size of the item as one snapshot line, in bytes, without the line break.
+    pub fn serialized_len(&self) -> Result<usize> {
+        serialized_len(self)
+    }
+}
+
+/// Where an item came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ItemSource {
+    /// Written through the API or the SDK.
+    Manual,
+    /// Copied from a stored trace ("add to dataset").
+    Trace {
+        /// The trace.
+        trace_id: TraceId,
+        /// The span the item was built from, when not the root agent span.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span_id: Option<SpanId>,
+    },
+    /// Imported from a file (CSV, JSON, JSON Lines, a snapshot).
+    Import {
+        /// Name of the file, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_name: Option<String>,
+    },
+    /// A source added by a newer version. Accepted when read back, refused in a write.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ItemSource {
+    /// The kind of source, without its fields; `None` for `Unknown`, which no filter can
+    /// name.
+    pub const fn kind(&self) -> Option<ItemSourceKind> {
+        match self {
+            Self::Manual => Some(ItemSourceKind::Manual),
+            Self::Trace { .. } => Some(ItemSourceKind::Trace),
+            Self::Import { .. } => Some(ItemSourceKind::Import),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// [`ItemSource`] without its fields, for filters. Request-only: no fallback variant, so
+/// an unknown kind is refused when the filter is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ItemSourceKind {
+    /// [`ItemSource::Manual`].
+    Manual,
+    /// [`ItemSource::Trace`].
+    Trace,
+    /// [`ItemSource::Import`].
+    Import,
+}
+
+/// One revision in an item's history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ItemRevision {
+    /// Version the revision was written at.
+    pub version: DatasetVersion,
+    /// What the revision did.
+    pub change: ItemChange,
+    /// The item as written; absent for a deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<DatasetItem>,
+}
+
+impl ItemRevision {
+    /// The revision that created `item`, at the item's version.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetItem, DatasetVersion, ItemChange, ItemRevision, NewItem};
+    /// use krusta_core::id::{DatasetId, DatasetItemId};
+    /// use krusta_core::time::Timestamp;
+    /// use serde_json::json;
+    ///
+    /// let item = DatasetItem::from_new(NewItem::new(json!("hi")), DatasetItemId::generate(),
+    ///     DatasetId::generate(), DatasetVersion::FIRST, Timestamp(0))?;
+    /// let created = ItemRevision::created(item.clone());
+    /// assert_eq!(created.change, ItemChange::Created);
+    /// assert_eq!(ItemRevision::updated(item).change, ItemChange::Updated);
+    /// assert_eq!(created.version, DatasetVersion::FIRST);
+    /// let deleted = ItemRevision::deleted(DatasetVersion::FIRST.next()?);
+    /// assert!(deleted.item.is_none());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn created(item: DatasetItem) -> Self {
+        Self {
+            version: item.version,
+            change: ItemChange::Created,
+            item: Some(item),
+        }
+    }
+
+    /// The revision that updated its item to `item`, at the item's version.
+    pub fn updated(item: DatasetItem) -> Self {
+        Self {
+            version: item.version,
+            change: ItemChange::Updated,
+            item: Some(item),
+        }
+    }
+
+    /// The revision that deleted its item at `version`.
+    pub const fn deleted(version: DatasetVersion) -> Self {
+        Self {
+            version,
+            change: ItemChange::Deleted,
+            item: None,
+        }
+    }
+}
+
+/// What a revision did to its item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ItemChange {
+    /// The item was created.
+    Created,
+    /// The item was changed.
+    Updated,
+    /// The item was deleted. Earlier versions still contain it.
+    Deleted,
+    /// A change added by a newer version.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The fields a caller writes for one item; the store sets the id (when absent), the
+/// version and the timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct NewItem {
+    /// Present to update an item (or to keep an id on import), absent to create one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<DatasetItemId>,
+    /// What the target receives.
+    pub input: Value,
+    /// The expected answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_truth: Option<Value>,
+    /// Outputs of the tools the target will call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_mocks: Vec<ToolMock>,
+    /// Overrides the experiment's policy for calls without a mock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmocked_tool_policy: Option<UnmockedToolPolicy>,
+    /// Scorers that score this item. Empty: every scorer of the experiment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scorers: Vec<ScorerName>,
+    /// Where the item came from.
+    #[serde(default = "manual")]
+    pub source: ItemSource,
+    /// Free-form data of the application.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+const fn manual() -> ItemSource {
+    ItemSource::Manual
+}
+
+impl NewItem {
+    /// A new item with `input` and nothing else, written by hand.
+    pub fn new(input: Value) -> Self {
+        Self {
+            id: None,
+            input,
+            ground_truth: None,
+            tool_mocks: Vec::new(),
+            unmocked_tool_policy: None,
+            scorers: Vec::new(),
+            source: ItemSource::Manual,
+            metadata: Map::new(),
+        }
+    }
+
+    /// Sets the id: an update of that item, or an id kept on import.
+    #[must_use]
+    pub fn with_id(mut self, id: DatasetItemId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// Sets the expected answer.
+    #[must_use]
+    pub fn with_ground_truth(mut self, ground_truth: Value) -> Self {
+        self.ground_truth = Some(ground_truth);
+        self
+    }
+
+    /// Sets the tool mocks.
+    #[must_use]
+    pub fn with_tool_mocks(mut self, mocks: Vec<ToolMock>) -> Self {
+        self.tool_mocks = mocks;
+        self
+    }
+
+    /// Sets the policy for calls without a mock.
+    #[must_use]
+    pub fn with_unmocked_tool_policy(mut self, policy: UnmockedToolPolicy) -> Self {
+        self.unmocked_tool_policy = Some(policy);
+        self
+    }
+
+    /// Sets the scorers.
+    #[must_use]
+    pub fn with_scorers(mut self, scorers: Vec<ScorerName>) -> Self {
+        self.scorers = scorers;
+        self
+    }
+
+    /// Sets the source.
+    #[must_use]
+    pub fn with_source(mut self, source: ItemSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Sets the metadata.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Checks what a write needs, before anything is stored: no `Unknown` variant (a
+    /// newer client's value would be lost), at most 100 mocks and 100 scorers, and a
+    /// serialized item of at most [`MAX_ITEM_BYTES`]. Every failure is `invalid_input`.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{MockMatcher, MockResult, NewItem, ToolMock};
+    /// use krusta_core::id::ToolName;
+    /// use serde_json::json;
+    ///
+    /// let mock = ToolMock::new(
+    ///     ToolName::from_static("refund"),
+    ///     MockMatcher::Any,
+    ///     MockResult::Output { output: json!({"ok": true}) },
+    /// );
+    /// NewItem::new(json!("Refund order 7")).with_tool_mocks(vec![mock]).validate()?;
+    ///
+    /// let unknown: NewItem = serde_json::from_value(json!({"input": "x", "source": {"type": "later"}}))?;
+    /// assert!(unknown.validate().is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn validate(&self) -> Result<()> {
+        if self.source == ItemSource::Unknown {
+            return Err(Error::invalid_input("unknown item source type"));
+        }
+        if let ItemSource::Import {
+            file_name: Some(name),
+        } = &self.source
+            && !(1..=MAX_NAME_CHARS).contains(&name.chars().count())
+        {
+            return Err(Error::invalid_input(format!(
+                "a file name is 1 to {MAX_NAME_CHARS} characters"
+            )));
+        }
+        if self.unmocked_tool_policy == Some(UnmockedToolPolicy::Unknown) {
+            return Err(Error::invalid_input("unknown unmocked_tool_policy"));
+        }
+        if self.tool_mocks.len() > MAX_LIST_ENTRIES {
+            return Err(Error::invalid_input(format!(
+                "an item has at most {MAX_LIST_ENTRIES} tool mocks"
+            )));
+        }
+        if self.scorers.len() > MAX_LIST_ENTRIES {
+            return Err(Error::invalid_input(format!(
+                "an item names at most {MAX_LIST_ENTRIES} scorers"
+            )));
+        }
+        for (index, mock) in self.tool_mocks.iter().enumerate() {
+            mock.validate().map_err(|err| {
+                Error::invalid_input(format!("tool_mocks[{index}]: {}", err.message()))
+            })?;
+        }
+        check_size("item", self, MAX_ITEM_BYTES)
+    }
+}
+
+/// A recorded output of one tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ToolMock {
+    /// The tool the mock answers for.
+    pub tool: ToolName,
+    /// How a call is matched to this mock.
+    pub matcher: MockMatcher,
+    /// What the call returns.
+    pub result: MockResult,
+}
+
+impl ToolMock {
+    /// A mock of `tool`.
+    pub fn new(tool: ToolName, matcher: MockMatcher, result: MockResult) -> Self {
+        Self {
+            tool,
+            matcher,
+            result,
+        }
+    }
+
+    /// `invalid_input` when the matcher or the result is a variant this version cannot
+    /// read (a mock it cannot serve must never turn into a live call), or when an error
+    /// message is longer than 4096 characters.
+    pub fn validate(&self) -> Result<()> {
+        if self.matcher == MockMatcher::Unknown {
+            return Err(Error::invalid_input("unknown mock matcher type"));
+        }
+        match &self.result {
+            MockResult::Unknown => Err(Error::invalid_input("unknown mock result type")),
+            MockResult::Error { message } if message.chars().count() > MAX_DESCRIPTION_CHARS => {
+                Err(Error::invalid_input(format!(
+                    "a mock error message is at most {MAX_DESCRIPTION_CHARS} characters"
+                )))
+            }
+            MockResult::Output { .. } | MockResult::Error { .. } => Ok(()),
+        }
+    }
+}
+
+/// How a tool call is matched to a [`ToolMock`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MockMatcher {
+    /// Arguments equal to these as JSON values: object key order is ignored, arrays
+    /// compare in order, and numbers compare by type and value as `serde_json::Value`
+    /// does (`1` and `1.0` differ).
+    Arguments {
+        /// The expected arguments.
+        arguments: Value,
+    },
+    /// Any arguments.
+    Any,
+    /// A matcher added by a newer version: the item fails with `mock_mismatch` before its
+    /// target runs.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MockMatcher {
+    /// Whether a call with `arguments` matches. `Unknown` matches nothing.
+    ///
+    /// ```
+    /// use krusta_core::dataset::MockMatcher;
+    /// use serde_json::json;
+    ///
+    /// let matcher = MockMatcher::Arguments { arguments: json!({"a": 1, "b": [1, 2]}) };
+    /// assert!(matcher.matches(&json!({"b": [1, 2], "a": 1})));
+    /// assert!(!matcher.matches(&json!({"a": 1.0, "b": [1, 2]})));
+    /// assert!(!matcher.matches(&json!({"a": 1, "b": [2, 1]})));
+    /// assert!(MockMatcher::Any.matches(&json!(null)));
+    /// ```
+    pub fn matches(&self, arguments: &Value) -> bool {
+        match self {
+            Self::Arguments {
+                arguments: expected,
+            } => expected == arguments,
+            Self::Any => true,
+            Self::Unknown => false,
+        }
+    }
+}
+
+/// What a mocked tool call returns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MockResult {
+    /// The tool succeeded with this output.
+    Output {
+        /// The output.
+        output: Value,
+    },
+    /// The tool failed with this message; the model sees an error result.
+    Error {
+        /// The error message.
+        message: String,
+    },
+    /// A result added by a newer version: the item fails with `mock_mismatch` before its
+    /// target runs.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What happens to a tool call that no mock covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UnmockedToolPolicy {
+    /// The real tool runs. Only for read-only tools you trust.
+    Allow,
+    /// The item fails with `tool_not_mocked` before the tool runs.
+    #[default]
+    Deny,
+    /// A policy added by a newer version, read back from storage: acts as `Deny`.
+    #[serde(other)]
+    Unknown,
+}
+
+impl UnmockedToolPolicy {
+    /// Whether an unmocked call may run. Only `Allow` lets it; `Unknown` fails closed.
+    pub const fn allows_live_calls(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// One write to a dataset: creates, updates and deletes, applied as one new version.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ItemWrite {
+    /// 0 to 1000 items to create (no id) or update (with an id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert: Vec<NewItem>,
+    /// 0 to 1000 items to delete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delete: Vec<DatasetItemId>,
+    /// The version the caller read: `0` means "no version yet". When set and different
+    /// from the dataset's, the write fails with `conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9_007_199_254_740_991_u64))]
+    pub expected_version: Option<u64>,
+}
+
+impl ItemWrite {
+    /// Checks the rules that need no store: not empty, at most 1000 of each kind, no id
+    /// twice (in `upsert`, in `delete`, or in both), and every item valid
+    /// ([`NewItem::validate`]). Every failure is `invalid_input`, naming the item's index.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{ItemWrite, NewItem};
+    /// use krusta_core::id::DatasetItemId;
+    /// use serde_json::json;
+    ///
+    /// let id = DatasetItemId::generate();
+    /// let write = ItemWrite::default()
+    ///     .with_upsert(vec![NewItem::new(json!("a")).with_id(id.clone())])
+    ///     .with_delete(vec![id]);
+    /// assert!(write.validate().is_err());
+    /// assert!(ItemWrite::default().validate().is_err());
+    /// ```
+    pub fn validate(&self) -> Result<()> {
+        if self.upsert.is_empty() && self.delete.is_empty() {
+            return Err(Error::invalid_input(
+                "a write creates, updates or deletes at least one item",
+            ));
+        }
+        if self.upsert.len() > MAX_WRITE_ITEMS || self.delete.len() > MAX_WRITE_ITEMS {
+            return Err(Error::invalid_input(format!(
+                "a write has at most {MAX_WRITE_ITEMS} items to upsert and {MAX_WRITE_ITEMS} to delete"
+            )));
+        }
+        if self
+            .expected_version
+            .is_some_and(|version| version > MAX_VERSION)
+        {
+            return Err(Error::invalid_input(format!(
+                "expected_version is 0 to {MAX_VERSION}"
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let upsert_ids = self.upsert.iter().filter_map(|item| item.id.as_ref());
+        for id in upsert_ids.chain(&self.delete) {
+            if !seen.insert(id) {
+                return Err(Error::invalid_input(format!(
+                    "item `{id}` appears twice in one write"
+                )));
+            }
+        }
+        for (index, item) in self.upsert.iter().enumerate() {
+            item.validate().map_err(|err| {
+                Error::invalid_input(format!("upsert[{index}]: {}", err.message()))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Sets the items to create or update.
+    #[must_use]
+    pub fn with_upsert(mut self, items: Vec<NewItem>) -> Self {
+        self.upsert = items;
+        self
+    }
+
+    /// Sets the items to delete.
+    #[must_use]
+    pub fn with_delete(mut self, ids: Vec<DatasetItemId>) -> Self {
+        self.delete = ids;
+        self
+    }
+
+    /// Sets the version the caller read (0 for "no version yet").
+    #[must_use]
+    pub fn expecting(mut self, version: u64) -> Self {
+        self.expected_version = Some(version);
+        self
+    }
+}
+
+/// Item search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ItemFilter {
+    /// 1 to 200 characters matched, with ASCII case folding and literally (no
+    /// wildcards), against any string value inside `input`, `ground_truth` or
+    /// `metadata`; keys and other values are not searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Only items whose source has this type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ItemSourceKind>,
+}
+
+impl ItemFilter {
+    /// Items with `text` in a string value.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            source: None,
+        }
+    }
+
+    /// Only items whose source has this type.
+    #[must_use]
+    pub fn with_source(mut self, source: ItemSourceKind) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// `invalid_input` for an empty or too long `text`.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(text) = &self.text {
+            let chars = text.chars().count();
+            if chars == 0 || chars > MAX_SEARCH_CHARS {
+                return Err(Error::invalid_input(format!(
+                    "search text is 1 to {MAX_SEARCH_CHARS} characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `item` matches, by the rules of the fields. The reference every backend
+    /// must agree with.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetItem, ItemFilter};
+    /// use serde_json::json;
+    ///
+    /// let item: DatasetItem = serde_json::from_value(json!({
+    ///     "id": "dsi_1", "dataset_id": "ds_1", "version": 1,
+    ///     "input": {"question": "Refund WINDOW?"}, "source": {"type": "manual"},
+    ///     "created_at": 0
+    /// }))?;
+    /// assert!(ItemFilter::text("window").matches(&item));
+    /// let by_key = ItemFilter::text("question");
+    /// assert!(!by_key.matches(&item));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    pub fn matches(&self, item: &DatasetItem) -> bool {
+        if let Some(kind) = self.source
+            && item.source.kind() != Some(kind)
+        {
+            return false;
+        }
+        let Some(text) = &self.text else {
+            return true;
+        };
+        let needle = text.to_ascii_lowercase();
+        contains_text(&item.input, &needle)
+            || item
+                .ground_truth
+                .as_ref()
+                .is_some_and(|value| contains_text(value, &needle))
+            || item
+                .metadata
+                .values()
+                .any(|value| contains_text(value, &needle))
+    }
+}
+
+/// Whether a string value inside `value` contains `needle` (already lowercase ASCII).
+fn contains_text(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text.to_ascii_lowercase().contains(needle),
+        Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
+        Value::Object(map) => map.values().any(|value| contains_text(value, needle)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// One version of a dataset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct VersionInfo {
+    /// The version.
+    pub version: DatasetVersion,
+    /// When it was written.
+    pub created_at: Timestamp,
+    /// Items it created, updated or deleted.
+    pub changed: u64,
+}
+
+impl VersionInfo {
+    /// Version `version`, written at `created_at`, that changed `changed` items.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetVersion, VersionInfo};
+    /// use krusta_core::time::Timestamp;
+    ///
+    /// let info = VersionInfo::new(DatasetVersion::FIRST, Timestamp(0), 3);
+    /// assert_eq!(info.changed, 3);
+    /// ```
+    pub const fn new(version: DatasetVersion, created_at: Timestamp, changed: u64) -> Self {
+        Self {
+            version,
+            created_at,
+            changed,
+        }
+    }
+}
+
+/// The only snapshot format, serialized as `krusta.dataset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub enum SnapshotFormat {
+    /// `krusta.dataset`.
+    #[serde(rename = "krusta.dataset")]
+    KrustaDataset,
+}
+
+/// The format version this crate writes and reads.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+
+/// First line of a snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct SnapshotHeader {
+    /// Lets a reader reject other files early.
+    pub format: SnapshotFormat,
+    /// [`SNAPSHOT_FORMAT_VERSION`]; a reader rejects higher versions.
+    pub format_version: u32,
+    /// The dataset as it was exported.
+    pub dataset: Dataset,
+    /// The version the items are from.
+    pub version: DatasetVersion,
+    /// Items that follow the header.
+    pub item_count: u64,
+}
+
+impl SnapshotHeader {
+    /// The header of `dataset` at `version` with `item_count` items.
+    pub fn new(dataset: Dataset, version: DatasetVersion, item_count: u64) -> Self {
+        Self {
+            format: SnapshotFormat::KrustaDataset,
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            dataset,
+            version,
+            item_count,
+        }
+    }
+}
+
+/// Reads and writes snapshots: one dataset version as JSON Lines, the
+/// [`SnapshotHeader`] first, then one [`DatasetItem`] per line. Synchronous (`std::io`):
+/// async callers run it in `spawn_blocking` (AGENTS.md rule 13).
+///
+/// ```
+/// use krusta_core::dataset::{Dataset, DatasetItem, NewDataset, NewItem, Snapshot, SnapshotHeader, DatasetVersion};
+/// use krusta_core::id::{DatasetId, DatasetItemId, DatasetName, TenantId};
+/// use krusta_core::time::Timestamp;
+/// use serde_json::json;
+///
+/// let dataset = Dataset::create(TenantId::local(), DatasetId::generate(),
+///     NewDataset::new(DatasetName::try_from("golden")?), Timestamp(0))?;
+/// let item = DatasetItem::from_new(NewItem::new(json!("hi")), DatasetItemId::generate(),
+///     dataset.id.clone(), DatasetVersion::FIRST, Timestamp(0))?;
+///
+/// let mut file = Vec::new();
+/// Snapshot::write(&SnapshotHeader::new(dataset, DatasetVersion::FIRST, 1), [item.clone()], &mut file)?;
+/// let (header, items) = Snapshot::read(file.as_slice())?;
+/// assert_eq!(header.item_count, 1);
+/// assert_eq!(items.collect::<Result<Vec<_>, _>>()?, vec![item]);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Snapshot;
+
+impl Snapshot {
+    /// Writes the header and the items to `out`, one line each. Items must come in
+    /// strictly increasing id order, comparing ids byte by byte (the `Ord` of
+    /// [`DatasetItemId`] and the order of `list_items`, so SQL stores sort with a binary
+    /// collation), which also rules out an id twice. Fails with `invalid_input`, before
+    /// writing anything, for a header a reader would refuse (a format version other than
+    /// [`SNAPSHOT_FORMAT_VERSION`], more than [`MAX_ITEMS`] items); and, after writing what
+    /// came before, for an item larger than [`MAX_ITEM_BYTES`], an item out of order, or a
+    /// count that differs from the header's `item_count`.
+    pub fn write(
+        header: &SnapshotHeader,
+        items: impl IntoIterator<Item = DatasetItem>,
+        mut out: impl Write,
+    ) -> Result<()> {
+        if header.item_count > MAX_ITEMS {
+            return Err(Error::invalid_input(format!(
+                "a snapshot holds at most {MAX_ITEMS} items"
+            )));
+        }
+        if header.format_version != SNAPSHOT_FORMAT_VERSION {
+            return Err(Error::invalid_input(format!(
+                "this writer writes snapshot format version {SNAPSHOT_FORMAT_VERSION}"
+            )));
+        }
+        write_line(&mut out, header, MAX_DATASET_BYTES + HEADER_SLACK)?;
+        let mut count = 0_u64;
+        let mut previous: Option<DatasetItemId> = None;
+        for item in items {
+            if previous.as_ref().is_some_and(|id| *id >= item.id) {
+                return Err(Error::invalid_input(format!(
+                    "snapshot items come in increasing id order; `{}` is out of order",
+                    item.id
+                )));
+            }
+            previous = Some(item.id.clone());
+            count += 1;
+            if count > header.item_count {
+                return Err(Error::invalid_input(format!(
+                    "the header announces {} items, more were given",
+                    header.item_count
+                )));
+            }
+            write_line(&mut out, &item, MAX_ITEM_BYTES)?;
+        }
+        if count != header.item_count {
+            return Err(Error::invalid_input(format!(
+                "the header announces {} items, {count} were written",
+                header.item_count
+            )));
+        }
+        out.flush().map_err(Error::backend)
+    }
+
+    /// Reads the header, then returns an iterator over the items. Each line is at most
+    /// [`MAX_ITEM_BYTES`]; the iterator fails when a line is larger or not an item, and at
+    /// the end when the count differs from the header's `item_count`. A snapshot holds at
+    /// most [`MAX_ITEMS`] items. Every format failure is `invalid_input`; a failing reader
+    /// is `backend`. The reader does not check item order or duplicate ids;
+    /// `import_items` refuses a duplicate id.
+    pub fn read<R: BufRead>(mut input: R) -> Result<(SnapshotHeader, SnapshotItems<R>)> {
+        let line = read_line(&mut input, MAX_DATASET_BYTES + HEADER_SLACK)?
+            .filter(|line| !line.is_empty())
+            .ok_or_else(|| Error::invalid_input("the snapshot has no header on its first line"))?;
+        let header: SnapshotHeader = serde_json::from_slice(&line).map_err(|err| {
+            Error::invalid_input("the first line is not a snapshot header").with_source(err)
+        })?;
+        if header.format_version == 0 {
+            return Err(Error::invalid_input(
+                "snapshot format version 0 does not exist",
+            ));
+        }
+        if header.format_version > SNAPSHOT_FORMAT_VERSION {
+            return Err(Error::invalid_input(format!(
+                "snapshot format version {} is newer than this reader ({SNAPSHOT_FORMAT_VERSION})",
+                header.format_version
+            )));
+        }
+        if header.item_count > MAX_ITEMS {
+            return Err(Error::invalid_input(format!(
+                "a snapshot holds at most {MAX_ITEMS} items"
+            )));
+        }
+        let expected = header.item_count;
+        Ok((
+            header,
+            SnapshotItems {
+                input,
+                expected,
+                read: 0,
+                line: 1,
+                done: false,
+            },
+        ))
+    }
+}
+
+/// Room in the header line besides the dataset record.
+const HEADER_SLACK: usize = 64 * 1024;
+
+/// The items of a snapshot, read one line at a time. See [`Snapshot::read`].
+#[derive(Debug)]
+pub struct SnapshotItems<R> {
+    input: R,
+    expected: u64,
+    read: u64,
+    /// Physical line number of the last line read; the header is line 1.
+    line: u64,
+    done: bool,
+}
+
+impl<R: BufRead> SnapshotItems<R> {
+    /// Reads the rest of the input; `true` when every line left is blank (a trailing
+    /// blank line), `false` at the first line that is not.
+    fn only_blank_lines_left(&mut self) -> Result<bool> {
+        while let Some(line) = read_line(&mut self.input, MAX_ITEM_BYTES)? {
+            if !line.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl<R: BufRead> Iterator for SnapshotItems<R> {
+    type Item = Result<DatasetItem>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let line = match read_line(&mut self.input, MAX_ITEM_BYTES) {
+            Ok(line) => line,
+            Err(err) => {
+                self.done = true;
+                return Some(Err(err));
+            }
+        };
+        self.line += 1;
+        let line = match line {
+            Some(line) if line.is_empty() => match self.only_blank_lines_left() {
+                Ok(true) => None,
+                Ok(false) => {
+                    self.done = true;
+                    return Some(Err(Error::invalid_input(format!(
+                        "line {} is blank",
+                        self.line
+                    ))));
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            },
+            other => other,
+        };
+        let Some(line) = line else {
+            self.done = true;
+            return (self.read != self.expected).then(|| {
+                Err(Error::invalid_input(format!(
+                    "the header announces {} items, the snapshot has {}",
+                    self.expected, self.read
+                )))
+            });
+        };
+        self.read += 1;
+        if self.read > self.expected {
+            self.done = true;
+            return Some(Err(Error::invalid_input(format!(
+                "the header announces {} items, the snapshot has more",
+                self.expected
+            ))));
+        }
+        let item = serde_json::from_slice(&line).map_err(|err| {
+            Error::invalid_input(format!("line {} is not a dataset item", self.line))
+                .with_source(err)
+        });
+        if item.is_err() {
+            self.done = true;
+        }
+        Some(item)
+    }
+}
+
+/// Serializes `value` as one line of at most `cap` bytes.
+fn write_line(out: &mut impl Write, value: &impl Serialize, cap: usize) -> Result<()> {
+    let mut line = serde_json::to_vec(value)
+        .map_err(|err| Error::internal("cannot serialize a snapshot line").with_source(err))?;
+    if line.len() > cap {
+        return Err(Error::invalid_input(format!(
+            "a snapshot line is at most {cap} bytes, this one is {}",
+            line.len()
+        )));
+    }
+    line.push(b'\n');
+    out.write_all(&line).map_err(Error::backend)
+}
+
+/// Reads one line without its line break (`\n` or `\r\n`), reading at most `cap + 2`
+/// bytes of it; `None` at the end of the input, an empty vector for a blank line. A line
+/// longer than `cap` is `invalid_input`.
+fn read_line(input: &mut impl BufRead, cap: usize) -> Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(2);
+    let read = Read::take(&mut *input, limit)
+        .read_until(b'\n', &mut line)
+        .map_err(Error::backend)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    if line.len() > cap {
+        return Err(Error::invalid_input(format!(
+            "a snapshot line is longer than {cap} bytes"
+        )));
+    }
+    Ok(Some(line))
+}
+
+/// `invalid_input` when `value` serializes to more than `cap` bytes.
+fn check_size(what: &str, value: &impl Serialize, cap: usize) -> Result<()> {
+    let len = serialized_len(value)?;
+    if len > cap {
+        return Err(Error::invalid_input(format!(
+            "a serialized {what} is at most {cap} bytes, this one is {len}"
+        )));
+    }
+    Ok(())
+}
+
+/// Length of the JSON of `value`, counted without keeping it.
+fn serialized_len(value: &impl Serialize) -> Result<usize> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)
+        .map_err(|err| Error::internal("cannot serialize a dataset record").with_source(err))?;
+    Ok(count.0)
+}
+
+fn check_description(description: Option<&str>) -> Result<()> {
+    if description.is_some_and(|text| text.chars().count() > MAX_DESCRIPTION_CHARS) {
+        return Err(Error::invalid_input(format!(
+            "a description is at most {MAX_DESCRIPTION_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Schemas need a JSON Schema validator, a dependency not approved yet (RFC 0017, open
+/// question 1).
+fn check_no_schema(input: Option<&Value>, ground_truth: Option<&Value>) -> Result<()> {
+    if input.is_some() || ground_truth.is_some() {
+        return Err(Error::unsupported(
+            "dataset schemas are not supported yet: no JSON Schema validator is available",
+        ));
+    }
+    Ok(())
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Dataset>();
+    assert_send_sync::<DatasetItem>();
+    assert_send_sync::<NewItem>();
+    assert_send_sync::<ItemWrite>();
+    assert_send_sync::<SnapshotItems<&[u8]>>();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dataset() -> Dataset {
+        Dataset::create(
+            TenantId::local(),
+            DatasetId::try_from("ds_1").unwrap(),
+            NewDataset::new(DatasetName::try_from("golden").unwrap()),
+            Timestamp(5),
+        )
+        .unwrap()
+    }
+
+    fn item(n: u32) -> DatasetItem {
+        DatasetItem::from_new(
+            NewItem::new(json!(format!("question {n}"))),
+            DatasetItemId::try_from(format!("dsi_{n}")).unwrap(),
+            DatasetId::try_from("ds_1").unwrap(),
+            DatasetVersion::FIRST,
+            Timestamp(7),
+        )
+        .unwrap()
+    }
+
+    fn snapshot(items: &[DatasetItem], announced: u64) -> Vec<u8> {
+        let mut file = Vec::new();
+        write_line(
+            &mut file,
+            &SnapshotHeader::new(dataset(), DatasetVersion::FIRST, announced),
+            MAX_DATASET_BYTES,
+        )
+        .unwrap();
+        for item in items {
+            write_line(&mut file, item, MAX_ITEM_BYTES).unwrap();
+        }
+        file
+    }
+
+    #[test]
+    fn versions_are_one_to_two_to_the_53_minus_one() {
+        assert!(DatasetVersion::try_from(MAX_VERSION).is_ok());
+        assert!(DatasetVersion::try_from(MAX_VERSION + 1).is_err());
+        assert!(
+            DatasetVersion::try_from(MAX_VERSION)
+                .unwrap()
+                .next()
+                .is_err()
+        );
+        assert!(serde_json::from_value::<DatasetVersion>(json!(0)).is_err());
+        assert_eq!(
+            serde_json::to_value(DatasetVersion::FIRST).unwrap(),
+            json!(1)
+        );
+    }
+
+    #[test]
+    fn items_round_trip_with_their_wire_shape() {
+        let mut item = item(1);
+        item.tool_mocks = vec![ToolMock::new(
+            ToolName::from_static("refund"),
+            MockMatcher::Arguments {
+                arguments: json!({"order": 7}),
+            },
+            MockResult::Error {
+                message: "declined".into(),
+            },
+        )];
+        item.source = ItemSource::Trace {
+            trace_id: TraceId::from_u128(1),
+            span_id: None,
+        };
+        let value = serde_json::to_value(&item).unwrap();
+        assert_eq!(value["tool_mocks"][0]["matcher"]["type"], "arguments");
+        assert_eq!(value["tool_mocks"][0]["result"]["type"], "error");
+        assert_eq!(value["source"]["type"], "trace");
+        assert!(value.get("ground_truth").is_none());
+        assert_eq!(serde_json::from_value::<DatasetItem>(value).unwrap(), item);
+    }
+
+    #[test]
+    fn unknown_variants_are_read_back_but_never_written() {
+        let read: DatasetItem = serde_json::from_value(json!({
+            "id": "dsi_1", "dataset_id": "ds_1", "version": 1, "input": "x",
+            "tool_mocks": [{"tool": "t", "matcher": {"type": "regex"}, "result": {"type": "stream"}}],
+            "unmocked_tool_policy": "ask",
+            "source": {"type": "crawler"}, "created_at": 0
+        }))
+        .unwrap();
+        assert_eq!(read.source, ItemSource::Unknown);
+        assert_eq!(read.tool_mocks[0].matcher, MockMatcher::Unknown);
+        assert_eq!(read.unmocked_tool_policy, Some(UnmockedToolPolicy::Unknown));
+        assert!(!UnmockedToolPolicy::Unknown.allows_live_calls());
+        assert!(!MockMatcher::Unknown.matches(&json!({})));
+
+        let new = NewItem {
+            id: None,
+            input: read.input,
+            ground_truth: None,
+            tool_mocks: read.tool_mocks,
+            unmocked_tool_policy: None,
+            scorers: Vec::new(),
+            source: ItemSource::Manual,
+            metadata: Map::new(),
+        };
+        let err = new.validate().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(err.message().contains("tool_mocks[0]"));
+        let policy =
+            NewItem::new(json!("x")).with_unmocked_tool_policy(UnmockedToolPolicy::Unknown);
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn item_filters_reject_unknown_source_kinds() {
+        assert!(serde_json::from_value::<ItemFilter>(json!({"source": "crawler"})).is_err());
+        let filter: ItemFilter = serde_json::from_value(json!({"source": "trace"})).unwrap();
+        assert!(!filter.matches(&item(1)));
+        assert!(
+            ItemFilter {
+                text: Some(String::new()),
+                source: None
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ItemFilter {
+                text: Some("x".repeat(201)),
+                source: None
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn items_above_one_mebibyte_are_refused() {
+        let big = NewItem::new(json!("x".repeat(MAX_ITEM_BYTES)));
+        assert_eq!(
+            big.validate().unwrap_err().code(),
+            crate::ErrorCode::InvalidInput
+        );
+        let many = NewItem::new(json!("x")).with_scorers(vec![ScorerName::from_static("s"); 101]);
+        assert!(many.validate().is_err());
+    }
+
+    #[test]
+    fn writes_check_their_shape_before_the_store() {
+        let a = DatasetItemId::try_from("dsi_a").unwrap();
+        let twice = ItemWrite::default().with_upsert(vec![
+            NewItem::new(json!(1)).with_id(a.clone()),
+            NewItem::new(json!(2)).with_id(a.clone()),
+        ]);
+        assert!(twice.validate().is_err());
+        assert!(
+            ItemWrite::default()
+                .with_delete(vec![a.clone(), a.clone()])
+                .validate()
+                .is_err()
+        );
+        let too_many =
+            ItemWrite::default().with_upsert(vec![NewItem::new(json!(1)); MAX_WRITE_ITEMS + 1]);
+        assert!(too_many.validate().is_err());
+        let fine = ItemWrite::default()
+            .with_upsert(vec![NewItem::new(json!(1)), NewItem::new(json!(2))])
+            .with_delete(vec![a])
+            .expecting(0);
+        fine.validate().unwrap();
+        assert_eq!(serde_json::to_value(&fine).unwrap()["expected_version"], 0);
+    }
+
+    #[test]
+    fn schemas_are_unsupported_until_a_validator_is_approved() {
+        let mut new = NewDataset::new(DatasetName::try_from("golden").unwrap());
+        new.input_schema = Some(json!({"type": "string"}));
+        assert_eq!(
+            new.validate().unwrap_err().code(),
+            crate::ErrorCode::Unsupported
+        );
+        let patch: DatasetPatch =
+            serde_json::from_value(json!({"input_schema": {"type": "string"}})).unwrap();
+        assert_eq!(
+            patch.validate().unwrap_err().code(),
+            crate::ErrorCode::Unsupported
+        );
+        let clear: DatasetPatch = serde_json::from_value(json!({"input_schema": null})).unwrap();
+        clear.validate().unwrap();
+    }
+
+    #[test]
+    fn patches_clear_set_or_keep_each_field() {
+        let mut dataset = dataset();
+        dataset.description = Some("old".into());
+        let patch: DatasetPatch =
+            serde_json::from_value(json!({"description": null, "metadata": {"a": 1}})).unwrap();
+        dataset.apply(patch, Timestamp(9)).unwrap();
+        assert_eq!(dataset.description, None);
+        assert_eq!(dataset.metadata["a"], 1);
+        assert_eq!(dataset.updated_at, Timestamp(9));
+        assert_eq!(dataset.created_at, Timestamp(5));
+
+        let keep: DatasetPatch = serde_json::from_value(json!({"name": "renamed"})).unwrap();
+        dataset.apply(keep, Timestamp(10)).unwrap();
+        assert_eq!(dataset.name.as_str(), "renamed");
+        assert_eq!(dataset.metadata["a"], 1);
+
+        let mut huge = Map::new();
+        huge.insert("blob".into(), json!("x".repeat(MAX_DATASET_BYTES)));
+        let before = dataset.clone();
+        let err = dataset
+            .apply(
+                DatasetPatch {
+                    metadata: Some(huge),
+                    ..Default::default()
+                },
+                Timestamp(11),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert_eq!(dataset, before);
+    }
+
+    #[test]
+    fn snapshots_round_trip() {
+        let items = vec![item(1), item(2)];
+        let mut file = Vec::new();
+        Snapshot::write(
+            &SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 2),
+            items.clone(),
+            &mut file,
+        )
+        .unwrap();
+        assert_eq!(file.split(|b| *b == b'\n').count(), 4);
+        let (header, read) = Snapshot::read(file.as_slice()).unwrap();
+        assert_eq!(header.format, SnapshotFormat::KrustaDataset);
+        assert_eq!(
+            serde_json::to_value(header.format).unwrap(),
+            json!("krusta.dataset")
+        );
+        assert_eq!(read.collect::<Result<Vec<_>>>().unwrap(), items);
+    }
+
+    #[test]
+    fn snapshots_check_their_item_count() {
+        let short = snapshot(&[item(1)], 2);
+        let (_, read) = Snapshot::read(short.as_slice()).unwrap();
+        assert!(read.collect::<Result<Vec<_>>>().is_err());
+
+        let long = snapshot(&[item(1), item(2)], 1);
+        let (_, read) = Snapshot::read(long.as_slice()).unwrap();
+        assert!(read.collect::<Result<Vec<_>>>().is_err());
+
+        let mut too_many = Vec::new();
+        write_line(
+            &mut too_many,
+            &SnapshotHeader::new(dataset(), DatasetVersion::FIRST, MAX_ITEMS + 1),
+            MAX_DATASET_BYTES,
+        )
+        .unwrap();
+        assert!(Snapshot::read(too_many.as_slice()).is_err());
+
+        let mut file = Vec::new();
+        let err = Snapshot::write(
+            &SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 3),
+            [item(1)],
+            &mut file,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn snapshots_refuse_other_files_and_newer_formats() {
+        assert!(Snapshot::read(&b""[..]).is_err());
+        assert!(Snapshot::read(&b"{\"a\":1}\n"[..]).is_err());
+        let mut header =
+            serde_json::to_value(SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 0)).unwrap();
+        header["format_version"] = json!(2);
+        let file = format!("{header}\n");
+        assert!(Snapshot::read(file.as_bytes()).is_err());
+        header["format_version"] = json!(1);
+        header["format"] = json!("other");
+        let file = format!("{header}\n");
+        assert!(Snapshot::read(file.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn snapshot_lines_are_capped_while_reading() {
+        let mut file = snapshot(&[], 1);
+        file.extend(std::iter::repeat_n(b'x', MAX_ITEM_BYTES + 10));
+        file.push(b'\n');
+        let (_, mut read) = Snapshot::read(file.as_slice()).unwrap();
+        let err = read.next().unwrap().unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        assert!(read.next().is_none());
+    }
+
+    #[test]
+    fn an_item_at_the_limit_exports_and_imports_again() {
+        let mut item = item(1);
+        let overhead = item.serialized_len().unwrap() - "\"question 1\"".len();
+        item.input = json!("x".repeat(MAX_ITEM_BYTES - overhead - 2));
+        assert_eq!(item.serialized_len().unwrap(), MAX_ITEM_BYTES);
+        let mut file = Vec::new();
+        Snapshot::write(
+            &SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 1),
+            [item.clone()],
+            &mut file,
+        )
+        .unwrap();
+        let (_, read) = Snapshot::read(file.as_slice()).unwrap();
+        assert_eq!(read.collect::<Result<Vec<_>>>().unwrap(), vec![item]);
+    }
+
+    #[test]
+    fn crlf_and_trailing_blank_lines_are_accepted() {
+        let file = String::from_utf8(snapshot(&[item(1)], 1))
+            .unwrap()
+            .replace('\n', "\r\n")
+            + "\r\n";
+        let (_, read) = Snapshot::read(file.as_bytes()).unwrap();
+        assert_eq!(read.collect::<Result<Vec<_>>>().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_item_at_the_limit_is_refused_when_it_becomes_too_large() {
+        let mut new = NewItem::new(json!(""));
+        let overhead = serde_json::to_vec(&new).unwrap().len() - 2;
+        new.input = json!("x".repeat(MAX_ITEM_BYTES - overhead - 2));
+        new.validate().unwrap();
+        let err = DatasetItem::from_new(
+            new,
+            DatasetItemId::try_from("dsi_1").unwrap(),
+            DatasetId::try_from("ds_1").unwrap(),
+            DatasetVersion::FIRST,
+            Timestamp(7),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn a_new_dataset_at_the_limit_is_refused_when_it_becomes_too_large() {
+        let mut new = NewDataset::new(DatasetName::try_from("golden").unwrap());
+        let overhead = serde_json::to_vec(&new).unwrap().len();
+        let mut metadata = Map::new();
+        metadata.insert(
+            "a".into(),
+            json!("x".repeat(MAX_DATASET_BYTES - overhead - 20)),
+        );
+        new.metadata = metadata;
+        new.validate().unwrap();
+        let err = Dataset::create(
+            TenantId::local(),
+            DatasetId::try_from("ds_1").unwrap(),
+            new,
+            Timestamp(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn unknown_sources_have_no_kind_and_match_no_source_filter() {
+        assert_eq!(ItemSource::Unknown.kind(), None);
+        let mut unknown = item(1);
+        unknown.source = ItemSource::Unknown;
+        assert!(
+            !ItemFilter::default()
+                .with_source(ItemSourceKind::Manual)
+                .matches(&unknown)
+        );
+        assert!(ItemFilter::default().matches(&unknown));
+    }
+
+    #[test]
+    fn long_file_names_and_huge_expected_versions_are_refused() {
+        let import = NewItem::new(json!("x")).with_source(ItemSource::Import {
+            file_name: Some("f".repeat(MAX_NAME_CHARS + 1)),
+        });
+        assert!(import.validate().is_err());
+        let write = ItemWrite::default()
+            .with_upsert(vec![NewItem::new(json!(1))])
+            .expecting(MAX_VERSION + 1);
+        assert!(write.validate().is_err());
+    }
+
+    #[test]
+    fn snapshot_headers_are_checked_on_both_sides() {
+        let mut file = Vec::new();
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, MAX_ITEMS + 1);
+        assert!(Snapshot::write(&header, [], &mut file).is_err());
+        assert_eq!(file.len(), 0);
+
+        let mut header =
+            serde_json::to_value(SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 0)).unwrap();
+        header["format_version"] = json!(0);
+        assert!(Snapshot::read(format!("{header}\n").as_bytes()).is_err());
+        assert!(Snapshot::read(format!("\n{header}\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn blank_lines_between_items_are_refused_with_their_line_number() {
+        let mut file = snapshot(&[item(1)], 2);
+        file.push(b'\n');
+        file.extend(serde_json::to_vec(&item(2)).unwrap());
+        file.push(b'\n');
+        let (_, read) = Snapshot::read(file.as_slice()).unwrap();
+        let err = read.collect::<Result<Vec<_>>>().unwrap_err();
+        assert!(
+            err.message().contains("line 3 is blank"),
+            "{}",
+            err.message()
+        );
+
+        let mut bad = snapshot(&[], 1);
+        bad.extend(b"\n\nnot json\n");
+        let (_, read) = Snapshot::read(bad.as_slice()).unwrap();
+        let err = read.collect::<Result<Vec<_>>>().unwrap_err();
+        assert!(
+            err.message().contains("line 2 is blank"),
+            "{}",
+            err.message()
+        );
+
+        let mut wrong = snapshot(&[], 1);
+        wrong.extend(b"not json\n");
+        let (_, read) = Snapshot::read(wrong.as_slice()).unwrap();
+        let err = read.collect::<Result<Vec<_>>>().unwrap_err();
+        assert!(err.message().contains("line 2 is not"), "{}", err.message());
+    }
+
+    #[test]
+    fn item_search_is_the_reference_for_every_backend() {
+        let mut item = item(1);
+        item.ground_truth = Some(json!({"answer": "Thirty days"}));
+        item.metadata
+            .insert("tags".into(), json!([{"name": "Billing"}]));
+        item.metadata.insert("n".into(), json!(7));
+        assert!(ItemFilter::text("thirty").matches(&item));
+        assert!(ItemFilter::text("BILLING").matches(&item));
+        assert!(!ItemFilter::text("7").matches(&item));
+        assert!(!ItemFilter::text("tags").matches(&item));
+        assert!(
+            ItemFilter::text("question")
+                .with_source(ItemSourceKind::Manual)
+                .matches(&item)
+        );
+        assert!(
+            !ItemFilter::text("question")
+                .with_source(ItemSourceKind::Trace)
+                .matches(&item)
+        );
+        assert!(
+            !ItemFilter::text("missing")
+                .with_source(ItemSourceKind::Manual)
+                .matches(&item)
+        );
+    }
+
+    #[test]
+    fn mock_messages_and_file_names_follow_the_text_caps() {
+        let long = ToolMock::new(
+            ToolName::from_static("t"),
+            MockMatcher::Any,
+            MockResult::Error {
+                message: "m".repeat(MAX_DESCRIPTION_CHARS + 1),
+            },
+        );
+        assert!(
+            NewItem::new(json!("x"))
+                .with_tool_mocks(vec![long])
+                .validate()
+                .is_err()
+        );
+        let empty = NewItem::new(json!("x")).with_source(ItemSource::Import {
+            file_name: Some(String::new()),
+        });
+        assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn writers_refuse_headers_and_counts_a_reader_would_refuse() {
+        let mut header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 1);
+        header.format_version = 2;
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(1)], &mut file).is_err());
+        assert_eq!(file.len(), 0);
+
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 1);
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(1), item(2), item(3)], &mut file).is_err());
+        assert_eq!(file.split(|b| *b == b'\n').count(), 3);
+    }
+
+    #[test]
+    fn writers_refuse_items_out_of_order_or_twice() {
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 2);
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(2), item(1)], &mut file).is_err());
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(1), item(1)], &mut file).is_err());
+        let mut file = Vec::new();
+        Snapshot::write(&header, [item(1), item(2)], &mut file).unwrap();
+    }
+
+    #[test]
+    fn writers_order_ids_byte_by_byte() {
+        let with_id = |id: &str| {
+            let mut item = item(1);
+            item.id = DatasetItemId::try_from(id).unwrap();
+            item
+        };
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 2);
+        let mut file = Vec::new();
+        Snapshot::write(&header, [with_id("dsi_B"), with_id("dsi_a")], &mut file).unwrap();
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [with_id("dsi_a"), with_id("dsi_B")], &mut file).is_err());
+    }
+}

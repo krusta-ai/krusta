@@ -1,0 +1,50 @@
+{
+  "$defs": {
+    "DatasetName": {
+      "description": "Name of a dataset, unique in its tenant.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/DatasetPatch.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Fields of a dataset to change. `None` leaves a field as it is; for an optional field,\n`Some(None)` clears it. On the wire an absent field is `None` and `null` is\n`Some(None)`.\n\n```\nuse krusta_core::dataset::DatasetPatch;\n\nlet clear: DatasetPatch = serde_json::from_str(r#\"{\"description\": null}\"#)?;\nassert_eq!(clear.description, Some(None));\nlet keep: DatasetPatch = serde_json::from_str(\"{}\")?;\nassert_eq!(keep.description, None);\n# Ok::<(), serde_json::Error>(())\n```",
+  "properties": {
+    "description": {
+      "description": "New description; `null` clears it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ground_truth_schema": {
+      "description": "New ground truth schema; `null` clears it."
+    },
+    "input_schema": {
+      "description": "New input schema; `null` clears it."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "New metadata, replacing the old; `{}` clears it, and `null` is the same as absent.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "name": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DatasetName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "New name. A name cannot be cleared: `null` is the same as absent."
+    }
+  },
+  "title": "DatasetPatch",
+  "type": "object"
+}

@@ -1,0 +1,153 @@
+{
+  "$defs": {
+    "Dataset": {
+      "description": "A named, versioned list of items in one tenant.",
+      "properties": {
+        "created_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the dataset was created."
+        },
+        "description": {
+          "description": "What the dataset is for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ground_truth_schema": {
+          "description": "JSON Schema that every item's `ground_truth` must match when it has one."
+        },
+        "id": {
+          "$ref": "#/$defs/DatasetId",
+          "description": "The dataset's id."
+        },
+        "input_schema": {
+          "description": "JSON Schema that every item's `input` must match, checked on every write."
+        },
+        "item_count": {
+          "description": "Items at `latest_version`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latest_version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DatasetVersion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Version after the latest write; absent before the first write."
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "description": "Free-form data of the application.",
+          "type": "object"
+        },
+        "name": {
+          "$ref": "#/$defs/DatasetName",
+          "description": "Name, unique in the tenant."
+        },
+        "tenant_id": {
+          "$ref": "#/$defs/TenantId",
+          "description": "Tenant the dataset belongs to (RFC 0011)."
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the dataset or its items last changed."
+        }
+      },
+      "required": [
+        "tenant_id",
+        "id",
+        "name",
+        "item_count",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "DatasetId": {
+      "description": "Identifier of a dataset.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "DatasetName": {
+      "description": "Name of a dataset, unique in its tenant.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "DatasetVersion": {
+      "description": "Version of a dataset, from 1.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "SnapshotFormat": {
+      "description": "The only snapshot format, serialized as `krusta.dataset`.",
+      "oneOf": [
+        {
+          "const": "krusta.dataset",
+          "description": "`krusta.dataset`.",
+          "type": "string"
+        }
+      ]
+    },
+    "TenantId": {
+      "description": "Identifier of a tenant.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/SnapshotHeader.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "First line of a snapshot.",
+  "properties": {
+    "dataset": {
+      "$ref": "#/$defs/Dataset",
+      "description": "The dataset as it was exported."
+    },
+    "format": {
+      "$ref": "#/$defs/SnapshotFormat",
+      "description": "Lets a reader reject other files early."
+    },
+    "format_version": {
+      "description": "[`SNAPSHOT_FORMAT_VERSION`]; a reader rejects higher versions.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "item_count": {
+      "description": "Items that follow the header.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "version": {
+      "$ref": "#/$defs/DatasetVersion",
+      "description": "The version the items are from."
+    }
+  },
+  "required": [
+    "format",
+    "format_version",
+    "dataset",
+    "version",
+    "item_count"
+  ],
+  "title": "SnapshotHeader",
+  "type": "object"
+}

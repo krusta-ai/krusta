@@ -1,0 +1,49 @@
+{
+  "$defs": {
+    "ItemSourceKind": {
+      "description": "[`ItemSource`] without its fields, for filters. Request-only: no fallback variant, so\nan unknown kind is refused when the filter is read.",
+      "oneOf": [
+        {
+          "const": "manual",
+          "description": "[`ItemSource::Manual`].",
+          "type": "string"
+        },
+        {
+          "const": "trace",
+          "description": "[`ItemSource::Trace`].",
+          "type": "string"
+        },
+        {
+          "const": "import",
+          "description": "[`ItemSource::Import`].",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ItemFilter.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Item search.",
+  "properties": {
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ItemSourceKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Only items whose source has this type."
+    },
+    "text": {
+      "description": "1 to 200 characters matched, with ASCII case folding and literally (no\nwildcards), against any string value inside `input`, `ground_truth` or\n`metadata`; keys and other values are not searched.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "ItemFilter",
+  "type": "object"
+}

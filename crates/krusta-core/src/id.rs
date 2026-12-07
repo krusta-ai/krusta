@@ -240,6 +240,18 @@ define_id!(
     "service account",
     "svc"
 );
+define_id!(
+    /// Identifies a dataset in a tenant: a named, versioned list of items (RFC 0017).
+    DatasetId,
+    "dataset",
+    "ds"
+);
+define_id!(
+    /// Identifies an item of a dataset (RFC 0017). Unique within its dataset.
+    DatasetItemId,
+    "dataset item",
+    "dsi"
+);
 
 /// The tenant of local use and single-tenant servers.
 const LOCAL_TENANT: &str = "default";
@@ -754,6 +766,22 @@ define_name!(
     LeaseName,
     "lease name",
     "Name of a lease held by one worker at a time."
+);
+define_name!(
+    /// Name of a dataset, unique in its tenant (RFC 0017). Same rules as [`ToolName`]: 1 to
+    /// 64 characters among `A-Z a-z 0-9 _ -`. Other records reference the dataset by its
+    /// [`DatasetId`], so a rename breaks nothing.
+    ///
+    /// ```
+    /// use krusta_core::id::DatasetName;
+    ///
+    /// assert_eq!(DatasetName::try_from("support-golden")?.as_str(), "support-golden");
+    /// assert!(DatasetName::try_from("support golden").is_err());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    DatasetName,
+    "dataset name",
+    "Name of a dataset, unique in its tenant."
 );
 define_name!(
     /// Name of an external event a run can wait for (a durable wait, RFC 0012), such as
