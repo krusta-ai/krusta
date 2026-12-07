@@ -654,10 +654,10 @@ search; any other filter goes to `POST /v1/traces/query`. Input schemas are the 
 Schemas of the wire types, with the Rust examples and paths dropped from their
 descriptions (rule 19) and every object closed to unknown keys, which is what the tools
 accept (the wire types refuse them too; see "Trace and span filters"), and each tool
-is annotated read-only, non-destructive, idempotent and closed-world. An answer is the route's JSON, as `structuredContent` and
-as compact text, which costs a model fewer tokens than an indented copy; a page holds
-20 items unless the call sets `limit`. Arguments the
-tools cannot read are a JSON-RPC `invalid params` error, while anything the server
+is annotated read-only, non-destructive, idempotent and closed-world. An answer is the
+route's JSON, as `structuredContent` and as compact text, which costs a model fewer
+tokens than an indented copy; a page holds 20 items unless the call sets `limit`.
+Arguments the tools cannot read are a JSON-RPC `invalid params` error, while anything the server
 answered (403, 404, timeout) is a tool error carrying its `ErrorCode`, so the model can
 read it and act. Mounting the same tools on the server (`/v1/mcp`) waits for a request.
 
