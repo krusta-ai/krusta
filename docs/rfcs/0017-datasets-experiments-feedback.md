@@ -247,18 +247,20 @@ Delete and purge differ on purpose:
      started, call again when experiments end"); the item is hidden and nothing is lost.
   4. Delete the item's scores (`ScoreStore::delete_item_scores`) for the dataset's
      experiments, listed with `list_experiments`, in chunks of 1000.
-  5. Delete its results (`ExperimentStore::purge_item_results`), which returns the trace
-     ids of their runs.
+  5. `ExperimentStore::purge_item_results` deletes the results' content and keeps only
+     a tombstone with their run trace ids, which it returns on this and every later
+     call.
   6. `DatasetStore::purge_item` removes the revisions and returns the source trace ids
      (`ItemSource::Trace`) they held, deduplicated.
+  7. `ExperimentStore::drop_purge_tombstones` removes the tombstones.
 
   The response lists both sets of trace ids (each capped at 10 000, with `truncated`),
   so an operator can delete those traces too; they otherwise follow trace retention
-  (RFC 0013). Until step 6 succeeds, a call again re-runs every step and still finds
-  the revisions and their source trace ids. The run trace ids come only from the call
-  whose step 5 deleted the results: if a later step of that call fails, its error
-  message lists them, and the route test makes step 6 fail after step 5 to check it.
-  A call after a finished purge finds nothing and returns empty lists. Traces whose
+  (RFC 0013). Until step 7 succeeds, a call again re-runs every step and still finds
+  the revisions (until step 6) and the tombstones (until step 7), so a purge that stopped
+  half-way loses no trace id; a route test makes step 6 fail after step 5 and checks the
+  HTTP body of the retry. A call after a finished purge finds nothing and returns empty
+  lists. Traces whose
   `TraceSummary.run_ids` is incomplete (RFC 0013 keeps at most 64) are not involved:
   purge reads results, not traces.
 
@@ -1239,16 +1241,18 @@ Rules:
    names and descriptions: `GET /v1/scorers` lists them, and a stored score whose scorer
    is not registered is still shown, by name.
 6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a trace filter
-   of RFC 0013 and a required `limit`, 1 to 10 000) enqueues the same jobs for the
-   matching traces, newest first, and returns the count enqueued. A scorer attached as an
+   of RFC 0013, a required `limit` of jobs, 1 to 10 000, and an optional `cursor`)
+   enqueues the same jobs for the matching traces' runs, newest trace first, stops at
+   `limit` jobs or after 10 seconds, and returns the count enqueued, the skip counts and
+   a `next_cursor` to continue. A scorer attached as an
    `OnlineScorer` to no agent is `invalid_input`. Each job is built from a run of the
    trace (`TraceSummary.run_ids` of RFC 0013) whose agent has this scorer as an
    `OnlineScorer`, with that agent's filter; runs with `Run.experiment` set are skipped
    and counted (rule 8). Each job carries `trace_id` and `root_span_id` read from that stored
    `Run`, never from the trace's own root span; runs without `root_span_id` are skipped
    and counted. So the score ids match the online path, and scores already present for
-   the same scorer and run are replaced. Traces without stored
-   content are skipped and counted. It needs a configured `Queue`; without one,
+   the same scorer and run are replaced. Whether a run's content is stored is
+   checked by the worker (rule 9), not by the route. It needs a configured `Queue`; without one,
    `unsupported`.
 7. Scorers on workflow steps come with workflows (Phase 4), on the same worker.
 8. Runs of an experiment (`Run.experiment` set) are never scored online: they have
@@ -1443,11 +1447,15 @@ pub trait ExperimentStore: Send + Sync {
     /// 1000). What the SSE polling path reads.
     async fn item_results_since(&self, tenant: &TenantId, experiment: &ExperimentId,
         after_seq: u64, limit: u32) -> Result<Vec<ItemResult>>;
-    /// Deletes the results of `item` in every experiment of `dataset` and returns the
-    /// trace ids they referenced (at most 10 000; the rest are deleted all the same and
-    /// `truncated` is set). Idempotent. Used by purge, after the scores.
+    /// Deletes the content of `item`'s results in every experiment of `dataset`,
+    /// keeping a tombstone of their run trace ids, and returns those ids, from the
+    /// tombstone too on a repeated call (at most 10 000; `truncated` beyond).
+    /// Idempotent. Used by purge, after the scores.
     async fn purge_item_results(&self, tenant: &TenantId, dataset: &DatasetId,
         item: &DatasetItemId) -> Result<PurgedResults>;
+    /// Removes the tombstones `purge_item_results` left for `item`. Idempotent.
+    async fn drop_purge_tombstones(&self, tenant: &TenantId, dataset: &DatasetId,
+        item: &DatasetItemId) -> Result<()>;
     /// The comparison of `baseline` and `others` (1 to 9, distinct, same dataset), with
     /// one page of items by item id over the union of their results (cursor: the last
     /// item id), at most 100 per page, outputs left out. Aggregates and counters are
@@ -1527,7 +1535,7 @@ SQL backends keep item revisions in one table keyed by `(tenant_id, dataset_id,
 item_id, version)`; reading version *N* selects, per item, the highest version at most
 *N*, and drops deletions. Scores are keyed by `(tenant_id, id)` with indexes on
 `(tenant_id, trace_id)`, `(tenant_id, experiment_id)` and `(tenant_id, scorer,
-created_at)`. Every table starts its keys with `tenant_id` (RFC 0011). The tables live in
+created_at)`, plus `(created_at)` alone for `prune_scores`, which spans tenants. Every table starts its keys with `tenant_id` (RFC 0011). The tables live in
 the same database as the trace store of RFC 0013, so a trace and its scores are one
 connection away; the traits stay separate so that a ClickHouse trace store (#60) can sit
 next to a Postgres score store.
@@ -1659,7 +1667,7 @@ for traces and RFC 0013 for anything that looks across traces:
   authentication on, they need `ProjectRole::Owner` at the tenant level, the same rule
   under which RFC 0013 lets a caller query spans of any trace of the tenant; they read
   trace content through RFC 0013's span queries, so RFC 0006's per-trace rule is not
-  widened. Other callers get `policy_denied` (HTTP 403; RFC 0013 answers the same way).
+  widened. Other callers get `policy_denied` (HTTP 403), as RFC 0013 now says too (this PR names the code there).
   Reviewers are people with that role until Phase 6 adds a reviewer role.
 - **Scores of one trace or run** (`GET /traces/{id}/scores`, `GET /runs/{id}/scores`):
   a tenant Owner sees every record. Any other caller who may read the trace or run sees
@@ -1683,6 +1691,7 @@ for traces and RFC 0013 for anything that looks across traces:
 |---|---|---|
 | 0016 | None: this RFC uses `Score`, `ScoreResult`, `ScoreInput`, `ScorerName`, `Scorer` as defined there | — |
 | 0013 | The score, dataset and experiment tables sit in the trace store's database; score analytics reuse `NumericAgg` and `AggregateResult`; optional score counters in `TraceSummary` later | When both land |
+| 0013 (Proposed) | Its tenant-wide routes name their error code: `policy_denied` (HTTP 403) instead of `403 forbidden` | This PR |
 | 0006 (Accepted) | None: trace and run reads keep its ownership rules; the new tenant-wide routes follow RFC 0013's `ProjectRole::Owner` rule | — |
 | 0015 | `ObserveEvent::Score(ScoreRecord)` | With the scores PR |
 | 0014 | Input and output attributes on agent and tool spans, needed by "add to dataset" and mocks from a trace | Before those two PRs |
