@@ -395,6 +395,7 @@ async fn corrupt_stored_steps_are_backend_errors() {
     drop(client);
     let mut finished = record;
     finished.state = StepState::Cancelled;
+    finished.finished_at = Some(Timestamp::now());
     let retried = store.retry_step(&local, &run.id, 0, 1, &fence).await;
     let finished = store.finish_step(&local, &finished, &run, &fence).await;
     for result in [retried, finished] {

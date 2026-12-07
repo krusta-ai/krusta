@@ -490,14 +490,15 @@ pub trait ThreadStore: Send + Sync {
 ///   - Errors come in this order, and each writes nothing: first the checks of the
 ///     arguments alone (`invalid_input` for a run mismatch of `finish_step`, checked
 ///     first like `to.id` of `transition_fenced_run`, then `internal` for a tenant or fence
-///     mismatch, then `invalid_input` for a record's state or attempt), then `unsupported` for a tenant
-///     the backend cannot keep ([`ensure_local_tenant`]), then the checks against storage
+///     mismatch, then `invalid_input` for a record's content), then `unsupported` for a
+///     tenant the backend cannot keep ([`ensure_local_tenant`]), then the checks against storage
 ///     (`conflict` for a stale fence, then `not_found`, then the state, `seq` or attempt
 ///     `conflict`).
 ///   - `begin_step` writes a `started` record. It fails with `conflict` when its `seq` is
 ///     not the run's next number (0 for the first, then the highest `seq + 1`, without
-///     gaps), and with `invalid_input` when the record is not `started` or its `attempt`
-///     is not 1.
+///     gaps), and with `invalid_input` when the record is not `started`, its `attempt` is
+///     not 1, it carries a `finished_at` or a `usage` (an outcome's fields), or its `kind`
+///     is one this version does not know (`unknown`, here or in its arguments).
 ///   - `retry_step` takes over the `started` record `seq` for another attempt: its
 ///     `attempt` becomes `expected_attempt + 1` and its `started_at` the store's clock (the
 ///     database's where it has one); nothing else changes. `not_found` for a missing record;
@@ -509,7 +510,9 @@ pub trait ThreadStore: Send + Sync {
 ///     `usage_through_seq`, status, `updated_at`) in the same transaction where the
 ///     backend has one. A backend without transactions writes the step first. `not_found`
 ///     for a missing record; `conflict` when the stored record is not `started` or has
-///     another `attempt`; `invalid_input` when `record` is still `started`.
+///     another `attempt`; `invalid_input` when `record` is still `started`, has no
+///     `finished_at`, or its `state` is one this version does not know (`unknown`, here
+///     or in its output).
 ///   - `get_step` returns `Ok(None)` for a missing record. `list_steps` returns the records
 ///     with `seq` above `after` (all when `None`), in `seq` order.
 ///   - Retention (#387) deletes a run's journal with the run.
