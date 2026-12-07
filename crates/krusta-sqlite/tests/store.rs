@@ -577,3 +577,17 @@ async fn queued_runs_survive_reopening_the_file() {
         Some(queued)
     );
 }
+
+#[tokio::test]
+async fn trace_store_conforms() {
+    krusta_testkit::trace_store::run_all(|| SqliteStore::in_memory().unwrap()).await;
+    let shared = SqliteStore::in_memory().unwrap();
+    krusta_testkit::trace_store::run_all(|| shared.clone()).await;
+}
+
+#[tokio::test]
+async fn file_trace_store_conforms() {
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.path).await.unwrap();
+    krusta_testkit::trace_store::run_all(|| store.clone()).await;
+}

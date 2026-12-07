@@ -1,9 +1,10 @@
 //! `SQLite` backend for [Krusta](https://krusta.ai).
 //!
 //! [`SqliteStore`] keeps threads, messages, runs, checkpoints and queued-run records
-//! ([`Store`](krusta_core::connector::Store)) in a single `SQLite` file, or in memory. It
-//! suits local apps, CLIs, tests and single-node servers that want durable state without
-//! running a database server.
+//! ([`Store`](krusta_core::connector::Store)), and traces
+//! ([`TraceStore`](krusta_core::connector::TraceStore)), in a single `SQLite` file, or in
+//! memory. It suits local apps, CLIs, tests and single-node servers that want durable
+//! state without running a database server.
 //!
 //! # Opening and migrations
 //!
@@ -26,7 +27,8 @@
 //! Stop processes running an earlier release before opening the file with this one: their
 //! reads are not bound to a tenant.
 //! Schema version 5 adds `krusta_run_claims` and `krusta_leases`, the run claims and
-//! named leases of RFC 0012.
+//! named leases of RFC 0012. Schema version 6 adds `krusta_spans` and `krusta_traces`,
+//! the trace store of RFC 0013 ([`TraceStore`](krusta_core::connector::TraceStore)).
 //! Tables are prefixed with `krusta_`, so the file can be shared with application tables.
 //! They are `STRICT` tables, which need `SQLite` 3.37 or newer; the bundled `SQLite` that
 //! this crate builds satisfies it. Opening an up-to-date database only reads
@@ -87,5 +89,6 @@
 //! ```
 
 mod store;
+mod trace;
 
 pub use store::SqliteStore;
