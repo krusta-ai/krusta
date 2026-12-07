@@ -1618,3 +1618,272 @@ async fn a_server_that_loses_the_claim_stops_and_writes_nothing() {
     );
     drop(events);
 }
+
+/// How [`FaultyClaims`] answers `renew_claim`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Renewals {
+    /// Like the memory store.
+    Work,
+    /// Never answer.
+    Stall,
+    /// Answer `not_found`.
+    NotFound,
+}
+
+/// A memory store whose renewals and fenced run writes can be made to fail.
+struct FaultyClaims {
+    inner: MemoryStore,
+    renewals: Mutex<Renewals>,
+    /// When set, `transition_fenced_run` fails with `backend`.
+    fenced_writes_fail: std::sync::atomic::AtomicBool,
+}
+
+impl FaultyClaims {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryStore::new(),
+            renewals: Mutex::new(Renewals::Work),
+            fenced_writes_fail: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn renewals(&self, renewals: Renewals) {
+        *self.renewals.lock().unwrap() = renewals;
+    }
+}
+
+#[async_trait::async_trait]
+impl ThreadStore for FaultyClaims {
+    async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        self.inner.create_thread(thread).await
+    }
+    async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
+        self.inner.get_thread(tenant, id).await
+    }
+    async fn list_threads(
+        &self,
+        tenant: &TenantId,
+        resource: &ResourceId,
+        page: &PageRequest,
+    ) -> Result<Page<Thread>> {
+        self.inner.list_threads(tenant, resource, page).await
+    }
+    async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
+        self.inner.delete_thread(tenant, id).await
+    }
+    async fn append_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        messages: &[Message],
+    ) -> Result<()> {
+        self.inner.append_messages(tenant, thread, messages).await
+    }
+    async fn list_messages(
+        &self,
+        tenant: &TenantId,
+        thread: &ThreadId,
+        page: &PageRequest,
+    ) -> Result<Page<Message>> {
+        self.inner.list_messages(tenant, thread, page).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RunStore for FaultyClaims {
+    async fn put_run(&self, run: &Run) -> Result<()> {
+        self.inner.put_run(run).await
+    }
+    async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
+        self.inner.get_run(tenant, id).await
+    }
+    async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
+        self.inner.put_checkpoint(tenant, checkpoint).await
+    }
+    async fn latest_checkpoint(
+        &self,
+        tenant: &TenantId,
+        run: &RunId,
+    ) -> Result<Option<Checkpoint>> {
+        self.inner.latest_checkpoint(tenant, run).await
+    }
+    async fn transition_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+    ) -> Result<bool> {
+        self.inner.transition_run(tenant, id, from, to).await
+    }
+    async fn put_queued_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        queued: &QueuedRun,
+    ) -> Result<()> {
+        self.inner.put_queued_run(tenant, id, queued).await
+    }
+    async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
+        self.inner.get_queued_run(tenant, id).await
+    }
+    async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
+        self.inner.delete_queued_run(tenant, id).await
+    }
+    async fn claim_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        owner: &krusta_core::id::WorkerId,
+        ttl: krusta_core::claim::ClaimTtl,
+    ) -> Result<krusta_core::claim::ClaimOutcome> {
+        self.inner.claim_run(tenant, id, owner, ttl).await
+    }
+    async fn renew_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &krusta_core::claim::Fence,
+        ttl: krusta_core::claim::ClaimTtl,
+    ) -> Result<krusta_core::claim::RunClaim> {
+        let renewals = *self.renewals.lock().unwrap();
+        match renewals {
+            Renewals::Work => self.inner.renew_claim(tenant, fence, ttl).await,
+            Renewals::Stall => std::future::pending().await,
+            Renewals::NotFound => Err(Error::not_found("run", fence.run_id())),
+        }
+    }
+    async fn release_claim(
+        &self,
+        tenant: &TenantId,
+        fence: &krusta_core::claim::Fence,
+    ) -> Result<()> {
+        self.inner.release_claim(tenant, fence).await
+    }
+    async fn put_fenced_checkpoint(
+        &self,
+        tenant: &TenantId,
+        checkpoint: &Checkpoint,
+        fence: &krusta_core::claim::Fence,
+    ) -> Result<()> {
+        self.inner
+            .put_fenced_checkpoint(tenant, checkpoint, fence)
+            .await
+    }
+    async fn transition_fenced_run(
+        &self,
+        tenant: &TenantId,
+        id: &RunId,
+        from: RunStatus,
+        to: &Run,
+        fence: &krusta_core::claim::Fence,
+    ) -> Result<bool> {
+        if self
+            .fenced_writes_fail
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::backend(std::io::Error::other("the store is down")));
+        }
+        self.inner
+            .transition_fenced_run(tenant, id, from, to, fence)
+            .await
+    }
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        limit: u32,
+    ) -> Result<Vec<krusta_core::claim::RunClaim>> {
+        self.inner.list_lapsed_claims(grace, limit).await
+    }
+}
+
+/// A started run on `store` with a 300 ms claim, its id, and the sender of its events.
+async fn claimed_run_on(
+    store: &Arc<FaultyClaims>,
+) -> (
+    Server,
+    krusta_server::StoredRunGuard,
+    RunId,
+    mpsc::UnboundedSender<RunEvent>,
+) {
+    let (server, runs) = manager_with_claims(
+        Arc::clone(store) as Arc<dyn krusta_core::connector::Store>,
+        Duration::from_millis(300),
+    );
+    let (agent, events) = FakeAgent::channel();
+    let id = runs
+        .store_pending(&as_runner(&agent), request(), caller())
+        .await
+        .unwrap();
+    let guard = runs
+        .start_stored(as_runner(&agent), &TenantId::local(), &id)
+        .await
+        .unwrap()
+        .expect("the run starts");
+    (server, guard, id, events)
+}
+
+/// A run whose renewals never answer stops by this process's own clock, before the store
+/// would let another worker in, and writes nothing more.
+#[tokio::test]
+async fn a_run_whose_renewals_stall_stops_by_its_own_clock() {
+    let store = FaultyClaims::new();
+    let (_server, guard, id, events) = claimed_run_on(&store).await;
+    store.renewals(Renewals::Stall);
+
+    let err = tokio::time::timeout(Duration::from_secs(5), guard.wait())
+        .await
+        .expect("the run stops when it cannot renew its claim")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    let stored = store
+        .get_run(&TenantId::local(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status(), RunStatus::Running);
+    drop(events);
+}
+
+/// A renewal answered `not_found` means the claim is gone: the run stops at once.
+#[tokio::test]
+async fn a_renewal_answered_not_found_stops_the_run() {
+    let store = FaultyClaims::new();
+    let (_server, guard, _id, events) = claimed_run_on(&store).await;
+    store.renewals(Renewals::NotFound);
+
+    let err = tokio::time::timeout(Duration::from_secs(5), guard.wait())
+        .await
+        .expect("the run stops when its claim is gone")
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Conflict, "{err}");
+    drop(events);
+}
+
+/// A run whose final state cannot be stored stays active in the store: its claim is left
+/// to lapse, not released, so recovery finds it.
+#[tokio::test]
+async fn a_run_whose_final_write_fails_keeps_its_claim_for_recovery() {
+    let store = FaultyClaims::new();
+    let (_server, guard, id, events) = claimed_run_on(&store).await;
+    store
+        .fenced_writes_fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    events.send(finished()).unwrap();
+    drop(guard.wait().await);
+    assert_eq!(
+        store
+            .get_run(&TenantId::local(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        RunStatus::Running
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lapsed = store.list_lapsed_claims(Duration::ZERO, 100).await.unwrap();
+    assert!(
+        lapsed.iter().any(|claim| claim.run_id == id),
+        "the claim of a run left running was released: {lapsed:?}"
+    );
+}

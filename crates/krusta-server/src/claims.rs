@@ -7,7 +7,7 @@
 //! and the store refuses every later write under the old fence.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use krusta_core::claim::{ClaimTtl, Fence, RunClaim};
 use krusta_core::connector::Store;
@@ -15,6 +15,7 @@ use krusta_core::id::TenantId;
 use krusta_core::{ErrorCode, Result};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// The claim a live run holds, and the task that renews it.
 pub(crate) struct HeldClaim {
@@ -89,6 +90,26 @@ impl HeldClaim {
         }
         if let Err(err) = store.release_claim(&self.tenant_id, &self.fence).await {
             tracing::warn!(fence = %self.fence, error = %err, "could not release the run's claim");
+        }
+    }
+}
+
+impl HeldClaim {
+    /// Stops renewing without giving the claim up, for a run whose latest state could not
+    /// be stored: the claim lapses after its TTL, and recovery (RFC 0012) restarts the run
+    /// instead of leaving it active with no claim.
+    pub(crate) fn abandon(&self) {
+        self.keeper.abort();
+        tracing::warn!(fence = %self.fence, "left the run's claim to lapse, for recovery");
+    }
+
+    /// Releases the claim when `stored` (the run's latest state is stored), and abandons it
+    /// otherwise ([`HeldClaim::abandon`]).
+    pub(crate) async fn finish(&self, store: &dyn Store, stored: bool) {
+        if stored {
+            self.release(store).await;
+        } else {
+            self.abandon();
         }
     }
 }

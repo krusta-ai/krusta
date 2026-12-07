@@ -683,7 +683,12 @@ impl RunManager {
         };
 
         let mut running = run;
-        running.transition(RunStatus::Running)?;
+        if let Err(err) = running.transition(RunStatus::Running) {
+            if let Some(held) = &claim {
+                held.release(self.store.as_ref()).await;
+            }
+            return Err(err);
+        }
         let moved = self
             .transition_stored(&tenant, &running, RunStatus::Pending, claim.as_ref())
             .await;
@@ -701,24 +706,7 @@ impl RunManager {
         let stream = match start_agent(agent.as_ref(), input).await {
             Ok(stream) => stream,
             Err(err) => {
-                let mut failed = running;
-                failed.fail(&Error::from(crate::error::public_body(&err)))?;
-                // Conditional: a run cancelled meanwhile stays cancelled. A cleanup error is
-                // logged and never hides the agent's error.
-                match self
-                    .transition_stored(&tenant, &failed, RunStatus::Running, claim.as_ref())
-                    .await
-                {
-                    Ok(_) => self.delete_queued_run(&tenant, &run_id).await,
-                    // The run stays `running`: keep its record, like any unfinished run.
-                    Err(store_err) => {
-                        log_store_error(&run_id, &store_err, "could not store the failed run");
-                    }
-                }
-                if let Some(held) = &claim {
-                    held.release(self.store.as_ref()).await;
-                }
-                return Err(err);
+                return Err(self.fail_start(&tenant, running, err, claim.as_ref()).await);
             }
         };
         // The run is already stored as `running`: nothing to persist yet.
@@ -732,6 +720,45 @@ impl RunManager {
         }))
     }
 
+    /// Stores `running` as failed with the agent's start error `err`, deletes its queued-run
+    /// record, gives up its claim, and returns `err`. Conditional: a run cancelled meanwhile
+    /// stays cancelled. A cleanup error is logged and never hides the agent's error. When
+    /// the failed run cannot be stored, the run stays `running` with its record, like any
+    /// unfinished run, and its claim is left to lapse so recovery restarts it.
+    async fn fail_start(
+        &self,
+        tenant: &TenantId,
+        running: Run,
+        err: Error,
+        claim: Option<&HeldClaim>,
+    ) -> Error {
+        let run_id = running.id.clone();
+        let mut failed = running;
+        if let Err(fail_err) = failed.fail(&Error::from(crate::error::public_body(&err))) {
+            if let Some(held) = claim {
+                held.abandon();
+            }
+            return fail_err;
+        }
+        let stored = match self
+            .transition_stored(tenant, &failed, RunStatus::Running, claim)
+            .await
+        {
+            Ok(_) => {
+                self.delete_queued_run(tenant, &run_id).await;
+                true
+            }
+            Err(store_err) => {
+                log_store_error(&run_id, &store_err, "could not store the failed run");
+                false
+            }
+        };
+        if let Some(held) = claim {
+            held.finish(self.store.as_ref(), stored).await;
+        }
+        err
+    }
+
     /// Claims a stored run before it starts, so of two workers given the same job only one
     /// runs it, and a worker that loses the run later cannot overwrite it (RFC 0012).
     /// `Ok(None)` when another worker holds the run or it finished; `Ok(Some(None))` when
@@ -742,7 +769,7 @@ impl RunManager {
         run_id: &RunId,
     ) -> Result<Option<Option<HeldClaim>>> {
         let ttl = self.config.claim_ttl;
-        let taken_at = Instant::now();
+        let taken_at = tokio::time::Instant::now();
         match claims::claim(self.store.as_ref(), tenant, run_id, &self.worker, ttl).await? {
             None => Ok(Some(None)),
             Some(ClaimOutcome::Claimed(claim)) => Ok(Some(Some(HeldClaim::keep(
@@ -1310,8 +1337,11 @@ impl RunManager {
             return;
         }
         let write_error = self.write(entry).await.err();
+        // A run whose final state could not be stored stays active in the store: its claim
+        // is left to lapse, so recovery restarts it, instead of released.
         if let Some(held) = &entry.claim {
-            held.release(self.store.as_ref()).await;
+            held.finish(self.store.as_ref(), write_error.is_none())
+                .await;
         }
         let key = {
             let mut state = entry.lock();
@@ -1608,7 +1638,6 @@ enum Outcome {
     Suspended { reason: String, payload: Value },
 }
 
-/// Completes once the cancel flag is set.
 /// Completes when the run's claim is lost; never for a run without a claim.
 async fn claim_lost(claim: Option<&HeldClaim>) {
     match claim {
@@ -1617,6 +1646,7 @@ async fn claim_lost(claim: Option<&HeldClaim>) {
     }
 }
 
+/// Completes once the cancel flag is set.
 async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     if cancel.wait_for(|c| *c).await.is_err() {
         std::future::pending::<()>().await;
