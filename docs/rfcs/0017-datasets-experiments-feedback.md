@@ -1727,7 +1727,12 @@ generation or fence (see the trait):
 `claim_experiment`, `renew_experiment_claim` and `list_lapsed_experiments`. The server
 that starts an experiment claims it and renews the claim while it runs. The recovery
 worker lists lapsed experiments of every tenant and marks each `Failed` with the
-reason "server stopped" (its runs are failed too, never restarted, see the tool mocks).
+reason "server stopped" (code `timeout`; its runs are failed too, never restarted, see
+the tool mocks), or `Cancelled` when its cancel was requested. It claims each one first,
+so an experiment a live server took meanwhile is left alone; every server runs it, since
+the claim and the conditional status change keep two servers from both ending one. A runner
+whose renewals fail past its lease and the grace is ended the same way, although its
+server still runs: it then sees the lost lease and stops, and writes nothing more.
 
 Status changes are conditional, so three writers (the runner, cancel, recovery) never
 overwrite each other: `transition_experiment(tenant, id, from, to)` changes the record

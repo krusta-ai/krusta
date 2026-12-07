@@ -16,12 +16,20 @@
 //! An experiment run ([`Run::experiment`](krusta_core::run::Run::experiment) set) is never
 //! restarted: a restart would run without the item's tool mocks (RFC 0017). Recovery
 //! stores it as failed with `timeout` instead, and gives up its claim.
+//!
+//! With an experiment store ([`ServerBuilder::experiments`](crate::ServerBuilder::experiments)),
+//! each round also ends the experiments whose lease lapsed ([`experiment_round`]): their
+//! server stopped, and an experiment is never resumed elsewhere (RFC 0017).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use krusta_core::claim::{ClaimTtl, LapsedCursor, RunClaim};
-use krusta_core::id::{LeaseName, RunId};
+use krusta_core::connector::ExperimentStore;
+use krusta_core::experiment::{
+    ExperimentClaimOutcome, ExperimentError, ExperimentStatus, MAX_EXPERIMENT_BATCH,
+};
+use krusta_core::id::{ExperimentId, LeaseName, RunId, TenantId, WorkerId};
 use krusta_core::run::RunTarget;
 use krusta_core::{Error, ErrorCode, Result};
 use tracing::Instrument;
@@ -31,7 +39,8 @@ use crate::state::ServerState;
 /// The lease the recovery loop is elected with.
 const LEASE: &str = "run_recovery";
 
-/// How a server restarts runs whose worker let their claim lapse (RFC 0012).
+/// How a server restarts runs whose worker let their claim lapse (RFC 0012), and ends
+/// experiments whose server stopped (RFC 0017).
 ///
 /// ```
 /// use std::time::Duration;
@@ -44,18 +53,22 @@ const LEASE: &str = "run_recovery";
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RecoveryConfig {
-    /// Whether the server runs the recovery loop. Default `true`; a store without run
-    /// claims turns it off by itself.
+    /// Whether the server runs the recovery loop. Default `true`. Run recovery turns
+    /// itself off on a store without run claims, experiment recovery on an experiment
+    /// store without leases; the loop stops when neither is left.
     pub enabled: bool,
     /// How often the loop runs, starting at boot. Default 60 seconds. The leader lease
     /// lasts two intervals, at most a day: past half a day, a leader that misses one round
     /// loses it, and past a day, it lapses between rounds and any server may lead.
     pub interval: Duration,
-    /// How long after a claim expires its run is restarted, at most one day. Default 30
-    /// seconds.
+    /// How long after a claim expires its run is restarted, and after an experiment's
+    /// lease expires the experiment is ended, at most one day. Default 30 seconds.
     pub grace: Duration,
     /// How many lapsed claims a round reads at a time, oldest first. A round pages
     /// through all of them, past those whose runs this server cannot restart. Default 100.
+    /// Experiment recovery reads pages of at most
+    /// [`MAX_EXPERIMENT_BATCH`](krusta_core::experiment::MAX_EXPERIMENT_BATCH) (1000), the
+    /// most a store lists at once, and still pages through every lapsed experiment.
     pub batch: u32,
 }
 
@@ -134,7 +147,7 @@ impl RecoveryConfig {
 }
 
 /// Runs the recovery loop until `stop` turns `true` (the server is shutting down), or for
-/// good when the store cannot recover runs. The server gives the leader lease up once it
+/// good when the stores can recover neither runs nor experiments. The server gives the leader lease up once it
 /// has stopped ([`release_lease`]).
 pub(crate) async fn run(
     state: ServerState,
@@ -147,10 +160,17 @@ pub(crate) async fn run(
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let rounds = async {
-        loop {
+        let mut on = Recovering::new(state.experiments().is_some());
+        while on.any() {
             ticker.tick().await;
-            if !keep_going(round(&state, &config).await) {
-                return;
+            if on.runs {
+                on.after(Recovered::Runs, round(&state, &config).await);
+            }
+            if on.experiments {
+                on.after(
+                    Recovered::Experiments,
+                    experiment_round(&state, &config).await,
+                );
             }
         }
     };
@@ -166,25 +186,84 @@ pub(crate) async fn run(
     }
 }
 
-/// Whether the loop goes on after a round that ended with `result`: not when the store
-/// cannot recover runs. A failed round is logged and retried next round.
-fn keep_going(result: Result<usize>) -> bool {
+/// What a recovery round recovers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovered {
+    /// Runs whose claim lapsed.
+    Runs,
+    /// Experiments whose lease lapsed.
+    Experiments,
+}
+
+impl Recovered {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Runs => "runs",
+            Self::Experiments => "experiments",
+        }
+    }
+}
+
+/// Which kinds of recovery the loop still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Recovering {
+    runs: bool,
+    experiments: bool,
+}
+
+impl Recovering {
+    /// Run recovery, and experiment recovery when the server keeps experiments.
+    const fn new(experiments: bool) -> Self {
+        Self {
+            runs: true,
+            experiments,
+        }
+    }
+
+    /// Whether anything is left to recover.
+    const fn any(self) -> bool {
+        self.runs || self.experiments
+    }
+
+    /// Turns `what` off when its round says the store cannot recover it ([`keep_going`]);
+    /// the other kind goes on.
+    fn after(&mut self, what: Recovered, result: Result<usize>) {
+        let on = keep_going(what, result);
+        match what {
+            Recovered::Runs => self.runs = on,
+            Recovered::Experiments => self.experiments = on,
+        }
+    }
+}
+
+/// Whether the loop goes on recovering `what` after a round that ended with `result`:
+/// not when the store cannot recover them. A failed round is logged and retried next
+/// round.
+fn keep_going(what: Recovered, result: Result<usize>) -> bool {
     match result {
         Ok(_) => true,
         Err(err) if err.code() == ErrorCode::Unsupported => {
-            tracing::debug!("the store cannot recover runs; recovery is off");
+            log_recovery_off(what);
             false
         }
         Err(err) => {
-            log_failed_round(&err);
+            log_failed_round(what, &err);
             true
         }
     }
 }
 
-/// Logs a recovery round that failed.
-fn log_failed_round(err: &Error) {
-    tracing::warn!(error = %err, "run recovery failed; retrying next round");
+/// Logs that the store cannot recover `what`.
+fn log_recovery_off(what: Recovered) {
+    tracing::debug!(
+        what = what.as_str(),
+        "the store cannot recover these; their recovery is off"
+    );
+}
+
+/// Logs a recovery round of `what` that failed.
+fn log_failed_round(what: Recovered, err: &Error) {
+    tracing::warn!(what = what.as_str(), error = %err, "recovery failed; retrying next round");
 }
 
 /// One round: takes or keeps the leader lease and, holding it, restarts the lapsed runs
@@ -364,6 +443,95 @@ async fn restart(state: ServerState, lapsed: RunClaim) -> Result<Restart> {
     Ok(Restart::Started)
 }
 
+/// The error of an experiment that recovery fails.
+const SERVER_STOPPED: &str = "server stopped";
+
+/// One round of experiment recovery (RFC 0017): ends every experiment whose lease
+/// lapsed at least [`RecoveryConfig::grace`] ago (or that never got one), page by page of
+/// [`RecoveryConfig::batch`]. Returns how many it ended. `unsupported` when the server
+/// keeps no experiments or its store keeps no leases.
+///
+/// Every server runs it, not only the run recovery leader: each experiment is first
+/// claimed for this server, so one that a live server took meanwhile is left alone, and
+/// the status change is conditional, so two servers never both end one.
+pub(crate) async fn experiment_round(
+    state: &ServerState,
+    config: &RecoveryConfig,
+) -> Result<usize> {
+    let store = state
+        .experiments()
+        .ok_or_else(|| Error::unsupported("this server keeps no experiments"))?;
+    // A page size, not a limit on the round: it still pages through every one.
+    let batch = config.batch.min(MAX_EXPERIMENT_BATCH);
+    let mut ended = 0;
+    loop {
+        let lapsed = store.list_lapsed_experiments(config.grace, batch).await?;
+        let full_page = u32::try_from(lapsed.len()).is_ok_and(|len| len >= batch);
+        let mut ended_here = 0;
+        for (tenant, id) in lapsed {
+            match end_lapsed(store.as_ref(), state.runs().worker(), &tenant, &id).await {
+                Ok(true) => ended_here += 1,
+                Ok(false) => {}
+                Err(err) => log_failed_end(&tenant, &id, &err),
+            }
+        }
+        ended += ended_here;
+        // An ended experiment leaves the list (its fresh claim is live), so the next read
+        // starts on new ones; a full page where nothing could be ended would come back
+        // the same, so the round stops. A full page of experiments that always fail to
+        // end would hold back the rest (unlikely, and logged each round); a full page of
+        // ones found finished or deleted stops the round a page early, and the next round
+        // goes on.
+        if !full_page || ended_here == 0 {
+            return Ok(ended);
+        }
+    }
+}
+
+/// Logs a lapsed experiment that could not be ended; the next round tries again.
+fn log_failed_end(tenant: &TenantId, id: &ExperimentId, err: &Error) {
+    tracing::warn!(tenant_id = %tenant, experiment_id = %id, error = %err, "could not end a lapsed experiment");
+}
+
+/// Ends the lapsed experiment `id`: `cancelled` when a cancel was requested, else
+/// `failed` with `timeout` "server stopped". It is claimed for `worker` first, so one
+/// that a live server holds is left alone. `Ok(false)` when there was nothing to end,
+/// including an experiment deleted meanwhile.
+async fn end_lapsed(
+    store: &dyn ExperimentStore,
+    worker: &WorkerId,
+    tenant: &TenantId,
+    id: &ExperimentId,
+) -> Result<bool> {
+    match store
+        .claim_experiment(tenant, id, worker, ClaimTtl::DEFAULT)
+        .await
+    {
+        Ok(ExperimentClaimOutcome::Claimed(_)) => {}
+        Err(err) if err.code() == ErrorCode::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+        // `Held` by a live server, `Finished`, or an outcome a newer core added.
+        Ok(_) => return Ok(false),
+    }
+    let Some(experiment) = store.get_experiment(tenant, id).await? else {
+        return Ok(false);
+    };
+    if experiment.status.is_terminal() {
+        return Ok(false);
+    }
+    // A cancel requested after this read only sets the flag, so the experiment still
+    // ends `failed`: still ended, under another terminal status (an open question).
+    let (to, error) = if experiment.cancel_requested {
+        (ExperimentStatus::Cancelled, None)
+    } else {
+        let error = ExperimentError::new(ErrorCode::Timeout, SERVER_STOPPED);
+        (ExperimentStatus::Failed, Some(error))
+    };
+    store
+        .transition_experiment(tenant, id, experiment.status, to, error.as_ref())
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,10 +550,31 @@ mod tests {
     }
 
     #[test]
-    fn the_loop_stops_only_when_the_store_cannot_recover_runs() {
-        assert!(keep_going(Ok(0)));
-        assert!(keep_going(Err(Error::backend("the store is down"))));
-        assert!(!keep_going(Err(Error::unsupported("no claims"))));
+    fn recovery_stops_only_when_the_store_cannot_recover() {
+        for what in [Recovered::Runs, Recovered::Experiments] {
+            assert!(keep_going(what, Ok(0)));
+            assert!(keep_going(what, Err(Error::backend("the store is down"))));
+            assert!(!keep_going(what, Err(Error::unsupported("no claims"))));
+        }
+    }
+
+    #[test]
+    fn each_kind_of_recovery_turns_off_alone() {
+        let unsupported = || Err(Error::unsupported("no leases"));
+        let mut on = Recovering::new(true);
+        on.after(Recovered::Experiments, unsupported());
+        assert_eq!((on.runs, on.experiments), (true, false));
+        assert!(on.any());
+        on.after(Recovered::Runs, Err(Error::backend("down")));
+        assert!(on.runs, "a failed round is retried");
+        on.after(Recovered::Runs, unsupported());
+        assert!(!on.any());
+
+        let mut on = Recovering::new(true);
+        on.after(Recovered::Runs, unsupported());
+        assert_eq!((on.runs, on.experiments), (false, true));
+        // Without experiments, only run recovery runs.
+        assert!(!Recovering::new(false).experiments);
     }
 
     #[test]

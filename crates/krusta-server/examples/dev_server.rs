@@ -7,12 +7,14 @@
 //! - Agent `echo` answers with the text of the user's last message. When that text is
 //!   `suspend`, the run suspends instead; resuming it finishes with `resumed`.
 //! - Bearer token from `KRUSTA_API_KEY` (default `dev-token`). Its user is the tenant's
-//!   owner, so the dataset and score routes, which need that role, answer too.
+//!   owner, so the dataset, score and experiment routes, which need that role, answer too.
 //! - Datasets and scores in memory, empty at start.
 //! - Experiments in memory, with three preloaded on dataset `ds_preloaded` (see
 //!   [`preload_experiments`]): `exp_preloaded_baseline` and `exp_preloaded_candidate`,
 //!   completed with one scored item each, and `exp_preloaded_running`, running with no
-//!   server behind it (a cancel sets its flag and leaves it running).
+//!   server behind it (a cancel sets its flag and leaves it running; the example serves
+//!   the router alone, so no experiment recovery ends it). The dataset itself is not
+//!   stored: no experiment route reads it.
 //! - One preloaded trace (see [`TRACE_ID`]) whose root span belongs to `echo`, for a
 //!   finished run owned by the token's user (traces are visible to their run's owner).
 //! - Listens on `KRUSTA_ADDR` (default `127.0.0.1:0`, a free port) and prints exactly one
