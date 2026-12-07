@@ -481,7 +481,10 @@ async fn threads_messages_and_traces() {
 
     // This server keeps no traces.
     let err = client
-        .list_traces(None, &PageRequest::default())
+        .list_traces(
+            &krusta_core::observe::SpanFilter::default(),
+            &PageRequest::default(),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Unsupported);

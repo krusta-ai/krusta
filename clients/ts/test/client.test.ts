@@ -67,6 +67,42 @@ describe("requests", () => {
     ]);
   });
 
+  it("filters trace listings on the root span", async () => {
+    const { krusta, requests } = client([jsonResponse(200, { items: [] })]);
+    await krusta.listTraces({ agentId: "echo", status: "error", runId: "r-1", threadId: "t-1", start: "10", end: "20", limit: 5 });
+    expect(requests[0]?.url).toBe(
+      `${BASE}/v1/traces?agent_id=echo&status=error&run_id=r-1&thread_id=t-1&start=10&end=20&limit=5`,
+    );
+  });
+
+  it("posts trace queries and aggregations with only the fields set", async () => {
+    const result = { rows: [], truncated: false };
+    const { krusta, requests } = client([
+      jsonResponse(200, { items: [] }),
+      jsonResponse(200, { items: [] }),
+      jsonResponse(200, { items: [], next_cursor: "c" }),
+      jsonResponse(200, result),
+    ]);
+    await krusta.queryTraces();
+    await krusta.queryTraces({ filter: { has_span: { kinds: ["tool"] } }, limit: 10 });
+    expect(await krusta.querySpans({ filter: { trace_id: "a".repeat(32) }, cursor: "c0" })).toEqual({ items: [], next_cursor: "c" });
+    const time = { start_unix_nano: "0", end_unix_nano: "100" };
+    expect(await krusta.aggregateTraces({ time, measures: [{ type: "count" }] })).toEqual(result);
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `POST ${BASE}/v1/traces/query`,
+      `POST ${BASE}/v1/traces/query`,
+      `POST ${BASE}/v1/spans/query`,
+      `POST ${BASE}/v1/traces/aggregate`,
+    ]);
+    const bodies = await Promise.all(requests.map((r) => r.json()));
+    expect(bodies).toEqual([
+      {},
+      { filter: { has_span: { kinds: ["tool"] } }, limit: 10 },
+      { filter: { trace_id: "a".repeat(32) }, cursor: "c0" },
+      { time, measures: [{ type: "count" }] },
+    ]);
+  });
+
   it("deletes a thread (204)", async () => {
     const { krusta, requests } = client([new Response(null, { status: 204 })]);
     await expect(krusta.deleteThread("t-1")).resolves.toBeUndefined();

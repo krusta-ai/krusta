@@ -41,6 +41,18 @@ export type Suspension = Schemas["Suspension"];
 export type TraceSummary = Schemas["TraceSummary.schema"];
 /** Every span of one trace. */
 export type TraceDetail = Schemas["TraceDetail.schema"];
+/** Conditions on spans; every set field must hold. Times are nanoseconds as decimal strings. */
+export type SpanFilter = Schemas["SpanFilter"];
+/** Status of a span, as a filter value. */
+export type StatusFilter = Schemas["StatusFilter"];
+/** Conditions on traces: on the root span and, optionally, on some span of the trace. */
+export type TraceFilter = Schemas["TraceFilter"];
+/** One span as stored. */
+export type SpanRecord = Schemas["SpanRecord.schema"];
+/** Body of `POST /v1/traces/aggregate`. */
+export type AggregateQuery = Schemas["AggregateQuery.schema"];
+/** Answer of `POST /v1/traces/aggregate`. */
+export type AggregateResult = Schemas["AggregateResult.schema"];
 /** Error body as sent on the wire. */
 export type ErrorBody = Schemas["ErrorBody.schema"];
 /** Stable error code (open enum: unknown values are mapped to `unknown`). */

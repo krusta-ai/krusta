@@ -43,19 +43,18 @@
 mod datasets;
 mod sse;
 mod stream;
+mod traces;
 
 use std::time::Duration;
 
 use krusta_core::api::{
-    AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunInfo, RunResult, TraceDetail,
-    TraceSummary,
+    AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunInfo, RunResult,
 };
 use krusta_core::connector::Thread;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
-use krusta_core::trace::TraceId;
 use krusta_core::{Error, ErrorBody, ErrorCode, Result};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
@@ -588,29 +587,6 @@ impl Client {
                 .await?,
         )
         .await
-    }
-
-    /// `GET /v1/traces`: recent traces, newest first, optionally of one agent.
-    pub async fn list_traces(
-        &self,
-        agent_id: Option<&AgentId>,
-        page: &PageRequest,
-    ) -> Result<Page<TraceSummary>> {
-        let mut query = page_query(page);
-        if let Some(agent) = agent_id {
-            query.push(("agent_id", agent.to_string()));
-        }
-        self.json(
-            self.send(self.request(Method::GET, "/v1/traces").query(&query))
-                .await?,
-        )
-        .await
-    }
-
-    /// `GET /v1/traces/{trace_id}`. `None` when it does not exist.
-    pub async fn get_trace(&self, trace_id: &TraceId) -> Result<Option<TraceDetail>> {
-        self.optional(self.request(Method::GET, &format!("/v1/traces/{trace_id}")))
-            .await
     }
 }
 
