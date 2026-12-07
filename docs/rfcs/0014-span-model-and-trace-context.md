@@ -566,7 +566,10 @@ The sink stamps the reserved attributes on every span it records, custom and `mc
 spans included: `krusta.tenant.id` and `krusta.run.id` from its run, `krusta.span.kind`
 from the span's kind, and `krusta.parent.kind`, in `started` and again in `ended`, after
 the `ActiveSpan`'s own attributes (which cannot hold them anyway). Today
-`RunTracer::open` does this for model and tool spans; the same code serves both. A test
+`RunTracer::open` adds only `krusta.tenant.id`, `krusta.span.kind` comes from
+`base_attributes`, and `krusta.run.id` is on the root alone. Putting `krusta.run.id` and
+`krusta.parent.kind` on every span is new: RFC 0013's per-run access checks inside a
+shared trace rely on it, and a test checks that a child span carries `krusta.run.id`. A test
 records a custom span in a run of a non-default tenant and checks it is stored under
 that tenant.
 
@@ -744,9 +747,11 @@ Where the chain runs:
 The agent takes `AgentBuilder::span_processors(SpanProcessors)` (default:
 `SpanProcessors::default()`) and runs the chain before export.
 `krusta_otlp::ProcessedExporter<E>` wraps any `TraceExporter` with a chain, for spans
-that do not come from an agent (OTLP ingestion, RFC 0015). It lives in `krusta-otlp`,
-which already depends on Tokio, because it runs the chain in `spawn_blocking`;
-`krusta-core` keeps only the synchronous chain and gets no Tokio dependency.
+that do not come from an agent (OTLP ingestion, RFC 0015). It lives in `krusta-otlp`, not
+in `krusta-core`, because it runs the chain in `spawn_blocking`: `krusta-core` keeps only
+the synchronous chain and gets no Tokio dependency. `krusta-otlp` reaches Tokio today only
+through `reqwest`, so it gets `tokio` (feature `rt`) as a direct dependency, which this RFC
+asks to approve (rule 5); Tokio is already in the lock file.
 
 Built-in processors (no new dependency):
 
@@ -1089,6 +1094,9 @@ know are kept in `krusta.input` / `krusta.output` as they came.
 - #434, a custom child span "inside a tool or step": tools get `ToolContext::start_span`.
   Workflow steps do not exist yet (Phase 4); they get the same API then. A model step has
   no user code to open a span from.
+- #434, tags and metadata "round-trip through OTLP attributes": this RFC ships the
+  encoding and its test; decoding OTLP back into `SpanRecord` lands with RFC 0015's
+  ingestion, which adds the round-trip test.
 - #437: the server reads `traceparent` only behind `accept_trace_context(true)`, for the
   security reason above.
 - #492: `krusta-testkit` (conformance suites, test code) is outside the lint, like
@@ -1125,7 +1133,8 @@ Pull requests, one concern each:
 3. `krusta-core` types: `SpanRecord` constructor and new fields, `SpanStart`, kinds,
    outcome, stop reason, tags, `ContextKeyPath`, `TraceParent`, `SpanContext`, id
    generation; `cargo xtask schema` (types first, rule 2).
-4. OTLP mapping.
+4. OTLP mapping, with tests that tags and metadata survive the local exporter
+   (`MemoryTraces`) and OTLP encoding (#434).
 5. Agent: outcome and stop reason on every path, model step and memory spans (#436).
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
 7. `ActiveSpan`, `SpanSink`, `ToolContext::start_span` (#434).
