@@ -43,6 +43,10 @@ jobs:
         run: |
           set -o pipefail
           cargo xtask quality --json --strict | tee quality.json
+      # Another crate of a user's build can turn on serde_json's `arbitrary_precision`;
+      # the canonical JSON hashes must still count every number then.
+      - name: Hashes with arbitrary-precision JSON numbers
+        run: cargo test -p krusta-core --lib --features serde_json/arbitrary_precision journal
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
