@@ -1,0 +1,561 @@
+{
+  "$defs": {
+    "BlobKey": {
+      "description": "Key of a blob, relative to its tenant: 1 to 1,024 UTF-8 bytes (`maxLength` counts characters, so a key with multi-byte characters can pass it and still be rejected), no control character, no backslash, no leading `/`, no `.` or `..` segment.",
+      "maxLength": 1024,
+      "minLength": 1,
+      "pattern": "^([^/\\\\\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\.\\x00-\\x1f\\x7f-\\x9f][^/\\\\\\x00-\\x1f\\x7f-\\x9f]*|\\.\\.\\.+)(/([^/\\\\\\x00-\\x1f\\x7f-\\x9f]*[^/\\\\.\\x00-\\x1f\\x7f-\\x9f][^/\\\\\\x00-\\x1f\\x7f-\\x9f]*|\\.\\.\\.+)?)*$",
+      "type": "string"
+    },
+    "BlobRef": {
+      "description": "A blob in the tenant's `BlobStore`, referenced instead of stored inline: large journal\npayloads and media in messages (RFC 0012, \"Content by reference\").",
+      "properties": {
+        "content_type": {
+          "description": "MIME type, if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/BlobKey",
+          "description": "Key, relative to the tenant."
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "size"
+      ],
+      "type": "object"
+    },
+    "ContentPart": {
+      "description": "One piece of a message. Messages are lists of parts, so text, images and tool calls can\nbe mixed in one turn.\n\nOn the wire the variant is the `type` field: `{\"type\": \"text\", \"text\": \"Hi\"}`.",
+      "oneOf": [
+        {
+          "description": "Plain text.",
+          "properties": {
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reasoning text the model chose to expose.",
+          "properties": {
+            "text": {
+              "description": "The reasoning text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "reasoning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An image.",
+          "properties": {
+            "media_type": {
+              "description": "MIME type, for example `image/png`.",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/MediaSource",
+              "description": "Where the image is."
+            },
+            "type": {
+              "const": "image",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "media_type",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model asks to call a tool.",
+          "properties": {
+            "arguments": {
+              "description": "Arguments, as JSON matching the tool's input schema."
+            },
+            "call_id": {
+              "$ref": "#/$defs/ToolCallId",
+              "description": "Id used to match the result."
+            },
+            "name": {
+              "$ref": "#/$defs/ToolName",
+              "description": "Tool to call."
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "name",
+            "arguments"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The result of a tool call.",
+          "properties": {
+            "call_id": {
+              "$ref": "#/$defs/ToolCallId",
+              "description": "Id of the call this answers."
+            },
+            "is_error": {
+              "description": "`true` when the tool failed. The model sees the failure and may retry.",
+              "type": "boolean"
+            },
+            "output": {
+              "description": "Output, as JSON. On failure, an error description."
+            },
+            "type": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A part type added by a newer version of the protocol, read by an older reader.\n\nIts content is lost, so it must never be stored or forwarded, and servers reject it\nin input. It exists only so old clients do not fail on new servers.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MediaSource": {
+      "description": "Where the bytes of a media part come from.\n\nOnly the server writes [`Blob`](Self::Blob) references: client input that contains one,\nor a source this version does not know, is rejected (RFC 0012, \"Content by reference\").",
+      "oneOf": [
+        {
+          "description": "A URL the model provider can fetch.",
+          "properties": {
+            "type": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Inline data, base64-encoded.",
+          "properties": {
+            "data": {
+              "description": "The base64 data, without a `data:` prefix.",
+              "type": "string"
+            },
+            "type": {
+              "const": "base64",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bytes stored in the tenant's `BlobStore`. The model provider adapter resolves the\nreference when it builds a request, so providers never see it.",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef",
+              "description": "The stored blob."
+            },
+            "type": {
+              "const": "blob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "blob"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A source added by a newer version. Its content was lost when this version parsed\nit, so it is never sent to a model or accepted as input.",
+          "properties": {
+            "type": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Message": {
+      "description": "A message in a thread.",
+      "properties": {
+        "content": {
+          "description": "Ordered parts.",
+          "items": {
+            "$ref": "#/$defs/ContentPart"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the message was created."
+        },
+        "id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "Unique id."
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "description": "Free-form application data. Not sent to the model.",
+          "type": "object"
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "description": "Author."
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "content",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "MessageId": {
+      "description": "Identifier of a message.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "Role": {
+      "description": "Who wrote a message. A closed set: `match` on it is exhaustive.",
+      "oneOf": [
+        {
+          "const": "system",
+          "description": "Instructions from the application.",
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "The end user.",
+          "type": "string"
+        },
+        {
+          "const": "assistant",
+          "description": "The model.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "Results of tool calls, sent back to the model.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScoreTurn": {
+      "description": "One user turn and everything the agent produced for it.",
+      "properties": {
+        "input": {
+          "description": "Messages sent for this turn, usually one user message.",
+          "items": {
+            "$ref": "#/$defs/Message"
+          },
+          "type": "array"
+        },
+        "output": {
+          "description": "Messages the agent produced: assistant messages and tool results, in order.",
+          "items": {
+            "$ref": "#/$defs/Message"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "type": "object"
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "SpanKind": {
+      "description": "What a span represents. Maps to the `krusta.span.kind` attribute.",
+      "oneOf": [
+        {
+          "const": "agent",
+          "description": "A whole agent run (`invoke_agent` in GenAI conventions).",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "One call to a model (`chat` / `generate_content`).",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "One tool execution (`execute_tool`).",
+          "type": "string"
+        },
+        {
+          "const": "workflow",
+          "description": "A whole workflow run.",
+          "type": "string"
+        },
+        {
+          "const": "step",
+          "description": "One workflow step.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Anything else the application records, and kinds added by newer versions.",
+          "type": "string"
+        }
+      ]
+    },
+    "SpanRecord": {
+      "description": "A finished span.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": true,
+          "description": "Attributes. Keys follow OpenTelemetry conventions; see [`attr`].",
+          "type": "object"
+        },
+        "end_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "End, nanoseconds since the Unix epoch."
+        },
+        "kind": {
+          "$ref": "#/$defs/SpanKind",
+          "description": "What the span represents."
+        },
+        "name": {
+          "description": "Span name, for example `chat claude-sonnet-5-5`.",
+          "type": "string"
+        },
+        "parent_span_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpanId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Parent span, absent for the root."
+        },
+        "span_id": {
+          "$ref": "#/$defs/SpanId",
+          "description": "The span's own id."
+        },
+        "start_time_unix_nano": {
+          "$ref": "#/$defs/UnixNanos",
+          "description": "Start, nanoseconds since the Unix epoch."
+        },
+        "status": {
+          "$ref": "#/$defs/SpanStatus",
+          "description": "Outcome."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "Trace the span belongs to."
+        }
+      },
+      "required": [
+        "trace_id",
+        "span_id",
+        "name",
+        "kind",
+        "start_time_unix_nano",
+        "end_time_unix_nano",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SpanStatus": {
+      "description": "Outcome of a span.",
+      "oneOf": [
+        {
+          "description": "Not set (the default in OpenTelemetry).",
+          "properties": {
+            "type": {
+              "const": "unset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Succeeded.",
+          "properties": {
+            "type": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Failed.",
+          "properties": {
+            "message": {
+              "description": "Error description.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch (UTC).\n\nAn integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every\nlanguage reads it without a date library. Wrapped in a newtype so it cannot be mixed up\nwith other integers (durations, counts).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "ToolCallId": {
+      "description": "Identifier of a tool call.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "UnixNanos": {
+      "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ScoreInput.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One run, as scorers see it.\n\nIn a multi-turn run, [`input`](Self::input) is the first turn's input,\n[`output`](Self::output) the output of every turn, [`output_text`](Self::output_text)\nthe last answer, and [`tool_calls`](Self::tool_calls) the calls of every turn. Scorers\nthat grade turn by turn read [`turns`](Self::turns).",
+  "properties": {
+    "context": {
+      "default": [],
+      "description": "Context the answer must stay faithful to.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "expected": {
+      "default": null,
+      "description": "The expected answer (ground truth): a string for text answers, any JSON for\nstructured ones."
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "default": {},
+      "description": "Free-form data for custom scorers.",
+      "type": "object"
+    },
+    "spans": {
+      "default": [],
+      "description": "Spans of the run, when it was traced.",
+      "items": {
+        "$ref": "#/$defs/SpanRecord"
+      },
+      "type": "array"
+    },
+    "system": {
+      "default": null,
+      "description": "System prompt the agent ran with, if known.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "turns": {
+      "description": "The conversation, one entry per user turn; at least one.",
+      "items": {
+        "$ref": "#/$defs/ScoreTurn"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "turns"
+  ],
+  "title": "ScoreInput",
+  "type": "object"
+}
