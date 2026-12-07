@@ -41,6 +41,7 @@
 //! fails with `backend`.
 
 mod datasets;
+mod scores;
 mod sse;
 mod stream;
 mod traces;
