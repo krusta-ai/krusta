@@ -204,20 +204,25 @@ pub async fn thread_pages_walk_every_thread_once(store: impl Store) {
     assert_eq!(seen, created);
 }
 
-/// One resource id used by two owners, without an owner, and by an owner without a key
-/// names separate resources (RFC 0011): each filter lists only its own threads, and
+/// One resource id used by two owners, without an owner, by an owner without a key and
+/// by an agent names separate resources (RFC 0011): each filter lists only its own threads, and
 /// every page but the last is full, since the store filters in its query.
 pub async fn threads_are_listed_per_owner_in_full_pages(store: impl Store) {
     let resource = ResourceId::generate();
+    // An agent acting for ana is not ana: servers store the subject, so an agent owner is
+    // a record no caller owns, like `Unknown`.
+    let agent = Principal::agent(AgentId::generate(), RunId::generate(), user("ana"))
+        .expect("Principal::agent");
     let owners = [
         Some(user("ana")),
         Some(user("bia")),
         None,
         Some(Principal::Unknown),
+        Some(agent),
     ];
     let mut created = Vec::new();
     // Interleaved, so a store that filtered after reading would return short pages.
-    for i in 0..12 {
+    for i in 0..15 {
         let mut thread = thread_at(&resource, 1_000 + i);
         thread.owner = owners[usize::try_from(i).expect("small") % owners.len()].clone();
         store.create_thread(&thread).await.expect("create_thread");

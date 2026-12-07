@@ -66,9 +66,12 @@ impl Thread {
     /// The owner part of the thread's resource key, which backends store next to the
     /// thread so [`ThreadStore::list_threads`] filters by owner in the query: the owner's
     /// [`PrincipalKey`], or an empty string for a thread with no owner (the same key as
-    /// [`Resource::owner_key`]). `None` for an owner whose subject has no key
-    /// ([`Principal::Unknown`], or an agent acting for it): such a thread belongs to no
-    /// resource and no [`ThreadFilter`] lists it, as no caller owns it.
+    /// [`Resource::owner_key`]). `None` for an owner that is not a user or a service
+    /// account ([`Principal::Unknown`], or an [`Agent`](Principal::Agent): servers store
+    /// the subject of the caller's principal, never an agent): such a thread belongs to no
+    /// resource and no [`ThreadFilter`] lists it, as no caller owns it
+    /// ([`Caller::owns`](crate::principal::Caller::owns) compares the owner with the
+    /// caller's subject). The stores' migrations compute the same key from stored owners.
     ///
     /// ```
     /// use krusta_core::connector::Thread;
@@ -86,7 +89,10 @@ impl Thread {
     pub fn owner_key(&self) -> Option<String> {
         match &self.owner {
             None => Some(String::new()),
-            Some(owner) => owner.key().map(String::from),
+            Some(owner @ (Principal::User { .. } | Principal::ServiceAccount { .. })) => {
+                owner.key().map(String::from)
+            }
+            Some(Principal::Agent { .. } | Principal::Unknown) => None,
         }
     }
 }

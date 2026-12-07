@@ -139,7 +139,9 @@ pub mod schema {
     /// RFC 0011). Existing rows move to the tenant recorded in their owner, or `default`.
     pub const STORE_TENANT: &str = include_str!("sql/store_0004_tenant.sql");
     /// Adds `owner_key` to `krusta_threads`, so threads are listed per owner and resource
-    /// in the query (store version 5, RFC 0011).
+    /// in the query (store version 5, RFC 0011). Stop processes of earlier releases
+    /// before migrating: a thread they create afterwards has no owner key, and no listing
+    /// returns it.
     pub const STORE_THREAD_OWNER_KEY: &str = include_str!("sql/store_0005_thread_owner_key.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.

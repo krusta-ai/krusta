@@ -698,3 +698,50 @@ async fn the_owner_key_migration_lists_threads_per_owner() {
         db.drop().await;
     }
 }
+
+/// On MySQL and MariaDB, `list_threads` reads the owner key index in order: no sort of the
+/// rows, on the first page and on the following ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mysql_thread_listing_reads_its_index_in_order() {
+    for db in databases().await {
+        let conn = &db.store.connection;
+        if !matches!(conn.driver(), Driver::MySql | Driver::MariaDb) {
+            db.drop().await;
+            continue;
+        }
+        conn.query(
+            "INSERT INTO krusta_threads (tenant_id, id, resource_id, metadata, created_at, owner_key) \
+             SELECT 'default', CONCAT('t', a.n * 50 + b.n), CONCAT('r', b.n % 10), '{}', a.n * 50 + b.n, \
+                    CONCAT('user:u', a.n % 7) \
+             FROM (SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 \
+                   UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) AS a, \
+                  (SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 \
+                   UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) AS b",
+        )
+        .statement()
+        .await
+        .unwrap();
+        conn.query("ANALYZE TABLE krusta_threads")
+            .select()
+            .await
+            .unwrap();
+        for sql in [
+            "EXPLAIN SELECT id FROM krusta_threads WHERE tenant_id = 'default' \
+             AND owner_key = 'user:u3' AND resource_id = 'r3' \
+             ORDER BY created_at DESC, id ASC LIMIT 11",
+            "EXPLAIN SELECT id FROM krusta_threads WHERE tenant_id = 'default' \
+             AND owner_key = 'user:u3' AND resource_id = 'r3' \
+             AND (created_at < 50 OR (created_at = 50 AND id > 't50')) \
+             ORDER BY created_at DESC, id ASC LIMIT 11",
+        ] {
+            let rows = conn.query(sql).select().await.unwrap();
+            for row in &rows {
+                let key: Option<String> = row.try_get("key").unwrap();
+                let extra: Option<String> = row.try_get("Extra").unwrap();
+                assert_eq!(key.as_deref(), Some("krusta_threads_resource_idx"), "{sql}");
+                assert!(!extra.unwrap_or_default().contains("filesort"), "{sql}");
+            }
+        }
+        db.drop().await;
+    }
+}

@@ -32,9 +32,10 @@ const TENANT_VERSION: i64 = 2;
 /// thread and `list_threads` filters by owner in the query. It holds the owner's key
 /// (`user:<id>`, `service_account:<id>`), an empty string for a thread with no owner, and
 /// NULL for an owner without a key (`unknown`, or a body this release cannot read), which
-/// no listing returns. Owners are stored as their subject, so an agent here is a value
-/// written by hand and also gets NULL. A second process running it at the same time fails
-/// on the `ALTER TABLE` and changes nothing.
+/// no listing returns. An agent gets NULL too, as in `Thread::owner_key`. A second process
+/// running it at the same time fails on the `ALTER TABLE` and changes nothing. Stop
+/// processes of earlier releases first: a thread they create later has no owner key, and
+/// no listing returns it.
 const OWNER_KEY_MIGRATION: &[&str] = &[
     "ALTER TABLE krusta_threads ADD COLUMN owner_key TEXT",
     "UPDATE krusta_threads SET owner_key =
@@ -51,7 +52,7 @@ const OWNER_KEY_MIGRATION: &[&str] = &[
         END",
     // Serves `list_threads`: per tenant, owner and resource, newest first, id as
     // tie-breaker.
-    "DROP INDEX krusta_threads_by_tenant_resource",
+    "DROP INDEX IF EXISTS krusta_threads_by_tenant_resource",
     "CREATE INDEX krusta_threads_by_tenant_owner_resource
         ON krusta_threads (tenant_id, owner_key, resource_id, created_at DESC, id)",
     "UPDATE krusta_schema SET version = 3 WHERE id = 0",

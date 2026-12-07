@@ -6,8 +6,9 @@
 -- the owner part of that key, kept next to the owner so `list_threads` filters by owner
 -- in the query: the owner's key (`user:<id>`, `service_account:<id>`), an empty string
 -- for a thread with no owner, and NULL for an owner without a key (`unknown`, or a value
--- this release cannot read), which no listing returns. Owners are stored as their subject,
--- so an agent here is a value written by hand and also gets NULL.
+-- this release cannot read), which no listing returns. An agent gets NULL
+-- too, as in `Thread::owner_key`. Stop processes of earlier releases first: a thread
+-- they create later has no owner key, and no listing returns it.
 
 ALTER TABLE krusta_threads ADD COLUMN owner_key TEXT;
 

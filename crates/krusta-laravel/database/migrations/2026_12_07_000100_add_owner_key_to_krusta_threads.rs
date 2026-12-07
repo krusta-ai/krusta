@@ -5,7 +5,8 @@
 //! On PostgreSQL and SQLite it runs in its own transaction. MySQL and MariaDB commit each
 //! DDL statement, so there every step is skipped when already done, and after a failure
 //! the migration can simply run again. Tables that already have the column (migrated by
-//! `krusta-postgres`) are left as they are.
+//! `krusta-postgres`) are left as they are. Stop processes of earlier releases before
+//! migrating: a thread they create afterwards has no owner key, and no listing returns it.
 
 use laravel::db::AnyConnection;
 

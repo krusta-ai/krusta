@@ -247,14 +247,18 @@ const MYSQL_FILL_OWNER_KEY: &str = "UPDATE krusta_threads SET owner_key =
         END
     WHERE owner_key IS NULL";
 
-/// MySQL and MariaDB: the `list_threads` index with the owner key. `InnoDB` keys hold at most
-/// 3072 bytes, and the id columns are `VARCHAR(255)` in `utf8mb4` (1020 bytes each), so they
-/// are indexed on their first 128 characters: every valid id ([`TenantId`], `ResourceId`,
-/// `ThreadId`) has at most 128 ASCII characters, so the prefix is the whole value.
+/// MySQL and MariaDB: the `list_threads` index with the owner key. `InnoDB` keys hold at
+/// most 3072 bytes, and the columns are `utf8mb4` (4 bytes a character), so the columns
+/// that `list_threads` only compares for equality are indexed on a prefix: the tenant and
+/// resource ids on 128 characters (every valid id has at most 128 ASCII characters, so
+/// that is the whole value) and the owner key on 250 (a longer key still matches, as the
+/// row is checked). `id`, which the order uses, is indexed whole: a prefix there would
+/// make the database sort the rows instead of reading them in index order. 512 + 1000 +
+/// 512 + 8 + 1020 = 3052 bytes.
 const MYSQL_OWNER_KEY_INDEX: &str = "ALTER TABLE krusta_threads \
      DROP INDEX krusta_threads_resource_idx, \
      ADD INDEX krusta_threads_resource_idx \
-         (tenant_id(128), owner_key, resource_id(128), created_at DESC, id(128))";
+         (tenant_id(128), owner_key(250), resource_id(128), created_at DESC, id)";
 
 /// Adds `owner_key` to `krusta_threads` (RFC 0011): the owner part of a thread's resource
 /// key, so `list_threads` filters by owner in the query. It is the owner's key

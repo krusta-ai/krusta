@@ -58,7 +58,9 @@
 //! (`<prefix>t/<tenant>/threads:<resource_id>/<owner key>`, RFC 0011), so `list_threads`
 //! reads only one owner's threads: it moves each thread out of the index of version 1
 //! (`<prefix>t/<tenant>/threads:<resource_id>`), and drops from every index a thread whose
-//! owner has no key, which no listing returns.
+//! owner has no key, which no listing returns. Stop processes of earlier releases before
+//! migrating: a thread they create afterwards lands in an index of version 1, and no
+//! listing returns it.
 //!
 //! The migration first reads every earlier record and checks the tenant it moves to: an
 //! earlier tenant that is not a valid [`TenantId`](krusta_core::id::TenantId) fails it with

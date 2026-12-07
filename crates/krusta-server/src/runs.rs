@@ -1491,7 +1491,8 @@ enum Outcome {
 
 /// Records the stored [`Resource`] a new thread of `caller` belongs to (RFC 0011), keyed by
 /// the caller's tenant, the subject of its principal and `id`. An existing one is kept as
-/// it is. A store that keeps no resources (`unsupported`, the provided default of
+/// it is. A caller whose subject has no key gets none. A store that keeps no resources
+/// (`unsupported`, the provided default of
 /// [`ThreadStore::put_resource`](krusta_core::connector::ThreadStore::put_resource)) is
 /// skipped: the resource only labels memory, and the thread keeps its id.
 async fn record_resource(
@@ -1504,9 +1505,11 @@ async fn record_resource(
         id.clone(),
         caller.caller.principal.as_ref(),
     );
-    // Fails with `invalid_input` for a principal whose subject has no key, which owns
-    // nothing, before anything is written.
-    resource.owner_key()?;
+    // A principal whose subject has no key (`Unknown`) owns nothing and has no resource;
+    // its thread is created as before, and no listing returns it.
+    if resource.owner_key().is_err() {
+        return Ok(());
+    }
     let owner = resource.owner.as_ref().and_then(Principal::key);
     match store.get_resource(owner.as_ref(), id).await {
         Ok(Some(_)) => Ok(()),
