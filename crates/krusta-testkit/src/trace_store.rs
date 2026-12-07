@@ -1071,8 +1071,10 @@ async fn aggregate_groups_values_by_type<S: TraceStore>(store: S) {
         json!(0.0),
         json!(0.1),
     ];
+    // Ten more `null`s make 25 spans, for the percentile ranks below.
     let spans: Vec<SpanRecord> = values
         .into_iter()
+        .chain(std::iter::repeat_n(Value::Null, 10))
         .zip(1_u64..)
         .map(|(value, id)| {
             let kind = if id % 2 == 0 {
@@ -1128,20 +1130,29 @@ fn value_type_queries(time: TimeRange) -> Vec<AggregateQuery> {
     };
     let empty =
         TimeRange::new(Some(UnixNanos(BASE - 10 * MS)), Some(UnixNanos(BASE))).expect("range");
-    // Seven custom spans with durations 2, 4, ... 14 ms: p43 is rank ceil(3.01) = 4 (8 ms);
-    // a rank that rounds 3.01 down gives 6 ms.
-    let ranks = AggregateQuery::new(
-        time,
-        vec![Measure::Duration { agg: pct(43) }, Measure::Count],
-    )
-    .expect("query")
-    .with_group_by(vec![Dimension::Kind])
-    .expect("group");
+    // 25 spans lasting 1, 2, ... 25 ms; 13 of them (the odd ones) are tool spans. p77 of
+    // the tools is rank ceil(10.01) = 11 (21 ms): a rank that rounds 10.01 down gives
+    // 19 ms. p28 and p56 of all 25 are ranks 7 and 14, where `percentile_disc` (a `float8`
+    // fraction, so 0.28 * 25 lands just above 7) gives ranks 8 and 15.
+    let ranks = |time, group_by| {
+        AggregateQuery::new(
+            time,
+            vec![
+                Measure::Duration { agg: pct(77) },
+                Measure::Duration { agg: pct(28) },
+                Measure::Duration { agg: pct(56) },
+            ],
+        )
+        .expect("query")
+        .with_group_by(group_by)
+        .expect("group")
+    };
     vec![
         by_v(time),
         by_v(time).with_filter(tools).expect("filter"),
         by_v(empty),
-        ranks,
+        ranks(time, vec![Dimension::Kind]),
+        ranks(time, Vec::new()),
     ]
 }
 

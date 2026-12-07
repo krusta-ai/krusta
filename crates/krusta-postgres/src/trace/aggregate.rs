@@ -26,7 +26,8 @@ use crate::{PostgresStore, db_error, get, pool_error};
 
 /// One part of the group key, as text tagged by type (`s:` string, `n:` number, `b:`
 /// boolean), or `NULL`. Numbers go through `float8`, so `1` and `1.0` are one group;
-/// Postgres writes a `float8` with the fewest digits that read the same value back.
+/// with `extra_float_digits` above 0 (set in [`run`]), Postgres writes a `float8` with
+/// the fewest digits that read the same value back.
 fn dimension(sql: &mut Sql, dimension: &Dimension) -> Result<()> {
     match dimension {
         Dimension::Kind => {
@@ -187,11 +188,15 @@ fn build(tenant: &str, query: &AggregateQuery, pass: &Pass) -> Result<Sql> {
 }
 
 async fn run(store: &PostgresStore, sql: Sql, measures: usize) -> Result<Vec<GroupedRow>> {
-    let client = store.pool().get().await.map_err(pool_error)?;
-    let rows = client
-        .query(&sql.text, &sql.params())
+    let mut client = store.pool().get().await.map_err(pool_error)?;
+    let tx = client.transaction().await.map_err(db_error)?;
+    // Number groups are `float8` texts that must read back to the same value, which
+    // takes `extra_float_digits` above 0 (the default, but a server or role may lower it).
+    tx.batch_execute("SET LOCAL extra_float_digits = 1")
         .await
         .map_err(db_error)?;
+    let rows = tx.query(&sql.text, &sql.params()).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     rows.iter()
         .map(|row| {
             Ok(GroupedRow {
