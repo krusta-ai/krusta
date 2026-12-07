@@ -651,8 +651,8 @@ comparison runs in `spawn_blocking` (rule 13).
 private. A judge never computes the number: one judge call (the `analyze` step) labels
 small units, code turns the labels into the score, and the reason step is a function
 that builds the reason from the labels' own reasons, so a scorer makes one judge call per
-run. Graded text goes into the prompt inside tags (`<answer>`, `<context>`, ...) with closing
-tags in it defused, and every judge request's `system` ends with a note that text inside
+run. Graded text goes into the prompt inside tags (`<answer>`, `<context>`, ...) with every
+`</` in it defused (`<\/`), and every judge request's `system` ends with a note that text inside
 the tags is data, not instructions. `rubric` takes the scale by reference (`&ScoreScale`):
 
 | Scorer | Direction | Needs | How |
