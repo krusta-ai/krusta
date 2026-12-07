@@ -77,6 +77,8 @@ enum ScorerMode {
     MatchesExpected,
     Sleeps,
     Fails,
+    Explains,
+    Panics,
 }
 
 impl TestScorer {
@@ -113,6 +115,14 @@ impl Scorer for TestScorer {
                 Ok(self.info.not_scorable("woke up"))
             }
             ScorerMode::Fails => Err(Error::backend("judge down")),
+            ScorerMode::Explains => Ok(ScoreResult::Scored(
+                self.info
+                    .score(ScoreValue::ONE)
+                    .with_label("good")
+                    .with_reason("the answer says dsi_1")
+                    .with_detail("quote", "dsi_1"),
+            )),
+            ScorerMode::Panics => panic!("scorer bug"),
         }
     }
 }
@@ -261,14 +271,15 @@ async fn retryable_errors_are_retried_up_to_max_retries() {
 #[tokio::test(start_paused = true)]
 async fn an_attempt_past_the_item_timeout_fails_and_is_not_retried() {
     let calls = Arc::new(AtomicU32::new(0));
+    let tokens = Arc::new(StdMutex::new(Vec::new()));
     let slow = target({
-        let calls = calls.clone();
-        move |item, ctx| {
+        let (calls, tokens) = (calls.clone(), tokens.clone());
+        move |item, ctx: TargetContext| {
             let calls = calls.clone();
+            tokens.lock().unwrap().push(ctx.cancel.clone());
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(3600)).await;
-                assert!(!ctx.cancel.is_cancelled());
                 Ok(output(item.id.as_str()))
             }
         }
@@ -286,6 +297,8 @@ async fn an_attempt_past_the_item_timeout_fails_and_is_not_retried() {
         ItemFailureKind::Timeout
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The attempt's token fired, so work the target started elsewhere stops.
+    assert!(tokens.lock().unwrap()[0].is_cancelled());
 }
 
 #[tokio::test(start_paused = true)]
@@ -450,9 +463,9 @@ async fn cancelling_stops_scheduling_and_cancels_running_items() {
             let cancel = cancel.clone();
             async move {
                 cancel.cancel();
-                // A target that honours its token would stop here; this one waits on.
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                assert!(ctx.cancel.is_cancelled());
+                // The runner drops this future as soon as the experiment is cancelled.
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                drop(ctx);
                 Err(Error::backend("stopped"))
             }
         }
@@ -489,8 +502,8 @@ async fn cancelling_stops_scheduling_and_cancels_running_items() {
 
 #[tokio::test(start_paused = true)]
 async fn dropping_the_run_cancels_it_and_still_runs_after_all() {
-    let target = target(|_, ctx: TargetContext| async move {
-        ctx.cancel.cancelled().await;
+    let target = target(|_, _| async move {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
         Err(Error::backend("stopped"))
     });
     let hooks = Hooks::failing(Vec::new());
@@ -628,14 +641,120 @@ async fn tool_mocks_are_served_and_never_retried() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn scores_only_drops_outputs() {
+async fn scores_only_drops_outputs_and_score_reasons() {
     let config = config()
         .persistence(Persistence::ScoresOnly)
         .build()
         .unwrap();
-    let report = run(&setup(echo(), config).build().unwrap(), vec![item("dsi_1")]).await;
-    assert_eq!(report.items[0].output, None);
-    assert_eq!(report.items[0].scores.len(), 1);
+    let recorder = Arc::new(Recorder::default());
+    let runner = setup(echo(), config)
+        .scorers(vec![
+            TestScorer::shared("explains", ScorerMode::Explains),
+            TestScorer::shared("broken", ScorerMode::Fails),
+        ])
+        .observer(recorder.clone())
+        .build()
+        .unwrap();
+    let report = run(&runner, vec![item("dsi_1")]).await;
+    let result = &report.items[0];
+    assert_eq!(result.output, None);
+    let expected = vec![
+        ScoreResult::Scored(
+            ScorerInfo::new(
+                ScorerName::from_static("explains"),
+                ScoreDirection::HigherIsBetter,
+                ScorerKind::Code,
+                "test",
+            )
+            .score(ScoreValue::ONE)
+            .with_label("good"),
+        ),
+        ScoreResult::not_scorable(ScorerName::from_static("broken"), "redacted"),
+    ];
+    assert_eq!(result.scores, expected);
+    // Observers get the redacted result too.
+    let events = recorder.0.lock().unwrap().clone();
+    let completed = events
+        .iter()
+        .find_map(|event| match event {
+            ExperimentEvent::ItemCompleted { result } => Some(result.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(completed.scores, expected);
+}
+
+/// Panics after the item `dsi_3`.
+struct PanickingHook;
+
+#[async_trait]
+impl ExperimentHooks for PanickingHook {
+    async fn after_each(&self, item: &DatasetItem, _: &ItemResult) -> Result<()> {
+        assert_ne!(item.id.as_str(), "dsi_3", "hook bug");
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn panics_in_targets_scorers_and_hooks_are_failures() {
+    let panicking = target(|item, _| async move {
+        assert_ne!(item.id.as_str(), "dsi_1", "target bug");
+        Ok(output(item.id.as_str()))
+    });
+    let runner = setup(panicking, config().build().unwrap())
+        .scorers(vec![
+            TestScorer::shared("exact", ScorerMode::MatchesExpected),
+            TestScorer::shared("buggy", ScorerMode::Panics),
+        ])
+        .hooks(Arc::new(PanickingHook))
+        .build()
+        .unwrap();
+    let report = run(&runner, vec![item("dsi_1"), item("dsi_2"), item("dsi_3")]).await;
+    let [first, second, third] = report.items.as_slice() else {
+        panic!("three results: {:?}", report.items);
+    };
+    // A panicking target fails the item with `internal`, and is not retried.
+    assert_eq!(
+        first.failure.as_ref().unwrap().kind,
+        ItemFailureKind::Target {
+            code: ErrorCode::Internal
+        }
+    );
+    assert_eq!(first.attempts, 1);
+    // A panicking scorer is `not_scorable`.
+    assert_eq!(second.status, ItemStatus::Completed);
+    assert!(matches!(second.scores[1], ScoreResult::NotScorable(_)));
+    // A panicking hook is a failing hook.
+    assert_eq!(third.failure.as_ref().unwrap().kind, ItemFailureKind::Hook);
+    assert_eq!(report.experiment.status, ExperimentStatus::Completed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_while_scoring_cancels_the_item() {
+    let cancel = CancellationToken::new();
+    let runner = setup(echo(), config().build().unwrap())
+        .scorers(vec![TestScorer::shared("slow", ScorerMode::Sleeps)])
+        .build()
+        .unwrap();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { runner.run_items(vec![item("dsi_1")], cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cancel.cancel();
+    let report = run.await.unwrap().unwrap();
+    assert_eq!(report.items[0].status, ItemStatus::Cancelled);
+    assert_eq!(report.experiment.status, ExperimentStatus::Cancelled);
+}
+
+#[test]
+fn running_outside_a_runtime_is_an_internal_error() {
+    let runner = setup(echo(), config().build().unwrap()).build().unwrap();
+    let run = runner.run_items(vec![item("dsi_1")], CancellationToken::new());
+    let err = futures_util::FutureExt::now_or_never(run)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Internal);
 }
 
 /// Records events, and sleeps on none.
@@ -683,20 +802,26 @@ async fn a_full_observer_queue_drops_the_oldest_events_and_says_how_many() {
     let events = Events::start(Some(recorder.clone()));
     // On this single-threaded runtime the delivery task runs only once this test awaits.
     let extra = 10;
-    for count in 0..(OBSERVER_BUFFER as u64 + extra) {
-        events.send(ExperimentEvent::Dropped { count });
+    let started = |attempt| ExperimentEvent::ItemStarted {
+        item_id: DatasetItemId::try_from("dsi_1").unwrap(),
+        attempt,
+    };
+    let total = u32::try_from(OBSERVER_BUFFER).unwrap() + extra;
+    for attempt in 0..total {
+        events.send(started(attempt));
     }
     events.finish().await;
     let seen = recorder.0.lock().unwrap().clone();
     assert_eq!(seen.len(), OBSERVER_BUFFER + 1);
-    assert_eq!(seen[0], ExperimentEvent::Dropped { count: extra });
-    assert_eq!(seen[1], ExperimentEvent::Dropped { count: extra });
     assert_eq!(
-        seen.last(),
-        Some(&ExperimentEvent::Dropped {
-            count: OBSERVER_BUFFER as u64 + extra - 1
-        })
+        seen[0],
+        ExperimentEvent::Dropped {
+            count: u64::from(extra)
+        }
     );
+    // The oldest were dropped: the first one left is the one after them.
+    assert_eq!(seen[1], started(extra));
+    assert_eq!(seen.last(), Some(&started(total - 1)));
 }
 
 #[tokio::test]

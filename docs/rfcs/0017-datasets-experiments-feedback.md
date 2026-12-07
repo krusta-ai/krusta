@@ -822,7 +822,9 @@ Execution rules:
    most 10 000 items (`invalid_input` otherwise).
 2. Each attempt runs the target under `item_timeout_ms`, then the item's scorers
    concurrently, each under its own `scorer_timeout_ms`; a scorer past it gives
-   `not_scorable`. A retry starts a fresh `MockSet`.
+   `not_scorable`. A retry starts a fresh `MockSet`. A panic in user code counts as its
+   failure: a target's fails the attempt with `internal` (not retried), a scorer's gives
+   `not_scorable` and a hook's is a failure of that hook.
 3. `cancel` stops scheduling new items and cancels the running ones (their status is
    `cancelled`); the experiment ends `Cancelled`.
 4. Hooks: each call runs under `hook_timeout_ms`; running past it is a failure of that

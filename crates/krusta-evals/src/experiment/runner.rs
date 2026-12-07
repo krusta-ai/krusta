@@ -3,13 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use futures_util::future::{Either, join_all, select};
 use futures_util::stream::{self, StreamExt};
-use krusta_core::cancel::CancellationToken;
+use krusta_core::cancel::{CancelOnDrop, CancellationToken};
 use krusta_core::dataset::{DatasetItem, DatasetVersion, MockSet, UnmockedToolPolicy};
 use krusta_core::experiment::{
     CreateExperimentRequest, Experiment, ExperimentConfig, ExperimentError, ExperimentEvent,
@@ -22,6 +24,7 @@ use krusta_core::score::{ScoreInput, ScoreResult, Scorer};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use super::{EvalTarget, ExperimentHooks, ExperimentObserver, ExperimentReport, TargetContext};
@@ -172,7 +175,8 @@ impl ExperimentRunner {
     /// and there may be at most [`MAX_RUN_ITEMS`]; `invalid_input` otherwise. The report
     /// holds every item result, by item id.
     ///
-    /// Errors only on that input: a failing target, scorer or hook shows in the report.
+    /// Errors only on that input, or with `internal` when called outside a Tokio runtime:
+    /// a failing or panicking target, scorer or hook shows in the report.
     pub async fn run_items(
         &self,
         mut items: Vec<DatasetItem>,
@@ -183,9 +187,11 @@ impl ExperimentRunner {
         let inner = Arc::clone(&self.inner);
         // The spawned task owns the run: dropping this future cancels it (the guard) but
         // never aborts it, so `after_all` still runs (AGENTS.md rule 33).
-        let token = CancellationToken::new();
-        let guard = CancelOnDrop(token.clone());
-        let task = tokio::spawn(run_experiment(inner, items, cancel, token));
+        let runtime = Handle::try_current().map_err(|err| {
+            Error::internal("an experiment runs on a Tokio runtime").with_source(err)
+        })?;
+        let guard = CancelOnDrop::new(CancellationToken::new());
+        let task = runtime.spawn(run_experiment(inner, items, cancel, guard.token().clone()));
         let report = task.await;
         drop(guard);
         report.map_err(|err| Error::internal("the experiment task failed").with_source(err))?
@@ -321,15 +327,6 @@ impl ExperimentRunnerBuilder {
     }
 }
 
-/// Cancels the run's own token when the caller's future is dropped.
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// Converts a duration in milliseconds from the config.
 fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -340,13 +337,21 @@ async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> 
     tokio::time::timeout(limit, work).await.ok()
 }
 
-/// Runs a hook under the hook timeout; running past it is a failure of the hook.
+/// Runs user code, turning a panic into an `internal` error that names `what`.
+async fn unwinding<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
+    AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(Error::internal(format!("{what} panicked"))))
+}
+
+/// Runs a hook under the hook timeout; running past it, or panicking, is a failure of
+/// the hook.
 async fn hook(limit: Duration, what: &str, work: impl Future<Output = Result<()>>) -> Result<()> {
-    within(limit, work).await.unwrap_or_else(|| {
-        Err(Error::timeout(format!(
-            "the `{what}` hook ran past its timeout"
-        )))
-    })
+    let name = format!("the `{what}` hook");
+    within(limit, unwinding(&name, work))
+        .await
+        .unwrap_or_else(|| Err(Error::timeout(format!("{name} ran past its timeout"))))
 }
 
 /// The whole run, in its own task.
@@ -376,6 +381,7 @@ async fn run_experiment(
         None => Ok(()),
     };
     let mut results = Vec::new();
+    experiment.summary.total = u64::try_from(items.len()).unwrap_or(u64::MAX);
     if let Err(err) = before_all {
         experiment.apply_transition(
             ExperimentStatus::Failed,
@@ -390,9 +396,8 @@ async fn run_experiment(
         events.send(ExperimentEvent::ExperimentStarted {
             experiment: Box::new(experiment.clone()),
         });
-        let concurrency = usize::try_from(inner.config.concurrency)
-            .unwrap_or(usize::MAX)
-            .max(1);
+        // `build` checked it is 1 to 64.
+        let concurrency = usize::try_from(inner.config.concurrency).unwrap_or(usize::MAX);
         results = stream::iter(items)
             .map(|item| run_item(&inner, &experiment.id, item, &token, &events))
             .buffer_unordered(concurrency)
@@ -413,11 +418,14 @@ async fn run_experiment(
         && experiment.status == ExperimentStatus::Completed
     {
         // Only a completed experiment turns failed: never replace an earlier outcome.
-        experiment.status = ExperimentStatus::Failed;
-        experiment.error = Some(ExperimentError::new(
-            err.code(),
-            format!("after_all: {}", err.message()),
-        ));
+        experiment.apply_transition(
+            ExperimentStatus::Failed,
+            Some(ExperimentError::new(
+                err.code(),
+                format!("after_all: {}", err.message()),
+            )),
+            Timestamp::now(),
+        );
     }
     experiment.summary.duration_ms = elapsed_ms(started.elapsed());
     events.send(ExperimentEvent::ExperimentFinished {
@@ -571,6 +579,17 @@ async fn attempts(
     }
     let mut attempt = 1;
     loop {
+        if token.is_cancelled() {
+            // Cancelled before this attempt (a retry) started: it never runs.
+            let mut result = ItemResult::new(
+                experiment_id.clone(),
+                item.id.clone(),
+                item.version,
+                ItemStatus::Cancelled,
+            );
+            result.attempts = attempt - 1;
+            return result;
+        }
         events.send(ExperimentEvent::ItemStarted {
             item_id: item.id.clone(),
             attempt,
@@ -611,7 +630,7 @@ async fn run_attempt(
         Arc::clone(&mocks),
         attempt_token.clone(),
     );
-    let target_run = pin!(inner.target.run(item, ctx));
+    let target_run = pin!(unwinding("the target", inner.target.run(item, ctx)));
     let cancelled = pin!(token.cancelled());
     let run = within(
         millis(inner.config.item_timeout_ms),
@@ -645,9 +664,17 @@ async fn run_attempt(
     if score_input.expected.is_none() {
         score_input.expected.clone_from(&item.ground_truth);
     }
-    result.scores = score(inner, item, &score_input).await;
+    let scoring = pin!(score(inner, item, &score_input));
+    let Either::Left((scores, _)) = select(scoring, pin!(token.cancelled())).await else {
+        result.status = ItemStatus::Cancelled;
+        return Attempt::Done(Box::new(result));
+    };
     if inner.config.persistence.keeps_output() {
+        result.scores = scores;
         result.output = Some(output.output);
+    } else {
+        // Reasons and details may quote the output (RFC 0017, `Persistence`).
+        result.scores = scores.into_iter().map(ScoreResult::redacted).collect();
     }
     result.run_id = output.run_id;
     result.trace_id = output.trace_id;
@@ -688,7 +715,8 @@ fn target_failed(
     Attempt::Done(Box::new(result))
 }
 
-/// Runs the item's scorers concurrently, each under the scorer timeout.
+/// Runs the item's scorers concurrently, each under the scorer timeout; a scorer past it,
+/// failing or panicking gives `not_scorable`.
 async fn score(inner: &Inner, item: &DatasetItem, input: &ScoreInput) -> Vec<ScoreResult> {
     let limit = millis(inner.config.scorer_timeout_ms);
     let chosen = inner
@@ -697,7 +725,7 @@ async fn score(inner: &Inner, item: &DatasetItem, input: &ScoreInput) -> Vec<Sco
         .filter(|scorer| item.scorers.is_empty() || item.scorers.contains(&scorer.info().name));
     join_all(chosen.map(|scorer| async move {
         let name = scorer.info().name.clone();
-        match within(limit, scorer.score(input)).await {
+        match within(limit, unwinding("the scorer", scorer.score(input))).await {
             Some(Ok(result)) => result,
             Some(Err(err)) => ScoreResult::not_scorable(name, err.message().to_owned()),
             None => ScoreResult::not_scorable(name, "the scorer ran past its timeout"),
@@ -757,17 +785,29 @@ impl Events {
     }
 
     /// Delivers what is queued, then stops the delivery task.
-    async fn finish(self) {
+    async fn finish(mut self) {
+        self.close();
+        if let Some(task) = self.task.take() {
+            // An observer that panicked loses its remaining events, nothing else.
+            let _ = task.await;
+        }
+    }
+
+    /// Tells the delivery task to stop once the queue is drained.
+    fn close(&self) {
         if let Some(queue) = &self.queue {
             if let Ok(mut state) = queue.state.lock() {
                 state.closed = true;
             }
             queue.notify.notify_one();
         }
-        if let Some(task) = self.task {
-            // An observer that panicked loses its remaining events, nothing else.
-            let _ = task.await;
-        }
+    }
+}
+
+impl Drop for Events {
+    /// Stops the delivery task even when the run unwinds before `finish`.
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

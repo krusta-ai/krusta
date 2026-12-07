@@ -319,6 +319,35 @@ impl ScoreResult {
             Self::Unknown => None,
         }
     }
+
+    /// The result with what may quote the graded output taken out, for an experiment
+    /// that keeps scores only (`Persistence::ScoresOnly`): a score keeps its value and
+    /// label but loses its `reason` and `details`, and a `not_scorable` reason reads
+    /// "redacted".
+    ///
+    /// ```
+    /// use krusta_core::id::ScorerName;
+    /// use krusta_core::score::ScoreResult;
+    ///
+    /// let judge = ScorerName::from_static("faithfulness");
+    /// let result = ScoreResult::not_scorable(judge.clone(), "the answer says: ...");
+    /// assert_eq!(result.redacted(), ScoreResult::not_scorable(judge, "redacted"));
+    /// ```
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        match self {
+            Self::Scored(mut score) => {
+                score.reason = None;
+                score.details = Map::new();
+                Self::Scored(score)
+            }
+            Self::NotScorable(mut not_scorable) => {
+                "redacted".clone_into(&mut not_scorable.reason);
+                Self::NotScorable(not_scorable)
+            }
+            Self::Unknown => Self::Unknown,
+        }
+    }
 }
 
 impl From<Score> for ScoreResult {
