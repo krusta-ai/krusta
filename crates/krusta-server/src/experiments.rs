@@ -1,0 +1,243 @@
+//! Experiment routes (RFC 0017, "HTTP routes"): read, list, cancel, delete and compare
+//! experiments, and read the results of their items, in the caller's tenant.
+//! Experiments quote agent answers, so they are a tenant-wide tool: with authentication
+//! on every route needs a tenant-level owner
+//! ([`require_tenant_owner`](crate::access::require_tenant_owner)).
+//!
+//! Status changes go through the store's conditional writes, so these routes, the runner
+//! and recovery never overwrite each other: a cancel only sets `cancel_requested`, which
+//! the server that runs the experiment sees when it renews its lease, and a delete of an
+//! experiment that is not terminal first takes its lease, so it never deletes one that a
+//! live server still runs.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use krusta_core::claim::ClaimTtl;
+use krusta_core::connector::ExperimentStore;
+use krusta_core::experiment::{
+    CompareExperimentsRequest, Experiment, ExperimentClaimOutcome, ExperimentComparison, ItemResult,
+};
+use krusta_core::id::{DatasetId, ExperimentId, TenantId, WorkerId};
+use krusta_core::page::Page;
+use krusta_core::runner::RequestContext;
+use krusta_core::{Error, ErrorCode};
+use serde::Deserialize;
+
+use crate::access::{require_tenant_owner, tenant_owner_only};
+use crate::auth::CallerContext;
+use crate::error::ApiError;
+use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
+use crate::state::ServerState;
+
+/// The experiment routes, under `/v1`.
+pub(crate) fn routes() -> Router<ServerState> {
+    Router::new()
+        .route("/experiments", get(list_experiments))
+        .route("/experiments/compare", post(compare_experiments))
+        .route(
+            "/experiments/{experiment_id}",
+            get(get_experiment).delete(delete_experiment),
+        )
+        .route(
+            "/experiments/{experiment_id}/cancel",
+            post(cancel_experiment),
+        )
+        .route("/experiments/{experiment_id}/items", get(list_item_results))
+        // Runs before any extractor, so a caller without the role is refused before its
+        // body or query is read.
+        .route_layer(middleware::from_fn(tenant_owner_only))
+}
+
+/// The experiment store and the caller's tenant. [`tenant_owner_only`] has already
+/// checked the role; checking it again here is a cheap backstop.
+fn experiments(
+    state: &ServerState,
+    context: &RequestContext,
+) -> ApiResult<(Arc<dyn ExperimentStore>, TenantId)> {
+    require_tenant_owner(context)?;
+    let store = state
+        .experiments()
+        .ok_or_else(|| ApiError(Error::unsupported("this server does not keep experiments")))?;
+    Ok((Arc::clone(store), context.caller.scope.tenant_id.clone()))
+}
+
+/// Reads the experiment `id`, `not_found` when absent.
+async fn read(
+    store: &dyn ExperimentStore,
+    tenant: &TenantId,
+    id: &ExperimentId,
+) -> ApiResult<Experiment> {
+    Ok(store
+        .get_experiment(tenant, id)
+        .await?
+        .ok_or_else(|| Error::not_found("experiment", id))?)
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    dataset_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+async fn list_experiments(
+    State(state): State<ServerState>,
+    CallerContext(context): CallerContext,
+    ApiQuery(query): ApiQuery<ListQuery>,
+) -> ApiResult<Json<Page<Experiment>>> {
+    let (store, tenant) = experiments(&state, &context)?;
+    let dataset: Option<DatasetId> = query.dataset_id.map(id).transpose()?;
+    let page = page(query.limit, query.cursor)?;
+    Ok(Json(
+        store
+            .list_experiments(&tenant, dataset.as_ref(), &page)
+            .await?,
+    ))
+}
+
+async fn get_experiment(
+    State(state): State<ServerState>,
+    ApiPath(experiment_id): ApiPath<String>,
+    CallerContext(context): CallerContext,
+) -> ApiResult<Json<Experiment>> {
+    let (store, tenant) = experiments(&state, &context)?;
+    let experiment_id: ExperimentId = id(experiment_id)?;
+    Ok(Json(read(store.as_ref(), &tenant, &experiment_id).await?))
+}
+
+/// Asks the server that runs the experiment to cancel it, and answers the experiment
+/// with `cancel_requested` set. A terminal experiment is `conflict`, as a terminal run
+/// is.
+async fn cancel_experiment(
+    State(state): State<ServerState>,
+    ApiPath(experiment_id): ApiPath<String>,
+    CallerContext(context): CallerContext,
+) -> ApiResult<Json<Experiment>> {
+    let (store, tenant) = experiments(&state, &context)?;
+    let experiment_id: ExperimentId = id(experiment_id)?;
+    let experiment = read(store.as_ref(), &tenant, &experiment_id).await?;
+    refuse_terminal(&experiment)?;
+    store.request_cancel(&tenant, &experiment_id).await?;
+    // Read again: the experiment may have finished meanwhile, which the answer shows.
+    Ok(Json(read(store.as_ref(), &tenant, &experiment_id).await?))
+}
+
+fn refuse_terminal(experiment: &Experiment) -> ApiResult<()> {
+    if experiment.status.is_terminal() {
+        return Err(ApiError(Error::conflict(format!(
+            "experiment `{}` is already {}",
+            experiment.id,
+            experiment.status.as_str()
+        ))));
+    }
+    Ok(())
+}
+
+/// Deletes the experiment, its item results and its score records. An experiment that is
+/// not terminal is deleted only when no live server holds its lease: the route takes the
+/// lease itself first, so the runner of a lapsed experiment (whose writes are refused
+/// once it is gone) cannot be mistaken for a live one. One still held answers
+/// `conflict` (cancel it first). Deleting an unknown experiment answers `204`.
+async fn delete_experiment(
+    State(state): State<ServerState>,
+    ApiPath(experiment_id): ApiPath<String>,
+    CallerContext(context): CallerContext,
+) -> ApiResult<StatusCode> {
+    let (store, tenant) = experiments(&state, &context)?;
+    let experiment_id: ExperimentId = id(experiment_id)?;
+    let Some(experiment) = store.get_experiment(&tenant, &experiment_id).await? else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if !experiment.status.is_terminal() {
+        take_lease(store.as_ref(), &tenant, &experiment_id).await?;
+    }
+    store.delete_experiment(&tenant, &experiment_id).await?;
+    // Scores may live in another backend, so they are deleted here too (RFC 0017).
+    if let Some(scores) = state.scores() {
+        scores
+            .delete_experiment_scores(&tenant, &experiment_id)
+            .await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes the lease of a non-terminal experiment for a worker of its own, so no other
+/// server may claim it while it is deleted. `conflict` when a live server holds it. A
+/// store that keeps no leases runs no experiment (the runner claims one before it
+/// starts), so there is nothing to wait for; an experiment that turned terminal or
+/// vanished meanwhile is deleted like any other.
+async fn take_lease(
+    store: &dyn ExperimentStore,
+    tenant: &TenantId,
+    experiment_id: &ExperimentId,
+) -> ApiResult<()> {
+    let claimed = store
+        .claim_experiment(
+            tenant,
+            experiment_id,
+            &WorkerId::generate(),
+            ClaimTtl::DEFAULT,
+        )
+        .await;
+    match claimed {
+        Ok(ExperimentClaimOutcome::Claimed(_) | ExperimentClaimOutcome::Finished) => Ok(()),
+        // `Held`, or an outcome a newer core added: refuse rather than delete what may
+        // still run.
+        Ok(_) => Err(ApiError(Error::conflict(format!(
+            "experiment `{experiment_id}` is running; cancel it before deleting it"
+        )))),
+        Err(err) if matches!(err.code(), ErrorCode::Unsupported | ErrorCode::NotFound) => Ok(()),
+        Err(err) => Err(ApiError(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    #[serde(default = "default_limit")]
+    limit: u32,
+    cursor: Option<String>,
+}
+
+/// The results of the experiment's items, by item id, each with its scores. An unknown
+/// experiment is `not_found`.
+async fn list_item_results(
+    State(state): State<ServerState>,
+    ApiPath(experiment_id): ApiPath<String>,
+    CallerContext(context): CallerContext,
+    ApiQuery(query): ApiQuery<PageQuery>,
+) -> ApiResult<Json<Page<ItemResult>>> {
+    let (store, tenant) = experiments(&state, &context)?;
+    let experiment_id: ExperimentId = id(experiment_id)?;
+    let page = page(query.limit, query.cursor)?;
+    // The store answers an empty page for an unknown experiment.
+    read(store.as_ref(), &tenant, &experiment_id).await?;
+    Ok(Json(
+        store
+            .list_item_results(&tenant, &experiment_id, &page)
+            .await?,
+    ))
+}
+
+async fn compare_experiments(
+    State(state): State<ServerState>,
+    CallerContext(context): CallerContext,
+    ApiJson(request): ApiJson<CompareExperimentsRequest>,
+) -> ApiResult<Json<ExperimentComparison>> {
+    let (store, tenant) = experiments(&state, &context)?;
+    request.validate()?;
+    let comparison = store
+        .compare_experiments(
+            &tenant,
+            &request.baseline,
+            &request.experiments,
+            &request.page(),
+        )
+        .await?;
+    Ok(Json(comparison))
+}

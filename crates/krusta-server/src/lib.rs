@@ -17,8 +17,8 @@
 //!
 //! What it gives you:
 //!
-//! - JSON routes for agents, runs, threads, traces, datasets, feedback and scores under
-//!   `/v1`.
+//! - JSON routes for agents, runs, threads, traces, datasets, experiments, feedback and
+//!   scores under `/v1`.
 //! - Runs that outlive the request, streamed as Server-Sent Events. A client that loses
 //!   the connection reconnects to `/v1/runs/{id}/events` with `Last-Event-ID` and gets
 //!   exactly the events it missed ([`StreamConfig`] bounds what is kept).
@@ -34,6 +34,7 @@ mod auth;
 mod claims;
 mod datasets;
 mod error;
+mod experiments;
 mod recovery;
 mod routes;
 mod runs;
@@ -56,7 +57,9 @@ use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::routing::Route;
-use krusta_core::connector::{AuditSink, DatasetStore, ScoreStore, Store, TraceStore};
+use krusta_core::connector::{
+    AuditSink, DatasetStore, ExperimentStore, ScoreStore, Store, TraceStore,
+};
 use krusta_core::memory::MemoryStore;
 use krusta_core::observe::RetentionPolicy;
 use krusta_core::runner::AgentRunner;
@@ -249,6 +252,21 @@ impl ServerBuilder {
     /// ([`trace_store`](Self::trace_store)).
     pub fn scores(mut self, scores: Arc<dyn ScoreStore>) -> Self {
         self.evals.scores = Some(scores);
+        self
+    }
+
+    /// Serves `/v1/experiments` from `experiments` (RFC 0017): list (by dataset), read,
+    /// cancel, delete and compare experiments, and read the results of their items.
+    /// Without it those routes answer `unsupported`. Like datasets, experiments are a
+    /// tenant-wide tool: with authentication on the routes need the `owner` role at the
+    /// tenant level and answer `policy_denied` to anyone else.
+    ///
+    /// A cancel sets `cancel_requested`; the server that runs the experiment sees it when
+    /// it renews its lease. Deleting an experiment that is not terminal answers `conflict`
+    /// while a live server holds its lease. A delete also removes the experiment's score
+    /// records from the [`scores`](Self::scores) store, when there is one.
+    pub fn experiments(mut self, experiments: Arc<dyn ExperimentStore>) -> Self {
+        self.evals.experiments = Some(experiments);
         self
     }
 
