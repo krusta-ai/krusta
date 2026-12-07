@@ -206,6 +206,13 @@
         }
       ]
     },
+    "DatasetItemId": {
+      "description": "Identifier of a dataset item.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
     "ErrorBody": {
       "description": "Error as it travels on the wire (HTTP response bodies, `error` events).",
       "properties": {
@@ -313,6 +320,31 @@
           "type": "string"
         }
       ]
+    },
+    "ExperimentId": {
+      "description": "Identifier of a experiment.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ExperimentRef": {
+      "description": "The experiment item a run belongs to. Stored on the run, so recovery skips it, online\nscoring ignores it, and the trace shows where it came from.",
+      "properties": {
+        "experiment_id": {
+          "$ref": "#/$defs/ExperimentId",
+          "description": "The experiment."
+        },
+        "item_id": {
+          "$ref": "#/$defs/DatasetItemId",
+          "description": "The dataset item the run is for."
+        }
+      },
+      "required": [
+        "experiment_id",
+        "item_id"
+      ],
+      "type": "object"
     },
     "MediaSource": {
       "description": "Where the bytes of a media part come from.\n\nOnly the server writes [`Blob`](Self::Blob) references: client input that contains one,\nor a source this version does not know, is rejected (RFC 0012, \"Content by reference\").",
@@ -571,6 +603,17 @@
             }
           ],
           "description": "Set exactly when `status` is `failed`; a run with `error` and any other status (or\n`failed` without `error`) is invalid and rejected."
+        },
+        "experiment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExperimentRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The experiment item the run belongs to, when an experiment started it (RFC 0017).\nRecovery never restarts such a run, and online scoring ignores it."
         },
         "id": {
           "$ref": "#/$defs/RunId",

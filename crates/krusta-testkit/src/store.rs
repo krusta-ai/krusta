@@ -9,7 +9,10 @@ pub mod journal;
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
 use krusta_core::connector::{Checkpoint, QueuedRun, Resource, Store, Thread};
-use krusta_core::id::{AgentId, ProjectId, ResourceId, RunId, TenantId, ThreadId, UserId};
+use krusta_core::experiment::ExperimentRef;
+use krusta_core::id::{
+    AgentId, DatasetItemId, ExperimentId, ProjectId, ResourceId, RunId, TenantId, ThreadId, UserId,
+};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
 use krusta_core::principal::{Caller, Principal};
@@ -292,6 +295,10 @@ pub async fn put_run_upserts(store: impl Store) {
     run.usage_through_seq = Some(3);
     run.trace_id = Some(TraceId::from_u128(1));
     run.root_span_id = Some(SpanId::from_u64(2));
+    run.experiment = Some(ExperimentRef::new(
+        ExperimentId::try_from("exp_1").expect("ExperimentId"),
+        DatasetItemId::try_from("dsi_1").expect("DatasetItemId"),
+    ));
     run.pause_with(RunPause::UncertainEffect { seq: 4 })
         .expect("Run::pause_with");
     store.put_run(&run).await.expect("put_run (paused)");
