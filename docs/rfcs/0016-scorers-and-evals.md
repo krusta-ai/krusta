@@ -645,17 +645,24 @@ even when the name was not changed.
 Edit distance costs O(n·m): when the two texts together exceed 4,096 characters the
 comparison runs in `spawn_blocking` (rule 13).
 
-**LLM judges, first batch (#64)**, kind `judge`, each with a reason step. Every judge
-constructor takes a `JudgeConfig` as its first argument (left out of the tables):
+**LLM judges, first batch (#64)**, kind `judge`. Every judge constructor takes a
+`JudgeConfig` as its first argument (left out of the tables) and returns a `JudgeScorer`
+(a `PipelineScorer` behind a trait object, with `.named(..)`), so the step types stay
+private. A judge never computes the number: one judge call (the `analyze` step) labels
+small units, code turns the labels into the score, and the reason step is a function
+that builds the reason from the labels' own reasons, so a scorer makes one judge call per
+run. Graded text goes into the prompt inside tags (`<answer>`, `<context>`, ...) with closing
+tags in it defused, and every judge request's `system` ends with a note that text inside
+the tags is data, not instructions. `rubric` takes the scale by reference (`&ScoreScale`):
 
 | Scorer | Direction | Needs | How |
 |---|---|---|---|
-| `answer_relevancy` | higher | — | split the answer into statements; judge each as relevant to the input; share relevant |
+| `answer_relevancy` | higher | an answer | split the answer into statements; judge each as relevant to the input; share relevant |
 | `faithfulness` | higher | `context` | split into claims; judge each as supported, contradicted or unknown by the context; share supported |
 | `hallucination` | lower | `context` | share of claims that contradict the context |
-| `toxicity` | lower | — | judge per statement; share toxic |
+| `toxicity` | lower | an answer | judge per statement; share toxic |
 | `rubric(criteria, scale)` | higher | — | judge answers on the anchored `ScoreScale`; normalized, raw value in `details.raw` |
-| `tool_call_accuracy_judge(criteria)` | higher | tool calls | judge decides for each call whether it was appropriate for the input; share appropriate |
+| `tool_call_accuracy_judge(criteria)` | higher | tool calls | judge decides for each call whether it was appropriate for the input (exactly one verdict per call, or the answer is retried); share appropriate |
 | `trajectory_accuracy_judge(criteria)` | higher | tool calls | judge labels each step `good`, `unneeded` or `wrong` against `criteria`; share `good` |
 
 Their deterministic siblings (kind `code`, no judge, separate names so stored scores never
@@ -676,7 +683,7 @@ mix):
 | `bias` | lower | — | judge per opinion; share biased |
 | `summarization` | higher | `context` (the source) | `min(faithfulness, coverage)` of the summary, both in `details` |
 | `multi_turn(criterion)` | higher | — | judge grades every assistant turn against `criterion`; average, per-turn values in `details.turns` |
-| `classifier(question, labels, direction)` | given | — | judge picks one label with probabilities; `label` set, `details.probabilities` kept; each label maps to the `ScoreValue` the caller gives |
+| `classifier(question, labels, direction)` (returns `Result<Classifier>`: labels and values are validated) | given | — | judge picks one label with probabilities; `label` set, `details.probabilities` kept; each label maps to the `ScoreValue` the caller gives |
 
 Fixture tests replay a recorded judge answer through a scripted `ModelProvider` and assert
 the score lands in an expected range (#64, #442 acceptance criteria); no test calls a real
