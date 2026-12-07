@@ -20,13 +20,20 @@ doc = false
 
 [dependencies]
 krusta-core = { workspace = true, default-features = false }
-# `krusta studio` serves the Studio router; the only command with an async runtime.
+# `krusta traces` reads a running server over the HTTP API.
+krusta-client.workspace = true
+# `krusta studio` serves the Studio router; it and `krusta traces` run on Tokio.
 axum = { workspace = true, features = ["http1", "tokio"] }
 krusta-studio.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+# `tests/traces.rs` runs `krusta traces` against a real server.
+krusta-server.workspace = true
 
 [lints]
 workspace = true

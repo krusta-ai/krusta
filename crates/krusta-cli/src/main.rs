@@ -1,5 +1,5 @@
 //! The `krusta` command: `krusta new`, `krusta dev`, `krusta build` and `krusta studio`
-//! (RFC 0005).
+//! (RFC 0005), and `krusta traces` (RFC 0013).
 //!
 //! The CLI never links against the app. It builds it with Cargo and talks to it through
 //! environment variables (`KRUSTA_MODE`, `KRUSTA_ADDR`, `KRUSTA_PROJECT_DIR`) and
@@ -20,6 +20,7 @@ mod dev;
 mod new;
 mod project;
 mod studio;
+mod traces;
 mod watch;
 
 use std::process::ExitCode;
@@ -85,6 +86,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             Ok(())
         }
         Command::Studio(studio_args) => studio::run(&studio_args),
+        Command::Traces(traces_args) => traces::run(&traces_args),
     }
 }
 
