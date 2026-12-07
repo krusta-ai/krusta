@@ -4,7 +4,7 @@
 
 use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
-use krusta_core::connector::{Store, Thread};
+use krusta_core::connector::{Store, Thread, ThreadFilter};
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
@@ -28,16 +28,32 @@ pub(crate) async fn owned_thread(
 }
 
 /// The threads of `resource` in `store`'s tenant (the caller's) that `caller` owns. A
-/// resource id is scoped by its owner (RFC 0006, "Resources"): other callers' threads of
-/// the same id are left out, so a page can hold fewer than `page.limit` items while
-/// `next_cursor` is set.
+/// resource id is scoped by its owner (RFC 0006, "Resources"), so the store lists the
+/// caller's resource ([`ThreadFilter`] with the caller's key) and pages are full. A caller
+/// without a principal (authentication off) lists the resource with no owner; one whose
+/// subject has no key owns nothing and gets an empty page.
 pub(crate) async fn list_owned_threads(
     store: &Scoped<'_, dyn Store>,
     resource: &ResourceId,
     page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<Thread>> {
-    let mut threads = store.list_threads(resource, page).await?;
+    let owner = match &caller.caller.principal {
+        None => None,
+        Some(principal) => match principal.key() {
+            Some(key) => Some(key),
+            None => {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+        },
+    };
+    let filter = ThreadFilter::resource(resource.clone()).owned_by(owner);
+    let mut threads = store.list_threads(&filter, page).await?;
+    // The store already filtered by owner; checking again keeps a store that ignores the
+    // filter from showing another caller's thread.
     threads
         .items
         .retain(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()));

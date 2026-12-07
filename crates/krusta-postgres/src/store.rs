@@ -6,7 +6,7 @@ use krusta_core::claim::{
     ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
 };
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadFilter, ThreadStore, decode_stored,
     ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
@@ -106,8 +106,9 @@ impl ThreadStore for PostgresStore {
         let inserted = execute(
             &self.pool,
             "INSERT INTO krusta_threads \
-             (id, resource_id, title, metadata, created_at, owner, tenant_id) \
-             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT, $6::JSONB, $7::TEXT) \
+             (id, resource_id, title, metadata, created_at, owner, tenant_id, owner_key) \
+             VALUES ($1::TEXT, $2::TEXT, $3::TEXT, $4::JSONB, $5::BIGINT, $6::JSONB, $7::TEXT, \
+                     $8::TEXT) \
              ON CONFLICT (tenant_id, id) DO NOTHING",
             &[
                 &thread.id.as_str(),
@@ -117,6 +118,7 @@ impl ThreadStore for PostgresStore {
                 &thread.created_at.as_millis(),
                 &thread.owner.as_ref().map(Json),
                 &thread.tenant_id.as_str(),
+                &thread.owner_key(),
             ],
         )
         .await?;
@@ -147,7 +149,7 @@ impl ThreadStore for PostgresStore {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         let after = page
@@ -157,18 +159,24 @@ impl ThreadStore for PostgresStore {
             .transpose()?;
         // Newest first, the id breaks ties (same order as `MemoryStore`). The first page and
         // the following ones use separate statements, so the keyset bound is a plain
-        // condition the index on (tenant_id, resource_id, created_at DESC, id) serves, even
-        // with a generic plan.
+        // condition the index on (tenant_id, owner_key, resource_id, created_at DESC, id)
+        // serves, even with a generic plan.
         let rows = match after {
             None => {
                 query(
                     &self.pool,
                     &format!(
                         "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                         WHERE tenant_id = $1::TEXT AND resource_id = $2::TEXT \
-                         ORDER BY created_at DESC, id ASC LIMIT $3::BIGINT"
+                         WHERE tenant_id = $1::TEXT AND owner_key = $2::TEXT \
+                           AND resource_id = $3::TEXT \
+                         ORDER BY created_at DESC, id ASC LIMIT $4::BIGINT"
                     ),
-                    &[&tenant.as_str(), &resource.as_str(), &page.limit_plus_one()],
+                    &[
+                        &tenant.as_str(),
+                        &filter.owner_key(),
+                        &filter.resource_id.as_str(),
+                        &page.limit_plus_one(),
+                    ],
                 )
                 .await?
             }
@@ -177,14 +185,16 @@ impl ThreadStore for PostgresStore {
                     &self.pool,
                     &format!(
                         "SELECT {THREAD_COLUMNS} FROM krusta_threads \
-                         WHERE tenant_id = $1::TEXT AND resource_id = $2::TEXT \
-                           AND (created_at < $3::BIGINT \
-                                OR (created_at = $3::BIGINT AND id > $4::TEXT)) \
-                         ORDER BY created_at DESC, id ASC LIMIT $5::BIGINT"
+                         WHERE tenant_id = $1::TEXT AND owner_key = $2::TEXT \
+                           AND resource_id = $3::TEXT \
+                           AND (created_at < $4::BIGINT \
+                                OR (created_at = $4::BIGINT AND id > $5::TEXT)) \
+                         ORDER BY created_at DESC, id ASC LIMIT $6::BIGINT"
                     ),
                     &[
                         &tenant.as_str(),
-                        &resource.as_str(),
+                        &filter.owner_key(),
+                        &filter.resource_id.as_str(),
                         &created_at.as_millis(),
                         &id,
                         &page.limit_plus_one(),

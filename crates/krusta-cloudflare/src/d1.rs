@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, ensure_same_tenant,
-    resource_owner_key,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadFilter, ThreadStore,
+    ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
@@ -20,8 +20,43 @@ use serde_json::{Map, Value};
 use crate::client::{ApiFailure, CloudflareClient};
 
 /// The schema version this release writes into `krusta_schema`. Version 1 is the schema
-/// of earlier releases, which recorded no version; version 2 keys every table by tenant.
-const SCHEMA_VERSION: i64 = 2;
+/// of earlier releases, which recorded no version; version 2 keys every table by tenant;
+/// version 3 keeps each thread's owner key ([`OWNER_KEY_MIGRATION`]).
+const SCHEMA_VERSION: i64 = 3;
+
+/// The version [`TENANT_MIGRATION`] brings the schema to.
+const TENANT_VERSION: i64 = 2;
+
+/// Schema version 3 (RFC 0011): threads are listed per resource, and a resource is keyed
+/// by tenant, owner and id, so `owner_key` keeps the owner part of that key next to the
+/// thread and `list_threads` filters by owner in the query. It holds the owner's key
+/// (`user:<id>`, `service_account:<id>`), an empty string for a thread with no owner, and
+/// NULL for an owner without a key (`unknown`, or a body this release cannot read), which
+/// no listing returns. An agent gets NULL too, as in `Thread::owner_key`. A second process
+/// running it at the same time fails on the `ALTER TABLE` and changes nothing. Stop
+/// processes of earlier releases first: a thread they create later has no owner key, and
+/// no listing returns it.
+const OWNER_KEY_MIGRATION: &[&str] = &[
+    "ALTER TABLE krusta_threads ADD COLUMN owner_key TEXT",
+    "UPDATE krusta_threads SET owner_key =
+        CASE
+            WHEN NOT json_valid(body) OR json_type(body) <> 'object' THEN NULL
+            WHEN json_type(body, '$.owner') IS NULL OR json_type(body, '$.owner') = 'null'
+                THEN ''
+            WHEN json_extract(body, '$.owner.type') = 'user'
+                 AND json_type(body, '$.owner.user_id') = 'text'
+                THEN 'user:' || json_extract(body, '$.owner.user_id')
+            WHEN json_extract(body, '$.owner.type') = 'service_account'
+                 AND json_type(body, '$.owner.service_account_id') = 'text'
+                THEN 'service_account:' || json_extract(body, '$.owner.service_account_id')
+        END",
+    // Serves `list_threads`: per tenant, owner and resource, newest first, id as
+    // tie-breaker.
+    "DROP INDEX IF EXISTS krusta_threads_by_tenant_resource",
+    "CREATE INDEX krusta_threads_by_tenant_owner_resource
+        ON krusta_threads (tenant_id, owner_key, resource_id, created_at DESC, id)",
+    "UPDATE krusta_schema SET version = 3 WHERE id = 0",
+];
 
 /// The tables of schema version 1, as earlier releases created them. Every statement is
 /// idempotent; [`D1Store::migrate`] runs them before [`TENANT_MIGRATION`] so a fresh
@@ -495,7 +530,9 @@ impl D1Store {
     /// releases (which recorded no version) are keyed by tenant (RFC 0011). Their rows go
     /// to the tenant recorded in their owner (or a queued run's context), or `default`, and
     /// earlier owners and contexts are rewritten in the current shape; messages and
-    /// checkpoints follow their thread and run.
+    /// checkpoints follow their thread and run. Version 3 then gives each thread the key of
+    /// its stored owner (RFC 0011), so threads are listed per owner and resource in the
+    /// query, in the same request.
     ///
     /// # All or nothing
     ///
@@ -546,6 +583,20 @@ impl D1Store {
                 ),
             ));
         }
+        let owner_keys = OWNER_KEY_MIGRATION
+            .iter()
+            .map(|sql| Statement::new(sql, Vec::new()));
+        if version == TENANT_VERSION {
+            return match self.batch(owner_keys.collect()).await {
+                Ok(_) => Ok(()),
+                // Another process migrated first: ours failed on `ALTER TABLE` and changed
+                // nothing.
+                Err(err) => match self.schema_version().await {
+                    Ok(SCHEMA_VERSION) => Ok(()),
+                    _ => Err(err),
+                },
+            };
+        }
         let tenants = self.check_tenant_migration().await?;
         let tenants = Value::from(tenants).to_string();
         let guard = TENANT_GUARD.replace(
@@ -560,6 +611,7 @@ impl D1Store {
                     .iter()
                     .map(|sql| Statement::new(sql, Vec::new())),
             )
+            .chain(owner_keys)
             .collect();
         match self.batch(statements).await {
             Ok(_) => Ok(()),
@@ -792,16 +844,23 @@ fn fetch_limit(page: &PageRequest) -> String {
 #[async_trait]
 impl ThreadStore for D1Store {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
+        let owner_key = thread.owner_key();
         let result = self
             .query(
-                "INSERT INTO krusta_threads (tenant_id, id, resource_id, created_at, body)
-                 VALUES (?1, ?2, ?3, CAST(?4 AS INTEGER), ?5) ON CONFLICT DO NOTHING",
+                // Parameters are strings, so `?7` says whether `?6` is a key or SQL NULL
+                // (an owner without a key, which no listing returns).
+                "INSERT INTO krusta_threads
+                     (tenant_id, id, resource_id, created_at, body, owner_key)
+                 VALUES (?1, ?2, ?3, CAST(?4 AS INTEGER), ?5, CASE ?7 WHEN 'key' THEN ?6 END)
+                 ON CONFLICT DO NOTHING",
                 vec![
                     thread.tenant_id.to_string(),
                     thread.id.to_string(),
                     thread.resource_id.to_string(),
                     thread.created_at.as_millis().to_string(),
                     to_json(thread)?,
+                    owner_key.clone().unwrap_or_default(),
+                    if owner_key.is_some() { "key" } else { "none" }.to_owned(),
                 ],
             )
             .await?;
@@ -827,31 +886,39 @@ impl ThreadStore for D1Store {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
         // Separate statements for the first page and the following ones, so the keyset
         // bound is a plain condition the index on
-        // (tenant_id, resource_id, created_at DESC, id) serves.
+        // (tenant_id, owner_key, resource_id, created_at DESC, id) serves.
         let mut threads: Vec<Thread> = match page.cursor.as_deref() {
             None => {
                 self.bodies(
-                    "SELECT body FROM krusta_threads WHERE tenant_id = ?1 AND resource_id = ?2
-                     ORDER BY created_at DESC, id ASC LIMIT CAST(?3 AS INTEGER)",
-                    vec![tenant.to_string(), resource.to_string(), fetch_limit(page)],
+                    "SELECT body FROM krusta_threads
+                     WHERE tenant_id = ?1 AND owner_key = ?2 AND resource_id = ?3
+                     ORDER BY created_at DESC, id ASC LIMIT CAST(?4 AS INTEGER)",
+                    vec![
+                        tenant.to_string(),
+                        filter.owner_key().to_owned(),
+                        filter.resource_id.to_string(),
+                        fetch_limit(page),
+                    ],
                 )
                 .await?
             }
             Some(cursor) => {
                 let ThreadCursor { created_at, id } = ThreadCursor::try_from(cursor)?;
                 self.bodies(
-                    "SELECT body FROM krusta_threads WHERE tenant_id = ?1 AND resource_id = ?2
-                       AND (created_at < CAST(?3 AS INTEGER)
-                            OR (created_at = CAST(?3 AS INTEGER) AND id > ?4))
-                     ORDER BY created_at DESC, id ASC LIMIT CAST(?5 AS INTEGER)",
+                    "SELECT body FROM krusta_threads
+                     WHERE tenant_id = ?1 AND owner_key = ?2 AND resource_id = ?3
+                       AND (created_at < CAST(?4 AS INTEGER)
+                            OR (created_at = CAST(?4 AS INTEGER) AND id > ?5))
+                     ORDER BY created_at DESC, id ASC LIMIT CAST(?6 AS INTEGER)",
                     vec![
                         tenant.to_string(),
-                        resource.to_string(),
+                        filter.owner_key().to_owned(),
+                        filter.resource_id.to_string(),
                         created_at.as_millis().to_string(),
                         id,
                         fetch_limit(page),

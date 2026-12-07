@@ -419,10 +419,10 @@ impl ThreadStore for StaleFirstRead {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.inner.list_threads(tenant, resource, page).await
+        self.inner.list_threads(tenant, filter, page).await
     }
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
         self.inner.delete_thread(tenant, id).await
@@ -493,10 +493,10 @@ impl ThreadStore for Scripted {
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &krusta_core::connector::ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.inner.list_threads(tenant, resource, page).await
+        self.inner.list_threads(tenant, filter, page).await
     }
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
         self.inner.delete_thread(tenant, id).await

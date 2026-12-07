@@ -3,7 +3,9 @@
 //! another tenant.
 
 use krusta_core::Result;
-use krusta_core::connector::{Checkpoint, QueuedRun, Resource, Store, Thread, ensure_same_tenant};
+use krusta_core::connector::{
+    Checkpoint, QueuedRun, Resource, Store, Thread, ThreadFilter, ensure_same_tenant,
+};
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -64,13 +66,13 @@ impl<'a, S: Store + ?Sized> Scoped<'a, S> {
         self.store.get_thread(&self.tenant, id).await
     }
 
-    /// Lists the threads of `resource`, newest first.
+    /// Lists the threads of `filter`'s resource, newest first.
     pub async fn list_threads(
         &self,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        self.store.list_threads(&self.tenant, resource, page).await
+        self.store.list_threads(&self.tenant, filter, page).await
     }
 
     /// Deletes thread `id` and its messages. Deleting a missing thread succeeds.

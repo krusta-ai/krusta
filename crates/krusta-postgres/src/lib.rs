@@ -124,8 +124,8 @@ use tokio_postgres::types::{FromSql, ToSql};
 /// The plain SQL of each backend's migrations, for teams that manage their schema with
 /// their own migration tool. Apply them in order: `STORE` is store version 1,
 /// `STORE_THREAD_OWNER` version 2, `STORE_QUEUED_RUNS` version 3, `STORE_TENANT` version 4,
-/// `STORE_RUN_CLAIMS` version 5. `VECTOR` is vector version 1 and `VECTOR_TENANT` version 2;
-/// `QUEUE` is queue version 1.
+/// `STORE_RUN_CLAIMS` version 5, `STORE_THREAD_OWNER_KEY` version 6. `VECTOR` is vector
+/// version 1 and `VECTOR_TENANT` version 2; `QUEUE` is queue version 1.
 /// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
 /// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
@@ -141,6 +141,11 @@ pub mod schema {
     /// Adds the `krusta_run_claims` and `krusta_leases` tables, the run claims and named
     /// leases of RFC 0012 (store version 5).
     pub const STORE_RUN_CLAIMS: &str = include_str!("sql/store_0005_run_claims.sql");
+    /// Adds `owner_key` to `krusta_threads`, so threads are listed per owner and resource
+    /// in the query (store version 6, RFC 0011). Stop processes of earlier releases
+    /// before migrating: a thread they create afterwards has no owner key, and no listing
+    /// returns it.
+    pub const STORE_THREAD_OWNER_KEY: &str = include_str!("sql/store_0006_thread_owner_key.sql");
     /// Tables of [`PostgresVectorStore`](crate::PostgresVectorStore), including
     /// `CREATE EXTENSION IF NOT EXISTS vector`.
     pub const VECTOR: &str = include_str!("sql/vector.sql");
@@ -315,6 +320,7 @@ impl Component {
                 schema::STORE_QUEUED_RUNS,
                 schema::STORE_TENANT,
                 schema::STORE_RUN_CLAIMS,
+                schema::STORE_THREAD_OWNER_KEY,
             ],
             Self::Vector => &[schema::VECTOR, schema::VECTOR_TENANT],
             Self::Queue => &[schema::QUEUE],

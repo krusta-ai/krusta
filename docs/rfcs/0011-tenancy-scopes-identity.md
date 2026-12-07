@@ -320,8 +320,8 @@ or inside the record it writes:
 pub trait ThreadStore: Send + Sync {
     async fn create_thread(&self, thread: &Thread) -> Result<()>;   // key from the record
     async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>>;
-    async fn list_threads(&self, scope: &Scope, filter: &ThreadFilter, page: &PageRequest)
-        -> Result<Page<Thread>>;
+    async fn list_threads(&self, tenant: &TenantId, filter: &ThreadFilter, page: &PageRequest)
+        -> Result<Page<Thread>>;   // a `Scope` once threads have projects (step 6)
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()>;
     async fn append_messages(&self, tenant: &TenantId, thread: &ThreadId, messages: &[Message])
         -> Result<()>;
@@ -333,16 +333,18 @@ pub trait ThreadStore: Send + Sync {
         -> Result<Option<Resource>>;
 }
 
-/// Filters for `list_threads`. All fields optional; none means every thread in scope.
+/// Which threads `list_threads` returns: those of one resource, `(tenant, owner, id)`.
+/// `#[non_exhaustive]`; built with `ThreadFilter::resource(id).owned_by(owner)`.
 pub struct ThreadFilter {
-    /// Matches `(owner, resource_id)`; without `owner`, the resource that has no owner
-    /// (as `get_resource(.., None, ..)`).
-    pub resource_id: Option<ResourceId>,
-    /// Only threads whose `owner.key()` is this. A thread's resource is
-    /// `(tenant_id, owner.key(), resource_id)`; there is no separate resource owner.
+    /// The resource id.
+    pub resource_id: ResourceId,
+    /// The owner's key; `None` is the resource that has no owner (as
+    /// `get_resource(.., None, ..)`). A thread's resource is `(tenant_id, owner key,
+    /// resource_id)`; there is no separate resource owner. A thread whose owner has no
+    /// key (`Unknown`) belongs to no resource and no filter lists it.
     pub owner: Option<PrincipalKey>,
-    /// The tree under this root, the root itself included.
-    pub root_id: Option<ThreadId>,
+    // With subthreads (step 6): `root_id: Option<ThreadId>`, the tree under this root,
+    // and an optional `resource_id`, for every thread of an owner or a tree.
 }
 
 #[async_trait]
@@ -678,8 +680,12 @@ Order of PRs, each small and with a test that fails without it:
    run follows its stored context, and earlier owners and contexts are rewritten in the
    current shape (`Principal`, `caller`), so they read back.
 5. Server: `Caller` from the `Authenticator`, `TenancyMode`, the `Scoped` handle, stored
-   resources, per-tenant limits.
-6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree.
+   resources, per-tenant limits. A new thread records its owner's `Resource`, and
+   `list_threads` takes a `ThreadFilter` (resource id and owner key), which every backend
+   applies in its query: each keeps the owner key next to the thread (a migration fills
+   it for existing threads), so pages are full.
+6. Subthreads: `Thread.parent`, `Run.parent_run_id`, listing by tree (`ThreadFilter`
+   gains `root_id`, and `list_threads` takes a `Scope` once threads have projects).
 7. Phase 4: audit sink. Phase 5: projects, sources and knowledge scopes. Phase 6:
    `Authorizer` and built-in roles.
 

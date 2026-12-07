@@ -7,7 +7,7 @@ pub mod claims;
 
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
-use krusta_core::connector::{Checkpoint, QueuedRun, Resource, Store, Thread};
+use krusta_core::connector::{Checkpoint, QueuedRun, Resource, Store, Thread, ThreadFilter};
 use krusta_core::id::{AgentId, ProjectId, ResourceId, RunId, TenantId, ThreadId, UserId};
 use krusta_core::message::Message;
 use krusta_core::page::PageRequest;
@@ -24,8 +24,7 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     threads_keep_their_tenant(make()).await;
     duplicate_thread_is_conflict(make()).await;
     missing_thread_is_none(make()).await;
-    threads_are_listed_per_resource_newest_first(make()).await;
-    thread_pages_walk_every_thread_once(make()).await;
+    thread_listing_checks(&make).await;
     messages_keep_append_order_across_pages(make()).await;
     append_to_missing_thread_is_not_found(make()).await;
     delete_thread_removes_messages_and_is_idempotent(make()).await;
@@ -34,6 +33,13 @@ pub async fn run_all<S: Store, F: Fn() -> S>(make: F) {
     missing_checkpoint_is_none(make()).await;
     optional_run_store_checks(&make).await;
     tenant_isolation_checks(&make).await;
+}
+
+/// The checks of `list_threads`: per resource and owner, newest first, in full pages.
+async fn thread_listing_checks<S: Store, F: Fn() -> S>(make: &F) {
+    threads_are_listed_per_resource_newest_first(make()).await;
+    thread_pages_walk_every_thread_once(make()).await;
+    threads_are_listed_per_owner_in_full_pages(make()).await;
 }
 
 /// The tenant isolation checks (RFC 0011): ids are unique per tenant, so the same id in
@@ -72,6 +78,12 @@ fn thread_at(resource_id: &ResourceId, millis: i64) -> Thread {
     let mut thread = Thread::new(resource_id.clone());
     thread.created_at = Timestamp(millis);
     thread
+}
+
+/// The filter that names `thread`'s resource: its resource id and owner.
+fn resource_of(thread: &Thread) -> ThreadFilter {
+    ThreadFilter::resource(thread.resource_id.clone())
+        .owned_by(thread.owner.as_ref().and_then(Principal::key))
 }
 
 /// A thread of another tenant than `default` reads back with its tenant, or its creation
@@ -116,15 +128,13 @@ pub async fn create_and_get_thread(store: impl Store) {
             Some(thread)
         );
     }
-    let page = store
-        .list_threads(&local(), &resource, &PageRequest::first(10))
-        .await
-        .expect("list_threads");
-    assert_eq!(
-        page.items,
-        [plain, owned],
-        "list_threads returns every field"
-    );
+    for thread in [plain, owned] {
+        let page = store
+            .list_threads(&local(), &resource_of(&thread), &PageRequest::first(10))
+            .await
+            .expect("list_threads");
+        assert_eq!(page.items, [thread], "list_threads returns every field");
+    }
 }
 
 /// Creating the same id twice fails with `conflict`.
@@ -156,7 +166,11 @@ pub async fn threads_are_listed_per_resource_newest_first(store: impl Store) {
         store.create_thread(thread).await.expect("create_thread");
     }
     let page = store
-        .list_threads(&local(), &mine, &PageRequest::first(10))
+        .list_threads(
+            &local(),
+            &ThreadFilter::resource(mine),
+            &PageRequest::first(10),
+        )
         .await
         .expect("list_threads");
     let ids: Vec<_> = page.items.iter().map(|t| &t.id).collect();
@@ -177,7 +191,7 @@ pub async fn thread_pages_walk_every_thread_once(store: impl Store) {
     let mut page = PageRequest::first(2);
     loop {
         let result = store
-            .list_threads(&local(), &owner, &page)
+            .list_threads(&local(), &ThreadFilter::resource(owner.clone()), &page)
             .await
             .expect("list_threads");
         assert!(result.items.len() <= 2, "page larger than limit");
@@ -188,6 +202,58 @@ pub async fn thread_pages_walk_every_thread_once(store: impl Store) {
         }
     }
     assert_eq!(seen, created);
+}
+
+/// One resource id used by two owners, without an owner, by an owner without a key and
+/// by an agent names separate resources (RFC 0011): each filter lists only its own threads, and
+/// every page but the last is full, since the store filters in its query.
+pub async fn threads_are_listed_per_owner_in_full_pages(store: impl Store) {
+    let resource = ResourceId::generate();
+    // An agent acting for ana is not ana: servers store the subject, so an agent owner is
+    // a record no caller owns, like `Unknown`.
+    let agent = Principal::agent(AgentId::generate(), RunId::generate(), user("ana"))
+        .expect("Principal::agent");
+    let owners = [
+        Some(user("ana")),
+        Some(user("bia")),
+        None,
+        Some(Principal::Unknown),
+        Some(agent),
+    ];
+    let mut created = Vec::new();
+    // Interleaved, so a store that filtered after reading would return short pages.
+    for i in 0..15 {
+        let mut thread = thread_at(&resource, 1_000 + i);
+        thread.owner = owners[usize::try_from(i).expect("small") % owners.len()].clone();
+        store.create_thread(&thread).await.expect("create_thread");
+        created.push(thread);
+    }
+    created.reverse();
+    for owner in [Some(user("ana")), Some(user("bia")), None] {
+        let filter = ThreadFilter::resource(resource.clone())
+            .owned_by(owner.as_ref().and_then(Principal::key));
+        let expected: Vec<&Thread> = created.iter().filter(|t| t.owner == owner).collect();
+        let mut seen = Vec::new();
+        let mut page = PageRequest::first(2);
+        loop {
+            let result = store
+                .list_threads(&local(), &filter, &page)
+                .await
+                .expect("list_threads");
+            let full = result.items.len() == 2;
+            seen.extend(result.items);
+            let Some(cursor) = result.next_cursor else {
+                break;
+            };
+            assert!(full, "a page before the last is short");
+            page.cursor = Some(cursor);
+        }
+        assert_eq!(
+            seen.iter().collect::<Vec<_>>(),
+            expected,
+            "list_threads for {owner:?}: only that owner's threads, newest first"
+        );
+    }
 }
 
 /// Messages come back oldest first, and cursors walk all of them exactly once.
@@ -656,7 +722,7 @@ pub async fn same_thread_id_in_two_tenants_never_crosses(store: impl Store) {
             .expect("get_thread");
         assert_eq!(read.as_ref(), Some(thread), "get_thread crossed tenants");
         let page = store
-            .list_threads(tenant, &resource, &PageRequest::first(10))
+            .list_threads(tenant, &resource_of(thread), &PageRequest::first(10))
             .await
             .expect("list_threads");
         assert_eq!(
@@ -1038,7 +1104,7 @@ async fn single_tenant_reads_in_acme_are_empty(store: &impl Store, thread: &Thre
         None
     );
     let threads = store
-        .list_threads(&tenant, &thread.resource_id, &PageRequest::first(10))
+        .list_threads(&tenant, &resource_of(thread), &PageRequest::first(10))
         .await
         .expect("list_threads");
     assert!(

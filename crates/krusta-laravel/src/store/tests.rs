@@ -101,6 +101,7 @@ async fn store_on(connection: AnyConnection, tables: Tables) -> LaravelStore {
             schema::create_tables(&connection).await.unwrap();
             schema::create_queued_runs_table(&connection).await.unwrap();
             schema::add_tenants(&connection).await.unwrap();
+            schema::add_thread_owner_keys(&connection).await.unwrap();
         }
         Tables::BeforeTenants => {
             schema::create_tables(&connection).await.unwrap();
@@ -258,6 +259,7 @@ async fn postgres_tables_without_owner_are_adopted() {
     schema::create_tables(conn).await.unwrap();
     schema::create_queued_runs_table(conn).await.unwrap();
     schema::add_tenants(conn).await.unwrap();
+    schema::add_thread_owner_keys(conn).await.unwrap();
     let mut thread = Thread::new(ResourceId::try_from("r1").unwrap());
     thread.owner = Some(krusta_core::principal::Principal::User {
         user_id: "user:5".try_into().expect("a valid id"),
@@ -408,7 +410,11 @@ async fn thread_cursors_walk_ties_exactly_once() {
         let mut page = PageRequest::first(2);
         loop {
             let result = store
-                .list_threads(&TenantId::local(), &resource, &page)
+                .list_threads(
+                    &TenantId::local(),
+                    &krusta_core::connector::ThreadFilter::resource(resource.clone()),
+                    &page,
+                )
                 .await
                 .unwrap();
             seen.extend(result.items.into_iter().map(|t| t.id.to_string()));
@@ -474,7 +480,11 @@ async fn values_are_data_not_sql() {
     db.store.create_thread(&thread).await.unwrap();
     let page = db
         .store
-        .list_threads(&TenantId::local(), &resource, &PageRequest::first(10))
+        .list_threads(
+            &TenantId::local(),
+            &krusta_core::connector::ThreadFilter::resource(resource.clone()),
+            &PageRequest::first(10),
+        )
         .await
         .unwrap();
     assert_eq!(page.items, vec![thread]);
@@ -659,6 +669,7 @@ fn the_package_ships_its_migrations_in_order() {
             "2026_12_06_000000_create_krusta_tables",
             "2026_12_06_000100_create_krusta_queued_runs_table",
             "2026_12_07_000000_add_tenant_to_krusta_tables",
+            "2026_12_07_000100_add_owner_key_to_krusta_threads",
         ]
     );
 }

@@ -428,7 +428,11 @@ async fn thread_cursors_walk_ties_exactly_once() {
     let mut page = PageRequest::first(2);
     loop {
         let result = store
-            .list_threads(&TenantId::local(), &resource, &page)
+            .list_threads(
+                &TenantId::local(),
+                &krusta_core::connector::ThreadFilter::resource(resource.clone()),
+                &page,
+            )
             .await
             .unwrap();
         assert!(result.items.len() <= 2);
@@ -460,7 +464,11 @@ async fn invalid_cursors_are_invalid_input() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
     let err = store
-        .list_threads(&TenantId::local(), &thread.resource_id, &page)
+        .list_threads(
+            &TenantId::local(),
+            &krusta_core::connector::ThreadFilter::resource(thread.resource_id.clone()),
+            &page,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidInput);
@@ -516,9 +524,9 @@ async fn migrate_records_the_schema_version_and_runs_twice() {
     };
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(5));
+    assert_eq!(schema_version(&db, "store").await, Some(6));
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(5));
+    assert_eq!(schema_version(&db, "store").await, Some(6));
 
     // Each backend has its own version.
     PostgresQueue::from_pool(db.pool.clone())
@@ -549,7 +557,7 @@ async fn migrate_adopts_tables_created_before_versions_were_recorded() {
 
     let store = PostgresStore::from_pool(db.pool.clone());
     store.migrate().await.unwrap();
-    assert_eq!(schema_version(&db, "store").await, Some(5));
+    assert_eq!(schema_version(&db, "store").await, Some(6));
     let id = ThreadId::try_from("t1").unwrap();
     assert!(
         store
@@ -870,6 +878,95 @@ async fn the_tenant_migration_moves_records_to_their_owners_tenant() {
         assert_eq!(checkpoint.map(|c| c.seq), seq, "{run} in {tenant}");
     }
 
+    db.drop().await;
+}
+
+/// Store tables at version 5 (before owner keys) get each thread's owner key on
+/// migrate, so `list_threads` finds every owner's threads: none for an owner it cannot
+/// read, which no listing returns.
+#[tokio::test]
+async fn the_owner_key_migration_lists_threads_per_owner() {
+    use krusta_core::connector::ThreadFilter;
+    use krusta_core::principal::Principal;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let client = db.pool.get().await.unwrap();
+    for sql in [
+        schema::STORE,
+        schema::STORE_THREAD_OWNER,
+        schema::STORE_QUEUED_RUNS,
+        schema::STORE_TENANT,
+        schema::STORE_RUN_CLAIMS,
+    ] {
+        client.batch_execute(sql).await.unwrap();
+    }
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE krusta_schema_versions (
+                component TEXT PRIMARY KEY,
+                version   BIGINT NOT NULL CHECK (version >= 0)
+            );
+            INSERT INTO krusta_schema_versions VALUES ('store', 5);
+            INSERT INTO krusta_threads (tenant_id, id, resource_id, created_at, owner) VALUES
+                ('default', 't_ana', 'r', 1, '{"type": "user", "user_id": "ana"}'),
+                ('default', 't_bot', 'r', 2,
+                 '{"type": "service_account", "service_account_id": "bot"}'),
+                ('default', 't_none', 'r', 3, NULL),
+                ('default', 't_null', 'r', 4, 'null'),
+                ('default', 't_unknown', 'r', 5, '{"type": "something_new"}'),
+                ('default', 't_text', 'r', 6, '"ana"');
+            "#,
+        )
+        .await
+        .unwrap();
+    drop(client);
+
+    let store = store(&db).await;
+    assert_eq!(schema_version(&db, "store").await, Some(6));
+    let client = db.pool.get().await.unwrap();
+    let keys: Vec<(String, Option<String>)> = client
+        .query("SELECT id, owner_key FROM krusta_threads ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let expected: Vec<(String, Option<String>)> = [
+        ("t_ana", Some("user:ana")),
+        ("t_bot", Some("service_account:bot")),
+        ("t_none", Some("")),
+        ("t_null", Some("")),
+        ("t_text", None),
+        ("t_unknown", None),
+    ]
+    .iter()
+    .map(|(id, key)| ((*id).to_owned(), key.map(str::to_owned)))
+    .collect();
+    assert_eq!(keys, expected);
+    drop(client);
+
+    let listed = |filter: ThreadFilter| {
+        let store = &store;
+        async move {
+            store
+                .list_threads(&TenantId::local(), &filter, &PageRequest::first(10))
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|thread| thread.id.to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let filter = ThreadFilter::resource(ResourceId::try_from("r").unwrap());
+    let ana = Principal::User {
+        user_id: "ana".try_into().unwrap(),
+    };
+    assert_eq!(listed(filter.clone().owned_by(ana.key())).await, ["t_ana"]);
+    assert_eq!(listed(filter).await, ["t_null", "t_none"]);
     db.drop().await;
 }
 

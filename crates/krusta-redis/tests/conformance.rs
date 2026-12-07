@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use krusta_core::ErrorCode;
 use krusta_core::api::{CreateRunRequest, InputMessage};
-use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore};
+use krusta_core::connector::{Checkpoint, NewJob, Queue, QueuedRun, RunStore, ThreadFilter};
 use krusta_core::id::{AgentId, RunId, TenantId};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::runner::RequestContext;
@@ -435,7 +435,11 @@ async fn thread_pages_are_newest_first_with_id_ties() {
     let mut page = PageRequest::first(4);
     loop {
         let result = store
-            .list_threads(&TenantId::local(), &resource, &page)
+            .list_threads(
+                &TenantId::local(),
+                &ThreadFilter::resource(resource.clone()),
+                &page,
+            )
             .await
             .unwrap();
         assert!(result.items.len() <= 4);
@@ -452,14 +456,18 @@ async fn thread_pages_are_newest_first_with_id_ties() {
         .await
         .unwrap();
     let first = store
-        .list_threads(&TenantId::local(), &resource, &PageRequest::first(10))
+        .list_threads(
+            &TenantId::local(),
+            &ThreadFilter::resource(resource.clone()),
+            &PageRequest::first(10),
+        )
         .await
         .unwrap();
     assert_eq!(first.items, expected[1..]);
     let err = store
         .list_threads(
             &TenantId::local(),
-            &resource,
+            &ThreadFilter::resource(resource.clone()),
             &PageRequest {
                 limit: 10,
                 cursor: Some("garbage".to_owned()),
@@ -531,7 +539,11 @@ async fn corrupt_thread_can_be_deleted() {
         None
     );
     let page = store
-        .list_threads(&TenantId::local(), &resource, &PageRequest::first(10))
+        .list_threads(
+            &TenantId::local(),
+            &ThreadFilter::resource(resource.clone()),
+            &PageRequest::first(10),
+        )
         .await
         .unwrap();
     assert_eq!(page.items, Vec::new());
@@ -579,11 +591,11 @@ async fn corrupt_stored_data_is_a_backend_error() {
     let err = store.get_thread(&local, &thread.id).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
     assert!(std::error::Error::source(&err).is_some());
+    let filter = ThreadFilter::resource(thread.resource_id.clone());
     let err = store
-        .list_threads(&local, &thread.resource_id, &PageRequest::first(10))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), ErrorCode::Backend);
+        .list_threads(&local, &filter, &PageRequest::first(10))
+        .await;
+    assert_eq!(err.unwrap_err().code(), ErrorCode::Backend);
 
     let run = RunId::generate();
     let () = set(stored("run", run.as_str()), r#"{"id": 42}"#)
@@ -841,7 +853,8 @@ async fn assert_threads_migrated(store: &RedisStore) {
         .list_messages(&tenant("acme"), &thread("t_acme"), &first)
         .await;
     assert_eq!(messages.unwrap().items.len(), 1);
-    let listed = store.list_threads(&tenant("acme"), &resource, &first).await;
+    let ana = ThreadFilter::resource(resource.clone()).owned_by(user("ana").key());
+    let listed = store.list_threads(&tenant("acme"), &ana, &first).await;
     assert_eq!(listed.unwrap().items.len(), 1);
     let read = store
         .get_thread(&tenant("globex"), &thread("t_tenant"))
@@ -860,10 +873,17 @@ async fn assert_threads_migrated(store: &RedisStore) {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Backend);
-    // The index of `default` keeps the earlier order (the corrupt thread had no member).
-    let listed = store.list_threads(&local, &resource, &first).await.unwrap();
-    let ids: Vec<&str> = listed.items.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(ids, ["t_user", "t_new", "t_none"]);
+    // Each owner's index of `default` lists its thread (the corrupt one had no member).
+    for (owner, id) in [
+        (Some(user("bia")), "t_user"),
+        (Some(user("caio")), "t_new"),
+        (None, "t_none"),
+    ] {
+        let filter = ThreadFilter::resource(resource.clone()).owned_by(owner.and_then(|o| o.key()));
+        let listed = store.list_threads(&local, &filter, &first).await.unwrap();
+        let ids: Vec<&str> = listed.items.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, [id]);
+    }
     // Messages whose thread was gone move to `default`, and still fail to decode.
     let err = store.list_messages(&local, &thread("t_gone"), &first).await;
     assert_eq!(err.unwrap_err().code(), ErrorCode::Backend);
@@ -951,7 +971,7 @@ async fn the_tenant_migration_moves_records_to_their_owners_tenant() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert_eq!(version, "1");
+    assert_eq!(version, "2");
     redis.cleanup().await;
 }
 
@@ -1023,6 +1043,117 @@ async fn an_earlier_tenant_that_is_not_valid_fails_the_migration() {
     redis.cleanup().await;
 }
 
+/// A store at version 1 indexed threads per resource only. The migration to version 2
+/// moves each thread to the index of its resource and owner, drops the thread of an owner
+/// without a key from every index, and running it again changes nothing.
+#[tokio::test]
+async fn version_1_threads_move_to_their_owners_index() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::ResourceId;
+    use krusta_core::page::PageRequest;
+    use krusta_core::principal::Principal;
+    use krusta_redis::redis::AsyncCommands;
+
+    let Some(redis) = TestRedis::connect("migration-v2").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    store.migrate().await.unwrap();
+    let resource = ResourceId::try_from("r").unwrap();
+    let mut conn = redis.conn.clone();
+    let owners = [
+        Some(user("ana")),
+        Some(user("bia")),
+        None,
+        Some(Principal::Unknown),
+    ];
+    let mut threads = Vec::new();
+    for (i, owner) in owners.into_iter().enumerate() {
+        let mut thread = Thread::new(resource.clone());
+        thread.created_at = krusta_core::time::Timestamp(i64::try_from(i).unwrap());
+        thread.owner = owner;
+        store.create_thread(&thread).await.unwrap();
+        to_version_1_layout(&mut conn, &prefix, &thread).await;
+        threads.push(thread);
+    }
+    let _: () = conn.set(format!("{prefix}store_version"), 1).await.unwrap();
+
+    for _ in 0..2 {
+        store.migrate().await.unwrap();
+        for thread in &threads[..3] {
+            let filter = ThreadFilter::resource(resource.clone())
+                .owned_by(thread.owner.as_ref().and_then(Principal::key));
+            let page = PageRequest::first(10);
+            let listed = store.list_threads(&TenantId::local(), &filter, &page).await;
+            assert_eq!(listed.unwrap().items, std::slice::from_ref(thread));
+        }
+        let left: i64 = conn
+            .zcard(format!("{prefix}t/default/threads:r"))
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the index of version 1 is empty");
+        let unknown = format!("{prefix}t/default/thread_index:{}", threads[3].id);
+        assert!(
+            !conn.exists::<_, bool>(&unknown).await.unwrap(),
+            "no entry for an owner without a key"
+        );
+        let version: String = conn.get(format!("{prefix}store_version")).await.unwrap();
+        assert_eq!(version, "2");
+    }
+    // The thread of an owner without a key is still there, and still deletes.
+    let unknown = &threads[3];
+    assert!(
+        store
+            .get_thread(&TenantId::local(), &unknown.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store
+        .delete_thread(&TenantId::local(), &unknown.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_thread(&TenantId::local(), &unknown.id)
+            .await
+            .unwrap(),
+        None
+    );
+    redis.cleanup().await;
+}
+
+/// Puts `thread`, created in the `default` tenant, back in the layout of version 1: in the
+/// one index of its resource, whatever its owner.
+async fn to_version_1_layout(
+    conn: &mut ConnectionManager,
+    prefix: &str,
+    thread: &krusta_core::connector::Thread,
+) {
+    use krusta_redis::redis::AsyncCommands;
+
+    let old_index = format!("{prefix}t/default/threads:{}", thread.resource_id);
+    let entry = format!("{prefix}t/default/thread_index:{}", thread.id);
+    let member = format!(
+        "{:016x}:{}",
+        !(thread.created_at.0.cast_unsigned() ^ (1 << 63)),
+        thread.id
+    );
+    if let Some(index) = conn
+        .hget::<_, _, Option<String>>(&entry, "index")
+        .await
+        .unwrap()
+    {
+        let _: i64 = conn.zrem(&index, &member).await.unwrap();
+    }
+    let _: i64 = conn.zadd(&old_index, &member, 0).await.unwrap();
+    let () = conn
+        .hset_multiple(&entry, &[("index", &old_index), ("member", &member)])
+        .await
+        .unwrap();
+}
+
 /// A store written by a newer release is not touched.
 #[tokio::test]
 async fn a_newer_store_version_fails_the_migration() {
@@ -1033,7 +1164,7 @@ async fn a_newer_store_version_fails_the_migration() {
     let mut conn = redis.conn.clone();
     let () = krusta_redis::redis::cmd("SET")
         .arg(format!("{prefix}store_version"))
-        .arg(2)
+        .arg(3)
         .query_async(&mut conn)
         .await
         .unwrap();
@@ -1114,8 +1245,9 @@ async fn earlier_keys_of_the_wrong_type_do_not_block_the_migration() {
         let read = store.get_thread(&local, &thread(id)).await.unwrap();
         assert_eq!(read.unwrap().owner, Some(user("dan")), "{id}");
     }
-    let resource = ResourceId::try_from("s").unwrap();
-    let listed = store.list_threads(&local, &resource, &first).await.unwrap();
+    let dan =
+        ThreadFilter::resource(ResourceId::try_from("s").unwrap()).owned_by(user("dan").key());
+    let listed = store.list_threads(&local, &dan, &first).await.unwrap();
     let ids: Vec<&str> = listed.items.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["t_index"]);
 

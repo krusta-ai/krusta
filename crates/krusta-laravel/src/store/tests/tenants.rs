@@ -218,12 +218,14 @@ async fn the_migration_moves_records_to_their_owners_tenant() {
         let conn = &db.store.connection;
         insert_earlier_records(conn).await;
         schema::add_tenants(conn).await.unwrap();
+        schema::add_thread_owner_keys(conn).await.unwrap();
         for _ in 0..2 {
             check_moved_threads(&db).await;
             check_moved_messages(&db).await;
             check_moved_runs(&db).await;
             check_moved_queued_runs(&db).await;
             schema::add_tenants(conn).await.unwrap();
+            schema::add_thread_owner_keys(conn).await.unwrap();
         }
         db.drop().await;
     }
@@ -491,6 +493,7 @@ async fn a_mysql_migration_that_stopped_half_way_runs_again() {
                     conn.query(*sql).statement().await.unwrap();
                 }
                 schema::add_tenants(conn).await.unwrap();
+                schema::add_thread_owner_keys(conn).await.unwrap();
                 check_moved_threads(&db).await;
                 check_moved_messages(&db).await;
                 check_moved_runs(&db).await;
@@ -597,11 +600,13 @@ async fn the_postgres_migration_records_the_krusta_postgres_schema() {
 /// Store migrations of `krusta-postgres`, read from its sources (no dependency between
 /// the backends, rule 23), so this test sees the tables `PostgresStore::migrate` creates.
 /// A new store migration there is added here too (`Component::migrations` points here).
-const KRUSTA_POSTGRES_STORE: [&str; 4] = [
+const KRUSTA_POSTGRES_STORE: [&str; 6] = [
     include_str!("../../../../krusta-postgres/src/sql/store.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0002_thread_owner.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0003_queued_runs.sql"),
     include_str!("../../../../krusta-postgres/src/sql/store_0004_tenant.sql"),
+    include_str!("../../../../krusta-postgres/src/sql/store_0005_run_claims.sql"),
+    include_str!("../../../../krusta-postgres/src/sql/store_0006_thread_owner_key.sql"),
 ];
 
 /// `LaravelStore` works on tables that `krusta-postgres` created and keyed by tenant: the
@@ -619,7 +624,7 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     conn.query(
         "CREATE TABLE krusta_schema_versions (component TEXT PRIMARY KEY, \
          version BIGINT NOT NULL CHECK (version >= 0)); \
-         INSERT INTO krusta_schema_versions VALUES ('store', 4)",
+         INSERT INTO krusta_schema_versions VALUES ('store', 6)",
     )
     .unprepared()
     .await
@@ -627,13 +632,151 @@ async fn the_store_works_on_tables_migrated_by_krusta_postgres() {
     schema::create_tables(conn).await.unwrap();
     schema::create_queued_runs_table(conn).await.unwrap();
     schema::add_tenants(conn).await.unwrap();
+    schema::add_thread_owner_keys(conn).await.unwrap();
     let version: Option<i64> = conn
         .query("SELECT version FROM krusta_schema_versions WHERE component = 'store'")
         .scalar()
         .await
         .unwrap();
-    assert_eq!(version, Some(4));
+    assert_eq!(version, Some(6));
     let store = db.store.clone();
     krusta_testkit::store::run_all(|| store.clone()).await;
+    db.drop().await;
+}
+
+/// The owner key migration gives each thread the key of its stored owner, so
+/// `list_threads` finds every owner's threads: none for an owner it cannot read, which no
+/// listing returns. Running it again changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_key_migration_lists_threads_per_owner() {
+    use krusta_core::connector::ThreadFilter;
+
+    for db in databases_with(Tables::BeforeTenants).await {
+        let conn = &db.store.connection;
+        schema::add_tenants(conn).await.unwrap();
+        let rows = [
+            ("t_ana", 1, Some(r#"{"type": "user", "user_id": "ana"}"#)),
+            (
+                "t_bot",
+                2,
+                Some(r#"{"type": "service_account", "service_account_id": "bot"}"#),
+            ),
+            ("t_none", 3, None),
+            ("t_unknown", 4, Some(r#"{"type": "something_new"}"#)),
+        ];
+        for (id, created_at, owner) in rows {
+            let owner = owner.map_or(Value::Json(None), |owner| {
+                Value::json(serde_json::from_str::<serde_json::Value>(owner).unwrap())
+            });
+            db::query!(
+                conn,
+                "INSERT INTO krusta_threads (tenant_id, id, resource_id, metadata, created_at, owner) \
+                 VALUES ('default', {id}, 'r', '{{}}', {created_at}, {owner})"
+            )
+            .statement()
+            .await
+            .unwrap();
+        }
+        for _ in 0..2 {
+            schema::add_thread_owner_keys(conn).await.unwrap();
+            let listed = async |owner: Option<Principal>| {
+                let filter = ThreadFilter::resource(ResourceId::try_from("r").unwrap())
+                    .owned_by(owner.as_ref().and_then(Principal::key));
+                let page = db
+                    .store
+                    .list_threads(&TenantId::local(), &filter, &PageRequest::first(10))
+                    .await
+                    .unwrap();
+                page.items
+                    .iter()
+                    .map(|t| t.id.to_string())
+                    .collect::<Vec<_>>()
+            };
+            let driver = conn.driver();
+            assert_eq!(listed(Some(user("ana"))).await, ["t_ana"], "{driver:?}");
+            assert_eq!(listed(None).await, ["t_none"], "{driver:?}");
+        }
+        db.drop().await;
+    }
+}
+
+/// On MySQL and MariaDB, `list_threads` reads the owner key index in order: no sort of the
+/// rows, on the first page and on the following ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mysql_thread_listing_reads_its_index_in_order() {
+    for db in databases().await {
+        let conn = &db.store.connection;
+        if !matches!(conn.driver(), Driver::MySql | Driver::MariaDb) {
+            db.drop().await;
+            continue;
+        }
+        conn.query(
+            "INSERT INTO krusta_threads (tenant_id, id, resource_id, metadata, created_at, owner_key) \
+             SELECT 'default', CONCAT('t', a.n * 50 + b.n), CONCAT('r', b.n % 10), '{}', a.n * 50 + b.n, \
+                    CONCAT('user:u', a.n % 7) \
+             FROM (SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 \
+                   UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) AS a, \
+                  (SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 \
+                   UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) AS b",
+        )
+        .statement()
+        .await
+        .unwrap();
+        conn.query("ANALYZE TABLE krusta_threads")
+            .select()
+            .await
+            .unwrap();
+        for sql in [
+            "EXPLAIN SELECT id FROM krusta_threads WHERE tenant_id = 'default' \
+             AND owner_key = 'user:u3' AND resource_id = 'r3' \
+             ORDER BY created_at DESC, id ASC LIMIT 11",
+            "EXPLAIN SELECT id FROM krusta_threads WHERE tenant_id = 'default' \
+             AND owner_key = 'user:u3' AND resource_id = 'r3' \
+             AND (created_at < 50 OR (created_at = 50 AND id > 't50')) \
+             ORDER BY created_at DESC, id ASC LIMIT 11",
+        ] {
+            let rows = conn.query(sql).select().await.unwrap();
+            for row in &rows {
+                let key: Option<String> = row.try_get("key").unwrap();
+                let extra: Option<String> = row.try_get("Extra").unwrap();
+                assert_eq!(key.as_deref(), Some("krusta_threads_resource_idx"), "{sql}");
+                assert!(!extra.unwrap_or_default().contains("filesort"), "{sql}");
+            }
+        }
+        db.drop().await;
+    }
+}
+
+/// Tables the package migrated alone (store version 4 in `krusta_schema_versions`, owner
+/// keys added) stay at version 4, so `krusta-postgres` still adds its run claims (version 5)
+/// and then runs its owner key migration (version 6) again, which changes nothing.
+#[tokio::test]
+async fn krusta_postgres_migrates_after_the_package_owner_keys() {
+    use krusta_core::connector::ThreadFilter;
+
+    let Some(db) = postgres_with(Tables::Current).await else {
+        return;
+    };
+    let conn = &db.store.connection;
+    let mut thread = Thread::new(ResourceId::try_from("r").unwrap());
+    thread.owner = Some(user("ana"));
+    db.store.create_thread(&thread).await.unwrap();
+    let version = || async {
+        conn.query("SELECT version FROM krusta_schema_versions WHERE component = 'store'")
+            .scalar::<i64>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(version().await, Some(4));
+    for sql in &KRUSTA_POSTGRES_STORE[4..] {
+        conn.query(*sql).unprepared().await.unwrap();
+    }
+    let filter = ThreadFilter::resource(thread.resource_id.clone()).owned_by(user("ana").key());
+    let listed = db
+        .store
+        .list_threads(&TenantId::local(), &filter, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(listed.items, [thread]);
     db.drop().await;
 }

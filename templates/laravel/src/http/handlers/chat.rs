@@ -1,6 +1,6 @@
 //! The chat page: the user's latest conversation with the assistant.
 
-use krusta::connector::{Store, Thread};
+use krusta::connector::{Store, Thread, ThreadFilter};
 use krusta::id::{ResourceId, TenantId, ThreadId};
 use krusta::message::Message;
 use krusta::page::{MAX_PAGE_SIZE, PageRequest};
@@ -49,32 +49,29 @@ pub async fn show(user: Authenticated<User>, auth: Auth<User>, krusta: Inject<Kr
     ))
 }
 
-/// The newest thread of `resource` in the caller's tenant that `context` owns. App code that reads the store
-/// directly checks ownership itself (RFC 0007, "Ownership") with `Caller::owns`, the rule
-/// the server uses.
+/// The newest thread of `resource` in the caller's tenant that `context` owns. A resource
+/// id is scoped by its owner (RFC 0011), so the store lists only the caller's resource.
+/// App code that reads the store directly still checks ownership itself (RFC 0007,
+/// "Ownership") with `Caller::owns`, the rule the server uses.
 async fn latest_thread(
     store: &dyn Store,
     resource: &ResourceId,
     context: &RequestContext,
 ) -> laravel::Result<Option<Thread>> {
-    // A resource id is scoped by its owner, so other users' threads of the same id are
-    // skipped: page until the user's newest one.
-    let mut request = PageRequest::first(MAX_PAGE_SIZE);
-    loop {
-        let page = store
-            .list_threads(&context.caller.scope.tenant_id, resource, &request)
-            .await
-            .map_err(to_laravel_error)?;
-        let mine = page
-            .items
-            .into_iter()
-            .find(|thread| thread.owner.is_some() && context.caller.owns(&thread.tenant_id, thread.owner.as_ref()));
-        match (mine, page.next_cursor) {
-            (Some(thread), _) => return Ok(Some(thread)),
-            (None, Some(cursor)) => request.cursor = Some(cursor),
-            (None, None) => return Ok(None),
-        }
-    }
+    let owner = context.caller.principal.as_ref().and_then(|principal| principal.key());
+    let Some(owner) = owner else {
+        // A signed-in user always has a key; without one, the caller owns no thread.
+        return Ok(None);
+    };
+    let filter = ThreadFilter::resource(resource.clone()).owned_by(Some(owner));
+    let page = store
+        .list_threads(&context.caller.scope.tenant_id, &filter, &PageRequest::first(1))
+        .await
+        .map_err(to_laravel_error)?;
+    Ok(page
+        .items
+        .into_iter()
+        .find(|thread| context.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
 /// The thread's messages, oldest first: the newest [`HISTORY_LIMIT`] of them. The store lists

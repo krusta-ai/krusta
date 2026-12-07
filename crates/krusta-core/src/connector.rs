@@ -49,8 +49,9 @@ pub use model::{
 pub use queue::{Job, Lease, NewJob, Queue};
 pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
 pub use store::{
-    Checkpoint, QueuedRun, Resource, RunStore, Store, SubthreadKind, Thread, ThreadParent,
-    ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
+    Checkpoint, QueuedRun, Resource, RunStore, Store, SubthreadKind, Thread, ThreadFilter,
+    ThreadParent, ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant,
+    resource_owner_key,
 };
 pub use tenant::{TenantCache, TenantQueue, tenant_key};
 pub use trace::{MAX_TRACE_SPANS, MAX_WRITE_SPANS, SampledExporter, TraceExporter, TraceStore};

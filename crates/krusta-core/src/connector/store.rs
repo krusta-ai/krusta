@@ -24,8 +24,9 @@ pub struct Thread {
     /// The tenant the thread lives in; records of earlier releases read as `default`.
     #[serde(default = "TenantId::local")]
     pub tenant_id: TenantId,
-    /// Resource the thread belongs to (for example a user's memory scope). Threads are
-    /// always listed per resource.
+    /// Resource the thread belongs to (for example a user's memory scope). With
+    /// [`owner`](Self::owner) it names the stored resource `(tenant_id, owner key,
+    /// resource_id)`; threads are listed per resource ([`ThreadFilter`]).
     pub resource_id: ResourceId,
     /// Optional display title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +61,98 @@ impl Thread {
             owner: None,
             created_at: Timestamp::now(),
         }
+    }
+
+    /// The owner part of the thread's resource key, which backends store next to the
+    /// thread so [`ThreadStore::list_threads`] filters by owner in the query: the owner's
+    /// [`PrincipalKey`], or an empty string for a thread with no owner (the same key as
+    /// [`Resource::owner_key`]). `None` for an owner that is not a user or a service
+    /// account ([`Principal::Unknown`], or an [`Agent`](Principal::Agent): servers store
+    /// the subject of the caller's principal, never an agent): such a thread belongs to no
+    /// resource and no [`ThreadFilter`] lists it, as no caller owns it
+    /// ([`Caller::owns`](crate::principal::Caller::owns) compares the owner with the
+    /// caller's subject). The stores' migrations compute the same key from stored owners.
+    ///
+    /// ```
+    /// use krusta_core::connector::Thread;
+    /// use krusta_core::id::{ResourceId, UserId};
+    /// use krusta_core::principal::Principal;
+    ///
+    /// let mut thread = Thread::new(ResourceId::try_from("notes")?);
+    /// assert_eq!(thread.owner_key().as_deref(), Some(""));
+    /// thread.owner = Some(Principal::User { user_id: UserId::try_from("ana")? });
+    /// assert_eq!(thread.owner_key().as_deref(), Some("user:ana"));
+    /// thread.owner = Some(Principal::Unknown);
+    /// assert_eq!(thread.owner_key(), None);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn owner_key(&self) -> Option<String> {
+        match &self.owner {
+            None => Some(String::new()),
+            Some(owner @ (Principal::User { .. } | Principal::ServiceAccount { .. })) => {
+                owner.key().map(String::from)
+            }
+            Some(Principal::Agent { .. } | Principal::Unknown) => None,
+        }
+    }
+}
+
+/// Which threads [`ThreadStore::list_threads`] returns: those of one resource, keyed like
+/// a [`Resource`] by `(tenant, owner, resource id)` (RFC 0011, rule 5). Two owners may use
+/// the same resource id; a filter never returns the other owner's threads.
+///
+/// `owner: None` is the resource with no owner: the threads created without one
+/// (authentication off). A thread whose owner has no key ([`Thread::owner_key`] is `None`)
+/// matches no filter.
+///
+/// ```
+/// use krusta_core::connector::ThreadFilter;
+/// use krusta_core::id::{ResourceId, UserId};
+/// use krusta_core::principal::Principal;
+///
+/// let ana = Principal::User { user_id: UserId::try_from("ana")? };
+/// let filter = ThreadFilter::resource(ResourceId::try_from("notes")?).owned_by(ana.key());
+/// assert_eq!(filter.owner_key(), "user:ana");
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+// RFC 0011 sketches more fields (`root_id`, an optional `resource_id`); they arrive with
+// subthreads. `#[non_exhaustive]` keeps adding them a minor change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ThreadFilter {
+    /// The resource id.
+    pub resource_id: ResourceId,
+    /// The owner's key; `None` is the resource with no owner.
+    pub owner: Option<PrincipalKey>,
+}
+
+impl ThreadFilter {
+    /// The threads of resource `resource_id` that have no owner. Narrow it to an owner's
+    /// resource with [`owned_by`](Self::owned_by).
+    pub fn resource(resource_id: ResourceId) -> Self {
+        Self {
+            resource_id,
+            owner: None,
+        }
+    }
+
+    /// The same resource id, of `owner` (`None`: the resource with no owner).
+    #[must_use]
+    pub fn owned_by(self, owner: Option<PrincipalKey>) -> Self {
+        Self { owner, ..self }
+    }
+
+    /// Whether `thread` is one of the filter's threads, ignoring its tenant: the same
+    /// resource id and owner key. For backends that filter in memory.
+    pub fn matches(&self, thread: &Thread) -> bool {
+        thread.resource_id == self.resource_id
+            && thread.owner_key().as_deref() == Some(self.owner_key())
+    }
+
+    /// The owner part of the filter's resource key: the owner's key, or an empty string
+    /// for the resource with no owner ([`Thread::owner_key`]).
+    pub fn owner_key(&self) -> &str {
+        resource_owner_key(self.owner.as_ref())
     }
 }
 
@@ -329,7 +422,9 @@ impl QueuedRun {
 ///   `get_thread` and `list_threads` return every field as created, `owner` and
 ///   `tenant_id` included.
 /// - `get_thread` returns `Ok(None)` for unknown ids; absence is not an error.
-/// - `list_threads` returns only the resource's threads, newest first.
+/// - `list_threads` returns only the threads the [`ThreadFilter`] names (its resource id
+///   and owner key, [`ThreadFilter::matches`]), newest first. It filters in the query, so
+///   every page but the last holds `limit` items.
 /// - `append_messages` fails with `not_found` if the thread does not exist, and appends
 ///   all messages or none.
 /// - `list_messages` returns messages oldest first, in append order.
@@ -340,11 +435,11 @@ pub trait ThreadStore: Send + Sync {
     async fn create_thread(&self, thread: &Thread) -> Result<()>;
     /// Reads a thread of `tenant`.
     async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>>;
-    /// Lists a resource's threads in `tenant`, newest first.
+    /// Lists the threads of `filter`'s resource in `tenant`, newest first.
     async fn list_threads(
         &self,
         tenant: &TenantId,
-        resource: &ResourceId,
+        filter: &ThreadFilter,
         page: &PageRequest,
     ) -> Result<Page<Thread>>;
     /// Deletes a thread of `tenant` and its messages. Deleting a missing thread succeeds.

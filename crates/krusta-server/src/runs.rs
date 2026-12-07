@@ -14,7 +14,7 @@ use futures_util::stream::{BoxStream, StreamExt};
 use krusta_core::api::{CreateRunRequest, InputMessage, RunInfo, RunResult, Suspension};
 use krusta_core::audit::{AccessDecision, AuditAction, AuditEvent, AuditTarget};
 use krusta_core::claim::{ClaimOutcome, ClaimTtl, RunClaim};
-use krusta_core::connector::{AuditSink, QueuedRun, Store, Thread};
+use krusta_core::connector::{AuditSink, QueuedRun, Resource, Store, Thread};
 use krusta_core::event::{EventEnvelope, RunEvent};
 use krusta_core::id::{AgentId, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::message::Message;
@@ -1089,6 +1089,7 @@ impl RunManager {
                 "`resource_id` is required to create a new thread",
             ));
         };
+        record_resource(&store, &resource, caller).await?;
         let mut thread = Thread::new(resource.clone());
         thread.id = thread_id.clone();
         thread.tenant_id = caller.caller.scope.tenant_id.clone();
@@ -1973,6 +1974,39 @@ enum Outcome {
     Cancelled,
     Failed(ErrorBody, Option<Usage>),
     Suspended { reason: String, payload: Value },
+}
+
+/// Records the stored [`Resource`] a new thread of `caller` belongs to (RFC 0011), keyed by
+/// the caller's tenant, the subject of its principal and `id`. An existing one is kept as
+/// it is. A caller whose subject has no key gets none. A store that keeps no resources
+/// (`unsupported`, the provided default of
+/// [`ThreadStore::put_resource`](krusta_core::connector::ThreadStore::put_resource)) is
+/// skipped: the resource only labels memory, and the thread keeps its id.
+async fn record_resource(
+    store: &Scoped<'_, dyn Store>,
+    id: &ResourceId,
+    caller: &RequestContext,
+) -> Result<()> {
+    let resource = Resource::new(
+        caller.caller.scope.tenant_id.clone(),
+        id.clone(),
+        caller.caller.principal.as_ref(),
+    );
+    // A principal whose subject has no key (`Unknown`) owns nothing and has no resource;
+    // its thread is created as before, and no listing returns it.
+    if resource.owner_key().is_err() {
+        return Ok(());
+    }
+    let owner = resource.owner.as_ref().and_then(Principal::key);
+    match store.get_resource(owner.as_ref(), id).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => match store.put_resource(&resource).await {
+            Err(err) if err.code() == ErrorCode::Unsupported => Ok(()),
+            other => other,
+        },
+        Err(err) if err.code() == ErrorCode::Unsupported => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether recovery restarts a run in this state: one that was queued or running.
