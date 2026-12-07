@@ -7,7 +7,7 @@
 //! [`krusta_core::observe::aggregate`] over the same spans.
 
 use krusta_core::ErrorCode;
-use krusta_core::connector::{MAX_WRITE_SPANS, TraceStore};
+use krusta_core::connector::{MAX_TRACE_SPANS, MAX_WRITE_SPANS, TraceStore};
 use krusta_core::id::{RunId, TenantId};
 use krusta_core::observe::{
     AggregateQuery, AttributeFilter, AttributeKey, Dimension, FilterOp, FilterText, Measure,
@@ -33,6 +33,8 @@ async fn write_checks<S: TraceStore, F: Fn() -> S>(make: &F) {
     tenant_mismatch_is_internal(make()).await;
     write_limits_are_invalid_input(make()).await;
     rewrite_replaces_the_span(make()).await;
+    batch_repeats_keep_the_last_copy(make()).await;
+    full_trace_keeps_rewrites_and_drops_new_spans(make()).await;
     summary_spans_several_writes(make()).await;
     summary_reads_the_root_first(make()).await;
     summary_caps_run_ids(make()).await;
@@ -291,6 +293,108 @@ async fn rewrite_replaces_the_span<S: TraceStore>(store: S) {
     assert_eq!(summary.name, "renamed");
     assert_eq!(summary.error_count, 1);
     assert!(matches!(summary.status, SpanStatus::Error { .. }));
+}
+
+/// A span repeated in one batch is stored once, as its last copy; the same span id in
+/// another trace is another span. The batch is large enough for backends that write in
+/// chunks to split it.
+async fn batch_repeats_keep_the_last_copy<S: TraceStore>(store: S) {
+    let tenant = tenant("ts-repeats");
+    let mut spans = vec![span(1, 1, None, SpanKind::Agent, 0, 1_000)];
+    spans.extend((2..=601).map(|id| span(1, id, Some(1), SpanKind::Custom, id, 1)));
+    let mut last = span(1, 2, Some(1), SpanKind::Custom, 2, 1);
+    last.name = "last".into();
+    spans.push(span(2, 2, None, SpanKind::Agent, 0, 10));
+    spans.push(last);
+    write(&store, &tenant, &spans).await;
+    let one = store
+        .get_trace(&tenant, &trace_id(1))
+        .await
+        .expect("get")
+        .expect("trace 1");
+    assert_eq!(one.spans.len(), 601);
+    let repeated: Vec<_> = one
+        .spans
+        .iter()
+        .filter(|s| s.span_id == SpanId::from_u64(2))
+        .collect();
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].name, "last");
+    let two = store
+        .get_trace(&tenant, &trace_id(2))
+        .await
+        .expect("get")
+        .expect("trace 2");
+    assert_eq!(two.spans.len(), 1);
+    assert_eq!(two.spans[0].kind, SpanKind::Agent);
+}
+
+/// A full trace still takes rewrites of its spans (and stays complete), but drops new
+/// spans, even when the batch repeats them, and is then marked truncated.
+async fn full_trace_keeps_rewrites_and_drops_new_spans<S: TraceStore>(store: S) {
+    let tenant = tenant("ts-full");
+    let cap = u64::try_from(MAX_TRACE_SPANS).expect("cap fits u64");
+    let mut spans = vec![span(1, 1, None, SpanKind::Agent, 0, 1_000)];
+    spans.extend((2..cap).map(|id| span(1, id, Some(1), SpanKind::Custom, 1, 1)));
+    write(&store, &tenant, &spans).await;
+    let renamed = |id: u64, name: &str| {
+        let mut span = span(1, id, Some(1), SpanKind::Custom, 1, 1);
+        span.name = name.into();
+        span
+    };
+    // One slot left: X takes it, Y does not fit; their repeats follow their first copy.
+    let (x, y) = (cap, cap + 1);
+    write(
+        &store,
+        &tenant,
+        &[
+            renamed(x, "x"),
+            renamed(y, "y"),
+            renamed(x, "x2"),
+            renamed(y, "y2"),
+        ],
+    )
+    .await;
+    let detail = store
+        .get_trace(&tenant, &trace_id(1))
+        .await
+        .expect("get")
+        .expect("trace");
+    assert_eq!(detail.spans.len(), MAX_TRACE_SPANS);
+    assert!(detail.truncated);
+    let names: Vec<_> = detail
+        .spans
+        .iter()
+        .filter(|s| s.span_id == SpanId::from_u64(x) || s.span_id == SpanId::from_u64(y))
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["x2"]);
+    let summary = store
+        .query_traces(&tenant, &TraceFilter::default(), &page(10))
+        .await
+        .expect("query")
+        .items
+        .remove(0);
+    assert_eq!(
+        summary.span_count,
+        u32::try_from(MAX_TRACE_SPANS).expect("fits")
+    );
+
+    // A full trace that never dropped a span is not truncated by a rewrite.
+    let mut full = vec![span(2, 1, None, SpanKind::Agent, 0, 1_000)];
+    full.extend((2..=cap).map(|id| span(2, id, Some(1), SpanKind::Custom, 1, 1)));
+    write(&store, &tenant, &full).await;
+    let mut rewrite = span(2, 5, Some(1), SpanKind::Custom, 1, 1);
+    rewrite.name = "rewritten".into();
+    write(&store, &tenant, &[rewrite]).await;
+    let detail = store
+        .get_trace(&tenant, &trace_id(2))
+        .await
+        .expect("get")
+        .expect("trace");
+    assert_eq!(detail.spans.len(), MAX_TRACE_SPANS);
+    assert!(!detail.truncated);
+    assert!(detail.spans.iter().any(|s| s.name == "rewritten"));
 }
 
 async fn summary_spans_several_writes<S: TraceStore>(store: S) {

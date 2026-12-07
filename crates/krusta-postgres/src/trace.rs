@@ -6,7 +6,7 @@
 //! (attribute keys and values are always bound as parameters). Aggregation is not
 //! implemented yet and answers `unsupported` (issue #57 tracks aggregation in SQL).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use deadpool_postgres::Transaction;
@@ -299,6 +299,9 @@ fn attr_text(attributes: &Map<String, Value>, key: &str) -> Option<String> {
 /// Most spans one `INSERT` writes (RFC 0013).
 const INSERT_CHUNK: usize = 500;
 
+/// Rows read per round trip when spans are read back to recompute summaries.
+const READ_CHUNK: i32 = 1_000;
+
 /// Whether `value` holds U+0000 anywhere, which Postgres `text` and `jsonb` cannot store.
 fn has_nul(value: &Value) -> bool {
     match value {
@@ -521,9 +524,9 @@ async fn upsert_spans(
     tenant: &TenantId,
     traces: &[&str],
     spans: &[&SpanRecord],
-) -> Result<Vec<String>> {
+) -> Result<HashSet<String>> {
     let (existing, mut counts) = stored_positions(tx, tenant, traces, spans).await?;
-    let mut truncated: Vec<String> = Vec::new();
+    let mut truncated: HashSet<String> = HashSet::new();
     let mut chunk = SpanColumns::default();
     for span in spans {
         let trace = span.trace_id.as_str();
@@ -533,9 +536,7 @@ async fn upsert_spans(
         } else {
             let count = counts.entry(trace.to_owned()).or_insert(0);
             if usize::try_from(*count).unwrap_or(usize::MAX) >= MAX_TRACE_SPANS {
-                if !truncated.iter().any(|t| t == trace) {
-                    truncated.push(trace.to_owned());
-                }
+                truncated.insert(trace.to_owned());
                 continue;
             }
             *count += 1;
@@ -553,43 +554,90 @@ async fn upsert_spans(
     Ok(truncated)
 }
 
-/// Recomputes the summary rows of the locked traces from their spans.
+/// The new summary rows of a batch, one array per column.
+#[derive(Default)]
+struct SummaryColumns {
+    trace_id: Vec<String>,
+    root_span_id: Vec<String>,
+    start_ns: Vec<i64>,
+    summary: Vec<Json<TraceSummary>>,
+    truncated: Vec<bool>,
+}
+
+impl SummaryColumns {
+    /// Summarizes the spans of `trace` (in `seq` order) and empties `spans`.
+    fn push(
+        &mut self,
+        trace: String,
+        spans: &mut Vec<SpanRecord>,
+        truncated: &HashSet<String>,
+    ) -> Result<()> {
+        // Every locked trace holds at least the spans just written, so an empty one is a
+        // bug; the error rolls back the placeholder rows.
+        let (Some(root), Some(summary)) = (trace_root(spans), summarize(spans)) else {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "a written trace has no spans to summarize",
+            ));
+        };
+        self.root_span_id.push(root.span_id.as_str().to_owned());
+        self.start_ns.push(ns(root.start_time_unix_nano)?);
+        self.summary.push(Json(summary));
+        self.truncated.push(truncated.contains(&trace));
+        self.trace_id.push(trace);
+        spans.clear();
+        Ok(())
+    }
+}
+
+/// Recomputes the summary rows of the locked traces from their spans. The spans stream
+/// in trace order and each trace is summarized as soon as its last span arrives, so
+/// memory holds one trace (at most [`MAX_TRACE_SPANS`] spans) at a time, however many
+/// traces the batch touches.
 async fn refresh_summaries(
     tx: &Transaction<'_>,
     tenant: &TenantId,
     traces: &[&str],
-    truncated: &[String],
+    truncated: &HashSet<String>,
 ) -> Result<()> {
-    let rows = tx_query(
-        tx,
-        "SELECT trace_id, record FROM krusta_spans
-         WHERE tenant_id = $1 AND trace_id = ANY($2::text[]) ORDER BY trace_id, seq",
-        &[&tenant.as_str(), &traces],
-    )
-    .await?;
-    let mut by_trace: BTreeMap<String, Vec<SpanRecord>> = BTreeMap::new();
-    for row in &rows {
-        let Json(span): Json<SpanRecord> = get(row, 1)?;
-        by_trace.entry(get(row, 0)?).or_default().push(span);
+    let statement = tx
+        .prepare_cached(
+            "SELECT trace_id, record FROM krusta_spans
+             WHERE tenant_id = $1 AND trace_id = ANY($2::text[]) ORDER BY trace_id, seq",
+        )
+        .await
+        .map_err(db_error)?;
+    // A portal reads the rows in chunks instead of all at once.
+    let portal = tx
+        .bind(&statement, &[&tenant.as_str(), &traces])
+        .await
+        .map_err(db_error)?;
+    let mut out = SummaryColumns::default();
+    let mut current: Option<String> = None;
+    let mut spans: Vec<SpanRecord> = Vec::new();
+    loop {
+        let rows = tx
+            .query_portal(&portal, READ_CHUNK)
+            .await
+            .map_err(db_error)?;
+        for row in &rows {
+            let trace: String = get(row, 0)?;
+            if current.as_deref() != Some(trace.as_str())
+                && let Some(done) = current.replace(trace)
+            {
+                out.push(done, &mut spans, truncated)?;
+            }
+            let Json(span): Json<SpanRecord> = get(row, 1)?;
+            spans.push(span);
+        }
+        if usize::try_from(READ_CHUNK).is_ok_and(|chunk| rows.len() < chunk) {
+            break;
+        }
     }
-    let mut ids = Vec::with_capacity(by_trace.len());
-    let mut roots = Vec::with_capacity(by_trace.len());
-    let mut starts = Vec::with_capacity(by_trace.len());
-    let mut summaries = Vec::with_capacity(by_trace.len());
-    let mut flags = Vec::with_capacity(by_trace.len());
-    for (trace, spans) in &by_trace {
-        let (Some(root), Some(summary)) = (trace_root(spans), summarize(spans)) else {
-            continue;
-        };
-        roots.push(root.span_id.as_str().to_owned());
-        starts.push(ns(root.start_time_unix_nano)?);
-        summaries.push(Json(summary));
-        flags.push(truncated.contains(trace));
-        ids.push(trace.as_str());
+    if let Some(done) = current {
+        out.push(done, &mut spans, truncated)?;
     }
-    if ids.len() != traces.len() {
-        // Every locked trace holds at least the spans just written, so this is a bug; the
-        // error rolls back the placeholder rows.
+    if out.trace_id.len() != traces.len() {
         return Err(Error::new(
             ErrorCode::Internal,
             "a written trace has no spans to summarize",
@@ -602,7 +650,14 @@ async fn refresh_summaries(
          FROM unnest($2::text[], $3::text[], $4::bigint[], $5::jsonb[], $6::boolean[])
              AS u(trace_id, root, start, summary, truncated)
          WHERE t.tenant_id = $1 AND t.trace_id = u.trace_id",
-        &[&tenant.as_str(), &ids, &roots, &starts, &summaries, &flags],
+        &[
+            &tenant.as_str(),
+            &out.trace_id,
+            &out.root_span_id,
+            &out.start_ns,
+            &out.summary,
+            &out.truncated,
+        ],
     )
     .await?;
     Ok(())
@@ -662,7 +717,7 @@ impl TraceStore for PostgresStore {
         let traces: Vec<&str> = spans
             .iter()
             .map(|s| s.trace_id.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let mut client = self.pool().get().await.map_err(pool_error)?;
