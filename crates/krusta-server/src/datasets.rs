@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -202,12 +202,13 @@ async fn write_items(
     State(state): State<ServerState>,
     ApiPath(dataset_id): ApiPath<String>,
     CallerContext(context): CallerContext,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> ApiResult<Json<ItemWriteResult>> {
     let (store, tenant) = datasets(&state, &context)?;
     let dataset_id: DatasetId = id(dataset_id)?;
-    require_json(&headers)?;
+    // Checked before the body is read, so a refused request uploads nothing.
+    require_json(request.headers())?;
+    let body = Bytes::from_request(request, &()).await;
     let write = parse_write(body).await?;
     // The store validates the write (`ItemWrite::validate`), off the runtime where it can.
     let version = store.write_items(&tenant, &dataset_id, &write).await?;
