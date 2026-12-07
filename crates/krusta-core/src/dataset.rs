@@ -842,6 +842,7 @@ pub struct ItemWrite {
     /// The version the caller read: `0` means "no version yet". When set and different
     /// from the dataset's, the write fails with `conflict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9_007_199_254_740_991_u64))]
     pub expected_version: Option<u64>,
 }
 
@@ -1112,8 +1113,9 @@ pub struct Snapshot;
 
 impl Snapshot {
     /// Writes the header and the items to `out`, one line each. Items must come in
-    /// strictly increasing id order (the order of `list_items`), which also rules out an
-    /// id twice. Fails with `invalid_input`, before writing anything, for a header a
+    /// strictly increasing id order, comparing ids byte by byte (the `Ord` of
+    /// [`DatasetItemId`] and the order of `list_items`, so SQL stores sort with a binary
+    /// collation), which also rules out an id twice. Fails with `invalid_input`, before writing anything, for a header a
     /// reader would refuse (a format version other than [`SNAPSHOT_FORMAT_VERSION`], more
     /// than [`MAX_ITEMS`] items); and, after writing what came before, for an item larger
     /// than [`MAX_ITEM_BYTES`], an item out of order, or a count that differs from the
@@ -1166,7 +1168,8 @@ impl Snapshot {
     /// [`MAX_ITEM_BYTES`]; the iterator fails when a line is larger or not an item, and at
     /// the end when the count differs from the header's `item_count`. A snapshot holds at
     /// most [`MAX_ITEMS`] items. Every format failure is `invalid_input`; a failing reader
-    /// is `backend`.
+    /// is `backend`. The reader does not check item order or duplicate ids: importing
+    /// the items does.
     pub fn read<R: BufRead>(mut input: R) -> Result<(SnapshotHeader, SnapshotItems<R>)> {
         let line = read_line(&mut input, MAX_DATASET_BYTES + HEADER_SLACK)?
             .filter(|line| !line.is_empty())
@@ -1894,5 +1897,19 @@ mod tests {
         assert!(Snapshot::write(&header, [item(1), item(1)], &mut file).is_err());
         let mut file = Vec::new();
         Snapshot::write(&header, [item(1), item(2)], &mut file).unwrap();
+    }
+
+    #[test]
+    fn writers_order_ids_byte_by_byte() {
+        let with_id = |id: &str| {
+            let mut item = item(1);
+            item.id = DatasetItemId::try_from(id).unwrap();
+            item
+        };
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 2);
+        let mut file = Vec::new();
+        Snapshot::write(&header, [with_id("dsi_B"), with_id("dsi_a")], &mut file).unwrap();
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [with_id("dsi_a"), with_id("dsi_B")], &mut file).is_err());
     }
 }

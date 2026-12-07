@@ -333,6 +333,7 @@
     "expected_version": {
       "description": "The version the caller read: `0` means \"no version yet\". When set and different\nfrom the dataset's, the write fails with `conflict`.",
       "format": "uint64",
+      "maximum": 9007199254740991,
       "minimum": 0,
       "type": [
         "integer",

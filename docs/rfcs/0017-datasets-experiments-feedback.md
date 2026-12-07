@@ -272,7 +272,8 @@ Delete and purge differ on purpose:
 pub enum SnapshotFormat { #[serde(rename = "krusta.dataset")] KrustaDataset }
 
 /// A dataset at one version, as one file. JSON Lines: the first line is the header,
-/// then one `DatasetItem` per line, ordered by item id.
+/// then one `DatasetItem` per line, ordered by item id
+/// (byte order, the `Ord` of `DatasetItemId`).
 #[non_exhaustive]
 pub struct SnapshotHeader {
     /// Lets a reader reject other files early.
@@ -1318,7 +1319,8 @@ pub trait DatasetStore: Send + Sync {
     /// The item as of `version` (latest when `None`); `None` when absent or deleted then.
     async fn get_item(&self, tenant: &TenantId, dataset: &DatasetId, id: &DatasetItemId,
         version: Option<DatasetVersion>) -> Result<Option<DatasetItem>>;
-    /// Items as of `version` (latest when `None`), by item id.
+    /// Items as of `version` (latest when `None`), by item id in byte order (SQL stores
+    /// sort with a binary collation, such as `COLLATE "C"`).
     async fn list_items(&self, tenant: &TenantId, dataset: &DatasetId,
         version: Option<DatasetVersion>, filter: &ItemFilter, page: &PageRequest)
         -> Result<Page<DatasetItem>>;
