@@ -16,6 +16,7 @@ review checks the code against it.
 | [0010](0010-dark-factory.md) | Dark Factory architecture | Accepted |
 | [0011](0011-tenancy-scopes-identity.md) | Tenancy, scopes and identity | Proposed |
 | [0012](0012-run-execution-contract.md) | Run execution contract | Proposed |
+| [0016](0016-scorers-and-evals.md) | Scorers and evals | Proposed |
 
 Process: copy the template below to `NNNN-short-title.md`, open a PR, discuss, merge as
 `Accepted`. Changing an accepted RFC needs a new PR that says what changed and why.
