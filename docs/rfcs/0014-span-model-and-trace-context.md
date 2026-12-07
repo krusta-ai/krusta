@@ -724,7 +724,10 @@ Dropping:
 Reserved values: the attributes `krusta.tenant.id`, `krusta.run.id`, `krusta.run.top_id`
 and `krusta.span.kind` (`attr::RESERVED`) and the fields `parent_span_id` and
 `parent_kind` decide where a span is stored, how it is read and which span roots a run.
-`SpanProcessors::process` and `process_start` take the attributes out of the span before
+`SpanProcessors::process`, `process_start`, `process_update` and `process_log` take the
+reserved attributes out (for logs and updates, the `krusta.*` keys RFC 0015 sets: tenant
+and run) before the first processor and put them back after the limits; for spans,
+`process` and `process_start` take the attributes out of the span before
 the first processor and put them back after `SpanLimits`, and restore the two fields
 (re-parenting after a drop is done by the chain itself, after that), so no processor, redaction rule
 (`add_fields(["id"])` would match `krusta.tenant.id`) or limit (they do not count toward
