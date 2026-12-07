@@ -126,12 +126,12 @@ struct Built {
 ///
 /// `write_items` and `import_items` take an async writer gate, so they run one at a time
 /// and each gets the next version; the other methods change no version and `apply`
-/// recomputes counts and sizes under the lock, so they need no gate. A write builds and sizes its
-/// items without holding the data lock, then applies them under it, so reads are not
-/// blocked while a large write is built. Reads scan the items of one dataset under the
-/// lock, which [`MAX_ITEMS`] bounds. `krusta-core` has no runtime, so that work runs on
-/// the calling task: this store is for development and tests, and the SQL backends move
-/// it to `spawn_blocking`.
+/// recomputes counts and sizes under the lock, so they need no gate. A write builds and
+/// sizes its items without holding the data lock, then applies them under it, so reads are
+/// not blocked while a large write is built. Reads scan the items of one dataset under the
+/// lock, which [`MAX_ITEMS`] bounds. `krusta-core` has no runtime, so that work runs on the
+/// calling task: this store is for development and tests, and the SQL backends move it to
+/// `spawn_blocking`.
 ///
 /// ```
 /// use krusta_core::connector::DatasetStore;
