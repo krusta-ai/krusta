@@ -248,6 +248,9 @@ impl ScoreInput {
     #[must_use] pub fn with_system(self, system: impl Into<String>) -> Self;
 
     pub fn turns(&self) -> &[ScoreTurn];
+    /// Replaces the turns, keeping the rest (`Prepare` narrows runs with it);
+    /// `invalid_input` when `turns` is empty.
+    pub fn set_turns(&mut self, turns: Vec<ScoreTurn>) -> Result<Vec<ScoreTurn>>; // returns the old turns
     /// The input of the first turn: what most single-answer scorers grade against.
     pub fn input(&self) -> &[Message];
     /// Every output message of every turn, in order (the accumulated output).
@@ -391,9 +394,10 @@ The rules, in one place:
 ```rust
 /// How a scorer calls its judge model. Built with `JudgeConfig::builder(model)`.
 ///
-/// Defaults: temperature 0, 2 attempts per step, 60 s timeout per attempt, 4,096 output
-/// tokens. `build()` fails with `invalid_input` for 0 attempts, more than 10, or a zero
-/// timeout (rule 32). `Debug` is written by hand (it shows the model's `info()`).
+/// Defaults: temperature 0, 2 attempts per step, 60 s timeout per attempt, a 1 s retry
+/// backoff that doubles, 4,096 output tokens. `build()` fails with `invalid_input` for 0
+/// attempts, more than 10, a zero timeout, a zero output token limit, or a negative or
+/// non-finite temperature (rule 32). `Debug` is written by hand (it shows the model's `info()`).
 #[derive(Clone)]
 pub struct JudgeConfig {
     model: Arc<dyn ModelProvider>,
@@ -402,6 +406,8 @@ pub struct JudgeConfig {
     settings: ModelSettings,
     max_attempts: u8,
     timeout: Duration,
+    /// First wait before a retry after `rate_limited` or `timeout` (`.backoff(..)`).
+    backoff: Duration,
 }
 
 /// An anchored scale for rubric-style judges: the judge answers a number in `[min, max]`
@@ -569,9 +575,13 @@ return the scorer itself (see the next section for the few that validate an argu
 pub struct Prepare { /* keep_parts, keep_tools, last_turns, drop_metadata, custom */ }
 impl Prepare {
     pub fn new() -> Self;
-    /// Keep only these content part types (default: all).
+    /// Keep only these content part types (default: all; an empty list keeps none).
+    /// Messages left without content are dropped.
     #[must_use] pub fn keep_parts(self, parts: impl IntoIterator<Item = PartType>) -> Self;
-    /// Keep only calls to (and results of) these tools (default: all).
+    /// Keep only calls to (and results of) these tools (default: all; an empty list keeps
+    /// none). A result follows the call it answers: the latest unanswered call with its
+    /// id, the rule of `ScoreInput::tool_calls`, over the inputs and outputs of every
+    /// turn. Results that answer no call are dropped.
     #[must_use] pub fn keep_tools(self, tools: impl IntoIterator<Item = ToolName>) -> Self;
     /// Keep only the last `n` turns.
     #[must_use] pub fn last_turns(self, n: NonZeroUsize) -> Self;
@@ -579,6 +589,8 @@ impl Prepare {
     #[must_use] pub fn drop_metadata(self) -> Self;
     /// Runs last, for anything else.
     #[must_use] pub fn custom(self, f: impl Fn(ScoreInput) -> Result<ScoreInput> + Send + Sync + 'static) -> Self;
+    /// Applies `keep_tools`, `last_turns`, `keep_parts`, `drop_metadata`, then `custom`.
+    pub fn apply(&self, input: ScoreInput) -> Result<ScoreInput>;
 }
 
 /// Content part types, by their wire `type` name.

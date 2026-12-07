@@ -175,12 +175,74 @@ async fn finished_runs_leave_the_claim_index() {
     let before: i64 = conn.zcard(&index).await.unwrap();
     assert_eq!(before, 1);
     let lapsed = store
-        .list_lapsed_claims(std::time::Duration::ZERO, 10)
+        .list_lapsed_claims(std::time::Duration::ZERO, None, 10)
         .await
         .unwrap();
     assert!(lapsed.is_empty(), "{lapsed:?}");
     let after: i64 = conn.zcard(&index).await.unwrap();
     assert_eq!(after, 0);
+    redis.cleanup().await;
+}
+
+/// Claims that lapsed in the same millisecond are paged in the index's byte order of
+/// members, one at a time, with none repeated or skipped, including ids that are prefixes
+/// of one another.
+#[tokio::test]
+async fn lapsed_claims_of_one_expiry_page_in_member_order() {
+    use krusta_core::claim::{ClaimTtl, LapsedCursor};
+    use krusta_core::connector::RunStore;
+    use krusta_core::id::{AgentId, RunId, TenantId, WorkerId};
+    use krusta_core::run::Run;
+    use redis::AsyncCommands;
+
+    let Some(redis) = TestRedis::connect("claim_ties").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let index = format!("{prefix}run_claims");
+    let mut conn = redis.conn.clone();
+    let ids = ["run_tie", "run_t", "run_tied"];
+    for id in ids {
+        let mut run = Run::for_agent(AgentId::try_from("support").unwrap());
+        run.id = RunId::try_from(id).unwrap();
+        store.put_run(&run).await.unwrap();
+        store
+            .claim_run(
+                &TenantId::local(),
+                &run.id,
+                &WorkerId::generate(),
+                ClaimTtl::MIN,
+            )
+            .await
+            .unwrap();
+        // The same expiry, long past, in the claim and in the index.
+        let member = format!("{}/{id}", TenantId::local());
+        let () = conn.zadd(&index, &member, 1_000).await.unwrap();
+        let () = conn
+            .hset(
+                format!("{prefix}t/{}/run_claim:{id}", TenantId::local()),
+                "expires_at",
+                1_000,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut paged: Vec<String> = Vec::new();
+    let mut after: Option<LapsedCursor> = None;
+    for _ in 0..10 {
+        let page = store
+            .list_lapsed_claims(std::time::Duration::ZERO, after.as_ref(), 1)
+            .await
+            .unwrap();
+        let Some(claim) = page.first() else {
+            break;
+        };
+        paged.push(claim.run_id.as_str().to_owned());
+        after = Some(LapsedCursor::after(claim));
+    }
+    assert_eq!(paged, ["run_t", "run_tie", "run_tied"]);
     redis.cleanup().await;
 }
 

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use krusta_core::claim::{
-    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+    ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim, ensure_fence_for,
+    lapse_grace,
 };
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
@@ -1034,10 +1035,18 @@ impl RunStore for SqliteStore {
         .await
     }
 
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
         let grace = lapse_grace(grace)?;
         let now = Timestamp::now().as_millis();
         let limit = i64::from(limit);
+        let after_expiry = after.map(|after| after.expires_at.as_millis());
+        let after_tenant = after.map(|after| after.tenant_id.as_str().to_owned());
+        let after_run = after.map(|after| after.run_id.as_str().to_owned());
         let rows = self
             .call(move |conn| {
                 let mut stmt = conn
@@ -1048,6 +1057,8 @@ impl RunStore for SqliteStore {
                          JOIN krusta_runs AS r ON r.tenant_id = c.tenant_id AND r.id = c.run_id \
                          WHERE c.released = 0 AND c.expires_at <= ?1 - ?2 \
                          AND json_extract(r.body, '$.status') NOT IN (?4, ?5, ?6) \
+                         AND (?7 IS NULL OR (c.expires_at >= ?7 AND (c.expires_at > ?7 \
+                              OR (c.tenant_id, c.run_id) > (?8, ?9)))) \
                          ORDER BY c.expires_at, c.tenant_id, c.run_id LIMIT ?3",
                     )
                     .map_err(Error::backend)?;
@@ -1059,7 +1070,10 @@ impl RunStore for SqliteStore {
                             limit,
                             TERMINAL[0].as_str(),
                             TERMINAL[1].as_str(),
-                            TERMINAL[2].as_str()
+                            TERMINAL[2].as_str(),
+                            after_expiry,
+                            after_tenant,
+                            after_run
                         ],
                         |row| {
                             Ok((

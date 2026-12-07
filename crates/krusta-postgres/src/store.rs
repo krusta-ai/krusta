@@ -3,7 +3,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use deadpool_postgres::Transaction;
 use krusta_core::claim::{
-    ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim, ensure_fence_for, lapse_grace,
+    ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim, ensure_fence_for,
+    lapse_grace,
 };
 use krusta_core::connector::{
     Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
@@ -676,8 +677,16 @@ impl RunStore for PostgresStore {
         Ok(updated > 0)
     }
 
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
         let grace = lapse_grace(grace)?;
+        let after_expiry = after.map(|after| after.expires_at.as_millis());
+        let after_tenant = after.map(|after| after.tenant_id.as_str());
+        let after_run = after.map(|after| after.run_id.as_str());
         let rows = query(
             &self.pool,
             "SELECT c.owner, c.generation, c.expires_at, c.takeovers, c.released, \
@@ -687,8 +696,18 @@ impl RunStore for PostgresStore {
              WHERE NOT c.released \
              AND c.expires_at <= (extract(epoch FROM clock_timestamp()) * 1000)::BIGINT - $1::BIGINT \
              AND r.body->>'status' <> ALL($3::TEXT[]) \
+             AND ($4::BIGINT IS NULL OR (c.expires_at >= $4::BIGINT \
+                  AND (c.expires_at > $4::BIGINT \
+                       OR (c.tenant_id, c.run_id) > ($5::TEXT, $6::TEXT)))) \
              ORDER BY c.expires_at, c.tenant_id, c.run_id LIMIT $2::BIGINT",
-            &[&grace, &i64::from(limit), &terminal_statuses()],
+            &[
+                &grace,
+                &i64::from(limit),
+                &terminal_statuses(),
+                &after_expiry,
+                &after_tenant,
+                &after_run,
+            ],
         )
         .await?;
         rows.iter()

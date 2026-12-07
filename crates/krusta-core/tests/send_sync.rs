@@ -25,7 +25,7 @@ const _: () = {
 #[cfg(feature = "memory")]
 const _: () = {
     use krusta_core::memory::{
-        MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
+        MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryTraceStore, MemoryVectorStore,
     };
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<MemoryStore>();
@@ -33,4 +33,8 @@ const _: () = {
     assert_send_sync::<MemoryVectorStore>();
     assert_send_sync::<MemoryBlobStore>();
     assert_send_sync::<MemoryQueue>();
+    assert_send_sync::<MemoryTraceStore>();
+    assert_send_sync::<krusta_core::connector::StoreExporter<MemoryTraceStore>>();
+    assert_send_sync::<krusta_core::connector::StoreExporter<dyn krusta_core::connector::TraceStore>>(
+    );
 };

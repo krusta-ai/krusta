@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::CreateRunRequest;
-use crate::claim::{ClaimOutcome, ClaimTtl, Fence, NamedLease, RunClaim};
+use crate::claim::{ClaimOutcome, ClaimTtl, Fence, LapsedCursor, NamedLease, RunClaim};
 use crate::error::{Error, ErrorCode, Result};
 use crate::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::journal::StepRecord;
@@ -702,11 +702,20 @@ pub trait RunStore: Send + Sync {
     }
 
     /// Up to `limit` claims of any tenant that lapsed at least `grace` ago while their run
-    /// was active, oldest first: the runs a recovery worker restarts.
+    /// was active, oldest first (by expiry, then tenant and run, in the store's order of
+    /// ids): the runs a recovery worker restarts. With `after`, the page starts just after
+    /// the claim the cursor was made from ([`LapsedCursor::after`]), so a worker pages past
+    /// the claims it cannot restart. Paging this way never repeats a claim and never skips
+    /// one that stayed lapsed.
     ///
     /// Provided: answers `unsupported`.
-    async fn list_lapsed_claims(&self, grace: Duration, limit: u32) -> Result<Vec<RunClaim>> {
-        let _ = (grace, limit);
+    async fn list_lapsed_claims(
+        &self,
+        grace: Duration,
+        after: Option<&LapsedCursor>,
+        limit: u32,
+    ) -> Result<Vec<RunClaim>> {
+        let _ = (grace, after, limit);
         Err(Error::unsupported("this store cannot recover runs"))
     }
 
