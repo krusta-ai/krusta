@@ -9,8 +9,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use krusta_core::Error;
@@ -24,7 +23,7 @@ use krusta_core::page::Page;
 use krusta_core::runner::RequestContext;
 use serde::Deserialize;
 
-use crate::access::require_tenant_owner;
+use crate::access::{require_tenant_owner, tenant_owner_only};
 use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
@@ -59,20 +58,6 @@ pub(crate) fn routes() -> Router<ServerState> {
         // body or query is read, and learns nothing, not even whether the server keeps
         // datasets.
         .route_layer(middleware::from_fn(tenant_owner_only))
-}
-
-/// Middleware: refuses callers who may not use datasets
-/// ([`require_tenant_owner`]). The authentication layer, outside it, has already stored
-/// the [`CallerContext`].
-async fn tenant_owner_only(
-    CallerContext(context): CallerContext,
-    request: Request,
-    next: Next,
-) -> Response {
-    match require_tenant_owner(&context) {
-        Ok(()) => next.run(request).await,
-        Err(err) => ApiError(err).into_response(),
-    }
 }
 
 /// The dataset store and the caller's tenant. [`tenant_owner_only`] has already checked

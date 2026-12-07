@@ -1,0 +1,525 @@
+{
+  "$defs": {
+    "AgentId": {
+      "description": "Identifier of a agent.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "AttributeFilter": {
+      "description": "A condition on one span attribute.",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/AttributeKey",
+          "description": "The attribute."
+        },
+        "op": {
+          "$ref": "#/$defs/FilterOp",
+          "description": "The condition."
+        }
+      },
+      "required": [
+        "key",
+        "op"
+      ],
+      "type": "object"
+    },
+    "AttributeKey": {
+      "description": "A span attribute key (flat, not a path).",
+      "pattern": "^[A-Za-z0-9_.-]{1,256}$",
+      "type": "string"
+    },
+    "DurationNanos": {
+      "description": "A duration in nanoseconds, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
+    },
+    "FilterOp": {
+      "description": "A condition on an attribute value. Tagged with `type`.\n\n```\nuse krusta_core::observe::FilterOp;\n\nlet op: FilterOp = serde_json::from_str(r#\"{\"type\":\"gte\",\"value\":2}\"#)?;\nassert_eq!(op, FilterOp::Gte { value: 2.0 });\nassert!(serde_json::from_str::<FilterOp>(r#\"{\"type\":\"in\",\"values\":[]}\"#).is_err());\nassert!(serde_json::from_str::<FilterOp>(r#\"{\"type\":\"regex\"}\"#).is_err());\n# Ok::<(), serde_json::Error>(())\n```",
+      "oneOf": [
+        {
+          "description": "The attribute is present.",
+          "properties": {
+            "type": {
+              "const": "exists",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attribute is absent.",
+          "properties": {
+            "type": {
+              "const": "missing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Equal to the value.",
+          "properties": {
+            "type": {
+              "const": "eq",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarValue",
+              "description": "The value."
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Present and not equal to the value.",
+          "properties": {
+            "type": {
+              "const": "ne",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarValue",
+              "description": "The value."
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Equal to one of 1 to 100 values.",
+          "properties": {
+            "type": {
+              "const": "in",
+              "type": "string"
+            },
+            "values": {
+              "description": "The values.",
+              "items": {
+                "$ref": "#/$defs/ScalarValue"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "values"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number greater than the value. Spans whose attribute is not a number never match.\nThe value must be finite (JSON cannot carry anything else); stores answer\n`invalid_input` for NaN or an infinity built in Rust.",
+          "properties": {
+            "type": {
+              "const": "gt",
+              "type": "string"
+            },
+            "value": {
+              "description": "The value.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number greater than or equal to the value.",
+          "properties": {
+            "type": {
+              "const": "gte",
+              "type": "string"
+            },
+            "value": {
+              "description": "The value.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number less than the value.",
+          "properties": {
+            "type": {
+              "const": "lt",
+              "type": "string"
+            },
+            "value": {
+              "description": "The value.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A number less than or equal to the value.",
+          "properties": {
+            "type": {
+              "const": "lte",
+              "type": "string"
+            },
+            "value": {
+              "description": "The value.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A string that contains the text (case-sensitive; `%` and `_` are plain characters).",
+          "properties": {
+            "text": {
+              "$ref": "#/$defs/FilterText",
+              "description": "The text."
+            },
+            "type": {
+              "const": "contains",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FilterText": {
+      "description": "A string in a filter, 1 to 256 bytes (maxLength counts characters; the server counts UTF-8 bytes).",
+      "maxLength": 256,
+      "minLength": 1,
+      "type": "string"
+    },
+    "RunId": {
+      "description": "Identifier of a run.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "ScalarValue": {
+      "anyOf": [
+        {
+          "description": "A boolean.",
+          "type": "boolean"
+        },
+        {
+          "description": "A number.",
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/FilterText",
+          "description": "A string of 1 to 256 bytes."
+        }
+      ],
+      "description": "A JSON scalar an attribute filter compares with. Numbers compare as `f64` in every\nbackend, so `1` equals `1.0`; comparisons are type-strict otherwise (`\"1\"` is not `1`).\n\n```\nuse krusta_core::observe::ScalarValue;\n\nlet v: ScalarValue = serde_json::from_str(r#\"\"ok\"\"#)?;\nassert!(matches!(v, ScalarValue::String(_)));\nassert!(matches!(serde_json::from_str::<ScalarValue>(\"1.5\")?, ScalarValue::Number(_)));\nassert!(serde_json::from_str::<ScalarValue>(\"[1]\").is_err());\n# Ok::<(), serde_json::Error>(())\n```"
+    },
+    "SpanFilter": {
+      "description": "Conditions on spans. Every set field must hold. The default matches every span.\n\n```\nuse krusta_core::observe::SpanFilter;\nuse krusta_core::trace::SpanKind;\n\nlet filter: SpanFilter = serde_json::from_str(r#\"{\"kinds\":[\"model\"],\"status\":\"error\"}\"#)?;\nassert_eq!(filter.kinds, vec![SpanKind::Model]);\n// Unknown kinds are refused, not read as `custom`.\nassert!(serde_json::from_str::<SpanFilter>(r#\"{\"kinds\":[\"teleport\"]}\"#).is_err());\nassert_eq!(serde_json::to_string(&SpanFilter::default())?, \"{}\");\n# Ok::<(), serde_json::Error>(())\n```",
+      "properties": {
+        "agent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`gen_ai.agent.name`."
+        },
+        "attributes": {
+          "description": "Up to 20 attribute conditions.",
+          "items": {
+            "$ref": "#/$defs/AttributeFilter"
+          },
+          "maxItems": 20,
+          "minItems": 0,
+          "type": "array"
+        },
+        "kinds": {
+          "description": "Any of up to 16 kinds; empty means any kind. Names the server does not know are\nrefused (`custom` is a known name).",
+          "items": {
+            "$ref": "#/$defs/SpanKind"
+          },
+          "maxItems": 16,
+          "minItems": 0,
+          "type": "array"
+        },
+        "min_duration_nano": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurationNanos"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Minimum duration."
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilterText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`gen_ai.request.model`."
+        },
+        "name": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilterText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact span name."
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilterText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`gen_ai.provider.name`."
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`krusta.run.id`."
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatusFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Status of the span."
+        },
+        "thread_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`gen_ai.conversation.id`."
+        },
+        "time": {
+          "$ref": "#/$defs/TimeRange",
+          "description": "Start time of the span."
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`gen_ai.tool.name`."
+        },
+        "trace_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Trace of the span."
+        }
+      },
+      "type": "object"
+    },
+    "SpanKind": {
+      "description": "What a span represents. Maps to the `krusta.span.kind` attribute.",
+      "oneOf": [
+        {
+          "const": "agent",
+          "description": "A whole agent run (`invoke_agent` in GenAI conventions).",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "One call to a model (`chat` / `generate_content`).",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "One tool execution (`execute_tool`).",
+          "type": "string"
+        },
+        {
+          "const": "workflow",
+          "description": "A whole workflow run.",
+          "type": "string"
+        },
+        {
+          "const": "step",
+          "description": "One workflow step.",
+          "type": "string"
+        },
+        {
+          "const": "custom",
+          "description": "Anything else the application records, and kinds added by newer versions.",
+          "type": "string"
+        }
+      ]
+    },
+    "StatusFilter": {
+      "description": "Status of a span, as a filter value.",
+      "oneOf": [
+        {
+          "const": "unset",
+          "description": "Status `unset`.",
+          "type": "string"
+        },
+        {
+          "const": "ok",
+          "description": "Status `ok`.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Status `error`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ThreadId": {
+      "description": "Identifier of a thread.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$",
+      "type": "string"
+    },
+    "TimeRange": {
+      "description": "A half-open time range `[start, end)` on span start times. Either end may be open,\nexcept in an [`AggregateQuery`], which needs both.\n\n```\nuse krusta_core::observe::TimeRange;\nuse krusta_core::trace::UnixNanos;\n\nlet range = TimeRange::new(Some(UnixNanos(10)), Some(UnixNanos(20)))?;\nassert!(range.contains(UnixNanos(10)));\nassert!(!range.contains(UnixNanos(20)));\nassert!(TimeRange::new(Some(UnixNanos(20)), Some(UnixNanos(10))).is_err());\nassert!(TimeRange::all().contains(UnixNanos(0)));\n# Ok::<(), krusta_core::Error>(())\n```",
+      "properties": {
+        "end_unix_nano": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnixNanos"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exclusive end, nanoseconds since the Unix epoch."
+        },
+        "start_unix_nano": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnixNanos"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Inclusive start, nanoseconds since the Unix epoch."
+        }
+      },
+      "type": "object"
+    },
+    "ToolName": {
+      "description": "Name of a tool as the model sees it.",
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "UnixNanos": {
+      "description": "Nanoseconds since the Unix epoch, as a decimal string (a JSON number would lose precision).",
+      "pattern": "^[0-9]{1,20}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/SpanQueryRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The body of `POST /v1/spans/query` (RFC 0013, \"HTTP routes\"): the spans that match\n`filter`, across traces, a page at a time. `limit` is as in [`TraceQueryRequest`].\n\n```\nuse krusta_core::observe::SpanQueryRequest;\nuse krusta_core::trace::SpanKind;\n\nlet body: SpanQueryRequest = serde_json::from_str(r#\"{\"filter\":{\"kinds\":[\"tool\"]}}\"#)?;\nassert_eq!(body.filter.kinds, vec![SpanKind::Tool]);\nassert_eq!(body.limit, 50);\n# Ok::<(), serde_json::Error>(())\n```",
+  "properties": {
+    "cursor": {
+      "description": "`next_cursor` of the previous page.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "filter": {
+      "$ref": "#/$defs/SpanFilter",
+      "default": {},
+      "description": "Conditions on the spans; empty matches every span."
+    },
+    "limit": {
+      "default": 50,
+      "description": "Items per page.",
+      "format": "uint32",
+      "maximum": 1000,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "title": "SpanQueryRequest",
+  "type": "object"
+}

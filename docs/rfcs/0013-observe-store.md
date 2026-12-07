@@ -579,9 +579,9 @@ Additive within `v1`, described in the OpenAPI spec:
 | Route | Body | Answer |
 |---|---|---|
 | `GET /v1/traces` | query: `agent_id`, `status`, `run_id`, `thread_id`, `start`, `end`, `limit`, `cursor` | `Page<TraceSummary>` |
-| `POST /v1/traces/query` | `{ "filter": TraceFilter, "limit", "cursor" }` | `Page<TraceSummary>` |
+| `POST /v1/traces/query` | `TraceQueryRequest`: `{ "filter": TraceFilter, "limit", "cursor" }` | `Page<TraceSummary>` |
 | `GET /v1/traces/{trace_id}` | | `TraceDetail` |
-| `POST /v1/spans/query` | `{ "filter": SpanFilter, "limit", "cursor" }` | `Page<SpanRecord>` |
+| `POST /v1/spans/query` | `SpanQueryRequest`: `{ "filter": SpanFilter, "limit", "cursor" }` | `Page<SpanRecord>` |
 | `POST /v1/traces/aggregate` | `AggregateQuery` | `AggregateResult` |
 
 On `GET /v1/traces`, every parameter is a condition on the root span (`TraceFilter.root`):
@@ -594,7 +594,8 @@ Units are deliberate: span times and durations are nanoseconds (decimal strings,
 every other Krusta timestamp, rule 19), because a bucket narrower than a millisecond is
 never useful.
 
-Queries use `POST` because filters are nested and do not fit a query string. Each route
+In the query bodies `limit` is 1 to 1000 and 50 when absent; the request types live in
+`krusta_core::observe` beside the filters. Queries use `POST` because filters are nested and do not fit a query string. Each route
 runs the store call under a 10 second timeout (`timeout` error code), configurable on
 `ServerBuilder`. The ownership rules of RFC 0006 ("Traces") still apply to listings and
 reads, using `TraceSummary.run_ids` instead of reading each trace when `run_ids_complete`
