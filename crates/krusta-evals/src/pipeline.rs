@@ -514,7 +514,10 @@ mod tests {
         );
         let requests = model.requests.lock().unwrap();
         assert!(requests[0].messages[0].text().contains("\"Sunny\""));
-        assert_eq!(requests[0].system.as_deref(), Some("You grade relevancy."));
+        assert_eq!(
+            requests[0].system.as_deref(),
+            Some(format!("You grade relevancy.\n\n{}", crate::judge::DATA_NOTE).as_str())
+        );
     }
 
     #[tokio::test]
