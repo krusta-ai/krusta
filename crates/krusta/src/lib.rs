@@ -10,9 +10,9 @@
 //! pluggable backends behind features: `postgres`, `redis`, `sqlite`, `cloudflare`,
 //! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history
 //! memory for agents ([`history`]), agent tools for code execution and workspace files on
-//! any sandbox behind `sandbox`, built-in tools (`http_fetch`) behind `tools`, and the
-//! Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its Rust
-//! client behind `client`. The CLI is the `krusta-cli` crate.
+//! any sandbox behind `sandbox`, built-in tools (`http_fetch`, `ask_user`) behind `tools`,
+//! and the Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its
+//! Rust client behind `client`. The CLI is the `krusta-cli` crate.
 //!
 //! ```
 //! use krusta::prelude::*;
@@ -83,7 +83,8 @@
 
 pub use krusta_core::{Error, ErrorBody, ErrorCode, Result, WIRE_VERSION, async_trait};
 pub use krusta_core::{
-    api, app, connector, event, id, message, page, principal, run, runner, scope, time, tool, trace,
+    api, app, cancel, claim, connector, event, factory, id, journal, limits, message, page, policy,
+    principal, run, runner, scope, time, tool, trace,
 };
 
 /// The `schemars` crate (1.x) Krusta derives JSON Schemas with. See
@@ -230,8 +231,8 @@ pub use krusta_laravel as laravel;
 #[cfg_attr(docsrs, doc(cfg(feature = "sandbox")))]
 pub use krusta_sandbox as sandbox;
 
-/// Built-in agent tools: `http_fetch`, a `GET` of public URLs with SSRF protection.
-/// Feature `tools`.
+/// Built-in agent tools: `http_fetch`, a `GET` of public URLs with SSRF protection, and
+/// `ask_user`, a question to a person answered through tool approval. Feature `tools`.
 #[cfg(feature = "tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tools")))]
 pub use krusta_tools as tools;

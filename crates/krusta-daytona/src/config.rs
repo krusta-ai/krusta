@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use krusta_core::{Error, Result};
+use reqwest::Url;
 
 /// Default Daytona API endpoint (Daytona Cloud).
 pub const DEFAULT_API_URL: &str = "https://app.daytona.io/api";
@@ -46,10 +47,15 @@ pub struct DaytonaConfig {
     /// soon as it stops; `None` keeps Daytona's default (never). Defaults to `Some(0)`,
     /// so a sandbox that was never destroyed stops burning credits.
     pub auto_delete_minutes: Option<u32>,
-    /// How long `create` waits for the sandbox to reach the `started` state.
+    /// How long `create` waits for the sandbox to reach the `started` state. Defaults to
+    /// 180 s. Must not be zero.
     pub start_timeout: Duration,
     /// Timeout of each HTTP request (not of commands: see `ExecRequest::timeout`).
+    /// Defaults to 60 s. Must not be zero.
     pub request_timeout: Duration,
+    /// How long opening a connection to Daytona may take; defaults to 10 s. The client
+    /// uses the smaller of this and `request_timeout`. Must not be zero.
+    pub connect_timeout: Duration,
     /// Largest HTTP response body read from Daytona, in bytes; defaults to 16 MiB. A larger
     /// body fails the call with `backend` instead of being buffered, so a command that
     /// prints without limit, or a huge file read with `read_file`, cannot exhaust host
@@ -71,6 +77,7 @@ impl DaytonaConfig {
             auto_delete_minutes: Some(0),
             start_timeout: Duration::from_secs(180),
             request_timeout: Duration::from_secs(60),
+            connect_timeout: Duration::from_secs(10),
             max_response_bytes: 16 * 1024 * 1024,
         }
     }
@@ -89,6 +96,34 @@ impl DaytonaConfig {
         config.target = var("DAYTONA_TARGET");
         Ok(config)
     }
+
+    /// Fails with `invalid_input` when a setting cannot work: a zero timeout or response
+    /// limit, or an `api_url` that is not an `http` or `https` URL.
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("start_timeout", self.start_timeout),
+            ("request_timeout", self.request_timeout),
+            ("connect_timeout", self.connect_timeout),
+        ] {
+            if value.is_zero() {
+                return Err(Error::invalid_input(format!("{name} must not be zero")));
+            }
+        }
+        if self.max_response_bytes == 0 {
+            return Err(Error::invalid_input("max_response_bytes must be positive"));
+        }
+        let url = Url::parse(&self.api_url).map_err(|err| {
+            Error::invalid_input(format!("invalid Daytona API URL {:?}", self.api_url))
+                .with_source(err)
+        })?;
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return Err(Error::invalid_input(format!(
+                "Daytona API URL {:?} must be an http or https URL",
+                self.api_url
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for DaytonaConfig {
@@ -103,6 +138,7 @@ impl fmt::Debug for DaytonaConfig {
             .field("auto_delete_minutes", &self.auto_delete_minutes)
             .field("start_timeout", &self.start_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
@@ -129,5 +165,9 @@ mod tests {
         );
         assert_eq!(config.auto_delete_minutes, Some(0));
         assert_eq!(config.auto_stop_minutes, Some(15));
+        assert_eq!(config.start_timeout, Duration::from_secs(180));
+        assert_eq!(config.request_timeout, Duration::from_secs(60));
+        assert_eq!(config.connect_timeout, Duration::from_secs(10));
+        assert!(config.validate().is_ok());
     }
 }

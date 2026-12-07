@@ -2,9 +2,10 @@
 //!
 //! Each kind of data or capability sits behind one trait. A single app can mix backends
 //! (memory in Redis, runs in Postgres, vectors in Vectorize). Backends live in their own
-//! crates (`krusta-store-postgres`, `krusta-cloudflare`, ...) and must pass the matching
-//! conformance suite in `krusta-testkit` (today: `Store` and `Cache`; the others get one with
-//! their first real backend).
+//! crates (`krusta-postgres`, `krusta-redis`, `krusta-sqlite`, `krusta-cloudflare`,
+//! `krusta-daytona`, `krusta-otlp`, ...) and must pass the matching conformance suite in
+//! `krusta-testkit`, named after the trait (`krusta_testkit::store`, `cache`, `vector`,
+//! `blob`, `queue`, `sandbox`, `model`, `embedding` and `trace`).
 //!
 //! All traits are *object-safe* (usable as `Arc<dyn Store>`), `Send + Sync`, and async
 //! through [`async_trait`]. Rust 1.75+ supports `async fn` in traits natively, but those
@@ -46,7 +47,7 @@ pub use queue::{Job, Lease, NewJob, Queue};
 pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec};
 pub use store::{
     Checkpoint, QueuedRun, Resource, RunStore, Store, SubthreadKind, Thread, ThreadParent,
-    ThreadStore, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
+    ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
 };
 pub use tenant::{TenantCache, TenantQueue, tenant_key};
 pub use trace::{SampledExporter, TraceExporter};

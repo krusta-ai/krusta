@@ -5,39 +5,39 @@
 use krusta_core::Result;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread};
-use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
 
 use crate::runs::RunManager;
+use crate::scoped::Scoped;
 use crate::traces::TraceQuery;
 
-/// The thread `id` of the caller's tenant if `caller` owns it; another caller's thread is
-/// `None`, like an unknown one.
+/// The thread `id` in `store`'s tenant (the caller's) if `caller` owns it; another
+/// caller's thread is `None`, like an unknown one.
 pub(crate) async fn owned_thread(
-    store: &dyn Store,
+    store: &Scoped<'_, dyn Store>,
     id: &ThreadId,
     caller: &RequestContext,
 ) -> Result<Option<Thread>> {
     Ok(store
-        .get_thread(&caller.caller.scope.tenant_id, id)
+        .get_thread(id)
         .await?
         .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
-/// The threads of `resource` in the caller's tenant that `caller` owns. A resource id is
-/// scoped by its owner (RFC 0006, "Resources"): other callers' threads of the same id are
-/// left out, so a page can hold fewer than `page.limit` items while `next_cursor` is set.
+/// The threads of `resource` in `store`'s tenant (the caller's) that `caller` owns. A
+/// resource id is scoped by its owner (RFC 0006, "Resources"): other callers' threads of
+/// the same id are left out, so a page can hold fewer than `page.limit` items while
+/// `next_cursor` is set.
 pub(crate) async fn list_owned_threads(
-    store: &dyn Store,
+    store: &Scoped<'_, dyn Store>,
     resource: &ResourceId,
     page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<Thread>> {
-    let mut threads = store
-        .list_threads(&caller.caller.scope.tenant_id, resource, page)
-        .await?;
+    let mut threads = store.list_threads(resource, page).await?;
     threads
         .items
         .retain(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()));
@@ -55,14 +55,33 @@ fn trace_runs(trace: &TraceDetail) -> Vec<Option<RunId>> {
         .collect()
 }
 
-/// Whether `caller` may see `trace`: it owns every run the trace names (a run that cannot
-/// be read back counts as not owned). A trace that names no run is visible only to callers
-/// without a principal (authentication off).
+/// Whether every span of `trace` is in `tenant`: its `krusta.tenant.id` attribute, or
+/// `default` when it has none (spans recorded before the attribute existed). A value that
+/// is not a valid tenant id is in no tenant.
+fn trace_in_tenant(trace: &TraceDetail, tenant: &TenantId) -> bool {
+    trace
+        .spans
+        .iter()
+        .all(|span| match span.attributes.get(attr::KRUSTA_TENANT_ID) {
+            None => tenant.is_local(),
+            // Ids are not normalised, so comparing the text is comparing the ids; a value
+            // that is not a valid id matches no tenant.
+            Some(value) => value.as_str() == Some(tenant.as_str()),
+        })
+}
+
+/// Whether `caller` may see `trace`. First, before any other rule, every span is in the
+/// caller's tenant (RFC 0011). Then the caller owns every run the trace names (a run that
+/// cannot be read back counts as not owned). A trace that names no run is visible only to
+/// callers without a principal (authentication off).
 async fn may_see_trace(
     runs: &RunManager,
     trace: &TraceDetail,
     caller: &RequestContext,
 ) -> Result<bool> {
+    if !trace_in_tenant(trace, &caller.caller.scope.tenant_id) {
+        return Ok(false);
+    }
     let named = trace_runs(trace);
     if named.is_empty() {
         return Ok(caller.caller.principal.is_none());

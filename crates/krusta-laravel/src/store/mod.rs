@@ -4,12 +4,13 @@ use std::fmt;
 
 use async_trait::async_trait;
 use krusta_core::connector::{
-    Checkpoint, QueuedRun, RunStore, Thread, ThreadStore, ensure_local_tenant, ensure_same_tenant,
+    Checkpoint, QueuedRun, Resource, RunStore, Thread, ThreadStore, decode_stored,
+    ensure_same_tenant, resource_owner_key,
 };
 use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
 use krusta_core::message::Message;
 use krusta_core::page::{MessageCursor, Page, PageRequest, ThreadCursor};
-use krusta_core::principal::StoredOwner;
+use krusta_core::principal::{PrincipalKey, StoredOwner};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
@@ -35,14 +36,19 @@ const MESSAGE_CHUNK: usize = 500;
 ///
 /// The tables come from the package migrations, which [`KrustaServiceProvider`] registers
 /// and `laravel migrate` runs: `krusta_threads`, `krusta_messages`, `krusta_runs`,
-/// `krusta_checkpoints` and `krusta_queued_runs`. On PostgreSQL all five match the tables of
-/// `krusta-postgres`, so an app can switch between the two stores on one database.
+/// `krusta_checkpoints`, `krusta_queued_runs` and `krusta_resources`. On PostgreSQL all six
+/// match the tables of `krusta-postgres`, so an app can switch between the two stores on
+/// one database.
 ///
+/// - Every table is keyed by tenant first (RFC 0011): each method works in one tenant, and
+///   the same id in two tenants names two records.
+/// - Resources (`put_resource`, `get_resource`) are JSON documents keyed by tenant, owner
+///   key and id.
 /// - Messages are numbered per thread. `append_messages` runs in one transaction that
 ///   locks the thread row, so it writes all messages or none and concurrent appends never
 ///   interleave.
 /// - `put_checkpoint` is a conditional insert guarded by the primary key on
-///   `(run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
+///   `(tenant_id, run_id, seq)`: of two writers racing on the same `seq`, exactly one wins and the
 ///   other gets `conflict`. On MySQL and MariaDB such a race can deadlock; the store
 ///   retries the insert (3 attempts) so the loser sees the winner's row.
 /// - `transition_run` is one conditional `UPDATE ... WHERE id = ? AND <stored status> = ?`
@@ -179,11 +185,6 @@ fn backend(error: laravel::Error) -> Error {
     Error::backend(error)
 }
 
-/// A value read back from the database that does not fit its Krusta type.
-fn corrupt(what: &str, error: impl Into<krusta_core::error::BoxError>) -> Error {
-    Error::new(ErrorCode::Backend, format!("stored {what} is invalid")).with_source(error)
-}
-
 fn get<T: db::Decode>(row: &AnyRow, index: usize) -> Result<T> {
     row.try_get(index).map_err(backend)
 }
@@ -194,16 +195,14 @@ fn to_i64(value: usize, what: &str) -> Result<i64> {
     })
 }
 
-/// Columns of `krusta_threads` that [`thread_from_row`] reads, in order.
+/// Columns of `krusta_threads` that [`thread_from_row`] reads, in order:
+/// `id, resource_id, title, metadata, created_at, owner, tenant_id`.
 fn thread_from_row(row: &AnyRow) -> Result<Thread> {
     let Json(metadata): Json<Map<String, serde_json::Value>> = get(row, 3)?;
     Ok(Thread {
-        id: ThreadId::try_from(get::<String>(row, 0)?).map_err(|e| corrupt("thread id", e))?,
-        // No tenant column until the backend keys by tenant (RFC 0011); `create_thread`
-        // stores threads of `default` only.
-        tenant_id: TenantId::local(),
-        resource_id: ResourceId::try_from(get::<String>(row, 1)?)
-            .map_err(|e| corrupt("resource id", e))?,
+        id: decode_stored::<ThreadId>(get(row, 0)?, "thread id", "LaravelStore")?,
+        tenant_id: decode_stored::<TenantId>(get(row, 6)?, "tenant id", "LaravelStore")?,
+        resource_id: decode_stored::<ResourceId>(get(row, 1)?, "resource id", "LaravelStore")?,
         title: get(row, 2)?,
         metadata,
         created_at: Timestamp(get(row, 4)?),
@@ -211,15 +210,9 @@ fn thread_from_row(row: &AnyRow) -> Result<Thread> {
     })
 }
 
-/// Splits a fetched page of `limit + 1` rows into the page and whether more follow.
-fn split_page<T>(mut items: Vec<T>, page: &PageRequest) -> (Vec<T>, bool) {
-    let has_more = items.len() > page.effective_limit();
-    items.truncate(page.effective_limit());
-    (items, has_more)
-}
-
 /// One row of `krusta_messages`, for the multi-row `INSERT` of `append_messages`.
 struct MessageRow<'a> {
+    tenant_id: &'a str,
     thread_id: &'a str,
     position: i64,
     body: Value<'static>,
@@ -228,8 +221,8 @@ struct MessageRow<'a> {
 #[async_trait]
 impl ThreadStore for LaravelStore {
     async fn create_thread(&self, thread: &Thread) -> Result<()> {
-        ensure_local_tenant(&thread.tenant_id, "LaravelStore")?;
         let conn = &self.connection;
+        let tenant = thread.tenant_id.as_str();
         let (id, resource_id) = (thread.id.as_str(), thread.resource_id.as_str());
         let title = thread.title.as_deref();
         let metadata = Value::json(&thread.metadata);
@@ -241,17 +234,21 @@ impl ThreadStore for LaravelStore {
             // abort a Laravel transaction that the caller has open on this connection.
             Dialect::Postgres | Dialect::Sqlite => db::query!(
                 conn,
-                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
-                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at}, {owner}) \
-                 ON CONFLICT (id) DO NOTHING"
+                "INSERT INTO krusta_threads \
+                 (tenant_id, id, resource_id, title, metadata, created_at, owner) \
+                 VALUES ({tenant}, {id}, {resource_id}, {title}, {metadata}, {created_at}, \
+                         {owner}) \
+                 ON CONFLICT (tenant_id, id) DO NOTHING"
             ),
             // A plain insert that the primary key rejects: an `ON DUPLICATE KEY` no-op cannot
             // be told apart, because sqlx's CLIENT_FOUND_ROWS counts it as one affected row.
             // A failed statement does not abort a MySQL transaction.
             Dialect::MySql => db::query!(
                 conn,
-                "INSERT INTO krusta_threads (id, resource_id, title, metadata, created_at, owner) \
-                 VALUES ({id}, {resource_id}, {title}, {metadata}, {created_at}, {owner})"
+                "INSERT INTO krusta_threads \
+                 (tenant_id, id, resource_id, title, metadata, created_at, owner) \
+                 VALUES ({tenant}, {id}, {resource_id}, {title}, {metadata}, {created_at}, \
+                         {owner})"
             ),
         }
         .insert()
@@ -267,15 +264,12 @@ impl ThreadStore for LaravelStore {
     }
 
     async fn get_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<Option<Thread>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let conn = &self.connection;
-        let id = id.as_str();
+        let (tenant, id) = (tenant.as_str(), id.as_str());
         db::query!(
             conn,
-            "SELECT id, resource_id, title, metadata, created_at, owner FROM krusta_threads \
-             WHERE id = {id}"
+            "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
+             FROM krusta_threads WHERE tenant_id = {tenant} AND id = {id}"
         )
         .use_write_connection()
         .select_one()
@@ -292,38 +286,32 @@ impl ThreadStore for LaravelStore {
         resource: &ResourceId,
         page: &PageRequest,
     ) -> Result<Page<Thread>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         let after = page
             .cursor
             .as_deref()
             .map(ThreadCursor::try_from)
             .transpose()?;
         let conn = &self.connection;
-        let resource = resource.as_str();
+        let (tenant, resource) = (tenant.as_str(), resource.as_str());
         let limit = page.limit_plus_one();
         // Newest first, the id breaks ties, served by the index on
-        // (resource_id, created_at DESC, id). Ties follow the column's collation: bytes on
-        // SQLite and MySQL (`utf8mb4_bin`), the database's default on PostgreSQL (like
-        // `krusta-postgres`). The cursor compares with the same collation, so pages never
-        // skip or repeat a thread.
+        // (tenant_id, resource_id, created_at DESC, id). Ties follow the column's
+        // collation: bytes on SQLite and MySQL (`utf8mb4_bin`), the database's default on
+        // PostgreSQL (like `krusta-postgres`). The cursor compares with the same collation,
+        // so pages never skip or repeat a thread.
         let query = match &after {
             None => db::query!(
                 conn,
-                "SELECT id, resource_id, title, metadata, created_at, owner FROM krusta_threads \
-                 WHERE resource_id = {resource} \
+                "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
+                 FROM krusta_threads WHERE tenant_id = {tenant} AND resource_id = {resource} \
                  ORDER BY created_at DESC, id ASC LIMIT {limit}"
             ),
             Some(ThreadCursor { created_at, id }) => {
                 let created_at = created_at.as_millis();
                 db::query!(
                     conn,
-                    "SELECT id, resource_id, title, metadata, created_at, owner FROM krusta_threads \
-                     WHERE resource_id = {resource} \
+                    "SELECT id, resource_id, title, metadata, created_at, owner, tenant_id \
+                     FROM krusta_threads WHERE tenant_id = {tenant} AND resource_id = {resource} \
                        AND (created_at < {created_at} \
                             OR (created_at = {created_at} AND id > {id})) \
                      ORDER BY created_at DESC, id ASC LIMIT {limit}"
@@ -339,32 +327,31 @@ impl ThreadStore for LaravelStore {
             .iter()
             .map(thread_from_row)
             .collect::<Result<Vec<_>>>()?;
-        let (items, has_more) = split_page(threads, page);
-        let next_cursor = has_more
-            .then(|| {
-                items
-                    .last()
-                    .map(|thread| ThreadCursor::after(thread).to_string())
-            })
-            .flatten();
+        let (items, next_cursor) =
+            page.split_overfetch(threads, |thread| ThreadCursor::after(thread).to_string());
         Ok(Page { items, next_cursor })
     }
 
     async fn delete_thread(&self, tenant: &TenantId, id: &ThreadId) -> Result<()> {
-        ensure_local_tenant(tenant, "LaravelStore")?;
-        let id = id.as_str();
+        let (tenant, id) = (tenant.as_str(), id.as_str());
         self.connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
                 // The thread first: deleting its row waits for an append in progress (which
                 // holds the row lock) to commit, so its messages are deleted too. Messages are
                 // deleted explicitly because SQLite enforces `ON DELETE CASCADE` only with
                 // foreign keys on.
-                db::query!(tx, "DELETE FROM krusta_threads WHERE id = {id}")
-                    .delete()
-                    .await?;
-                db::query!(tx, "DELETE FROM krusta_messages WHERE thread_id = {id}")
-                    .delete()
-                    .await?;
+                db::query!(
+                    tx,
+                    "DELETE FROM krusta_threads WHERE tenant_id = {tenant} AND id = {id}"
+                )
+                .delete()
+                .await?;
+                db::query!(
+                    tx,
+                    "DELETE FROM krusta_messages WHERE tenant_id = {tenant} AND thread_id = {id}"
+                )
+                .delete()
+                .await?;
                 Ok(())
             })
             .await
@@ -377,9 +364,8 @@ impl ThreadStore for LaravelStore {
         thread: &ThreadId,
         messages: &[Message],
     ) -> Result<()> {
-        ensure_local_tenant(tenant, "LaravelStore")?;
         let count = to_i64(messages.len(), "message count")?;
-        let thread_id = thread.as_str();
+        let (tenant_id, thread_id) = (tenant.as_str(), thread.as_str());
         let appended = self
             .connection
             .transaction_with_attempts(ATTEMPTS, async |tx| {
@@ -389,14 +375,15 @@ impl ThreadStore for LaravelStore {
                 db::query!(
                     tx,
                     "UPDATE krusta_threads SET next_message = next_message + {count} \
-                     WHERE id = {thread_id}"
+                     WHERE tenant_id = {tenant_id} AND id = {thread_id}"
                 )
                 .update()
                 .await?;
                 // Read back in the same transaction (MySQL has no `UPDATE ... RETURNING`).
                 let next: Option<i64> = db::query!(
                     tx,
-                    "SELECT next_message FROM krusta_threads WHERE id = {thread_id}"
+                    "SELECT next_message FROM krusta_threads \
+                     WHERE tenant_id = {tenant_id} AND id = {thread_id}"
                 )
                 .scalar()
                 .await?;
@@ -407,6 +394,7 @@ impl ThreadStore for LaravelStore {
                 let mut rows = positions
                     .zip(messages)
                     .map(|(position, message)| MessageRow {
+                        tenant_id,
                         thread_id,
                         position,
                         body: Value::json(message),
@@ -418,8 +406,8 @@ impl ThreadStore for LaravelStore {
                     }
                     db::query!(
                         tx,
-                        "INSERT INTO krusta_messages (thread_id, position, body) \
-                         VALUES {...chunk(thread_id, position, body)}"
+                        "INSERT INTO krusta_messages (tenant_id, thread_id, position, body) \
+                         VALUES {...chunk(tenant_id, thread_id, position, body)}"
                     )
                     .insert()
                     .await?;
@@ -440,31 +428,26 @@ impl ThreadStore for LaravelStore {
         thread: &ThreadId,
         page: &PageRequest,
     ) -> Result<Page<Message>> {
-        if !tenant.is_local() {
-            return Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            });
-        }
         let after = page
             .cursor
             .as_deref()
             .map(MessageCursor::try_from)
             .transpose()?;
         let conn = &self.connection;
-        let thread = thread.as_str();
+        let (tenant, thread) = (tenant.as_str(), thread.as_str());
         let limit = page.limit_plus_one();
-        // Seeks the primary key (thread_id, position).
+        // Seeks the primary key (tenant_id, thread_id, position).
         let query = match after {
             None => db::query!(
                 conn,
-                "SELECT position, body FROM krusta_messages WHERE thread_id = {thread} \
+                "SELECT position, body FROM krusta_messages \
+                 WHERE tenant_id = {tenant} AND thread_id = {thread} \
                  ORDER BY position LIMIT {limit}"
             ),
             Some(MessageCursor(position)) => db::query!(
                 conn,
                 "SELECT position, body FROM krusta_messages \
-                 WHERE thread_id = {thread} AND position > {position} \
+                 WHERE tenant_id = {tenant} AND thread_id = {thread} AND position > {position} \
                  ORDER BY position LIMIT {limit}"
             ),
         };
@@ -479,35 +462,76 @@ impl ThreadStore for LaravelStore {
                 Ok((get::<i64>(row, 0)?, message))
             })
             .collect::<Result<Vec<_>>>()?;
-        let (rows, has_more) = split_page(rows, page);
-        let next_cursor = has_more
-            .then(|| {
-                rows.last()
-                    .map(|(position, _)| MessageCursor(*position).to_string())
-            })
-            .flatten();
+        let (rows, next_cursor) =
+            page.split_overfetch(rows, |(position, _)| MessageCursor(*position).to_string());
         let items = rows.into_iter().map(|(_, message)| message).collect();
         Ok(Page { items, next_cursor })
+    }
+
+    async fn put_resource(&self, resource: &Resource) -> Result<()> {
+        let owner_key = resource.owner_key()?;
+        let conn = &self.connection;
+        let (tenant, id) = (resource.tenant_id.as_str(), resource.id.as_str());
+        let owner_key = owner_key.as_str();
+        let body = Value::json(resource);
+        match self.dialect() {
+            Dialect::Postgres | Dialect::Sqlite => db::query!(
+                conn,
+                "INSERT INTO krusta_resources (tenant_id, owner_key, id, body) \
+                 VALUES ({tenant}, {owner_key}, {id}, {body}) \
+                 ON CONFLICT (tenant_id, owner_key, id) DO UPDATE SET body = excluded.body"
+            ),
+            Dialect::MySql => db::query!(
+                conn,
+                "INSERT INTO krusta_resources (tenant_id, owner_key, id, body) \
+                 VALUES ({tenant}, {owner_key}, {id}, {body}) \
+                 ON DUPLICATE KEY UPDATE body = VALUES(body)"
+            ),
+        }
+        .statement()
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn get_resource(
+        &self,
+        tenant: &TenantId,
+        owner: Option<&PrincipalKey>,
+        id: &ResourceId,
+    ) -> Result<Option<Resource>> {
+        let conn = &self.connection;
+        let (tenant, owner_key, id) = (tenant.as_str(), resource_owner_key(owner), id.as_str());
+        let row = db::query!(
+            conn,
+            "SELECT body FROM krusta_resources \
+             WHERE tenant_id = {tenant} AND owner_key = {owner_key} AND id = {id}"
+        )
+        .use_write_connection()
+        .select_one()
+        .await
+        .map_err(backend)?;
+        row.map(|row| get::<Json<Resource>>(&row, 0).map(|Json(resource)| resource))
+            .transpose()
     }
 }
 
 #[async_trait]
 impl RunStore for LaravelStore {
     async fn put_run(&self, run: &Run) -> Result<()> {
-        ensure_local_tenant(&run.tenant_id, "LaravelStore")?;
         let conn = &self.connection;
-        let id = run.id.as_str();
+        let (tenant, id) = (run.tenant_id.as_str(), run.id.as_str());
         let body = Value::json(run);
         match self.dialect() {
             Dialect::Postgres | Dialect::Sqlite => db::query!(
                 conn,
-                "INSERT INTO krusta_runs (id, body) VALUES ({id}, {body}) \
-                 ON CONFLICT (id) DO UPDATE SET body = excluded.body"
+                "INSERT INTO krusta_runs (tenant_id, id, body) VALUES ({tenant}, {id}, {body}) \
+                 ON CONFLICT (tenant_id, id) DO UPDATE SET body = excluded.body"
             ),
             // `VALUES(body)` works on MySQL and MariaDB alike (MariaDB has no row alias).
             Dialect::MySql => db::query!(
                 conn,
-                "INSERT INTO krusta_runs (id, body) VALUES ({id}, {body}) \
+                "INSERT INTO krusta_runs (tenant_id, id, body) VALUES ({tenant}, {id}, {body}) \
                  ON DUPLICATE KEY UPDATE body = VALUES(body)"
             ),
         }
@@ -518,23 +542,22 @@ impl RunStore for LaravelStore {
     }
 
     async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let conn = &self.connection;
-        let id = id.as_str();
-        let row = db::query!(conn, "SELECT body FROM krusta_runs WHERE id = {id}")
-            .use_write_connection()
-            .select_one()
-            .await
-            .map_err(backend)?;
+        let (tenant, id) = (tenant.as_str(), id.as_str());
+        let row = db::query!(
+            conn,
+            "SELECT body FROM krusta_runs WHERE tenant_id = {tenant} AND id = {id}"
+        )
+        .use_write_connection()
+        .select_one()
+        .await
+        .map_err(backend)?;
         row.map(|row| get::<Json<Run>>(&row, 0).map(|Json(run)| run))
             .transpose()
     }
 
     async fn put_checkpoint(&self, tenant: &TenantId, checkpoint: &Checkpoint) -> Result<()> {
-        ensure_local_tenant(tenant, "LaravelStore")?;
-        let run_id = checkpoint.run_id.as_str();
+        let (tenant, run_id) = (tenant.as_str(), checkpoint.run_id.as_str());
         let seq = i64::try_from(checkpoint.seq).map_err(|err| {
             Error::invalid_input(format!("checkpoint seq {} is too large", checkpoint.seq))
                 .with_source(err)
@@ -553,17 +576,21 @@ impl RunStore for LaravelStore {
                 match dialect {
                     Dialect::Postgres | Dialect::Sqlite => db::query!(
                         tx,
-                        "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
-                         SELECT {run_id}, {seq}, {state}, {created_at} \
+                        "INSERT INTO krusta_checkpoints \
+                         (tenant_id, run_id, seq, state, created_at) \
+                         SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} \
                          WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
-                                        FROM krusta_checkpoints WHERE run_id = {run_id})"
+                                        FROM krusta_checkpoints \
+                                        WHERE tenant_id = {tenant} AND run_id = {run_id})"
                     ),
                     Dialect::MySql => db::query!(
                         tx,
-                        "INSERT INTO krusta_checkpoints (run_id, seq, state, created_at) \
-                         SELECT {run_id}, {seq}, {state}, {created_at} FROM DUAL \
+                        "INSERT INTO krusta_checkpoints \
+                         (tenant_id, run_id, seq, state, created_at) \
+                         SELECT {tenant}, {run_id}, {seq}, {state}, {created_at} FROM DUAL \
                          WHERE {seq} = (SELECT COALESCE(MAX(seq) + 1, 0) \
-                                        FROM krusta_checkpoints WHERE run_id = {run_id})"
+                                        FROM krusta_checkpoints \
+                                        WHERE tenant_id = {tenant} AND run_id = {run_id})"
                     ),
                 }
                 .insert()
@@ -590,14 +617,12 @@ impl RunStore for LaravelStore {
         tenant: &TenantId,
         run: &RunId,
     ) -> Result<Option<Checkpoint>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let conn = &self.connection;
-        let run_id = run.as_str();
+        let (tenant, run_id) = (tenant.as_str(), run.as_str());
         let row = db::query!(
             conn,
-            "SELECT seq, state, created_at FROM krusta_checkpoints WHERE run_id = {run_id} \
+            "SELECT seq, state, created_at FROM krusta_checkpoints \
+             WHERE tenant_id = {tenant} AND run_id = {run_id} \
              ORDER BY seq DESC LIMIT 1"
         )
         .use_write_connection()
@@ -609,7 +634,10 @@ impl RunStore for LaravelStore {
             let Json(state): Json<serde_json::Value> = get(&row, 1)?;
             Ok(Checkpoint {
                 run_id: run.clone(),
-                seq: u64::try_from(seq).map_err(|e| corrupt("checkpoint seq", e))?,
+                seq: u64::try_from(seq).map_err(|err| {
+                    Error::new(ErrorCode::Backend, "stored checkpoint seq is invalid")
+                        .with_source(err)
+                })?,
                 state,
                 created_at: Timestamp(get(&row, 2)?),
             })
@@ -631,9 +659,8 @@ impl RunStore for LaravelStore {
             )));
         }
         ensure_same_tenant(tenant, &to.tenant_id)?;
-        ensure_local_tenant(tenant, "LaravelStore")?;
         let conn = &self.connection;
-        let id = id.as_str();
+        let (tenant, id) = (tenant.as_str(), id.as_str());
         let from = from.as_str();
         let body = Value::json(to);
         // One statement: the database compares the stored status and replaces the body
@@ -643,18 +670,20 @@ impl RunStore for LaravelStore {
             Dialect::Postgres => db::query!(
                 conn,
                 "UPDATE krusta_runs SET body = {body} \
-                 WHERE id = {id} AND body ->> 'status' = {from}"
+                 WHERE tenant_id = {tenant} AND id = {id} AND body ->> 'status' = {from}"
             ),
             // `JSON_UNQUOTE(JSON_EXTRACT(...))`: MariaDB has no `->>`.
             Dialect::MySql => db::query!(
                 conn,
                 "UPDATE krusta_runs SET body = {body} \
-                 WHERE id = {id} AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
+                 WHERE tenant_id = {tenant} AND id = {id} \
+                   AND JSON_UNQUOTE(JSON_EXTRACT(body, '$.status')) = {from}"
             ),
             Dialect::Sqlite => db::query!(
                 conn,
                 "UPDATE krusta_runs SET body = {body} \
-                 WHERE id = {id} AND json_extract(body, '$.status') = {from}"
+                 WHERE tenant_id = {tenant} AND id = {id} \
+                   AND json_extract(body, '$.status') = {from}"
             ),
         }
         .update()
@@ -672,19 +701,20 @@ impl RunStore for LaravelStore {
         queued: &QueuedRun,
     ) -> Result<()> {
         ensure_same_tenant(tenant, &queued.context.caller.scope.tenant_id)?;
-        ensure_local_tenant(tenant, "LaravelStore")?;
         let conn = &self.connection;
-        let id = id.as_str();
+        let (tenant, id) = (tenant.as_str(), id.as_str());
         let body = Value::json(queued);
         match self.dialect() {
             Dialect::Postgres | Dialect::Sqlite => db::query!(
                 conn,
-                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ({id}, {body}) \
-                 ON CONFLICT (run_id) DO UPDATE SET body = excluded.body"
+                "INSERT INTO krusta_queued_runs (tenant_id, run_id, body) \
+                 VALUES ({tenant}, {id}, {body}) \
+                 ON CONFLICT (tenant_id, run_id) DO UPDATE SET body = excluded.body"
             ),
             Dialect::MySql => db::query!(
                 conn,
-                "INSERT INTO krusta_queued_runs (run_id, body) VALUES ({id}, {body}) \
+                "INSERT INTO krusta_queued_runs (tenant_id, run_id, body) \
+                 VALUES ({tenant}, {id}, {body}) \
                  ON DUPLICATE KEY UPDATE body = VALUES(body)"
             ),
         }
@@ -695,14 +725,11 @@ impl RunStore for LaravelStore {
     }
 
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
-        if !tenant.is_local() {
-            return Ok(None);
-        }
         let conn = &self.connection;
-        let id = id.as_str();
+        let (tenant, id) = (tenant.as_str(), id.as_str());
         let row = db::query!(
             conn,
-            "SELECT body FROM krusta_queued_runs WHERE run_id = {id}"
+            "SELECT body FROM krusta_queued_runs WHERE tenant_id = {tenant} AND run_id = {id}"
         )
         .use_write_connection()
         .select_one()
@@ -714,13 +741,15 @@ impl RunStore for LaravelStore {
     }
 
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
-        ensure_local_tenant(tenant, "LaravelStore")?;
         let conn = &self.connection;
-        let id = id.as_str();
-        db::query!(conn, "DELETE FROM krusta_queued_runs WHERE run_id = {id}")
-            .delete()
-            .await
-            .map_err(backend)?;
+        let (tenant, id) = (tenant.as_str(), id.as_str());
+        db::query!(
+            conn,
+            "DELETE FROM krusta_queued_runs WHERE tenant_id = {tenant} AND run_id = {id}"
+        )
+        .delete()
+        .await
+        .map_err(backend)?;
         Ok(())
     }
 }

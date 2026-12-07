@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::api::{
     Api, BuildInfo, CommandDto, CommandLogs, CreateSandbox, SDK_COMPAT_VERSION, SandboxDto,
-    SandboxState, SessionExecResponse,
+    SandboxState, SessionExecResponse, path_segment,
 };
 use crate::config::{DaytonaConfig, ImageSource};
 use crate::shell;
@@ -41,6 +41,9 @@ pub struct DaytonaProvider {
 
 impl DaytonaProvider {
     /// Builds a provider from explicit settings.
+    ///
+    /// Fails with `invalid_input` when a timeout or `max_response_bytes` is zero, or
+    /// `api_url` is not an `http` or `https` URL.
     pub fn new(config: DaytonaConfig) -> Result<Self> {
         let api = Api::new(&config)?;
         Ok(Self { config, api })
@@ -134,7 +137,11 @@ impl DaytonaProvider {
             None => self.api.toolbox_proxy_url(id.as_str()).await?,
         };
         Ok(DaytonaSandbox {
-            toolbox: format!("{}/{}", proxy.trim_end_matches('/'), id.as_str()),
+            toolbox: format!(
+                "{}/{}",
+                proxy.trim_end_matches('/'),
+                path_segment(id.as_str())?
+            ),
             id,
             api: self.api.clone(),
             destroyed: AtomicBool::new(false),
@@ -149,7 +156,8 @@ impl SandboxProvider for DaytonaProvider {
     /// `spec.image` is a snapshot name or a container image depending on
     /// [`DaytonaConfig::image_source`]; `None` uses Daytona's default snapshot. If the
     /// sandbox does not start (error state or `start_timeout`), it is deleted before the
-    /// error is returned.
+    /// error is returned. If the returned future is dropped after Daytona created the
+    /// sandbox but before it started, the sandbox is deleted in a spawned task.
     async fn create(&self, spec: &SandboxSpec) -> Result<Box<dyn Sandbox>> {
         // The image ends up in a Dockerfile (`FROM <image>`): whitespace or control
         // characters would let it add instructions.
@@ -161,12 +169,20 @@ impl SandboxProvider for DaytonaProvider {
             )));
         }
         let created = self.api.create_sandbox(&self.create_body(spec)).await?;
-        let raw_id = created.id.clone();
+        // Armed as soon as the sandbox exists: if this future is dropped while it starts
+        // (tool timeout, cancelled run), the guard still deletes it.
+        let guard = SandboxGuard {
+            api: self.api.clone(),
+            id: Some(created.id.clone()),
+        };
         match self.finish_create(created).await {
-            Ok(sandbox) => Ok(Box::new(sandbox)),
+            Ok(sandbox) => {
+                guard.disarm();
+                Ok(Box::new(sandbox))
+            }
             Err(error) => {
                 // Best effort: the original error matters more than a cleanup failure.
-                let _ = self.api.delete_sandbox(&raw_id).await;
+                guard.delete().await;
                 Err(error)
             }
         }
@@ -233,7 +249,7 @@ impl DaytonaSandbox {
             .await?;
         let command_url = self.url(&format!(
             "/process/session/{session}/command/{}",
-            started.cmd_id
+            path_segment(&started.cmd_id)?
         ));
         let mut delay = EXEC_POLL_MIN;
         let exit_code = loop {
@@ -402,6 +418,46 @@ impl Drop for SessionGuard {
             let api = self.api.clone();
             runtime.spawn(async move {
                 let _ = api.send(api.request(Method::DELETE, &url)).await;
+            });
+        }
+    }
+}
+
+/// Deletes a sandbox that `create` started when dropped while `id` is still set.
+///
+/// `create` disarms it once the sandbox is handed to the caller, and calls
+/// [`delete`](Self::delete) when the sandbox fails to start. If the `create` future is
+/// dropped before either happens, `Drop` spawns the delete on the current Tokio runtime
+/// (best effort: nobody is left to see an error).
+struct SandboxGuard {
+    api: Api,
+    id: Option<String>,
+}
+
+impl SandboxGuard {
+    /// Keeps the sandbox: the caller owns it now.
+    fn disarm(mut self) {
+        self.id = None;
+    }
+
+    /// Deletes the sandbox, ignoring errors, and disarms the guard once the request has
+    /// completed.
+    async fn delete(mut self) {
+        if let Some(id) = self.id.clone() {
+            let _ = self.api.delete_sandbox(&id).await;
+            self.id = None;
+        }
+    }
+}
+
+impl Drop for SandboxGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let api = self.api.clone();
+            runtime.spawn(async move {
+                let _ = api.delete_sandbox(&id).await;
             });
         }
     }

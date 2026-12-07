@@ -55,6 +55,35 @@ impl PageRequest {
     pub fn limit_plus_one(&self) -> i64 {
         i64::from(self.limit.clamp(1, MAX_PAGE_SIZE)) + 1
     }
+
+    /// Splits `rows` fetched with [`limit_plus_one`](Self::limit_plus_one) into the rows of
+    /// this page (at most [`effective_limit`](Self::effective_limit)) and the cursor of the
+    /// next page: `cursor_of` applied to the last row kept when an extra row was fetched,
+    /// `None` otherwise.
+    ///
+    /// ```
+    /// use krusta_core::page::{MessageCursor, PageRequest};
+    ///
+    /// let page = PageRequest::first(2);
+    /// let (rows, next) = page.split_overfetch(vec![1, 2, 3], |n| MessageCursor(*n).to_string());
+    /// assert_eq!((rows, next.as_deref()), (vec![1, 2], Some("2")));
+    ///
+    /// let (rows, next) = page.split_overfetch(vec![1, 2], |n| MessageCursor(*n).to_string());
+    /// assert_eq!((rows, next), (vec![1, 2], None));
+    /// ```
+    pub fn split_overfetch<T>(
+        &self,
+        mut rows: Vec<T>,
+        cursor_of: impl FnOnce(&T) -> String,
+    ) -> (Vec<T>, Option<String>) {
+        let limit = self.effective_limit();
+        if rows.len() <= limit {
+            return (rows, None);
+        }
+        rows.truncate(limit);
+        let next_cursor = rows.last().map(cursor_of);
+        (rows, next_cursor)
+    }
 }
 
 impl Default for PageRequest {
@@ -215,6 +244,33 @@ mod tests {
             source.downcast_ref::<std::num::ParseIntError>().is_some(),
             "{source:?}"
         );
+    }
+
+    #[test]
+    fn an_extra_row_gives_a_cursor_from_the_last_kept_row() {
+        let page = PageRequest::first(3);
+        let (rows, next) = page.split_overfetch(vec!["a", "b", "c", "d"], |row| (*row).to_owned());
+        assert_eq!(rows, ["a", "b", "c"]);
+        assert_eq!(next.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_full_page_without_an_extra_row_has_no_cursor() {
+        let page = PageRequest::first(3);
+        let (rows, next) = page.split_overfetch(vec!["a", "b", "c"], |row| (*row).to_owned());
+        assert_eq!(rows, ["a", "b", "c"]);
+        assert_eq!(next, None);
+        let (rows, next) = page.split_overfetch(Vec::<&str>::new(), |row| (*row).to_owned());
+        assert_eq!(rows, Vec::<&str>::new());
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn split_overfetch_uses_the_clamped_limit() {
+        let page = PageRequest::first(0);
+        let (rows, next) = page.split_overfetch(vec![1, 2], ToString::to_string);
+        assert_eq!(rows, [1]);
+        assert_eq!(next.as_deref(), Some("1"));
     }
 
     #[test]

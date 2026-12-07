@@ -145,7 +145,11 @@ impl Krusta {
     ///
     /// `caller` must hold a user principal (from [`caller`]): a run without an owner is
     /// visible to no API caller under `LaravelAuth`, so an empty context is
-    /// `invalid_input`. The same holds for [`Krusta::dispatch`].
+    /// `invalid_input`. Its tenant passes the server's `TenancyMode` check like an API
+    /// caller, applied by `RunManager` (RFC 0006 and RFC 0011): `unauthorized` for a
+    /// tenant the mode does not serve (any but `default` in `Single`, `default` in
+    /// `Multi`), so no run lands where the API cannot show it. The same holds for
+    /// [`Krusta::dispatch`].
     ///
     /// A controller that calls this inside a request is bound by the route's `Timeout`
     /// (30 s by default in Laravel Rust); raise it on that route for long runs, or use
@@ -173,11 +177,14 @@ impl Krusta {
 }
 
 /// The caller of a Laravel request as Krusta sees it: a `RequestContext` whose `caller` is
-/// `Caller::new(Some(Principal::User { user_id }), Scope::local())` (what
-/// `RequestContext::for_user` builds), with the `UserId` `"<U::KIND>:<id>"`, where `id` is
-/// `Auth<U>::id()` serialized with `serde_json` (without quotes for string ids). An id that
-/// fails `UserId` is `invalid_input`. `None` for a guest. [`forward`] uses it too, so a run
-/// started from a controller is visible to the same user through the API.
+/// `Caller::new(Some(Principal::User { user_id }), scope)`, with the `UserId`
+/// `"<U::KIND>:<id>"`, where `id` is `Auth<U>::id()` serialized with `serde_json` (without
+/// quotes for string ids), and `scope` is `Scope::tenant(tenant)` (no project), where
+/// `tenant` is the `Some` value of `user.tenant()` as a `TenantId`, or `Scope::local()`
+/// when it is `None` (what `RequestContext::for_user` builds). An id that fails `UserId`,
+/// or a tenant that fails `TenantId`, is `invalid_input`, like an invalid `KIND`. `None`
+/// for a guest. [`forward`] uses it too, so a run started from a controller is visible to
+/// the same user through the API.
 pub async fn caller<U: KrustaUser>(
     auth: &laravel::auth::Auth<U>,
 ) -> krusta_core::Result<Option<RequestContext>>;
@@ -189,6 +196,18 @@ pub trait KrustaUser: Authenticatable {
     /// Short, stable, lowercase name: `[a-z][a-z0-9_]*` (`caller` answers
     /// `invalid_input` otherwise). Changing it orphans the caller's threads and runs.
     const KIND: &'static str;
+
+    /// The tenant this user acts in (RFC 0011): the relation that is the tenant, such as
+    /// the current team, as a `TenantId` string, validated once by `caller` (a plain,
+    /// infallible read, so the app writes one line). Provided: `None`, the `default`
+    /// tenant, so a single-tenant app writes nothing. Read from the loaded user, so it is
+    /// a field of the user (`current_team_id`), not a query. Krusta trusts it as given: it
+    /// must name a tenant the user belongs to (the app checks membership when the user
+    /// switches teams, leaves one or is removed from one). `Some` needs the server in
+    /// `TenancyMode::Multi`; in `Single` that user is answered `401`.
+    fn tenant(&self) -> Option<String> {
+        None
+    }
 }
 ```
 
@@ -277,12 +296,35 @@ impl krusta_server::Authenticator for LaravelAuth {
 }
 ```
 
-The bridge is generic over the app's user type `U: KrustaUser` and reads the id through the
-public `Auth<U>` extractor (`U::Id: Serialize`). One mount serves one user type; an app
-with another user type (API clients) implements `KrustaUser` for it with another `KIND`
-and mounts the routes a second time, in the `api` group, with that type. In the `api`
-group the mount needs `Authenticate::via::<G>()`: without a guard Laravel fails the
-`Auth<U>` extraction itself (a `500`) before `forward` runs.
+The bridge is generic over the app's user type `U: KrustaUser` and reads the user through
+the public `Auth<U>` extractor (`U::Id: Serialize`), which loads it once per request: the
+id and the tenant come from the same user. Tenancy is one line in the app:
+
+```rust
+impl krusta_laravel::KrustaUser for User {
+    const KIND: &'static str = "user";
+    fn tenant(&self) -> Option<String> {
+        self.current_team_id.map(|team| format!("team:{team}"))
+    }
+}
+```
+
+A tenant other than `default` also needs the server in multi-tenant mode: the builder the
+app passes to `Krusta::new` sets `.tenancy(TenancyMode::Multi)` (RFC 0006 and RFC 0011).
+In that mode a user whose `tenant()` is `None` is answered `401`, so a user without a team
+gets a personal one (as Jetstream does) or is kept out by the app. A user switching teams
+then sees the other team's threads and runs on the next request, since every key carries
+the tenant. An app whose tenant needs a query loads it into the user (its own
+`UserProvider`, or `RequestGuard` in the `api` group, whose lookup joins the team), so
+`tenant()` stays a plain read and `caller`, `forward` and the API agree; wrapping
+`LaravelAuth` in another `Authenticator` would change the API only, not runs started
+from controllers or the queue.
+
+One mount serves one user type; an app with another user type (API clients) implements
+`KrustaUser` for it with another `KIND` and mounts the routes a second time, in the `api`
+group, with that type. In the `api` group the mount needs `Authenticate::via::<G>()`:
+without a guard Laravel fails the `Auth<U>` extraction itself (a `500`) before `forward`
+runs.
 
 ### Ownership
 
@@ -332,15 +374,18 @@ impl RunStore for LaravelStore { /* ... */ }
 ```
 
 - Tables `krusta_threads`, `krusta_messages`, `krusta_runs`, `krusta_checkpoints`,
-  `krusta_resources` (`(tenant_id, owner, resource_id)` primary key, owner `''` when there
-  is none) and `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON `body`:
-  one queued-run record per run, with no foreign key to the run, added by a second package
-  migration). Every table carries `tenant_id` as the first column of its primary key and
-  indexes (RFC 0011). On PostgreSQL the columns and types match `krusta-postgres` (`JSONB`
-  payloads), so an app can switch between the two stores on the same database; the
-  migrations use `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON` and
-  ids are `VARCHAR(255)` (MySQL cannot index a `TEXT` primary key); on SQLite payloads are
-  `TEXT`, like `krusta-sqlite`. Timestamps are integer milliseconds everywhere.
+  `krusta_resources` (`(tenant_id, owner_key, id)` primary key, `owner_key` empty when
+  there is none) and `krusta_queued_runs` (`(tenant_id, run_id)` primary key and a JSON
+  `body`: one queued-run record per run, with no foreign key to the run, added by a second
+  package migration). A third package migration keys every table by tenant and adds
+  `krusta_resources`. Every table carries `tenant_id` as the first column of its primary
+  key and indexes (RFC 0011). On PostgreSQL the columns and types match `krusta-postgres`
+  (`JSONB` payloads), so an app can switch between the two stores on the same database;
+  the migrations use `CREATE TABLE IF NOT EXISTS`. On MySQL/MariaDB payloads are `JSON`
+  and ids are `VARCHAR(255)` (MySQL cannot index a `TEXT` primary key), except in
+  `krusta_resources`: ASCII `VARCHAR(128)` tenants and ids and a `VARCHAR(261)` owner key,
+  to fit InnoDB's 3072-byte key limit. On SQLite payloads are `TEXT`, like
+  `krusta-sqlite`. Timestamps are integer milliseconds everywhere.
 - SQL is written per `laravel::db::Driver` where dialects differ (upserts, keyset
   pagination). Queries use bound parameters only.
 
@@ -464,6 +509,11 @@ phase 2.
   user types with the same id; an empty context is `invalid_input` in `run` and
   `dispatch`; `cancel` of a queued run that is `pending` (cancelled, the job skips it) and
   `running` (`conflict`).
+- Tenants: two users in two teams never see each other's threads or runs; a `tenant()`
+  that fails `TenantId` is `invalid_input`; a run started from a controller is visible
+  through the API in its tenant; after a team switch the next request sees the other
+  tenant; `RunAgent` carries the tenant through the queue; `run` and `dispatch` answer
+  `unauthorized` for a tenant the server's `TenancyMode` does not serve.
 
 ## Changes to other crates and RFCs
 
@@ -477,6 +527,7 @@ Each is additive and lands in its own PR, with its own RFC update, before the
 | `RunManager::store_pending`, `RunManager::start_stored`, `StoredRunGuard` (types below) | `krusta-server`, RFC 0006 | `dispatch`, `RunAgent` (#50) |
 | Behaviour change: `cancel` of a queued run (one with a queued-run record) that is not live in this process: `pending` is cancelled with a conditional write (the job then skips it); `running` answers `conflict`, because a worker owns it (a worker that dies has its job fail, and `failed` stores the run as failed). Other statuses keep today's behaviour (a `suspended` queued run is cancelled and its record deleted). Runs without the record keep today's behaviour (a stored `running` run left by a previous process is cancelled). `resume` of a run that is not live already answers `conflict` after the owner check | `krusta-server`, RFC 0006 | Queued runs (#50) |
 | Spawned run tasks instrumented with the current span | `krusta-server` | Traces |
+| `RunManager::start` and `RunManager::store_pending` apply the server's `TenancyMode` to the caller, like the authenticator path (`unauthorized` for a tenant the mode does not serve), so `krusta-laravel` needs no access to the mode; needs `TenancyMode` (RFC 0011, step 5) first | `krusta-server`, RFC 0006 | Tenants from `KrustaUser::tenant` |
 | The queued-run record, **not** a wire field: the validated request and the caller's full `RequestContext` (`values` included, so the agent sees the same context as with `start`), kept by stores in a store-only record (`RunStore::put_queued_run`, `get_queued_run`, `delete_queued_run`, provided methods answering `unsupported`; each takes the tenant, RFC 0011). Written by `store_pending`, read by `start_stored`, deleted when the run reaches a terminal status | `krusta-core`, `krusta-server`, every store, RFC 0006 | Queued runs (#50) |
 
 ```rust
@@ -571,9 +622,6 @@ Each needs approval in the PR that adds it (AGENTS.md rule 5).
 
 ## Open questions
 
-- The tenant from Laravel (team, organization; `caller.scope` of RFC 0011): a hook on
-  `LaravelAuth`, or apps wrap it in their own `Authenticator` (which must override
-  `authenticate_parts`, not only `authenticate`).
 - Live events for queued runs before phase 6 (Laravel broadcasting is an option).
 - Serving the Studio inside the app (under the same prefix, behind the app's auth).
 - Where the starter kit lives: a directory in this repository or its own repository.

@@ -278,7 +278,7 @@ impl ThreadStore for RedisStore {
             .arg(index_member(thread))
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         if created == 1 {
             Ok(())
         } else {
@@ -294,7 +294,7 @@ impl ThreadStore for RedisStore {
         let json: Option<String> = conn
             .get(self.thread_key(tenant, id))
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 
@@ -311,25 +311,19 @@ impl ThreadStore for RedisStore {
             }
             None => "-".to_owned(),
         };
-        let limit = page.effective_limit();
         let mut conn = self.conn.clone();
-        let mut members: Vec<String> = redis::cmd("ZRANGE")
+        let members: Vec<String> = redis::cmd("ZRANGE")
             .arg(self.index_key(tenant, resource))
             .arg(start)
             .arg("+")
             .arg("BYLEX")
             .arg("LIMIT")
             .arg(0)
-            .arg(limit + 1)
+            .arg(page.limit_plus_one())
             .query_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
-        let next_cursor = if members.len() > limit {
-            members.truncate(limit);
-            members.last().cloned()
-        } else {
-            None
-        };
+            .map_err(crate::redis_error)?;
+        let (members, next_cursor) = page.split_overfetch(members, Clone::clone);
         let keys: Vec<String> = members
             .iter()
             .filter_map(|member| member.get(ORDER_DIGITS + 1..))
@@ -342,7 +336,7 @@ impl ThreadStore for RedisStore {
                 .arg(&keys)
                 .query_async(&mut conn)
                 .await
-                .map_err(Error::backend)?;
+                .map_err(crate::redis_error)?;
             // A thread deleted between ZRANGE and MGET is skipped.
             found
                 .into_iter()
@@ -361,7 +355,7 @@ impl ThreadStore for RedisStore {
             .key(self.index_entry_key(tenant, id))
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         Ok(())
     }
 
@@ -382,7 +376,7 @@ impl ThreadStore for RedisStore {
             .arg(jsons)
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         if appended == 1 {
             Ok(())
         } else {
@@ -400,16 +394,15 @@ impl ThreadStore for RedisStore {
         let limit = page.effective_limit();
         let mut conn = self.conn.clone();
         // One extra item tells whether there is a next page.
-        let mut jsons: Vec<String> = conn
+        let jsons: Vec<String> = conn
             .lrange(
                 self.messages_key(tenant, thread),
                 to_isize(start)?,
                 to_isize(start.saturating_add(limit))?,
             )
             .await
-            .map_err(Error::backend)?;
-        let next_cursor = (jsons.len() > limit).then(|| (start + limit).to_string());
-        jsons.truncate(limit);
+            .map_err(crate::redis_error)?;
+        let (jsons, next_cursor) = page.split_overfetch(jsons, |_| (start + limit).to_string());
         let items = jsons
             .iter()
             .map(|json| decode(json))
@@ -428,7 +421,7 @@ impl ThreadStore for RedisStore {
                 json,
             )
             .await;
-        result.map(|_| ()).map_err(Error::backend)
+        result.map(|_| ()).map_err(crate::redis_error)
     }
 
     async fn get_resource(
@@ -444,7 +437,7 @@ impl ThreadStore for RedisStore {
                 resource_owner_key(owner),
             )
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 }
@@ -457,7 +450,7 @@ impl RunStore for RedisStore {
         let result: RedisResult<()> = conn
             .set(self.key(&run.tenant_id, "run", run.id.as_str()), json)
             .await;
-        result.map_err(Error::backend)
+        result.map_err(crate::redis_error)
     }
 
     async fn get_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<Run>> {
@@ -465,7 +458,7 @@ impl RunStore for RedisStore {
         let json: Option<String> = conn
             .get(self.key(tenant, "run", id.as_str()))
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 
@@ -478,7 +471,7 @@ impl RunStore for RedisStore {
             .arg(json)
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         if expected < 0 {
             Ok(())
         } else {
@@ -498,7 +491,7 @@ impl RunStore for RedisStore {
         let json: Option<String> = conn
             .lindex(self.key(tenant, "checkpoints", run.as_str()), -1)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 
@@ -524,7 +517,7 @@ impl RunStore for RedisStore {
             .arg(json)
             .invoke_async(&mut conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         match replaced {
             1 => Ok(true),
             0 => Ok(false),
@@ -547,7 +540,7 @@ impl RunStore for RedisStore {
         let result: RedisResult<()> = conn
             .set(self.key(tenant, "queued_run", id.as_str()), json)
             .await;
-        result.map_err(Error::backend)
+        result.map_err(crate::redis_error)
     }
 
     async fn get_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<Option<QueuedRun>> {
@@ -555,14 +548,14 @@ impl RunStore for RedisStore {
         let json: Option<String> = conn
             .get(self.key(tenant, "queued_run", id.as_str()))
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         json.map(|json| decode(&json)).transpose()
     }
 
     async fn delete_queued_run(&self, tenant: &TenantId, id: &RunId) -> Result<()> {
         let mut conn = self.conn.clone();
         let result: RedisResult<i64> = conn.del(self.key(tenant, "queued_run", id.as_str())).await;
-        result.map(|_| ()).map_err(Error::backend)
+        result.map(|_| ()).map_err(crate::redis_error)
     }
 }
 

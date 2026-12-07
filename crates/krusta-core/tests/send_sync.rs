@@ -14,3 +14,16 @@ const _: () = {
     assert_send_sync::<RequestContext>();
     assert_send_sync::<ToolContext>();
 };
+
+#[cfg(feature = "memory")]
+const _: () = {
+    use krusta_core::memory::{
+        MemoryBlobStore, MemoryCache, MemoryQueue, MemoryStore, MemoryVectorStore,
+    };
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MemoryStore>();
+    assert_send_sync::<MemoryCache>();
+    assert_send_sync::<MemoryVectorStore>();
+    assert_send_sync::<MemoryBlobStore>();
+    assert_send_sync::<MemoryQueue>();
+};

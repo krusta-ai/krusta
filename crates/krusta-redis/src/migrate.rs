@@ -217,7 +217,7 @@ pub(crate) async fn migrate(conn: &ConnectionManager, prefix: &str) -> Result<()
         .arg(STORE_VERSION)
         .invoke_async(&mut conn)
         .await
-        .map_err(Error::backend)?;
+        .map_err(crate::redis_error)?;
     Ok(())
 }
 
@@ -228,7 +228,7 @@ async fn needs_migration(
     version_key: &str,
     prefix: &str,
 ) -> Result<bool> {
-    let version: Option<i64> = conn.get(version_key).await.map_err(Error::backend)?;
+    let version: Option<i64> = conn.get(version_key).await.map_err(crate::redis_error)?;
     match version.unwrap_or(0) {
         STORE_VERSION => Ok(false),
         0 => Ok(true),
@@ -279,7 +279,7 @@ impl Layout<'_> {
                 .arg(SCAN_COUNT)
                 .query_async(conn)
                 .await
-                .map_err(Error::backend)?;
+                .map_err(crate::redis_error)?;
             ids.extend(
                 keys.iter()
                     .filter_map(|key| key.strip_prefix(&start))
@@ -359,7 +359,7 @@ impl Layout<'_> {
             invocation
                 .invoke_async(conn)
                 .await
-                .map_err(Error::backend)?;
+                .map_err(crate::redis_error)?;
         let record = match (kind.as_str(), value) {
             ("none", _) => Earlier::Gone,
             ("string", Some(value)) => Earlier::Value(value),
@@ -404,7 +404,7 @@ impl Layout<'_> {
             .arg(&member)
             .invoke_async(conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         check_moved(moved, &self.earlier("thread", id), &tenant)
     }
 
@@ -440,7 +440,7 @@ impl Layout<'_> {
             .arg(migrated)
             .invoke_async(conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         check_moved(moved, &self.earlier(kind, id), &tenant)
     }
 
@@ -466,7 +466,7 @@ impl Layout<'_> {
             .arg(found)
             .invoke_async(conn)
             .await
-            .map_err(Error::backend)?;
+            .map_err(crate::redis_error)?;
         check_moved(moved, &self.earlier(kind, id), &local)
     }
 }
