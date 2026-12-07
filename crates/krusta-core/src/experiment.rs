@@ -15,8 +15,6 @@
 //! assert_eq!(json["kind"]["type"], "tool_not_mocked");
 //! # Ok::<(), serde_json::Error>(())
 //! ```
-//!
-//! [`Run`]: crate::run::Run
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -354,7 +352,9 @@ impl ExperimentConfig {
         ExperimentConfigBuilder(Self::default())
     }
 
-    /// `invalid_input` naming the first value out of range.
+    /// `invalid_input` naming the first value out of range, or for an `unknown`
+    /// `unmocked_tool_policy` or `persistence` (those stand only for values read back
+    /// from a newer version).
     pub fn validate(&self) -> Result<()> {
         check_range("concurrency", self.concurrency.into(), 1, 64)?;
         check_range(
@@ -375,7 +375,14 @@ impl ExperimentConfig {
             SECOND_MS,
             10 * MINUTE_MS,
         )?;
-        check_range("max_retries", self.max_retries.into(), 0, 5)
+        check_range("max_retries", self.max_retries.into(), 0, 5)?;
+        if self.unmocked_tool_policy == UnmockedToolPolicy::Unknown {
+            return Err(Error::invalid_input("unknown unmocked_tool_policy"));
+        }
+        if self.persistence == Persistence::Unknown {
+            return Err(Error::invalid_input("unknown persistence"));
+        }
+        Ok(())
     }
 }
 
@@ -1013,6 +1020,8 @@ mod tests {
             ExperimentConfig::builder().item_timeout(Duration::from_secs(3600)),
             ExperimentConfig::builder().scorer_timeout(Duration::from_secs(600)),
             ExperimentConfig::builder().hook_timeout(Duration::from_secs(1)),
+            ExperimentConfig::builder().scorer_timeout(Duration::from_secs(1)),
+            ExperimentConfig::builder().hook_timeout(Duration::from_secs(600)),
             ExperimentConfig::builder().max_retries(0),
             ExperimentConfig::builder().max_retries(5),
         ];
@@ -1026,8 +1035,12 @@ mod tests {
             ExperimentConfig::builder().item_timeout(Duration::from_secs(3601)),
             ExperimentConfig::builder().item_timeout(Duration::MAX),
             ExperimentConfig::builder().scorer_timeout(Duration::from_secs(601)),
+            ExperimentConfig::builder().scorer_timeout(Duration::from_millis(999)),
             ExperimentConfig::builder().hook_timeout(Duration::ZERO),
+            ExperimentConfig::builder().hook_timeout(Duration::from_secs(601)),
             ExperimentConfig::builder().max_retries(6),
+            ExperimentConfig::builder().unmocked_tool_policy(UnmockedToolPolicy::Unknown),
+            ExperimentConfig::builder().persistence(Persistence::Unknown),
         ];
         for builder in bad {
             let err = builder.clone().build().unwrap_err();
@@ -1058,8 +1071,24 @@ mod tests {
         assert!(Persistence::Full.keeps_output());
         assert!(!Persistence::ScoresOnly.keeps_output());
 
+        let target: ExperimentTarget = serde_json::from_value(json!({"type": "remote"}))?;
+        assert_eq!(target, ExperimentTarget::Unknown);
+        assert!(target.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn statuses_use_their_wire_names_and_unknown_is_terminal() -> Result<(), serde_json::Error> {
         let status: ExperimentStatus = serde_json::from_value(json!("paused"))?;
         assert!(status.is_terminal());
+        assert_eq!(status.as_str(), "unknown");
+        for (status, name) in [
+            (ExperimentStatus::Pending, "pending"),
+            (ExperimentStatus::Running, "running"),
+        ] {
+            assert_eq!(status.as_str(), name);
+            assert_eq!(serde_json::to_value(status)?, json!(name));
+        }
         assert!(!ExperimentStatus::Pending.is_terminal());
         assert!(!ExperimentStatus::Running.is_terminal());
         for status in [
@@ -1071,9 +1100,6 @@ mod tests {
             assert_eq!(serde_json::to_value(status)?, json!(status.as_str()));
         }
 
-        let target: ExperimentTarget = serde_json::from_value(json!({"type": "remote"}))?;
-        assert_eq!(target, ExperimentTarget::Unknown);
-        assert!(target.validate().is_err());
         Ok(())
     }
 
@@ -1105,6 +1131,25 @@ mod tests {
     #[test]
     fn create_requests_are_validated() -> Result<(), crate::Error> {
         request()?.validate()?;
+
+        let mut longest = request()?;
+        longest.name = "n".repeat(200);
+        longest.scorers = (0..20)
+            .map(|n| ScorerName::try_from(format!("s{n}")))
+            .collect::<Result<_, _>>()?;
+        longest.target = ExperimentTarget::Custom {
+            name: "c".repeat(200),
+        };
+        longest.validate()?;
+        let mut long_name = request()?;
+        long_name.name = "n".repeat(201);
+        assert!(long_name.validate().is_err());
+        let wire_unknown: CreateExperimentRequest = serde_json::from_value(json!({
+            "name": "x", "dataset_id": "ds_1", "target": {"type": "agent", "agent_id": "a"},
+            "scorers": ["s"], "config": {"persistence": "none"}
+        }))
+        .map_err(|err| crate::Error::invalid_input("bad json").with_source(err))?;
+        assert!(wire_unknown.validate().is_err());
 
         let mut empty_name = request()?;
         empty_name.name = String::new();
@@ -1188,6 +1233,19 @@ mod tests {
         let nine_others =
             CompareExperimentsRequest::new(id(0)?, (1..=9).map(id).collect::<Result<_, _>>()?);
         nine_others.validate()?;
+        for limit in [1, 100] {
+            let mut page = CompareExperimentsRequest::new(id(0)?, vec![id(1)?]);
+            page.limit = Some(limit);
+            page.cursor = Some("dsi_9".into());
+            page.validate()?;
+            assert_eq!(
+                page.page(),
+                PageRequest {
+                    limit,
+                    cursor: Some("dsi_9".into())
+                }
+            );
+        }
         Ok(())
     }
 
