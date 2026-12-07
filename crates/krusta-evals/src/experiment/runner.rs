@@ -5,18 +5,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::future::{Either, join_all, select};
 use futures_util::stream::{self, StreamExt};
 use krusta_core::cancel::{CancelOnDrop, CancellationToken};
+use krusta_core::connector::{DatasetStore, ExperimentStore, ScoreStore};
 use krusta_core::dataset::{DatasetItem, DatasetVersion, MockSet, UnmockedToolPolicy};
 use krusta_core::experiment::{
     CreateExperimentRequest, Experiment, ExperimentConfig, ExperimentError, ExperimentEvent,
     ExperimentStatus, ExperimentSummary, ItemFailure, ItemFailureKind, ItemResult, ItemStatus,
-    ScoreAggregate,
+    ScoreTally,
 };
 use krusta_core::id::{DatasetId, ExperimentId, ScorerName};
 use krusta_core::runner::RequestContext;
@@ -26,6 +27,10 @@ use krusta_core::{Error, ErrorCode, Result};
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+
+mod store;
+
+use store::{StoreRun, Stores};
 
 use super::{EvalTarget, ExperimentHooks, ExperimentObserver, ExperimentReport, TargetContext};
 
@@ -106,6 +111,7 @@ struct Inner {
     observer: Option<Arc<dyn ExperimentObserver>>,
     request: RequestContext,
     metadata: Map<String, Value>,
+    stores: Option<Stores>,
 }
 
 impl fmt::Debug for ExperimentRunner {
@@ -133,6 +139,7 @@ pub struct ExperimentRunnerBuilder {
     observer: Option<Arc<dyn ExperimentObserver>>,
     request: RequestContext,
     metadata: Map<String, Value>,
+    stores: Option<Stores>,
 }
 
 impl fmt::Debug for ExperimentRunnerBuilder {
@@ -167,6 +174,7 @@ impl ExperimentRunner {
             observer: None,
             request: RequestContext::default(),
             metadata: Map::new(),
+            stores: None,
         }
     }
 
@@ -184,6 +192,34 @@ impl ExperimentRunner {
     ) -> Result<ExperimentReport> {
         self.check_items(&items)?;
         items.sort_by(|a, b| a.id.cmp(&b.id));
+        self.start(Source::Memory(items), cancel).await
+    }
+
+    /// Runs the items of the builder's dataset version, paged from the dataset store, and
+    /// writes the experiment and every result as items finish (RFC 0017, rule 5). Needs
+    /// [`stores`](ExperimentRunnerBuilder::stores): `invalid_input` without them, and when
+    /// the dataset has no such version; `not_found` when the dataset does not exist.
+    ///
+    /// The experiment is created `pending` in the request context's tenant, leased (when
+    /// the store keeps leases) and renewed every third of [`ClaimTtl::DEFAULT`], so a run
+    /// whose process dies is failed by recovery. Every renewal also reads the experiment:
+    /// a cancel requested through the store cancels the run, like `cancel`, and so does a
+    /// lost lease or an experiment ended by someone else. Items not started when the run
+    /// is cancelled get no result. The `scored` results are written to the score store
+    /// too. A store error while items run cancels the rest and fails the experiment; one
+    /// while creating or ending it is returned (recovery fails an experiment left
+    /// behind). The report holds the experiment and no item result.
+    ///
+    /// [`ClaimTtl::DEFAULT`]: krusta_core::claim::ClaimTtl::DEFAULT
+    pub async fn run(&self, cancel: CancellationToken) -> Result<ExperimentReport> {
+        let stores = self.inner.stores.clone().ok_or_else(|| {
+            Error::invalid_input("running an experiment from its dataset needs stores")
+        })?;
+        stores.check_dataset(&self.inner).await?;
+        self.start(Source::Store(stores), cancel).await
+    }
+
+    async fn start(&self, source: Source, cancel: CancellationToken) -> Result<ExperimentReport> {
         let inner = Arc::clone(&self.inner);
         // The spawned task owns the run: dropping this future cancels it (the guard) but
         // never aborts it, so `after_all` still runs (AGENTS.md rule 33).
@@ -193,9 +229,9 @@ impl ExperimentRunner {
         let guard = CancelOnDrop::new(CancellationToken::new());
         let stop = Stop {
             caller: cancel,
-            dropped: guard.token().clone(),
+            own: guard.token().clone(),
         };
-        let task = runtime.spawn(run_experiment(inner, items, stop));
+        let task = runtime.spawn(run_experiment(inner, source, stop));
         let report = task.await;
         drop(guard);
         report.map_err(|err| Error::internal("the experiment task failed").with_source(err))?
@@ -286,6 +322,19 @@ impl ExperimentRunnerBuilder {
         self
     }
 
+    /// Where [`ExperimentRunner::run`] reads the items and writes the experiment, its
+    /// results and their scores. Not needed by [`ExperimentRunner::run_items`].
+    #[must_use]
+    pub fn stores(
+        mut self,
+        datasets: Arc<dyn DatasetStore>,
+        experiments: Arc<dyn ExperimentStore>,
+        scores: Arc<dyn ScoreStore>,
+    ) -> Self {
+        self.stores = Some(Stores::new(datasets, experiments, scores));
+        self
+    }
+
     /// Free-form data stored with the experiment.
     #[must_use]
     pub fn metadata(mut self, metadata: Map<String, Value>) -> Self {
@@ -326,29 +375,28 @@ impl ExperimentRunnerBuilder {
                 observer: self.observer,
                 request: self.request,
                 metadata: self.metadata,
+                stores: self.stores,
             }),
         })
     }
 }
 
-/// What stops a run: the caller's token, or the caller dropping the run's future.
+/// What stops a run: the caller's token, or the run's own, which is cancelled when the
+/// caller drops the run's future and, for a run from a store, when the experiment is
+/// cancelled through the store, its lease is lost or a store write fails.
 struct Stop {
     caller: CancellationToken,
-    dropped: CancellationToken,
+    own: CancellationToken,
 }
 
 impl Stop {
     fn is_cancelled(&self) -> bool {
-        self.caller.is_cancelled() || self.dropped.is_cancelled()
+        self.caller.is_cancelled() || self.own.is_cancelled()
     }
 
     /// Resolves once either token is cancelled.
     async fn cancelled(&self) {
-        select(
-            pin!(self.caller.cancelled()),
-            pin!(self.dropped.cancelled()),
-        )
-        .await;
+        select(pin!(self.caller.cancelled()), pin!(self.own.cancelled())).await;
     }
 }
 
@@ -392,48 +440,120 @@ async fn hook(limit: Duration, what: &str, work: impl Future<Output = Result<()>
         .unwrap_or_else(|| Err(Error::timeout(format!("{name} ran past its timeout"))))
 }
 
+/// Where the items come from.
+enum Source {
+    /// Passed to [`ExperimentRunner::run_items`]; the report keeps every result.
+    Memory(Vec<DatasetItem>),
+    /// Paged from the dataset store; every result is written to the stores instead.
+    Store(Stores),
+}
+
+/// The summary, kept up to date as items finish, without keeping their results.
+struct Progress {
+    summary: ExperimentSummary,
+    tallies: BTreeMap<ScorerName, ScoreTally>,
+}
+
+impl Progress {
+    fn new(inner: &Inner, total: u64) -> Self {
+        let mut summary = ExperimentSummary::default();
+        summary.total = total;
+        let tallies = inner
+            .scorers
+            .iter()
+            .map(|scorer| (scorer.info().name.clone(), ScoreTally::default()))
+            .collect();
+        Self { summary, tallies }
+    }
+
+    /// Counts a finished item; `counted` says whether `total` already includes it.
+    fn add(&mut self, result: &ItemResult, counted: bool) {
+        let summary = &mut self.summary;
+        if !counted {
+            summary.total += 1;
+        }
+        match result.status {
+            ItemStatus::Completed => summary.completed += 1,
+            ItemStatus::Cancelled => summary.cancelled += 1,
+            // `failed`, and any status a newer version adds.
+            _ => summary.failed += 1,
+        }
+        summary.usage += result.usage;
+        for score in &result.scores {
+            if let Some(tally) = score.scorer().and_then(|name| self.tallies.get_mut(name)) {
+                tally.add(score);
+            }
+        }
+    }
+
+    fn summary(&self, elapsed: Duration) -> ExperimentSummary {
+        let mut summary = self.summary.clone();
+        summary.scores = self
+            .tallies
+            .iter()
+            .map(|(name, tally)| (name.clone(), tally.aggregate()))
+            .collect();
+        summary.duration_ms = elapsed_ms(elapsed);
+        summary
+    }
+}
+
 /// The whole run, in its own task.
 async fn run_experiment(
     inner: Arc<Inner>,
-    items: Vec<DatasetItem>,
+    source: Source,
     token: Stop,
 ) -> Result<ExperimentReport> {
     let started = Instant::now();
     let events = Events::start(inner.observer.clone());
     let mut experiment = new_experiment(&inner);
-    experiment.summary.total = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    let (items, store) = match source {
+        Source::Memory(items) => (Some(items), None),
+        Source::Store(stores) => {
+            let store = StoreRun::begin(&inner, stores, &experiment, token.own.clone()).await?;
+            (None, Some(store))
+        }
+    };
+    let total = items
+        .as_ref()
+        .map_or(0, |items| u64::try_from(items.len()).unwrap_or(u64::MAX));
+    let progress = Mutex::new(Progress::new(&inner, total));
+    experiment.summary.total = total;
     let hook_limit = millis(inner.config.hook_timeout_ms);
     let before_all = match &inner.hooks {
         Some(hooks) => hook(hook_limit, "before_all", hooks.before_all(&experiment)).await,
         None => Ok(()),
     };
-    let mut results = Vec::new();
+    let results = Mutex::new(Vec::new());
+    let from;
     let (mut end, mut error) = if let Err(err) = before_all {
+        from = ExperimentStatus::Pending;
         (
             ExperimentStatus::Failed,
             Some(hook_error("before_all", &err)),
         )
     } else {
+        from = ExperimentStatus::Running;
         experiment.apply_transition(ExperimentStatus::Running, None, Timestamp::now());
+        if let Some(store) = &store {
+            store.start(&experiment).await;
+        }
         events.send(ExperimentEvent::ExperimentStarted {
             experiment: Box::new(experiment.clone()),
         });
-        // `build` checked it is 1 to 64.
-        let concurrency = usize::try_from(inner.config.concurrency).unwrap_or(usize::MAX);
-        results = stream::iter(items)
-            .map(|item| run_item(&inner, &experiment.id, item, &token, &events))
-            .buffer_unordered(concurrency)
-            .collect::<Vec<_>>()
-            .await;
-        results.sort_by(|a, b| a.item_id.cmp(&b.item_id));
-        experiment.summary = summarize(&inner, &results, started.elapsed());
-        let end = if token.is_cancelled() {
-            ExperimentStatus::Cancelled
-        } else {
-            ExperimentStatus::Completed
+        let run = Items {
+            inner: &inner,
+            experiment_id: &experiment.id,
+            token: &token,
+            events: &events,
+            store: store.as_ref(),
+            progress: &progress,
+            results: &results,
+            started,
         };
-        (end, None)
+        run.run(items).await
     };
+    experiment.summary = lock(&progress).summary(started.elapsed());
 
     if let Some(hooks) = &inner.hooks {
         // `after_all` sees the status the experiment ends with unless it fails; the
@@ -449,13 +569,95 @@ async fn run_experiment(
             error = Some(hook_error("after_all", &err));
         }
     }
-    experiment.apply_transition(end, error, Timestamp::now());
     experiment.summary.duration_ms = elapsed_ms(started.elapsed());
+    experiment.apply_transition(end, error, Timestamp::now());
+    let finished = match &store {
+        Some(store) => store.finish(&mut experiment, from).await,
+        None => Ok(()),
+    };
     events.send(ExperimentEvent::ExperimentFinished {
         experiment: Box::new(experiment.clone()),
     });
     events.finish().await;
+    finished?;
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.sort_by(|a, b| a.item_id.cmp(&b.item_id));
     Ok(ExperimentReport::new(experiment, results))
+}
+
+/// What running the items needs.
+struct Items<'a> {
+    inner: &'a Inner,
+    experiment_id: &'a ExperimentId,
+    token: &'a Stop,
+    events: &'a Events,
+    store: Option<&'a StoreRun>,
+    progress: &'a Mutex<Progress>,
+    /// Every result, for a run in memory only.
+    results: &'a Mutex<Vec<ItemResult>>,
+    started: Instant,
+}
+
+impl Items<'_> {
+    /// Runs every item, `concurrency` at once, and says how the experiment ends.
+    async fn run(
+        &self,
+        items: Option<Vec<DatasetItem>>,
+    ) -> (ExperimentStatus, Option<ExperimentError>) {
+        let stream = match (items, self.store) {
+            (Some(items), _) => stream::iter(items).boxed(),
+            (None, Some(store)) => store.items(self.inner, self.token),
+            (None, None) => stream::empty().boxed(),
+        };
+        // `build` checked it is 1 to 64.
+        let concurrency = usize::try_from(self.inner.config.concurrency).unwrap_or(usize::MAX);
+        stream
+            .for_each_concurrent(concurrency, |item| self.run_one(item))
+            .await;
+        match self.store.and_then(StoreRun::take_failure) {
+            Some(err) => (ExperimentStatus::Failed, Some(store_error(&err))),
+            None if self.token.is_cancelled() => (ExperimentStatus::Cancelled, None),
+            None => (ExperimentStatus::Completed, None),
+        }
+    }
+
+    /// Runs one item, then counts, stores and reports its result.
+    async fn run_one(&self, item: DatasetItem) {
+        let keep = self.store.is_none();
+        let mut result = run_item(
+            self.inner,
+            self.experiment_id,
+            item,
+            self.token,
+            self.events,
+        )
+        .await;
+        let summary = {
+            let mut progress = lock(self.progress);
+            progress.add(&result, keep);
+            progress.summary(self.started.elapsed())
+        };
+        if let Some(store) = self.store {
+            store.record(&mut result, summary).await;
+        }
+        self.events.send(ExperimentEvent::ItemCompleted {
+            result: Box::new(result.clone()),
+        });
+        if keep {
+            lock(self.results).push(result);
+        }
+    }
+}
+
+/// Locks `mutex`, whose state stays consistent at every step: a panic elsewhere while it
+/// was held leaves nothing half done, so a poisoned lock is used as is.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The experiment's error for a store that failed while it ran.
+fn store_error(err: &Error) -> ExperimentError {
+    ExperimentError::new(err.code(), format!("store: {}", err.message()))
 }
 
 fn new_experiment(inner: &Inner) -> Experiment {
@@ -479,36 +681,6 @@ fn elapsed_ms(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn summarize(inner: &Inner, results: &[ItemResult], elapsed: Duration) -> ExperimentSummary {
-    let mut summary = ExperimentSummary::default();
-    summary.total = u64::try_from(results.len()).unwrap_or(u64::MAX);
-    for result in results {
-        match result.status {
-            ItemStatus::Completed => summary.completed += 1,
-            ItemStatus::Cancelled => summary.cancelled += 1,
-            // `failed`, and any status a newer version adds.
-            _ => summary.failed += 1,
-        }
-        summary.usage += result.usage;
-    }
-    summary.scores = inner
-        .scorers
-        .iter()
-        .map(|scorer| {
-            let name = &scorer.info().name;
-            let aggregate = ScoreAggregate::of(
-                results
-                    .iter()
-                    .flat_map(|result| &result.scores)
-                    .filter(|score| score.scorer() == Some(name)),
-            );
-            (name.clone(), aggregate)
-        })
-        .collect::<BTreeMap<_, _>>();
-    summary.duration_ms = elapsed_ms(elapsed);
-    summary
-}
-
 /// How one attempt ended.
 enum Attempt {
     Done(Box<ItemResult>),
@@ -525,16 +697,12 @@ async fn run_item(
 ) -> ItemResult {
     if token.is_cancelled() {
         // Never started, so no hook runs: the experiment was cancelled first.
-        let result = ItemResult::new(
+        return ItemResult::new(
             experiment_id.clone(),
             item.id.clone(),
             item.version,
             ItemStatus::Cancelled,
         );
-        events.send(ExperimentEvent::ItemCompleted {
-            result: Box::new(result.clone()),
-        });
-        return result;
     }
     let started = Instant::now();
     let hook_limit = millis(inner.config.hook_timeout_ms);
@@ -553,9 +721,6 @@ async fn run_item(
         result.status = ItemStatus::Failed;
         result.failure = Some(hook_failure("after_each", &err));
     }
-    events.send(ExperimentEvent::ItemCompleted {
-        result: Box::new(result.clone()),
-    });
     result
 }
 
