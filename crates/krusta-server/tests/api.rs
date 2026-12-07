@@ -2670,3 +2670,38 @@ async fn require_store_fails_without_an_explicit_store() {
         .unwrap();
     assert!(Arc::ptr_eq(after.state().store(), &store));
 }
+
+/// RFC 0013: `POST /v1/traces/query` lists only the traces whose runs the caller owns,
+/// as `GET /v1/traces` does.
+#[tokio::test]
+async fn trace_queries_list_only_owned_traces() {
+    use krusta_core::connector::{StoreExporter, TraceExporter};
+
+    let (router, traces) = traced_server();
+    let mine = start_runs(&router, &["hello"]).await.remove(0);
+    let (owned, orphan) = ("a".repeat(32), "b".repeat(32));
+    StoreExporter::new(traces)
+        .export(&[run_span(&owned, 1, Some(&mine)), run_span(&orphan, 1, None)])
+        .await
+        .unwrap();
+
+    let query = |token: &str| {
+        let mut req = request(Method::POST, "/v1/traces/query", Some(json!({})));
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    };
+    for (token, expected) in [(TOKEN, vec![owned.clone()]), (OTHER_TOKEN, vec![])] {
+        let res = send(&router, query(token)).await;
+        assert_eq!(res.status(), StatusCode::OK, "{token}");
+        let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+        let ids: Vec<String> = page
+            .items
+            .iter()
+            .filter_map(|t| t["trace_id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ids, expected, "{token}");
+    }
+}

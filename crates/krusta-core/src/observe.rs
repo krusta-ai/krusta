@@ -1159,7 +1159,7 @@ pub struct TraceQueryRequest {
     pub filter: TraceFilter,
     /// Items per page.
     #[serde(default = "default_query_limit")]
-    #[schemars(range(min = 1, max = 1000))]
+    #[schemars(range(min = 1, max = crate::page::MAX_PAGE_SIZE))]
     pub limit: u32,
     /// `next_cursor` of the previous page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1195,7 +1195,7 @@ pub struct SpanQueryRequest {
     pub filter: SpanFilter,
     /// Items per page.
     #[serde(default = "default_query_limit")]
-    #[schemars(range(min = 1, max = 1000))]
+    #[schemars(range(min = 1, max = crate::page::MAX_PAGE_SIZE))]
     pub limit: u32,
     /// `next_cursor` of the previous page.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -369,7 +369,7 @@ impl TracesQuery {
 }
 
 pub(crate) const fn default_limit() -> u32 {
-    50
+    krusta_core::observe::DEFAULT_QUERY_LIMIT
 }
 
 pub(crate) fn page(limit: u32, cursor: Option<String>) -> ApiResult<PageRequest> {
