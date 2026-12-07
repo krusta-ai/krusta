@@ -9,7 +9,14 @@
 //! - [`pipeline`]: scorers made of steps (`preprocess`, `analyze`, `generate_score`,
 //!   `generate_reason`), each a Rust function or a judge prompt.
 //! - [`prepare`]: narrowing a run before a scorer sees it.
+//! - [`checks`]: zero-model checks that return 0 or 1 with a reason (`includes`,
+//!   `called_tool`, `tool_order`, ...).
+//! - [`text`]: deterministic text scorers (content similarity, textual difference,
+//!   keyword coverage, tone consistency).
 
+pub mod checks;
+mod distance;
 pub mod judge;
 pub mod pipeline;
 pub mod prepare;
+pub mod text;
