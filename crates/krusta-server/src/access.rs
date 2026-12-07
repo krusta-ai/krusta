@@ -2,9 +2,11 @@
 //! (RFC 0006, "Ownership"). Anything owned by another caller answers like an unknown
 //! id, so its existence is not revealed.
 
+use std::time::Duration;
+
 use krusta_core::api::{TraceDetail, TraceSummary};
-use krusta_core::connector::{Store, Thread};
-use krusta_core::id::{ResourceId, RunId, TenantId, ThreadId};
+use krusta_core::connector::{Store, Thread, TraceStore};
+use krusta_core::id::{ResourceId, RunId, ThreadId};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::ProjectRole;
 use krusta_core::runner::RequestContext;
@@ -13,7 +15,7 @@ use krusta_core::{Error, Result};
 
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
-use crate::traces::TraceQuery;
+use crate::traces::timed;
 
 /// Checks that `caller` may use the tenant-wide tools (datasets, and later experiments,
 /// scores and annotation queues; RFC 0017, "Who may do what"): with authentication on it
@@ -73,38 +75,18 @@ fn trace_runs(trace: &TraceDetail) -> Vec<Option<RunId>> {
         .collect()
 }
 
-/// Whether every span of `trace` is in `tenant`: its `krusta.tenant.id` attribute, or
-/// `default` when it has none (spans recorded before the attribute existed). A value that
-/// is not a valid tenant id is in no tenant.
-fn trace_in_tenant(trace: &TraceDetail, tenant: &TenantId) -> bool {
-    trace
-        .spans
-        .iter()
-        .all(|span| match span.attributes.get(attr::KRUSTA_TENANT_ID) {
-            None => tenant.is_local(),
-            // Ids are not normalised, so comparing the text is comparing the ids; a value
-            // that is not a valid id matches no tenant.
-            Some(value) => value.as_str() == Some(tenant.as_str()),
-        })
-}
-
-/// Whether `caller` may see `trace`. First, before any other rule, every span is in the
-/// caller's tenant (RFC 0011). Then the caller owns every run the trace names (a run that
-/// cannot be read back counts as not owned). A trace that names no run is visible only to
-/// callers without a principal (authentication off).
-async fn may_see_trace(
+/// Whether `caller` owns every run of a trace in its tenant (the store was read with the
+/// caller's tenant, RFC 0011). A run that cannot be read back, or a `None` (an attribute
+/// that is not a run id), counts as not owned. A trace that names no run is visible only
+/// to callers without a principal (authentication off).
+async fn owns_runs(
     runs: &RunManager,
-    trace: &TraceDetail,
+    named: impl IntoIterator<Item = Option<RunId>>,
     caller: &RequestContext,
 ) -> Result<bool> {
-    if !trace_in_tenant(trace, &caller.caller.scope.tenant_id) {
-        return Ok(false);
-    }
-    let named = trace_runs(trace);
-    if named.is_empty() {
-        return Ok(caller.caller.principal.is_none());
-    }
+    let mut any = false;
     for run_id in named {
+        any = true;
         let Some(run_id) = run_id else {
             return Ok(false);
         };
@@ -112,23 +94,46 @@ async fn may_see_trace(
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(any || caller.caller.principal.is_none())
 }
 
-/// Keeps the traces of `page` that `caller` may see, reading each one from `traces`. The
-/// page can then hold fewer than `limit` items; `next_cursor` still continues the listing.
+/// Whether `caller` may see a trace it read in full. A `truncated` trace is refused:
+/// runs named beyond the spans read would never be checked.
+async fn may_see_trace(
+    runs: &RunManager,
+    trace: &TraceDetail,
+    caller: &RequestContext,
+) -> Result<bool> {
+    if trace.truncated {
+        return Ok(false);
+    }
+    owns_runs(runs, trace_runs(trace), caller).await
+}
+
+/// Keeps the traces of `page` that `caller` may see. A summary with the complete list of
+/// its runs (`run_ids_complete`) is checked from that list; any other trace is read from
+/// `store` in the caller's tenant (each read under `timeout`) and checked span by span.
+/// The page can then hold fewer than `limit` items; `next_cursor` still continues the
+/// listing.
 pub(crate) async fn filter_traces(
     runs: &RunManager,
-    traces: &dyn TraceQuery,
+    store: &dyn TraceStore,
+    timeout: Duration,
     mut page: Page<TraceSummary>,
     caller: &RequestContext,
 ) -> Result<Page<TraceSummary>> {
+    let tenant = &caller.caller.scope.tenant_id;
     let mut visible = Vec::with_capacity(page.items.len());
     for summary in page.items {
-        let Some(trace) = traces.get_trace(&summary.trace_id).await? else {
-            continue;
+        let allowed = if summary.run_ids_complete {
+            owns_runs(runs, summary.run_ids.iter().cloned().map(Some), caller).await?
+        } else {
+            match timed(timeout, store.get_trace(tenant, &summary.trace_id)).await? {
+                Some(trace) => may_see_trace(runs, &trace, caller).await?,
+                None => false,
+            }
         };
-        if may_see_trace(runs, &trace, caller).await? {
+        if allowed {
             visible.push(summary);
         }
     }

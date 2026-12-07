@@ -17,12 +17,14 @@ use krusta_core::api::{
     TraceSummary,
 };
 use krusta_core::connector::Thread;
+use krusta_core::connector::TraceStore;
 use krusta_core::event::EventEnvelope;
 use krusta_core::id::{AgentId, ResourceId, RunId, ThreadId};
 use krusta_core::message::Message;
+use krusta_core::observe::{SpanFilter, StatusFilter, TimeRange, TraceFilter};
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
-use krusta_core::trace::TraceId;
+use krusta_core::trace::{TraceId, UnixNanos};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -30,6 +32,7 @@ use crate::access;
 use crate::auth::CallerContext;
 use crate::error::ApiError;
 use crate::state::ServerState;
+use crate::traces::timed;
 
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
@@ -315,12 +318,41 @@ struct PageQuery {
     cursor: Option<String>,
 }
 
+/// The query of `GET /v1/traces`: conditions on the root span of each trace (RFC 0013,
+/// HTTP routes).
 #[derive(Deserialize)]
 struct TracesQuery {
     agent_id: Option<String>,
+    status: Option<StatusFilter>,
+    run_id: Option<String>,
+    thread_id: Option<String>,
+    /// Root start times in nanoseconds since the epoch, as decimal strings.
+    start: Option<String>,
+    end: Option<String>,
     #[serde(default = "default_limit")]
     limit: u32,
     cursor: Option<String>,
+}
+
+impl TracesQuery {
+    /// The filter, or `invalid_input` for a value that is not valid.
+    fn filter(self) -> ApiResult<(TraceFilter, PageRequest)> {
+        let time = |raw: Option<String>| raw.map(UnixNanos::try_from).transpose();
+        let time = TimeRange::new(time(self.start)?, time(self.end)?)?;
+        let root = SpanFilter {
+            time,
+            status: self.status,
+            agent_id: self.agent_id.map(id).transpose()?,
+            run_id: self.run_id.map(id).transpose()?,
+            thread_id: self.thread_id.map(id).transpose()?,
+            ..SpanFilter::default()
+        };
+        let filter = TraceFilter {
+            root,
+            has_span: None,
+        };
+        Ok((filter, page(self.limit, self.cursor)?))
+    }
 }
 
 pub(crate) const fn default_limit() -> u32 {
@@ -398,9 +430,9 @@ async fn list_messages(
     Ok(Json(messages))
 }
 
-fn traces(state: &ServerState) -> ApiResult<&std::sync::Arc<dyn crate::TraceQuery>> {
+fn traces(state: &ServerState) -> ApiResult<&std::sync::Arc<dyn TraceStore>> {
     state
-        .traces()
+        .trace_store()
         .ok_or_else(|| ApiError(Error::unsupported("this server does not keep traces")))
 }
 
@@ -409,11 +441,12 @@ async fn list_traces(
     CallerContext(context): CallerContext,
     ApiQuery(query): ApiQuery<TracesQuery>,
 ) -> ApiResult<Json<Page<TraceSummary>>> {
-    let agent: Option<AgentId> = query.agent_id.map(id).transpose()?;
-    let page = page(query.limit, query.cursor)?;
-    let traces = traces(&state)?;
-    let list = traces.list_traces(agent.as_ref(), &page).await?;
-    let list = access::filter_traces(state.runs(), traces.as_ref(), list, &context).await?;
+    let (filter, page) = query.filter()?;
+    let store = traces(&state)?;
+    let tenant = &context.caller.scope.tenant_id;
+    let timeout = state.trace_timeout();
+    let list = timed(timeout, store.query_traces(tenant, &filter, &page)).await?;
+    let list = access::filter_traces(state.runs(), store.as_ref(), timeout, list, &context).await?;
     Ok(Json(list))
 }
 
@@ -423,7 +456,9 @@ async fn get_trace(
     CallerContext(context): CallerContext,
 ) -> ApiResult<Json<TraceDetail>> {
     let trace_id: TraceId = id(trace_id)?;
-    let trace = match traces(&state)?.get_trace(&trace_id).await? {
+    let tenant = &context.caller.scope.tenant_id;
+    let read = traces(&state)?.get_trace(tenant, &trace_id);
+    let trace = match timed(state.trace_timeout(), read).await? {
         Some(trace) => access::owned_trace(state.runs(), trace, &context).await?,
         None => None,
     }

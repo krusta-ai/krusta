@@ -537,18 +537,18 @@ async fn users_see_only_traces_of_their_own_runs() {
     use krusta_core::connector::TraceExporter;
     use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
 
-    let traces = Arc::new(krusta_server::MemoryTraces::new(10).unwrap());
+    let traces = Arc::new(krusta_core::memory::MemoryTraceStore::new(10).unwrap());
     let builder = Server::builder()
         .agent(FakeAgent::with(Script::Events(hello())))
         .store(Arc::new(MemoryStore::default()))
-        .traces(traces.clone());
+        .trace_store(traces.clone());
     let app = app(&Krusta::new(builder).unwrap());
     let run_id = start_run(&app, &ANA).await;
 
     let trace_id = "a".repeat(32);
     let mut attributes = serde_json::Map::new();
     attributes.insert(attr::KRUSTA_RUN_ID.into(), run_id.clone().into());
-    traces
+    krusta_core::connector::StoreExporter::new(traces.clone())
         .export(&[SpanRecord {
             trace_id: TraceId::try_from(trace_id.as_str()).unwrap(),
             span_id: SpanId::try_from("0000000000000001").unwrap(),

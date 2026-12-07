@@ -2,15 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use krusta_core::connector::{AuditSink, DatasetStore, Store};
+use krusta_core::connector::{AuditSink, DatasetStore, Store, TraceStore};
 use krusta_core::id::AgentId;
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
 
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
-use crate::traces::TraceQuery;
+
+/// The trace store and how long a route waits for it.
+pub(crate) struct TraceConfig {
+    pub(crate) store: Option<Arc<dyn TraceStore>>,
+    pub(crate) timeout: Duration,
+}
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
 /// traces. Cheap to clone.
@@ -26,7 +32,8 @@ struct Inner {
     agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
     store: Arc<dyn Store>,
     runs: Arc<RunManager>,
-    traces: Option<Arc<dyn TraceQuery>>,
+    traces: Option<Arc<dyn TraceStore>>,
+    trace_timeout: Duration,
     audit: Option<Arc<dyn AuditSink>>,
     datasets: Option<Arc<dyn DatasetStore>>,
 }
@@ -44,16 +51,21 @@ impl ServerState {
         agents: BTreeMap<AgentId, Arc<dyn AgentRunner>>,
         store: Arc<dyn Store>,
         runs: Arc<RunManager>,
-        traces: Option<Arc<dyn TraceQuery>>,
+        traces: TraceConfig,
         audit: Option<Arc<dyn AuditSink>>,
         datasets: Option<Arc<dyn DatasetStore>>,
     ) -> Self {
+        let TraceConfig {
+            store: traces,
+            timeout: trace_timeout,
+        } = traces;
         Self {
             inner: Arc::new(Inner {
                 agents,
                 store,
                 runs,
                 traces,
+                trace_timeout,
                 audit,
                 datasets,
             }),
@@ -87,9 +99,17 @@ impl ServerState {
         &self.inner.runs
     }
 
-    /// Trace reader, when configured.
-    pub fn traces(&self) -> Option<&Arc<dyn TraceQuery>> {
+    /// The trace store given to
+    /// [`ServerBuilder::trace_store`](crate::ServerBuilder::trace_store), if any. Every
+    /// read takes the caller's tenant (`caller.scope.tenant_id`); `prune` crosses tenants
+    /// and is for the retention task only, never for a route.
+    pub fn trace_store(&self) -> Option<&Arc<dyn TraceStore>> {
         self.inner.traces.as_ref()
+    }
+
+    /// How long a route waits for one trace store call.
+    pub(crate) fn trace_timeout(&self) -> Duration {
+        self.inner.trace_timeout
     }
 
     /// The audit sink given to [`ServerBuilder::audit`](crate::ServerBuilder::audit), when

@@ -10,8 +10,7 @@ use krusta_core::id::{RunId, TenantId};
 use krusta_core::principal::Caller;
 use krusta_core::runner::{AgentRunner, RequestContext};
 use krusta_server::{
-    MemoryTraces, RunManager, Scoped, Server, ServerBuilder, ServerState, SimpleAuth,
-    StoredRunGuard,
+    RunManager, Scoped, Server, ServerBuilder, ServerState, SimpleAuth, StoredRunGuard,
 };
 
 const _: () = {
@@ -21,7 +20,6 @@ const _: () = {
     assert_send_sync::<ServerState>();
     assert_send_sync::<RunManager>();
     assert_send_sync::<StoredRunGuard>();
-    assert_send_sync::<MemoryTraces>();
     assert_send_sync::<SimpleAuth>();
     assert_send_sync::<Scoped<'static, dyn Store>>();
     // A builder is moved, not shared: `Send` is enough (custom routes are `FnOnce + Send`).

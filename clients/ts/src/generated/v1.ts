@@ -230,7 +230,7 @@ export interface paths {
         };
         /**
          * List traces
-         * @description Traces whose runs the caller owns, newest first. A page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging.
+         * @description Traces whose runs the caller owns, newest first by root span start. Every filter is a condition on the root span of the trace. A page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. A trace store slower than the server's trace query timeout answers `504` with the code `timeout`.
          */
         get: operations["listTraces"];
         put?: never;
@@ -2085,7 +2085,18 @@ export interface operations {
     listTraces: {
         parameters: {
             query?: {
+                /** @description `gen_ai.agent.name` of the root span. */
                 agent_id?: components["schemas"]["Id"];
+                /** @description Status of the root span. */
+                status?: "unset" | "ok" | "error";
+                /** @description `krusta.run.id` of the root span. */
+                run_id?: components["schemas"]["Id"];
+                /** @description `gen_ai.conversation.id` of the root span. */
+                thread_id?: components["schemas"]["Id"];
+                /** @description Earliest root start, in nanoseconds since the Unix epoch (included). */
+                start?: string;
+                /** @description Latest root start, in nanoseconds since the Unix epoch (excluded). */
+                end?: string;
                 limit?: components["parameters"]["Limit"];
                 cursor?: components["parameters"]["Cursor"];
             };

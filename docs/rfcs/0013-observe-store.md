@@ -521,7 +521,10 @@ pub struct RetentionPolicy {
 ```
 
 The server runs `prune` in a background task every 10 minutes when a policy is set,
-`limit` 1000 per call, until a call deletes fewer than `limit`. Retention applies to all
+`limit` 1000 per call, until a call deletes fewer than `limit`. Each call waits at most
+the trace query timeout; a failed round is logged and retried next round. The task runs
+while `Server::serve` (or `serve_with_shutdown`) runs and stops when the shutdown starts;
+an app that only embeds `Server::router` calls `prune` itself. Retention applies to all
 tenants alike in this phase; per-tenant retention waits for tenant quotas (RFC 0011,
 Phase 4).
 
@@ -581,7 +584,8 @@ Additive within `v1`, described in the OpenAPI spec:
 | `POST /v1/spans/query` | `{ "filter": SpanFilter, "limit", "cursor" }` | `Page<SpanRecord>` |
 | `POST /v1/traces/aggregate` | `AggregateQuery` | `AggregateResult` |
 
-On `GET /v1/traces`, `start` and `end` are root start times in nanoseconds since the
+On `GET /v1/traces`, every parameter is a condition on the root span (`TraceFilter.root`):
+`start` and `end` are root start times in nanoseconds since the
 epoch (decimal, as `TimeRange`), `status` is `unset`, `ok` or `error`, and the other
 parameters take the ids' usual forms; an unknown value answers `400 invalid_input`.
 

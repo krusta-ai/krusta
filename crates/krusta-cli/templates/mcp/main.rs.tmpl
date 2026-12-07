@@ -17,7 +17,9 @@ use krusta::app::{AgentConfig, AppConfig, RunMode};
 use krusta::mcp::McpClient;
 use krusta::models::providers;
 use krusta::prelude::*;
-use krusta::server::{MemoryTraces, Server, ServerBuilder, SimpleAuth};
+use krusta::connector::StoreExporter;
+use krusta::memory::MemoryTraceStore;
+use krusta::server::{Server, ServerBuilder, SimpleAuth};
 
 fn main() -> ExitCode {
     match start() {
@@ -70,7 +72,7 @@ async fn run(project: Project) -> krusta::Result<()> {
     let mut server = secure(Server::builder())?;
     let traces = dev_traces();
     if let Some(traces) = &traces {
-        server = server.traces(traces.clone());
+        server = server.trace_store(traces.clone());
     }
 
     // No shell is involved: the command and each argument are passed as they are. The
@@ -103,7 +105,7 @@ fn build_agent(
     config: &AgentConfig,
     instructions: String,
     tools: Vec<Arc<dyn Tool>>,
-    traces: Option<Arc<MemoryTraces>>,
+    traces: Option<Arc<MemoryTraceStore>>,
 ) -> krusta::Result<Agent> {
     let model = config.model.as_ref().ok_or_else(|| {
         Error::invalid_input(format!("agent {} has no model in krusta.json", config.id))
@@ -113,7 +115,7 @@ fn build_agent(
         agent = agent.description(description);
     }
     if let Some(traces) = traces {
-        agent = agent.traces(traces);
+        agent = agent.traces(Arc::new(StoreExporter::new(traces)));
     }
     agent
         .model(providers::from_env(model)?)
@@ -144,9 +146,9 @@ fn secure(server: ServerBuilder) -> krusta::Result<ServerBuilder> {
 /// `krusta dev` keeps the latest 1000 traces in memory, so Studio lists every run and
 /// its spans. They are gone when the app restarts. Elsewhere no traces are kept: send
 /// them to your own exporter with `Agent::builder(..).traces(..)`.
-fn dev_traces() -> Option<Arc<MemoryTraces>> {
+fn dev_traces() -> Option<Arc<MemoryTraceStore>> {
     match RunMode::from_env() {
-        RunMode::Dev => Some(Arc::new(MemoryTraces::default())),
+        RunMode::Dev => Some(Arc::new(MemoryTraceStore::default())),
         RunMode::Production => None,
     }
 }
