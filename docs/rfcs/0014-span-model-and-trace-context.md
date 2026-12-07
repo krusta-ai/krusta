@@ -724,11 +724,14 @@ Dropping:
   still sends a minimal `SpanEnded` (ids, parent, name, kind, times, status `unset`,
   the outcome, the reserved attributes and `krusta.span.dropped=true`; no other
   attributes, tags, metadata or content), so RFC 0015's provisional record does not show
-  as running forever. Only consumers that hold provisional records get it (RFC 0015's
-  storage exporter with the `Realtime`, `Batched` or `EventSourced` strategy); every
-  other exporter (OTLP, `TraceExporterAdapter`, `InsertOnly` stores) skips spans with
-  `krusta.span.dropped`, so a dropped span or run never reaches a vendor backend. RFC
-  0013 hides such spans (see "Impact"). The same holds for every span of a run dropped
+  as running forever. The pipeline delivers it only to exporters whose new defaulted
+  method `EventExporter::holds_provisional_records()` returns `true` (RFC 0015's
+  storage exporter with the `Realtime`, `Batched` or `EventSourced` strategy); the
+  default is `false`, so OTLP, `TraceExporterAdapter`, `InsertOnly` stores and users' own
+  exporters never see it, and `krusta_testkit::observe` checks the rule. RFC 0013 hides
+  such spans (see "Impact"). A drop at end cannot take back a `SpanStarted` already sent
+  to start consumers (with its tags, metadata and input): to keep a span away from them,
+  a processor drops it in `on_start`. The same holds for every span of a run dropped
   at end and for a batch dropped after a processor panic.
 - Updates (`SpanUpdate`) of a span dropped at start, or of a run whose root was dropped
   at start, are not sent.
@@ -795,7 +798,8 @@ Where the chain runs:
 The agent takes `AgentBuilder::span_processors(SpanProcessors)` (default:
 `SpanProcessors::default()`) and runs the chain before export.
 `krusta_otlp::ProcessedExporter<E>` wraps any `TraceExporter` with a chain, for spans
-that do not come from an agent (OTLP ingestion, RFC 0015). It lives in `krusta-otlp`, not
+that come from other `TraceExporter` sources (the server's ingestion route runs its chain
+itself, so it is not wrapped again). It lives in `krusta-otlp`, not
 in `krusta-core`, because it runs the chain in `spawn_blocking`: `krusta-core` keeps only
 the synchronous chain and gets no Tokio dependency. `krusta-otlp` reaches Tokio today only
 through `reqwest`, so it gets `tokio` (feature `rt`) as a direct dependency, which this RFC
@@ -1073,10 +1077,15 @@ lock file. Nothing else can read the OpenTelemetry context of a
 span (with `.instrument(..)`, never an entered guard held across `.await`), with the
 fields `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id` and `krusta.run.id`. RFC
 0015's log layer (#438) reads them from the nearest such span through the registry's span
-extensions; `krusta-core` gets no task-local. The layer trusts only spans that carry the
-`CurrentSpan` extension the agent inserts into the registry when it creates the span
-(through `Span::with_subscriber`), never field names, so an application span with a
-`krusta.tenant.id` field cannot move logs to another tenant.
+extensions; `krusta-core` gets no task-local. The agent creates these spans with the
+fixed target `krusta::current_span`; the layer reads their four fields in `on_new_span`
+only for that target, stores them as a `CurrentSpan` extension (a type of
+`krusta-observe`) and ignores the same field names on any other span. An application span
+that merely has a `krusta.tenant.id` field, or one whose field value comes from user
+input, cannot move logs to another tenant; writing the target on purpose is application
+code choosing its own logs' tenant, which the layer's configuration already allows. The
+agent needs only `tracing`, no `tracing-subscriber`. With a subscriber that is not built
+on a registry, the layer cannot run at all, so there is no silent half-state.
 
 ### `tracing` spans on public async operations (#492)
 
@@ -1183,8 +1192,7 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   it, otherwise the root's name; trace visibility counts top-level runs only (see
   below); and spans with `krusta.span.dropped` are hidden: left out of span queries,
   aggregations, the summary (name, counts, `running`, `run_ids`, `top_run_ids`), and a
-  trace whose spans are all dropped is not listed, as RFC 0015 does for
-  `krusta.span.in_progress`.
+  trace whose spans are all dropped is not listed.
 - **Visibility of traces with nested runs** (RFC 0006 and RFC 0013 amendments). Today a
   trace is visible only to a caller who owns every run named by `krusta.run.id` in it,
   and a run the server cannot read back counts as not owned. A run nested under a Krusta
@@ -1215,9 +1223,9 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   chain. The current-span bridge carries tenant and run as well as trace and span ids.
   Span processors take no context argument, so RFC 0015's mention of a "processor
   context" with `metrics()` is dropped in its metrics PR.
-  RFC 0015's exporter contract gains one rule, in an amendment PR: only provisional-record
-  store strategies receive spans with `krusta.span.dropped`; every other exporter skips
-  them. Its ingestion route and `Server::log_layer()` use the server's chain
+  RFC 0015's exporter contract gains, in an amendment PR, the defaulted method
+  `EventExporter::holds_provisional_records()` and the rule that the pipeline sends
+  spans with `krusta.span.dropped` only to exporters returning `true`. Its ingestion route and `Server::log_layer()` use the server's chain
   (`ServerBuilder::span_processors`).
 - **RFC 0012**: the engine sets `interrupted`/`shutdown` and the pause reasons.
 
