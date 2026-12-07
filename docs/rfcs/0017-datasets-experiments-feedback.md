@@ -1557,7 +1557,9 @@ pub trait ScoreStore: Send + Sync {
 Cursors are keyset cursors in `krusta_core::page` shared by every backend (rule 34):
 `(name)` for datasets, `(item_id)` for items and item results, `(version)` for versions
 and history, `(created_at, id)` for experiments, scores and queues, `(added_at,
-trace_id)` for queue entries.
+trace_id)` for queue entries. Score cursors are `krusta_core::page::ScoreCursor`
+(`<created_at millis>:<score id>`, newest first, then by id); SQL stores compare ids
+bytewise (`COLLATE "C"` in Postgres, SQLite's default `BINARY`).
 
 SQL backends keep item revisions in one table keyed by `(tenant_id, dataset_id,
 item_id, version)`; reading version *N* selects, per item, the highest version at most

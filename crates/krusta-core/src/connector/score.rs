@@ -20,11 +20,15 @@ use crate::time::Timestamp;
 ///   record. Ids come from [`score_id`](crate::feedback::score_id), so a score written
 ///   again replaces the earlier one.
 /// - `replace_score` follows the same rules for one record that must exist.
-/// - `list_scores` lists newest `created_at` first, then by id in byte order, the records
-///   [`ScoreFilter::matches`] (after [`ScoreFilter::validate`]). Cursors are
-///   [`ScoreCursor`](crate::feedback::ScoreCursor)s, survive writes between two pages,
-///   and a malformed one is `invalid_input`.
+/// - `list_scores` lists newest `created_at` first, then by id in byte order (the `Ord`
+///   of [`ScoreId`]; SQL stores compare ids bytewise, with `COLLATE "C"` in Postgres and
+///   SQLite's default `BINARY`), the records [`ScoreFilter::matches`] (after
+///   [`ScoreFilter::validate`]). Cursors are [`ScoreCursor`](crate::page::ScoreCursor)s,
+///   survive writes between two pages, and a malformed one is `invalid_input`.
 /// - Deletes are idempotent: deleting what is absent is `Ok`.
+///
+/// Score analytics (`score_stats`) and annotation queues of RFC 0017 arrive in a later
+/// step, as provided methods that answer `unsupported`.
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
     /// Inserts or replaces (by id) the records of `scores`, all of `tenant`, atomically.

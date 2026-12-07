@@ -10,11 +10,11 @@ use super::lock;
 use crate::connector::ScoreStore;
 use crate::error::{Error, Result};
 use crate::feedback::{
-    ScoreCursor, ScoreFilter, ScoreRecord, ScoreTarget, check_experiment_batch, check_prune_limit,
+    ScoreFilter, ScoreRecord, ScoreTarget, check_experiment_batch, check_prune_limit,
     check_score_batch,
 };
 use crate::id::{DatasetItemId, ExperimentId, ScoreId, TenantId};
-use crate::page::{Page, PageRequest};
+use crate::page::{Page, PageRequest, ScoreCursor};
 use crate::time::Timestamp;
 
 /// A [`ScoreStore`] in process memory. Data is lost on exit.
@@ -130,19 +130,9 @@ impl ScoreStore for MemoryScoreStore {
                 .cmp(&a.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let limit = page.effective_limit();
-        let next_cursor = (scores.len() > limit)
-            .then(|| {
-                scores
-                    .get(limit - 1)
-                    .map(|last| ScoreCursor::after(last).to_string())
-            })
-            .flatten();
-        scores.truncate(limit);
-        Ok(Page {
-            items: scores,
-            next_cursor,
-        })
+        let (items, next_cursor) =
+            page.split_overfetch(scores, |last| ScoreCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
     }
 
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {
@@ -194,11 +184,15 @@ impl ScoreStore for MemoryScoreStore {
             .filter(|(_, record)| record.created_at < before)
             .map(|(key, record)| (record.created_at, key.clone()))
             .collect();
-        old.sort();
-        old.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        // Only the `limit` oldest, without sorting every candidate under the lock.
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        if old.len() > limit {
+            old.select_nth_unstable(limit);
+            old.truncate(limit);
+        }
         for (_, key) in &old {
             stored.remove(key);
         }
-        Ok(old.len() as u64)
+        Ok(u64::try_from(old.len()).unwrap_or(u64::MAX))
     }
 }

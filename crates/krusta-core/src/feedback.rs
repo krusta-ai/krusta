@@ -342,66 +342,6 @@ pub fn score_id(
     ScoreId::try_from(format!("sc_{}", crate::journal::hex(&digest[..16])))
 }
 
-/// Keyset cursor of [`ScoreStore::list_scores`](crate::connector::ScoreStore::list_scores):
-/// the `created_at` and id of the last record of a page. Records are listed newest first,
-/// then by id. Encoded as `<created_at millis>:<score id>`.
-///
-/// ```
-/// use krusta_core::feedback::ScoreCursor;
-/// use krusta_core::id::ScoreId;
-/// use krusta_core::time::Timestamp;
-///
-/// let cursor = ScoreCursor { created_at: Timestamp(42), id: ScoreId::try_from("sc_1")? };
-/// assert_eq!(cursor.to_string(), "42:sc_1");
-/// assert_eq!(ScoreCursor::try_from("42:sc_1")?, cursor);
-/// assert!(ScoreCursor::try_from("sc_1").is_err());
-/// # Ok::<(), krusta_core::Error>(())
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScoreCursor {
-    /// `created_at` of the last record of the previous page.
-    pub created_at: Timestamp,
-    /// Id of the last record of the previous page.
-    pub id: ScoreId,
-}
-
-impl ScoreCursor {
-    /// The cursor that continues after `record`.
-    pub fn after(record: &ScoreRecord) -> Self {
-        Self {
-            created_at: record.created_at,
-            id: record.id.clone(),
-        }
-    }
-
-    /// Whether a record with this `created_at` and id comes after the cursor in listing
-    /// order (newest first, then by id).
-    #[must_use]
-    pub fn is_before(&self, created_at: Timestamp, id: &ScoreId) -> bool {
-        created_at < self.created_at || (created_at == self.created_at && *id > self.id)
-    }
-}
-
-impl TryFrom<&str> for ScoreCursor {
-    type Error = Error;
-
-    /// Parses `<created_at millis>:<score id>`; anything else is `invalid_input`.
-    fn try_from(cursor: &str) -> Result<Self> {
-        let invalid = || Error::invalid_input("invalid score cursor");
-        let (millis, id) = cursor.split_once(':').ok_or_else(invalid)?;
-        Ok(Self {
-            created_at: Timestamp(millis.parse().map_err(|_| invalid())?),
-            id: ScoreId::try_from(id).map_err(|_| invalid())?,
-        })
-    }
-}
-
-impl std::fmt::Display for ScoreCursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.created_at.as_millis(), self.id)
-    }
-}
-
 /// The checks of [`ScoreStore::put_scores`](crate::connector::ScoreStore::put_scores) that
 /// need no store, so every backend applies the same ones (rule 34): at most
 /// [`MAX_SCORE_BATCH`] records, every record valid ([`ScoreRecord::validate`]) and no id
@@ -429,7 +369,7 @@ pub fn check_score_batch(tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()
 
 /// `invalid_input` unless `limit` is 1 to [`MAX_SCORE_BATCH`], for `prune_scores`.
 pub fn check_prune_limit(limit: u32) -> Result<()> {
-    if limit == 0 || usize::try_from(limit).map_or(true, |limit| limit > MAX_SCORE_BATCH) {
+    if !(1..=MAX_SCORE_BATCH).contains(&usize::try_from(limit).unwrap_or(usize::MAX)) {
         return Err(Error::invalid_input(format!(
             "a prune deletes 1 to {MAX_SCORE_BATCH} scores, got {limit}"
         )));

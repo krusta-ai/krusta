@@ -3,7 +3,7 @@
 //! Every check works in its own tenants (see [`unique_name`](crate::unique_name)), so the
 //! suite passes on a shared, non-empty store. Only the prune check reaches across tenants:
 //! it uses `created_at` values from the first milliseconds of 1970, which no other check
-//! writes.
+//! writes, and holds when other runs of the suite prune at the same time.
 
 #![expect(
     clippy::cognitive_complexity,
@@ -36,6 +36,7 @@ where
     tenants_never_cross(make()).await;
     writes_replace_by_id(make()).await;
     broken_batches_write_nothing(make()).await;
+    failed_batches_keep_stored_scores(make()).await;
     list_scores_pages_newest_first(make()).await;
     list_scores_filters(make()).await;
     replace_needs_a_stored_score(make()).await;
@@ -344,10 +345,61 @@ async fn broken_batches_write_nothing(store: impl ScoreStore) {
         ErrorCode::InvalidInput
     );
 
+    let mut moved = record(
+        &t,
+        ScoreSource::Online,
+        "relevance",
+        run_target("run_4"),
+        None,
+        1_000,
+    );
+    moved.tenant_id = tenant("score-broken-other");
+    assert_eq!(
+        code(store.put_scores(&t, &[good.clone(), moved]).await),
+        ErrorCode::Internal
+    );
+
     assert_eq!(get(&store, &t, &good.id).await, None, "nothing was written");
+
     assert_eq!(
         list_all(&store, &t, &ScoreFilter::default(), 10).await,
         Vec::<ScoreRecord>::new()
+    );
+}
+
+async fn failed_batches_keep_stored_scores(store: impl ScoreStore) {
+    let t = tenant("score-broken-keep");
+    let good = record(
+        &t,
+        ScoreSource::Online,
+        "relevance",
+        run_target("run_1"),
+        None,
+        1_000,
+    );
+    store
+        .put_scores(&t, std::slice::from_ref(&good))
+        .await
+        .expect("put good");
+    let mut changed = good.clone();
+    changed.score.value = ScoreValue::ONE;
+    let mut forged = record(
+        &t,
+        ScoreSource::Online,
+        "relevance",
+        run_target("run_5"),
+        None,
+        1_000,
+    );
+    forged.id = ScoreId::try_from("sc_forged").expect("ScoreId");
+    assert_eq!(
+        code(store.put_scores(&t, &[changed, forged]).await),
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        get(&store, &t, &good.id).await,
+        Some(good.clone()),
+        "unchanged"
     );
 }
 
@@ -780,19 +832,32 @@ async fn prune_deletes_the_oldest(store: impl ScoreStore) {
         .put_scores(&t, &[first.clone(), second.clone(), kept.clone()])
         .await
         .expect("put");
+    // Other runs of this suite on the same store may hold records at 1 and 2 too, so
+    // the counts are bounds, and records go oldest first across every tenant.
     match store.prune_scores(Timestamp(3), 1).await {
         Err(err) if err.code() == ErrorCode::Unsupported => return,
-        result => assert_eq!(result.expect("prune_scores"), 1, "at most `limit`"),
+        result => assert!(result.expect("prune_scores") <= 1, "at most `limit`"),
     }
-    assert_eq!(get(&store, &t, &first.id).await, None, "oldest first");
-    assert!(get(&store, &t, &second.id).await.is_some());
-    assert!(
+    for _ in 0..1000 {
+        if get(&store, &t, &first.id).await.is_none() {
+            break;
+        }
         store
-            .prune_scores(Timestamp(3), 1000)
+            .prune_scores(Timestamp(3), 1)
             .await
-            .expect("prune again")
-            >= 1
+            .expect("prune_scores");
+    }
+    assert_eq!(get(&store, &t, &first.id).await, None);
+    assert!(
+        get(&store, &t, &second.id).await.is_some(),
+        "oldest first: the record at 2 outlives the one at 1"
     );
+    while store
+        .prune_scores(Timestamp(3), 1000)
+        .await
+        .expect("prune again")
+        == 1000
+    {}
     assert_eq!(get(&store, &t, &second.id).await, None);
     assert_eq!(
         get(&store, &t, &kept.id).await,
