@@ -23,6 +23,7 @@ pub mod connector;
 pub mod dataset;
 pub mod error;
 pub mod event;
+pub mod experiment;
 pub mod factory;
 pub mod feedback;
 pub mod id;

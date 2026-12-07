@@ -32,6 +32,10 @@ use crate::id::{DatasetId, DatasetItemId, DatasetName, ScorerName, TenantId, Too
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId};
 
+mod mock;
+
+pub use mock::{MockDecision, MockSet, ToolMockReport};
+
 /// Largest serialized [`DatasetItem`] (one snapshot line), in bytes: 1 MiB.
 pub const MAX_ITEM_BYTES: usize = 1024 * 1024;
 /// Most items a dataset holds at its latest version.
