@@ -17,16 +17,20 @@
 //! so a `kind` written by a newer release is never rewritten.
 
 use krusta_core::claim::Fence;
+use krusta_core::connector::stored_number;
 use krusta_core::id::{RunId, TenantId};
-use krusta_core::journal::{StepKind, StepRecord, StepState};
-use krusta_core::page::{MessageCursor, Page, PageRequest};
+use krusta_core::journal::{
+    StepKind, StepRecord, StepState, first_listed_seq, next_attempt, step_cursor, step_not_found,
+    step_not_started, unexpected_step_seq,
+};
+use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, Usage};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, Result};
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
-use super::{execute_tx, lock_current, query_tx, stored_number};
+use super::{execute_tx, lock_current, query_tx};
 use crate::{PgPool, get, query, query_opt};
 
 /// The columns of a [`StepRecord`] in the order every `SELECT` here reads them.
@@ -77,10 +81,17 @@ pub(super) async fn begin(
         Err(_) => 0,
     };
     if inserted == 0 {
-        return Err(Error::conflict(format!(
-            "step seq {} for run `{run}` is not the next one",
-            record.seq
-        )));
+        let next = query_tx(
+            &tx,
+            "SELECT COALESCE(MAX(seq) + 1, 0) FROM krusta_steps \
+             WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT",
+            &[&tenant.as_str(), &run.as_str()],
+        )
+        .await?
+        .map(|row| get::<i64>(&row, 0))
+        .transpose()?
+        .unwrap_or(0);
+        return Err(unexpected_step_seq(run, record.seq, next));
     }
     tx.commit().await.map_err(Error::backend)
 }
@@ -99,9 +110,11 @@ pub(super) async fn retry(
     lock_current(&tx, tenant, fence).await?;
     let run = fence.run_id();
     let column = seq_column(run, seq)?;
-    // A record at the last attempt cannot be retried: `not_found` or `conflict` as below.
-    let Some(attempt) = expected_attempt.checked_add(1) else {
-        return Err(missed(&tx, tenant, run, seq, column, expected_attempt).await);
+    // A record at the last attempt cannot be retried: `not_found` when it is missing,
+    // `conflict` otherwise.
+    let attempt = match next_attempt(run, seq, expected_attempt) {
+        Ok(attempt) => attempt,
+        Err(exhausted) => return Err(missed(&tx, tenant, run, seq, column, exhausted).await),
     };
     let updated = execute_tx(
         &tx,
@@ -119,7 +132,8 @@ pub(super) async fn retry(
     )
     .await?;
     if updated == 0 {
-        return Err(missed(&tx, tenant, run, seq, column, expected_attempt).await);
+        let conflict = step_not_started(run, seq, expected_attempt);
+        return Err(missed(&tx, tenant, run, seq, column, conflict).await);
     }
     tx.commit().await.map_err(Error::backend)
 }
@@ -165,7 +179,8 @@ pub(super) async fn finish(
     )
     .await?;
     if updated == 0 {
-        return Err(missed(&tx, tenant, id, record.seq, column, record.attempt).await);
+        let conflict = step_not_started(id, record.seq, record.attempt);
+        return Err(missed(&tx, tenant, id, record.seq, column, conflict).await);
     }
     // The claim references the run, so a current fence means the run exists.
     execute_tx(
@@ -182,19 +197,15 @@ fn seq_column(run: &RunId, seq: u64) -> Result<i64> {
     i64::try_from(seq).map_err(|_| step_not_found(run, seq))
 }
 
-fn step_not_found(run: &RunId, seq: u64) -> Error {
-    Error::not_found("step", format!("{run}/{seq}"))
-}
-
-/// Why a conditional update of record `seq` changed nothing: `not_found` when it is
-/// missing, `conflict` when it is not `started` at `attempt`.
+/// Why a conditional write of record `seq` did not happen: `not_found` when it is
+/// missing, `conflict` otherwise.
 async fn missed(
     tx: &deadpool_postgres::Transaction<'_>,
     tenant: &TenantId,
     run: &RunId,
     seq: u64,
     column: i64,
-    attempt: u32,
+    conflict: Error,
 ) -> Error {
     let found = query_tx(
         tx,
@@ -204,9 +215,7 @@ async fn missed(
     )
     .await;
     match found {
-        Ok(Some(_)) => Error::conflict(format!(
-            "step {seq} of run `{run}` is no longer started at attempt {attempt}"
-        )),
+        Ok(Some(_)) => conflict,
         Ok(None) => step_not_found(run, seq),
         Err(err) => err,
     }
@@ -242,18 +251,18 @@ pub(super) async fn list_steps(
     after: Option<u64>,
     page: &PageRequest,
 ) -> Result<Page<StepRecord>> {
-    let cursor = page
-        .cursor
-        .as_deref()
-        .map(MessageCursor::try_from)
-        .transpose()?;
-    // -1 lists from `seq` 0. An `after` above `i64::MAX` lists nothing, like the largest
-    // `seq` a record can have.
-    let after = after.map_or(-1, |after| i64::try_from(after).unwrap_or(i64::MAX));
-    let from = cursor.map_or(after, |MessageCursor(seq)| seq.max(after));
+    // No record has a `seq` above `i64::MAX`, the largest `begin_step` accepts.
+    let Some(from) =
+        first_listed_seq(after, page.cursor.as_deref())?.and_then(|from| i64::try_from(from).ok())
+    else {
+        return Ok(Page {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    };
     let sql = format!(
         "SELECT {COLUMNS} FROM krusta_steps \
-         WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT AND seq > $3::BIGINT \
+         WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT AND seq >= $3::BIGINT \
          ORDER BY seq LIMIT $4::BIGINT"
     );
     let records = query(
@@ -270,10 +279,7 @@ pub(super) async fn list_steps(
     .iter()
     .map(|row| read_record(row, tenant, run))
     .collect::<Result<Vec<_>>>()?;
-    let (items, next_cursor) = page.split_overfetch(records, |record| {
-        // Every stored `seq` fits an `i64`.
-        MessageCursor(i64::try_from(record.seq).unwrap_or(i64::MAX)).to_string()
-    });
+    let (items, next_cursor) = page.split_overfetch(records, step_cursor);
     Ok(Page { items, next_cursor })
 }
 

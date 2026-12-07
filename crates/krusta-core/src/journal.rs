@@ -24,6 +24,7 @@ use crate::connector::ensure_same_tenant;
 use crate::error::{Error, ErrorBody, Result};
 use crate::id::{RunId, SignalName, TenantId, ToolCallId, ToolName};
 use crate::message::BlobRef;
+use crate::page::MessageCursor;
 use crate::run::{Run, Usage};
 use crate::time::Timestamp;
 use crate::tool::ToolEffect;
@@ -602,6 +603,103 @@ pub fn check_finish_step(
     Ok(())
 }
 
+/// The first `seq` a page of
+/// [`RunStore::list_steps`](crate::connector::RunStore::list_steps) lists: the one after
+/// both `after` and the page's `cursor` (a [`MessageCursor`] of the last `seq` listed), or 0
+/// when neither is given. A negative cursor lists from the start, like no cursor. `None`
+/// when nothing can follow (`after` or the cursor is the largest `seq`).
+///
+/// ```
+/// use krusta_core::journal::{first_listed_seq, step_cursor};
+///
+/// assert_eq!(first_listed_seq(None, None)?, Some(0));
+/// assert_eq!(first_listed_seq(Some(4), Some("2"))?, Some(5));
+/// assert_eq!(first_listed_seq(Some(1), Some("6"))?, Some(7));
+/// assert_eq!(first_listed_seq(Some(u64::MAX), None)?, None);
+/// assert!(first_listed_seq(None, Some("not a cursor")).is_err());
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// `invalid_input` for a cursor that is not a [`MessageCursor`].
+pub fn first_listed_seq(after: Option<u64>, cursor: Option<&str>) -> Result<Option<u64>> {
+    let cursor = cursor
+        .map(MessageCursor::try_from)
+        .transpose()?
+        .and_then(|MessageCursor(seq)| u64::try_from(seq).ok());
+    Ok(after
+        .into_iter()
+        .chain(cursor)
+        .max()
+        .map_or(Some(0), |last| last.checked_add(1)))
+}
+
+/// The cursor of a page of
+/// [`RunStore::list_steps`](crate::connector::RunStore::list_steps) that ends with
+/// `record`, for [`first_listed_seq`]. A `seq` above `i64::MAX` (which no store keeps)
+/// gives the cursor of `i64::MAX`.
+#[must_use]
+pub fn step_cursor(record: &StepRecord) -> String {
+    MessageCursor(i64::try_from(record.seq).unwrap_or(i64::MAX)).to_string()
+}
+
+/// The attempt that
+/// [`RunStore::retry_step`](crate::connector::RunStore::retry_step) gives record `seq` of
+/// run `run`, started at `expected`: `expected + 1`.
+///
+/// ```
+/// use krusta_core::ErrorCode;
+/// use krusta_core::id::RunId;
+/// use krusta_core::journal::next_attempt;
+///
+/// let run = RunId::generate();
+/// assert_eq!(next_attempt(&run, 0, 1)?, 2);
+/// assert_eq!(next_attempt(&run, 0, u32::MAX).unwrap_err().code(), ErrorCode::Conflict);
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`no_attempts_left`] (`conflict`) when `expected` is `u32::MAX`.
+pub fn next_attempt(run: &RunId, seq: u64, expected: u32) -> Result<u32> {
+    expected
+        .checked_add(1)
+        .ok_or_else(|| no_attempts_left(run, seq))
+}
+
+/// The `conflict` of a `started` record `seq` of run `run` at attempt `u32::MAX`, which
+/// [`RunStore::retry_step`](crate::connector::RunStore::retry_step) cannot retry.
+#[must_use]
+pub fn no_attempts_left(run: &RunId, seq: u64) -> Error {
+    Error::conflict(format!("step {seq} of run `{run}` has no attempts left"))
+}
+
+/// The `not_found` of a missing record `seq` of run `run`.
+#[must_use]
+pub fn step_not_found(run: &RunId, seq: u64) -> Error {
+    Error::not_found("step", format!("{run}/{seq}"))
+}
+
+/// The `conflict` of a write to record `seq` of run `run` that is no longer `started` at
+/// `attempt`: another worker retried or finished it first.
+#[must_use]
+pub fn step_not_started(run: &RunId, seq: u64, attempt: u32) -> Error {
+    Error::conflict(format!(
+        "step {seq} of run `{run}` is no longer started at attempt {attempt}"
+    ))
+}
+
+/// The `conflict` of
+/// [`RunStore::begin_step`](crate::connector::RunStore::begin_step) when `seq` is not the
+/// run's next one, `expected`.
+#[must_use]
+pub fn unexpected_step_seq(run: &RunId, seq: u64, expected: impl fmt::Display) -> Error {
+    Error::conflict(format!(
+        "step seq {seq} for run `{run}`, expected {expected}"
+    ))
+}
+
 impl StepKind {
     /// Whether this version knows the kind and everything in it: `false` for an `unknown`
     /// kind, arguments or wait, which only a newer version can write.
@@ -638,6 +736,58 @@ impl Payload {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn listings_start_after_both_after_and_the_cursor() {
+        assert_eq!(first_listed_seq(None, None).unwrap(), Some(0));
+        assert_eq!(first_listed_seq(Some(0), None).unwrap(), Some(1));
+        assert_eq!(first_listed_seq(None, Some("3")).unwrap(), Some(4));
+        assert_eq!(first_listed_seq(Some(9), Some("3")).unwrap(), Some(10));
+        // A negative cursor lists from the start (or from `after`).
+        assert_eq!(first_listed_seq(None, Some("-5")).unwrap(), Some(0));
+        assert_eq!(first_listed_seq(Some(2), Some("-5")).unwrap(), Some(3));
+        // Nothing follows the largest `seq`; the cursor of `i64::MAX` still has a next.
+        assert_eq!(first_listed_seq(Some(u64::MAX), Some("1")).unwrap(), None);
+        assert_eq!(
+            first_listed_seq(None, Some(&i64::MAX.to_string())).unwrap(),
+            Some(1 << 63)
+        );
+        let err = first_listed_seq(None, Some("x")).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn step_cursors_resume_after_their_record() {
+        let mut record = StepRecord::started(
+            TenantId::local(),
+            RunId::generate(),
+            41,
+            StepKind::ModelCall {
+                model: "m".to_owned(),
+            },
+            Timestamp(1),
+        );
+        let cursor = step_cursor(&record);
+        assert_eq!(first_listed_seq(None, Some(&cursor)).unwrap(), Some(42));
+        record.seq = u64::MAX;
+        assert_eq!(step_cursor(&record), i64::MAX.to_string());
+    }
+
+    #[test]
+    fn step_errors_keep_their_codes() {
+        use crate::ErrorCode;
+        let run = RunId::generate();
+        assert_eq!(next_attempt(&run, 3, 1).unwrap(), 2);
+        let exhausted = next_attempt(&run, 3, u32::MAX).unwrap_err();
+        assert_eq!(exhausted.code(), ErrorCode::Conflict);
+        assert_eq!(
+            exhausted.message(),
+            format!("step 3 of run `{run}` has no attempts left")
+        );
+        assert_eq!(step_not_found(&run, 3).code(), ErrorCode::NotFound);
+        assert_eq!(step_not_started(&run, 3, 2).code(), ErrorCode::Conflict);
+        assert_eq!(unexpected_step_seq(&run, 3, 1).code(), ErrorCode::Conflict);
+    }
 
     fn canonical(value: &Value) -> String {
         let mut out = String::new();

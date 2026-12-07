@@ -57,6 +57,7 @@ pub use sandbox::{ExecOutput, ExecRequest, Sandbox, SandboxProvider, SandboxSpec
 pub use store::{
     Checkpoint, QueuedRun, Resource, RunStore, Store, SubthreadKind, Thread, ThreadParent,
     ThreadStore, decode_stored, ensure_local_tenant, ensure_same_tenant, resource_owner_key,
+    stored_number,
 };
 pub use tenant::{TenantCache, TenantQueue, tenant_key};
 pub use trace::{

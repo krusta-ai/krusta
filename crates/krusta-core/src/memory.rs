@@ -32,7 +32,10 @@ use crate::connector::{
 };
 use crate::error::{Error, Result};
 use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
-use crate::journal::{StepRecord, StepState, check_begin_step, check_finish_step};
+use crate::journal::{
+    StepRecord, StepState, check_begin_step, check_finish_step, next_attempt, step_not_found,
+    step_not_started, unexpected_step_seq,
+};
 use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
@@ -150,10 +153,6 @@ fn check_transition(tenant: &TenantId, id: &RunId, to: &Run) -> Result<()> {
         )));
     }
     ensure_same_tenant(tenant, &to.tenant_id)
-}
-
-fn step_not_found(run: &RunId, seq: u64) -> Error {
-    Error::not_found("step", format!("{run}/{seq}"))
 }
 
 /// The error for a fence that is no longer current.
@@ -555,10 +554,7 @@ impl RunStore for MemoryStore {
         let journal = state.steps.entry(key(tenant, &record.run_id)).or_default();
         let next = journal.last_key_value().map_or(0, |(seq, _)| seq + 1);
         if record.seq != next {
-            return Err(Error::conflict(format!(
-                "step seq {} for run `{}`, expected {next}",
-                record.seq, record.run_id
-            )));
+            return Err(unexpected_step_seq(&record.run_id, record.seq, next));
         }
         journal.insert(record.seq, record.clone());
         Ok(())
@@ -581,13 +577,9 @@ impl RunStore for MemoryStore {
             .and_then(|journal| journal.get_mut(&seq))
             .ok_or_else(|| step_not_found(run, seq))?;
         if step.state != StepState::Started || step.attempt != expected_attempt {
-            return Err(Error::conflict(format!(
-                "step {seq} of run `{run}` is no longer started at attempt {expected_attempt}"
-            )));
+            return Err(step_not_started(run, seq, expected_attempt));
         }
-        step.attempt = expected_attempt.checked_add(1).ok_or_else(|| {
-            Error::conflict(format!("step {seq} of run `{run}` has no attempts left"))
-        })?;
+        step.attempt = next_attempt(run, seq, expected_attempt)?;
         step.started_at = Timestamp::now();
         Ok(())
     }
@@ -608,10 +600,7 @@ impl RunStore for MemoryStore {
             .and_then(|journal| journal.get_mut(&record.seq))
             .ok_or_else(|| step_not_found(&record.run_id, record.seq))?;
         if step.state != StepState::Started || step.attempt != record.attempt {
-            return Err(Error::conflict(format!(
-                "step {} of run `{}` is no longer started at attempt {}",
-                record.seq, record.run_id, record.attempt
-            )));
+            return Err(step_not_started(&record.run_id, record.seq, record.attempt));
         }
         step.state = record.state.clone();
         step.finished_at = record.finished_at;

@@ -12,8 +12,8 @@
 use std::sync::LazyLock;
 
 use krusta_core::id::{RunId, TenantId};
-use krusta_core::journal::{StepRecord, StepState};
-use krusta_core::page::{MessageCursor, Page, PageRequest};
+use krusta_core::journal::{StepRecord, StepState, first_listed_seq, step_cursor};
+use krusta_core::page::{Page, PageRequest};
 use krusta_core::time::Timestamp;
 use krusta_core::{Error, ErrorCode, Result};
 use redis::Script;
@@ -155,19 +155,7 @@ pub(crate) fn fields(seq: u64) -> impl Iterator<Item = String> {
 /// one more than the page holds, so [`PageRequest::split_overfetch`] knows whether a next
 /// page exists. Empty past the largest `seq`.
 pub(crate) fn listed_seqs(after: Option<u64>, page: &PageRequest) -> Result<Vec<u64>> {
-    let cursor = page
-        .cursor
-        .as_deref()
-        .map(MessageCursor::try_from)
-        .transpose()?
-        .map(|MessageCursor(seq)| u64::try_from(seq).ok());
-    // A negative cursor lists from the start, like `after: None`.
-    let from = [after, cursor.flatten()]
-        .into_iter()
-        .flatten()
-        .max()
-        .map_or(Some(0), |last| last.checked_add(1));
-    let Some(from) = from else {
+    let Some(from) = first_listed_seq(after, page.cursor.as_deref())? else {
         return Ok(Vec::new());
     };
     let count = u64::try_from(page.effective_limit())
@@ -192,10 +180,7 @@ pub(crate) fn records(
 
 /// Page `page` of `records`, read for [`listed_seqs`].
 pub(crate) fn page_of(page: &PageRequest, records: Vec<StepRecord>) -> Page<StepRecord> {
-    let (items, next_cursor) = page.split_overfetch(records, |record| {
-        // A cursor is a decimal `seq`; a `seq` above `i64::MAX` ends the listing.
-        MessageCursor(i64::try_from(record.seq).unwrap_or(i64::MAX)).to_string()
-    });
+    let (items, next_cursor) = page.split_overfetch(records, step_cursor);
     Page { items, next_cursor }
 }
 
