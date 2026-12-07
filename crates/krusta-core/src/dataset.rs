@@ -486,6 +486,41 @@ pub struct ItemRevision {
     pub item: Option<DatasetItem>,
 }
 
+impl ItemRevision {
+    /// The revision that wrote `item` (created or updated), at the item's version.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetItem, DatasetVersion, ItemChange, ItemRevision, NewItem};
+    /// use krusta_core::id::{DatasetId, DatasetItemId};
+    /// use krusta_core::time::Timestamp;
+    /// use serde_json::json;
+    ///
+    /// let item = DatasetItem::from_new(NewItem::new(json!("hi")), DatasetItemId::generate(),
+    ///     DatasetId::generate(), DatasetVersion::FIRST, Timestamp(0))?;
+    /// let created = ItemRevision::written(ItemChange::Created, item);
+    /// assert_eq!(created.version, DatasetVersion::FIRST);
+    /// let deleted = ItemRevision::deleted(DatasetVersion::FIRST.next()?);
+    /// assert!(deleted.item.is_none());
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn written(change: ItemChange, item: DatasetItem) -> Self {
+        Self {
+            version: item.version,
+            change,
+            item: Some(item),
+        }
+    }
+
+    /// The revision that deleted its item at `version`.
+    pub const fn deleted(version: DatasetVersion) -> Self {
+        Self {
+            version,
+            change: ItemChange::Deleted,
+            item: None,
+        }
+    }
+}
+
 /// What a revision did to its item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -627,10 +662,10 @@ impl NewItem {
         if let ItemSource::Import {
             file_name: Some(name),
         } = &self.source
-            && name.chars().count() > MAX_NAME_CHARS
+            && !(1..=MAX_NAME_CHARS).contains(&name.chars().count())
         {
             return Err(Error::invalid_input(format!(
-                "a file name is at most {MAX_NAME_CHARS} characters"
+                "a file name is 1 to {MAX_NAME_CHARS} characters"
             )));
         }
         if self.unmocked_tool_policy == Some(UnmockedToolPolicy::Unknown) {
@@ -678,15 +713,21 @@ impl ToolMock {
     }
 
     /// `invalid_input` when the matcher or the result is a variant this version cannot
-    /// read: a mock it cannot serve must never turn into a live call.
+    /// read (a mock it cannot serve must never turn into a live call), or when an error
+    /// message is longer than 4096 characters.
     pub fn validate(&self) -> Result<()> {
         if self.matcher == MockMatcher::Unknown {
             return Err(Error::invalid_input("unknown mock matcher type"));
         }
-        if self.result == MockResult::Unknown {
-            return Err(Error::invalid_input("unknown mock result type"));
+        match &self.result {
+            MockResult::Unknown => Err(Error::invalid_input("unknown mock result type")),
+            MockResult::Error { message } if message.chars().count() > MAX_DESCRIPTION_CHARS => {
+                Err(Error::invalid_input(format!(
+                    "a mock error message is at most {MAX_DESCRIPTION_CHARS} characters"
+                )))
+            }
+            MockResult::Output { .. } | MockResult::Error { .. } => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -938,15 +979,15 @@ impl ItemFilter {
             return true;
         };
         let needle = text.to_ascii_lowercase();
-        let metadata = Value::Object(item.metadata.clone());
-        [
-            Some(&item.input),
-            item.ground_truth.as_ref(),
-            Some(&metadata),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|value| contains_text(value, &needle))
+        contains_text(&item.input, &needle)
+            || item
+                .ground_truth
+                .as_ref()
+                .is_some_and(|value| contains_text(value, &needle))
+            || item
+                .metadata
+                .values()
+                .any(|value| contains_text(value, &needle))
     }
 }
 
@@ -970,6 +1011,25 @@ pub struct VersionInfo {
     pub created_at: Timestamp,
     /// Items it created, updated or deleted.
     pub changed: u64,
+}
+
+impl VersionInfo {
+    /// Version `version`, written at `created_at`, that changed `changed` items.
+    ///
+    /// ```
+    /// use krusta_core::dataset::{DatasetVersion, VersionInfo};
+    /// use krusta_core::time::Timestamp;
+    ///
+    /// let info = VersionInfo::new(DatasetVersion::FIRST, Timestamp(0), 3);
+    /// assert_eq!(info.changed, 3);
+    /// ```
+    pub const fn new(version: DatasetVersion, created_at: Timestamp, changed: u64) -> Self {
+        Self {
+            version,
+            created_at,
+            changed,
+        }
+    }
 }
 
 /// The only snapshot format, serialized as `krusta.dataset`.
@@ -1053,11 +1113,22 @@ impl Snapshot {
                 "a snapshot holds at most {MAX_ITEMS} items"
             )));
         }
+        if header.format_version != SNAPSHOT_FORMAT_VERSION {
+            return Err(Error::invalid_input(format!(
+                "this writer writes snapshot format version {SNAPSHOT_FORMAT_VERSION}"
+            )));
+        }
         write_line(&mut out, header, MAX_DATASET_BYTES + HEADER_SLACK)?;
         let mut count = 0_u64;
         for item in items {
-            write_line(&mut out, &item, MAX_ITEM_BYTES)?;
             count += 1;
+            if count > header.item_count {
+                return Err(Error::invalid_input(format!(
+                    "the header announces {} items, more were given",
+                    header.item_count
+                )));
+            }
+            write_line(&mut out, &item, MAX_ITEM_BYTES)?;
         }
         if count != header.item_count {
             return Err(Error::invalid_input(format!(
@@ -1726,5 +1797,68 @@ mod tests {
         let (_, read) = Snapshot::read(wrong.as_slice()).unwrap();
         let err = read.collect::<Result<Vec<_>>>().unwrap_err();
         assert!(err.message().contains("line 2 is not"), "{}", err.message());
+    }
+
+    #[test]
+    fn item_search_is_the_reference_for_every_backend() {
+        let mut item = item(1);
+        item.ground_truth = Some(json!({"answer": "Thirty days"}));
+        item.metadata
+            .insert("tags".into(), json!([{"name": "Billing"}]));
+        item.metadata.insert("n".into(), json!(7));
+        assert!(ItemFilter::text("thirty").matches(&item));
+        assert!(ItemFilter::text("BILLING").matches(&item));
+        assert!(!ItemFilter::text("7").matches(&item));
+        assert!(!ItemFilter::text("tags").matches(&item));
+        assert!(
+            ItemFilter::text("question")
+                .with_source(ItemSourceKind::Manual)
+                .matches(&item)
+        );
+        assert!(
+            !ItemFilter::text("question")
+                .with_source(ItemSourceKind::Trace)
+                .matches(&item)
+        );
+        assert!(
+            !ItemFilter::text("missing")
+                .with_source(ItemSourceKind::Manual)
+                .matches(&item)
+        );
+    }
+
+    #[test]
+    fn mock_messages_and_file_names_follow_the_text_caps() {
+        let long = ToolMock::new(
+            ToolName::from_static("t"),
+            MockMatcher::Any,
+            MockResult::Error {
+                message: "m".repeat(MAX_DESCRIPTION_CHARS + 1),
+            },
+        );
+        assert!(
+            NewItem::new(json!("x"))
+                .with_tool_mocks(vec![long])
+                .validate()
+                .is_err()
+        );
+        let empty = NewItem::new(json!("x")).with_source(ItemSource::Import {
+            file_name: Some(String::new()),
+        });
+        assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn writers_refuse_headers_and_counts_a_reader_would_refuse() {
+        let mut header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 1);
+        header.format_version = 2;
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(1)], &mut file).is_err());
+        assert_eq!(file.len(), 0);
+
+        let header = SnapshotHeader::new(dataset(), DatasetVersion::FIRST, 1);
+        let mut file = Vec::new();
+        assert!(Snapshot::write(&header, [item(1), item(2), item(3)], &mut file).is_err());
+        assert_eq!(file.split(|b| *b == b'\n').count(), 3);
     }
 }
