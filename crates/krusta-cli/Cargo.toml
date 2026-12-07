@@ -33,5 +33,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+[dev-dependencies]
+async-trait.workspace = true
+# `tests/observe_mcp.rs` drives `krusta observe mcp` with the MCP client.
+krusta-mcp.workspace = true
+# `tests/traces.rs` and `tests/observe_mcp.rs` run against a real server.
+krusta-server.workspace = true
+
 [lints]
 workspace = true

@@ -28,15 +28,13 @@ fn main() {
     let required = match std::env::var(REQUIRE_UI).as_deref() {
         Err(VarError::NotPresent) | Ok("" | "0") => false,
         Ok("1") => true,
-        Err(VarError::NotUnicode(other)) => {
-            println!(
-                "cargo::error={REQUIRE_UI} must be `1` or `0`, not `{}`",
-                other.display()
-            );
-            return;
-        }
         Ok(other) => {
             // `cargo::error` fails the build once the script ends.
+            println!("cargo::error={REQUIRE_UI} must be `1` or `0`, not `{other}`");
+            return;
+        }
+        Err(VarError::NotUnicode(other)) => {
+            let other = other.to_string_lossy();
             println!("cargo::error={REQUIRE_UI} must be `1` or `0`, not `{other}`");
             return;
         }

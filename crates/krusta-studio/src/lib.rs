@@ -134,9 +134,8 @@ pub fn ui_built() -> bool {
 /// One line, for a terminal, that says the Studio UI is missing and how to get it.
 pub const NOT_BUILT_HINT: &str = "Krusta Studio is not built into this binary, so its \
 pages answer 503. `cargo install --git` and Git dependencies cannot build the UI: run \
-`cargo xtask studio` in a checkout of the krusta repository, then restart a debug build or \
-build again from that checkout (`cargo install --path crates/krusta-cli`, or \
-`krusta new --krusta-path <checkout>`).";
+`cargo xtask studio` in a checkout of the krusta repository, then build from that checkout \
+(`cargo install --path crates/krusta-cli`, or `krusta new --krusta-path <checkout>`).";
 
 /// [`ui_built`] over any embedded folder `E`, so tests can use fixture folders.
 fn ui_built_in<E: RustEmbed>() -> bool {

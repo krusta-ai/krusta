@@ -559,7 +559,11 @@ fn studio_warns_in_the_terminal_when_the_ui_is_not_built() {
     // The lines printed at startup. `krusta studio` prints them all synchronously as it
     // starts listening, so one second of silence means it has printed everything.
     let mut printed = Vec::new();
-    while let Ok(line) = lines.recv_timeout(Duration::from_secs(1)) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let Ok(line) = lines.recv_timeout(Duration::from_secs(1)) else {
+            break;
+        };
         printed.push(line);
     }
     let warning = printed.iter().find(|line| line.contains("not built"));

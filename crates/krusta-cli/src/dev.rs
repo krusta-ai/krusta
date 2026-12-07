@@ -80,6 +80,10 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
             crate::say(&format!("app exited ({status}); waiting for a change"));
             app = None;
         }
+        // An app slower than the start timeout is checked once it answers.
+        if app.is_some() && !ui_checked {
+            ui_checked = report_studio_ui(target);
+        }
         if snapshot.change_to(&Snapshot::take(&project)).is_none() {
             continue;
         }
@@ -121,9 +125,6 @@ pub(crate) fn run(mut project: Project, args: &DevArgs) -> Result<Infallible> {
             // Stop first: the new process needs the port.
             drop(app.take());
             app = start(&project, exe, args, target, "restarted");
-            if app.is_some() && !ui_checked {
-                ui_checked = report_studio_ui(target);
-            }
             if app.is_some() && args.open == Open::Browser && !opened {
                 open_browser(&studio);
                 opened = true;
@@ -277,7 +278,8 @@ fn wait_ready(target: SocketAddr, app: &mut App) -> Ready {
 enum StudioUi {
     /// The app does not answer `/v1/health`: nothing to tell yet.
     Unknown,
-    /// `GET /studio/` answers anything but `503`.
+    /// `GET /studio/` answers anything but `503` (an app without Studio answers `404`), or
+    /// does not answer.
     Built,
     /// `GET /studio/` answers `503`: the app was built without the UI (a Git dependency
     /// on krusta).
@@ -325,8 +327,9 @@ fn answers(target: SocketAddr, path: &str, status: u16) -> bool {
         let mut head = Vec::with_capacity(16);
         stream.take(12).read_to_end(&mut head)?;
         let status_line = String::from_utf8_lossy(&head);
-        Ok(status_line.starts_with(&format!("HTTP/1.1 {status}"))
-            || status_line.starts_with(&format!("HTTP/1.0 {status}")))
+        // `HTTP/1.x NNN`: the status code is bytes 9 to 12.
+        Ok(status_line.starts_with("HTTP/1.")
+            && status_line.get(9..12) == Some(status.to_string().as_str()))
     };
     attempt().unwrap_or(false)
 }

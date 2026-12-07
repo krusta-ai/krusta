@@ -44,5 +44,11 @@ laravel = { package = "laravel-rust", version = "0.2", default-features = false 
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+krusta-testkit.workspace = true
+# `test-util` pauses the clock, to test a run longer than Laravel's default 30 s timeout.
+tokio = { workspace = true, features = ["test-util"] }
+futures-util.workspace = true
+
 [lints]
 workspace = true

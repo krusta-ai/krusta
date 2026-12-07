@@ -13,5 +13,9 @@ krusta = { path = "../../crates/krusta" }
 krusta-example-common = { path = "../common" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
+[dev-dependencies]
+# `evals`: the eval in `tests/evals.rs`.
+krusta = { path = "../../crates/krusta", features = ["evals"] }
+
 [lints]
 workspace = true
