@@ -518,6 +518,8 @@ pub struct ParentSpan {
     pub sampled: Option<bool>,
     /// The parent run's top-level run (`krusta.run.top_id`).
     pub top_run_id: RunId,
+    /// The parent run's tenant; the nested run must belong to it.
+    pub tenant_id: TenantId,
 }
 
 /// Where an `ActiveSpan` goes when it ends. The agent's tracer implements it.
@@ -556,6 +558,8 @@ pub struct ToolSpan {
     pub sampled: Option<bool>,
     /// The run's top-level run.
     pub top_run_id: RunId,
+    /// The run's tenant.
+    pub tenant_id: TenantId,
 }
 
 impl ToolSpan {
@@ -564,6 +568,7 @@ impl ToolSpan {
         context: SpanContext,
         content: ContentPolicy,
         top_run_id: RunId,
+        tenant_id: TenantId,
     ) -> Self;
     pub fn with_sampled(self, sampled: bool) -> Self;
 }
@@ -575,12 +580,12 @@ impl ToolContext {
 ```
 
 The sink stamps the reserved attributes on every span it records, custom and `mcp_tool`
-spans included: `krusta.tenant.id` and `krusta.run.id` from its run, `krusta.span.kind`
-from the span's kind, and `krusta.parent.kind`, in `started` and again in `ended`, after
-the `ActiveSpan`'s own attributes (which cannot hold them anyway). Today
-`RunTracer::open` adds only `krusta.tenant.id`, `krusta.span.kind` comes from
-`base_attributes`, and `krusta.run.id` is on the root alone. Putting `krusta.run.id` and
-`krusta.parent.kind` on every span is new: RFC 0013's per-run access checks inside a
+spans included: `krusta.tenant.id`, `krusta.run.id` and `krusta.run.top_id` from its
+run and `krusta.span.kind` from the span's kind, in `started` and again in `ended`, after
+the `ActiveSpan`'s own attributes (which cannot hold them anyway). It also sets the
+`parent_kind` field. Today `RunTracer::open` adds only `krusta.tenant.id`,
+`krusta.span.kind` comes from `base_attributes`, and `krusta.run.id` is on the root alone.
+Putting `krusta.run.id` and `krusta.run.top_id` on every span is new: RFC 0013's per-run access checks inside a
 shared trace rely on it, and a test checks that a child span carries `krusta.run.id`. A test
 records a custom span in a run of a non-default tenant and checks it is stored under
 that tenant.
@@ -726,10 +731,12 @@ Dropping:
   it are re-parented at start already, so start events and the final batch agree. A span
   kept at start may still be dropped at end; RFC 0015 then sends no `SpanEnded` for it.
 
-Reserved attributes: `krusta.tenant.id`, `krusta.run.id`, `krusta.run.top_id`,
-`krusta.span.kind` and `krusta.parent.kind` (`attr::RESERVED`) decide where a span is stored and how it is read.
-`SpanProcessors::process` and `process_start` take them out of the span before the
-first processor and put them back after `SpanLimits`, so no processor, redaction rule
+Reserved values: the attributes `krusta.tenant.id`, `krusta.run.id`, `krusta.run.top_id`
+and `krusta.span.kind` (`attr::RESERVED`) and the fields `parent_span_id` and
+`parent_kind` decide where a span is stored, how it is read and which span roots a run.
+`SpanProcessors::process` and `process_start` take the attributes out of the span before
+the first processor and put them back after `SpanLimits`, and restore the two fields
+(re-parenting after a drop is done by the chain itself, after that), so no processor, redaction rule
 (`add_fields(["id"])` would match `krusta.tenant.id`) or limit (they do not count toward
 `max_attributes`) can change or remove them. `ActiveSpan::set_attribute` refuses every
 `krusta.*` and `gen_ai.*` key. A test records a custom span with 200 attributes and a
@@ -958,11 +965,18 @@ is the parent id, and its `parent_kind` is `external`.
 `ToolContext::parent_span`) nests a run under a tool call of another run (an agent used
 as a tool): same trace id, the root's parent is the tool call's span, its `parent_kind` is
 `run`, and the content policies merge as in "Inputs and outputs". `AgentOutput` gets
-`root_span_id: Option<SpanId>`, `content: ContentPolicy` and `top_run_id: RunId` next to
-`trace_id`, and
+`root_span_id: Option<SpanId>`, `content: ContentPolicy`, `top_run_id: RunId` and
+`tenant_id: TenantId` next to `trace_id`, and
 `GenerateOptions::with_parent_run(&AgentOutput)` nests a follow-up run under a finished
 one the same way, with the same merge. Precedence: a Krusta parent wins over all external
 ones.
+
+A nested run belongs to its parent's tenant: `ParentSpan` and `AgentOutput` carry the
+parent run's `TenantId`, and a run whose own `RequestContext` names another tenant fails
+with `invalid_input` before it starts, so `with_parent_span` never writes one tenant's
+content into another tenant's traces. A run whose context leaves the tenant at the
+default takes the parent's tenant (the usual agent-as-a-tool code passes no context). A
+test covers both cases.
 
 **Resumed runs.** RFC 0004 opens a new trace for each segment of a run resumed after
 approval. That stays: the stored `RequestContext::trace_parent` applies to the first
@@ -1090,7 +1104,7 @@ Values use OTLP `AnyValue` as the encoder does today (arrays as `arrayValue`, ob
 | `input` / `output` on `agent` and `model` spans | `gen_ai.input.messages` / `gen_ai.output.messages`, in the GenAI conventions' message shape (`role` and `parts`: `text`, `tool_call`, `tool_call_response`, ...), converted from Krusta's `Message`; a structured output is one assistant message with a `text` part holding the JSON |
 | `input` / `output` on `tool` spans | `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` |
 | `input` / `output` on other spans | `krusta.input` / `krusta.output` |
-| `parent_kind` | attribute `krusta.parent.kind` (`run`, `external`); span `flags` stay unset, because an external parent from the bridge is in the same process and the record does not say which source an external parent came from |
+| `parent_kind` | attribute `krusta.parent.kind` (`run`, `external`), written only by the encoder from the field (the record never holds this attribute, so there is one source); span `flags` stay unset, because an external parent from the bridge is in the same process and the record does not say which source an external parent came from |
 | new kinds | OTLP kind `CLIENT` for `mcp_tool` and `provider_tool`, `INTERNAL` for the rest |
 
 RFC 0015's OTLP ingestion uses the same table in reverse; message parts Krusta does not
@@ -1148,7 +1162,12 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   `top_id`, passed in `ParentSpan` and `AgentOutput`). Ownership checks use
   `krusta.run.top_id` (falling back to `krusta.run.id` for spans written before it), so a
   nested run is visible exactly when its top-level run is. A run joined through an
-  external parent is a top-level run of its own caller.
+  external parent is a top-level run of its own caller. `TraceSummary::run_ids`, a `v1`
+  wire field, keeps its meaning (every `krusta.run.id`); the summary gets a new optional
+  field `top_run_ids` (every `krusta.run.top_id`, or `krusta.run.id` for spans without
+  it), with the same completeness flag, and the fast ownership check of RFC 0013 moves to
+  `top_run_ids` (additive, rule 20). The RFC 0013 amendment covers this too, with the
+  shared `trace_root` and `summarize` functions and the testkit summary test.
   Its query filter is `observe::SpanFilter`, so the exclusion processor here is named
   `SpanExclusion`.
 - **RFC 0015**: uses `SpanStart`, runs its event exporters after the processor chain, and
