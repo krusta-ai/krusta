@@ -1653,6 +1653,8 @@ struct FaultyClaims {
     release_listed: Mutex<bool>,
     /// `get_queued_run` fails with `backend`.
     failing_queued_reads: Mutex<bool>,
+    /// `release_lease` never answers.
+    stalled_lease_releases: Mutex<bool>,
 }
 
 impl FaultyClaims {
@@ -1663,6 +1665,7 @@ impl FaultyClaims {
             failing_writes: Mutex::new(None),
             release_listed: Mutex::new(false),
             failing_queued_reads: Mutex::new(false),
+            stalled_lease_releases: Mutex::new(false),
         })
     }
 
@@ -1850,6 +1853,9 @@ impl RunStore for FaultyClaims {
         name: &krusta_core::id::LeaseName,
         owner: &krusta_core::id::WorkerId,
     ) -> Result<()> {
+        if *self.stalled_lease_releases.lock().unwrap() {
+            return std::future::pending().await;
+        }
         self.inner.release_lease(name, owner).await
     }
 }
@@ -2456,4 +2462,16 @@ async fn a_lapsed_run_with_a_corrupt_record_is_failed() {
     );
     assert!(listed_lapsed(&store, &id).await.is_none());
     assert_eq!(agent.starts(), 0);
+}
+
+/// A store that never answers a lease release does not hold a stopping server up: the
+/// lease is given up within a bound, and otherwise left to lapse.
+#[tokio::test]
+async fn a_hung_lease_release_does_not_hold_the_shutdown_up() {
+    let store = FaultyClaims::new();
+    *store.stalled_lease_releases.lock().unwrap() = true;
+    let (server, _agent) = recovering_faulty(&store, Duration::from_millis(200));
+    let serving = server.serve_with_shutdown("127.0.0.1:0", std::future::ready(()));
+    let stopped = tokio::time::timeout(Duration::from_secs(6), serving).await;
+    assert!(stopped.is_ok(), "the shutdown waited on the lease release");
 }

@@ -236,8 +236,8 @@ The engine side, in `krusta-agent` and the workflow crate:
   run starts over from its request, so its effects can run again. A restart that takes a
   lapsed claim (`takeovers > 0`) takes it with the TTL doubled per takeover, at most 8
   times the base, and logs a warning: a run that keeps losing its workers gets more time
-  instead of looping. A leader that lacks the agent of a lapsed run gives the lease up
-  after its round, so a server that has the agent can lead the next one.
+  instead of looping. A leader that lacks the agent of a lapsed run, or is at capacity,
+  gives the lease up after its round, so another server can lead the next one.
 - **Leader.** Workers that share a store elect the recovery worker with a `NamedLease`
   (`run_recovery`), taken and kept with `hold_lease` every tick; only the holder lists
   runs. Two workers that both believe they lead for a moment are harmless, since each

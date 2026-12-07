@@ -219,19 +219,25 @@ pub(crate) async fn round(state: &ServerState, config: &RecoveryConfig) -> Resul
     Ok(restarted)
 }
 
-/// Gives up the leader lease, if this server holds it. Best effort: a lease that is not
-/// released lapses after two intervals.
+/// How long [`Server::serve`](crate::Server::serve) waits to give the leader lease up
+/// when it stops.
+pub(crate) const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Gives up the leader lease, if this server holds it. Best effort, within
+/// [`RELEASE_TIMEOUT`]: a lease that is not released lapses after two intervals.
 pub(crate) async fn release_lease(state: &ServerState) {
     let Ok(name) = LeaseName::try_from(LEASE) else {
         return;
     };
-    if let Err(err) = state
-        .store()
-        .release_lease(&name, state.runs().worker())
-        .await
-    {
-        tracing::debug!(error = %err, "could not release the run recovery lease");
-    }
+    let release = state.store().release_lease(&name, state.runs().worker());
+    let err = match tokio::time::timeout(RELEASE_TIMEOUT, release).await {
+        Ok(Ok(())) => return,
+        Ok(Err(err)) => err,
+        Err(elapsed) => {
+            Error::new(ErrorCode::Timeout, "releasing the lease timed out").with_source(elapsed)
+        }
+    };
+    tracing::debug!(error = %err, "could not release the run recovery lease");
 }
 
 /// Restarts the run of `lapsed` on a task of its own, so a round that is dropped (the

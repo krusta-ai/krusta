@@ -836,7 +836,7 @@ impl RunManager {
             });
         let request = match messages {
             Ok(request) => request,
-            Err(err) => return Err(self.fail_unrestartable(tenant, run, err, &held).await),
+            Err(err) => return self.fail_unrestartable(tenant, run, err, &held).await,
         };
         let guard = self
             .launch_stored(agent, tenant.clone(), run, request, Some(held))
@@ -853,15 +853,16 @@ impl RunManager {
     }
 
     /// Stores `run`, which recovery cannot restart, as failed with `err` under `held`'s
-    /// fence, deletes its queued-run record, gives up the claim, and returns `err`. When the
-    /// failed run cannot be stored, the claim is left to lapse.
+    /// fence, deletes its queued-run record, gives up the claim, and returns `err`.
+    /// `Ok(None)` when the run changed meanwhile (a cancel), which explains the missing
+    /// record. When the failed run cannot be stored, the claim is left to lapse.
     async fn fail_unrestartable(
         &self,
         tenant: &TenantId,
         run: Run,
         err: Error,
         held: &HeldClaim,
-    ) -> Error {
+    ) -> Result<Option<StoredRunGuard>> {
         let from = run.status();
         let mut failed = run;
         if failed
@@ -869,26 +870,23 @@ impl RunManager {
             .is_err()
         {
             held.abandon();
-            return err;
+            return Err(err);
         }
-        let stored = match self
+        let moved = self
             .transition_stored(tenant, &failed, from, Some(held))
-            .await
-        {
-            Ok(moved) => {
-                // Not moved: the run changed meanwhile, and its record is its own business.
-                if moved {
-                    self.delete_queued_run(tenant, &failed.id).await;
-                }
-                true
-            }
+            .await;
+        match &moved {
+            Ok(true) => self.delete_queued_run(tenant, &failed.id).await,
+            Ok(false) => {}
             Err(store_err) => {
-                log_store_error(&failed.id, &store_err, "could not store the failed run");
-                false
+                log_store_error(&failed.id, store_err, "could not store the failed run");
             }
-        };
-        held.finish(self.store.as_ref(), stored).await;
-        err
+        }
+        held.finish(self.store.as_ref(), moved.is_ok()).await;
+        match moved {
+            Ok(false) => Ok(None),
+            Ok(true) | Err(_) => Err(err),
+        }
     }
 
     /// Claims a stored run before it starts, so of two workers given the same job only one
