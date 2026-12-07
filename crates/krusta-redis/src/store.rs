@@ -14,8 +14,8 @@ use krusta_core::connector::{
 };
 use krusta_core::id::{LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use krusta_core::journal::{
-    StepRecord, check_begin_step, check_finish_step, next_attempt, no_attempts_left,
-    step_not_found, step_not_started, unexpected_step_seq,
+    StepRecord, check_begin_step, check_finish_step, no_attempts_left, step_not_found,
+    step_not_started, unexpected_step_seq,
 };
 use krusta_core::message::Message;
 use krusta_core::page::{Page, PageRequest};
@@ -789,7 +789,14 @@ impl RunStore for RedisStore {
         match answer.as_str() {
             "ok" => Ok(()),
             "stale" => Err(stale(fence)),
-            expected => Err(unexpected_step_seq(&record.run_id, record.seq, expected)),
+            expected => match expected.parse() {
+                Ok(expected) => Err(unexpected_step_seq(&record.run_id, record.seq, expected)),
+                Err(err) => Err(Error::new(
+                    ErrorCode::Backend,
+                    format!("an unexpected answer `{expected}` from the Redis begin_step script"),
+                )
+                .with_source(err)),
+            },
         }
     }
 
@@ -804,8 +811,9 @@ impl RunStore for RedisStore {
         ensure_fence_for(fence, run)?;
         // No next attempt after `u32::MAX`: the script answers `conflict` once it has
         // found the record started at that attempt.
-        let next = next_attempt(run, seq, expected_attempt)
-            .map_or_else(|_| String::new(), |next| next.to_string());
+        let next = expected_attempt
+            .checked_add(1)
+            .map_or_else(String::new, |next| next.to_string());
         let mut conn = self.conn.clone();
         let answer: String = RETRY_STEP
             .key(self.claim_key(tenant, run))

@@ -639,6 +639,18 @@ pub fn first_listed_seq(after: Option<u64>, cursor: Option<&str>) -> Result<Opti
 /// [`RunStore::list_steps`](crate::connector::RunStore::list_steps) that ends with
 /// `record`, for [`first_listed_seq`]. A `seq` above `i64::MAX` (which no store keeps)
 /// gives the cursor of `i64::MAX`.
+///
+/// ```
+/// use krusta_core::id::{RunId, TenantId};
+/// use krusta_core::journal::{StepKind, StepRecord, first_listed_seq, step_cursor};
+/// use krusta_core::time::Timestamp;
+///
+/// let model = StepKind::ModelCall { model: "m".into() };
+/// let last = StepRecord::started(TenantId::local(), RunId::generate(), 7, model, Timestamp(1));
+/// // The next page starts just after the last record of this one.
+/// assert_eq!(first_listed_seq(None, Some(&step_cursor(&last)))?, Some(8));
+/// # Ok::<(), krusta_core::Error>(())
+/// ```
 #[must_use]
 pub fn step_cursor(record: &StepRecord) -> String {
     MessageCursor(i64::try_from(record.seq).unwrap_or(i64::MAX)).to_string()
@@ -694,7 +706,7 @@ pub fn step_not_started(run: &RunId, seq: u64, attempt: u32) -> Error {
 /// [`RunStore::begin_step`](crate::connector::RunStore::begin_step) when `seq` is not the
 /// run's next one, `expected`.
 #[must_use]
-pub fn unexpected_step_seq(run: &RunId, seq: u64, expected: impl fmt::Display) -> Error {
+pub fn unexpected_step_seq(run: &RunId, seq: u64, expected: u64) -> Error {
     Error::conflict(format!(
         "step seq {seq} for run `{run}`, expected {expected}"
     ))

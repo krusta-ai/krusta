@@ -33,8 +33,8 @@ use crate::connector::{
 use crate::error::{Error, Result};
 use crate::id::{JobId, LeaseName, ResourceId, RunId, TenantId, ThreadId, WorkerId};
 use crate::journal::{
-    StepRecord, StepState, check_begin_step, check_finish_step, next_attempt, step_not_found,
-    step_not_started, unexpected_step_seq,
+    StepRecord, StepState, check_begin_step, check_finish_step, first_listed_seq, next_attempt,
+    step_cursor, step_not_found, step_not_started, unexpected_step_seq,
 };
 use crate::message::{BlobKey, Message};
 use crate::page::{Page, PageRequest};
@@ -629,19 +629,26 @@ impl RunStore for MemoryStore {
         after: Option<u64>,
         page: &PageRequest,
     ) -> Result<Page<StepRecord>> {
+        let Some(from) = first_listed_seq(after, page.cursor.as_deref())? else {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        };
         let state = lock(&self.state)?;
         let steps: Vec<StepRecord> = state
             .steps
             .get(&key(tenant, run))
             .map(|journal| {
                 journal
-                    .values()
-                    .filter(|step| after.is_none_or(|after| step.seq > after))
-                    .cloned()
+                    .range(from..)
+                    .map(|(_, step)| step.clone())
+                    .take(page.effective_limit().saturating_add(1))
                     .collect()
             })
             .unwrap_or_default();
-        paginate(&steps, page)
+        let (items, next_cursor) = page.split_overfetch(steps, step_cursor);
+        Ok(Page { items, next_cursor })
     }
 }
 

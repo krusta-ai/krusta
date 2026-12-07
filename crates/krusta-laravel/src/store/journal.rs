@@ -23,7 +23,8 @@ use krusta_core::connector::stored_number;
 use krusta_core::id::{RunId, TenantId};
 use krusta_core::journal::{
     StepKind, StepRecord, StepState, check_begin_step, check_finish_step, first_listed_seq,
-    next_attempt, step_cursor, step_not_found, step_not_started, unexpected_step_seq,
+    next_attempt, no_attempts_left, step_cursor, step_not_found, step_not_started,
+    unexpected_step_seq,
 };
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, Usage};
@@ -64,13 +65,15 @@ impl LaravelStore {
                 )
                 .scalar()
                 .await?;
-                let next = last.flatten().map_or(Some(0), |last| last.checked_add(1));
+                let next = match last.flatten() {
+                    Some(last) => check!(stored_number::<u64>(last, "step seq")).saturating_add(1),
+                    None => 0,
+                };
                 // A `seq` above `i64::MAX` is never the next one: the column holds no larger
                 // value.
-                let seq = match (next, i64::try_from(record.seq)) {
-                    (Some(next), Ok(seq)) if seq == next => seq,
-                    (Some(next), _) => return Ok(Err(unexpected_step_seq(run, record.seq, next))),
-                    (None, _) => return Ok(Err(unexpected_step_seq(run, record.seq, "none"))),
+                let seq = match i64::try_from(record.seq) {
+                    Ok(seq) if record.seq == next => seq,
+                    _ => return Ok(Err(unexpected_step_seq(run, record.seq, next))),
                 };
                 let (kind, state) = (Value::json(&record.kind), Value::json(&record.state));
                 db::query!(
@@ -89,7 +92,9 @@ impl LaravelStore {
             // A writer that read before the other one committed (inside a caller's own
             // transaction, say) inserts a `seq` that the primary key already holds.
             Err(error) if db::is_unique_violation(&error) => {
-                Err(unexpected_step_seq(run, record.seq, "a later one").with_source(error))
+                // The other writer took `seq`, so the next one is the one after it.
+                let next = record.seq.saturating_add(1);
+                Err(unexpected_step_seq(run, record.seq, next).with_source(error))
             }
             Err(error) => Err(backend(error)),
         }
@@ -117,12 +122,9 @@ impl LaravelStore {
                 let Ok(column) = i64::try_from(seq) else {
                     return Ok(Err(step_not_found(run, seq)));
                 };
-                let attempt = match next_attempt(run, seq, expected_attempt) {
-                    Ok(attempt) => attempt,
-                    Err(exhausted) => {
-                        let error = missed(tx, tenant, run, seq, column, exhausted);
-                        return Ok(Err(error.await?));
-                    }
+                let Ok(attempt) = next_attempt(run, seq, expected_attempt) else {
+                    let error = missed(tx, tenant, run, seq, column, expected_attempt);
+                    return Ok(Err(error.await?));
                 };
                 let attempt = i64::from(attempt);
                 let started_at = check!(now(tx, dialect).await?).as_millis();
@@ -150,8 +152,7 @@ impl LaravelStore {
                 .update()
                 .await?;
                 if updated == 0 {
-                    let conflict = step_not_started(run, seq, expected_attempt);
-                    let error = missed(tx, tenant, run, seq, column, conflict);
+                    let error = missed(tx, tenant, run, seq, column, expected_attempt);
                     return Ok(Err(error.await?));
                 }
                 Ok(Ok(()))
@@ -213,8 +214,7 @@ impl LaravelStore {
                 .update()
                 .await?;
                 if updated == 0 {
-                    let conflict = step_not_started(id, record.seq, record.attempt);
-                    let error = missed(tx, tenant, id, record.seq, column, conflict);
+                    let error = missed(tx, tenant, id, record.seq, column, record.attempt);
                     return Ok(Err(error.await?));
                 }
                 // The claim references the run, so a current fence means the run exists.
@@ -317,28 +317,37 @@ impl LaravelStore {
     }
 }
 
-/// Why a write of record `seq` (in column `column`) did not happen: `not_found` when the
-/// record is missing, `conflict` otherwise.
+/// Why a write of record `seq` (in column `column`) at `attempt` did not happen:
+/// `not_found` when the record is missing, `conflict` otherwise: no attempts left when it
+/// is still `started` at `attempt`, no longer started else.
 async fn missed(
     tx: &mut AnyTransaction<'_>,
     tenant: &TenantId,
     run: &RunId,
     seq: u64,
     column: i64,
-    conflict: Error,
+    attempt: u32,
 ) -> laravel::Result<Error> {
     let (tenant_id, run_id) = (tenant.as_str(), run.as_str());
     let found = db::query!(
         tx,
-        "SELECT 1 FROM krusta_steps \
+        "SELECT state, attempt FROM krusta_steps \
          WHERE tenant_id = {tenant_id} AND run_id = {run_id} AND seq = {column}"
     )
     .select_one()
     .await?;
-    Ok(if found.is_some() {
-        conflict
+    let Some(row) = found else {
+        return Ok(step_not_found(run, seq));
+    };
+    // Only the state's `type` is read, so an outcome that no longer decodes still answers.
+    let Json(state): Json<serde_json::Value> = row.try_get(0)?;
+    let stored: i64 = row.try_get(1)?;
+    let started = state.get("type").and_then(serde_json::Value::as_str) == Some("started");
+    Ok(if started && stored == i64::from(attempt) {
+        // Still `started` at `attempt`: only a retry at `u32::MAX` gets here.
+        no_attempts_left(run, seq)
     } else {
-        step_not_found(run, seq)
+        step_not_started(run, seq, attempt)
     })
 }
 

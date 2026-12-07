@@ -306,6 +306,25 @@ async fn a_step_at_the_last_attempt_is_not_retried() {
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::NotFound, "{err}");
+        // A finished record at that attempt is no longer started, like on every backend.
+        let mut finished = store.get_step(&local, &run.id, 0).await.unwrap().unwrap();
+        finished.state = krusta_core::journal::StepState::Cancelled;
+        finished.finished_at = Some(Timestamp::now());
+        store
+            .finish_step(&local, &finished, &run, &fence)
+            .await
+            .unwrap();
+        let err = store
+            .retry_step(&local, &run.id, 0, u32::MAX, &fence)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!(
+                "step 0 of run `{}` is no longer started at attempt 4294967295",
+                run.id
+            )
+        );
         db.drop().await;
     }
 }

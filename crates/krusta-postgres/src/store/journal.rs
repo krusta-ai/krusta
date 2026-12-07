@@ -20,8 +20,8 @@ use krusta_core::claim::Fence;
 use krusta_core::connector::stored_number;
 use krusta_core::id::{RunId, TenantId};
 use krusta_core::journal::{
-    StepKind, StepRecord, StepState, first_listed_seq, next_attempt, step_cursor, step_not_found,
-    step_not_started, unexpected_step_seq,
+    StepKind, StepRecord, StepState, first_listed_seq, next_attempt, no_attempts_left, step_cursor,
+    step_not_found, step_not_started, unexpected_step_seq,
 };
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, Usage};
@@ -88,7 +88,7 @@ pub(super) async fn begin(
             &[&tenant.as_str(), &run.as_str()],
         )
         .await?
-        .map(|row| get::<i64>(&row, 0))
+        .map(|row| stored_number::<u64>(get(&row, 0)?, "step seq"))
         .transpose()?
         .unwrap_or(0);
         return Err(unexpected_step_seq(run, record.seq, next));
@@ -112,9 +112,8 @@ pub(super) async fn retry(
     let column = seq_column(run, seq)?;
     // A record at the last attempt cannot be retried: `not_found` when it is missing,
     // `conflict` otherwise.
-    let attempt = match next_attempt(run, seq, expected_attempt) {
-        Ok(attempt) => attempt,
-        Err(exhausted) => return Err(missed(&tx, tenant, run, seq, column, exhausted).await),
+    let Ok(attempt) = next_attempt(run, seq, expected_attempt) else {
+        return Err(missed(&tx, tenant, run, seq, column, expected_attempt).await);
     };
     let updated = execute_tx(
         &tx,
@@ -132,8 +131,7 @@ pub(super) async fn retry(
     )
     .await?;
     if updated == 0 {
-        let conflict = step_not_started(run, seq, expected_attempt);
-        return Err(missed(&tx, tenant, run, seq, column, conflict).await);
+        return Err(missed(&tx, tenant, run, seq, column, expected_attempt).await);
     }
     tx.commit().await.map_err(Error::backend)
 }
@@ -179,8 +177,7 @@ pub(super) async fn finish(
     )
     .await?;
     if updated == 0 {
-        let conflict = step_not_started(id, record.seq, record.attempt);
-        return Err(missed(&tx, tenant, id, record.seq, column, conflict).await);
+        return Err(missed(&tx, tenant, id, record.seq, column, record.attempt).await);
     }
     // The claim references the run, so a current fence means the run exists.
     execute_tx(
@@ -197,25 +194,33 @@ fn seq_column(run: &RunId, seq: u64) -> Result<i64> {
     i64::try_from(seq).map_err(|_| step_not_found(run, seq))
 }
 
-/// Why a conditional write of record `seq` did not happen: `not_found` when it is
-/// missing, `conflict` otherwise.
+/// Why a conditional write of record `seq` at `attempt` did not happen: `not_found` when
+/// it is missing, `conflict` otherwise: no attempts left when it is still `started` at
+/// `attempt` (only a retry at `u32::MAX` gets there), no longer started else.
 async fn missed(
     tx: &deadpool_postgres::Transaction<'_>,
     tenant: &TenantId,
     run: &RunId,
     seq: u64,
     column: i64,
-    conflict: Error,
+    attempt: u32,
 ) -> Error {
     let found = query_tx(
         tx,
-        "SELECT 1 FROM krusta_steps \
+        "SELECT state->>'type' = 'started' AND attempt = $4::BIGINT FROM krusta_steps \
          WHERE tenant_id = $1::TEXT AND run_id = $2::TEXT AND seq = $3::BIGINT",
-        &[&tenant.as_str(), &run.as_str(), &column],
+        &[
+            &tenant.as_str(),
+            &run.as_str(),
+            &column,
+            &i64::from(attempt),
+        ],
     )
-    .await;
+    .await
+    .and_then(|row| row.map(|row| get::<Option<bool>>(&row, 0)).transpose());
     match found {
-        Ok(Some(_)) => conflict,
+        Ok(Some(Some(true))) => no_attempts_left(run, seq),
+        Ok(Some(_)) => step_not_started(run, seq, attempt),
         Ok(None) => step_not_found(run, seq),
         Err(err) => err,
     }

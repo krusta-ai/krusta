@@ -90,7 +90,11 @@ pub(super) fn begin(
         .map_err(Error::backend)?;
     // A `seq` above `i64::MAX` is never the next one: the column holds no larger value.
     if i64::try_from(row.seq).ok() != Some(next) {
-        return Err(unexpected_step_seq(run, row.seq, next));
+        return Err(unexpected_step_seq(
+            run,
+            row.seq,
+            stored_number(next, "step seq")?,
+        ));
     }
     tx.prepare_cached(
         "INSERT INTO krusta_steps \
