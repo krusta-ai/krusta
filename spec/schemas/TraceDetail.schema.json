@@ -173,6 +173,10 @@
     "trace_id": {
       "$ref": "#/$defs/TraceId",
       "description": "Id of the trace."
+    },
+    "truncated": {
+      "description": "Whether the trace has more spans than were returned (a store returns at most\n10 000, RFC 0013).",
+      "type": "boolean"
     }
   },
   "required": [
