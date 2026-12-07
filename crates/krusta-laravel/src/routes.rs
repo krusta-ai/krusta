@@ -58,7 +58,7 @@ pub fn routes<U: KrustaUser>(route: &mut Router) {
 /// [`routes`].
 ///
 /// 1. Reads the caller with [`caller`]. A failure (the user could not be loaded, or the
-///    user type's `KIND` or id does not make a valid user id) is answered as Laravel's own
+///    user type's `KIND`, id or tenant is not valid) is answered as Laravel's own
 ///    `500`, with the Krusta error as its source; a guest adds nothing, so `LaravelAuth`
 ///    answers `401`.
 /// 2. Strips the app's prefix from the raw request path, keeping the query. The decoded
