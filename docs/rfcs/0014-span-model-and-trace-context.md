@@ -654,8 +654,9 @@ pub trait SpanProcessor: Send + Sync + fmt::Debug {
     fn on_update(&self, update: &mut SpanUpdate) {
         let _ = update;
     }
-    /// A log record (RFC 0015 `LogRecord`): its body and attributes. Default: `Keep`,
-    /// unchanged. `SensitiveDataFilter` redacts both and `SpanLimits` limits both;
+    /// A log record (RFC 0015 `LogRecord`). Default: `Keep`, unchanged.
+    /// `SensitiveDataFilter` redacts its attributes by key; the body is free text it
+    /// cannot inspect (use a custom processor for that). `SpanLimits` limits both.
     /// `SpanExclusion` does not see logs.
     fn on_log(&self, log: &mut LogRecord) -> SpanAction {
         let _ = log;
@@ -719,21 +720,34 @@ Dropping:
   by `on_start` and drops those spans without calling `on_end`. Children that start after
   it are re-parented at start already (to a `local` parent), so start events and the
   final batch agree. A span
-  kept at start may still be dropped at end; RFC 0015 then sends no `SpanEnded` for it.
+  kept at start may still be dropped at end. If its start event was sent, the tracer
+  still sends a minimal `SpanEnded` (ids, parent, name, kind, times, outcome, the
+  reserved attributes and `krusta.span.dropped=true`; no other attributes, tags,
+  metadata or content), so RFC 0015's provisional record does not show as running
+  forever; RFC 0013 hides spans with `krusta.span.dropped`. The same holds for every span
+  of a run dropped at end and for a batch dropped after a processor panic.
+- Updates (`SpanUpdate`) of a span dropped at start, or of a run whose root was dropped
+  at start, are not sent.
 
-Reserved values: the attributes `krusta.tenant.id`, `krusta.run.id`, `krusta.run.top_id`
-and `krusta.span.kind` (`attr::RESERVED`) and the fields `parent_span_id` and
-`parent_kind` decide where a span is stored, how it is read and which span roots a run.
-`SpanProcessors::process`, `process_start`, `process_update` and `process_log` take the
-reserved attributes out (for logs and updates, the `krusta.*` keys RFC 0015 sets: tenant
-and run) before the first processor and put them back after the limits; for spans,
-`process` and `process_start` take the attributes out of the span before
-the first processor and put them back after `SpanLimits`, and restore the two fields
-(re-parenting after a drop is done by the chain itself, after that), so no processor, redaction rule
-(`add_fields(["id"])` would match `krusta.tenant.id`) or limit (they do not count toward
-`max_attributes`) can change or remove them. `ActiveSpan::set_attribute` refuses every
-`krusta.*` and `gen_ai.*` key. A test records a custom span with 200 attributes and a
-filter with the field `id`, and checks the tenant and run ids survive.
+Reserved values decide where a record is stored, how it is read and which span roots a
+run. Every `SpanProcessors::process*` call takes them out before the first processor and
+restores them after the limits (they do not count toward `max_attributes`), so no
+processor, redaction rule (`add_fields(["id"])` would match `krusta.tenant.id`) or limit
+can change or remove them. Re-parenting after a drop is done by the chain itself, after
+the restore.
+
+- Spans (`process`, `process_start`): the attributes `krusta.tenant.id`, `krusta.run.id`,
+  `krusta.run.top_id` and `krusta.span.kind` (`attr::RESERVED`), the fields
+  `parent_span_id` and `parent_kind`, and on `SpanStart` also `tenant_id`.
+- Updates (`process_update`): the fields `tenant_id`, `trace_id` and `span_id`.
+- Logs (`process_log`): every `krusta.*` attribute. RFC 0015 drops `krusta.*` fields from
+  `tracing` events and strips them on ingestion, so any `krusta.*` key on a log was set
+  by Krusta (tenant, run, `krusta.ingest.source`, `krusta.log.truncated`).
+
+`ActiveSpan::set_attribute` refuses every `krusta.*` and `gen_ai.*` key. Tests: a custom
+span with 200 attributes and a filter with the field `id` keeps its tenant and run ids;
+a processor that rewrites `tenant_id` in `on_start` and `on_update` changes nothing; a
+log with 200 attributes keeps its `krusta.*` keys.
 
 Where the chain runs:
 
@@ -748,8 +762,17 @@ Where the chain runs:
   the tracer queues them, and with `Full` one task per run drains the queue, running each
   item in `spawn_blocking` and awaiting it before the next. A drop decision is recorded
   before the next start is handled, so a child never starts (or ends) before its
-  parent's decision is known, and start events leave in order. The end-of-run batch
-  waits for that queue to drain.
+  parent's decision is known, and start events leave in order. Updates go through the
+  same queue, after their span's start, so `SpanUpdated` never precedes its
+  `SpanStarted` (RFC 0015's ordering); `on_update` also runs only with a start-event
+  consumer. The end-of-run batch waits for that queue to drain.
+- Logs go through the chain of the `KrustaLogLayer`, set with
+  `KrustaLogLayer::processors(SpanProcessors)` (default `SpanProcessors::default()`),
+  because the layer is global and does not know which agent a log belongs to; logs
+  ingested over OTLP go through the server's ingestion chain (the one its
+  `ProcessedExporter` uses). The layer calls `process_log` synchronously in `on_event`
+  (a log is small: body at most 16 KiB, at most 32 fields), under `catch_unwind`; a panic
+  drops the log.
 - `krusta_otlp::ProcessedExporter::export` always runs the chain in `spawn_blocking`: it cannot know
   how large ingested spans are.
 - Each processor call runs under `std::panic::catch_unwind`. A panic drops the whole
@@ -830,7 +853,8 @@ impl SensitiveDataFilter {
     /// Replaces the suffix names.
     pub fn suffixes(self, suffixes: impl IntoIterator<Item = impl Into<String>>) -> Result<Self>;
     pub fn style(self, style: RedactionStyle) -> Self;
-    /// Redacts one JSON value in place (RFC 0015 uses it on log bodies).
+    /// Redacts one JSON value in place, by key (also used on log attributes through
+    /// `process_log`).
     pub fn redact_value(&self, value: &mut Value);
 }
 
@@ -865,7 +889,7 @@ impl SpanLimits {
     // SpanLimitsBuilder: `max_string_bytes`, `max_depth`, `max_array_len`,
     // `max_object_keys`, `max_attributes`, `max_metadata_keys`, `max_tags`,
     // `max_field_bytes`, `max_name_bytes` setters, then `build() -> Result<SpanLimits>`.
-    /// Limits one JSON value in place (RFC 0015 uses it on logs).
+    /// Limits one JSON value in place (also used on logs through `process_log`).
     pub fn limit_value(&self, value: &mut Value);
 }
 ```
@@ -1170,24 +1194,35 @@ know are kept in `krusta.input` / `krusta.output` as they came.
   `trace_root` and `summarize` functions and the testkit summary test.
   Its query filter is `observe::SpanFilter`, so the exclusion processor here is named
   `SpanExclusion`.
-- **RFC 0015**: uses `SpanStart`, runs its event exporters after the processor chain, and
-  uses `redact_value` / `limit_value` on logs.
+- **RFC 0015**: owns `observe::SpanStart`; this RFC adds `parent_kind`, `tags`,
+  `metadata` and `input` to it. Starts, updates and logs go through `process_start`,
+  `process_update` and `process_log` before RFC 0015's exporters, which run after the
+  chain. The current-span bridge carries tenant and run as well as trace and span ids.
+  Span processors take no context argument, so RFC 0015's mention of a "processor
+  context" with `metrics()` is dropped in its metrics PR.
 - **RFC 0012**: the engine sets `interrupted`/`shutdown` and the pause reasons.
 
 Pull requests, one concern each:
 
 1. This RFC.
 2. RFC 0004, RFC 0006 and RFC 0013 amendments.
-3. `krusta-core` types: `SpanRecord` constructor and new fields, `SpanStart`, kinds,
+3. `krusta-core` types: `SpanRecord` constructor and new fields, the new optional fields
+   of `observe::SpanStart` (after RFC 0015's types PR), kinds,
    outcome, stop reason, tags, `ContextKeyPath`, `TraceParent`, `SpanContext`, id
    generation, `TraceSummary` `#[non_exhaustive]` with `top_run_ids` and the wider
    `run_ids_complete`; `cargo xtask schema` (types first, rule 2).
 4. OTLP mapping, with tests that tags and metadata survive the local exporter
    (`MemoryTraces`) and OTLP encoding (#434).
-5. Agent: outcome and stop reason on every path, model step and memory spans (#436).
+5. Agent: outcome and stop reason on every path, model step and memory spans, and the
+   current-span bridge (the `tracing` span around each Krusta span with
+   `krusta.trace.id`, `krusta.span.id`, `krusta.tenant.id`, `krusta.run.id`), which RFC
+   0015's log layer waits for (#436, #437).
 6. Agent: tags, metadata, names, environment, request-context keys (#434).
 7. `ActiveSpan`, `SpanSink`, `ToolContext::start_span` (#434).
 8. `SpanProcessor`, built-ins, `ProcessedExporter`, content capture and hide flags (#435).
+   `on_update`/`process_update` need RFC 0015's `SpanUpdate` (its types PR);
+   `on_log`/`process_log` and `KrustaLogLayer::processors` land with RFC 0015's logs PR,
+   or after it.
 9. Trace visibility by top-level run: the agent stamps `krusta.run.id` and
    `krusta.run.top_id` on every span, and `krusta-server` (`access.rs`, `MemoryTraces`)
    and the trace stores check ownership with `krusta.run.top_id`. It lands before Krusta
