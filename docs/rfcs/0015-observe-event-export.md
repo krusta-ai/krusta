@@ -223,7 +223,8 @@ pub trait EventExporter: Send + Sync {
     }
 
     /// Whether metrics reach this exporter as recorded (`Raw`) or aggregated per window
-    /// (`Aggregated`, `ObserveEvent::MetricWindow`). Default: `Aggregated`.
+    /// (`Aggregated`, `ObserveEvent::MetricWindow`). Default: `Aggregated`. Added with
+    /// `MetricsMode` in the metrics pull request; the first one leaves it out.
     fn metrics_mode(&self) -> MetricsMode {
         MetricsMode::Aggregated
     }

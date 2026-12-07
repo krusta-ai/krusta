@@ -1,5 +1,7 @@
 //! Query, aggregation and retention types of Krusta Observe (RFC 0013).
 //!
+//! The events exporters receive ([`ObserveEvent`], RFC 0015) live here too.
+//!
 //! [`TraceStore`](crate::connector::TraceStore) reads traces and spans with a
 //! [`TraceFilter`] or a [`SpanFilter`] and aggregates spans with an [`AggregateQuery`].
 //! The log, metric, score and dataset stores of later RFCs reuse [`TimeRange`],
@@ -10,6 +12,10 @@
 //! ([`FilterOp`], [`StatusFilter`], [`Dimension`], [`Measure`], [`NumericAgg`]) have no
 //! `#[serde(other)]` fallback on purpose: a variant the server does not know fails with
 //! `invalid_input` instead of matching everything.
+
+mod event;
+
+pub use event::{ObserveEvent, SpanStart, SpanUpdate};
 
 use std::borrow::Cow;
 use std::fmt;
