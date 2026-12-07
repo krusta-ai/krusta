@@ -108,6 +108,82 @@ async fn redis_store_conforms() {
     redis.cleanup().await;
 }
 
+/// The store keeps a run journal (RFC 0012), so the journal checks of `store::run_all`
+/// run on it instead of being skipped.
+#[tokio::test]
+async fn redis_store_keeps_a_journal() {
+    let Some(redis) = TestRedis::connect("journal").await else {
+        return;
+    };
+    krusta_testkit::store::journal::keeps_a_journal(
+        RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix()),
+    )
+    .await;
+    redis.cleanup().await;
+}
+
+/// The journal scripts never decode and encode stored JSON: a number that a Lua float
+/// cannot hold reads back exact after a retry and a finish.
+#[tokio::test]
+async fn journal_writes_keep_stored_json_exact() {
+    use krusta_core::claim::{ClaimOutcome, ClaimTtl};
+    use krusta_core::connector::RunStore;
+    use krusta_core::id::{AgentId, TenantId, ToolCallId, ToolName, WorkerId};
+    use krusta_core::journal::{ArgumentsHash, Payload, StepKind, StepRecord, StepState};
+    use krusta_core::run::Run;
+    use krusta_core::time::Timestamp;
+    use krusta_core::tool::ToolEffect;
+
+    let Some(redis) = TestRedis::connect("journal_json").await else {
+        return;
+    };
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(redis.fresh_prefix());
+    let local = TenantId::local();
+    let run = Run::for_agent(AgentId::try_from("support").unwrap());
+    store.put_run(&run).await.unwrap();
+    let ClaimOutcome::Claimed(claim) = store
+        .claim_run(&local, &run.id, &WorkerId::generate(), ClaimTtl::DEFAULT)
+        .await
+        .unwrap()
+    else {
+        panic!("the first claim was not taken");
+    };
+    let fence = claim.fence();
+    let arguments = serde_json::json!({ "id": u64::MAX, "ratio": 0.1 });
+    let mut record = StepRecord::started(
+        local.clone(),
+        run.id.clone(),
+        0,
+        StepKind::ToolCall {
+            call_id: ToolCallId::generate(),
+            name: ToolName::from_static("lookup"),
+            arguments_hash: ArgumentsHash::of(&arguments),
+            arguments: Payload::Inline { value: arguments },
+            effect: ToolEffect::Idempotent,
+        },
+        Timestamp::now(),
+    );
+    store.begin_step(&local, &record, &fence).await.unwrap();
+    store
+        .retry_step(&local, &run.id, 0, 1, &fence)
+        .await
+        .unwrap();
+    record.attempt = 2;
+    record.state = StepState::Completed {
+        output: Payload::Inline {
+            value: serde_json::json!({ "total": i64::MIN }),
+        },
+    };
+    record.finished_at = Some(Timestamp::now());
+    store
+        .finish_step(&local, &record, &run, &fence)
+        .await
+        .unwrap();
+    let read = store.get_step(&local, &run.id, 0).await.unwrap().unwrap();
+    assert_eq!((&read.kind, &read.state), (&record.kind, &record.state));
+    redis.cleanup().await;
+}
+
 /// Run claims and recovery leases (RFC 0012), on fresh prefixes: every check sees only its
 /// own keys, the cross-tenant lapsed index included.
 #[tokio::test]
