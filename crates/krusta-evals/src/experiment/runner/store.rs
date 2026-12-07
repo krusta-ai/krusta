@@ -351,12 +351,19 @@ impl StoreRun {
             Ok(())
         };
         let moved = self.transition(experiment, from).await;
-        if matches!(moved, Ok(false))
-            && let Ok(Some(stored)) = experiments.get_experiment(tenant, &experiment.id).await
-        {
-            *experiment = stored;
-        }
-        summary.and(moved.map(|_| ()))
+        let reread = if matches!(moved, Ok(false)) {
+            experiments
+                .get_experiment(tenant, &experiment.id)
+                .await
+                .map(|stored| {
+                    if let Some(stored) = stored {
+                        *experiment = stored;
+                    }
+                })
+        } else {
+            Ok(())
+        };
+        summary.and(moved.map(|_| ())).and(reread)
     }
 
     /// Moves the experiment from `from` to its status, or from the stored status when it
