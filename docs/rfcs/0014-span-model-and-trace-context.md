@@ -1087,12 +1087,15 @@ that merely has a `krusta.tenant.id` field, or one whose field value comes from 
 input, cannot move logs to another tenant; writing the target on purpose is application
 code choosing its own logs' tenant, which the layer's configuration already allows. The
 agent needs only `tracing`, no `tracing-subscriber`. The bridge spans are at level
-`ERROR`, so the usual filters (`RUST_LOG=my_app=debug`, a global `warn`) keep them; a
-filter that disables the target `krusta::current_span` loses log correlation, and under
-`RunsOnly::Yes` drops logs inside runs. The rustdoc of `KrustaLogLayer` and
-`Server::log_layer()` says the filter must enable that target, and a test shows a log
-inside a run carrying its trace and span ids with an `EnvFilter` that names only the
-application's target. (A span's level only gates whether it exists; it emits nothing.)
+`ERROR` (a span's level only gates whether it exists; it emits nothing), so a filter by
+level alone (a global `warn`) keeps them. A filter that disables the target
+`krusta::current_span` (an `EnvFilter` naming only the application's targets) loses log
+correlation, and under `RunsOnly::Yes` drops logs inside runs. So: the rustdoc of
+`KrustaLogLayer` and `Server::log_layer()` says to add `krusta::current_span=error` to
+such filters; the agent, the first time it creates a bridge span that comes back
+disabled (`Span::is_disabled`) while a `KrustaLogLayer` is installed, emits one `warn`
+event at target `krusta` naming the missing directive; and a test shows a log inside a
+run carrying its trace and span ids with that directive, and the warning without it.
 
 ### `tracing` spans on public async operations (#492)
 
