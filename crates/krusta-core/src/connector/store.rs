@@ -371,7 +371,9 @@ impl QueuedRun {
 ///   `get_thread` and `list_threads` return every field as created, `owner` and
 ///   `tenant_id` included.
 /// - `get_thread` returns `Ok(None)` for unknown ids; absence is not an error.
-/// - `list_threads` returns only the resource's threads, newest first.
+/// - `list_threads` returns only the resource's threads, newest first. Its
+///   `next_cursor` follows the last thread it returns, never one it read but left out
+///   ([`Page::next_cursor`](crate::page::Page::next_cursor)).
 /// - `append_messages` fails with `not_found` if the thread does not exist, and appends
 ///   all messages or none.
 /// - `list_messages` returns messages oldest first, in append order.

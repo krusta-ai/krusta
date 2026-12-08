@@ -32,7 +32,8 @@ pub(crate) trait Listing: Sync {
 /// The page of `listing` that starts at `request.cursor` and holds `request.limit` items
 /// the caller may see, or fewer when the store has no more.
 ///
-/// Store pages are read [`READ_BATCH`] items at a time (or `limit`, if larger). When a
+/// The first store page read holds `limit` items, later ones [`READ_BATCH`] (or `limit`,
+/// if larger), so a caller who sees every item costs one read. When a
 /// store page holds more visible items than needed, the same position is read again with
 /// a `limit` that ends on the last item needed, so the store's own cursor is the one
 /// returned and stays opaque here. The caller bounds the whole call with a
@@ -61,7 +62,9 @@ async fn fill_in<L: Listing + ?Sized>(
         .ok_or_else(|| Error::invalid_input("`limit` must be at least 1"))?;
     let mut items: Vec<L::Item> = Vec::with_capacity(limit);
     let mut cursor = request.cursor.clone();
-    let mut want = batch;
+    // The first read asks for `limit` only: when the caller sees every item, as an owner
+    // or with authentication off, one read fills the page. Later reads take a batch.
+    let mut want = request.limit;
     loop {
         let asked = PageRequest {
             limit: want,
@@ -230,15 +233,32 @@ mod tests {
         let page = fill_in(&store, &first(2), 5).await.unwrap();
         assert_eq!(page.items, [2, 4]);
         assert_eq!(page.next_cursor.as_deref(), Some("7"));
-        // One batch of 5 holds only 2; the next batch of 5 holds 4 then 6, one more than
-        // needed, so it is read again ending on 4.
+        // The first read of 2 holds no visible item; the next, a batch of 5, ends on 4.
         assert_eq!(
             *store.asked.lock().unwrap(),
-            [(5, None), (5, Some("5".into())), (2, Some("5".into()))]
+            [(2, None), (5, Some("2".into()))]
+        );
+        // A batch holding more visible items than needed is read again, ending on the
+        // last one needed.
+        let store = Evens::new([1, 3, 2, 4, 6, 8]);
+        let page = fill_in(&store, &first(2), 5).await.unwrap();
+        assert_eq!(page.items, [2, 4]);
+        assert_eq!(page.next_cursor.as_deref(), Some("4"));
+        assert_eq!(
+            *store.asked.lock().unwrap(),
+            [(2, None), (5, Some("2".into())), (2, Some("2".into()))]
         );
         // The batch never goes below `limit`.
         let pages = all_pages_in(&store, 3, 1).await;
-        assert_eq!(pages, [vec![2, 4, 6], vec![]]);
+        assert_eq!(pages, [vec![2, 4, 6], vec![8]]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_the_caller_sees_whole_reads_the_store_once() {
+        let store = Evens::new([2, 4, 6, 8, 10]);
+        let page = fill_in(&store, &first(2), 100).await.unwrap();
+        assert_eq!(page.items, [2, 4]);
+        assert_eq!(*store.asked.lock().unwrap(), [(2, None)]);
     }
 
     #[tokio::test]

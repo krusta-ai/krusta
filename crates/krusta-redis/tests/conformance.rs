@@ -1383,8 +1383,8 @@ async fn a_thread_deleted_mid_listing_never_names_the_cursor() {
     let order: Vec<ThreadId> = first.items.iter().map(|t| t.id.clone()).collect();
     assert_eq!(order.len(), 3);
 
-    // The thread record of the second one goes, as a racing delete leaves it before it
-    // removes the index entry.
+    // Deleting the record alone shows `list_threads` what its thread read sees when the
+    // thread is deleted between the index read and the thread read.
     let mut conn = redis.conn.clone();
     let () = krusta_redis::redis::cmd("DEL")
         .arg(format!("{prefix}t/{local}/thread:{}", order[1]))
