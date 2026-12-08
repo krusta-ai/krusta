@@ -46,8 +46,8 @@ use super::{EvalTarget, TargetContext, TargetOutput};
 ///   When the attempt runs out of time or the experiment is cancelled, the run is
 ///   cancelled and stored `cancelled`, from a task of its own (AGENTS.md rule 33); a
 ///   panicking agent fails it with `internal`.
-/// - **Retries.** An agent that serves no mocks runs every tool call for real, so an
-///   attempt whose run called a tool is never retried; nor is one whose completed run
+/// - **Retries.** An agent that serves no mocks runs every tool call for real, so the
+///   runner never retries its attempts; nor is an attempt retried whose completed run
 ///   could not be stored.
 pub struct AgentTarget {
     runner: Arc<dyn AgentRunner>,
@@ -161,8 +161,9 @@ impl Drive {
             .await
             .unwrap_or_else(|_| End::Panicked(Error::internal("the agent's run panicked")));
         let outcome = self.conclude(run, end, &mut produced).await;
-        // Without mocks, the runner never sees the run's tool calls, which were all real:
-        // the attempt is never retried, so they never run twice.
+        // Without mocks, the runner never sees the run's tool calls, which were all real.
+        // The runner already never retries such a target; this is a second safeguard for
+        // anything that drives the target itself.
         outcome.map_err(|err| {
             if produced.called_tools && !self.runner.supports_tool_mocks() {
                 err.never_retry()

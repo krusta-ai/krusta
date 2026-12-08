@@ -580,8 +580,9 @@ pub struct ExperimentConfig {
     /// Extra attempts for an item whose target failed with a retryable error
     /// (`ErrorCode::is_retryable`). 0 to 5, default 1. Never retried: mock failures,
     /// an attempt that ran past `item_timeout_ms` (even though `timeout` is otherwise
-    /// retryable), cancellation, and an attempt that made a live tool call (its side
-    /// effects would repeat).
+    /// retryable), cancellation, an attempt that made a live tool call (its side
+    /// effects would repeat), and any attempt of a target that calls tools without
+    /// serving mocks (nothing says whether it ran one).
     pub max_retries: u32,
     /// Default for items that do not set their own.
     pub unmocked_tool_policy: UnmockedToolPolicy,
@@ -735,8 +736,7 @@ scores; a threshold that turns scores into pass or fail is RFC 0016's `EvalVerdi
 ///   otherwise). Stores the item's `Run` as `pending` (with `experiment` set) in the
 ///   experiment's tenant, then calls `start`, and stores it again when it runs, when its
 ///   trace starts and when it ends (with its usage; not the events). An agent that serves
-///   no mocks runs every tool call for real, so an attempt whose run called a tool is
-///   never retried. The output is the run's final assistant messages
+///   no mocks runs every tool call for real, so its attempts are never retried. The output is the run's final assistant messages
 ///   (after its last tool results) as a JSON list, `score_input` one turn: the input and
 ///   every message the run produced. When the attempt runs out of time or the
 ///   experiment is cancelled, a task of its own cancels the run and stores it
@@ -831,7 +831,9 @@ Execution rules:
    most 10 000 items (`invalid_input` otherwise).
 2. Each attempt runs the target under `item_timeout_ms`, then the item's scorers
    concurrently, each under its own `scorer_timeout_ms`; a scorer past it gives
-   `not_scorable`. A retry starts a fresh `MockSet`. A panic in user code counts as its
+   `not_scorable`, and so does one that answers under another scorer's name or with a
+   result of a newer type. A scorer the item names and the experiment lacks gives
+   `not_scorable` with reason "scorer not in experiment", after the others. A retry starts a fresh `MockSet`. A panic in user code counts as its
    failure: a target's fails the attempt with `internal` (not retried), a scorer's gives
    `not_scorable` and a hook's is a failure of that hook.
 3. `cancel` stops scheduling new items and cancels the running ones (their status is

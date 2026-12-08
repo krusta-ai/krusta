@@ -2,7 +2,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use krusta_core::async_trait;
-use krusta_core::dataset::{MockDecision, NewItem};
+use krusta_core::dataset::{MockDecision, MockMatcher, MockResult, NewItem, ToolMock};
 use krusta_core::experiment::{ExperimentConfigBuilder, ExperimentTarget, Persistence};
 use krusta_core::id::{DatasetItemId, RunId, ToolName};
 use krusta_core::message::Message;
@@ -88,6 +88,10 @@ enum ScorerMode {
     Panics,
     /// Answers under the name `exact`, whatever its own name.
     Impersonates,
+    /// Answers `not_scorable` under the name `exact`.
+    ImpersonatesNotScorable,
+    /// Answers with a result type this version cannot read.
+    Unknown,
 }
 
 impl TestScorer {
@@ -141,6 +145,14 @@ impl Scorer for TestScorer {
                 )
                 .score(ScoreValue::ONE),
             )),
+            ScorerMode::ImpersonatesNotScorable => Ok(ScorerInfo::new(
+                ScorerName::from_static("exact"),
+                ScoreDirection::HigherIsBetter,
+                ScorerKind::Code,
+                "test",
+            )
+            .not_scorable("not mine")),
+            ScorerMode::Unknown => Ok(ScoreResult::Unknown),
         }
     }
 }
@@ -701,6 +713,31 @@ async fn tool_mocks_are_served_and_never_retried() {
     let report = run(&runner, vec![item("dsi_1")]).await;
     assert_eq!(report.items[0].status, ItemStatus::Failed);
     assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+
+    // A target that serves mocks and made no live call is retried as usual.
+    let target = tool_target(true, true);
+    let runner = setup(
+        target.clone(),
+        self::config().max_retries(2).build().unwrap(),
+    )
+    .build()
+    .unwrap();
+    let mock = ToolMock::new(
+        ToolName::from_static("refund"),
+        MockMatcher::Any,
+        MockResult::Output {
+            output: json!({"ok": true}),
+        },
+    );
+    let mocked = NewItem::new(json!("x")).with_tool_mocks(vec![mock]);
+    let report = run(&runner, vec![item_with("dsi_1", mocked)]).await;
+    let result = &report.items[0];
+    assert_eq!(result.status, ItemStatus::Failed);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        result.tool_mocks.as_ref().unwrap().live_calls,
+        Vec::<ToolName>::new()
+    );
 }
 
 fn reason(result: &ScoreResult) -> Option<&str> {
@@ -751,6 +788,37 @@ async fn unknown_and_impersonated_scorers_are_not_scorable() {
     assert_eq!(exact.count, 1);
     let impostor = &report.experiment.summary.scores[&ScorerName::from_static("impostor")];
     assert_eq!((impostor.count, impostor.not_scorable), (0, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_not_scorable_and_unknown_results_are_not_scorable() {
+    let runner = setup(echo(), config().build().unwrap())
+        .scorers(vec![
+            TestScorer::shared("nosy", ScorerMode::ImpersonatesNotScorable),
+            TestScorer::shared("future", ScorerMode::Unknown),
+        ])
+        .build()
+        .unwrap();
+    let report = run(&runner, vec![item("dsi_1")]).await;
+    let scores = &report.items[0].scores;
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].scorer(), Some(&ScorerName::from_static("nosy")));
+    assert_eq!(
+        reason(&scores[0]),
+        Some("the scorer returned a result under another name")
+    );
+    assert_eq!(scores[1].scorer(), Some(&ScorerName::from_static("future")));
+    assert_eq!(
+        reason(&scores[1]),
+        Some("the scorer returned a result of an unknown type")
+    );
+    assert!(
+        !report
+            .experiment
+            .summary
+            .scores
+            .contains_key(&ScorerName::from_static("exact"))
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -911,7 +911,8 @@ fn target_failed(
 }
 
 /// Runs the item's scorers concurrently, each under the scorer timeout; a scorer past it,
-/// failing, panicking or answering under another name gives `not_scorable`. A scorer the
+/// failing, panicking, answering under another name or with a result of an unknown type
+/// gives `not_scorable`. A scorer the
 /// item names and the experiment lacks is `not_scorable` too (RFC 0017,
 /// `DatasetItem::scorers`), after the others.
 async fn score(inner: &Inner, item: &DatasetItem, input: &ScoreInput) -> Vec<ScoreResult> {
@@ -926,6 +927,10 @@ async fn score(inner: &Inner, item: &DatasetItem, input: &ScoreInput) -> Vec<Sco
             // A result under another name could replace that scorer's score.
             Some(Ok(result)) if result.scorer().is_some_and(|other| *other != name) => {
                 ScoreResult::not_scorable(name, "the scorer returned a result under another name")
+            }
+            // One result per scorer of the item, also for a type this version cannot read.
+            Some(Ok(ScoreResult::Unknown)) => {
+                ScoreResult::not_scorable(name, "the scorer returned a result of an unknown type")
             }
             Some(Ok(result)) => result,
             Some(Err(err)) => ScoreResult::not_scorable(name, err.message().to_owned()),
