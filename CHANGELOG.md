@@ -74,7 +74,7 @@ Pre-releases may break anything: depend on `krusta = "=0.1.0-alpha.1"`.
 - krusta-sandbox: code execution and workspace file tools (#203)
 - krusta-otlp: export traces over OTLP/HTTP (#500)
 - Storage backends: Postgres, Redis, Cloudflare and Daytona (#3); SQLite Store (#194); tenant-keyed tables with migrations for SQLite (#590) and Postgres (#594, #595); queued-run records and transition_run for SQLite, Postgres, Redis, D1 and Laravel (#478, #479, #480, #481, #482); tenant-keyed records with migrations for Redis (#639) and D1 (#638); run claims and recovery leases for SQLite (#702) and Postgres (#703)
-- Storage: `TraceStore` for SQLite (#736) and Postgres (#743), aggregated in SQL (#753, #757); the run journal for SQLite (#758), Postgres (#761), Redis (#766) and Laravel (#769); run claims and recovery leases for Redis (#717) and Laravel (#745); dataset (#754, #756), score (#803, #805) and experiment (#821, #822) stores and annotation queues (#845, #846) for SQLite and Postgres
+- Storage: `TraceStore` for SQLite (#736) and Postgres (#743), aggregated in SQL (#753, #757); the run journal for SQLite (#758), Postgres (#761), Redis (#766) and Laravel (#769); run claims and recovery leases for Redis (#717) and Laravel (#745); dataset (#754, #756), score (#803, #805) and experiment (#821, #822) stores and annotation queues (#845, #846) for SQLite and Postgres; score aggregation in SQL for SQLite and Postgres (#857)
 - krusta-server: HTTP API v1 with resumable SSE, auth and custom routes (#195); list runs with their suspension (#216); TenancyMode, with Multi taking the tenant from the authenticator (#596); Scoped, a store handle bound to the caller's tenant (#626); the live-run table keyed by tenant and run id (#668)
 - krusta-agent, krusta-server: spans tagged with the tenant, and trace reads filtered by it (#650)
 - krusta-server: Authenticator::authenticate_parts (#331), ServerBuilder::require_store (#333), store_pending, start_stored and StoredRunGuard (#486), conditional cancel of queued runs (#491), spawned run tasks inside the caller's span (#497)
@@ -130,12 +130,13 @@ Pre-releases may break anything: depend on `krusta = "=0.1.0-alpha.1"`.
 
 ### Security
 
+- krusta-server: listing pages (traces, trace queries, threads by resource) are filled, so a cursor only continues after an item the caller was given and a page is short only when it is the last one (#854)
 - krusta-server: trim API tokens before hashing and reject non-header tokens (#258); scope stored runs (#283) and threads, messages and traces (#315) to their owner
 - krusta-postgres: parse sslmode properly and set pool timeouts (#270)
 
 ### Documentation
 
-- RFCs 0001 to 0007 and 0010 to 0012, kept in line with the code (#185, #186, #187, #206, #285, #304, #306, #334, #484, #487, #488, #498, #499, #511, #513, #525, #528, #530, #544, #545, #546, #549, #557, #559, #568, #573, #598, #655, #694)
+- RFCs 0001 to 0007 and 0010 to 0012, kept in line with the code (#185, #186, #187, #206, #285, #304, #306, #334, #484, #487, #488, #498, #499, #511, #513, #525, #528, #530, #544, #545, #546, #549, #557, #559, #568, #573, #598, #655, #694, #852)
 - RFCs 0013 to 0018: the Observe store and trace queries (0013, #710, #809), the span model and trace context (0014, #715), observability event export (0015, #722), scorers and evals (0016, #713), datasets, experiments, online scoring and feedback (0017, #714, #790, #842) and the Studio API (0018, #729, #730); RFC 0006 reads traces through the `TraceStore` (#719)
 - krusta-server: unknown routes under /v1 answer route_not_found, so clients tell them apart from a missing resource (#310)
 - krusta-core: VectorStore backends may reject Or and Not filters with unsupported (#330); connector docs brought up to date (#664)
