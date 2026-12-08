@@ -1176,9 +1176,13 @@ to `to - from`. A group value is a string (`GroupValue::String`): the scorer nam
 source kind's wire name, the label or the author's principal key, `null` when the record
 has none. Groups tied on the first measure are ordered by their values, bytewise with
 `null` last, so every backend keeps the same groups at `limit`. Backends reuse RFC
-0013's shared steps (`observe::eval::aggregate` for the memory store,
-`observe::sql::aggregate_in_passes` for SQL), generalized from spans to any record with
-a group key, a time and measure inputs, not copied.
+0013's shared steps, generalized from spans to any record with a group key, a time and
+measure inputs, not copied: the in-memory step behind `observe::eval::aggregate` for the
+memory store, and `observe::sql::aggregate_in_passes` for SQL, which then ranks tied
+groups by value instead of by their JSON text. `feedback::aggregate_scores` is the
+reference answer over a set of records, and `krusta_testkit::score_store::run_stats`
+checks a backend against it. A record whose source this version does not know cannot be
+written, so the suite cannot store one to check its `null` source group (open question).
 
 #### Annotation queues
 

@@ -27,8 +27,10 @@ use krusta_core::trace::{SpanId, TraceId};
 use serde_json::json;
 
 mod queues;
+mod stats;
 
 pub use queues::run_queues;
+pub use stats::run_stats;
 
 /// Runs every check against stores from `make`.
 pub async fn run_all<S, F>(make: F)

@@ -38,7 +38,7 @@ use crate::trace::TraceId;
 ///   - One group per distinct tuple of
 ///     [`ScoreDimension`](crate::feedback::ScoreDimension) values, each a
 ///     `GroupValue::String`: the scorer name, the source kind's wire name, the label, or
-///     the author's principal key (`user:<id>`). A record without one (no label, no
+///     the author's principal key (such as `user:<id>`). A record without one (no label, no
 ///     author, a source this version does not know) has `null` there.
 ///   - The top `limit` groups over the whole range by the first measure, highest first,
 ///     `null` last, ties broken by the group values in order, each compared bytewise
@@ -49,6 +49,8 @@ use crate::trace::TraceId;
 ///     then in the order above.
 ///   - `Count` counts records; `Value` combines `score.value`, percentiles by nearest
 ///     rank (the smallest value with at least `p`% of the values at or below it).
+///
+///   [`aggregate_scores`](crate::feedback::aggregate_scores) is the reference answer.
 ///
 /// **Annotation queues** (provided: `unsupported`; a backend implements all or none):
 ///

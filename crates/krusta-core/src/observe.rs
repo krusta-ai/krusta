@@ -34,6 +34,7 @@ mod eval;
 pub mod sql;
 
 use crate::trace::{SpanKind, TraceId, UnixNanos};
+pub(crate) use eval::{AggregateInput, Buckets, aggregate_inputs};
 pub use eval::{aggregate, check_write, summarize, trace_root};
 
 /// Largest time or duration in a filter, in nanoseconds: SQL backends store them as

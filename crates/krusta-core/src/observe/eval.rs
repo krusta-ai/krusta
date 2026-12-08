@@ -401,7 +401,7 @@ fn measure_input(measure: &Measure, span: &SpanRecord) -> Option<f64> {
 }
 
 /// Combines the numbers of one group; `None` for no numbers.
-fn combine(measure: &Measure, values: &mut [f64]) -> Option<f64> {
+fn combine(agg: NumericAgg, values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
@@ -410,7 +410,7 @@ fn combine(measure: &Measure, values: &mut [f64]) -> Option<f64> {
         reason = "a group holds far fewer than 2^53 values"
     )]
     let n = values.len() as f64;
-    Some(match measure.agg() {
+    Some(match agg {
         NumericAgg::Sum => values.iter().sum(),
         NumericAgg::Avg => values.iter().sum::<f64>() / n,
         NumericAgg::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
@@ -424,15 +424,52 @@ fn combine(measure: &Measure, values: &mut [f64]) -> Option<f64> {
     })
 }
 
-/// A group key as JSON text: tells groups apart and gives this implementation a stable
-/// order among groups tied on the first measure. That order is not part of the contract
-/// (RFC 0013): backends may order tied groups differently.
+/// A group key as JSON text, to tell groups apart.
 fn key_text(key: &[Option<GroupValue>]) -> String {
     serde_json::to_string(key).unwrap_or_default()
 }
 
+/// Orders group keys value by value: `null` last, booleans before numbers before
+/// strings, numbers by value and strings bytewise. Score aggregation promises this order
+/// for groups tied on the first measure (RFC 0017); for spans it is this
+/// implementation's choice (RFC 0013 leaves it open).
+fn by_group(a: &[Option<GroupValue>], b: &[Option<GroupValue>]) -> Ordering {
+    fn rank(value: &GroupValue) -> u8 {
+        match value {
+            GroupValue::Bool(_) => 0,
+            GroupValue::Number(_) => 1,
+            GroupValue::String(_) => 2,
+        }
+    }
+    let value = |a: &GroupValue, b: &GroupValue| match (a, b) {
+        (GroupValue::Bool(x), GroupValue::Bool(y)) => x.cmp(y),
+        (GroupValue::Number(x), GroupValue::Number(y)) => {
+            // `as_f64` is always `Some` without serde_json's `arbitrary_precision`.
+            let number = |n: &serde_json::Number| n.as_f64().unwrap_or(f64::NAN);
+            number(x).total_cmp(&number(y))
+        }
+        (GroupValue::String(x), GroupValue::String(y)) => x.as_bytes().cmp(y.as_bytes()),
+        _ => rank(a).cmp(&rank(b)),
+    };
+    a.iter()
+        .zip(b)
+        .map(|pair| match pair {
+            (Some(x), Some(y)) => value(x, y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .find(|o| o.is_ne())
+        // Keys equal by value but told apart as groups (`1` and `1.0` in span
+        // attributes) keep a stable order.
+        .unwrap_or_else(|| key_text(a).cmp(&key_text(b)))
+}
+
 /// Orders by the first measure, highest first and `null` last, then by group key.
-fn by_first_measure(a: (&[Option<f64>], &str), b: (&[Option<f64>], &str)) -> Ordering {
+fn by_first_measure(
+    a: (&[Option<f64>], &[Option<GroupValue>]),
+    b: (&[Option<f64>], &[Option<GroupValue>]),
+) -> Ordering {
     let first = |v: &[Option<f64>]| v.first().copied().flatten();
     match (first(a.0), first(b.0)) {
         (Some(x), Some(y)) => y.total_cmp(&x),
@@ -440,27 +477,121 @@ fn by_first_measure(a: (&[Option<f64>], &str), b: (&[Option<f64>], &str)) -> Ord
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     }
-    .then_with(|| a.1.cmp(b.1))
+    .then_with(|| by_group(a.1, b.1))
 }
 
-/// Computes `values` for each measure over a set of spans.
-fn measure_all(measures: &[Measure], spans: &[&SpanRecord]) -> Vec<Option<f64>> {
-    measures
-        .iter()
-        .map(|m| {
-            let mut values: Vec<f64> = spans.iter().filter_map(|s| measure_input(m, s)).collect();
-            combine(m, &mut values)
+/// One record to aggregate with [`aggregate_inputs`]: a span (RFC 0013) or a score
+/// (RFC 0017).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AggregateInput {
+    /// One value per dimension, `None` where the record has none.
+    pub(crate) group: Vec<Option<GroupValue>>,
+    /// When it happened, in the unit of [`Buckets::width`].
+    pub(crate) time: u64,
+    /// The number each measure reads, `None` when the record does not count for it.
+    pub(crate) values: Vec<Option<f64>>,
+}
+
+/// How [`aggregate_inputs`] splits groups into time buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Buckets {
+    /// A bucket's width in the unit of [`AggregateInput::time`]; not zero.
+    pub(crate) width: u64,
+    /// The same width in milliseconds, for `bucket_start_ms`.
+    pub(crate) ms: u64,
+}
+
+/// Combines each measure over a set of records.
+fn measure_all(aggs: &[NumericAgg], inputs: &[AggregateInput]) -> Vec<Option<f64>> {
+    aggs.iter()
+        .enumerate()
+        .map(|(i, agg)| {
+            let mut values: Vec<f64> = inputs
+                .iter()
+                .filter_map(|input| input.values.get(i).copied().flatten())
+                .collect();
+            combine(*agg, &mut values)
         })
         .collect()
 }
 
 /// A group of an aggregation with its totals over the whole range.
-struct Ranked<'a> {
-    /// The group key as JSON text, for ties.
-    text: String,
+struct Ranked {
     group: Vec<Option<GroupValue>>,
-    spans: Vec<&'a SpanRecord>,
+    inputs: Vec<AggregateInput>,
     totals: Vec<Option<f64>>,
+}
+
+/// The shared steps of RFC 0013's aggregation, for any record already filtered: groups by
+/// [`AggregateInput::group`], keeps the top `limit` groups over the whole range by the
+/// first measure (highest first, `null` last, ties by [`by_group`]), then splits them into
+/// buckets aligned at multiples of the width, one row per group and bucket that holds
+/// records. Rows are ordered by bucket, then like the groups. `aggs` has one entry per
+/// measure, in the order of [`AggregateInput::values`].
+pub(crate) fn aggregate_inputs(
+    inputs: impl IntoIterator<Item = AggregateInput>,
+    aggs: &[NumericAgg],
+    limit: u32,
+    buckets: Option<Buckets>,
+) -> AggregateResult {
+    let mut groups: HashMap<String, Vec<AggregateInput>> = HashMap::new();
+    for input in inputs {
+        groups
+            .entry(key_text(&input.group))
+            .or_default()
+            .push(input);
+    }
+
+    let mut ranked: Vec<Ranked> = groups
+        .into_values()
+        .filter_map(|inputs| {
+            let group = inputs.first()?.group.clone();
+            Some(Ranked {
+                totals: measure_all(aggs, &inputs),
+                group,
+                inputs,
+            })
+        })
+        .collect();
+    ranked.sort_by(|a, b| by_first_measure((&a.totals, &a.group), (&b.totals, &b.group)));
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let truncated = ranked.len() > limit;
+    ranked.truncate(limit);
+
+    let Some(Buckets { width, ms }) = buckets else {
+        let rows = ranked
+            .into_iter()
+            .map(|r| AggregateRow {
+                bucket_start_ms: None,
+                group: r.group,
+                values: r.totals,
+            })
+            .collect();
+        return AggregateResult { rows, truncated };
+    };
+
+    let width = width.max(1);
+    let mut rows: Vec<AggregateRow> = Vec::new();
+    for Ranked { group, inputs, .. } in ranked {
+        let mut by_bucket: BTreeMap<u64, Vec<AggregateInput>> = BTreeMap::new();
+        for input in inputs {
+            by_bucket.entry(input.time / width).or_default().push(input);
+        }
+        for (index, inputs) in by_bucket {
+            let start_ms = i64::try_from(index.saturating_mul(ms)).unwrap_or(i64::MAX);
+            rows.push(AggregateRow {
+                bucket_start_ms: Some(start_ms),
+                group: group.clone(),
+                values: measure_all(aggs, &inputs),
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.bucket_start_ms
+            .cmp(&b.bucket_start_ms)
+            .then_with(|| by_first_measure((&a.values, &a.group), (&b.values, &b.group)))
+    });
+    AggregateResult { rows, truncated }
 }
 
 /// Aggregates spans as RFC 0013 defines it: the spans in `query.time()` that match
@@ -473,84 +604,30 @@ pub fn aggregate<'a>(
     spans: impl IntoIterator<Item = &'a SpanRecord>,
     query: &AggregateQuery,
 ) -> AggregateResult {
-    type Key = Vec<Option<GroupValue>>;
-    let mut groups: HashMap<String, (Key, Vec<&SpanRecord>)> = HashMap::new();
-    for span in spans {
-        if !query.time().contains(span.start_time_unix_nano) || !query.filter().matches(span) {
-            continue;
-        }
-        let key: Key = query
-            .group_by()
-            .iter()
-            .map(|d| dimension_value(d, span))
-            .collect();
-        groups
-            .entry(key_text(&key))
-            .or_insert_with(|| (key, Vec::new()))
-            .1
-            .push(span);
-    }
-
-    let mut ranked: Vec<Ranked<'a>> = groups
+    let inputs = spans
         .into_iter()
-        .map(|(text, (group, spans))| Ranked {
-            totals: measure_all(query.measures(), &spans),
-            text,
-            group,
-            spans,
+        .filter(|span| {
+            query.time().contains(span.start_time_unix_nano) && query.filter().matches(span)
         })
-        .collect();
-    ranked.sort_by(|a, b| by_first_measure((&a.totals, &a.text), (&b.totals, &b.text)));
-    let limit = usize::try_from(query.limit()).unwrap_or(usize::MAX);
-    let truncated = ranked.len() > limit;
-    ranked.truncate(limit);
-
-    let Some(bucket_ms) = query.bucket_ms() else {
-        let rows = ranked
-            .into_iter()
-            .map(|r| AggregateRow {
-                bucket_start_ms: None,
-                group: r.group,
-                values: r.totals,
-            })
-            .collect();
-        return AggregateResult { rows, truncated };
-    };
-
-    let width = bucket_ms.saturating_mul(1_000_000);
-    let mut rows: Vec<(i64, String, AggregateRow)> = Vec::new();
-    for Ranked {
-        text, group, spans, ..
-    } in ranked
-    {
-        let mut buckets: BTreeMap<u64, Vec<&SpanRecord>> = BTreeMap::new();
-        for span in spans {
-            buckets
-                .entry(span.start_time_unix_nano.0 / width)
-                .or_default()
-                .push(span);
-        }
-        for (index, spans) in buckets {
-            let start_ms = i64::try_from(index.saturating_mul(bucket_ms)).unwrap_or(i64::MAX);
-            rows.push((
-                start_ms,
-                text.clone(),
-                AggregateRow {
-                    bucket_start_ms: Some(start_ms),
-                    group: group.clone(),
-                    values: measure_all(query.measures(), &spans),
-                },
-            ));
-        }
-    }
-    rows.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| by_first_measure((&a.2.values, &a.1), (&b.2.values, &b.1)))
+        .map(|span| AggregateInput {
+            group: query
+                .group_by()
+                .iter()
+                .map(|d| dimension_value(d, span))
+                .collect(),
+            time: span.start_time_unix_nano.0,
+            values: query
+                .measures()
+                .iter()
+                .map(|m| measure_input(m, span))
+                .collect(),
+        });
+    let aggs: Vec<NumericAgg> = query.measures().iter().map(Measure::agg).collect();
+    let buckets = query.bucket_ms().map(|ms| Buckets {
+        width: ms.saturating_mul(1_000_000),
+        ms,
     });
-    AggregateResult {
-        rows: rows.into_iter().map(|(_, _, row)| row).collect(),
-        truncated,
-    }
+    aggregate_inputs(inputs, &aggs, query.limit(), buckets)
 }
 
 #[cfg(test)]
@@ -587,6 +664,41 @@ mod tests {
     }
 
     #[test]
+    fn tied_groups_order_by_value() {
+        let number = |n: u64| Some(GroupValue::Number(n.into()));
+        let text = |s: &str| Some(GroupValue::String(s.to_owned()));
+        let mut keys = vec![
+            vec![None],
+            vec![text("a")],
+            vec![number(10)],
+            vec![text("a b")],
+            vec![number(9)],
+            vec![Some(GroupValue::Bool(true))],
+            vec![Some(GroupValue::Bool(false))],
+        ];
+        keys.sort_by(|a, b| by_group(a, b));
+        assert_eq!(
+            keys,
+            vec![
+                vec![Some(GroupValue::Bool(false))],
+                vec![Some(GroupValue::Bool(true))],
+                vec![number(9)],
+                vec![number(10)],
+                vec![text("a")],
+                vec![text("a b")],
+                vec![None],
+            ],
+            "booleans, numbers by value, strings bytewise, null last"
+        );
+        let float = serde_json::Number::from_f64(1.0).map(GroupValue::Number);
+        assert_ne!(
+            by_group(&[number(1)], &[float]),
+            Ordering::Equal,
+            "groups equal by value keep a stable order"
+        );
+    }
+
+    #[test]
     fn percentile_is_nearest_rank() {
         let measure = |p| Measure::Duration {
             agg: NumericAgg::Percentile {
@@ -594,10 +706,10 @@ mod tests {
             },
         };
         let mut values = [5.0, 1.0, 4.0, 2.0, 3.0];
-        assert_eq!(combine(&measure(50), &mut values), Some(3.0));
-        assert_eq!(combine(&measure(1), &mut values), Some(1.0));
-        assert_eq!(combine(&measure(99), &mut values), Some(5.0));
-        assert_eq!(combine(&measure(50), &mut []), None);
+        assert_eq!(combine(measure(50).agg(), &mut values), Some(3.0));
+        assert_eq!(combine(measure(1).agg(), &mut values), Some(1.0));
+        assert_eq!(combine(measure(99).agg(), &mut values), Some(5.0));
+        assert_eq!(combine(measure(50).agg(), &mut []), None);
     }
 
     #[test]
