@@ -283,6 +283,7 @@ async fn stats_break_ties_by_group_and_truncate(store: impl ScoreStore) {
             labelled(Some("a b"), 30),
             labelled(Some("a"), 40),
             labelled(Some("B"), 50),
+            labelled(Some("a c"), 60),
         ],
     )
     .await;
@@ -296,12 +297,15 @@ async fn stats_break_ties_by_group_and_truncate(store: impl ScoreStore) {
             Some(text("B")),
             Some(text("a")),
             Some(text("a b")),
+            Some(text("a c")),
             Some(text("b")),
             None
         ],
         "tied groups in bytewise order, null last"
     );
 
+    // Ordered by key text, `["s:a b"]` and `["s:a c"]` come before `["s:a"]`: a backend
+    // that cuts on it keeps the wrong groups.
     let top = all.clone().with_limit(Some(2)).expect("with_limit");
     let got = stats(&store, &t, &top).await;
     assert_rows(&got, &aggregate_scores(&records, &top), "limit");

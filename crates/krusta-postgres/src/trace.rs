@@ -5,7 +5,7 @@
 //! to a trace, so they follow the shared rules exactly. Filters and aggregations are
 //! translated to SQL (attribute keys and values are always bound as parameters).
 
-mod aggregate;
+pub(crate) mod aggregate;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -31,20 +31,24 @@ const PROJECT_ID: &str = "krusta.project.id";
 
 /// A SQL fragment and its parameters, numbered `$1`, `$2`, ... in order.
 #[derive(Default)]
-struct Sql {
-    text: String,
-    params: Vec<Box<dyn ToSql + Sync + Send>>,
+pub(crate) struct Sql {
+    pub(crate) text: String,
+    pub(crate) params: Vec<Box<dyn ToSql + Sync + Send>>,
 }
 
 impl Sql {
-    fn push(&mut self, text: &str) -> &mut Self {
+    pub(crate) fn push(&mut self, text: &str) -> &mut Self {
         self.text.push_str(text);
         self
     }
 
     /// Appends `$n::<cast>` and binds `value` to it. The cast tells Postgres the type,
     /// which it cannot always infer (inside `->` or `strpos`, for example).
-    fn bind(&mut self, value: impl ToSql + Sync + Send + 'static, cast: &str) -> &mut Self {
+    pub(crate) fn bind(
+        &mut self,
+        value: impl ToSql + Sync + Send + 'static,
+        cast: &str,
+    ) -> &mut Self {
         self.params.push(Box::new(value));
         self.text.push('$');
         self.text.push_str(&self.params.len().to_string());

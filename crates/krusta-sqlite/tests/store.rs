@@ -637,6 +637,7 @@ async fn score_store_conforms() {
         tokio::time::sleep,
     )
     .await;
+    krusta_testkit::score_store::run_stats(|| SqliteStore::in_memory().unwrap()).await;
 }
 
 #[tokio::test]
@@ -645,6 +646,7 @@ async fn file_score_store_conforms() {
     let store = SqliteStore::open(&db.path).await.unwrap();
     krusta_testkit::score_store::run_all(|| store.clone()).await;
     krusta_testkit::score_store::run_queues(|| store.clone(), tokio::time::sleep).await;
+    krusta_testkit::score_store::run_stats(|| store.clone()).await;
 }
 
 /// Two stores on one file (two connections) holding the same fence race to begin the same

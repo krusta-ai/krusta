@@ -15,11 +15,12 @@
 use async_trait::async_trait;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
-    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord, ScoreSource,
-    ScoreTarget, check_entry_batch, check_experiment_batch, check_prune_limit, check_review_batch,
-    check_score_batch,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreAggregateQuery, ScoreFilter,
+    ScoreRecord, ScoreSource, ScoreTarget, check_entry_batch, check_experiment_batch,
+    check_prune_limit, check_review_batch, check_score_batch,
 };
 use krusta_core::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use krusta_core::observe::AggregateResult;
 use krusta_core::page::{EntryCursor, Page, PageRequest, QueueCursor, ScoreCursor};
 use krusta_core::principal::PrincipalKey;
 use krusta_core::time::Timestamp;
@@ -29,6 +30,8 @@ use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::{GenericClient, Row};
 
 use crate::{PostgresStore, annotation, db_error, get, pool_error};
+
+mod stats;
 
 /// The columns of `krusta_scores` that [`from_row`] reads, in order.
 const COLUMNS: &str = "created_at, record";
@@ -180,6 +183,29 @@ fn list_query(
         values.push(value);
         format!("${}", values.len())
     };
+    let mut conditions = filter_conditions(tenant, filter, &mut bind);
+    if let Some(cursor) = cursor {
+        // Same rows as `created_at < c OR (created_at = c AND id > i)`, written so the
+        // leading `created_at <= c` is an index range.
+        let at = bind(Box::new(cursor.created_at.as_millis()));
+        let id = bind(Box::new(cursor.id.as_str().to_owned()));
+        conditions.push(format!("created_at <= {at}"));
+        conditions.push(format!("(created_at < {at} OR id > {id})"));
+    }
+    let limit = bind(Box::new(limit));
+    let sql = format!(
+        "SELECT {COLUMNS} FROM krusta_scores WHERE {} ORDER BY created_at DESC, id LIMIT {limit}",
+        conditions.join(" AND ")
+    );
+    (sql, values)
+}
+
+/// A value to bind; `bind` takes it and returns its placeholder.
+type Bind<'a> = dyn FnMut(Box<dyn ToSql + Sync + Send>) -> String + 'a;
+
+/// The conditions on `krusta_scores` for the tenant and every field of `filter` that is
+/// set, to join with `AND`; each value goes through `bind`.
+fn filter_conditions(tenant: &TenantId, filter: &ScoreFilter, bind: &mut Bind<'_>) -> Vec<String> {
     let mut conditions = vec![format!(
         "tenant_id = {}",
         bind(Box::new(tenant.as_str().to_owned()))
@@ -216,20 +242,7 @@ fn list_query(
     if let Some(to) = filter.to {
         conditions.push(format!("created_at < {}", bind(Box::new(to.as_millis()))));
     }
-    if let Some(cursor) = cursor {
-        // Same rows as `created_at < c OR (created_at = c AND id > i)`, written so the
-        // leading `created_at <= c` is an index range.
-        let at = bind(Box::new(cursor.created_at.as_millis()));
-        let id = bind(Box::new(cursor.id.as_str().to_owned()));
-        conditions.push(format!("created_at <= {at}"));
-        conditions.push(format!("(created_at < {at} OR id > {id})"));
-    }
-    let limit = bind(Box::new(limit));
-    let sql = format!(
-        "SELECT {COLUMNS} FROM krusta_scores WHERE {} ORDER BY created_at DESC, id LIMIT {limit}",
-        conditions.join(" AND ")
-    );
-    (sql, values)
+    conditions
 }
 
 #[async_trait]
@@ -279,6 +292,14 @@ impl ScoreStore for PostgresStore {
         let (items, next_cursor) =
             page.split_overfetch(rows, |last| ScoreCursor::after(last).to_string());
         Ok(Page { items, next_cursor })
+    }
+
+    async fn score_stats(
+        &self,
+        tenant: &TenantId,
+        query: &ScoreAggregateQuery,
+    ) -> Result<AggregateResult> {
+        stats::score_stats(self, tenant, query).await
     }
 
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {

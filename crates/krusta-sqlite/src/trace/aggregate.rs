@@ -1,4 +1,5 @@
-//! `TraceStore::aggregate` in SQL (RFC 0013, "Aggregation").
+//! `TraceStore::aggregate` in SQL (RFC 0013, "Aggregation"), and the query shape that
+//! `ScoreStore::score_stats` (RFC 0017) shares with it.
 //!
 //! One query shape serves both passes:
 //!
@@ -108,9 +109,9 @@ fn unknown(what: &str) -> Error {
 
 /// `, p{i} AS (...), q{i} AS (...)` for each percentile measure `i`: the value at the
 /// nearest rank, `ceil(p * n / 100)`, among the measure's numbers in each group and bucket.
-fn percentiles(sql: &mut Sql, measures: &[Measure]) {
-    for (i, m) in measures.iter().enumerate() {
-        if let NumericAgg::Percentile { p } = m.agg() {
+fn percentiles(sql: &mut Sql, aggs: &[NumericAgg]) {
+    for (i, agg) in aggs.iter().enumerate() {
+        if let NumericAgg::Percentile { p } = agg {
             sql.push(&format!(
                 ", p{i} AS (SELECT g, k, m{i} AS v, \
                  ROW_NUMBER() OVER (PARTITION BY g, k ORDER BY m{i}) AS rn, \
@@ -126,10 +127,10 @@ fn percentiles(sql: &mut Sql, measures: &[Measure]) {
 }
 
 /// `SELECT b.g, b.k, <one aggregate per measure> FROM b <percentile joins>`.
-fn select(sql: &mut Sql, measures: &[Measure]) -> Result<()> {
+fn select(sql: &mut Sql, aggs: &[NumericAgg]) -> Result<()> {
     sql.push(" SELECT b.g, b.k");
-    for (i, m) in measures.iter().enumerate() {
-        let column = match m.agg() {
+    for (i, agg) in aggs.iter().enumerate() {
+        let column = match agg {
             NumericAgg::Sum => format!("SUM(b.m{i})"),
             NumericAgg::Avg => format!("AVG(b.m{i})"),
             NumericAgg::Min => format!("MIN(b.m{i})"),
@@ -140,8 +141,8 @@ fn select(sql: &mut Sql, measures: &[Measure]) -> Result<()> {
         sql.push(", ").push(&column);
     }
     sql.push(" FROM b");
-    for (i, m) in measures.iter().enumerate() {
-        if matches!(m.agg(), NumericAgg::Percentile { .. }) {
+    for (i, agg) in aggs.iter().enumerate() {
+        if matches!(agg, NumericAgg::Percentile { .. }) {
             sql.push(&format!(" LEFT JOIN q{i} ON q{i}.g = b.g AND q{i}.k = b.k"));
         }
     }
@@ -162,8 +163,8 @@ fn build(tenant: &str, query: &AggregateQuery, pass: &Pass) -> Result<Sql> {
         Pass::Top { .. } => {
             sql.push("0");
         }
-        Pass::Buckets { width_ns, .. } => {
-            sql.push("s.start_ns / ").bind(*width_ns);
+        Pass::Buckets { width, .. } => {
+            sql.push("s.start_ns / ").bind(*width);
         }
     }
     sql.push(" AS k");
@@ -180,6 +181,17 @@ fn build(tenant: &str, query: &AggregateQuery, pass: &Pass) -> Result<Sql> {
         .push(" AND s.start_ns < ")
         .bind(end);
     span_conditions(&mut sql, "s", query.filter())?;
+    let aggs: Vec<NumericAgg> = query.measures().iter().map(Measure::agg).collect();
+    finish(&mut sql, pass, &aggs, 0)?;
+    Ok(sql)
+}
+
+/// Ends a query whose `b0` the caller opened (`WITH b0 AS (SELECT <g> AS g, <k> AS k,
+/// <m0> AS m0, ..., <d0> AS d0, ... FROM ... WHERE ...`): closes it, keeps the chosen
+/// groups in a [`Pass::Buckets`], aggregates `aggs` by group and bucket, and in a
+/// [`Pass::Top`] keeps the first `fetch` groups. The first `ties` dimensions, `d0`,
+/// `d1`, ..., order groups tied on the first measure, bytewise with `NULL` last.
+pub(crate) fn finish(sql: &mut Sql, pass: &Pass, aggs: &[NumericAgg], ties: usize) -> Result<()> {
     sql.push("), b AS MATERIALIZED (SELECT * FROM b0");
     if let Pass::Buckets { groups, .. } = pass {
         let groups = serde_json::to_string(groups).map_err(|err| {
@@ -190,16 +202,22 @@ fn build(tenant: &str, query: &AggregateQuery, pass: &Pass) -> Result<Sql> {
             .push("))");
     }
     sql.push(")");
-    percentiles(&mut sql, query.measures());
-    select(&mut sql, query.measures())?;
+    percentiles(sql, aggs);
+    select(sql, aggs)?;
     sql.push(" GROUP BY b.g, b.k");
     if let Pass::Top { fetch } = pass {
-        sql.push(" ORDER BY 3 DESC NULLS LAST LIMIT ").bind(*fetch);
+        sql.push(" ORDER BY 3 DESC NULLS LAST");
+        for i in 0..ties {
+            // One value per group: `d{i}` is part of the group key.
+            sql.push(&format!(", MIN(b.d{i}) COLLATE BINARY NULLS LAST"));
+        }
+        sql.push(" LIMIT ").bind(*fetch);
     }
-    Ok(sql)
+    Ok(())
 }
 
-async fn run(store: &SqliteStore, sql: Sql, measures: usize) -> Result<Vec<GroupedRow>> {
+/// Runs a query from [`finish`] and reads its rows, with `measures` values each.
+pub(crate) async fn run(store: &SqliteStore, sql: Sql, measures: usize) -> Result<Vec<GroupedRow>> {
     store
         .call(move |conn| {
             let mut stmt = conn.prepare(&sql.text).map_err(Error::backend)?;
