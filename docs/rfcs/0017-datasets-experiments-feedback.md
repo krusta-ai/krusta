@@ -1294,8 +1294,9 @@ Rules:
    one, are kept when below `ratio * 2^63`, like the trace rule (`run_1` gives
    `0x37ddff8ee13f1e57`, kept at 22% and not at 21%). A run whose trace was not kept is
    not scored, since its score would point at nothing. "Kept" is asked of the agent's
-   trace exporter with `TraceExporter::keeps(&SamplingContext)` (trace id and root span),
-   a provided method that answers `true`; `SampledExporter` answers its sampler's decision
+   trace exporter with `TraceExporter::keeps(&SamplingContext)` (trace id and the root
+   span as exported, closed, since a sampler may read its status and usage), a provided
+   method that answers `true`; `SampledExporter` answers its sampler's decision
    and its inner exporter's, and the `Arc`/`Box` wrappers forward it.
 3. **Filters are validated when the agent is built**: an unknown field, `Gt` on a
    non-number, an empty `And`, or a depth above 8 is `invalid_input` from `build()`.
@@ -1364,16 +1365,18 @@ Rules:
 The hand-off, in `krusta_core::online` (not wire types: they stay in the process):
 
 ```rust
-/// A finished run handed to online scoring, with the scorers that selected it.
-#[non_exhaustive]
+/// A finished run handed to online scoring, with the scorers that selected it. Built with
+/// `OnlineRun::new(run, messages, spans, scorers) -> Result<Self>`: no scorer or more
+/// than 100 is `invalid_input`, a repeated name `conflict`. Read with getters or
+/// `into_parts`.
 pub struct OnlineRun {
-    pub run: Run,                    // ids, trace and root span ids, owner
-    pub messages: Vec<Message>,      // the run's input, then its new messages
-    pub spans: Vec<SpanRecord>,      // as exported; empty without tracing
-    pub scorers: Vec<OnlineScorer>,  // at least one, distinct by name
+    run: Run,                    // ids, trace and root span ids, owner
+    messages: Vec<Message>,      // the run's input, then its new messages
+    spans: Vec<SpanRecord>,      // as exported; empty without tracing
+    scorers: Vec<OnlineScorer>,  // 1 to 100, distinct by name
 }
 
-/// What became of a run handed over.
+/// What became of a run handed over. `#[must_use]`; a later variant is a run not taken.
 #[non_exhaustive]
 pub enum Handoff { Accepted, Full, Closed }
 
@@ -1387,7 +1390,12 @@ The agent builder takes the scorers and the worker (`AgentBuilder::online_scorer
 `AgentBuilder::online_scoring`); `build()` refuses scorers without a worker
 (`invalid_input`) and two scorers with one name (`conflict`). The worker,
 `krusta_evals::OnlineWorker`, implements `OnlineScoring` over a `ScoreStore`, with the
-limits of rule 4.
+limits of rule 4. With a `Queue` configured, the worker turns each `OnlineRun` into an
+`OnlineScoreJob` from its own task (`submit` only buffers, since `Queue::enqueue` is
+async) and drops the in-memory content: the job's consumer reads it back from the stores.
+For a run suspended and then resumed, `OnlineRun` holds the last segment: its trace and
+root span, the input it started from (the thread's history included) and the messages it
+added.
 
 ### Store traits (`krusta_core::connector`)
 

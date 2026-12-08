@@ -881,39 +881,89 @@ pub struct BackfillResponse {
 /// selected it. Not a wire type: it stays in the process. The agent builds it once the run
 /// completed, its spans were exported, and at least one of its [`OnlineScorer`]s
 /// [`selects`](OnlineScorer::selects) it.
+///
+/// For a run that was suspended and resumed, the run's ids (trace, root span) are those of
+/// its last segment, and so are the messages: the input that segment started from (the
+/// thread's history included) and the messages it added.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct OnlineRun {
-    /// The run, with its ids, its trace and root span ids (when traced) and its owner.
-    pub run: Run,
-    /// The conversation the scorers read: the run's input, then its new messages.
-    pub messages: Vec<Message>,
-    /// The run's spans, as exported; empty without tracing.
-    pub spans: Vec<SpanRecord>,
-    /// The scorers that selected the run, at least one, distinct by name.
-    pub scorers: Vec<OnlineScorer>,
+    run: Run,
+    messages: Vec<Message>,
+    spans: Vec<SpanRecord>,
+    scorers: Vec<OnlineScorer>,
 }
 
 impl OnlineRun {
-    /// A run to score with `scorers`.
-    #[must_use]
-    pub const fn new(
+    /// A run to score with `scorers`: `invalid_input` when there are none or more than
+    /// [`MAX_JOB_SCORERS`], `conflict` when two share a name.
+    ///
+    /// `messages` is the conversation the scorers read: the run's input, then its new
+    /// messages. `spans` are the run's spans as exported, empty without tracing.
+    pub fn new(
         run: Run,
         messages: Vec<Message>,
         spans: Vec<SpanRecord>,
         scorers: Vec<OnlineScorer>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        if scorers.is_empty() || scorers.len() > MAX_JOB_SCORERS {
+            return Err(Error::invalid_input(format!(
+                "an online run needs 1 to {MAX_JOB_SCORERS} scorers, got {}",
+                scorers.len()
+            )));
+        }
+        let mut names = std::collections::HashSet::new();
+        if let Some(repeated) = scorers
+            .iter()
+            .map(OnlineScorer::name)
+            .find(|name| !names.insert(*name))
+        {
+            return Err(Error::conflict(format!(
+                "online scorer `{repeated}` is given twice"
+            )));
+        }
+        Ok(Self {
             run,
             messages,
             spans,
             scorers,
-        }
+        })
+    }
+
+    /// The run, with its ids, its trace and root span ids (when traced) and its owner.
+    #[must_use]
+    pub const fn run(&self) -> &Run {
+        &self.run
+    }
+
+    /// The conversation the scorers read: the run's input, then its new messages.
+    #[must_use]
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// The run's spans, as exported; empty without tracing.
+    #[must_use]
+    pub fn spans(&self) -> &[SpanRecord] {
+        &self.spans
+    }
+
+    /// The scorers that selected the run: 1 to [`MAX_JOB_SCORERS`], distinct by name.
+    #[must_use]
+    pub fn scorers(&self) -> &[OnlineScorer] {
+        &self.scorers
+    }
+
+    /// The parts, in the order of [`new`](Self::new).
+    #[must_use]
+    pub fn into_parts(self) -> (Run, Vec<Message>, Vec<SpanRecord>, Vec<OnlineScorer>) {
+        (self.run, self.messages, self.spans, self.scorers)
     }
 }
 
-/// What became of a run handed to [`OnlineScoring::submit`].
+/// What became of a run handed to [`OnlineScoring::submit`]. A variant added later is a
+/// run that was not taken: treat it like [`Full`](Self::Full).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 #[non_exhaustive]
 pub enum Handoff {
     /// The worker took the run; it is scored later, off the run's path.
@@ -1392,6 +1442,39 @@ mod tests {
             runs.iter()
                 .all(|run| sampled(half, Some(&trace), run) == expected)
         );
+    }
+
+    fn always(name: &str) -> OnlineScorer {
+        let info = ScorerInfo::new(
+            ScorerName::try_from(name).unwrap(),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Code,
+            "always 1",
+        );
+        OnlineScorer::new(Arc::new(Always(info)), SampleRatio::try_from(1.0).unwrap())
+    }
+
+    #[test]
+    fn online_runs_need_distinct_scorers() {
+        let run = || Run::for_agent(AgentId::try_from("support").unwrap());
+        let made = |scorers| OnlineRun::new(run(), Vec::new(), Vec::new(), scorers);
+        let err = made(Vec::new()).unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::InvalidInput);
+        let err = made(vec![always("a"), always("b"), always("a")]).unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::Conflict);
+        let too_many = (0..=MAX_JOB_SCORERS)
+            .map(|i| always(&format!("s{i}")))
+            .collect();
+        assert_eq!(
+            made(too_many).unwrap_err().code(),
+            crate::error::ErrorCode::InvalidInput
+        );
+        let ok = made(vec![always("a"), always("b")]).unwrap();
+        let names: Vec<&str> = ok.scorers().iter().map(|s| s.name().as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        let (_, messages, spans, scorers) = ok.into_parts();
+        assert!(messages.is_empty() && spans.is_empty());
+        assert_eq!(scorers.len(), 2);
     }
 
     #[test]

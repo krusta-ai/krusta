@@ -22,6 +22,9 @@ use crate::trace::{Sampler, SamplingContext, SpanRecord, TraceId, UnixNanos, att
 /// - Exporting an empty batch succeeds.
 /// - One trace may arrive over several batches (the late spans of a cancelled run).
 /// - `shutdown` may be called more than once; each call succeeds.
+/// - `keeps` depends only on its context and agrees with what `export` keeps for a batch
+///   with that trace's closed root span; a wrapper answers for its inner exporter, and an
+///   exporter that fans out to several answers whether any of them keeps the trace.
 #[async_trait]
 pub trait TraceExporter: Send + Sync {
     /// Exports a batch of spans.
@@ -31,11 +34,13 @@ pub trait TraceExporter: Send + Sync {
     /// exporter decides. Online scoring (RFC 0017) skips a run whose trace is not kept,
     /// since its score would point at nothing. Provided: `true`.
     /// [`SampledExporter`] answers its sampler's decision; a wrapper answers its inner
-    /// exporter's.
+    /// exporter's. The answer matches `export` when `context` carries the root span as
+    /// exported (closed, with its status and usage), since a sampler may read them.
     fn keeps(&self, context: &SamplingContext<'_>) -> bool {
         let _ = context;
         true
     }
+
     /// Flushes buffers before the process exits.
     async fn shutdown(&self) -> Result<()> {
         Ok(())
