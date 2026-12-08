@@ -31,6 +31,8 @@ CREATE INDEX IF NOT EXISTS krusta_queue_entries_added
 CREATE INDEX IF NOT EXISTS krusta_queue_entries_status
     ON krusta_queue_entries (tenant_id, queue_id, status, added_at, trace_id);
 
--- `submit_review` deletes a reviewer's records of one trace in one queue.
+-- `submit_review` deletes a reviewer's records of one trace in one queue. Only reviews
+-- have a `queue_id`, so the index holds only them. Building it blocks writes to
+-- `krusta_scores` until the migration commits.
 CREATE INDEX IF NOT EXISTS krusta_scores_review
-    ON krusta_scores (tenant_id, queue_id, trace_id, author);
+    ON krusta_scores (tenant_id, queue_id, trace_id) WHERE queue_id IS NOT NULL;

@@ -1735,6 +1735,80 @@ async fn score_store_conforms() {
     db.drop().await;
 }
 
+/// A database at score version 1 (scores, no queues) migrates to version 2: its scores
+/// stay and queues work.
+#[tokio::test]
+async fn migrate_adds_queues_to_score_version_1() {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::{
+        AnnotationQueue, CreateQueueRequest, EntryTarget, RubricField, RubricKind, ScoreRecord,
+        ScoreSource, ScoreTarget,
+    };
+    use krusta_core::id::{AnnotationQueueId, ScorerName};
+    use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let store = store(&db).await;
+    let tenant = TenantId::local();
+    let graded = Score::new(
+        ScorerName::try_from("ok").unwrap(),
+        ScoreValue::ONE,
+        ScoreDirection::HigherIsBetter,
+        ScorerKind::Human,
+    );
+    let target = ScoreTarget::Run {
+        run_id: RunId::try_from("run_1").unwrap(),
+    };
+    let record = ScoreRecord::new(
+        tenant.clone(),
+        target,
+        ScoreSource::Feedback,
+        graded,
+        None,
+        Timestamp(1),
+    )
+    .unwrap();
+    store
+        .put_scores(&tenant, std::slice::from_ref(&record))
+        .await
+        .unwrap();
+    // Back to score version 1: what migration 2 adds is gone.
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "DROP TABLE krusta_annotation_queues, krusta_queue_entries; \
+             DROP INDEX krusta_scores_review; \
+             UPDATE krusta_schema_versions SET version = 1 WHERE component = 'score';",
+        )
+        .await
+        .unwrap();
+
+    store.migrate().await.unwrap();
+    assert_eq!(schema_version(&db, "score").await, Some(2));
+    assert_eq!(
+        store.get_score(&tenant, &record.id).await.unwrap(),
+        Some(record)
+    );
+    let field = RubricField::new(ScorerName::try_from("ok").unwrap(), RubricKind::Boolean);
+    let queue = AnnotationQueue::new(
+        tenant.clone(),
+        AnnotationQueueId::generate(),
+        CreateQueueRequest::new("review", vec![field]),
+        Timestamp(2),
+    );
+    store.put_queue(&queue).await.unwrap();
+    let trace = krusta_core::trace::TraceId::from_u128(1);
+    store
+        .add_to_queue(&tenant, &queue.id, &[EntryTarget::new(trace, None)])
+        .await
+        .unwrap();
+    db.drop().await;
+}
+
 /// A store with one queue and one entry whose status (`skipped`) a newer version wrote.
 async fn skipped_entry(
     db: &TestDb,

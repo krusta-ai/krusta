@@ -3,9 +3,9 @@
 //! `krusta_queue_entries`, each row with the whole record as `json` and copies of the
 //! fields that keys, order and filters read.
 //!
-//! Writes that need the queue to exist lock its row `FOR SHARE` first, and
-//! `delete_queue` deletes that row before the entries, so an entry is never added to (or
-//! left behind by) a queue being deleted. `submit_review` then locks the entry row
+//! Writes that need the queue to exist lock its row `FOR KEY SHARE` first (which blocks
+//! deleting it, not editing it), and `delete_queue` deletes that row before the entries,
+//! so an entry is never added to (or left behind by) a queue being deleted. `submit_review` then locks the entry row
 //! `FOR UPDATE` and, in the same transaction, deletes the reviewer's earlier records,
 //! writes the new ones and marks the entry, so two reviews of one entry run one after the
 //! other. Every lock is taken queue first, then entry, so these writes cannot deadlock.
@@ -31,7 +31,7 @@ async fn lock_queue<C: GenericClient + Sync>(
     queue: &AnnotationQueueId,
 ) -> Result<()> {
     tx.query_opt(
-        "SELECT 1 FROM krusta_annotation_queues WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+        "SELECT 1 FROM krusta_annotation_queues WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
         &[&tenant.as_str(), &queue.as_str()],
     )
     .await
@@ -298,6 +298,7 @@ pub(crate) async fn list_entries(
         return Err(Error::not_found("annotation queue", queue));
     }
     let rows = tx.query(&sql, &params).await.map_err(db_error)?;
+    // Nothing was written: dropping `tx` rolls the read-only transaction back.
     rows.iter()
         .map(|row| get::<Json<QueueEntry>>(row, 0).map(|Json(entry)| entry))
         .collect()
