@@ -1282,19 +1282,21 @@ pub struct FilterField(/* enum of the above */);
 
 Rules:
 
-1. **Off the run's path.** When a run finishes, the agent hands the run (its messages and
-   spans) to the online scoring worker through a bounded channel and returns. A full
-   channel drops the work and counts it in a metric; it never waits.
+1. **Off the run's path.** When a run completes, the agent hands the run (its messages and
+   spans, as an `OnlineRun`) to the online scoring worker with `OnlineScoring::submit`,
+   which puts it on a bounded channel and returns. A full channel drops the work and
+   counts it in a metric; it never waits. Only completed runs are scored: a failed,
+   cancelled or suspended run has no answer to grade.
 2. **Sampled from the trace id**, with the same rule as `Sampler::ratio` (the last 8
    bytes of the id against the ratio), so a scorer at 10% and another at 10% score the
    same runs and a scorer at 20% scores those plus others. Without tracing, the run id is
    hashed instead: the first 8 bytes of its SHA-256, read big-endian and shifted right by
    one, are kept when below `ratio * 2^63`, like the trace rule (`run_1` gives
-   `0x37ddff8ee13f1e57`, kept at 22% and not at 21%). A run whose trace was not kept is not
-   scored, since its score would point at nothing. "Kept" is decided by the app's
-   configured trace `Sampler` (the one `SampledExporter` uses), which the agent already
-   consults for the root span; with several exporters, a trace is kept when any of
-   them keeps it.
+   `0x37ddff8ee13f1e57`, kept at 22% and not at 21%). A run whose trace was not kept is
+   not scored, since its score would point at nothing. "Kept" is asked of the agent's
+   trace exporter with `TraceExporter::keeps(&SamplingContext)` (trace id and root span),
+   a provided method that answers `true`; `SampledExporter` answers its sampler's decision
+   and its inner exporter's, and the `Arc`/`Box` wrappers forward it.
 3. **Filters are validated when the agent is built**: an unknown field, `Gt` on a
    non-number, an empty `And`, or a depth above 8 is `invalid_input` from `build()`.
    At run time a missing field makes its comparison false (`Exists` exists for that).
@@ -1323,10 +1325,12 @@ Rules:
    that tenant and writes scores there only. A run whose content is not stored (content
    capture off) is recorded as `not_scorable` in a metric, never guessed.
 5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
-   names and descriptions: `GET /v1/scorers` lists them by name (RFC 0016's
-   `ScorerInfo`, in a page with no cursor, to any authenticated caller, like the
-   agents), and a
-   stored score whose scorer is not registered is still shown, by name.
+   names and descriptions. The scorers of each agent's `OnlineScorer`s
+   (`AgentRunner::online_scorers`, provided: none) are registered too when the server is
+   built; a name already registered for another scorer (not the same `Arc`) makes
+   `build()` fail with `conflict`. `GET /v1/scorers` lists them all by name (RFC 0016's
+   `ScorerInfo`, in a page with no cursor, to any authenticated caller, like the agents),
+   and a stored score whose scorer is not registered is still shown, by name.
 6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a
    `BackfillRequest { filter, limit, cursor }`: a trace filter of RFC 0013, a required
    `limit` of jobs, 1 to 10 000, and an optional `cursor`)
@@ -1356,6 +1360,34 @@ Rules:
     rule 6; filters on stored ids (tenant, project, agent, thread, resource, user) are
     applied. A trace whose `TraceSummary.run_ids` is incomplete (RFC 0013 keeps at most
     64) is backfilled for the runs listed and counted as partial.
+
+The hand-off, in `krusta_core::online` (not wire types: they stay in the process):
+
+```rust
+/// A finished run handed to online scoring, with the scorers that selected it.
+#[non_exhaustive]
+pub struct OnlineRun {
+    pub run: Run,                    // ids, trace and root span ids, owner
+    pub messages: Vec<Message>,      // the run's input, then its new messages
+    pub spans: Vec<SpanRecord>,      // as exported; empty without tracing
+    pub scorers: Vec<OnlineScorer>,  // at least one, distinct by name
+}
+
+/// What became of a run handed over.
+#[non_exhaustive]
+pub enum Handoff { Accepted, Full, Closed }
+
+/// Takes finished runs to score; never waits and never fails the run.
+pub trait OnlineScoring: Send + Sync + Debug {
+    fn submit(&self, run: OnlineRun) -> Handoff;
+}
+```
+
+The agent builder takes the scorers and the worker (`AgentBuilder::online_scorer` and
+`AgentBuilder::online_scoring`); `build()` refuses scorers without a worker
+(`invalid_input`) and two scorers with one name (`conflict`). The worker,
+`krusta_evals::OnlineWorker`, implements `OnlineScoring` over a `ScoreStore`, with the
+limits of rule 4.
 
 ### Store traits (`krusta_core::connector`)
 
@@ -1727,11 +1759,11 @@ pub struct CreateExperimentRequest {
     /// Default: the dataset's latest version; a dataset with no version is
     /// `invalid_input`.
     pub dataset_version: Option<DatasetVersion>,
-    /// `agent` (registered in the app) or `scorer` (registered with `ServerBuilder::scorer`);
-    /// `custom` and `workflow` are `unsupported` on the server.
+    /// `agent` (registered in the app) or `scorer` (registered with
+    /// `ServerBuilder::scorer`); `custom` and `workflow` are `unsupported` on the server.
     pub target: ExperimentTarget,
-    /// 1 to 20 distinct scorers registered with `ServerBuilder::scorer`; an unknown or repeated
-    /// name is `invalid_input`.
+    /// 1 to 20 distinct scorers registered with `ServerBuilder::scorer`; an unknown or
+    /// repeated name is `invalid_input`.
     pub scorers: Vec<ScorerName>,
     /// Defaults as in `ExperimentConfig`.
     pub config: Option<ExperimentConfig>,

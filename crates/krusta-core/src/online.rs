@@ -50,10 +50,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::id::{AgentId, ProjectId, ResourceId, RunId, ScorerName, TenantId, ThreadId, UserId};
+use crate::message::Message;
 use crate::observe::TraceFilter;
+use crate::run::Run;
 use crate::runner::RequestContext;
 use crate::score::Scorer;
-use crate::trace::{SampleRatio, SpanId, TraceId, ratio_keeps, ratio_keeps_bits};
+use crate::trace::{SampleRatio, SpanId, SpanRecord, TraceId, ratio_keeps, ratio_keeps_bits};
 
 /// Deepest nesting of an [`EligibilityFilter`]: a filter with no children has depth 1.
 pub const MAX_FILTER_DEPTH: usize = 8;
@@ -875,10 +877,92 @@ pub struct BackfillResponse {
     pub next_cursor: Option<String>,
 }
 
+/// A finished run handed to online scoring (RFC 0017, rule 1), with the scorers that
+/// selected it. Not a wire type: it stays in the process. The agent builds it once the run
+/// completed, its spans were exported, and at least one of its [`OnlineScorer`]s
+/// [`selects`](OnlineScorer::selects) it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct OnlineRun {
+    /// The run, with its ids, its trace and root span ids (when traced) and its owner.
+    pub run: Run,
+    /// The conversation the scorers read: the run's input, then its new messages.
+    pub messages: Vec<Message>,
+    /// The run's spans, as exported; empty without tracing.
+    pub spans: Vec<SpanRecord>,
+    /// The scorers that selected the run, at least one, distinct by name.
+    pub scorers: Vec<OnlineScorer>,
+}
+
+impl OnlineRun {
+    /// A run to score with `scorers`.
+    #[must_use]
+    pub const fn new(
+        run: Run,
+        messages: Vec<Message>,
+        spans: Vec<SpanRecord>,
+        scorers: Vec<OnlineScorer>,
+    ) -> Self {
+        Self {
+            run,
+            messages,
+            spans,
+            scorers,
+        }
+    }
+}
+
+/// What became of a run handed to [`OnlineScoring::submit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Handoff {
+    /// The worker took the run; it is scored later, off the run's path.
+    Accepted,
+    /// The worker's queue is full: the run is dropped, and counted. Nothing waits.
+    Full,
+    /// The worker has shut down: the run is dropped.
+    Closed,
+}
+
+/// Takes finished runs to score, off the run's path (RFC 0017, rule 1). The agent calls
+/// [`submit`](Self::submit) after a run completes; `krusta-evals` has the worker.
+///
+/// Contract: `submit` never waits (no lock held across I/O, no `await`) and never fails
+/// the run: a full or closed worker answers [`Handoff::Full`] or [`Handoff::Closed`] and
+/// drops the run.
+///
+/// ```
+/// use std::sync::Mutex;
+///
+/// use krusta_core::online::{Handoff, OnlineRun, OnlineScoring};
+///
+/// /// Keeps the runs, for a test.
+/// #[derive(Debug, Default)]
+/// struct Collect(Mutex<Vec<OnlineRun>>);
+///
+/// impl OnlineScoring for Collect {
+///     fn submit(&self, run: OnlineRun) -> Handoff {
+///         match self.0.lock() {
+///             Ok(mut runs) => {
+///                 runs.push(run);
+///                 Handoff::Accepted
+///             }
+///             Err(_) => Handoff::Closed,
+///         }
+///     }
+/// }
+/// ```
+pub trait OnlineScoring: Send + Sync + fmt::Debug {
+    /// Hands `run` over, without waiting.
+    fn submit(&self, run: OnlineRun) -> Handoff;
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<OnlineScorer>();
     assert_send_sync::<EligibilityFilter>();
+    assert_send_sync::<OnlineRun>();
+    assert_send_sync::<std::sync::Arc<dyn OnlineScoring>>();
 };
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ use crate::page::{Page, PageRequest};
 use crate::principal::PrincipalKey;
 use crate::run::{Run, RunStatus};
 use crate::time::Timestamp;
-use crate::trace::{SpanRecord, TraceId, UnixNanos};
+use crate::trace::{SamplingContext, SpanRecord, TraceId, UnixNanos};
 
 macro_rules! forward {
     ($($wrapper:ident),*) => {$(
@@ -386,6 +386,9 @@ macro_rules! forward {
         impl<T: TraceExporter + ?Sized> TraceExporter for $wrapper<T> {
             async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
                 (**self).export(spans).await
+            }
+            fn keeps(&self, context: &SamplingContext<'_>) -> bool {
+                (**self).keeps(context)
             }
             async fn shutdown(&self) -> Result<()> {
                 (**self).shutdown().await
