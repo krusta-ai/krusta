@@ -1719,11 +1719,14 @@ Experiments started through the server run in the server process, on a task that
 outlives the request, with `ExperimentRunner::run`. Their runs are stored like any
 other (with `Run.experiment` set) but are not live runs of RFC 0012's run manager: they
 stream to no client, so an experiment's load is bounded by its `concurrency` and by the
-experiments a tenant runs at once. A tenant runs at most 4 experiments at once on one
-server (`ServerBuilder::max_experiments_per_tenant`); one more answers `rate_limited`,
-whatever the target, so scorer-target experiments that start no runs are bounded too.
+experiments running at once. A tenant runs at most 4 experiments at once on one server
+(`ServerBuilder::max_experiments_per_tenant`), and one server at most 16 across all
+tenants (`ServerBuilder::max_experiments`); one more answers `rate_limited`, whatever
+the target, so scorer-target experiments that start no runs are bounded too. The body is
+read up to twice the request's cap (512 KiB) before it is parsed.
 The route answers `201` with the experiment once it runs (or is already over), so it can
-be read right away; an unknown agent or scorer is `invalid_input`, and a server without
+be read right away; an unknown agent or scorer is `invalid_input`, and so is an agent
+target with a `version` (the server records the version that ran). A server without
 dataset, experiment and score stores answers `unsupported`. Scorers are registered with
 `ServerBuilder::scorer` until `App::scorer` arrives with online scoring.
 
@@ -1885,3 +1888,11 @@ Order, one concern per PR:
    item results and datasets are kept until deleted: they are deliberate work, not
    telemetry. Open: should deleting a trace by retention also delete its scores at once,
    rather than at their own age?
+4. **Waiting for an experiment to start.** `POST /v1/experiments` answers when the
+   runner's `experiment_started` event arrives. The runner's event queue drops its oldest
+   events when full, so a run that floods it before that event is delivered makes the
+   request wait for `experiment_finished`, that is the whole run. Lifecycle events could
+   bypass the drop-oldest policy.
+5. **Shutdown.** Experiments started on a server are not tracked when it shuts down:
+   their runs are abandoned, and recovery fails them as "server stopped" once their lease
+   lapses. A graceful shutdown could cancel them, so they end `cancelled` at once.

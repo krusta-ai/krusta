@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
@@ -38,14 +38,17 @@ use crate::state::ServerState;
 
 mod start;
 
-pub(crate) use start::{DEFAULT_MAX_EXPERIMENTS_PER_TENANT, Slots};
+pub(crate) use start::{DEFAULT_MAX_EXPERIMENTS, DEFAULT_MAX_EXPERIMENTS_PER_TENANT, Slots};
 
 /// The experiment routes, under `/v1`.
 pub(crate) fn routes() -> Router<ServerState> {
     Router::new()
         .route(
             "/experiments",
-            get(list_experiments).post(start::start_experiment),
+            get(list_experiments).merge(
+                post(start::start_experiment)
+                    .layer(DefaultBodyLimit::max(start::MAX_START_BODY_BYTES)),
+            ),
         )
         .route("/experiments/compare", post(compare_experiments))
         .route(

@@ -23,21 +23,28 @@ pub(crate) struct TraceConfig {
 }
 
 /// The stores of RFC 0017, each optional, the scorers registered on the server and how
-/// many experiments a tenant runs at once.
+/// many experiments run at once, per tenant and on the whole server.
 pub(crate) struct EvalStores {
     pub(crate) datasets: Option<Arc<dyn DatasetStore>>,
     pub(crate) scores: Option<Arc<dyn ScoreStore>>,
     pub(crate) experiments: Option<Arc<dyn ExperimentStore>>,
     pub(crate) scorers: BTreeMap<ScorerName, Arc<dyn Scorer>>,
     pub(crate) max_experiments_per_tenant: usize,
+    pub(crate) max_experiments: usize,
 }
 
 impl EvalStores {
-    /// Checks the settings: `max_experiments_per_tenant` must be at least 1.
+    /// Checks the settings: `max_experiments_per_tenant` and `max_experiments` must be at
+    /// least 1.
     pub(crate) fn validate(&self) -> krusta_core::Result<()> {
         if self.max_experiments_per_tenant == 0 {
             return Err(krusta_core::Error::invalid_input(
                 "max_experiments_per_tenant must be at least 1",
+            ));
+        }
+        if self.max_experiments == 0 {
+            return Err(krusta_core::Error::invalid_input(
+                "max_experiments must be at least 1",
             ));
         }
         Ok(())
@@ -52,6 +59,7 @@ impl Default for EvalStores {
             experiments: None,
             scorers: BTreeMap::new(),
             max_experiments_per_tenant: crate::experiments::DEFAULT_MAX_EXPERIMENTS_PER_TENANT,
+            max_experiments: crate::experiments::DEFAULT_MAX_EXPERIMENTS,
         }
     }
 }
@@ -103,6 +111,7 @@ impl ServerState {
             experiments,
             scorers,
             max_experiments_per_tenant,
+            max_experiments,
         } = evals;
         let TraceConfig {
             store: traces,
@@ -120,7 +129,7 @@ impl ServerState {
                 scores,
                 experiments,
                 scorers,
-                experiment_slots: Arc::new(Slots::new(max_experiments_per_tenant)),
+                experiment_slots: Arc::new(Slots::new(max_experiments_per_tenant, max_experiments)),
             }),
         }
     }

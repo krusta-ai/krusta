@@ -480,7 +480,7 @@ export interface paths {
         put?: never;
         /**
          * Start an experiment on the server
-         * @description Runs a registered agent, or a scorer registered on the server (to calibrate it), over a dataset version (default: the latest) in the server process, scoring each item with registered scorers. Answers once the experiment runs; follow it with `GET /v1/experiments/{experiment_id}`. An unknown agent or scorer is 400 invalid_input, a `custom` or `workflow` target 501 unsupported, and a tenant already running its limit of experiments on this server (default 4) 429 rate_limited. Answers 501 unsupported when the server keeps no datasets, experiments or scores.
+         * @description Runs a registered agent, or a scorer registered on the server (to calibrate it), over a dataset version (default: the latest) in the server process, scoring each item with registered scorers. Answers once the experiment runs; follow it with `GET /v1/experiments/{experiment_id}`. An unknown agent or scorer, or an agent target with a `version`, is 400 invalid_input, a `custom` or `workflow` target 501 unsupported, and a tenant already running its limit of experiments on this server (default 4), or a server running its limit across all tenants (default 16), 429 rate_limited. Answers 501 unsupported when the server keeps no datasets, experiments or scores.
          */
         post: operations["startExperiment"];
         delete?: never;

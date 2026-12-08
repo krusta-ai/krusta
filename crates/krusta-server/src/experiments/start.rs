@@ -8,6 +8,13 @@
 //! experiment right away. From then on the experiment is the runner's: it is leased and
 //! renewed, a cancel reaches it through the store, and recovery fails it if this server
 //! stops.
+//!
+//! The answer waits for the runner's `experiment_started` event. The runner's event queue
+//! drops its oldest events when full, so in a run that floods it before the event is
+//! delivered the answer falls back to `experiment_finished`, or to the run's result: the
+//! request then waits for the whole run (an open question in RFC 0017). Runs started here
+//! are not tracked on shutdown: a server that stops leaves them to recovery, which fails
+//! them once their lease lapses.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,8 +27,9 @@ use krusta_core::connector::{DatasetStore, ExperimentStore, RunStore, ScoreStore
 use krusta_core::dataset::DatasetVersion;
 use krusta_core::experiment::{
     CreateExperimentRequest, Experiment, ExperimentEvent, ExperimentTarget,
+    MAX_EXPERIMENT_REQUEST_BYTES,
 };
-use krusta_core::id::TenantId;
+use krusta_core::id::{DatasetId, TenantId};
 use krusta_core::runner::RequestContext;
 use krusta_core::score::Scorer;
 use krusta_core::{Error, Result};
@@ -39,33 +47,57 @@ use crate::state::ServerState;
 /// How many experiments a tenant runs at once on one server, by default.
 pub(crate) const DEFAULT_MAX_EXPERIMENTS_PER_TENANT: usize = 4;
 
-/// The experiments each tenant runs on this server, bounded per tenant.
+/// The largest `POST /v1/experiments` body read: twice the request's own cap
+/// ([`MAX_EXPERIMENT_REQUEST_BYTES`]), which `validate` measures compact, so pretty
+/// printed JSON still fits.
+pub(super) const MAX_START_BODY_BYTES: usize = 2 * MAX_EXPERIMENT_REQUEST_BYTES;
+
+/// How many experiments one server runs at once, across all tenants, by default.
+pub(crate) const DEFAULT_MAX_EXPERIMENTS: usize = 16;
+
+/// The experiments running on this server, bounded per tenant and in total.
 #[derive(Debug)]
 pub(crate) struct Slots {
-    max: usize,
-    running: Mutex<HashMap<TenantId, usize>>,
+    per_tenant: usize,
+    total: usize,
+    running: Mutex<Running>,
+}
+
+/// How many experiments run, in total and per tenant.
+#[derive(Debug, Default)]
+struct Running {
+    total: usize,
+    tenants: HashMap<TenantId, usize>,
 }
 
 impl Slots {
-    pub(crate) fn new(max: usize) -> Self {
+    pub(crate) fn new(per_tenant: usize, total: usize) -> Self {
         Self {
-            max,
-            running: Mutex::new(HashMap::new()),
+            per_tenant,
+            total,
+            running: Mutex::new(Running::default()),
         }
     }
 
     /// Takes a slot of `tenant`, held until the returned guard drops. `rate_limited`
-    /// when the tenant already runs the most it may.
+    /// when the tenant, or the whole server, already runs the most it may.
     fn take(self: &Arc<Self>, tenant: &TenantId) -> Result<Slot> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = running.entry(tenant.clone()).or_default();
-        if *count >= self.max {
+        if running.total >= self.total {
+            return Err(Error::rate_limited(format!(
+                "this server already runs {} experiments; retry when one ends",
+                self.total
+            )));
+        }
+        let count = running.tenants.entry(tenant.clone()).or_default();
+        if *count >= self.per_tenant {
             return Err(Error::rate_limited(format!(
                 "this tenant already runs {} experiments; retry when one ends",
-                self.max
+                self.per_tenant
             )));
         }
         *count += 1;
+        running.total += 1;
         Ok(Slot {
             slots: Arc::clone(self),
             tenant: tenant.clone(),
@@ -86,10 +118,11 @@ impl Drop for Slot {
             .running
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = running.get_mut(&self.tenant) {
+        running.total = running.total.saturating_sub(1);
+        if let Some(count) = running.tenants.get_mut(&self.tenant) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                running.remove(&self.tenant);
+                running.tenants.remove(&self.tenant);
             }
         }
     }
@@ -132,6 +165,8 @@ pub(super) async fn start_experiment(
         .take(&context.caller.scope.tenant_id)?;
 
     let (started, answer) = oneshot::channel();
+    let dataset_id = request.dataset_id.clone();
+    let name = request.name.clone();
     let mut builder = ExperimentRunner::builder(target)
         .name(request.name)
         .dataset(request.dataset_id, version)
@@ -150,7 +185,7 @@ pub(super) async fn start_experiment(
         async move {
             let report = runner.run(CancellationToken::new()).await;
             drop(slot);
-            log_end(&report);
+            log_end(&report, &dataset_id, &name);
             report
         }
         .in_current_span(),
@@ -161,10 +196,19 @@ pub(super) async fn start_experiment(
 
 /// The registered agent or scorer that `target` names. A target the server cannot run
 /// (`custom`, `workflow`, a variant of a newer version) is `unsupported`; an unknown
-/// agent or scorer, the caller's input, is `invalid_input`.
+/// agent or scorer, the caller's input, is `invalid_input`, and so is an agent `version`:
+/// the server records the version that ran, the caller does not pick one.
 fn target(state: &ServerState, target: &ExperimentTarget) -> Result<Arc<dyn EvalTarget>> {
     match target {
-        ExperimentTarget::Agent { agent_id, .. } => {
+        ExperimentTarget::Agent {
+            version: Some(_), ..
+        } => Err(Error::invalid_input(
+            "an agent target takes no `version`: the server records the version that ran",
+        )),
+        ExperimentTarget::Agent {
+            agent_id,
+            version: None,
+        } => {
             let agent = state.agent(agent_id).ok_or_else(|| {
                 Error::invalid_input(format!("no agent `{agent_id}` is registered"))
             })?;
@@ -255,10 +299,10 @@ async fn first_state(
 }
 
 /// Logs how an experiment started on the server ended.
-fn log_end(report: &Result<ExperimentReport>) {
+fn log_end(report: &Result<ExperimentReport>, dataset_id: &DatasetId, name: &str) {
     match report {
         Ok(report) => log_ended(&report.experiment),
-        Err(err) => log_failed(err),
+        Err(err) => log_failed(err, dataset_id, name),
     }
 }
 
@@ -270,6 +314,6 @@ fn log_ended(experiment: &Experiment) {
     );
 }
 
-fn log_failed(err: &Error) {
-    tracing::warn!(error = %err, "experiment failed to run");
+fn log_failed(err: &Error, dataset_id: &DatasetId, name: &str) {
+    tracing::warn!(error = %err, %dataset_id, name, "experiment failed to run");
 }

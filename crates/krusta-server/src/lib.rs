@@ -289,6 +289,14 @@ impl ServerBuilder {
         self
     }
 
+    /// How many experiments this server runs at once, across all tenants (RFC 0017); one
+    /// more answers `rate_limited`. Default 16. Zero makes [`build`](Self::build) fail
+    /// with `invalid_input`.
+    pub fn max_experiments(mut self, max: usize) -> Self {
+        self.evals.max_experiments = max;
+        self
+    }
+
     /// Records audit events in `sink` (RFC 0011). Without a sink nothing is recorded.
     ///
     /// - Each approval or rejection of a pending tool call, before the agent resumes: a

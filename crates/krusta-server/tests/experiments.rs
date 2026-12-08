@@ -560,6 +560,11 @@ async fn only_tenant_owners_may_use_experiments() {
             "/v1/experiments/compare".to_owned(),
             Some(json!({"baseline": id, "experiments": ["exp_2"]})),
         ),
+        (
+            Method::POST,
+            "/v1/experiments".to_owned(),
+            Some(json!({"name": "start"})),
+        ),
         // Refused before the query or body is read.
         (Method::GET, "/v1/experiments?limit=0".to_owned(), None),
         (
