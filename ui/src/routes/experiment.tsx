@@ -1,18 +1,46 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, GitCompare, Square, Trash2 } from "lucide-react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { Link, useParams } from "@tanstack/react-router";
+import { ChevronDown, ChevronRight, GitCompare, Square } from "lucide-react";
 import { Fragment, useState } from "react";
-import { cancelExperiment, deleteExperiment, getExperiment, listExperimentItems } from "@/api/client";
+import {
+  cancelExperiment,
+  deleteExperiment,
+  getExperiment,
+  listExperimentItems,
+} from "@/api/client";
 import { EXPERIMENTS_KEY } from "@/api/queries";
 import type { Experiment, ItemResult, ScoreDirection } from "@/api/types";
 import { ErrorNotice, Json } from "@/components/common";
-import { ExperimentBadge, ItemScoreCell, MeanChip } from "@/components/experiments/parts";
-import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
+import {
+  ExperimentBadge,
+  ItemScoreCell,
+  MeanChip,
+} from "@/components/experiments/parts";
+import {
+  CrumbSep,
+  EmptyState,
+  PageBody,
+  PageTitle,
+  TopBar,
+} from "@/components/page";
 import { StoreError } from "@/components/store-error";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
+import { DeleteRecord } from "@/components/delete-record";
 import { Button } from "@/components/ui/button";
-import { isTerminal, itemScore, itemsPoll, pollsAfter, progress, targetLabel } from "@/lib/experiments";
+import {
+  isTerminal,
+  itemScore,
+  itemsPoll,
+  pollsAfter,
+  progress,
+  targetLabel,
+} from "@/lib/experiments";
 import { formatDuration } from "@/lib/trace";
 import { cn } from "@/lib/utils";
 
@@ -30,15 +58,27 @@ export function ExperimentPage() {
     queryFn: ({ signal }) => getExperiment(experimentId, signal),
     // A passing failure keeps polling; an experiment deleted elsewhere is not polled into 404s.
     refetchInterval: (q) =>
-      pollsAfter(q.state.error) && q.state.data && !isTerminal(q.state.data.status) ? POLL_MS : false,
+      pollsAfter(q.state.error) &&
+      q.state.data &&
+      !isTerminal(q.state.data.status)
+        ? POLL_MS
+        : false,
   });
-  const running = experiment.data !== undefined && !isTerminal(experiment.data.status);
+  const running =
+    experiment.data !== undefined && !isTerminal(experiment.data.status);
   const items = useInfiniteQuery({
     queryKey: [...EXPERIMENTS_KEY, "items", experimentId],
     queryFn: async ({ pageParam, signal }) => {
       // When the page was asked for (see `itemsPoll`).
       const askedAt = Date.now();
-      return { ...(await listExperimentItems(experimentId, { limit: PAGE_SIZE, cursor: pageParam }, signal)), askedAt };
+      return {
+        ...(await listExperimentItems(
+          experimentId,
+          { limit: PAGE_SIZE, cursor: pageParam },
+          signal,
+        )),
+        askedAt,
+      };
     },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
@@ -76,25 +116,39 @@ export function ExperimentPage() {
         {loaded !== undefined && <Actions experiment={loaded} />}
       </TopBar>
       <PageBody>
-        {experiment.isPending && <p className="text-subtle">Loading experiment…</p>}
+        {experiment.isPending && (
+          <p className="text-subtle">Loading experiment…</p>
+        )}
         {experiment.isError &&
           (loaded === undefined ? (
             <StoreError error={experiment.error} noun="experiment" />
           ) : (
             <ErrorNotice error={experiment.error} />
           ))}
-        {loaded !== undefined && <Summary experiment={loaded} directions={directions(results)} />}
+        {loaded !== undefined && (
+          <Summary experiment={loaded} directions={directions(results)} />
+        )}
         {loaded !== undefined && (
           <>
             {items.isPending && <p className="text-subtle">Loading results…</p>}
             {/* One blip fails both polls: the experiment's error box above says it. */}
-            {items.isError && !experiment.isError && <ErrorNotice error={items.error} />}
+            {items.isError && !experiment.isError && (
+              <ErrorNotice error={items.error} />
+            )}
             {items.isSuccess && results.length === 0 && (
-              <EmptyState title={running ? "No item has finished yet." : "This experiment has no item results."}>
+              <EmptyState
+                title={
+                  running
+                    ? "No item has finished yet."
+                    : "This experiment has no item results."
+                }
+              >
                 {running ? "Results show up here as items finish." : undefined}
               </EmptyState>
             )}
-            {results.length > 0 && <ResultTable experiment={loaded} results={results} />}
+            {results.length > 0 && (
+              <ResultTable experiment={loaded} results={results} />
+            )}
             {items.hasNextPage && (
               <Button
                 className="self-center"
@@ -117,12 +171,20 @@ export function ExperimentPage() {
 function directions(results: ItemResult[]): Map<string, ScoreDirection> {
   const out = new Map<string, ScoreDirection>();
   for (const r of results) {
-    for (const s of r.scores ?? []) if (s.type === "scored" && !out.has(s.scorer)) out.set(s.scorer, s.direction);
+    for (const s of r.scores ?? [])
+      if (s.type === "scored" && !out.has(s.scorer))
+        out.set(s.scorer, s.direction);
   }
   return out;
 }
 
-function Summary({ experiment: e, directions }: { experiment: Experiment; directions: Map<string, ScoreDirection> }) {
+function Summary({
+  experiment: e,
+  directions,
+}: {
+  experiment: Experiment;
+  directions: Map<string, ScoreDirection>;
+}) {
   const { done, total, failed } = progress(e.summary);
   const usage = e.summary?.usage;
   const tokensIn = usage?.input_tokens ?? 0;
@@ -134,7 +196,10 @@ function Summary({ experiment: e, directions }: { experiment: Experiment; direct
         title={
           <span className="flex flex-wrap items-center gap-2.5">
             {e.name}
-            <ExperimentBadge status={e.status} cancelling={e.cancel_requested === true} />
+            <ExperimentBadge
+              status={e.status}
+              cancelling={e.cancel_requested === true}
+            />
           </span>
         }
         subtitle={
@@ -152,24 +217,37 @@ function Summary({ experiment: e, directions }: { experiment: Experiment; direct
         }
       >
         <Button variant="secondary" asChild>
-          <Link to="/experiments" search={{ dataset: e.dataset_id, pick: e.id }}>
+          <Link
+            to="/experiments"
+            search={{ dataset: e.dataset_id, pick: e.id }}
+          >
             <GitCompare aria-hidden />
             Compare with…
           </Link>
         </Button>
       </PageTitle>
-      {e.status === "failed" && e.error && <ErrorNotice error={new Error(`${e.error.code}: ${e.error.message}`)} />}
+      {e.status === "failed" && e.error && (
+        <ErrorNotice error={new Error(`${e.error.code}: ${e.error.message}`)} />
+      )}
       <div className="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3">
         <StatCard label="Items done" value={`${done} / ${total}`}>
-          {failed > 0 && <span className="text-xs text-error">{failed} failed</span>}
+          {failed > 0 && (
+            <span className="text-xs text-error">{failed} failed</span>
+          )}
         </StatCard>
         <StatCard
           label="Duration"
-          value={e.summary?.duration_ms === undefined ? "—" : formatDuration(e.summary.duration_ms)}
+          value={
+            e.summary?.duration_ms === undefined
+              ? "—"
+              : formatDuration(e.summary.duration_ms)
+          }
         />
         <StatCard
           label="Tokens"
-          value={usage === undefined ? "—" : (tokensIn + tokensOut).toLocaleString()}
+          value={
+            usage === undefined ? "—" : (tokensIn + tokensOut).toLocaleString()
+          }
         >
           {usage !== undefined && (
             <span className="text-xs text-subtle">
@@ -182,7 +260,12 @@ function Summary({ experiment: e, directions }: { experiment: Experiment; direct
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="mr-1 text-xs text-subtle">Mean score</span>
           {scores.map(([scorer, aggregate]) => (
-            <MeanChip key={scorer} scorer={scorer} aggregate={aggregate} direction={directions.get(scorer)} />
+            <MeanChip
+              key={scorer}
+              scorer={scorer}
+              aggregate={aggregate}
+              direction={directions.get(scorer)}
+            />
           ))}
         </div>
       )}
@@ -190,16 +273,29 @@ function Summary({ experiment: e, directions }: { experiment: Experiment; direct
   );
 }
 
-const ITEM_TONE: Record<string, "ok" | "error" | "muted"> = { completed: "ok", failed: "error" };
+const ITEM_TONE: Record<string, "ok" | "error" | "muted"> = {
+  completed: "ok",
+  failed: "error",
+};
 
 /** The item results, one column per scorer; a row opens to its output and failure. */
-function ResultTable({ experiment, results }: { experiment: Experiment; results: ItemResult[] }) {
+function ResultTable({
+  experiment,
+  results,
+}: {
+  experiment: Experiment;
+  results: ItemResult[];
+}) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   // The experiment's scorers, then any other an item narrowed to.
   const scorers = [
     ...new Set([
       ...experiment.scorers,
-      ...results.flatMap((r) => (r.scores ?? []).flatMap((s) => (s.type === "unknown" ? [] : [s.scorer]))),
+      ...results.flatMap((r) =>
+        (r.scores ?? []).flatMap((s) =>
+          s.type === "unknown" ? [] : [s.scorer],
+        ),
+      ),
     ]),
   ];
   const columns = 5 + scorers.length;
@@ -242,11 +338,19 @@ function ResultTable({ experiment, results }: { experiment: Experiment; results:
                         className="flex items-center gap-1.5 text-left font-mono text-xs hover:text-ember-soft"
                       >
                         {expanded ? (
-                          <ChevronDown className="size-3.5 shrink-0" aria-hidden />
+                          <ChevronDown
+                            className="size-3.5 shrink-0"
+                            aria-hidden
+                          />
                         ) : (
-                          <ChevronRight className="size-3.5 shrink-0" aria-hidden />
+                          <ChevronRight
+                            className="size-3.5 shrink-0"
+                            aria-hidden
+                          />
                         )}
-                        <span className="max-w-[260px] truncate">{r.item_id}</span>
+                        <span className="max-w-[260px] truncate">
+                          {r.item_id}
+                        </span>
                       </button>
                     </td>
                     <td className={td}>
@@ -259,8 +363,20 @@ function ResultTable({ experiment, results }: { experiment: Experiment; results:
                         <ItemScoreCell score={itemScore(r, s)} />
                       </td>
                     ))}
-                    <td className={cn(td, "text-right font-mono text-xs text-muted-foreground")}>{r.attempts}</td>
-                    <td className={cn(td, "text-right font-mono text-xs text-muted-foreground")}>
+                    <td
+                      className={cn(
+                        td,
+                        "text-right font-mono text-xs text-muted-foreground",
+                      )}
+                    >
+                      {r.attempts}
+                    </td>
+                    <td
+                      className={cn(
+                        td,
+                        "text-right font-mono text-xs text-muted-foreground",
+                      )}
+                    >
                       {formatDuration(r.duration_ms)}
                     </td>
                     <td className={cn(td, "text-right text-xs")}>
@@ -279,7 +395,10 @@ function ResultTable({ experiment, results }: { experiment: Experiment; results:
                   </tr>
                   {expanded && (
                     <tr>
-                      <td colSpan={columns} className="border-t border-border bg-background/40 px-3 py-3">
+                      <td
+                        colSpan={columns}
+                        className="border-t border-border bg-background/40 px-3 py-3"
+                      >
                         <ResultDetail result={r} />
                       </td>
                     </tr>
@@ -330,7 +449,9 @@ function ResultDetail({ result: r }: { result: ItemResult }) {
         </div>
       )}
       {r.output == null && notes.length === 0 && !r.failure && (
-        <p className="text-subtle">No output was kept for this item (the experiment stores scores only).</p>
+        <p className="text-subtle">
+          No output was kept for this item (the experiment stores scores only).
+        </p>
       )}
     </div>
   );
@@ -338,78 +459,38 @@ function ResultDetail({ result: r }: { result: ItemResult }) {
 
 /** Cancel while it runs; delete with an inline confirmation. */
 function Actions({ experiment: e }: { experiment: Experiment }) {
-  const [confirming, setConfirming] = useState(false);
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const cancel = useMutation({
     mutationFn: () => cancelExperiment(e.id),
     onSuccess: (updated) => {
       queryClient.setQueryData([...EXPERIMENTS_KEY, "get", e.id], updated);
     },
   });
-  const remove = useMutation({
-    mutationFn: () => deleteExperiment(e.id),
-    onSuccess: async () => {
-      await navigate({ to: "/experiments" });
-      queryClient.removeQueries({ queryKey: EXPERIMENTS_KEY, predicate: (q) => q.queryKey[2] === e.id });
-      await queryClient.invalidateQueries({ queryKey: [...EXPERIMENTS_KEY, "list"] });
-    },
-  });
-  if (!confirming) {
-    return (
-      <div className="flex items-center gap-2">
-        {cancel.isError && <span className="text-xs text-error">{cancel.error.message}</span>}
-        {!isTerminal(e.status) && (
-          <Button
-            variant="ghost"
-            disabled={e.cancel_requested === true || cancel.isPending}
-            onClick={() => {
-              cancel.mutate();
-            }}
-          >
-            <Square aria-hidden />
-            {e.cancel_requested === true ? "Cancelling…" : "Cancel"}
-          </Button>
-        )}
-        {/* Also offered while it runs: the server deletes one whose server stopped, and
-            answers a conflict (shown) while it really runs. */}
+  // Delete is also offered while it runs: the server deletes one whose server stopped,
+  // and answers a conflict (shown) while it really runs.
+  return (
+    <DeleteRecord
+      id={e.id}
+      queryKey={EXPERIMENTS_KEY}
+      listPath="/experiments"
+      question="Delete this experiment, its results and scores?"
+      remove={() => deleteExperiment(e.id)}
+    >
+      {cancel.isError && (
+        <span className="text-xs text-error">{cancel.error.message}</span>
+      )}
+      {!isTerminal(e.status) && (
         <Button
           variant="ghost"
+          disabled={e.cancel_requested === true || cancel.isPending}
           onClick={() => {
-            setConfirming(true);
+            cancel.mutate();
           }}
         >
-          <Trash2 aria-hidden />
-          Delete
+          <Square aria-hidden />
+          {e.cancel_requested === true ? "Cancelling…" : "Cancel"}
         </Button>
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Confirm delete">
-      <span className="text-xs text-subtle">Delete this experiment, its results and scores?</span>
-      <Button
-        variant="destructive"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          remove.mutate();
-        }}
-      >
-        {remove.isPending ? "Deleting…" : "Delete"}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          setConfirming(false);
-          remove.reset();
-        }}
-      >
-        Cancel
-      </Button>
-      {remove.isError && <span className="text-xs text-error">{remove.error.message}</span>}
-    </div>
+      )}
+    </DeleteRecord>
   );
 }

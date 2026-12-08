@@ -1,6 +1,16 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { ExternalLink, ListPlus, Trash2 } from "lucide-react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useSearch,
+} from "@tanstack/react-router";
+import { ExternalLink, ListPlus } from "lucide-react";
 import { useState } from "react";
 import {
   addQueueEntries,
@@ -14,11 +24,18 @@ import {
 import { QUEUES_KEY } from "@/api/queries";
 import type { AnnotationQueue, QueueEntry } from "@/api/types";
 import { ErrorNotice, SpanBadge } from "@/components/common";
-import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
+import {
+  CrumbSep,
+  EmptyState,
+  PageBody,
+  PageTitle,
+  TopBar,
+} from "@/components/page";
 import { ReviewForm } from "@/components/queues/review-form";
 import { StoreError } from "@/components/store-error";
 import { TraceScores } from "@/components/traces/scores";
 import { Chip } from "@/components/ui/badge";
+import { DeleteRecord } from "@/components/delete-record";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { loadEntryPreview } from "@/lib/entry-preview";
@@ -33,7 +50,8 @@ const PAGE_SIZE = 50;
 /** One annotation queue: its entries to review, and the review form of the one picked. */
 export function QueuePage() {
   const { queueId } = useParams({ from: "/annotation-queues/$queueId" });
-  const status = useSearch({ from: "/annotation-queues/$queueId" }).status ?? "needs_review";
+  const status =
+    useSearch({ from: "/annotation-queues/$queueId" }).status ?? "needs_review";
   const navigate = useNavigate({ from: "/annotation-queues/$queueId" });
   const queryClient = useQueryClient();
   const now = useNow(30_000);
@@ -47,7 +65,12 @@ export function QueuePage() {
   });
   const entries = useInfiniteQuery({
     queryKey: [...QUEUES_KEY, "entries", queueId, status],
-    queryFn: ({ pageParam, signal }) => listQueueEntries(queueId, { status, limit: PAGE_SIZE, cursor: pageParam }, signal),
+    queryFn: ({ pageParam, signal }) =>
+      listQueueEntries(
+        queueId,
+        { status, limit: PAGE_SIZE, cursor: pageParam },
+        signal,
+      ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
     enabled: queue.isSuccess,
@@ -58,20 +81,32 @@ export function QueuePage() {
   const rows = (entries.data?.pages.flatMap((p) => p.items) ?? []).filter(
     (e) => !(status === "needs_review" && done.has(e.trace_id)),
   );
-  const selected = rows.find((e) => e.trace_id === pinned) ?? (pinned === null ? rows[0] : undefined);
+  const selected =
+    rows.find((e) => e.trace_id === pinned) ??
+    (pinned === null ? rows[0] : undefined);
 
   const setStatus = (next: "needs_review" | "reviewed") => {
     setPinned(null);
-    void navigate({ search: next === "reviewed" ? { status: next } : {}, replace: true });
+    void navigate({
+      search: next === "reviewed" ? { status: next } : {},
+      replace: true,
+    });
   };
   const afterReview = (reviewed: QueueEntry) => {
     // Move on to the next entry still listed, then refresh the lists.
     const index = rows.findIndex((e) => e.trace_id === reviewed.trace_id);
     const next = rows[index + 1] ?? rows[index - 1];
-    if (status === "needs_review") setDone((prev) => new Set(prev).add(reviewed.trace_id));
-    setPinned(status === "needs_review" ? (next?.trace_id ?? null) : reviewed.trace_id);
-    void queryClient.invalidateQueries({ queryKey: [...QUEUES_KEY, "entries", queueId] });
-    void queryClient.invalidateQueries({ queryKey: ["traces", "scores", reviewed.trace_id] });
+    if (status === "needs_review")
+      setDone((prev) => new Set(prev).add(reviewed.trace_id));
+    setPinned(
+      status === "needs_review" ? (next?.trace_id ?? null) : reviewed.trace_id,
+    );
+    void queryClient.invalidateQueries({
+      queryKey: [...QUEUES_KEY, "entries", queueId],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["traces", "scores", reviewed.trace_id],
+    });
   };
 
   return (
@@ -94,7 +129,10 @@ export function QueuePage() {
         {queue.isError && <StoreError error={queue.error} noun="queue" />}
         {queue.isSuccess && (
           <>
-            <PageTitle title={queue.data.name} subtitle={queue.data.description}>
+            <PageTitle
+              title={queue.data.name}
+              subtitle={queue.data.description}
+            >
               {!adding && (
                 <Button
                   variant="primary"
@@ -125,7 +163,11 @@ export function QueuePage() {
               />
             )}
             {/* Toggle buttons, not ARIA tabs: the list below is one region whatever is shown. */}
-            <div className="flex gap-5 border-b border-border" role="group" aria-label="Entries">
+            <div
+              className="flex gap-5 border-b border-border"
+              role="group"
+              aria-label="Entries"
+            >
               {(
                 [
                   ["needs_review", "To review"],
@@ -141,24 +183,38 @@ export function QueuePage() {
                   }}
                   className={cn(
                     "h-10 px-0.5 text-[13px] text-muted-foreground hover:text-foreground",
-                    status === value && "text-foreground shadow-[inset_0_-2px_0_var(--color-ember)]",
+                    status === value &&
+                      "text-foreground shadow-[inset_0_-2px_0_var(--color-ember)]",
                   )}
                 >
                   {label}
                 </button>
               ))}
             </div>
-            {entries.isPending && <p className="text-subtle">Loading entries…</p>}
+            {entries.isPending && (
+              <p className="text-subtle">Loading entries…</p>
+            )}
             {entries.isError && <ErrorNotice error={entries.error} />}
             {entries.isSuccess && rows.length === 0 && (
-              <EmptyState title={status === "needs_review" ? "Nothing to review." : "No reviewed traces yet."}>
-                {status === "needs_review" ? "Add traces to this queue by id or trace link." : undefined}
+              <EmptyState
+                title={
+                  status === "needs_review"
+                    ? "Nothing to review."
+                    : "No reviewed traces yet."
+                }
+              >
+                {status === "needs_review"
+                  ? "Add traces to this queue by id or trace link."
+                  : undefined}
               </EmptyState>
             )}
             {rows.length > 0 && (
               <div className="flex flex-wrap items-start gap-4">
                 <div className="flex min-w-0 flex-[1_1_300px] flex-col gap-2">
-                  <ul className="flex flex-col gap-1.5" aria-label="Queue entries">
+                  <ul
+                    className="flex flex-col gap-1.5"
+                    aria-label="Queue entries"
+                  >
                     {rows.map((e) => (
                       <li key={e.trace_id}>
                         <button
@@ -169,10 +225,13 @@ export function QueuePage() {
                           }}
                           className={cn(
                             "flex w-full flex-col gap-0.5 rounded-lg border border-border bg-card px-3 py-2 text-left hover:bg-accent",
-                            e.trace_id === selected?.trace_id && "border-ember/50 bg-accent",
+                            e.trace_id === selected?.trace_id &&
+                              "border-ember/50 bg-accent",
                           )}
                         >
-                          <span className="truncate font-mono text-xs">{e.trace_id}</span>
+                          <span className="truncate font-mono text-xs">
+                            {e.trace_id}
+                          </span>
                           <span className="text-[11px] text-subtle">
                             {e.status === "reviewed" && e.reviewed_at != null
                               ? `reviewed ${relativeTime(e.reviewed_at, now)}${e.reviewed_by ? ` by ${e.reviewed_by}` : ""}`
@@ -195,9 +254,16 @@ export function QueuePage() {
                   )}
                 </div>
                 {selected !== undefined ? (
-                  <EntryPanel key={selected.trace_id} queue={queue.data} entry={selected} onReviewed={afterReview} />
+                  <EntryPanel
+                    key={selected.trace_id}
+                    queue={queue.data}
+                    entry={selected}
+                    onReviewed={afterReview}
+                  />
                 ) : (
-                  <p className="flex-[2_1_420px] text-subtle">Pick an entry to review it.</p>
+                  <p className="flex-[2_1_420px] text-subtle">
+                    Pick an entry to review it.
+                  </p>
                 )}
               </div>
             )}
@@ -224,12 +290,15 @@ function EntryPanel({
     queryFn: ({ signal }) =>
       loadEntryPreview(
         () => findTrace(entry.trace_id, signal),
-        (cursor, limit) => listTraceSpans(entry.trace_id, { limit, cursor }, signal),
+        (cursor, limit) =>
+          listTraceSpans(entry.trace_id, { limit, cursor }, signal),
       ),
   });
   const header = preview.data?.header;
   const names = preview.data?.names ?? new Map<string, string>();
-  const focus = entry.span_id ? (names.get(entry.span_id) ?? entry.span_id) : undefined;
+  const focus = entry.span_id
+    ? (names.get(entry.span_id) ?? entry.span_id)
+    : undefined;
   return (
     <section
       aria-label={`Review of trace ${entry.trace_id}`}
@@ -240,11 +309,16 @@ function EntryPanel({
           <div className="truncate font-medium">{header?.name ?? "Trace"}</div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-subtle">
             {header && <SpanBadge status={header.status} />}
-            {header && !header.more && <span>{formatDuration(durationMs(header.start, header.end))}</span>}
+            {header && !header.more && (
+              <span>
+                {formatDuration(durationMs(header.start, header.end))}
+              </span>
+            )}
             {header && (
               <span>
                 {header.spanCount}
-                {header.more ? "+" : ""} {header.spanCount === 1 && !header.more ? "span" : "spans"}
+                {header.more ? "+" : ""}{" "}
+                {header.spanCount === 1 && !header.more ? "span" : "spans"}
               </span>
             )}
             {focus !== undefined && <span>about span {focus}</span>}
@@ -259,17 +333,27 @@ function EntryPanel({
       </div>
       {preview.isError && <ErrorNotice error={preview.error} />}
       {preview.isSuccess && header === undefined && (
-        <p className="text-subtle">This trace is no longer stored: its spans may have expired.</p>
+        <p className="text-subtle">
+          This trace is no longer stored: its spans may have expired.
+        </p>
       )}
       <TraceScores
         traceId={entry.trace_id}
         spanNames={names}
         onSelectSpan={() => {
-          void navigate({ to: "/traces/$traceId", params: { traceId: entry.trace_id } });
+          void navigate({
+            to: "/traces/$traceId",
+            params: { traceId: entry.trace_id },
+          });
         }}
       />
       <Assignee queueId={queue.id} entry={entry} />
-      <ReviewForm queueId={queue.id} rubric={queue.rubric} entry={entry} onReviewed={onReviewed} />
+      <ReviewForm
+        queueId={queue.id}
+        rubric={queue.rubric}
+        entry={entry}
+        onReviewed={onReviewed}
+      />
     </section>
   );
 }
@@ -279,8 +363,12 @@ function Assignee({ queueId, entry }: { queueId: string; entry: QueueEntry }) {
   const queryClient = useQueryClient();
   const [value, setValue] = useState(entry.assigned_to ?? "");
   const assign = useMutation({
-    mutationFn: (to: string | null) => assignQueueEntry(queueId, entry.trace_id, to),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: [...QUEUES_KEY, "entries", queueId] }),
+    mutationFn: (to: string | null) =>
+      assignQueueEntry(queueId, entry.trace_id, to),
+    onSuccess: () =>
+      queryClient.invalidateQueries({
+        queryKey: [...QUEUES_KEY, "entries", queueId],
+      }),
   });
   const text = value.trim();
   const valid = text === "" || isPrincipal(text);
@@ -305,27 +393,49 @@ function Assignee({ queueId, entry }: { queueId: string; entry: QueueEntry }) {
           }}
         />
       </label>
-      <Button type="submit" size="sm" disabled={!valid || !changed || assign.isPending}>
+      <Button
+        type="submit"
+        size="sm"
+        disabled={!valid || !changed || assign.isPending}
+      >
         {assign.isPending ? "Saving…" : "Assign"}
       </Button>
-      {!valid && <span className="text-xs text-error">Use user:&lt;id&gt; or service_account:&lt;id&gt;.</span>}
-      {assign.isError && <span className="text-xs text-error">{assign.error.message}</span>}
+      {!valid && (
+        <span className="text-xs text-error">
+          Use user:&lt;id&gt; or service_account:&lt;id&gt;.
+        </span>
+      )}
+      {assign.isError && (
+        <span className="text-xs text-error">{assign.error.message}</span>
+      )}
     </form>
   );
 }
 
 /** Adds traces by id (or Studio trace URL) to the queue as entries to review. */
-function AddTraces({ queueId, onClose }: { queueId: string; onClose: () => void }) {
+function AddTraces({
+  queueId,
+  onClose,
+}: {
+  queueId: string;
+  onClose: () => void;
+}) {
   const [text, setText] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [added, setAdded] = useState<number | null>(null);
   const queryClient = useQueryClient();
   const add = useMutation({
-    mutationFn: (ids: string[]) => addQueueEntries(queueId, ids.map((trace_id) => ({ trace_id }))),
+    mutationFn: (ids: string[]) =>
+      addQueueEntries(
+        queueId,
+        ids.map((trace_id) => ({ trace_id })),
+      ),
     onSuccess: async (_, ids) => {
       setText("");
       setAdded(ids.length);
-      await queryClient.invalidateQueries({ queryKey: [...QUEUES_KEY, "entries", queueId] });
+      await queryClient.invalidateQueries({
+        queryKey: [...QUEUES_KEY, "entries", queueId],
+      });
     },
   });
   return (
@@ -352,7 +462,8 @@ function AddTraces({ queueId, onClose }: { queueId: string; onClose: () => void 
       </div>
       <label className="flex flex-col gap-1.5">
         <span className="text-xs text-subtle">
-          Trace ids or trace links, separated by spaces, commas or lines. A trace already in the queue stays as it is.
+          Trace ids or trace links, separated by spaces, commas or lines. A
+          trace already in the queue stays as it is.
         </span>
         <Textarea
           rows={3}
@@ -366,7 +477,11 @@ function AddTraces({ queueId, onClose }: { queueId: string; onClose: () => void 
       {problem !== null && <ErrorNotice error={new Error(problem)} />}
       {add.isError && <ErrorNotice error={add.error} />}
       <div className="flex items-center gap-3">
-        <Button type="submit" variant="primary" disabled={text.trim() === "" || add.isPending}>
+        <Button
+          type="submit"
+          variant="primary"
+          disabled={text.trim() === "" || add.isPending}
+        >
           {add.isPending ? "Adding…" : "Add to queue"}
         </Button>
         {added !== null && (
@@ -381,55 +496,13 @@ function AddTraces({ queueId, onClose }: { queueId: string; onClose: () => void 
 
 /** Delete with an inline confirmation; the scores written by reviews stay. */
 function DeleteQueue({ queue }: { queue: AnnotationQueue }) {
-  const [confirming, setConfirming] = useState(false);
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
-  const remove = useMutation({
-    mutationFn: () => deleteQueue(queue.id),
-    onSuccess: async () => {
-      await navigate({ to: "/annotation-queues" });
-      queryClient.removeQueries({ queryKey: QUEUES_KEY, predicate: (q) => q.queryKey[2] === queue.id });
-      await queryClient.invalidateQueries({ queryKey: [...QUEUES_KEY, "list"] });
-    },
-  });
-  if (!confirming) {
-    return (
-      <Button
-        variant="ghost"
-        onClick={() => {
-          setConfirming(true);
-        }}
-      >
-        <Trash2 aria-hidden />
-        Delete
-      </Button>
-    );
-  }
   return (
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Confirm delete">
-      <span className="text-xs text-subtle">Delete this queue and its entries? Review scores stay.</span>
-      <Button
-        variant="destructive"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          remove.mutate();
-        }}
-      >
-        {remove.isPending ? "Deleting…" : "Delete"}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          setConfirming(false);
-          remove.reset();
-        }}
-      >
-        Cancel
-      </Button>
-      {remove.isError && <span className="text-xs text-error">{remove.error.message}</span>}
-    </div>
+    <DeleteRecord
+      id={queue.id}
+      queryKey={QUEUES_KEY}
+      listPath="/annotation-queues"
+      question="Delete this queue and its entries? Review scores stay."
+      remove={() => deleteQueue(queue.id)}
+    />
   );
 }
