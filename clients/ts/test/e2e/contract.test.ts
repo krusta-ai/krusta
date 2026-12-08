@@ -174,7 +174,10 @@ async function check(op: Operation, response: Response): Promise<string[]> {
       const data = JSON.parse(message.data) as JsonObject;
       events += 1;
       if (!validate(data)) out.push(`event ${message.data}: ${schemaErrors(validate)}`);
-      if (message.id !== String(data.seq)) out.push(`SSE id ${message.id} != seq ${String(data.seq)}`);
+      // Run events carry `seq`; an experiment's results carry it in `result`, and its
+      // `experiment_finished` has no id of its own.
+      const seq = data.type === "item_completed" ? (data.result as JsonObject).seq : data.seq;
+      if (seq !== undefined && message.id !== String(seq)) out.push(`SSE id ${message.id} != seq ${String(seq)}`);
       if (message.event !== data.type) out.push(`SSE event ${message.event} != type ${String(data.type)}`);
     }
     if (events === 0) out.push("empty event stream");
@@ -449,6 +452,11 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(baseline.status).toBe("completed");
     const items = await ok(raw.GET("/v1/experiments/{experiment_id}/items", { params: { path } }));
     expect(items.items.map((r) => r.item_id)).toEqual(["dsi_1"]);
+    // A finished experiment's stream sends its results, then the end.
+    const stream = await ok(raw.GET("/v1/experiments/{experiment_id}/events", { params: { path }, parseAs: "stream" }));
+    const sent: string[] = [];
+    for await (const message of parseSse(stream!)) sent.push(message.event);
+    expect(sent).toEqual(["item_completed", "experiment_finished"]);
     const comparison = await ok(
       raw.POST("/v1/experiments/compare", {
         body: { baseline: "exp_preloaded_baseline", experiments: ["exp_preloaded_candidate"] },
@@ -581,6 +589,8 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.DELETE("/v1/experiments/{experiment_id}", { params: { path: experimentPath } })),
       () => ok(raw.POST("/v1/experiments/{experiment_id}/cancel", { params: { path: experimentPath } })),
       () => ok(raw.GET("/v1/experiments/{experiment_id}/items", { params: { path: experimentPath } })),
+      () =>
+        ok(raw.GET("/v1/experiments/{experiment_id}/events", { params: { path: experimentPath }, parseAs: "stream" })),
     );
     for (const call of calls) await rejects(call(), 401, "unauthorized");
   });

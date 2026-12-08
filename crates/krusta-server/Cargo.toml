@@ -32,6 +32,8 @@ krusta-testkit.workspace = true
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true
 tracing-core.workspace = true
+# `test-util`: paused time, to test the event stream's polling without waiting.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

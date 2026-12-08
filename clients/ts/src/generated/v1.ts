@@ -573,6 +573,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/experiments/{experiment_id}/events": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Resume after this result `seq`: the stream sends only results stored after it, so a client that reconnects to any server misses none. Omit to receive every result from the start. */
+                "Last-Event-ID"?: number;
+            };
+            path: {
+                experiment_id: components["parameters"]["ExperimentId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Stream the results of an experiment
+         * @description Sends each item result as it is stored (`item_completed`, with the SSE id set to the result's `seq`; a retried item appears again with its new result), then `experiment_finished` once the experiment is terminal, and ends. The stream reads the store, so it works on every server: the one running the experiment sends a result at once, others within 2 seconds. It also ends when the experiment is deleted or the store fails; reconnect with `Last-Event-ID` to go on, but close the connection on `experiment_finished`: a reconnect would only send it again.
+         */
+        get: operations["streamExperimentEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/feedback": {
         parameters: {
             query?: never;
@@ -3095,6 +3120,510 @@ export interface components {
              */
             usage: components["schemas"]["Usage"];
         };
+        /**
+         * ExperimentEvent
+         * @description An experiment's lifecycle, sent to observers and on the experiment's event stream.
+         */
+        "ExperimentEvent.schema": {
+            $defs: {
+                /** @description Identifier of a agent. */
+                AgentId: string;
+                /** @description Hash of what defines an agent's behaviour (instructions, model, tools, policies). */
+                AgentVersion: string;
+                /** @description Identifier of a dataset. */
+                DatasetId: string;
+                /** @description Identifier of a dataset item. */
+                DatasetItemId: string;
+                /** @description Version of a dataset, from 1. */
+                DatasetVersion: number;
+                /**
+                 * @description Stable, machine-readable error code.
+                 *
+                 *     Serialized in `snake_case` (for example `"not_found"`) and part of the wire contract:
+                 *     adding a variant is a minor change, renaming or removing one is breaking.
+                 */
+                ErrorCode: "invalid_input" | "not_found" | "route_not_found" | "conflict" | "unauthorized" | "timeout" | "cancelled" | "rate_limited" | "policy_denied" | "budget_exceeded" | "mock_failed" | "model" | "tool" | "backend" | "unsupported" | "internal" | "unknown";
+                /** @description One run of a target over a dataset version, scored item by item. */
+                Experiment: {
+                    /**
+                     * @description Set by a cancel request: the owning server cancels the running items and starts
+                     *     no new one.
+                     */
+                    cancel_requested?: boolean;
+                    /** @description Limits and policies. */
+                    config: components["schemas"]["ExperimentConfig"];
+                    /** @description Creation time. */
+                    created_at: components["schemas"]["Timestamp"];
+                    /** @description The dataset it runs on. */
+                    dataset_id: components["schemas"]["DatasetId"];
+                    /** @description The dataset version it runs on, fixed when it starts. */
+                    dataset_version: components["schemas"]["DatasetVersion"];
+                    /** @description Why it failed; set exactly when `status` is `failed`. */
+                    error?: components["schemas"]["ExperimentError"] | null;
+                    /** @description When it reached a terminal status. */
+                    finished_at?: components["schemas"]["Timestamp"] | null;
+                    /** @description Unique id in the tenant. */
+                    id: components["schemas"]["ExperimentId"];
+                    /** @description Anything the caller attached. */
+                    metadata?: {
+                        [key: string]: unknown;
+                    };
+                    /** @description Display name, for example `support-v2 on sonnet`; 1 to 200 characters. */
+                    name: string;
+                    /** @description Scorers applied to every item (unless the item narrows them). */
+                    scorers: components["schemas"]["ScorerName"][];
+                    /** @description When it moved to `running`. */
+                    started_at?: components["schemas"]["Timestamp"] | null;
+                    /** @description Where it is in its life. */
+                    status: components["schemas"]["ExperimentStatus"];
+                    /**
+                     * @description Counters and aggregates, updated as items finish.
+                     * @default {
+                     *       "cancelled": 0,
+                     *       "completed": 0,
+                     *       "duration_ms": 0,
+                     *       "failed": 0,
+                     *       "scores": {},
+                     *       "total": 0,
+                     *       "usage": {
+                     *         "input_tokens": 0,
+                     *         "output_tokens": 0
+                     *       }
+                     *     }
+                     */
+                    summary: components["schemas"]["ExperimentSummary"];
+                    /** @description What runs on each item. */
+                    target: components["schemas"]["ExperimentTarget"];
+                    /** @description The tenant the experiment lives in. */
+                    tenant_id: components["schemas"]["TenantId"];
+                };
+                /**
+                 * @description Limits and policies of an experiment. Build it with [`ExperimentConfig::builder`],
+                 *     which refuses values out of range; read from the wire, check it with
+                 *     [`validate`](Self::validate).
+                 *
+                 *     ```
+                 *     use std::time::Duration;
+                 *     use krusta_core::experiment::ExperimentConfig;
+                 *
+                 *     let config = ExperimentConfig::builder()
+                 *         .concurrency(8)
+                 *         .item_timeout(Duration::from_secs(120))
+                 *         .build()?;
+                 *     assert_eq!(config.item_timeout_ms, 120_000);
+                 *     assert!(ExperimentConfig::builder().concurrency(0).build().is_err());
+                 *     # Ok::<(), krusta_core::Error>(())
+                 *     ```
+                 */
+                ExperimentConfig: {
+                    /**
+                     * Format: uint32
+                     * @description Items running at once. 1 to 64, default 4.
+                     * @default 4
+                     */
+                    concurrency: number;
+                    /**
+                     * Format: uint64
+                     * @description Time for each hook call. 1 second to 10 minutes, default 60 seconds.
+                     * @default 60000
+                     */
+                    hook_timeout_ms: number;
+                    /**
+                     * Format: uint64
+                     * @description Time for one attempt of the target on one item. 1 second to 1 hour, default 5
+                     *     minutes.
+                     * @default 300000
+                     */
+                    item_timeout_ms: number;
+                    /**
+                     * Format: uint32
+                     * @description Extra attempts for an item whose target failed with a retryable error. 0 to 5,
+                     *     default 1. Never retried: mock failures, an attempt that ran past
+                     *     `item_timeout_ms`, cancellation, and an attempt that made a live tool call.
+                     * @default 1
+                     */
+                    max_retries: number;
+                    /**
+                     * @description What is stored for each item.
+                     * @default full
+                     */
+                    persistence: components["schemas"]["Persistence"];
+                    /**
+                     * Format: uint64
+                     * @description Time for one scorer on one item, counted separately, so a slow judge never fails
+                     *     a target that finished. 1 second to 10 minutes, default 60 seconds.
+                     * @default 60000
+                     */
+                    scorer_timeout_ms: number;
+                    /**
+                     * @description Default for items that do not set their own.
+                     * @default deny
+                     */
+                    unmocked_tool_policy: components["schemas"]["UnmockedToolPolicy"];
+                };
+                /**
+                 * @description Why an experiment failed: recovery's "server stopped", a hook error, a target that
+                 *     cannot run.
+                 */
+                ExperimentError: {
+                    /** @description What kind of error. */
+                    code: components["schemas"]["ErrorCode"];
+                    /** @description A message for people. */
+                    message: string;
+                };
+                /** @description Identifier of a experiment. */
+                ExperimentId: string;
+                /** @description Where an experiment is in its life. */
+                ExperimentStatus: "pending" | "running" | "completed" | "failed" | "cancelled" | "unknown";
+                /** @description Counters and aggregates of an experiment, updated as items finish. */
+                ExperimentSummary: {
+                    /**
+                     * Format: uint64
+                     * @description Items cancelled.
+                     * @default 0
+                     */
+                    cancelled: number;
+                    /**
+                     * Format: uint64
+                     * @description Items whose target finished.
+                     * @default 0
+                     */
+                    completed: number;
+                    /**
+                     * Format: uint64
+                     * @description Wall time so far.
+                     * @default 0
+                     */
+                    duration_ms: number;
+                    /**
+                     * Format: uint64
+                     * @description Items that failed.
+                     * @default 0
+                     */
+                    failed: number;
+                    /**
+                     * @description Per scorer, over the items it scored.
+                     * @default {}
+                     */
+                    scores: {
+                        [key: string]: components["schemas"]["ScoreAggregate"];
+                    };
+                    /**
+                     * Format: uint64
+                     * @description Items in the experiment.
+                     * @default 0
+                     */
+                    total: number;
+                    /**
+                     * @description Tokens used by the targets.
+                     * @default {
+                     *       "input_tokens": 0,
+                     *       "output_tokens": 0
+                     *     }
+                     */
+                    usage: components["schemas"]["Usage"];
+                };
+                /** @description What an experiment runs on each item. */
+                ExperimentTarget: {
+                    /** @description The agent. */
+                    agent_id: components["schemas"]["AgentId"];
+                    /** @constant */
+                    type: "agent";
+                    /** @description The agent version that ran (RFC 0012), once known. */
+                    version?: components["schemas"]["AgentVersion"] | null;
+                } | {
+                    /** @constant */
+                    type: "workflow";
+                    /** @description The workflow. */
+                    workflow_id: string;
+                } | {
+                    /** @description The scorer under calibration. */
+                    scorer: components["schemas"]["ScorerName"];
+                    /** @constant */
+                    type: "scorer";
+                } | {
+                    /** @description The caller's name for it. */
+                    name: string;
+                    /** @constant */
+                    type: "custom";
+                } | {
+                    /** @constant */
+                    type: "unknown";
+                };
+                /** @description Why an experiment item failed. */
+                ItemFailure: {
+                    /** @description What went wrong. */
+                    kind: components["schemas"]["ItemFailureKind"];
+                    /** @description A message for people: names the tool or the hook, never a secret. */
+                    message: string;
+                };
+                /** @description What made an experiment item fail. */
+                ItemFailureKind: {
+                    /** @description The error's code. */
+                    code: components["schemas"]["ErrorCode"];
+                    /** @constant */
+                    type: "target";
+                } | {
+                    /** @constant */
+                    type: "mock_mismatch";
+                } | {
+                    /** @constant */
+                    type: "mock_exhausted";
+                } | {
+                    /** @constant */
+                    type: "tool_not_mocked";
+                } | {
+                    /** @constant */
+                    type: "timeout";
+                } | {
+                    /** @constant */
+                    type: "hook";
+                } | {
+                    /** @constant */
+                    type: "mocks_unsupported";
+                } | {
+                    /** @constant */
+                    type: "wait_in_experiment";
+                } | {
+                    /** @constant */
+                    type: "unknown";
+                };
+                /** @description The result of one item of an experiment. */
+                ItemResult: {
+                    /**
+                     * Format: uint32
+                     * @description Attempts made, from 1.
+                     */
+                    attempts: number;
+                    /**
+                     * Format: uint64
+                     * @description Wall time of the item, every attempt and its scorers included.
+                     */
+                    duration_ms: number;
+                    /** @description The experiment. */
+                    experiment_id: components["schemas"]["ExperimentId"];
+                    /** @description Why the item failed, with status `failed`. */
+                    failure?: components["schemas"]["ItemFailure"] | null;
+                    /** @description The item. */
+                    item_id: components["schemas"]["DatasetItemId"];
+                    /** @description The item revision that ran. */
+                    item_version: components["schemas"]["DatasetVersion"];
+                    /**
+                     * @description The target's output (for an agent: its final messages). Absent with
+                     *     `scores_only` persistence or when the target failed.
+                     */
+                    output?: unknown;
+                    /** @description The run of the last attempt, for an agent target. */
+                    run_id?: components["schemas"]["RunId"] | null;
+                    /** @description One result per scorer of the item, `not_scorable` included. */
+                    scores?: components["schemas"]["ScoreResult"][];
+                    /**
+                     * Format: uint64
+                     * @description Set by the store on every write: the experiment's next sequence number, from 1.
+                     *     The SSE event id of the result.
+                     * @default 0
+                     */
+                    seq: number;
+                    /** @description How the item ended. */
+                    status: components["schemas"]["ItemStatus"];
+                    /** @description Which mocks were used, for a target that serves them. */
+                    tool_mocks?: components["schemas"]["ToolMockReport"] | null;
+                    /** @description The trace of the last attempt, when traced. */
+                    trace_id?: components["schemas"]["TraceId"] | null;
+                    /**
+                     * @description Tokens used by the target.
+                     * @default {
+                     *       "input_tokens": 0,
+                     *       "output_tokens": 0
+                     *     }
+                     */
+                    usage: components["schemas"]["Usage"];
+                };
+                /** @description How an item of an experiment ended. */
+                ItemStatus: "completed" | "failed" | "cancelled" | "unknown";
+                /** @description Why a run was not scored. */
+                NotScorable: {
+                    /** @description What the run lacks, such as `no expected answer`. */
+                    reason: string;
+                    /** @description The scorer. */
+                    scorer: components["schemas"]["ScorerName"];
+                };
+                /** @description What an experiment stores for each item. */
+                Persistence: "full" | "scores_only" | "unknown";
+                /** @description Identifier of a run. */
+                RunId: string;
+                /** @description What a scorer says about one run. */
+                Score: {
+                    /** @description Scorer-specific data (raw judge value, per-statement verdicts, probabilities). */
+                    details?: {
+                        [key: string]: unknown;
+                    };
+                    /** @description Which way is better. */
+                    direction: components["schemas"]["ScoreDirection"];
+                    /** @description Who produced it. */
+                    kind: components["schemas"]["ScorerKind"];
+                    /** @description The categorical answer behind `value`, such as `positive`, when there is one. */
+                    label?: string | null;
+                    /** @description Why, in a sentence or two. */
+                    reason?: string | null;
+                    /** @description The scorer that produced it. */
+                    scorer: components["schemas"]["ScorerName"];
+                    /** @description The score, from 0 to 1. */
+                    value: components["schemas"]["ScoreValue"];
+                };
+                /** @description One scorer's results over an experiment's items. */
+                ScoreAggregate: {
+                    /**
+                     * Format: uint64
+                     * @description Items with a value.
+                     * @default 0
+                     */
+                    count: number;
+                    /**
+                     * Format: double
+                     * @description Highest value; `None` when `count` is 0.
+                     */
+                    max?: number | null;
+                    /**
+                     * Format: double
+                     * @description Mean value; `None` when `count` is 0 (never NaN on the wire).
+                     */
+                    mean?: number | null;
+                    /**
+                     * Format: double
+                     * @description Lowest value; `None` when `count` is 0.
+                     */
+                    min?: number | null;
+                    /**
+                     * Format: uint64
+                     * @description Items the scorer could not score.
+                     * @default 0
+                     */
+                    not_scorable: number;
+                };
+                /** @description Which way is better. Hallucination, toxicity and bias are `lower_is_better`. */
+                ScoreDirection: "higher_is_better" | "lower_is_better" | "unknown";
+                /**
+                 * @description The outcome of one scorer on one run, tagged by `type`: `scored` or `not_scorable`.
+                 *
+                 *     A scorer that fails returns `Err` instead: `not_scorable` is only for runs the scorer
+                 *     has nothing to say about, and is left out of averages, gates and thresholds.
+                 *
+                 *     ```
+                 *     use krusta_core::id::ScorerName;
+                 *     use krusta_core::score::ScoreResult;
+                 *
+                 *     let result = ScoreResult::not_scorable(ScorerName::from_static("faithfulness"), "no context");
+                 *     let json = serde_json::to_value(&result)?;
+                 *     assert_eq!(json["type"], "not_scorable");
+                 *     assert_eq!(serde_json::from_value::<ScoreResult>(json)?, result);
+                 *     # Ok::<(), Box<dyn std::error::Error>>(())
+                 *     ```
+                 */
+                ScoreResult: components["schemas"]["Score"] | components["schemas"]["NotScorable"] | {
+                    /** @constant */
+                    type: "unknown";
+                };
+                /** @description A score from 0 to 1. */
+                ScoreValue: number;
+                /** @description Who produced a score: code (checks, text metrics), an LLM judge, or a person. */
+                ScorerKind: "code" | "judge" | "human" | "unknown";
+                /** @description Stable name of a scorer. */
+                ScorerName: string;
+                /** @description Identifier of a tenant. */
+                TenantId: string;
+                /**
+                 * Format: int64
+                 * @description Milliseconds since the Unix epoch (UTC).
+                 *
+                 *     An integer instead of an RFC 3339 string: it is unambiguous, sorts correctly and every
+                 *     language reads it without a date library. Wrapped in a newtype so it cannot be mixed up
+                 *     with other integers (durations, counts).
+                 */
+                Timestamp: number;
+                /**
+                 * @description Per item: which mocks were used, which were left, and which calls were allowed to run
+                 *     for real. Unused mocks do not fail the item; scorers that check the trajectory see them
+                 *     here.
+                 */
+                ToolMockReport: {
+                    /**
+                     * @description Calls allowed to run for real (no mock, policy `allow`), in call order; as with
+                     *     `used`, a call listed here may not have run when a later call failed.
+                     * @default []
+                     */
+                    live_calls: components["schemas"]["ToolName"][];
+                    /**
+                     * @description Indexes into the item's `tool_mocks` that served no call, in item order.
+                     * @default []
+                     */
+                    unused: number[];
+                    /**
+                     * @description Indexes into the item's `tool_mocks` that served a call, in call order. The tool
+                     *     loop takes every call of a model response before running any, so when a later
+                     *     call of that response fails, earlier ones are listed here although the run ended
+                     *     before they ran.
+                     * @default []
+                     */
+                    used: number[];
+                };
+                /** @description Name of a tool as the model sees it. */
+                ToolName: string;
+                /** @description OpenTelemetry trace id: 32 lowercase hex characters. */
+                TraceId: string;
+                /** @description What happens to a tool call that no mock covers. */
+                UnmockedToolPolicy: "allow" | "deny" | "unknown";
+                /** @description Token usage, summed over every model call of a run. */
+                Usage: {
+                    /**
+                     * Format: uint64
+                     * @description Tokens sent to the model.
+                     */
+                    input_tokens: number;
+                    /**
+                     * Format: uint64
+                     * @description Tokens generated by the model.
+                     */
+                    output_tokens: number;
+                };
+            };
+        } & ({
+            /** @description The experiment, `running`. */
+            experiment: components["schemas"]["Experiment"];
+            /** @constant */
+            type: "experiment_started";
+        } | {
+            /**
+             * Format: uint32
+             * @description The attempt, from 1.
+             */
+            attempt: number;
+            /** @description The item. */
+            item_id: components["schemas"]["DatasetItemId"];
+            /** @constant */
+            type: "item_started";
+        } | {
+            /** @description Its result. */
+            result: components["schemas"]["ItemResult"];
+            /** @constant */
+            type: "item_completed";
+        } | {
+            /** @description The experiment. */
+            experiment: components["schemas"]["Experiment"];
+            /** @constant */
+            type: "experiment_finished";
+        } | {
+            /**
+             * Format: uint64
+             * @description How many.
+             */
+            count: number;
+            /** @constant */
+            type: "dropped";
+        } | {
+            /** @constant */
+            type: "unknown";
+        });
         /** @description A feedback value as the application has it. Request-only: no fallback variant. */
         FeedbackValue: {
             /** @constant */
@@ -4375,6 +4904,34 @@ export interface operations {
                         items: components["schemas"]["ItemResult.schema"][];
                         next_cursor?: string;
                     };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    streamExperimentEvents: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Resume after this result `seq`: the stream sends only results stored after it, so a client that reconnects to any server misses none. Omit to receive every result from the start. */
+                "Last-Event-ID"?: number;
+            };
+            path: {
+                experiment_id: components["parameters"]["ExperimentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE stream of ExperimentEvent objects (`item_completed`, `experiment_finished`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["ExperimentEvent.schema"];
                 };
             };
             401: components["responses"]["Unauthorized"];

@@ -565,6 +565,7 @@ async fn only_tenant_owners_may_use_experiments() {
             "/v1/experiments".to_owned(),
             Some(json!({"name": "start"})),
         ),
+        (Method::GET, format!("/v1/experiments/{id}/events"), None),
         // Refused before the query or body is read.
         (Method::GET, "/v1/experiments?limit=0".to_owned(), None),
         (
@@ -705,6 +706,9 @@ struct Faulty {
     /// Completes a running experiment just before a claim, as if it finished between the
     /// route's read and its claim.
     finish_on_claim: AtomicBool,
+    /// Once, right after a read of results: stores this result and completes the
+    /// experiment, as if both happened just after an event stream read results.
+    finish_after_results: Mutex<Option<ItemResult>>,
 }
 
 fn injected() -> Error {
@@ -822,9 +826,28 @@ impl ExperimentStore for Faulty {
         after_seq: u64,
         limit: u32,
     ) -> Result<Vec<ItemResult>> {
-        self.experiments
+        let read = self
+            .experiments
             .item_results_since(tenant, experiment, after_seq, limit)
-            .await
+            .await?;
+        let last = self
+            .finish_after_results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(result) = last {
+            self.experiments.put_item_result(tenant, &result).await?;
+            self.experiments
+                .transition_experiment(
+                    tenant,
+                    experiment,
+                    ExperimentStatus::Running,
+                    ExperimentStatus::Completed,
+                    None,
+                )
+                .await?;
+        }
+        Ok(read)
     }
     async fn purge_item_results(
         &self,
@@ -1238,4 +1261,192 @@ async fn recovery_reads_experiments_in_pages_a_store_accepts() {
     // A batch fit for runs but above what an experiment store lists at once.
     let server = recovering(&store, MAX_EXPERIMENT_BATCH + 1);
     assert_eq!(server.recover_lapsed_experiments().await.unwrap(), 1);
+}
+
+/// One server-sent event: its name, its id and its JSON data.
+#[derive(Debug)]
+struct Sent {
+    event: String,
+    id: Option<String>,
+    data: Value,
+}
+
+/// Reads the event stream of `experiment` to its end, after `last_event_id` when given.
+async fn events(
+    router: &Router,
+    experiment: &ExperimentId,
+    last_event_id: Option<&str>,
+) -> (StatusCode, Vec<Sent>) {
+    let uri = format!("/v1/experiments/{experiment}/events");
+    let mut request = request(OWNER, Method::GET, &uri, None);
+    if let Some(last) = last_event_id {
+        request
+            .headers_mut()
+            .insert("last-event-id", last.parse().unwrap());
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let sent = text
+        .split("\n\n")
+        .filter_map(|frame| {
+            let field = |name: &str| {
+                frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(|v| v.trim().to_owned())
+            };
+            Some(Sent {
+                event: field("event:")?,
+                id: field("id:"),
+                data: serde_json::from_str(&field("data:")?).unwrap(),
+            })
+        })
+        .collect();
+    (status, sent)
+}
+
+/// The names, ids and item ids (for results) of `sent`.
+fn outline(sent: &[Sent]) -> Vec<(String, Option<String>, Value)> {
+    sent.iter()
+        .map(|s| {
+            assert_eq!(s.data["type"], json!(s.event), "{s:?}");
+            (
+                s.event.clone(),
+                s.id.clone(),
+                s.data["result"]["item_id"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn completed(seq: &str, item_id: &str) -> (String, Option<String>, Value) {
+    (
+        "item_completed".to_owned(),
+        Some(seq.to_owned()),
+        json!(item_id),
+    )
+}
+
+fn ended() -> (String, Option<String>, Value) {
+    ("experiment_finished".to_owned(), None, Value::Null)
+}
+
+#[tokio::test]
+async fn the_event_stream_sends_stored_results_then_the_end() {
+    let fixture = fixture();
+    let router = &fixture.router;
+    let experiment = seed(
+        &fixture.store,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    record(&fixture, &experiment, "dsi_a", 1.0).await;
+    record(&fixture, &experiment, "dsi_b", 0.0).await;
+    complete(&fixture.store, &experiment).await;
+
+    let (status, sent) = events(router, &experiment.id, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        outline(&sent),
+        [completed("1", "dsi_a"), completed("2", "dsi_b"), ended()]
+    );
+    assert_eq!(sent[2].data["experiment"]["status"], "completed");
+
+    // A reconnect starts after the last result it got.
+    let (status, sent) = events(router, &experiment.id, Some("1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(outline(&sent), [completed("2", "dsi_b"), ended()]);
+    let (_, sent) = events(router, &experiment.id, Some("2")).await;
+    assert_eq!(outline(&sent), [ended()]);
+}
+
+#[tokio::test]
+async fn the_event_stream_refuses_bad_requests() {
+    let fixture = fixture();
+    let router = &fixture.router;
+    let experiment = seed(
+        &fixture.store,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Completed,
+    )
+    .await;
+    let unknown = ExperimentId::try_from("exp_unknown").unwrap();
+    let uri = format!("/v1/experiments/{unknown}/events");
+    let (status, body) = call(router, OWNER, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // Another tenant's experiment is unknown too.
+    let uri = format!("/v1/experiments/{}/events", experiment.id);
+    let (status, _) = call(router, Some("globex:owner"), Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for last in ["x", "-1"] {
+        let (status, _) = events(router, &experiment.id, Some(last)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{last}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_event_stream_polls_for_new_results() {
+    let fixture = fixture();
+    let router = fixture.router.clone();
+    let experiment = seed(
+        &fixture.store,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    let id = experiment.id.clone();
+    let reading = tokio::spawn(async move { events(&router, &id, None).await });
+    // Written while the stream waits: no server here runs the experiment, so only the
+    // poll finds them.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    record(&fixture, &experiment, "dsi_a", 1.0).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    record(&fixture, &experiment, "dsi_b", 1.0).await;
+    complete(&fixture.store, &experiment).await;
+
+    let (status, sent) = tokio::time::timeout(Duration::from_secs(30), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        outline(&sent),
+        [completed("1", "dsi_a"), completed("2", "dsi_b"), ended()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_stored_just_before_the_end_is_sent() {
+    let (router, stores) = faulty();
+    let experiment = seed(
+        &stores.experiments,
+        &acme(),
+        &dataset("ds_1"),
+        ExperimentStatus::Running,
+    )
+    .await;
+    let last = ItemResult::new(
+        experiment.id.clone(),
+        item("dsi_last"),
+        DatasetVersion::FIRST,
+        ItemStatus::Completed,
+    );
+    // The stream's first round reads the experiment `running` and no result; the last
+    // result and the final status land right after. Reading the status after the
+    // results would end the stream without that result.
+    *stores.finish_after_results.lock().unwrap() = Some(last);
+    let (status, sent) = tokio::time::timeout(
+        Duration::from_secs(30),
+        events(&router, &experiment.id, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(outline(&sent), [completed("1", "dsi_last"), ended()]);
 }
