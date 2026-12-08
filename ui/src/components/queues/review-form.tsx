@@ -133,6 +133,7 @@ export function ReviewForm({
                 maxLength={MAX_TEXT_CHARS}
                 value={comments[field.name] ?? ""}
                 onChange={(e) => {
+                  review.reset();
                   setComments((prev) => ({ ...prev, [field.name]: e.target.value }));
                 }}
               />

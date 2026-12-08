@@ -2,7 +2,15 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ExternalLink, ListPlus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { addQueueEntries, assignQueueEntry, deleteQueue, getQueue, listQueueEntries, listTraceSpans } from "@/api/client";
+import {
+  addQueueEntries,
+  assignQueueEntry,
+  deleteQueue,
+  findTrace,
+  getQueue,
+  listQueueEntries,
+  listTraceSpans,
+} from "@/api/client";
 import { QUEUES_KEY } from "@/api/queries";
 import type { AnnotationQueue, QueueEntry } from "@/api/types";
 import { ErrorNotice, SpanBadge } from "@/components/common";
@@ -15,14 +23,13 @@ import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { isPrincipal, kindLabel, parseTraceIds } from "@/lib/rubric";
 import { durationMs, formatDuration } from "@/lib/trace";
-import { relativeTime, rootSpan, traceBounds } from "@/lib/traces";
+import { relativeTime } from "@/lib/traces";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
-/** Spans read for an entry's preview. */
+/** Spans read for an entry's span names. */
 const PREVIEW_SPANS = 100;
-
 
 /** One annotation queue: its entries to review, and the review form of the one picked. */
 export function QueuePage() {
@@ -213,16 +220,20 @@ function EntryPanel({
   onReviewed: (entry: QueueEntry) => void;
 }) {
   const navigate = useNavigate();
-  // Through the span query, which the tenant owner may run on every run's trace; the
-  // trace page reads one trace for its run's owner only.
+  // Through the trace and span queries, which the tenant owner may run on every run's
+  // trace; the trace page reads one trace for its run's owner only (#867).
   const trace = useQuery({
+    queryKey: [...QUEUES_KEY, "trace", entry.trace_id],
+    queryFn: ({ signal }) => findTrace(entry.trace_id, signal),
+  });
+  // The newest spans, for the names of the spans scores are about.
+  const spans = useQuery({
     queryKey: [...QUEUES_KEY, "spans", entry.trace_id],
     queryFn: ({ signal }) => listTraceSpans(entry.trace_id, { limit: PREVIEW_SPANS }, signal),
   });
-  const spans = trace.data?.items ?? [];
-  const root = rootSpan(spans);
-  const bounds = traceBounds(spans);
-  const focus = entry.span_id ? spans.find((s) => s.span_id === entry.span_id) : undefined;
+  const names = new Map((spans.data?.items ?? []).map((s) => [s.span_id, s.name]));
+  const summary = trace.data;
+  const focus = entry.span_id ? (names.get(entry.span_id) ?? entry.span_id) : undefined;
   return (
     <section
       aria-label={`Review of trace ${entry.trace_id}`}
@@ -230,17 +241,14 @@ function EntryPanel({
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="truncate font-medium">{root?.name ?? "Trace"}</div>
+          <div className="truncate font-medium">{summary?.name ?? "Trace"}</div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-subtle">
-            {root && <SpanBadge status={root.status} />}
-            {bounds && <span>{formatDuration(durationMs(bounds.start, bounds.end))}</span>}
-            {spans.length > 0 && (
-              <span>
-                {spans.length}
-                {trace.data?.next_cursor ? "+" : ""} spans
-              </span>
+            {summary && <SpanBadge status={summary.status} />}
+            {summary && (
+              <span>{formatDuration(durationMs(summary.start_time_unix_nano, summary.end_time_unix_nano))}</span>
             )}
-            {focus && <span>about span {focus.name}</span>}
+            {summary && <span>{summary.span_count} spans</span>}
+            {focus !== undefined && <span>about span {focus}</span>}
           </div>
         </div>
         <Button variant="secondary" size="sm" asChild>
@@ -251,12 +259,12 @@ function EntryPanel({
         </Button>
       </div>
       {trace.isError && <ErrorNotice error={trace.error} />}
-      {trace.isSuccess && spans.length === 0 && (
+      {trace.isSuccess && summary === undefined && (
         <p className="text-subtle">This trace is no longer stored: its spans may have expired.</p>
       )}
       <TraceScores
         traceId={entry.trace_id}
-        spanNames={new Map(spans.map((s) => [s.span_id, s.name]))}
+        spanNames={names}
         onSelectSpan={() => {
           void navigate({ to: "/traces/$traceId", params: { traceId: entry.trace_id } });
         }}

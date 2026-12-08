@@ -327,6 +327,15 @@ export function listTraceSpans(
   return sendJson("POST", "/spans/query", { filter: { trace_id: traceId }, ...params }, signal);
 }
 
+/**
+ * `POST /v1/traces/query` for one trace's summary (its root, times, span count), or
+ * `undefined` when it is not stored. Open to the tenant owner for every run's trace.
+ */
+export async function findTrace(traceId: string, signal?: AbortSignal): Promise<TraceSummary | undefined> {
+  const page = await sendJson<Page<TraceSummary>>("POST", "/traces/query", { filter: { root: { trace_id: traceId } }, limit: 1 }, signal);
+  return page.items[0];
+}
+
 /** `GET /v1/annotation-queues`. */
 export function listQueues(
   params: { limit?: number; cursor?: string | undefined },

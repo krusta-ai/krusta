@@ -11,7 +11,6 @@ import {
   parentIds,
   percentile,
   relativeTime,
-  rootSpan,
   spanUsage,
   traceBounds,
   traceStats,
@@ -203,13 +202,5 @@ describe("listNeighbours", () => {
 
   it("is empty when no list holds the trace", () => {
     expect(listNeighbours([{ pages: [page("a")] }], "z")).toEqual({});
-  });
-});
-
-describe("rootSpan", () => {
-  it("finds the earliest span without a parent, in any order", () => {
-    expect(rootSpan([span("c", "a", 5, 6), span("a", null, 1, 9), span("b", null, 3, 4)])?.span_id).toBe("a");
-    expect(rootSpan([span("y", "x", 4, 5), span("z", "x", 2, 3)])?.span_id).toBe("z");
-    expect(rootSpan([])).toBeUndefined();
   });
 });

@@ -190,14 +190,3 @@ export function listNeighbours(lists: readonly unknown[], traceId: string): { pr
   }
   return {};
 }
-
-/**
- * The root of some spans of a trace, in any order: the earliest without a parent, else the
- * earliest (the store's rule, RFC 0013).
- */
-export function rootSpan(spans: SpanRecord[]): SpanRecord | undefined {
-  const byStart = [...spans].sort((a, b) =>
-    BigInt(a.start_time_unix_nano) < BigInt(b.start_time_unix_nano) ? -1 : 1,
-  );
-  return byStart.find((s) => !s.parent_span_id) ?? byStart[0];
-}
