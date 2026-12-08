@@ -36,13 +36,14 @@ fn ensure_queue(conn: &Connection, tenant: &TenantId, queue: &AnnotationQueueId)
         .ok_or_else(|| Error::not_found("annotation queue", queue))
 }
 
-/// The entry of `trace` in `queue`, or `not_found`. The queue must exist.
+/// The entry of `trace` in `queue`, `None` when the trace is not in it. The queue must
+/// exist.
 fn entry(
     conn: &Connection,
     tenant: &TenantId,
     queue: &AnnotationQueueId,
     trace: &TraceId,
-) -> Result<QueueEntry> {
+) -> Result<Option<QueueEntry>> {
     let record: Option<String> = conn
         .query_row(
             "SELECT record FROM krusta_queue_entries \
@@ -52,10 +53,9 @@ fn entry(
         )
         .optional()
         .map_err(Error::backend)?;
-    match record {
-        Some(text) => from_json(&text, "queue entry"),
-        None => Err(Error::not_found("queue entry", trace)),
-    }
+    record
+        .map(|text| from_json(&text, "queue entry"))
+        .transpose()
 }
 
 /// Writes `entry` back over its row.
@@ -231,6 +231,18 @@ pub(crate) fn assign(
     Ok(())
 }
 
+/// `get_queue_entry`: the entry of `trace` in `queue`, `None` when the trace is not in
+/// it. `not_found` for an absent queue.
+pub(crate) fn get_entry(
+    conn: &Connection,
+    tenant: &TenantId,
+    queue: &AnnotationQueueId,
+    trace: &TraceId,
+) -> Result<Option<QueueEntry>> {
+    ensure_queue(conn, tenant, queue)?;
+    entry(conn, tenant, queue, trace)
+}
+
 /// `list_queue_entries`: at most `limit` entries of `queue` in `status` (every status
 /// when `None`), oldest first, after `cursor`. `not_found` for an absent queue.
 pub(crate) fn list_entries(
@@ -282,7 +294,8 @@ pub(crate) fn submit_review(
     scores: &[ScoreRecord],
 ) -> Result<()> {
     ensure_queue(tx, tenant, queue)?;
-    let mut found = entry(tx, tenant, queue, trace)?;
+    let mut found =
+        entry(tx, tenant, queue, trace)?.ok_or_else(|| Error::not_found("queue entry", trace))?;
     if found.status == ReviewStatus::Unknown {
         return Err(Error::unsupported(
             "an entry in a status this version does not know cannot be reviewed",

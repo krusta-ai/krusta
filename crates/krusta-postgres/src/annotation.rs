@@ -304,6 +304,31 @@ pub(crate) async fn list_entries(
         .collect()
 }
 
+/// `get_queue_entry`: the entry of `trace` in `queue`, `None` when the trace is not in
+/// it. `not_found` for an absent queue.
+pub(crate) async fn get_entry(
+    store: &PostgresStore,
+    tenant: &TenantId,
+    queue: &AnnotationQueueId,
+    trace: &TraceId,
+) -> Result<Option<QueueEntry>> {
+    let client = store.pool().get().await.map_err(pool_error)?;
+    // One statement, so one snapshot: the queue check and the entry agree.
+    let row = client
+        .query_opt(
+            "SELECT e.record FROM krusta_annotation_queues q \
+             LEFT JOIN krusta_queue_entries e ON e.tenant_id = q.tenant_id \
+             AND e.queue_id = q.id AND e.trace_id = $3 \
+             WHERE q.tenant_id = $1 AND q.id = $2",
+            &[&tenant.as_str(), &queue.as_str(), &trace.as_str()],
+        )
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Error::not_found("annotation queue", queue))?;
+    let record: Option<Json<QueueEntry>> = get(&row, 0)?;
+    Ok(record.map(|Json(entry)| entry))
+}
+
 /// `submit_review`, with `reviewed_at` from the clock. The caller checked the batch
 /// ([`check_review_batch`](krusta_core::feedback::check_review_batch)).
 pub(crate) async fn submit_review(

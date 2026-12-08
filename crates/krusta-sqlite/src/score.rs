@@ -404,6 +404,17 @@ impl ScoreStore for SqliteStore {
             .await
     }
 
+    async fn get_queue_entry(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+    ) -> Result<Option<QueueEntry>> {
+        let (tenant, queue, trace) = (tenant.clone(), queue.clone(), trace.clone());
+        self.call(move |conn| annotation::get_entry(conn, &tenant, &queue, &trace))
+            .await
+    }
+
     async fn list_queue_entries(
         &self,
         tenant: &TenantId,

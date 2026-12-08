@@ -418,6 +418,15 @@ impl ScoreStore for PostgresStore {
         annotation::assign(self, tenant, queue, trace, to).await
     }
 
+    async fn get_queue_entry(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+    ) -> Result<Option<QueueEntry>> {
+        annotation::get_entry(self, tenant, queue, trace).await
+    }
+
     async fn list_queue_entries(
         &self,
         tenant: &TenantId,
