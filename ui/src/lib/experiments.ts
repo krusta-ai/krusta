@@ -1,10 +1,35 @@
 // Helpers of the experiment pages (RFC 0017, "Experiments"): labels, progress, and how an
 // experiment's scores compare with a baseline's.
 
+import { storeProblem } from "./store-problem";
 import type { ExperimentStatus, ExperimentSummary, ExperimentTarget, ItemResult, ScoreDirection } from "../api/types";
 
 /** Most experiments compared with one baseline (the server's limit). */
 export const MAX_COMPARED = 9;
+
+/** Why an experiment cannot be picked for comparison, or `null` when it can. */
+export type PickBlock = "other_dataset" | "limit" | null;
+
+/**
+ * Whether `experiment` can join the comparison of `picked` (ids, baseline first), all of
+ * `pickedDataset`: a picked one can always be unpicked; another must be of the same
+ * dataset, and the baseline and `MAX_COMPARED` others is the most.
+ */
+export function pickBlock(
+  experiment: { id: string; dataset_id: string },
+  picked: readonly string[],
+  pickedDataset: string | undefined,
+): PickBlock {
+  if (picked.includes(experiment.id)) return null;
+  if (pickedDataset !== undefined && experiment.dataset_id !== pickedDataset) return "other_dataset";
+  return picked.length > MAX_COMPARED ? "limit" : null;
+}
+
+/** The tooltip of a checkbox that `block` disables. */
+export const PICK_BLOCK_TEXT: Record<Exclude<PickBlock, null>, string> = {
+  other_dataset: "Only experiments of the same dataset compare",
+  limit: `Compare at most ${MAX_COMPARED} experiments with a baseline`,
+};
 
 /** Two scores closer than this are the same (the server's `unchanged` tolerance). */
 const SAME = 1e-9;
@@ -66,6 +91,16 @@ export function change(baseline: number | undefined, value: number | undefined, 
   if (Math.abs(delta) <= SAME) return "unchanged";
   if (direction === "unknown") return "none";
   return (delta > 0) === (direction === "higher_is_better") ? "improved" : "regressed";
+}
+
+/**
+ * Whether polling may go on after a request answered `error` (`null` after a success): a
+ * passing failure (a network blip, a 5xx) does not stop it, but an answer that will not
+ * change does (the experiment was deleted, the server keeps none, the caller is not the
+ * tenant owner).
+ */
+export function pollsAfter(error: unknown): boolean {
+  return error === null || storeProblem(error) === "other";
 }
 
 /**

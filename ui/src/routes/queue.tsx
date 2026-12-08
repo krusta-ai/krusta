@@ -124,7 +124,8 @@ export function QueuePage() {
                 }}
               />
             )}
-            <div className="flex gap-5 border-b border-border" role="tablist" aria-label="Entries">
+            {/* Toggle buttons, not ARIA tabs: the list below is one region whatever is shown. */}
+            <div className="flex gap-5 border-b border-border" role="group" aria-label="Entries">
               {(
                 [
                   ["needs_review", "To review"],
@@ -134,8 +135,7 @@ export function QueuePage() {
                 <button
                   key={value}
                   type="button"
-                  role="tab"
-                  aria-selected={status === value}
+                  aria-pressed={status === value}
                   onClick={() => {
                     setStatus(value);
                   }}

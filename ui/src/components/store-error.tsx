@@ -4,15 +4,15 @@ import { EmptyState } from "@/components/page";
 import { storeProblem } from "@/lib/store-problem";
 
 const NOUNS = {
-  dataset: { singular: "dataset", plural: "datasets", store: "Server::datasets", list: "/datasets" },
-  experiment: { singular: "experiment", plural: "experiments", store: "Server::experiments", list: "/experiments" },
+  dataset: { singular: "dataset", plural: "datasets", store: "ServerBuilder::datasets", list: "/datasets" },
+  experiment: { singular: "experiment", plural: "experiments", store: "ServerBuilder::experiments", list: "/experiments" },
   queue: {
     singular: "annotation queue",
     plural: "annotation queues",
-    store: "Server::scores",
+    store: "ServerBuilder::scores",
     list: "/annotation-queues",
   },
-  score: { singular: "score", plural: "score stats", store: "Server::scores", list: "/scorers" },
+  score: { singular: "score", plural: "score stats", store: "ServerBuilder::scores", list: "/scorers" },
 } as const;
 
 /**

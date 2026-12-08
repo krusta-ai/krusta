@@ -12,7 +12,7 @@ import { StoreError } from "@/components/store-error";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { isTerminal, itemScore, itemsPoll, progress, targetLabel } from "@/lib/experiments";
+import { isTerminal, itemScore, itemsPoll, pollsAfter, progress, targetLabel } from "@/lib/experiments";
 import { formatDuration } from "@/lib/trace";
 import { cn } from "@/lib/utils";
 
@@ -28,9 +28,9 @@ export function ExperimentPage() {
   const experiment = useQuery({
     queryKey: [...EXPERIMENTS_KEY, "get", experimentId],
     queryFn: ({ signal }) => getExperiment(experimentId, signal),
-    // Stops on an error too: an experiment deleted elsewhere is not polled into 404s.
+    // A passing failure keeps polling; an experiment deleted elsewhere is not polled into 404s.
     refetchInterval: (q) =>
-      q.state.error === null && q.state.data && !isTerminal(q.state.data.status) ? POLL_MS : false,
+      pollsAfter(q.state.error) && q.state.data && !isTerminal(q.state.data.status) ? POLL_MS : false,
   });
   const running = experiment.data !== undefined && !isTerminal(experiment.data.status);
   const items = useInfiniteQuery({
@@ -42,9 +42,9 @@ export function ExperimentPage() {
     },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
-    enabled: experiment.isSuccess,
+    enabled: experiment.data !== undefined && pollsAfter(experiment.error),
     refetchInterval: (q) =>
-      q.state.error === null &&
+      pollsAfter(q.state.error) &&
       itemsPoll(
         experiment.data?.status,
         experiment.dataUpdatedAt,
@@ -56,6 +56,9 @@ export function ExperimentPage() {
   });
   const results = items.data?.pages.flatMap((p) => p.items) ?? [];
   const name = experiment.data?.name ?? experimentId;
+  // A passing refetch failure keeps the last answer on screen, with the error above it;
+  // one that will not change (deleted, no store, not the owner) replaces it.
+  const loaded = pollsAfter(experiment.error) ? experiment.data : undefined;
 
   return (
     <>
@@ -70,24 +73,28 @@ export function ExperimentPage() {
           </>
         }
       >
-        {experiment.isSuccess && <Actions experiment={experiment.data} />}
+        {loaded !== undefined && <Actions experiment={loaded} />}
       </TopBar>
       <PageBody>
         {experiment.isPending && <p className="text-subtle">Loading experiment…</p>}
-        {experiment.isError && <StoreError error={experiment.error} noun="experiment" />}
-        {experiment.isSuccess && (
-          <Summary experiment={experiment.data} directions={directions(results)} />
-        )}
-        {experiment.isSuccess && (
+        {experiment.isError &&
+          (loaded === undefined ? (
+            <StoreError error={experiment.error} noun="experiment" />
+          ) : (
+            <ErrorNotice error={experiment.error} />
+          ))}
+        {loaded !== undefined && <Summary experiment={loaded} directions={directions(results)} />}
+        {loaded !== undefined && (
           <>
             {items.isPending && <p className="text-subtle">Loading results…</p>}
-            {items.isError && <ErrorNotice error={items.error} />}
+            {/* One blip fails both polls: the experiment's error box above says it. */}
+            {items.isError && !experiment.isError && <ErrorNotice error={items.error} />}
             {items.isSuccess && results.length === 0 && (
               <EmptyState title={running ? "No item has finished yet." : "This experiment has no item results."}>
                 {running ? "Results show up here as items finish." : undefined}
               </EmptyState>
             )}
-            {results.length > 0 && <ResultTable experiment={experiment.data} results={results} />}
+            {results.length > 0 && <ResultTable experiment={loaded} results={results} />}
             {items.hasNextPage && (
               <Button
                 className="self-center"
