@@ -381,6 +381,7 @@ fn online_scorers_are_checked_when_built() {
         .build()
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
+    assert!(err.message().contains("agent `support`"), "{err}");
 
     let mut many = builder(model(), &worker);
     for i in 0..=100 {

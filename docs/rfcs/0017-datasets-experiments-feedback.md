@@ -1316,8 +1316,8 @@ Rules:
    such scorers. `online::sampled(ratio, trace_id, run_id)` is the sampling rule of
    point 2, and `OnlineScorer::selects` combines both.
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
-   (default 4), each under a timeout (default 60 s). Errors become a log line and a
-   metric, never a run error. With a queue configured, the work goes through the
+   (default 4), each under a timeout (default 60 s). Errors become a metric
+   (`OnlineWorker::stats`), never a run error. With a queue configured, the work goes through the
    `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }`
    (`trace` is `JobTrace { trace_id, root_span_id }`, absent for a run without tracing,
    whose scores point at the run; `scorers` holds 1 to 100 distinct names, checked by
@@ -1389,9 +1389,22 @@ pub trait OnlineScoring: Send + Sync + Debug {
 The agent builder takes the scorers and the worker (`AgentBuilder::online_scorer` and
 `AgentBuilder::online_scoring`); `build()` refuses scorers without a worker
 (`invalid_input`) and two scorers with one name (`conflict`). The worker,
-`krusta_evals::OnlineWorker`, implements `OnlineScoring` over a `ScoreStore`, with the
-limits of rule 4. With a `Queue` configured, the worker turns each `OnlineRun` into an
-`OnlineScoreJob` from its own task (`submit` only buffers, since `Queue::enqueue` is
+`krusta_evals::online::OnlineWorker`, implements `OnlineScoring` over a `ScoreStore`, with
+the limits of rule 4: a bounded queue (`capacity`, default 1024), at most `concurrency`
+scorers at once (default 4) and a `timeout` per scorer (default 60 s), all set on its
+builder, where zero is `invalid_input`. A scorer starts only once a permit is free, so a
+busy worker fills its queue and `submit` answers `Full`. Each graded result is written as
+its own `ScoreRecord` (source `online`, no author) in the run's tenant, about the run's
+root span (`ScoreTarget::Trace` with the run id) or, without tracing, the run
+(`ScoreTarget::Run`). The conversation is split into turns at each user message. A
+`not_scorable` result, an error, a panic, a score under another name than the scorer's (it
+could replace another scorer's score), a timeout, or a write that fails or does not end
+within the timeout is counted, never retried;
+`OnlineWorker::stats()` returns the counters (accepted, dropped, scored, not scorable,
+failed, timed out, store errors), the metric of rules 1 and 4.
+
+With a `Queue` configured, the worker turns each `OnlineRun` into an `OnlineScoreJob` from
+its own task (`submit` only buffers, since `Queue::enqueue` is
 async) and drops the in-memory content: the job's consumer reads it back from the stores.
 For a run suspended and then resumed, `OnlineRun` holds the trace and root span of the
 last segment, and the whole run's messages: its input (the thread's history included) and
@@ -1969,3 +1982,9 @@ Order, one concern per PR:
 6. **Event streams per tenant.** Like run streams, experiment event streams have no
    limit of their own: each open one reads the store every 2 seconds while idle. Only
    tenant owners open them; a per-tenant cap can come if that load shows up.
+7. **What an online score sees.** The worker's `ScoreInput` has no system prompt
+   (`OnlineRun` does not carry it, and instructions may depend on the request), and its
+   turns include the thread's history, so `output()` and `tool_calls()` cover earlier
+   runs of the thread while the score is about this run (`output_text`, the last answer,
+   is this run's). `OnlineRun` could carry the system prompt and the index where the
+   run's own input starts.
