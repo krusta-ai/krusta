@@ -794,7 +794,8 @@ paths:
         `experiment_finished` once the experiment is terminal, and ends. The stream reads
         the store, so it works on every server: the one running the experiment sends a
         result at once, others within 2 seconds. It also ends when the experiment is
-        deleted or the store fails; reconnect with `Last-Event-ID` to go on.
+        deleted or the store fails; reconnect with `Last-Event-ID` to go on, but close
+        the connection on `experiment_finished`: a reconnect would only send it again.
       responses:
         "200":
           description: SSE stream of ExperimentEvent objects (`item_completed`, `experiment_finished`).

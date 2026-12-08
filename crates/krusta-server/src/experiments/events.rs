@@ -70,7 +70,7 @@ impl Wakers {
             notify
         });
         Following {
-            notify,
+            notify: Some(notify),
             wakers: Arc::clone(self),
             key,
         }
@@ -79,7 +79,8 @@ impl Wakers {
 
 /// One open stream of an experiment; forgets the experiment when the last one drops.
 struct Following {
-    notify: Arc<Notify>,
+    /// `Some` until dropped.
+    notify: Option<Arc<Notify>>,
     wakers: Arc<Wakers>,
     key: (TenantId, ExperimentId),
 }
@@ -91,9 +92,13 @@ impl Drop for Following {
             .open
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Every other holder takes the lock to clone or upgrade it: a count of 1 here
-        // means this stream is the last.
-        if Arc::strong_count(&self.notify) == 1 {
+        // Every holder clones, upgrades and releases it under the lock, so once this
+        // one is released here, no holder left means no stream left.
+        drop(self.notify.take());
+        if open
+            .get(&self.key)
+            .is_some_and(|notify| notify.strong_count() == 0)
+        {
             open.remove(&self.key);
         }
     }
@@ -161,9 +166,11 @@ impl Reader {
     /// Reads the status, then one batch of results. Waits for a wake or the poll
     /// interval when there was nothing to send.
     async fn round(&mut self) -> Result<()> {
-        let mut notified = std::pin::pin!(self.following.notify.notified());
-        // Registered before reading, so a wake during the read is not lost.
-        notified.as_mut().enable();
+        let mut notified = std::pin::pin!(self.following.notify.as_deref().map(Notify::notified));
+        if let Some(notified) = notified.as_mut().as_pin_mut() {
+            // Registered before reading, so a wake during the read is not lost.
+            notified.enable();
+        }
         let Some(experiment) = self
             .store
             .get_experiment(&self.tenant, &self.experiment_id)
@@ -180,47 +187,62 @@ impl Reader {
         let full = results.len() >= BATCH as usize;
         let read_any = !results.is_empty();
         for result in results {
-            self.after = self.after.max(result.seq);
-            self.queue.push_back(item_completed(result));
+            let seq = result.seq;
+            let Some(event) = item_completed(result) else {
+                // Skipping it would move the client's `Last-Event-ID` past it: end, so
+                // a reconnect reads it again.
+                self.done = true;
+                return Ok(());
+            };
+            self.after = self.after.max(seq);
+            self.queue.push_back(event);
         }
         if full {
             // More may be waiting: read again before ending or waiting.
             return Ok(());
         }
         if experiment.status.is_terminal() {
-            self.queue.push_back(experiment_finished(experiment));
+            self.queue.extend(experiment_finished(experiment));
             self.done = true;
         } else if !read_any {
             // Woken, or time to poll: either way, read again.
-            let _ = tokio::time::timeout(POLL_INTERVAL, notified).await;
+            match notified.as_pin_mut() {
+                Some(notified) => {
+                    let _ = tokio::time::timeout(POLL_INTERVAL, notified).await;
+                }
+                None => tokio::time::sleep(POLL_INTERVAL).await,
+            }
         }
         Ok(())
     }
 }
 
-fn item_completed(result: ItemResult) -> Event {
+/// The frame of a result, its id the result's `seq`; `None` (logged) when it cannot be
+/// serialized.
+fn item_completed(result: ItemResult) -> Option<Event> {
     let seq = result.seq;
     let event = ExperimentEvent::ItemCompleted {
         result: Box::new(result),
     };
-    frame("item_completed", &event).id(seq.to_string())
+    frame("item_completed", &event).map(|frame| frame.id(seq.to_string()))
 }
 
-fn experiment_finished(experiment: Experiment) -> Event {
+/// The last frame. It has no id: a client keeps the last result's `seq`.
+fn experiment_finished(experiment: Experiment) -> Option<Event> {
     let event = ExperimentEvent::ExperimentFinished {
         experiment: Box::new(experiment),
     };
     frame("experiment_finished", &event)
 }
 
-fn frame(name: &'static str, event: &ExperimentEvent) -> Event {
+fn frame(name: &'static str, event: &ExperimentEvent) -> Option<Event> {
     Event::default()
         .event(name)
         .json_data(event)
-        .unwrap_or_else(|error| {
+        .map_err(|error| {
             tracing::error!(%error, "could not serialize an experiment event for SSE");
-            Event::default().comment("unserializable event")
         })
+        .ok()
 }
 
 fn log_failed_read(experiment_id: &ExperimentId, err: &krusta_core::Error) {
@@ -229,4 +251,57 @@ fn log_failed_read(experiment_id: &ExperimentId, err: &krusta_core::Error) {
         error = %err,
         "experiment event stream ended: the store failed"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids() -> (TenantId, ExperimentId) {
+        (
+            TenantId::local(),
+            ExperimentId::try_from("exp_followed").unwrap_or_else(|_| unreachable!()),
+        )
+    }
+
+    #[test]
+    fn the_last_stream_to_close_forgets_the_experiment() {
+        let wakers = Arc::new(Wakers::default());
+        let (tenant, experiment) = ids();
+        let first = wakers.follow(&tenant, &experiment);
+        let second = wakers.follow(&tenant, &experiment);
+        drop(first);
+        assert_eq!(wakers.open.lock().map(|open| open.len()).ok(), Some(1));
+        drop(second);
+        assert_eq!(wakers.open.lock().map(|open| open.len()).ok(), Some(0));
+    }
+
+    #[test]
+    fn streams_closing_together_leave_nothing_behind() {
+        let wakers = Arc::new(Wakers::default());
+        let (tenant, experiment) = ids();
+        for _ in 0..200 {
+            let streams: Vec<Following> = (0..4)
+                .map(|_| wakers.follow(&tenant, &experiment))
+                .collect();
+            let barrier = Arc::new(std::sync::Barrier::new(streams.len()));
+            let threads: Vec<_> = streams
+                .into_iter()
+                .map(|stream| {
+                    let barrier = Arc::clone(&barrier);
+                    let wakers = Arc::clone(&wakers);
+                    let (tenant, experiment) = ids();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        wakers.wake(&tenant, &experiment);
+                        drop(stream);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                assert!(thread.join().is_ok());
+            }
+            assert_eq!(wakers.open.lock().map(|open| open.len()).ok(), Some(0));
+        }
+    }
 }

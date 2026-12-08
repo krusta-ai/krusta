@@ -29,7 +29,7 @@ use krusta_core::experiment::{
     CreateExperimentRequest, Experiment, ExperimentEvent, ExperimentTarget,
     MAX_EXPERIMENT_REQUEST_BYTES,
 };
-use krusta_core::id::{DatasetId, TenantId};
+use krusta_core::id::{DatasetId, ExperimentId, TenantId};
 use krusta_core::runner::RequestContext;
 use krusta_core::score::Scorer;
 use krusta_core::{Error, Result};
@@ -167,6 +167,7 @@ pub(super) async fn start_experiment(
     let (started, answer) = oneshot::channel();
     let observer = Arc::new(Observer {
         started: Mutex::new(Some(started)),
+        experiment_id: Mutex::new(None),
         wakers: Arc::clone(state.experiment_wakers()),
         tenant: context.caller.scope.tenant_id.clone(),
     });
@@ -274,6 +275,8 @@ async fn version(
 /// is stored or the experiment ends.
 struct Observer {
     started: Mutex<Option<oneshot::Sender<Experiment>>>,
+    /// Set once the experiment starts, to wake its streams when events were dropped.
+    experiment_id: Mutex<Option<ExperimentId>>,
     wakers: Arc<Wakers>,
     tenant: TenantId,
 }
@@ -295,13 +298,30 @@ impl Observer {
 impl ExperimentObserver for Observer {
     fn on_event(&self, event: &ExperimentEvent) {
         match event {
-            ExperimentEvent::ExperimentStarted { experiment } => self.answer(experiment),
+            ExperimentEvent::ExperimentStarted { experiment } => {
+                *self
+                    .experiment_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(experiment.id.clone());
+                self.answer(experiment);
+            }
             ExperimentEvent::ItemCompleted { result } => {
                 self.wakers.wake(&self.tenant, &result.experiment_id);
             }
             ExperimentEvent::ExperimentFinished { experiment } => {
                 self.answer(experiment);
                 self.wakers.wake(&self.tenant, &experiment.id);
+            }
+            // A dropped event may be a stored result: let the streams read.
+            ExperimentEvent::Dropped { .. } => {
+                let id = self
+                    .experiment_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(id) = id {
+                    self.wakers.wake(&self.tenant, &id);
+                }
             }
             _ => {}
         }

@@ -587,7 +587,7 @@ export interface paths {
         };
         /**
          * Stream the results of an experiment
-         * @description Sends each item result as it is stored (`item_completed`, with the SSE id set to the result's `seq`; a retried item appears again with its new result), then `experiment_finished` once the experiment is terminal, and ends. The stream reads the store, so it works on every server: the one running the experiment sends a result at once, others within 2 seconds. It also ends when the experiment is deleted or the store fails; reconnect with `Last-Event-ID` to go on.
+         * @description Sends each item result as it is stored (`item_completed`, with the SSE id set to the result's `seq`; a retried item appears again with its new result), then `experiment_finished` once the experiment is terminal, and ends. The stream reads the store, so it works on every server: the one running the experiment sends a result at once, others within 2 seconds. It also ends when the experiment is deleted or the store fails; reconnect with `Last-Event-ID` to go on, but close the connection on `experiment_finished`: a reconnect would only send it again.
          */
         get: operations["streamExperimentEvents"];
         put?: never;

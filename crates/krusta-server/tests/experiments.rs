@@ -706,10 +706,9 @@ struct Faulty {
     /// Completes a running experiment just before a claim, as if it finished between the
     /// route's read and its claim.
     finish_on_claim: AtomicBool,
-    /// Once, right after the read of an experiment that follows this many reads: stores
-    /// the result and completes the experiment, as if both happened between an event
-    /// stream's status read and its result read.
-    finish_after_read: Mutex<Option<(usize, ItemResult)>>,
+    /// Once, right after a read of results: stores this result and completes the
+    /// experiment, as if both happened just after an event stream read results.
+    finish_after_results: Mutex<Option<ItemResult>>,
 }
 
 fn injected() -> Error {
@@ -789,33 +788,7 @@ impl ExperimentStore for Faulty {
         tenant: &TenantId,
         id: &ExperimentId,
     ) -> Result<Option<Experiment>> {
-        let read = self.experiments.get_experiment(tenant, id).await?;
-        let last = {
-            let mut pending = self
-                .finish_after_read
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match pending.as_mut() {
-                Some((skip, _)) if *skip > 0 => {
-                    *skip -= 1;
-                    None
-                }
-                _ => pending.take().map(|(_, result)| result),
-            }
-        };
-        if let Some(result) = last {
-            self.experiments.put_item_result(tenant, &result).await?;
-            self.experiments
-                .transition_experiment(
-                    tenant,
-                    id,
-                    ExperimentStatus::Running,
-                    ExperimentStatus::Completed,
-                    None,
-                )
-                .await?;
-        }
-        Ok(read)
+        self.experiments.get_experiment(tenant, id).await
     }
     async fn list_experiments(
         &self,
@@ -853,9 +826,28 @@ impl ExperimentStore for Faulty {
         after_seq: u64,
         limit: u32,
     ) -> Result<Vec<ItemResult>> {
-        self.experiments
+        let read = self
+            .experiments
             .item_results_since(tenant, experiment, after_seq, limit)
-            .await
+            .await?;
+        let last = self
+            .finish_after_results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(result) = last {
+            self.experiments.put_item_result(tenant, &result).await?;
+            self.experiments
+                .transition_experiment(
+                    tenant,
+                    experiment,
+                    ExperimentStatus::Running,
+                    ExperimentStatus::Completed,
+                    None,
+                )
+                .await?;
+        }
+        Ok(read)
     }
     async fn purge_item_results(
         &self,
@@ -1418,7 +1410,10 @@ async fn a_live_event_stream_polls_for_new_results() {
     record(&fixture, &experiment, "dsi_b", 1.0).await;
     complete(&fixture.store, &experiment).await;
 
-    let (status, sent) = reading.await.unwrap();
+    let (status, sent) = tokio::time::timeout(Duration::from_secs(30), reading)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         outline(&sent),
@@ -1426,7 +1421,7 @@ async fn a_live_event_stream_polls_for_new_results() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_result_stored_just_before_the_end_is_sent() {
     let (router, stores) = faulty();
     let experiment = seed(
@@ -1442,10 +1437,16 @@ async fn a_result_stored_just_before_the_end_is_sent() {
         DatasetVersion::FIRST,
         ItemStatus::Completed,
     );
-    // The route reads the experiment, `running`; the stream's first round reads it
-    // `running` too, then the result and the final status land before it reads results.
-    *stores.finish_after_read.lock().unwrap() = Some((1, last));
-    let (status, sent) = events(&router, &experiment.id, None).await;
+    // The stream's first round reads the experiment `running` and no result; the last
+    // result and the final status land right after. Reading the status after the
+    // results would end the stream without that result.
+    *stores.finish_after_results.lock().unwrap() = Some(last);
+    let (status, sent) = tokio::time::timeout(
+        Duration::from_secs(30),
+        events(&router, &experiment.id, None),
+    )
+    .await
+    .unwrap();
     assert_eq!(status, StatusCode::OK);
     assert_eq!(outline(&sent), [completed("1", "dsi_last"), ended()]);
 }

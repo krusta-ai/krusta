@@ -773,7 +773,7 @@ async fn a_body_over_the_limit_is_refused_before_it_is_parsed() {
     assert!(message.contains("length limit"), "{message}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_server_running_an_experiment_wakes_its_event_streams() {
     let gate = Arc::new(Notify::new());
     let fixture = fixture(Some(Arc::clone(&gate)), 4);
@@ -789,32 +789,44 @@ async fn the_server_running_an_experiment_wakes_its_event_streams() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = body["id"].as_str().unwrap().to_owned();
 
-    let reading = tokio::spawn({
-        let router = router.clone();
-        async move {
-            let request = Request::builder()
-                .uri(format!("/v1/experiments/{id}/events"))
-                .body(Body::empty())
-                .unwrap();
-            let response = router.oneshot(request).await.unwrap();
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            String::from_utf8(bytes.to_vec()).unwrap()
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let release = tokio::spawn(async move {
-        loop {
-            gate.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    });
-    // Well within the 2 s poll: the results and the end woke the stream.
-    let text = tokio::time::timeout(Duration::from_millis(1500), reading)
-        .await
-        .map_err(|_| "the stream was not woken")
-        .unwrap()
+    // Forwards the stream's text as it comes.
+    let (frames, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let request = Request::builder()
+        .uri(format!("/v1/experiments/{id}/events"))
+        .body(Body::empty())
         .unwrap();
-    release.abort();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let reading = tokio::spawn(async move {
+        let mut body = response.into_body();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                let _ = frames.send(String::from_utf8(data.to_vec()).unwrap());
+            }
+        }
+    });
+    // Waits (in paused time) until the stream sent `wanted`, and returns how long it took.
+    let mut text = String::new();
+    let mut wait_for = async |wanted: &str| {
+        let since = tokio::time::Instant::now();
+        while !text.contains(wanted) {
+            let more = tokio::time::timeout(Duration::from_secs(30), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            text.push_str(&more);
+        }
+        since.elapsed()
+    };
+
+    // One item ends while the other is held: the stored result wakes the stream at once,
+    // not at its next poll, 2 s later.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    gate.notify_one();
+    let waited = wait_for("event: item_completed").await;
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    gate.notify_one();
+    let waited = wait_for("event: experiment_finished").await;
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    reading.await.unwrap();
     assert_eq!(text.matches("event: item_completed").count(), 2, "{text}");
-    assert!(text.contains("event: experiment_finished"), "{text}");
 }

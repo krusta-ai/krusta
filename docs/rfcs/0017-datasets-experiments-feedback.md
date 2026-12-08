@@ -1899,3 +1899,6 @@ Order, one concern per PR:
 5. **Shutdown.** Experiments started on a server are not tracked when it shuts down:
    their runs are abandoned, and recovery fails them as "server stopped" once their lease
    lapses. A graceful shutdown could cancel them, so they end `cancelled` at once.
+6. **Event streams per tenant.** Like run streams, experiment event streams have no
+   limit of their own: each open one reads the store every 2 seconds while idle. Only
+   tenant owners open them; a per-tenant cap can come if that load shows up.
