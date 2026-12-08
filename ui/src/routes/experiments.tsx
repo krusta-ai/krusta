@@ -10,7 +10,7 @@ import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { StoreError } from "@/components/store-error";
 import { FilterPill } from "@/components/traces/filters";
 import { Button } from "@/components/ui/button";
-import { isTerminal, MAX_COMPARED, progress, targetLabel } from "@/lib/experiments";
+import { isTerminal, PICK_BLOCK_TEXT, type PickBlock, pickBlock, progress, targetLabel } from "@/lib/experiments";
 import { relativeTime } from "@/lib/traces";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
@@ -92,7 +92,7 @@ function ExperimentsView({ dataset, pick }: { dataset: string | undefined; pick:
         {experiments.isError && <StoreError error={experiments.error} noun="experiment" />}
         {experiments.isSuccess && rows.length === 0 && (
           <EmptyState title="No experiments yet.">
-            Run one from your code with <code className="font-mono">Experiment::builder</code> or{" "}
+            Run one from your code with <code className="font-mono">ExperimentRunner::builder</code> or{" "}
             <code className="font-mono">POST /v1/experiments</code>; it shows up here while it runs.
           </EmptyState>
         )}
@@ -120,12 +120,7 @@ function ExperimentsView({ dataset, pick }: { dataset: string | undefined; pick:
                       experiment={e}
                       now={now}
                       order={picked.indexOf(e.id)}
-                      // Another dataset, or already a baseline and the most others a comparison takes.
-                      disabled={
-                        !picked.includes(e.id) &&
-                        ((pickedDataset !== undefined && e.dataset_id !== pickedDataset) ||
-                          picked.length > MAX_COMPARED)
-                      }
+                      block={pickBlock(e, picked, pickedDataset)}
                       onToggle={() => {
                         toggle(e.id);
                       }}
@@ -156,14 +151,15 @@ function ExperimentRow({
   experiment: e,
   now,
   order,
-  disabled,
+  block,
   onToggle,
 }: {
   experiment: Experiment;
   now: number;
   /** Position among the picked experiments, -1 when not picked. */
   order: number;
-  disabled: boolean;
+  /** Why it cannot be picked, if it cannot. */
+  block: PickBlock;
   onToggle: () => void;
 }) {
   const { done, total, failed } = progress(e.summary);
@@ -174,10 +170,10 @@ function ExperimentRow({
         <input
           type="checkbox"
           checked={order >= 0}
-          disabled={disabled}
+          disabled={block !== null}
           onChange={onToggle}
           aria-label={`Compare ${e.name}`}
-          title={disabled ? "Only experiments of the same dataset compare" : undefined}
+          title={block === null ? undefined : PICK_BLOCK_TEXT[block]}
           className="size-3.5 accent-[var(--color-ember)]"
         />
       </td>

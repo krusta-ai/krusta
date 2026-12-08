@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../api/client";
 import type { ItemResult } from "../api/types";
 import {
   change,
@@ -10,6 +11,9 @@ import {
   isTerminal,
   itemScore,
   itemsPoll,
+  MAX_COMPARED,
+  pickBlock,
+  pollsAfter,
   progress,
   targetLabel,
 } from "./experiments";
@@ -89,5 +93,33 @@ describe("experiments", () => {
     expect(comparedIds({ baseline: "a", with: "1,2,3,4,5,6,7,8,9,10" })).toHaveProperty("error");
     expect(compareSearch({ baseline: "a", with: 3 })).toEqual({ baseline: "a" });
     expect(experimentsSearch({ dataset: "ds_1", pick: "", other: 1 })).toEqual({ dataset: "ds_1" });
+  });
+});
+
+describe("pickBlock", () => {
+  const e = (id: string, dataset = "ds_1") => ({ id, dataset_id: dataset });
+
+  it("says why an experiment cannot be picked", () => {
+    expect(pickBlock(e("a"), [], undefined)).toBeNull();
+    expect(pickBlock(e("a", "ds_2"), ["b"], "ds_1")).toBe("other_dataset");
+    const full = Array.from({ length: MAX_COMPARED + 1 }, (_, i) => `x${String(i)}`);
+    expect(pickBlock(e("a"), full, "ds_1")).toBe("limit");
+    expect(pickBlock(e("a"), full.slice(1), "ds_1")).toBeNull();
+    // A picked one can always be unpicked.
+    expect(pickBlock(e("x0", "ds_2"), full, "ds_1")).toBeNull();
+  });
+});
+
+describe("pollsAfter", () => {
+  const err = (status: number, code: string) => new ApiError(status, { code, message: "m" } as never, "f");
+
+  it("keeps polling after a passing failure only", () => {
+    expect(pollsAfter(null)).toBe(true);
+    expect(pollsAfter(new TypeError("network"))).toBe(true);
+    expect(pollsAfter(err(503, "unavailable"))).toBe(true);
+    expect(pollsAfter(err(0, "network"))).toBe(true);
+    expect(pollsAfter(err(404, "not_found"))).toBe(false);
+    expect(pollsAfter(err(403, "policy_denied"))).toBe(false);
+    expect(pollsAfter(err(501, "unsupported"))).toBe(false);
   });
 });
