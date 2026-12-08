@@ -278,8 +278,10 @@ impl ServerBuilder {
 
     /// Registers a scorer by its name (RFC 0017), for experiments started on the server
     /// (`POST /v1/experiments`): as one of their scorers, or as the target of a scorer
-    /// experiment. `GET /v1/scorers` lists them. Two scorers with the same name make
-    /// [`build`](Self::build) fail with `conflict`.
+    /// experiment. `GET /v1/scorers` lists them, with the scorers of the agents' online
+    /// scorers (`AgentRunner::online_scorers`), which `build` registers too. Two scorers
+    /// with the same name make [`build`](Self::build) fail with `conflict` (the same scorer,
+    /// the same `Arc`, registered and attached to agents is kept once).
     pub fn scorer(mut self, scorer: Arc<dyn Scorer>) -> Self {
         self.scorers.push(scorer);
         self
@@ -449,6 +451,7 @@ impl ServerBuilder {
             |scorer| scorer.info().name.clone(),
             "two scorers have the name",
         )?;
+        register_online_scorers(&mut evals.scorers, agents.values())?;
         let has_auth = self.auth.is_some();
         let runs = Arc::new(RunManager::new(
             Arc::clone(&store),
@@ -507,6 +510,36 @@ impl ServerBuilder {
             trace_retention: self.trace_retention,
         })
     }
+}
+
+/// Adds the scorers of each agent's online scorers to `scorers` (RFC 0017, online scoring
+/// rule 5), so `GET /v1/scorers` lists them and backfill finds them. A scorer registered
+/// already, or shared by several agents, is the same one (`Arc`) and is kept once; another
+/// scorer under a name already taken is `conflict`.
+fn register_online_scorers<'a>(
+    scorers: &mut BTreeMap<krusta_core::id::ScorerName, Arc<dyn Scorer>>,
+    agents: impl Iterator<Item = &'a Arc<dyn AgentRunner>>,
+) -> Result<()> {
+    for agent in agents {
+        for online in agent.online_scorers() {
+            match scorers.entry(online.name().clone()) {
+                Entry::Occupied(e) => {
+                    if !std::ptr::addr_eq(Arc::as_ptr(e.get()), Arc::as_ptr(online.scorer())) {
+                        return Err(Error::conflict(format!(
+                            "agent `{}` has an online scorer named `{}`, a name another \
+                             scorer already has",
+                            agent.id(),
+                            e.key()
+                        )));
+                    }
+                }
+                Entry::Vacant(e) => {
+                    e.insert(Arc::clone(online.scorer()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `items` by `key`; two with the same key are `conflict`, the message starting with
