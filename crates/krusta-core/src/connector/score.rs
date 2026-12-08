@@ -46,7 +46,8 @@ use crate::trace::TraceId;
 ///   [`Annotation`](crate::feedback::ScoreSource::Annotation) records of this queue,
 ///   reviewer and trace, writes `scores` (the rules of `put_scores`), and marks the entry
 ///   `reviewed` by `reviewer` with `reviewed_at` set by the store. So a field left out of
-///   a second review does not linger.
+///   a second review does not linger. An entry in an `Unknown` status (written by a newer
+///   version) is `unsupported`, and nothing is written on any error.
 /// - A queue or entry that is absent is `not_found` for `add_to_queue`, `assign`,
 ///   `list_queue_entries` and `submit_review`; deletes are idempotent.
 ///

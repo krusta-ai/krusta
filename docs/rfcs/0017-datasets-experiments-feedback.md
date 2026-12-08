@@ -51,8 +51,8 @@ The sketches leave out derives unless they matter. Every wire type derives `Debu
 `Clone`, `Serialize`, `Deserialize` and `JsonSchema` (rules 17 and 35), uses `snake_case`,
 carries integers that fit in 53 bits and timestamps as integer milliseconds
 (`Timestamp`). Enums the server sends back have a `#[serde(other)] Unknown` variant
-(rule 19); request-only enums (`EligibilityFilter`, `FeedbackValue`, `ScoreDimension`,
-`ScoreMeasure`) have none, on purpose, as in RFC 0013: an unknown filter or measure is
+(rule 19); request-only enums (`EligibilityFilter`, `FeedbackValue`, `AnswerValue`,
+`ScoreDimension`, `ScoreMeasure`) have none, on purpose, as in RFC 0013: an unknown filter or measure is
 `invalid_input`, never a filter that matches nothing. Every `Unknown` read back from
 storage fails closed: it is shown as it is, and acting on it (running an `Unknown`
 target, reviewing an entry in an `Unknown` status, using an `Unknown` policy) answers
@@ -1227,7 +1227,9 @@ pub struct QueueEntry {
 pub enum ReviewStatus { NeedsReview, Reviewed, #[serde(other)] Unknown }
 ```
 
-The routes take these bodies (wire types, `deny_unknown_fields`):
+The routes take these bodies (wire types, `deny_unknown_fields`; `RubricField` is also
+sent back inside `AnnotationQueue`, so it ignores unknown fields like every response
+type):
 
 ```rust
 /// `POST /annotation-queues`; the server sets the tenant, id and `created_at`.
@@ -1235,7 +1237,7 @@ pub struct CreateQueueRequest { pub name: String, pub description: Option<String
 /// `POST /annotation-queues/{id}/entries`: 1 to 1000 traces, each at most once.
 pub struct AddEntriesRequest { pub entries: Vec<EntryTarget> }
 pub struct EntryTarget { pub trace_id: TraceId, pub span_id: Option<SpanId> }
-/// `PUT .../entries/{trace}/assignee`; `null` clears it.
+/// `PUT .../entries/{trace}/assignee`; `null` or absent clears it.
 pub struct AssignRequest { pub assigned_to: Option<PrincipalKey> }
 /// `POST .../entries/{trace}/review`: at most one answer per rubric field.
 pub struct ReviewRequest { pub answers: Vec<ReviewAnswer> }
@@ -1259,8 +1261,10 @@ entries and keeps the scores its reviews wrote, which are about traces.
 `assign` sets `assigned_to` (or clears it). Submitting a review for an entry already
 `Reviewed` first deletes that reviewer's earlier records for the entry (so a field left
 out the second time does not linger), then writes the new ones, whose ids include the
-field name, and keeps it `Reviewed`. The server checks the rubric; the store only writes. A `Scale` rubric needs
-`min < max`, and a `Label` rubric 1 to 100 options, checked when the queue is written.
+field name, and keeps it `Reviewed`. The server checks the rubric; the store only writes.
+A `Scale` rubric needs finite `min < max` with a finite range, and a `Label` rubric 1 to
+100 distinct, non-empty options of at most `MAX_TEXT_CHARS`, checked when the queue is
+written.
 
 Submitting a review checks the answers against the rubric (a missing required field, a
 label outside `options`, a value outside the scale: `invalid_input`, nothing written),
@@ -1694,6 +1698,7 @@ pub trait ScoreStore: Send + Sync {
     // Annotation queues. Provided: `unsupported`; a backend implements all or none.
     async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()>;
     async fn get_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<Option<AnnotationQueue>>;
+    /// Newest `created_at` first, then by id.
     async fn list_queues(&self, tenant: &TenantId, page: &PageRequest) -> Result<Page<AnnotationQueue>>;
     /// Deletes the queue and its entries, not its scores. Idempotent.
     async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()>;
@@ -1710,7 +1715,8 @@ pub trait ScoreStore: Send + Sync {
     /// In one atomic step: deletes the `Annotation` records of this queue, `reviewer`
     /// and trace, writes `scores`, and marks the entry reviewed by `reviewer`. So a
     /// field left out of a second review does not linger. `not_found` when the entry
-    /// is not in the queue.
+    /// is not in the queue; `unsupported` for an entry in an `Unknown` status (only the
+    /// store sees it). Nothing is written on any error.
     async fn submit_review(&self, tenant: &TenantId, queue: &AnnotationQueueId,
         trace: &TraceId, reviewer: Option<&PrincipalKey>, scores: &[ScoreRecord]) -> Result<()>;
 }

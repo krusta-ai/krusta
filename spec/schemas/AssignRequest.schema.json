@@ -29,7 +29,8 @@
           "type": "null"
         }
       ],
-      "description": "Who should review the entry; `null` clears it."
+      "default": null,
+      "description": "Who should review the entry; `null` or absent clears it."
     }
   },
   "title": "AssignRequest",

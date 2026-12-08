@@ -232,7 +232,7 @@ impl RubricField {
         let mut seen = HashSet::new();
         for option in options {
             if option.is_empty() {
-                return Err(Error::invalid_input("a label option is not empty"));
+                return Err(Error::invalid_input("a label option must not be empty"));
             }
             check_text("label option", Some(option))?;
             if !seen.insert(option.as_str()) {
@@ -418,7 +418,8 @@ impl AddEntriesRequest {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AssignRequest {
-    /// Who should review the entry; `null` clears it.
+    /// Who should review the entry; `null` or absent clears it.
+    #[serde(default)]
     pub assigned_to: Option<PrincipalKey>,
 }
 
@@ -468,21 +469,27 @@ impl ReviewRequest {
             }
             answer.check(field)?;
         }
-        if let Some(field) = queue
+        let mut missing = queue
             .rubric
             .iter()
-            .find(|field| field.required && !answered.contains(&field.name))
+            .filter(|field| field.required && !answered.contains(&field.name));
+        // An unanswerable field blocks every review, so it wins over a field left out.
+        if let Some(field) = missing
+            .clone()
+            .find(|field| field.kind == RubricKind::Unknown)
         {
-            return Err(if field.kind == RubricKind::Unknown {
-                Error::unsupported(format!(
-                    "required field `{}` has a kind this version cannot answer",
-                    field.name
-                ))
-            } else {
-                Error::invalid_input(format!("required field `{}` is not answered", field.name))
-            });
+            return Err(Error::unsupported(format!(
+                "required field `{}` has a kind this version cannot answer",
+                field.name
+            )));
         }
-        Ok(())
+        match missing.next() {
+            Some(field) => Err(Error::invalid_input(format!(
+                "required field `{}` is not answered",
+                field.name
+            ))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -701,6 +708,17 @@ mod tests {
                 "{kind:?}"
             );
         }
+        let long = "x".repeat(MAX_TEXT_CHARS + 1);
+        let options = RubricKind::Label {
+            options: vec![long.clone()],
+        };
+        assert_eq!(
+            code(queue(vec![RubricField::new(name("f"), options)]).validate()),
+            ErrorCode::InvalidInput
+        );
+        let mut described = queue(rubric());
+        described.description = Some(long);
+        assert_eq!(code(described.validate()), ErrorCode::InvalidInput);
         let unknown = RubricField::new(name("f"), RubricKind::Boolean)
             .with_direction(ScoreDirection::Unknown);
         assert_eq!(
@@ -749,6 +767,10 @@ mod tests {
                 name("tone"),
                 AnswerValue::Scale { value: 6.0 },
             )),
+            with(
+                ReviewAnswer::new(name("tone"), AnswerValue::Scale { value: 3.0 })
+                    .with_comment("x".repeat(MAX_TEXT_CHARS + 1)),
+            ),
             with(ReviewAnswer::new(
                 name("tone"),
                 AnswerValue::Scale { value: f64::NAN },
@@ -795,9 +817,13 @@ mod tests {
             AnswerValue::Boolean { value: true },
         ));
         assert_eq!(code(answering.check(&q)), ErrorCode::Unsupported);
-        // Required: it blocks every review.
+        // Required: it blocks every review, even one that leaves out a known field.
         q.rubric.last_mut().unwrap().required = true;
         assert_eq!(code(review.check(&q)), ErrorCode::Unsupported);
+        assert_eq!(
+            code(ReviewRequest::new(Vec::new()).check(&q)),
+            ErrorCode::Unsupported
+        );
     }
 
     #[test]
@@ -850,8 +876,12 @@ mod tests {
                 "added_at": 5,
             })
         );
-        let assign: AssignRequest =
-            serde_json::from_value(serde_json::json!({"assigned_to": null})).unwrap();
-        assert_eq!(assign.assigned_to, None);
+        for body in [
+            serde_json::json!({"assigned_to": null}),
+            serde_json::json!({}),
+        ] {
+            let assign: AssignRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(assign.assigned_to, None);
+        }
     }
 }
