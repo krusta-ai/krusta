@@ -24,7 +24,10 @@ use krusta_core::experiment::{
     CompareExperimentsRequest, CreateExperimentRequest, Experiment, ExperimentComparison,
     ExperimentEvent, ItemResult,
 };
-use krusta_core::feedback::{FeedbackRequest, FeedbackResult, ScoreFilter, ScoreRecord};
+use krusta_core::feedback::{
+    AddEntriesRequest, AnnotationQueue, AssignRequest, CreateQueueRequest, FeedbackRequest,
+    FeedbackResult, QueueEntry, ReviewRequest, ScoreFilter, ScoreRecord,
+};
 use krusta_core::message::{ContentPart, Message, Role};
 use krusta_core::observe::{
     AggregateQuery, AggregateResult, ObserveEvent, SpanFilter, SpanQueryRequest, TraceFilter,
@@ -131,6 +134,12 @@ fn generate() -> Result<BTreeMap<String, String>, String> {
         CompareExperimentsRequest,
         FeedbackRequest,
         FeedbackResult,
+        AnnotationQueue,
+        CreateQueueRequest,
+        QueueEntry,
+        AddEntriesRequest,
+        AssignRequest,
+        ReviewRequest,
         BackfillRequest,
         BackfillResponse,
         OnlineScoreJob,

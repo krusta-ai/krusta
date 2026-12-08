@@ -1,0 +1,38 @@
+{
+  "$defs": {
+    "PrincipalKey": {
+      "anyOf": [
+        {
+          "maxLength": 261,
+          "pattern": "^user:[^\\x00-\\x1f\\x7f-\\x9f]+$"
+        },
+        {
+          "maxLength": 144,
+          "pattern": "^service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$"
+        }
+      ],
+      "description": "The subject of a principal: `user:<id>` or `service_account:<id>`.",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AssignRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of `PUT /v1/annotation-queues/{id}/entries/{trace}/assignee`.",
+  "properties": {
+    "assigned_to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PrincipalKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Who should review the entry; `null` or absent clears it."
+    }
+  },
+  "title": "AssignRequest",
+  "type": "object"
+}

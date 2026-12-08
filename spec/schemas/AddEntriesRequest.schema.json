@@ -1,0 +1,57 @@
+{
+  "$defs": {
+    "EntryTarget": {
+      "additionalProperties": false,
+      "description": "A trace (or one span of it) to add to a queue.",
+      "properties": {
+        "span_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpanId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One span of it."
+        },
+        "trace_id": {
+          "$ref": "#/$defs/TraceId",
+          "description": "The trace."
+        }
+      },
+      "required": [
+        "trace_id"
+      ],
+      "type": "object"
+    },
+    "SpanId": {
+      "description": "OpenTelemetry span id: 16 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "TraceId": {
+      "description": "OpenTelemetry trace id: 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/AddEntriesRequest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Body of `POST /v1/annotation-queues/{id}/entries`: adds traces as `needs_review`; a\ntrace already in the queue is left as it is.",
+  "properties": {
+    "entries": {
+      "description": "1 to [`MAX_QUEUE_BATCH`] traces, each at most once.",
+      "items": {
+        "$ref": "#/$defs/EntryTarget"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "entries"
+  ],
+  "title": "AddEntriesRequest",
+  "type": "object"
+}
