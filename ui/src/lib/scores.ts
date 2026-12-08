@@ -39,9 +39,9 @@ export function scoreTone(record: ScoreRecord): "ok" | "warn" | "error" {
   return good >= 0.7 ? "ok" : good < 0.4 ? "error" : "warn";
 }
 
-/** A score value for display: `0.83`, `1`, `0`. */
+/** A score value for display, to two decimals at most: `0.83`, `1`, `0.5`. */
 export function formatScore(value: number): string {
-  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  return String(Number(value.toFixed(2)));
 }
 
 /** The span a score is about, when it names one. */
@@ -50,16 +50,33 @@ export function scoreSpan(record: ScoreRecord): string | undefined {
   return target.type === "trace" && typeof target.span_id === "string" ? target.span_id : undefined;
 }
 
-/** Average value of each scorer among `records`, best known first by name. */
-export function averages(records: ScoreRecord[]): { scorer: string; count: number; mean: number }[] {
-  const sums = new Map<string, { count: number; sum: number }>();
-  for (const r of records) {
-    const entry = sums.get(r.score.scorer) ?? { count: 0, sum: 0 };
-    entry.count += 1;
-    entry.sum += r.score.value;
-    sums.set(r.score.scorer, entry);
-  }
-  return [...sums.entries()]
-    .map(([scorer, { count, sum }]) => ({ scorer, count, mean: sum / count }))
+/** Average of one scorer: its mean value and how good that mean is (see `goodness`). */
+export interface ScorerAverage {
+  scorer: string;
+  count: number;
+  mean: number;
+  tone: "ok" | "warn" | "error";
+  lowerIsBetter: boolean;
+}
+
+/** Average value of each scorer among `records`, sorted by scorer name. */
+export function averages(records: ScoreRecord[]): ScorerAverage[] {
+  const groups = new Map<string, ScoreRecord[]>();
+  for (const r of records) groups.set(r.score.scorer, [...(groups.get(r.score.scorer) ?? []), r]);
+  return [...groups.entries()]
+    .flatMap(([scorer, group]) => {
+      // The direction of the newest record stands for the scorer's.
+      const first = group[0];
+      if (first === undefined) return [];
+      const mean = group.reduce((sum, r) => sum + r.score.value, 0) / group.length;
+      const meanRecord = { ...first, score: { ...first.score, value: mean } };
+      return {
+        scorer,
+        count: group.length,
+        mean,
+        tone: scoreTone(meanRecord),
+        lowerIsBetter: first.score.direction === "lower_is_better",
+      };
+    })
     .sort((a, b) => (a.scorer < b.scorer ? -1 : a.scorer > b.scorer ? 1 : 0));
 }

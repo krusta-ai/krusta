@@ -126,11 +126,18 @@ export function TracePage() {
               <StatCard label="Tool calls" value={tools} />
               <StatCard label="Status" value={<span className={statusText(root.status)}>{root.status.type}</span>} />
             </div>
-            <div className="flex flex-wrap items-start gap-4">
+            <div id="trace-waterfall" className="flex scroll-mt-4 flex-wrap items-start gap-4">
               <Waterfall rows={rows} totalMs={totalMs} selected={span.span_id} onSelect={setSelected} />
               <SpanPanel span={span} traceStart={bounds.start} />
             </div>
-            <TraceScores traceId={traceId} onSelectSpan={setSelected} />
+            <TraceScores
+              traceId={traceId}
+              spanNames={new Map(spans.map((s) => [s.span_id, s.name]))}
+              onSelectSpan={(id) => {
+                setSelected(id);
+                document.getElementById("trace-waterfall")?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            />
           </>
         )}
       </PageBody>

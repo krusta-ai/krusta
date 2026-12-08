@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { ApiError, listTraceScores } from "@/api/client";
+import { ApiError, isNotFound, listTraceScores } from "@/api/client";
 import type { ScoreRecord } from "@/api/types";
 import { ErrorNotice } from "@/components/common";
 import { Badge, Chip } from "@/components/ui/badge";
@@ -23,27 +23,39 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
   minute: "2-digit",
 });
 
-/** Whether the server has no score store (`501 unsupported`): the panel then hides. */
-function noScoreStore(error: unknown): boolean {
-  return error instanceof ApiError && error.code === "unsupported";
+/**
+ * Whether the server keeps no scores the panel can show: no score store (`501
+ * unsupported`) or an older server without the route (404, the trace itself loaded). The
+ * panel then hides.
+ */
+function noScores(error: unknown): boolean {
+  return isNotFound(error) || (error instanceof ApiError && error.code === "unsupported");
 }
 
 /**
  * The scores of a trace (RFC 0017): online and experiment scores, users' feedback and
  * reviews, newest first. A tenant owner sees every record, anyone else only the feedback
- * they wrote. A score about a span selects it with `onSelectSpan`.
+ * they wrote. A score about a span of the trace (`spanNames`, by span id) selects it with
+ * `onSelectSpan`.
  */
-export function TraceScores({ traceId, onSelectSpan }: { traceId: string; onSelectSpan: (spanId: string) => void }) {
+export function TraceScores({
+  traceId,
+  spanNames,
+  onSelectSpan,
+}: {
+  traceId: string;
+  spanNames: ReadonlyMap<string, string>;
+  onSelectSpan: (spanId: string) => void;
+}) {
   const scores = useQuery({
     queryKey: ["traces", "scores", traceId],
     queryFn: ({ signal }) => listTraceScores(traceId, { limit: SCORES_PAGE }, signal),
     retry: (failures, error) =>
-      !(error instanceof ApiError && error.status >= 400 && error.status < 500) &&
-      !noScoreStore(error) &&
-      failures < 3,
+      !(error instanceof ApiError && error.status >= 400 && error.status < 500) && !noScores(error) && failures < 2,
   });
-  if (scores.isError && noScoreStore(scores.error)) return null;
+  if (scores.isError && noScores(scores.error)) return null;
   const records = scores.data?.items ?? [];
+  const partial = scores.data?.next_cursor !== undefined;
 
   return (
     <section aria-labelledby="trace-scores" className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
@@ -52,33 +64,49 @@ export function TraceScores({ traceId, onSelectSpan }: { traceId: string; onSele
           Scores
         </h2>
         {averages(records).map((a) => (
-          <Chip key={a.scorer} title={`${a.count} score${a.count === 1 ? "" : "s"}`}>
+          <Badge
+            key={a.scorer}
+            tone={a.tone}
+            title={`Average of ${a.count} shown score${a.count === 1 ? "" : "s"}${a.lowerIsBetter ? ", lower is better" : ""}`}
+          >
             {a.scorer} {formatScore(a.mean)}
-          </Chip>
+            {a.lowerIsBetter && " ↓"}
+          </Badge>
         ))}
       </div>
       {scores.isPending && <p className="text-subtle">Loading scores…</p>}
       {scores.isError && <ErrorNotice error={scores.error} />}
       {scores.isSuccess && records.length === 0 && (
-        <p className="text-subtle">No scores yet. Feedback, reviews and online scorers write them here.</p>
+        <p className="text-subtle">
+          No scores you can see yet. Tenant owners see every score; anyone else sees the feedback they sent.
+        </p>
       )}
       {records.length > 0 && (
         <ul className="flex flex-col">
           {records.map((record) => (
-            <ScoreRow key={record.id} record={record} onSelectSpan={onSelectSpan} />
+            <ScoreRow key={record.id} record={record} spanNames={spanNames} onSelectSpan={onSelectSpan} />
           ))}
         </ul>
       )}
-      {scores.data?.next_cursor !== undefined && (
-        <p className="text-xs text-subtle">Showing the newest {SCORES_PAGE} scores.</p>
+      {partial && (
+        <p className="text-xs text-subtle">Showing the newest {SCORES_PAGE} scores; the averages cover these only.</p>
       )}
     </section>
   );
 }
 
-function ScoreRow({ record, onSelectSpan }: { record: ScoreRecord; onSelectSpan: (spanId: string) => void }) {
+function ScoreRow({
+  record,
+  spanNames,
+  onSelectSpan,
+}: {
+  record: ScoreRecord;
+  spanNames: ReadonlyMap<string, string>;
+  onSelectSpan: (spanId: string) => void;
+}) {
   const kind = sourceKind(record.source);
   const span = scoreSpan(record);
+  const spanName = span === undefined ? undefined : spanNames.get(span);
   const note = record.comment ?? record.score.reason;
   return (
     <li className="flex flex-col gap-1 border-t border-border py-2.5 first:border-t-0">
@@ -94,15 +122,16 @@ function ScoreRow({ record, onSelectSpan }: { record: ScoreRecord; onSelectSpan:
         </span>
       </div>
       {note !== undefined && <p className="text-muted-foreground">{note}</p>}
-      {span !== undefined && (
+      {span !== undefined && spanName !== undefined && (
         <button
           type="button"
-          className="self-start font-mono text-xs text-ember-soft hover:text-[#ffb380]"
+          aria-label={`Select span ${spanName}`}
+          className="self-start text-xs text-ember-soft hover:text-[#ffb380]"
           onClick={() => {
             onSelectSpan(span);
           }}
         >
-          span {span}
+          on span <span className="font-mono">{spanName}</span>
         </button>
       )}
     </li>

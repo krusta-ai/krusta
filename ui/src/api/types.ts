@@ -203,7 +203,8 @@ export interface ScoreRecord {
     scorer: string;
     /** From 0 to 1. */
     value: number;
-    direction: "higher_is_better" | "lower_is_better";
+    /** `unknown` (a direction added by a newer server) reads as higher is better. */
+    direction: "higher_is_better" | "lower_is_better" | "unknown";
     kind: string;
     label?: string;
     reason?: string;
