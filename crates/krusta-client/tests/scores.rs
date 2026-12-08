@@ -8,13 +8,16 @@ use krusta_client::Client;
 use krusta_core::ErrorCode;
 use krusta_core::connector::RunStore;
 use krusta_core::feedback::{
-    FeedbackRequest, FeedbackValue, ScoreFilter, ScoreSourceKind, ScoreTarget,
+    FeedbackRequest, FeedbackValue, ScoreAggregateQuery, ScoreDimension, ScoreFilter, ScoreMeasure,
+    ScoreSourceKind, ScoreTarget,
 };
 use krusta_core::id::{AgentId, AnnotationQueueId, ExperimentId, ScorerName};
 use krusta_core::memory::{MemoryScoreStore, MemoryStore};
+use krusta_core::observe::{GroupValue, NumericAgg};
 use krusta_core::page::PageRequest;
 use krusta_core::principal::PrincipalKey;
 use krusta_core::run::Run;
+use krusta_core::time::Timestamp;
 use krusta_core::trace::{SpanId, TraceId};
 use krusta_server::{Server, axum};
 
@@ -189,4 +192,37 @@ async fn every_score_filter_reaches_the_server() {
         record.created_at.as_millis() + 1,
     ));
     assert!(matches(to).await, "`to` is in milliseconds");
+}
+
+#[tokio::test]
+async fn scores_are_aggregated() {
+    let (client, run) = start().await;
+    client
+        .send_feedback(&[thumbs(true).with_run(run.id.clone())])
+        .await
+        .unwrap();
+    let now = Timestamp::now().0;
+    let mut filter = ScoreFilter::default();
+    filter.from = Some(Timestamp(now - 3_600_000));
+    filter.to = Some(Timestamp(now + 60_000));
+    let query = ScoreAggregateQuery::new(
+        filter,
+        vec![
+            ScoreMeasure::Count,
+            ScoreMeasure::Value {
+                agg: NumericAgg::Avg,
+            },
+        ],
+    )
+    .unwrap()
+    .with_group_by(vec![ScoreDimension::Scorer])
+    .unwrap();
+    let result = client.score_stats(&query).await.unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].group,
+        vec![Some(GroupValue::String("thumbs".into()))]
+    );
+    assert_eq!(result.rows[0].values, vec![Some(1.0), Some(1.0)]);
+    assert!(!result.truncated);
 }

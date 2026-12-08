@@ -78,9 +78,6 @@ use crate::trace::TraceId;
 /// - A queue or entry that is absent is `not_found` for `add_to_queue`, `assign`,
 ///   `list_queue_entries` and `submit_review`, and an absent queue for
 ///   `get_queue_entry`; deletes are idempotent.
-///
-/// Score analytics (`score_stats`) arrive in a later step, as a provided method that
-/// answers `unsupported`.
 #[async_trait]
 pub trait ScoreStore: Send + Sync {
     /// Inserts or replaces (by id) the records of `scores`, all of `tenant`, atomically.

@@ -1,11 +1,14 @@
 //! Calls of the feedback and score routes (RFC 0017): feedback on runs and traces, the
 //! scores of one run or trace, and the tenant's scores. With authentication on, a caller
 //! sends feedback on the runs and traces it may read and sees there only the feedback it
-//! wrote; listing the tenant's scores needs the tenant's owner (`policy_denied`
-//! otherwise).
+//! wrote; listing and aggregating the tenant's scores need the tenant's owner
+//! (`policy_denied` otherwise).
 
-use krusta_core::feedback::{FeedbackRequest, FeedbackResult, ScoreFilter, ScoreRecord};
+use krusta_core::feedback::{
+    FeedbackRequest, FeedbackResult, ScoreAggregateQuery, ScoreFilter, ScoreRecord,
+};
 use krusta_core::id::{RunId, ScoreId};
+use krusta_core::observe::AggregateResult;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::trace::TraceId;
 use krusta_core::{Error, Result};
@@ -66,6 +69,13 @@ impl Client {
             .request(Method::GET, "/v1/scores")
             .query(&page_query(page))
             .query(&filter_query(filter));
+        self.json(self.send(builder).await?).await
+    }
+
+    /// `POST /v1/scores/stats`: measures over the tenant's scores that `query` selects,
+    /// grouped and bucketed. `unsupported` when the server's store cannot aggregate.
+    pub async fn score_stats(&self, query: &ScoreAggregateQuery) -> Result<AggregateResult> {
+        let builder = self.request(Method::POST, "/v1/scores/stats").json(query);
         self.json(self.send(builder).await?).await
     }
 

@@ -7,7 +7,8 @@
 //!   once, after every request was checked.
 //! - `GET /v1/runs/{id}/scores` and `GET /v1/traces/{id}/scores` show a tenant owner every
 //!   record, and any other reader of the run or trace only the feedback it wrote.
-//! - `GET /v1/scores` lists the tenant's scores: a tenant-wide tool, for tenant owners.
+//! - `GET /v1/scores` lists the tenant's scores and `POST /v1/scores/stats` aggregates
+//!   them ([`ScoreAggregateQuery`]): tenant-wide tools, for tenant owners.
 //! - `GET, PUT, DELETE /v1/scores/{id}`: a feedback or review record by its author, every
 //!   record by a tenant owner. Anything else answers like an unknown id. `PUT` changes
 //!   the comment and metadata, and the value of feedback ([`ScoreUpdate`]).
@@ -22,10 +23,11 @@ use axum::{Json, Router};
 use krusta_core::Error;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
-    FeedbackRequest, FeedbackResult, MAX_FEEDBACK_BATCH, ScoreFilter, ScoreRecord, ScoreSource,
-    ScoreSourceKind, ScoreTarget, ScoreUpdate,
+    FeedbackRequest, FeedbackResult, MAX_FEEDBACK_BATCH, ScoreAggregateQuery, ScoreFilter,
+    ScoreRecord, ScoreSource, ScoreSourceKind, ScoreTarget, ScoreUpdate,
 };
 use krusta_core::id::{AnnotationQueueId, ExperimentId, RunId, ScoreId, ScorerName, TenantId};
+use krusta_core::observe::AggregateResult;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::PrincipalKey;
 use krusta_core::runner::RequestContext;
@@ -55,6 +57,7 @@ pub(crate) fn routes() -> Router<ServerState> {
             // before the query is read.
             Router::new()
                 .route("/scores", get(list_scores))
+                .route("/scores/stats", post(score_stats))
                 .route_layer(middleware::from_fn(tenant_owner_only)),
         )
 }
@@ -389,6 +392,16 @@ async fn list_scores(
     let (filter, page) = query.filter()?;
     let (store, tenant) = scores(&state, &context)?;
     Ok(Json(store.list_scores(&tenant, &filter, &page).await?))
+}
+
+async fn score_stats(
+    State(state): State<ServerState>,
+    CallerContext(context): CallerContext,
+    ApiJson(query): ApiJson<ScoreAggregateQuery>,
+) -> ApiResult<Json<AggregateResult>> {
+    require_tenant_owner(&context)?;
+    let (store, tenant) = scores(&state, &context)?;
+    Ok(Json(store.score_stats(&tenant, &query).await?))
 }
 
 /// The record `score_id` if `context` may read it, else `None`.

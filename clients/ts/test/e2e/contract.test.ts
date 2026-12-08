@@ -381,6 +381,18 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(Array.isArray(ofTrace.items)).toBe(true);
     const listed = await ok(raw.GET("/v1/scores", { params: { query: { run_id: runId, scorer: "thumbs" } } }));
     expect(listed.items.map((s) => s.id)).toEqual([record.id]);
+    const now = Date.now();
+    const stats = await ok(
+      raw.POST("/v1/scores/stats", {
+        body: {
+          filter: { run_id: runId, from: now - 3_600_000, to: now + 60_000 },
+          group_by: [{ type: "scorer" }],
+          measures: [{ type: "count" }, { type: "value", agg: { type: "avg" } }],
+        },
+      }),
+    );
+    expect(stats.rows.map((r) => r.group)).toEqual([["stars"], ["thumbs"]]);
+    expect(stats.rows.map((r) => r.values[0])).toEqual([1, 1]);
     const path = { score_id: record.id };
     expect((await ok(raw.GET("/v1/scores/{score_id}", { params: { path } }))).comment).toBe("Contract test.");
     const changed = await ok(
@@ -629,6 +641,12 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.GET("/v1/runs/{run_id}/scores", { params: { path: { run_id: run } } })),
       () => ok(raw.GET("/v1/traces/{trace_id}/scores", { params: { path: { trace_id: "0".repeat(32) } } })),
       () => ok(raw.GET("/v1/scores")),
+      () =>
+        ok(
+          raw.POST("/v1/scores/stats", {
+            body: { filter: { from: 0, to: 1000 }, measures: [{ type: "count" }] },
+          }),
+        ),
       () => ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
       () => ok(raw.PUT("/v1/scores/{score_id}", { params: { path: scorePath }, body: { metadata: {} } })),
       () => ok(raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } })),
