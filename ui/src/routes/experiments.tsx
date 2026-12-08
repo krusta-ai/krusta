@@ -30,7 +30,7 @@ function ExperimentsView({ dataset, pick }: { dataset: string | undefined; pick:
   const now = useNow(15_000);
   // Picked for comparison, in the order picked: the first is the baseline. `pick` (from
   // an experiment's "Compare with…") starts as the baseline.
-  const [chosen, setPicked] = useState<string[]>(pick === undefined ? [] : [pick]);
+  const [chosen, setChosen] = useState<string[]>(pick === undefined ? [] : [pick]);
   const experiments = useInfiniteQuery({
     queryKey: [...EXPERIMENTS_KEY, "list", dataset ?? null],
     queryFn: ({ pageParam, signal }) => listExperiments({ dataset_id: dataset, limit: 50, cursor: pageParam }, signal),
@@ -43,10 +43,11 @@ function ExperimentsView({ dataset, pick }: { dataset: string | undefined; pick:
     },
   });
   const rows = experiments.data?.pages.flatMap((p) => p.items) ?? [];
-  // Only picks among the loaded rows count (a `pick` from the URL may not be one).
+  // Only picks among the loaded rows count (a `pick` from the URL may not be one yet; it
+  // is kept, and counts once its page loads).
   const picked = chosen.filter((id) => rows.some((e) => e.id === id));
   const toggle = (id: string) => {
-    setPicked(picked.includes(id) ? picked.filter((p) => p !== id) : [...picked, id]);
+    setChosen((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
   };
   // The server compares experiments of one dataset only.
   const pickedDataset = rows.find((e) => e.id === picked[0])?.dataset_id;

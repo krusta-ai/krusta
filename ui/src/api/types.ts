@@ -294,7 +294,7 @@ export interface VersionInfo {
 /** Which way a score is better; `unknown` (added by a newer server) reads as higher. */
 export type ScoreDirection = "higher_is_better" | "lower_is_better" | "unknown";
 
-/** Status of an experiment; `unknown` is a status added by a newer server. */
+/** Status of an experiment; a newer server may also send a status name not listed here. */
 export type ExperimentStatus = "pending" | "running" | "completed" | "failed" | "cancelled" | "unknown";
 
 /** What an experiment runs on each item (`ExperimentTarget` in `Experiment.schema.json`). */
