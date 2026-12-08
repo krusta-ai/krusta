@@ -3993,7 +3993,8 @@ export interface components {
          *     `value` changes the value of a [`ScoreSource::Feedback`] record (the direction stays)
          *     and is refused on any other: a review is changed by reviewing again, and machine
          *     scores are not edited by hand. Absent, the value stays. The text of a `Text` value is
-         *     the record's comment, so with one, `comment` is left out.
+         *     the record's comment, so with one, `comment` is left out; and changing a text
+         *     feedback's metadata alone needs its text sent again as `comment`, or the text is gone.
          *
          *     ```
          *     use krusta_core::feedback::{FeedbackValue, ScoreUpdate};

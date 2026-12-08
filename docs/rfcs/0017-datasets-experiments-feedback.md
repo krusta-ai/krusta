@@ -1805,7 +1805,21 @@ the changed record. It replaces `comment` and `metadata` (absent clears them) an
 `value`, the value of a `Feedback` record (a `FeedbackValue`, the direction kept); a
 value on any other record is `invalid_input`: a review changes by reviewing again, and
 machine scores are not edited by hand. `source`, `target`, `author` and the scorer never
-change. Who may change or delete a record is under "Who may do what" below.
+change. The last write wins: a change built from a stale read can undo a review that
+landed in between (a version precondition is an open question). Who may change or
+delete a record is under "Who may do what" below.
+
+```rust
+/// Body of `PUT /scores/{id}`; replaces what it names, absent clears.
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ScoreUpdate {
+    /// Only for `Feedback` records; absent keeps the value.
+    pub value: Option<FeedbackValue>,
+    pub comment: Option<String>,
+    pub metadata: Map<String, Value>,
+}
+```
 
 `POST /feedback` takes one `FeedbackRequest` or an array of 1 to 100, checks and resolves
 every request before writing, and answers `201` with the stored records in request order:
