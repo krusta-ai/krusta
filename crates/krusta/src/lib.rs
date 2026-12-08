@@ -12,7 +12,7 @@
 //! `daytona`, `mcp` and `otlp` (traces to any OpenTelemetry backend), message history
 //! memory for agents ([`history`]), agent tools for code execution and workspace files on
 //! any sandbox behind `sandbox`, built-in tools (`http_fetch`, `ask_user`) behind `tools`,
-//! and the Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its
+//! scorers and evals behind `evals` (a preview), and the Studio web UI behind `studio`, the HTTP API v1 server behind `server` and its
 //! Rust client behind `client`. The CLI is the `krusta-cli` crate.
 //!
 //! ```

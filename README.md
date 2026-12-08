@@ -3,7 +3,9 @@
 **A Rust-first framework for AI agents, durable workflows and observability.**
 
 > Status: **0.1.0-alpha.1**, the pre-release that closes phase 1 (agents, tools, MCP,
-> storage backends, the HTTP server, the CLI and Studio v0). Pre-releases may break anything:
+> storage backends, the HTTP server, the CLI and Studio). It also previews later phases
+> (trace store and queries, run journal and recovery, audit, datasets, experiments, scorers
+> and evals, annotation queues); their API will change. Pre-releases may break anything:
 > pin the exact version, `krusta = "=0.1.0-alpha.1"`. See [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Quick start
@@ -106,9 +108,9 @@ published so that features and backends can be built separately.
 | [`krusta-macros`](crates/krusta-macros) | The `#[tool]` attribute (feature `macros`, default) |
 | [`krusta-memory`](crates/krusta-memory) | Message history memory for agents (`krusta::history`) |
 | [`krusta-model-rig`](crates/krusta-model-rig) | Model providers over rig-core: Anthropic, OpenAI, Gemini, Ollama, Microsoft Foundry, Cloudflare (feature `rig`) |
-| [`krusta-server`](crates/krusta-server) | HTTP API v1 over Axum, with resumable SSE, auth and tenancy (feature `server`) |
+| [`krusta-server`](crates/krusta-server) | HTTP API v1 over Axum, with resumable SSE, auth and tenancy; trace queries, datasets, experiments and scores as previews (feature `server`) |
 | [`krusta-client`](crates/krusta-client) | Rust client of the HTTP API v1 (feature `client`) |
-| [`krusta-cli`](crates/krusta-cli) | The `krusta` command: `new`, `dev`, `build` |
+| [`krusta-cli`](crates/krusta-cli) | The `krusta` command: `new`, `dev`, `build`, `studio`, `traces` and `observe mcp` |
 | [`krusta-studio`](crates/krusta-studio) | Studio, the web UI for agents, runs and traces, under `/studio` (feature `studio`) |
 | [`krusta-tools`](crates/krusta-tools) | Built-in tools: `http_fetch` and `ask_user` (feature `tools`) |
 | [`krusta-evals`](crates/krusta-evals) | Scorers, LLM judges and evals under `cargo test` (feature `evals`, RFC 0016) |
