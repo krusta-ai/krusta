@@ -8,6 +8,9 @@ import { ApiError, health, listRuns, pollUnlessNotFound } from "./client";
  */
 export const TRACE_LIST_KEY = ["traces", "list"] as const;
 
+/** Query key prefix of every dataset query, invalidated after a dataset changes. */
+export const DATASETS_KEY = ["datasets"] as const;
+
 /** Query key of the shared "runs waiting for a decision" list. */
 const SUSPENDED_RUNS_KEY = ["runs", "suspended"] as const;
 

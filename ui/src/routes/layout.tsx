@@ -1,5 +1,5 @@
 import { Link, Outlet, useMatchRoute } from "@tanstack/react-router";
-import { Activity, Bot, MessageSquare, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Activity, Bot, Database, MessageSquare, Settings, ShieldCheck, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { ApiError, getServer } from "@/api/client";
 import { useHealth, useSuspendedRuns } from "@/api/queries";
@@ -15,7 +15,7 @@ function NavLink({
   exact = false,
   forceActive = false,
 }: {
-  to: "/agents" | "/playground" | "/traces" | "/approvals" | "/settings";
+  to: "/agents" | "/playground" | "/traces" | "/approvals" | "/datasets" | "/settings";
   icon: LucideIcon;
   children: ReactNode;
   badge?: number | undefined;
@@ -114,6 +114,10 @@ export function Layout() {
         </NavLink>
         <NavLink to="/approvals" icon={ShieldCheck} badge={waiting.data?.items.length}>
           Approvals
+        </NavLink>
+        <SectionLabel>Evaluate</SectionLabel>
+        <NavLink to="/datasets" icon={Database}>
+          Datasets
         </NavLink>
         <div className="grow max-md:hidden" />
         <NavLink to="/settings" icon={Settings}>

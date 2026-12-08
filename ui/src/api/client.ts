@@ -9,7 +9,11 @@ import { SseParser } from "../lib/sse";
 import type {
   AgentInfo,
   CreateRunRequest,
+  Dataset,
+  DatasetItem,
   ErrorBody,
+  ItemWrite,
+  NewDataset,
   Page,
   Run,
   RunInfo,
@@ -18,6 +22,7 @@ import type {
   ToolDecision,
   TraceDetail,
   TraceSummary,
+  VersionInfo,
 } from "./types";
 
 const SERVER_KEY = "krusta.studio.server";
@@ -187,6 +192,62 @@ export function listTraceScores(
   signal?: AbortSignal,
 ): Promise<Page<ScoreRecord>> {
   return getJson(`/traces/${encodeURIComponent(traceId)}/scores${query(params)}`, signal);
+}
+
+/** Sends `body` as JSON with `method` and reads the JSON answer. */
+async function sendJson<T>(method: string, path: string, body: unknown): Promise<T> {
+  const response = await send(path, {
+    method,
+    headers: headers({ Accept: "application/json", "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+  });
+  return (await response.json()) as T;
+}
+
+/** `GET /v1/datasets`, by name. Datasets need the tenant's owner. */
+export function listDatasets(
+  params: { limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<Dataset>> {
+  return getJson(`/datasets${query(params)}`, signal);
+}
+
+/** `POST /v1/datasets`; a name already in use is `conflict`. */
+export function createDataset(dataset: NewDataset): Promise<Dataset> {
+  return sendJson("POST", "/datasets", dataset);
+}
+
+/** `GET /v1/datasets/{dataset_id}`. */
+export function getDataset(datasetId: string, signal?: AbortSignal): Promise<Dataset> {
+  return getJson(`/datasets/${encodeURIComponent(datasetId)}`, signal);
+}
+
+/** `DELETE /v1/datasets/{dataset_id}`: the dataset, its items and its versions. */
+export async function deleteDataset(datasetId: string): Promise<void> {
+  await send(`/datasets/${encodeURIComponent(datasetId)}`, { method: "DELETE", headers: headers() });
+}
+
+/** `GET /v1/datasets/{dataset_id}/items` as of `version` (default: the latest), by id. */
+export function listDatasetItems(
+  datasetId: string,
+  params: { version?: number | undefined; q?: string | undefined; limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<DatasetItem>> {
+  return getJson(`/datasets/${encodeURIComponent(datasetId)}/items${query(params)}`, signal);
+}
+
+/** `GET /v1/datasets/{dataset_id}/versions`, newest first. */
+export function listDatasetVersions(
+  datasetId: string,
+  params: { limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<VersionInfo>> {
+  return getJson(`/datasets/${encodeURIComponent(datasetId)}/versions${query(params)}`, signal);
+}
+
+/** `POST /v1/datasets/{dataset_id}/items`: one new version, written whole or not at all. */
+export function writeDatasetItems(datasetId: string, write: ItemWrite): Promise<{ version: number }> {
+  return sendJson("POST", `/datasets/${encodeURIComponent(datasetId)}/items`, write);
 }
 
 /** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */

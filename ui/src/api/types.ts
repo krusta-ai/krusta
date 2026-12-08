@@ -216,3 +216,72 @@ export interface ScoreRecord {
   created_at: number;
   updated_at: number;
 }
+
+/** A dataset (`Dataset.schema.json`, RFC 0017). */
+export interface Dataset {
+  tenant_id: string;
+  id: string;
+  name: string;
+  description?: string | null;
+  input_schema?: unknown;
+  ground_truth_schema?: unknown;
+  metadata?: Record<string, unknown>;
+  item_count: number;
+  /** Absent before the first write. */
+  latest_version?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Body of `POST /v1/datasets` (`NewDataset.schema.json`). */
+export interface NewDataset {
+  name: string;
+  description?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+/** Where a dataset item came from; `type` may be a source added by a newer server. */
+export type ItemSource =
+  | { type: "manual" }
+  | { type: "trace"; trace_id: string; span_id?: string | null }
+  | { type: "import"; file_name?: string | null }
+  | { type: string };
+
+/** A dataset item at a version (`DatasetItem.schema.json`). */
+export interface DatasetItem {
+  id: string;
+  dataset_id: string;
+  version: number;
+  input: unknown;
+  ground_truth?: unknown;
+  metadata?: Record<string, unknown>;
+  scorers?: string[];
+  tool_mocks?: unknown[];
+  source: ItemSource;
+  created_at: number;
+}
+
+/** An item to create, or to update with its `id` (`NewItem.schema.json`). */
+export interface NewItem {
+  id?: string;
+  input: unknown;
+  ground_truth?: unknown;
+  metadata?: Record<string, unknown>;
+  source?: ItemSource;
+}
+
+/** Body of `POST /v1/datasets/{id}/items` (`ItemWrite.schema.json`): 0 to 1000 of each. */
+export interface ItemWrite {
+  upsert?: NewItem[];
+  delete?: string[];
+  /** The version the caller read; `0` for no version yet. */
+  expected_version?: number;
+}
+
+/** One version of a dataset (`VersionInfo.schema.json`). */
+export interface VersionInfo {
+  version: number;
+  created_at: number;
+  /** Items the write created, updated or deleted. */
+  changed: number;
+}

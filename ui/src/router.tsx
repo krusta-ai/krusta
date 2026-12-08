@@ -5,6 +5,8 @@ import { Layout } from "./routes/layout";
 // Pages load on first visit (or on hover, with intent preloading) to keep the first
 // download small.
 const AgentsPage = lazyRouteComponent(() => import("./routes/agents"), "AgentsPage");
+const DatasetPage = lazyRouteComponent(() => import("./routes/dataset"), "DatasetPage");
+const DatasetsPage = lazyRouteComponent(() => import("./routes/datasets"), "DatasetsPage");
 const ApprovalsPage = lazyRouteComponent(() => import("./routes/approvals"), "ApprovalsPage");
 const PlaygroundIndexPage = lazyRouteComponent(() => import("./routes/playground-index"), "PlaygroundIndexPage");
 const PlaygroundPage = lazyRouteComponent(() => import("./routes/playground"), "PlaygroundPage");
@@ -53,6 +55,14 @@ export const traceRoute = createRoute({
   component: TracePage,
 });
 
+const datasetsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/datasets", component: DatasetsPage });
+
+const datasetRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/datasets/$datasetId",
+  component: DatasetPage,
+});
+
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
 
 const routeTree = rootRoute.addChildren([
@@ -63,6 +73,8 @@ const routeTree = rootRoute.addChildren([
   approvalsRoute,
   traceListRoute,
   traceRoute,
+  datasetsRoute,
+  datasetRoute,
   settingsRoute,
 ]);
 
