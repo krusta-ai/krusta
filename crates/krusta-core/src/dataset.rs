@@ -1061,27 +1061,45 @@ impl ItemFilter {
         let Some(text) = &self.text else {
             return true;
         };
+        // The needle is lowercased once per item, and each string into one buffer reused
+        // for every value of the item, so the search keeps `str::contains`'s fast, linear
+        // matching without an allocation per value.
         let needle = text.to_ascii_lowercase();
-        contains_text(&item.input, &needle)
+        let mut lower = String::new();
+        contains_text(&item.input, &needle, &mut lower)
             || item
                 .ground_truth
                 .as_ref()
-                .is_some_and(|value| contains_text(value, &needle))
+                .is_some_and(|value| contains_text(value, &needle, &mut lower))
             || item
                 .metadata
                 .values()
-                .any(|value| contains_text(value, &needle))
+                .any(|value| contains_text(value, &needle, &mut lower))
     }
 }
 
-/// Whether a string value inside `value` contains `needle` (already lowercase ASCII).
-fn contains_text(value: &Value, needle: &str) -> bool {
+/// Whether a string value inside `value` contains `needle` (already lowercase ASCII),
+/// ignoring ASCII case. `lower` is scratch space for the lowercased value.
+fn contains_text(value: &Value, needle: &str, lower: &mut String) -> bool {
     match value {
-        Value::String(text) => text.to_ascii_lowercase().contains(needle),
-        Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
-        Value::Object(map) => map.values().any(|value| contains_text(value, needle)),
+        Value::String(text) => contains_ignore_ascii_case(text, needle, lower),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| contains_text(value, needle, lower)),
+        Value::Object(map) => map
+            .values()
+            .any(|value| contains_text(value, needle, lower)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// Whether `haystack` contains `needle` (already lowercase ASCII), ignoring ASCII case.
+/// `haystack` is lowercased into `lower`, which keeps its capacity between calls.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str, lower: &mut String) -> bool {
+    lower.clear();
+    lower.push_str(haystack);
+    lower.make_ascii_lowercase();
+    lower.contains(needle)
 }
 
 /// One version of a dataset.
@@ -2105,5 +2123,24 @@ mod tests {
         assert_eq!(err.message(), "upsert[3]: cannot measure the item");
         let source = std::error::Error::source(&err).unwrap();
         assert_eq!(source.to_string(), "internal: cannot measure the item");
+    }
+
+    #[test]
+    fn text_search_ignores_ascii_case_only() {
+        let mut lower = String::new();
+        let mut contains = |haystack: &str, needle: &str| {
+            contains_ignore_ascii_case(haystack, &needle.to_ascii_lowercase(), &mut lower)
+        };
+        assert!(contains("Reset the WINDOW", "window"));
+        assert!(contains("window", "WiNdOw"));
+        assert!(contains("anything", ""));
+        assert!(!contains("win", "window"));
+        // The buffer is reused: a long value does not leak into the next, shorter one.
+        assert!(!contains("abc", "window"));
+        // Non-ASCII letters match only literally, as before.
+        assert!(contains("Café crème", "CAFé"));
+        assert!(!contains("Café", "CAFÉ"));
+        assert!(!contains("école", "École"));
+        assert!(!contains("bär", "BÄR"));
     }
 }

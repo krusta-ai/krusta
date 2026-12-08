@@ -2151,6 +2151,7 @@ name = "krusta-core"
 version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
+ "criterion",
  "futures-core",
  "futures-util",
  "schemars",
