@@ -183,7 +183,8 @@ impl ScoreStore for MemoryScoreStore {
         query: &ScoreAggregateQuery,
     ) -> Result<AggregateResult> {
         // Copy the tenant's matching records under the lock and aggregate after releasing
-        // it, so writers wait only for the copy (rule 13).
+        // it, so writers wait only for the copy (rule 13). Filtering here copies fewer
+        // records; `aggregate_scores` filters again, as the reference must.
         let records: Vec<ScoreRecord> = lock(&self.scores)?
             .iter()
             .filter(|((owner, _), record)| owner == tenant && query.filter().matches(record))

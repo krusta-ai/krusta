@@ -7,7 +7,7 @@ use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
     ScoreAggregateQuery, ScoreDimension, ScoreMeasure, ScoreRecord, ScoreSource, aggregate_scores,
 };
-use krusta_core::id::TenantId;
+use krusta_core::id::{AnnotationQueueId, TenantId};
 use krusta_core::observe::{AggregateResult, AggregateRow, GroupValue, NumericAgg, Percentile};
 use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
 use krusta_core::time::Timestamp;
@@ -92,9 +92,19 @@ fn query(
     group_by: Vec<ScoreDimension>,
     measures: Vec<ScoreMeasure>,
 ) -> ScoreAggregateQuery {
+    query_from(0, span_ms, group_by, measures)
+}
+
+/// A query over `[BASE + start_ms, BASE + start_ms + span_ms)` grouped by `group_by`.
+fn query_from(
+    start_ms: i64,
+    span_ms: i64,
+    group_by: Vec<ScoreDimension>,
+    measures: Vec<ScoreMeasure>,
+) -> ScoreAggregateQuery {
     let range = filter(|f| {
-        f.from = Some(Timestamp(BASE));
-        f.to = Some(Timestamp(BASE + span_ms));
+        f.from = Some(Timestamp(BASE + start_ms));
+        f.to = Some(Timestamp(BASE + start_ms + span_ms));
     });
     ScoreAggregateQuery::new(range, measures)
         .and_then(|q| q.with_group_by(group_by))
@@ -213,10 +223,16 @@ async fn stats_dimensions_read_the_record(store: impl ScoreStore) {
     labelled.by = Some("user:ana");
     let mut anonymous = Spec::new("tone", 0.0, 20);
     anonymous.source = ScoreSource::Feedback;
+    let mut reviewed = Spec::new("tone", 0.5, 40);
+    reviewed.source = ScoreSource::Annotation {
+        queue_id: AnnotationQueueId::try_from("aq_stats").expect("AnnotationQueueId"),
+    };
+    reviewed.label = Some("polite");
+    reviewed.by = Some("user:bo");
     let records = put(
         &store,
         &t,
-        vec![labelled, anonymous, Spec::new("tone", 0.5, 30)],
+        vec![labelled, anonymous, Spec::new("tone", 0.5, 30), reviewed],
     )
     .await;
     let q = query(
@@ -234,6 +250,11 @@ async fn stats_dimensions_read_the_record(store: impl ScoreStore) {
     assert_eq!(
         groups,
         vec![
+            vec![
+                Some(text("annotation")),
+                Some(text("polite")),
+                Some(text("user:bo"))
+            ],
             vec![
                 Some(text("feedback")),
                 Some(text("polite")),
@@ -294,14 +315,18 @@ async fn stats_split_into_buckets(store: impl ScoreStore) {
         &store,
         &t,
         vec![
-            Spec::new("thumbs", 1.0, 500),
+            Spec::new("thumbs", 1.0, 200),
+            Spec::new("thumbs", 1.0, 300),
             Spec::new("thumbs", 0.0, 900),
             Spec::new("stars", 1.0, 950),
             Spec::new("thumbs", 1.0, 2_100),
         ],
     )
     .await;
-    let q = query(
+    // The range starts off the bucket grid: buckets align at multiples of `bucket_ms`
+    // since the epoch, not at `from`, so the first one starts before `from`.
+    let q = query_from(
+        250,
         3_000,
         vec![ScoreDimension::Scorer],
         vec![ScoreMeasure::Count, avg()],
@@ -333,6 +358,7 @@ async fn stats_keep_to_the_range_filter_and_tenant(store: impl ScoreStore) {
         &store,
         &t,
         vec![
+            Spec::new("thumbs", 1.0, -1),
             Spec::new("thumbs", 1.0, 0),
             Spec::new("thumbs", 1.0, 999),
             Spec::new("thumbs", 1.0, 1_000),
@@ -350,6 +376,7 @@ async fn stats_keep_to_the_range_filter_and_tenant(store: impl ScoreStore) {
         .expect("ScoreAggregateQuery");
     let got = stats(&store, &t, &q).await;
     assert_rows(&got, &aggregate_scores(&records, &q), "range");
+    assert_eq!(got.rows.len(), 1, "one group without dimensions");
     assert_eq!(
         got.rows[0].values,
         vec![Some(2.0)],

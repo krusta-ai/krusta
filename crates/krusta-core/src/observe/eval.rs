@@ -460,7 +460,9 @@ fn by_group(a: &[Option<GroupValue>], b: &[Option<GroupValue>]) -> Ordering {
             (None, None) => Ordering::Equal,
         })
         .find(|o| o.is_ne())
-        .unwrap_or_else(|| a.len().cmp(&b.len()))
+        // Keys equal by value but told apart as groups (`1` and `1.0` in span
+        // attributes) keep a stable order.
+        .unwrap_or_else(|| key_text(a).cmp(&key_text(b)))
 }
 
 /// Orders by the first measure, highest first and `null` last, then by group key.
@@ -659,6 +661,41 @@ mod tests {
         assert_eq!(trace_root(&spans).map(|s| s.name.as_str()), Some("s2"));
         let orphans = [span(1, Some(9), 3, 4), span(2, Some(9), 1, 2)];
         assert_eq!(trace_root(&orphans).map(|s| s.name.as_str()), Some("s2"));
+    }
+
+    #[test]
+    fn tied_groups_order_by_value() {
+        let number = |n: u64| Some(GroupValue::Number(n.into()));
+        let text = |s: &str| Some(GroupValue::String(s.to_owned()));
+        let mut keys = vec![
+            vec![None],
+            vec![text("a")],
+            vec![number(10)],
+            vec![text("a b")],
+            vec![number(9)],
+            vec![Some(GroupValue::Bool(true))],
+            vec![Some(GroupValue::Bool(false))],
+        ];
+        keys.sort_by(|a, b| by_group(a, b));
+        assert_eq!(
+            keys,
+            vec![
+                vec![Some(GroupValue::Bool(false))],
+                vec![Some(GroupValue::Bool(true))],
+                vec![number(9)],
+                vec![number(10)],
+                vec![text("a")],
+                vec![text("a b")],
+                vec![None],
+            ],
+            "booleans, numbers by value, strings bytewise, null last"
+        );
+        let float = serde_json::Number::from_f64(1.0).map(GroupValue::Number);
+        assert_ne!(
+            by_group(&[number(1)], &[float]),
+            Ordering::Equal,
+            "groups equal by value keep a stable order"
+        );
     }
 
     #[test]
