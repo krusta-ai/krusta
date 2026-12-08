@@ -185,12 +185,16 @@ pub(crate) fn add_to_queue(
             target.span_id.clone(),
             now,
         );
+        let status = entry
+            .status
+            .as_str()
+            .ok_or_else(|| Error::internal("a new entry has no known status"))?;
         stmt.execute(params![
             tenant.as_str(),
             queue.as_str(),
             target.trace_id.as_str(),
             now.as_millis(),
-            "needs_review",
+            status,
             to_json(&entry)?,
         ])
         .map_err(Error::backend)?;
@@ -198,7 +202,8 @@ pub(crate) fn add_to_queue(
     Ok(())
 }
 
-/// `assign`, inside a write.
+/// `assign`, inside a write. Only `assigned_to` in the stored record changes, so an entry
+/// whose status a newer version wrote keeps that status.
 pub(crate) fn assign(
     tx: &Transaction<'_>,
     tenant: &TenantId,
@@ -207,9 +212,23 @@ pub(crate) fn assign(
     to: Option<&PrincipalKey>,
 ) -> Result<()> {
     ensure_queue(tx, tenant, queue)?;
-    let mut found = entry(tx, tenant, queue, trace)?;
-    found.assigned_to = to.cloned();
-    update_entry(tx, tenant, &found)
+    let changed = match to {
+        Some(to) => tx.execute(
+            "UPDATE krusta_queue_entries SET record = json_set(record, '$.assigned_to', ?4) \
+             WHERE tenant_id = ?1 AND queue_id = ?2 AND trace_id = ?3",
+            params![tenant.as_str(), queue.as_str(), trace.as_str(), to.as_str()],
+        ),
+        None => tx.execute(
+            "UPDATE krusta_queue_entries SET record = json_remove(record, '$.assigned_to') \
+             WHERE tenant_id = ?1 AND queue_id = ?2 AND trace_id = ?3",
+            params![tenant.as_str(), queue.as_str(), trace.as_str()],
+        ),
+    }
+    .map_err(Error::backend)?;
+    if changed == 0 {
+        return Err(Error::not_found("queue entry", trace));
+    }
+    Ok(())
 }
 
 /// `list_queue_entries`: at most `limit` entries of `queue` in `status` (every status

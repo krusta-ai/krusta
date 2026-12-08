@@ -7,6 +7,9 @@
 //! or not at all. Every write goes through [`SqliteStore::write`], so a write that waits
 //! too long for the database lock answers `timeout`. `prune_scores` deletes the oldest
 //! scores first, ties broken by tenant then id, like the memory store.
+//!
+//! Annotation queues and their entries (`krusta_annotation_queues`,
+//! `krusta_queue_entries`) live in [`crate::annotation`]; the trait methods here call it.
 
 use async_trait::async_trait;
 use krusta_core::connector::ScoreStore;
@@ -510,10 +513,8 @@ mod tests {
         assert!(std::error::Error::source(&err).is_some());
     }
 
-    /// An entry whose status a newer version wrote cannot be reviewed, and the refused
-    /// review deletes and writes nothing.
-    #[tokio::test]
-    async fn entries_of_an_unknown_status_are_not_reviewed() {
+    /// A store with one queue and one entry whose status (`skipped`) a newer version wrote.
+    async fn queue_with_a_skipped_entry() -> (SqliteStore, TenantId, AnnotationQueue, TraceId) {
         use krusta_core::feedback::{CreateQueueRequest, RubricField, RubricKind};
 
         let store = SqliteStore::in_memory().unwrap();
@@ -548,7 +549,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listed.items[0].status, ReviewStatus::Unknown);
+        (store, tenant, queue, trace)
+    }
 
+    /// An entry whose status a newer version wrote cannot be reviewed, and the refused
+    /// review deletes and writes nothing.
+    #[tokio::test]
+    async fn entries_of_an_unknown_status_are_not_reviewed() {
+        let (store, tenant, queue, trace) = queue_with_a_skipped_entry().await;
         let graded = Score::new(
             ScorerName::try_from("ok").unwrap(),
             ScoreValue::ONE,
@@ -577,6 +585,44 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unsupported);
         assert_eq!(store.get_score(&tenant, &record.id).await.unwrap(), None);
+    }
+
+    /// Assigning an entry whose status a newer version wrote works and keeps that status.
+    #[tokio::test]
+    async fn assigning_keeps_an_unknown_status() {
+        let (store, tenant, queue, trace) = queue_with_a_skipped_entry().await;
+        let reviewer = PrincipalKey::try_from("user:ana").unwrap();
+        store
+            .assign(&tenant, &queue.id, &trace, Some(&reviewer))
+            .await
+            .unwrap();
+        let stored = |store: SqliteStore| async move {
+            store
+                .call(|conn| {
+                    conn.query_row(
+                        "SELECT status, json_extract(record, '$.status'), \
+                         json_extract(record, '$.assigned_to') FROM krusta_queue_entries",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(Error::backend)
+                })
+                .await
+                .unwrap()
+        };
+        let skipped = || ("skipped".to_owned(), "skipped".to_owned());
+        let (status, in_record, assigned): (String, String, Option<String>) =
+            stored(store.clone()).await;
+        assert_eq!((status, in_record), skipped());
+        assert_eq!(assigned.as_deref(), Some("user:ana"));
+        store
+            .assign(&tenant, &queue.id, &trace, None)
+            .await
+            .unwrap();
+        let (status, in_record, assigned): (String, String, Option<String>) =
+            stored(store.clone()).await;
+        assert_eq!((status, in_record), skipped());
+        assert_eq!(assigned, None);
     }
 
     #[tokio::test]
