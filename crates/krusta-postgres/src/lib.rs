@@ -3,7 +3,7 @@
 //! - [`PostgresStore`]: threads, messages, runs, checkpoints and queued-run records
 //!   ([`Store`](krusta_core::connector::Store)), traces
 //!   ([`TraceStore`](krusta_core::connector::TraceStore)), datasets
-//!   ([`DatasetStore`](krusta_core::connector::DatasetStore)), scores
+//!   ([`DatasetStore`](krusta_core::connector::DatasetStore)), scores and annotation queues
 //!   ([`ScoreStore`](krusta_core::connector::ScoreStore)) and experiments
 //!   ([`ExperimentStore`](krusta_core::connector::ExperimentStore)).
 //! - [`PostgresVectorStore`]: embeddings with [pgvector](https://github.com/pgvector/pgvector)
@@ -100,6 +100,7 @@
 //! # }
 //! ```
 
+mod annotation;
 mod dataset;
 mod experiment;
 mod queue;
@@ -137,7 +138,8 @@ use tokio_postgres::types::{FromSql, ToSql};
 /// `STORE_RUN_CLAIMS` version 5, `STORE_CHECKPOINT_JOURNAL` version 6, `STORE_RUN_JOURNAL`
 /// version 7. `VECTOR` is vector version 1 and `VECTOR_TENANT` version 2; `QUEUE` is queue
 /// version 1; `TRACE` is trace version 1; `DATASET` is dataset version 1;
-/// `SCORE` is score version 1; `EXPERIMENT` is experiment version 1.
+/// `SCORE` is score version 1 and `SCORE_ANNOTATION_QUEUES` version 2; `EXPERIMENT` is
+/// experiment version 1.
 /// After `STORE_TENANT`, check that every `tenant_id` it wrote is a valid
 /// [`TenantId`](krusta_core::id::TenantId), as [`PostgresStore::migrate`] does.
 pub mod schema {
@@ -176,6 +178,9 @@ pub mod schema {
     /// Score table of [`PostgresStore`](crate::PostgresStore), its
     /// [`ScoreStore`](krusta_core::connector::ScoreStore) (score version 1, RFC 0017).
     pub const SCORE: &str = include_str!("sql/score.sql");
+    /// Adds the annotation queue tables, `krusta_annotation_queues` and
+    /// `krusta_queue_entries` (score version 2, RFC 0017).
+    pub const SCORE_ANNOTATION_QUEUES: &str = include_str!("sql/score_0002_annotation_queues.sql");
     /// Experiment tables of [`PostgresStore`](crate::PostgresStore), its
     /// [`ExperimentStore`](krusta_core::connector::ExperimentStore) (experiment version 1,
     /// RFC 0017).
@@ -323,7 +328,8 @@ enum Component {
     Trace,
     /// Dataset tables of [`PostgresStore`] (RFC 0017), versioned apart like the traces.
     Dataset,
-    /// Score table of [`PostgresStore`] (RFC 0017), versioned apart like the datasets.
+    /// Score and annotation queue tables of [`PostgresStore`] (RFC 0017), versioned apart
+    /// like the datasets.
     Score,
     /// Experiment tables of [`PostgresStore`] (RFC 0017), versioned apart like the scores.
     Experiment,
@@ -366,7 +372,7 @@ impl Component {
             Self::Queue => &[schema::QUEUE],
             Self::Trace => &[schema::TRACE],
             Self::Dataset => &[schema::DATASET],
-            Self::Score => &[schema::SCORE],
+            Self::Score => &[schema::SCORE, schema::SCORE_ANNOTATION_QUEUES],
             Self::Experiment => &[schema::EXPERIMENT],
         }
     }
