@@ -1168,7 +1168,17 @@ pub enum ScoreSourceKind { Experiment, Online, Feedback, Annotation }
 
 `score_stats` returns RFC 0013's `AggregateResult`, with the same rules: at most 10 000
 rows, exact nearest-rank percentiles in every backend, the same answer on the same
-fixture.
+fixture. `ScoreDimension` and `ScoreMeasure` are request-only and closed, like RFC 0013's
+`Dimension` and `Measure`: an unknown one is `invalid_input`, and so is an unknown
+field of `ScoreFilter`. Buckets are aligned at multiples of `bucket_ms` on `created_at`
+(milliseconds since the Unix epoch); `from` is not negative and the 400-day cap applies
+to `to - from`. A group value is a string (`GroupValue::String`): the scorer name, the
+source kind's wire name, the label or the author's principal key, `null` when the record
+has none. Groups tied on the first measure are ordered by their values, bytewise with
+`null` last, so every backend keeps the same groups at `limit`. Backends reuse RFC
+0013's shared steps (`observe::eval::aggregate` for the memory store,
+`observe::sql::aggregate_in_passes` for SQL), generalized from spans to any record with
+a group key, a time and measure inputs, not copied.
 
 #### Annotation queues
 

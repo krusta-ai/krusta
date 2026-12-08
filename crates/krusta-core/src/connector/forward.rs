@@ -31,7 +31,8 @@ use crate::experiment::{
     ExperimentSummary, ItemResult, PurgedResults,
 };
 use crate::feedback::{
-    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreAggregateQuery, ScoreFilter,
+    ScoreRecord,
 };
 use crate::id::{AnnotationQueueId, ExperimentId, ScoreId};
 use crate::id::{
@@ -569,6 +570,13 @@ macro_rules! forward {
             }
             async fn prune_scores(&self, before: Timestamp, limit: u32) -> Result<u64> {
                 (**self).prune_scores(before, limit).await
+            }
+            async fn score_stats(
+                &self,
+                tenant: &TenantId,
+                query: &ScoreAggregateQuery,
+            ) -> Result<AggregateResult> {
+                (**self).score_stats(tenant, query).await
             }
             async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
                 (**self).put_queue(queue).await

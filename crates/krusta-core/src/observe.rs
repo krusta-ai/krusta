@@ -390,6 +390,12 @@ impl From<TimeRange> for TimeRangeWire {
 pub struct BoundedVec<T, const MIN: usize, const MAX: usize>(Vec<T>);
 
 impl<T, const MIN: usize, const MAX: usize> BoundedVec<T, MIN, MAX> {
+    /// Wraps `items` that the caller already checked against `MIN` and `MAX`.
+    pub(crate) fn from_vec(items: Vec<T>) -> Self {
+        debug_assert!((MIN..=MAX).contains(&items.len()));
+        Self(items)
+    }
+
     /// The items.
     #[must_use]
     pub fn as_slice(&self) -> &[T] {
@@ -1296,28 +1302,34 @@ impl RetentionPolicy {
 /// derives are generated with `#[serde(remote = "Self")]`, reading it with [`read_closed`].
 macro_rules! closed_tagged_enum {
     ($($name:ident),+) => {$(
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> ::core::result::Result<S::Ok, S::Error> {
                 Self::serialize(self, serializer)
             }
         }
 
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                read_closed(deserializer, Self::deserialize)
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> ::core::result::Result<Self, D::Error> {
+                $crate::observe::read_closed(deserializer, Self::deserialize)
             }
         }
     )+};
 }
 
 closed_tagged_enum!(FilterOp, NumericAgg, Dimension, Measure);
+pub(crate) use closed_tagged_enum;
 
 /// Reads a request enum tagged with `type`, refusing a key beside the tag of a unit
 /// variant (`{"type": "exists", "value": 1}`). `deny_unknown_fields` refuses unknown keys
 /// of the variants that have fields, but serde reads a unit variant of an internally
 /// tagged enum without looking at the other keys, so the value is written back and a key
 /// it does not hold is refused.
-fn read_closed<'de, D, T>(
+pub(crate) fn read_closed<'de, D, T>(
     deserializer: D,
     read: fn(serde_json::Value) -> Result<T, serde_json::Error>,
 ) -> Result<T, D::Error>

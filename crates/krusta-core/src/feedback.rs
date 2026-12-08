@@ -21,6 +21,7 @@
 //! ```
 
 mod queue;
+mod stats;
 
 pub use queue::{
     AddEntriesRequest, AnnotationQueue, AnswerValue, AssignRequest, CreateQueueRequest,
@@ -32,6 +33,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+pub use stats::{MAX_SCORE_AGGREGATE_RANGE_MS, ScoreAggregateQuery, ScoreDimension, ScoreMeasure};
 
 use crate::error::{Error, Result};
 use crate::id::{
@@ -416,8 +418,10 @@ pub fn check_experiment_batch(experiments: &[ExperimentId]) -> Result<()> {
     Ok(())
 }
 
-/// Which scores to list. Every field set must match.
+/// Which scores to list or aggregate. Every field set must match. Unknown fields are
+/// refused, so a misspelled one does not widen the selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ScoreFilter {
     /// Only this scorer (or feedback name, or review field).
@@ -442,10 +446,12 @@ pub struct ScoreFilter {
     /// Only scores by this author.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<PrincipalKey>,
-    /// `created_at` at or after, in milliseconds.
+    /// `created_at` at or after, in milliseconds. Required, and not negative, in a
+    /// [`ScoreAggregateQuery`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Timestamp>,
-    /// `created_at` before, in milliseconds.
+    /// `created_at` before, in milliseconds. Required in a [`ScoreAggregateQuery`], at
+    /// most 400 days after `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<Timestamp>,
 }
