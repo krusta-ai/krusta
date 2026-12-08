@@ -42,7 +42,7 @@ export function ExperimentPage() {
     },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
-    enabled: experiment.data !== undefined,
+    enabled: experiment.data !== undefined && pollsAfter(experiment.error),
     refetchInterval: (q) =>
       pollsAfter(q.state.error) &&
       itemsPoll(
@@ -56,8 +56,9 @@ export function ExperimentPage() {
   });
   const results = items.data?.pages.flatMap((p) => p.items) ?? [];
   const name = experiment.data?.name ?? experimentId;
-  // A failed refetch keeps the last answer on screen, with the error above it.
-  const loaded = experiment.data;
+  // A passing refetch failure keeps the last answer on screen, with the error above it;
+  // one that will not change (deleted, no store, not the owner) replaces it.
+  const loaded = pollsAfter(experiment.error) ? experiment.data : undefined;
 
   return (
     <>
@@ -86,7 +87,8 @@ export function ExperimentPage() {
         {loaded !== undefined && (
           <>
             {items.isPending && <p className="text-subtle">Loading results…</p>}
-            {items.isError && <ErrorNotice error={items.error} />}
+            {/* One blip fails both polls: the experiment's error box above says it. */}
+            {items.isError && !experiment.isError && <ErrorNotice error={items.error} />}
             {items.isSuccess && results.length === 0 && (
               <EmptyState title={running ? "No item has finished yet." : "This experiment has no item results."}>
                 {running ? "Results show up here as items finish." : undefined}
