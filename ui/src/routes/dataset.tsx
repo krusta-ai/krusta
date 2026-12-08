@@ -7,7 +7,7 @@ import { DATASETS_KEY } from "@/api/queries";
 import type { Dataset, DatasetItem, ItemSource, Page } from "@/api/types";
 import { ErrorNotice, Json } from "@/components/common";
 import { type Imported, ImportPanel } from "@/components/datasets/import";
-import { DatasetError } from "@/components/datasets/unavailable";
+import { StoreError } from "@/components/store-error";
 import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
@@ -98,7 +98,7 @@ function DatasetView({ datasetId }: { datasetId: string }) {
       </TopBar>
       <PageBody>
         {dataset.isPending && <p className="text-subtle">Loading dataset…</p>}
-        {dataset.isError && <DatasetError error={dataset.error} />}
+        {dataset.isError && <StoreError error={dataset.error} noun="dataset" />}
         {dataset.isSuccess && (
           <>
             <PageTitle title={dataset.data.name} subtitle={dataset.data.description}>

@@ -2,7 +2,6 @@
 // "Datasets": Studio maps the columns and sends `NewItem` batches, so the server parses
 // one format only).
 
-import { ApiError } from "../api/client";
 import type { ItemSource, NewItem } from "../api/types";
 import { parseCsv } from "./csv";
 
@@ -332,20 +331,4 @@ export function preview(value: unknown, max = 120): string {
   const text = typeof value === "string" ? value : JSON.stringify(value);
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
-}
-
-/** Why a dataset request failed, as the pages explain it. */
-export type DatasetProblem = "no_store" | "not_owner" | "not_found" | "other";
-
-/**
- * Sorts a dataset request's error: the server keeps no datasets (`501 unsupported`, or
- * an older server without the routes, `route_not_found`), the caller is not the tenant
- * owner (403), or the dataset does not exist (`not_found`).
- */
-export function datasetProblem(error: unknown): DatasetProblem {
-  if (!(error instanceof ApiError)) return "other";
-  if (error.code === "unsupported" || error.code === "route_not_found") return "no_store";
-  if (error.status === 403) return "not_owner";
-  if (error.code === "not_found") return "not_found";
-  return "other";
 }

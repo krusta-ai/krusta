@@ -29,14 +29,24 @@ export function isHuman(record: ScoreRecord): boolean {
  * is good when lower is better.
  */
 export function goodness(record: ScoreRecord): number {
-  const value = Math.min(1, Math.max(0, record.score.value));
-  return record.score.direction === "lower_is_better" ? 1 - value : value;
+  return valueGoodness(record.score.value, record.score.direction);
 }
 
-/** A tone for a score: `ok` from 0.7 good, `error` below 0.4, `warn` between. */
-export function scoreTone(record: ScoreRecord): "ok" | "warn" | "error" {
-  const good = goodness(record);
+/** `goodness` of a bare value in `direction`. */
+function valueGoodness(value: number, direction: string): number {
+  const clamped = Math.min(1, Math.max(0, value));
+  return direction === "lower_is_better" ? 1 - clamped : clamped;
+}
+
+/** A tone for a value: `ok` from 0.7 good, `error` below 0.4, `warn` between. */
+export function valueTone(value: number, direction: string): "ok" | "warn" | "error" {
+  const good = valueGoodness(value, direction);
   return good >= 0.7 ? "ok" : good < 0.4 ? "error" : "warn";
+}
+
+/** A tone for a score (see `valueTone`). */
+export function scoreTone(record: ScoreRecord): "ok" | "warn" | "error" {
+  return valueTone(record.score.value, record.score.direction);
 }
 
 /** A score value for display, to two decimals at most: `0.83`, `1`, `0.5`. */

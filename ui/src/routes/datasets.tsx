@@ -5,7 +5,7 @@ import { useState } from "react";
 import { createDataset, listDatasets } from "@/api/client";
 import { DATASETS_KEY } from "@/api/queries";
 import { ErrorNotice } from "@/components/common";
-import { DatasetError } from "@/components/datasets/unavailable";
+import { StoreError } from "@/components/store-error";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
@@ -56,7 +56,7 @@ export function DatasetsPage() {
           />
         )}
         {datasets.isPending && <p className="text-subtle">Loading datasets…</p>}
-        {datasets.isError && <DatasetError error={datasets.error} />}
+        {datasets.isError && <StoreError error={datasets.error} noun="dataset" />}
         {datasets.isSuccess && rows.length === 0 && !creating && (
           <EmptyState title="No datasets yet.">
             Create one, then import items from a CSV or JSON file, or add them from your code.
