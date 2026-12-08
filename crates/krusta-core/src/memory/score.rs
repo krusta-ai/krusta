@@ -10,11 +10,12 @@ use super::lock;
 use crate::connector::ScoreStore;
 use crate::error::{Error, Result};
 use crate::feedback::{
-    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord, ScoreTarget,
-    check_entry_batch, check_experiment_batch, check_prune_limit, check_review_batch,
-    check_score_batch, is_review_record,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreAggregateQuery, ScoreFilter,
+    ScoreRecord, ScoreTarget, aggregate_scores, check_entry_batch, check_experiment_batch,
+    check_prune_limit, check_review_batch, check_score_batch, is_review_record,
 };
 use crate::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use crate::observe::AggregateResult;
 use crate::page::{EntryCursor, Page, PageRequest, QueueCursor, ScoreCursor};
 use crate::principal::PrincipalKey;
 use crate::time::Timestamp;
@@ -174,6 +175,21 @@ impl ScoreStore for MemoryScoreStore {
         let (items, next_cursor) =
             page.split_overfetch(scores, |last| ScoreCursor::after(last).to_string());
         Ok(Page { items, next_cursor })
+    }
+
+    async fn score_stats(
+        &self,
+        tenant: &TenantId,
+        query: &ScoreAggregateQuery,
+    ) -> Result<AggregateResult> {
+        // Copy the tenant's matching records under the lock and aggregate after releasing
+        // it, so writers wait only for the copy (rule 13).
+        let records: Vec<ScoreRecord> = lock(&self.scores)?
+            .iter()
+            .filter(|((owner, _), record)| owner == tenant && query.filter().matches(record))
+            .map(|(_, record)| record.clone())
+            .collect();
+        Ok(aggregate_scores(&records, query))
     }
 
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {

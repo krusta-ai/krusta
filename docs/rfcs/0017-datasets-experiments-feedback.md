@@ -1178,7 +1178,9 @@ has none. Groups tied on the first measure are ordered by their values, bytewise
 `null` last, so every backend keeps the same groups at `limit`. Backends reuse RFC
 0013's shared steps (`observe::eval::aggregate` for the memory store,
 `observe::sql::aggregate_in_passes` for SQL), generalized from spans to any record with
-a group key, a time and measure inputs, not copied.
+a group key, a time and measure inputs, not copied. `feedback::aggregate_scores` is the reference answer
+over a set of records, and `krusta_testkit::score_store::run_stats` checks a backend
+against it.
 
 #### Annotation queues
 
