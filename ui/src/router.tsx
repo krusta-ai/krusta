@@ -1,11 +1,15 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import { studioConfig } from "./api/client";
 import { datasetSearch } from "./lib/dataset-search";
+import { compareSearch } from "./lib/experiments";
 import { Layout } from "./routes/layout";
 
 // Pages load on first visit (or on hover, with intent preloading) to keep the first
 // download small.
 const AgentsPage = lazyRouteComponent(() => import("./routes/agents"), "AgentsPage");
+const ExperimentComparePage = lazyRouteComponent(() => import("./routes/experiment-compare"), "ExperimentComparePage");
+const ExperimentPage = lazyRouteComponent(() => import("./routes/experiment"), "ExperimentPage");
+const ExperimentsPage = lazyRouteComponent(() => import("./routes/experiments"), "ExperimentsPage");
 const DatasetPage = lazyRouteComponent(() => import("./routes/dataset"), "DatasetPage");
 const DatasetsPage = lazyRouteComponent(() => import("./routes/datasets"), "DatasetsPage");
 const ApprovalsPage = lazyRouteComponent(() => import("./routes/approvals"), "ApprovalsPage");
@@ -65,6 +69,29 @@ const datasetRoute = createRoute({
   component: DatasetPage,
 });
 
+const experimentsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/experiments",
+  validateSearch: (search: Record<string, unknown>): { dataset?: string } =>
+    typeof search.dataset === "string" && search.dataset !== "" ? { dataset: search.dataset } : {},
+  component: ExperimentsPage,
+});
+
+// Declared before `/experiments/$experimentId`: a static segment wins over a parameter
+// anyway, but the order keeps that visible.
+const experimentCompareRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/experiments/compare",
+  validateSearch: compareSearch,
+  component: ExperimentComparePage,
+});
+
+const experimentRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/experiments/$experimentId",
+  component: ExperimentPage,
+});
+
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/settings", component: SettingsPage });
 
 const routeTree = rootRoute.addChildren([
@@ -77,6 +104,9 @@ const routeTree = rootRoute.addChildren([
   traceRoute,
   datasetsRoute,
   datasetRoute,
+  experimentsRoute,
+  experimentCompareRoute,
+  experimentRoute,
   settingsRoute,
 ]);
 

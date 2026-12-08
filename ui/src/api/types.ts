@@ -290,3 +290,119 @@ export interface VersionInfo {
   /** Items the write created, updated or deleted. */
   changed: number;
 }
+
+/** Which way a score is better; `unknown` (added by a newer server) reads as higher. */
+export type ScoreDirection = "higher_is_better" | "lower_is_better" | "unknown";
+
+/** Status of an experiment; `unknown` is a status added by a newer server. */
+export type ExperimentStatus = "pending" | "running" | "completed" | "failed" | "cancelled" | "unknown";
+
+/** What an experiment runs on each item (`ExperimentTarget` in `Experiment.schema.json`). */
+export type ExperimentTarget =
+  | { type: "agent"; agent_id: string; version?: string | null }
+  | { type: "workflow"; workflow_id: string }
+  | { type: "scorer"; scorer: string }
+  | { type: "custom"; name: string }
+  | { type: string };
+
+/** One scorer over the items it scored (`ScoreAggregate`). */
+export interface ScoreAggregate {
+  count?: number;
+  mean?: number | null;
+  min?: number | null;
+  max?: number | null;
+  not_scorable?: number;
+}
+
+/** Counts and totals of an experiment (`ExperimentSummary`). */
+export interface ExperimentSummary {
+  total?: number;
+  completed?: number;
+  failed?: number;
+  cancelled?: number;
+  duration_ms?: number;
+  usage?: Usage;
+  /** Per scorer, over the items it scored. */
+  scores?: Record<string, ScoreAggregate>;
+}
+
+/** One run of a target over a dataset version (`Experiment.schema.json`, RFC 0017). */
+export interface Experiment {
+  tenant_id: string;
+  id: string;
+  name: string;
+  dataset_id: string;
+  dataset_version: number;
+  target: ExperimentTarget;
+  scorers: string[];
+  config: Record<string, unknown>;
+  status: ExperimentStatus;
+  cancel_requested?: boolean;
+  summary?: ExperimentSummary;
+  error?: { code: string; message: string } | null;
+  metadata?: Record<string, unknown>;
+  created_at: number;
+  started_at?: number | null;
+  finished_at?: number | null;
+}
+
+/** The outcome of one scorer on one item (`ScoreResult`). */
+type ScoreResult =
+  | {
+      type: "scored";
+      scorer: string;
+      value: number;
+      direction: ScoreDirection;
+      kind: string;
+      label?: string | null;
+      reason?: string | null;
+      details?: Record<string, unknown>;
+    }
+  | { type: "not_scorable"; scorer: string; reason: string }
+  | { type: "unknown" };
+
+/** Why an experiment item failed (`ItemFailure`). */
+interface ItemFailure {
+  kind: { type: string; code?: string };
+  message: string;
+}
+
+/** The result of one dataset item in an experiment (`ItemResult.schema.json`). */
+export interface ItemResult {
+  experiment_id: string;
+  item_id: string;
+  item_version: number;
+  status: "completed" | "failed" | "cancelled" | "unknown";
+  attempts: number;
+  duration_ms: number;
+  output?: unknown;
+  failure?: ItemFailure | null;
+  scores?: ScoreResult[];
+  run_id?: string | null;
+  trace_id?: string | null;
+  usage?: Usage;
+  seq?: number;
+}
+
+/** One scorer across compared experiments; every list follows `experiments`. */
+export interface ScorerComparison {
+  scorer: string;
+  direction: ScoreDirection;
+  /** `null` where an experiment did not use the scorer. */
+  aggregates: (ScoreAggregate | null)[];
+  /** Mean minus the baseline's mean. */
+  mean_delta: (number | null)[];
+  improved: number[];
+  regressed: number[];
+  unchanged: number[];
+}
+
+/** Experiments compared item by item with a baseline (`ExperimentComparison.schema.json`). */
+export interface ExperimentComparison {
+  baseline: string;
+  /** The baseline first, then the others in the order asked. */
+  experiments: Experiment[];
+  scorers: ScorerComparison[];
+  /** One page of items; each has one result per experiment, `null` where it has none. */
+  items: { items: { item_id: string; results: (ItemResult | null)[] }[]; next_cursor?: string | null };
+}

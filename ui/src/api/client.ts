@@ -12,6 +12,9 @@ import type {
   Dataset,
   DatasetItem,
   ErrorBody,
+  Experiment,
+  ExperimentComparison,
+  ItemResult,
   ItemWrite,
   NewDataset,
   Page,
@@ -195,11 +198,14 @@ export function listTraceScores(
 }
 
 /** Sends `body` as JSON with `method` and reads the JSON answer. */
-async function sendJson<T>(method: string, path: string, body: unknown): Promise<T> {
+async function sendJson<T>(method: string, path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const response = await send(path, {
     method,
-    headers: headers({ Accept: "application/json", "Content-Type": "application/json" }),
-    body: JSON.stringify(body),
+    headers: headers(
+      body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
+    ),
+    body: body === undefined ? null : JSON.stringify(body),
+    signal: signal ?? null,
   });
   return (await response.json()) as T;
 }
@@ -261,6 +267,46 @@ export async function importDatasetSnapshot(datasetId: string, snapshot: string)
     body: snapshot,
   });
   return (await response.json()) as { version: number };
+}
+
+/** `GET /v1/experiments`, newest first, optionally of one dataset. */
+export function listExperiments(
+  params: { dataset_id?: string | undefined; limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<Experiment>> {
+  return getJson(`/experiments${query(params)}`, signal);
+}
+
+/** `GET /v1/experiments/{experiment_id}`. */
+export function getExperiment(experimentId: string, signal?: AbortSignal): Promise<Experiment> {
+  return getJson(`/experiments/${encodeURIComponent(experimentId)}`, signal);
+}
+
+/** `GET /v1/experiments/{experiment_id}/items`: item results in the order they finished. */
+export function listExperimentItems(
+  experimentId: string,
+  params: { limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<ItemResult>> {
+  return getJson(`/experiments/${encodeURIComponent(experimentId)}/items${query(params)}`, signal);
+}
+
+/** `POST /v1/experiments/{experiment_id}/cancel`: asks the running experiment to stop. */
+export function cancelExperiment(experimentId: string): Promise<Experiment> {
+  return sendJson("POST", `/experiments/${encodeURIComponent(experimentId)}/cancel`, undefined);
+}
+
+/** `DELETE /v1/experiments/{experiment_id}`, with its results and scores. */
+export async function deleteExperiment(experimentId: string): Promise<void> {
+  await send(`/experiments/${encodeURIComponent(experimentId)}`, { method: "DELETE", headers: headers() });
+}
+
+/** `POST /v1/experiments/compare`: a baseline and 1 to 9 others, one page of items. */
+export function compareExperiments(
+  request: { baseline: string; experiments: string[]; limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<ExperimentComparison> {
+  return sendJson("POST", "/experiments/compare", request, signal);
 }
 
 /** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */

@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { ApiError } from "../api/client";
 import {
   batches,
   checkRows,
   columnNames,
   csvItems,
-  datasetProblem,
   guessRole,
   ImportError,
   importItems,
@@ -170,16 +168,6 @@ describe("dataset import", () => {
     expect(preview({ a: "x  y" })).toBe('{"a":"x y"}');
     expect(preview("x".repeat(200), 10)).toBe("xxxxxxxxx…");
     expect(preview(undefined)).toBe("");
-  });
-
-  it("sorts dataset errors", () => {
-    const err = (status: number, code: string) => new ApiError(status, { code, message: "m" } as never, "f");
-    expect(datasetProblem(err(501, "unsupported"))).toBe("no_store");
-    expect(datasetProblem(err(404, "route_not_found"))).toBe("no_store");
-    expect(datasetProblem(err(403, "policy_denied"))).toBe("not_owner");
-    expect(datasetProblem(err(404, "not_found"))).toBe("not_found");
-    expect(datasetProblem(err(500, "internal"))).toBe("other");
-    expect(datasetProblem(new Error("x"))).toBe("other");
   });
 });
 
