@@ -259,7 +259,11 @@ impl ServerBuilder {
 
     /// Serves `/v1/experiments` from `experiments` (RFC 0017): list (by dataset), read,
     /// cancel, delete and compare experiments, and read the results of their items.
-    /// Without it those routes answer `unsupported`. Like datasets, experiments are a
+    /// Without it those routes answer `unsupported`. Starting one on the server
+    /// (`POST /v1/experiments`) also needs [`datasets`](Self::datasets),
+    /// [`scores`](Self::scores) and registered [`scorer`](Self::scorer)s, and is bounded
+    /// by [`max_experiments_per_tenant`](Self::max_experiments_per_tenant) and
+    /// [`max_experiments`](Self::max_experiments). Like datasets, experiments are a
     /// tenant-wide tool: with authentication on the routes need the `owner` role at the
     /// tenant level and answer `policy_denied` to anyone else.
     ///

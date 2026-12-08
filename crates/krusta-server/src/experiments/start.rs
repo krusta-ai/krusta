@@ -89,14 +89,13 @@ impl Slots {
                 self.total
             )));
         }
-        let count = running.tenants.entry(tenant.clone()).or_default();
-        if *count >= self.per_tenant {
+        if running.tenants.get(tenant).copied().unwrap_or(0) >= self.per_tenant {
             return Err(Error::rate_limited(format!(
                 "this tenant already runs {} experiments; retry when one ends",
                 self.per_tenant
             )));
         }
-        *count += 1;
+        *running.tenants.entry(tenant.clone()).or_default() += 1;
         running.total += 1;
         Ok(Slot {
             slots: Arc::clone(self),

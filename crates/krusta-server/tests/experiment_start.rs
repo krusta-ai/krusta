@@ -707,6 +707,9 @@ async fn a_dropped_request_neither_cancels_the_run_nor_keeps_its_slot() {
     let dataset_id = dataset(router).await;
 
     // Polled once: the run is spawned, then the request is dropped before it answers.
+    // This relies on nothing on the path yielding before the spawn (the memory stores
+    // and the middleware are ready at once); if that changes, no experiment appears
+    // below.
     let dropped = call(
         router,
         Method::POST,
