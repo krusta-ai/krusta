@@ -473,11 +473,15 @@ then such an owner fails to read with `backend`, never silently in `default`.
   reading store pages until it holds `limit` visible items or the store has no more, and
   returns `next_cursor` only when it continues right after the last item returned, so a
   cursor never refers to an item the caller was not given and a page is short only when
-  it is the last one. Store cursors stay opaque: when a store page holds more visible
-  items than the listing needs, the listing reads the same position again with a smaller
-  `limit`, so the store's own cursor ends on the last item returned. The whole listing
-  runs under a timeout (the trace query timeout for traces, 10 seconds for threads) and
-  answers `timeout` past it, never a partial page with a cursor.
+  it is the last one (the page after a full one can be empty). It reads store pages of
+  100 items, or `limit` if larger. Store cursors stay opaque: when a store page holds more
+  visible items than the listing needs, the listing reads the same position again with a
+  smaller `limit`, so the store's own cursor ends on the last item returned. That relies
+  on a store rule written on `Page::next_cursor`: a store's cursor continues right after
+  the last item it returns, never after one it read but left out (a row deleted between
+  two reads), unless the page is empty. The whole listing runs under a timeout (the trace
+  query timeout for traces, 10 seconds for threads) and answers `timeout` past it, never
+  a partial page with a cursor.
 - **Callers without a principal** (authentication off) see only what has no owner in
   their tenant, and share it with each other. With an authenticator set, a context
   without a principal is answered `401 unauthorized`, so an authenticator that forgets the
@@ -630,6 +634,10 @@ PR that adds it (AGENTS.md rule 5):
 ## Open questions
 
 - Sharing between users of the same tenant.
+- A caller who sees very few of a large tenant's traces (or of a resource id's threads)
+  can hit the listing timeout before a page fills, and a retry starts from the same
+  place. Filtering by owner in the store (`ThreadFilter.owner`, a trace owner column) or
+  cursors the server seals so they can follow hidden items would lift that limit.
 - Filtering a trace listing still reads each run a trace names (`get_run`); the trace
   itself is usually no longer read, since `TraceSummary.run_ids` carries the run ids (RFC 0013).
 - Durable, multi-instance event logs: `RunStore` in Phase 4 (RFC 0012); `PubSub` (phase
