@@ -849,6 +849,11 @@ async fn run_attempt(
         }
         Some(Either::Left((Ok(output), _))) => output,
     };
+    // Set before scoring, so an item cancelled while its scorers run still links to its
+    // run and counts the tokens it spent.
+    result.run_id = output.run_id;
+    result.trace_id = output.trace_id;
+    result.usage = output.usage;
     let mut score_input = output.score_input;
     if score_input.expected.is_none() {
         score_input.expected.clone_from(&item.ground_truth);
@@ -865,9 +870,6 @@ async fn run_attempt(
         // Reasons and details may quote the output (RFC 0017, `Persistence`).
         result.scores = scores.into_iter().map(ScoreResult::redacted).collect();
     }
-    result.run_id = output.run_id;
-    result.trace_id = output.trace_id;
-    result.usage = output.usage;
     Attempt::Done(Box::new(result))
 }
 
@@ -887,7 +889,11 @@ fn target_failed(
     } else if token.is_cancelled() {
         result.status = ItemStatus::Cancelled;
     } else {
-        let ran_live = !mocks.report().live_calls.is_empty();
+        // A target that calls tools without serving mocks runs them for real, and no
+        // report says whether this attempt did: never retry it.
+        let target = &inner.target;
+        let ran_live = (target.calls_tools() && !target.supports_tool_mocks())
+            || !mocks.report().live_calls.is_empty();
         if err.is_retryable()
             && err.code() != ErrorCode::Cancelled
             && !ran_live
@@ -905,22 +911,40 @@ fn target_failed(
 }
 
 /// Runs the item's scorers concurrently, each under the scorer timeout; a scorer past it,
-/// failing or panicking gives `not_scorable`.
+/// failing, panicking or answering under another name gives `not_scorable`. A scorer the
+/// item names and the experiment lacks is `not_scorable` too (RFC 0017,
+/// `DatasetItem::scorers`), after the others.
 async fn score(inner: &Inner, item: &DatasetItem, input: &ScoreInput) -> Vec<ScoreResult> {
     let limit = millis(inner.config.scorer_timeout_ms);
     let chosen = inner
         .scorers
         .iter()
         .filter(|scorer| item.scorers.is_empty() || item.scorers.contains(&scorer.info().name));
-    join_all(chosen.map(|scorer| async move {
+    let mut results = join_all(chosen.map(|scorer| async move {
         let name = scorer.info().name.clone();
         match within(limit, unwinding("the scorer", scorer.score(input))).await {
+            // A result under another name could replace that scorer's score.
+            Some(Ok(result)) if result.scorer().is_some_and(|other| *other != name) => {
+                ScoreResult::not_scorable(name, "the scorer returned a result under another name")
+            }
             Some(Ok(result)) => result,
             Some(Err(err)) => ScoreResult::not_scorable(name, err.message().to_owned()),
             None => ScoreResult::not_scorable(name, "the scorer ran past its timeout"),
         }
     }))
-    .await
+    .await;
+    let missing = item
+        .scorers
+        .iter()
+        .filter(|name| {
+            !inner
+                .scorers
+                .iter()
+                .any(|scorer| scorer.info().name == **name)
+        })
+        .map(|name| ScoreResult::not_scorable(name.clone(), "scorer not in experiment"));
+    results.extend(missing);
+    results
 }
 
 /// Events on their way to the observer: a bounded queue that drops the oldest, drained by

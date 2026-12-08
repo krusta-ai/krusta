@@ -64,7 +64,9 @@ pub trait EvalTarget: Send + Sync {
     /// [`Error::never_retry`]) up to the experiment's `max_retries`, each time with a
     /// fresh [`MockSet`]; it never retries a
     /// mock failure, an attempt that ran past `item_timeout_ms`, a cancellation, or an
-    /// attempt that made a live tool call (its side effects would repeat).
+    /// attempt that made a live tool call (its side effects would repeat). A target that
+    /// [calls tools](Self::calls_tools) without [serving mocks](Self::supports_tool_mocks)
+    /// is never retried at all: nothing reports whether an attempt ran a tool.
     ///
     /// The runner drops this future when the attempt runs out of time or the experiment
     /// is cancelled, then cancels `ctx.cancel`: work the target started outside this

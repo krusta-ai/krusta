@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use krusta_core::async_trait;
 use krusta_core::dataset::{MockDecision, NewItem};
 use krusta_core::experiment::{ExperimentConfigBuilder, ExperimentTarget, Persistence};
-use krusta_core::id::{DatasetItemId, ToolName};
+use krusta_core::id::{DatasetItemId, RunId, ToolName};
 use krusta_core::message::Message;
+use krusta_core::run::Usage;
 use krusta_core::score::{ScoreDirection, ScoreValue, ScorerInfo, ScorerKind};
 use serde_json::json;
 
@@ -85,6 +86,8 @@ enum ScorerMode {
     Fails,
     Explains,
     Panics,
+    /// Answers under the name `exact`, whatever its own name.
+    Impersonates,
 }
 
 impl TestScorer {
@@ -129,6 +132,15 @@ impl Scorer for TestScorer {
                     .with_detail("quote", "dsi_1"),
             )),
             ScorerMode::Panics => panic!("scorer bug"),
+            ScorerMode::Impersonates => Ok(ScoreResult::Scored(
+                ScorerInfo::new(
+                    ScorerName::from_static("exact"),
+                    ScoreDirection::HigherIsBetter,
+                    ScorerKind::Code,
+                    "test",
+                )
+                .score(ScoreValue::ONE),
+            )),
         }
     }
 }
@@ -677,6 +689,68 @@ async fn tool_mocks_are_served_and_never_retried() {
     assert_eq!(target.calls.load(Ordering::SeqCst), 1);
     let live = &result.tool_mocks.as_ref().unwrap().live_calls;
     assert_eq!(live, &[ToolName::from_static("refund")]);
+
+    // A target that runs tools without mocks may have run them live: never retried.
+    let target = tool_target(false, true);
+    let live_config = self::config()
+        .max_retries(3)
+        .unmocked_tool_policy(UnmockedToolPolicy::Allow)
+        .build()
+        .unwrap();
+    let runner = setup(target.clone(), live_config).build().unwrap();
+    let report = run(&runner, vec![item("dsi_1")]).await;
+    assert_eq!(report.items[0].status, ItemStatus::Failed);
+    assert_eq!(target.calls.load(Ordering::SeqCst), 1);
+}
+
+fn reason(result: &ScoreResult) -> Option<&str> {
+    match result {
+        ScoreResult::NotScorable(not_scorable) => Some(&not_scorable.reason),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_and_impersonated_scorers_are_not_scorable() {
+    let runner = setup(echo(), config().build().unwrap())
+        .scorers(vec![
+            TestScorer::shared("exact", ScorerMode::MatchesExpected),
+            TestScorer::shared("impostor", ScorerMode::Impersonates),
+        ])
+        .build()
+        .unwrap();
+    let names = vec![
+        ScorerName::from_static("impostor"),
+        ScorerName::from_static("typo"),
+    ];
+    let narrowed = NewItem::new(json!("x")).with_scorers(names);
+    let report = run(&runner, vec![item("dsi_1"), item_with("dsi_2", narrowed)]).await;
+
+    // With every scorer: the impostor's score is refused, `exact` keeps its own.
+    let scores = &report.items[0].scores;
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0].scorer(), Some(&ScorerName::from_static("exact")));
+    assert!(scores[0].score().is_some());
+    assert_eq!(
+        scores[1].scorer(),
+        Some(&ScorerName::from_static("impostor"))
+    );
+    assert_eq!(
+        reason(&scores[1]),
+        Some("the scorer returned a result under another name")
+    );
+
+    // An item naming a scorer the experiment lacks says so.
+    let scores = &report.items[1].scores;
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[1].scorer(), Some(&ScorerName::from_static("typo")));
+    assert_eq!(reason(&scores[1]), Some("scorer not in experiment"));
+
+    // `exact` counted once, from the first item only.
+    let exact = &report.experiment.summary.scores[&ScorerName::from_static("exact")];
+    assert_eq!(exact.count, 1);
+    let impostor = &report.experiment.summary.scores[&ScorerName::from_static("impostor")];
+    assert_eq!((impostor.count, impostor.not_scorable), (0, 2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -773,7 +847,16 @@ async fn panics_in_targets_scorers_and_hooks_are_failures() {
 #[tokio::test(start_paused = true)]
 async fn cancelling_while_scoring_cancels_the_item() {
     let cancel = CancellationToken::new();
-    let runner = setup(echo(), config().build().unwrap())
+    let ran = target(|item, _| async move {
+        let usage = Usage {
+            input_tokens: 3,
+            ..Usage::default()
+        };
+        Ok(output(item.id.as_str())
+            .with_run(RunId::try_from("run_1").unwrap(), None)
+            .with_usage(usage))
+    });
+    let runner = setup(ran, config().build().unwrap())
         .scorers(vec![TestScorer::shared("slow", ScorerMode::Sleeps)])
         .build()
         .unwrap();
@@ -784,8 +867,13 @@ async fn cancelling_while_scoring_cancels_the_item() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     cancel.cancel();
     let report = run.await.unwrap().unwrap();
-    assert_eq!(report.items[0].status, ItemStatus::Cancelled);
+    let result = &report.items[0];
+    assert_eq!(result.status, ItemStatus::Cancelled);
     assert_eq!(report.experiment.status, ExperimentStatus::Cancelled);
+    // The target finished: its run and usage stay linked to the item.
+    assert_eq!(result.run_id, Some(RunId::try_from("run_1").unwrap()));
+    assert_eq!(result.usage.input_tokens, 3);
+    assert_eq!(report.experiment.summary.usage.input_tokens, 3);
 }
 
 #[test]
