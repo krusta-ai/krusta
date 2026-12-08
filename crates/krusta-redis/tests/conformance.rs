@@ -1370,13 +1370,11 @@ async fn a_thread_deleted_mid_listing_never_names_the_cursor() {
     let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
     let local = TenantId::local();
     let resource = ResourceId::try_from("r1").unwrap();
-    let mut ids = Vec::new();
-    for (index, id) in ["t1", "t2", "t3"].into_iter().enumerate() {
+    for (id, created_at) in [("t1", 1_000), ("t2", 999), ("t3", 998)] {
         let mut thread = Thread::new(resource.clone());
         thread.id = ThreadId::try_from(id).unwrap();
-        thread.created_at = Timestamp(1_000 - index as i64);
+        thread.created_at = Timestamp(created_at);
         store.create_thread(&thread).await.unwrap();
-        ids.push(thread.id);
     }
     let first = store
         .list_threads(&local, &resource, &PageRequest::first(3))
