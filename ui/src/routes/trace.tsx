@@ -7,6 +7,7 @@ import { TRACE_LIST_KEY } from "@/api/queries";
 import { ErrorNotice } from "@/components/common";
 import { CrumbSep, PageBody, PageTitle, TopBar } from "@/components/page";
 import { formatCount, StatCard, statusText } from "@/components/traces/parts";
+import { TraceScores } from "@/components/traces/scores";
 import { SpanPanel } from "@/components/traces/span-panel";
 import { Waterfall } from "@/components/traces/waterfall";
 import { Button } from "@/components/ui/button";
@@ -129,6 +130,7 @@ export function TracePage() {
               <Waterfall rows={rows} totalMs={totalMs} selected={span.span_id} onSelect={setSelected} />
               <SpanPanel span={span} traceStart={bounds.start} />
             </div>
+            <TraceScores traceId={traceId} onSelectSpan={setSelected} />
           </>
         )}
       </PageBody>
