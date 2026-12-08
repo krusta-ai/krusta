@@ -1315,20 +1315,20 @@ Rules:
    every `context.<key>` is missing, and `reads_context()` tells the backfill to skip
    such scorers. `online::sampled(ratio, trace_id, run_id)` is the sampling rule of
    point 2, and `OnlineScorer::selects` combines both.
-4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
-   (default 4), each under a timeout (default 60 s). Errors become a metric
-   (`OnlineWorker::stats`), never a run error. With a queue configured, the work goes through the
-   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }`
-   (`trace` is `JobTrace { trace_id, root_span_id }`, absent for a run without tracing,
-   whose scores point at the run; `scorers` holds 1 to 100 distinct names, checked by
+4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once (default
+   4), each under a timeout (default 60 s). Errors become a metric
+   (`OnlineWorker::stats`), never a run error. Once content capture lands (see below),
+   with a queue configured, the work goes through the `Queue` instead, as an
+   `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }` (`trace` is
+   `JobTrace { trace_id, root_span_id }`, absent for a run without tracing, whose scores
+   point at the run; `scorers` holds 1 to 100 distinct names, checked by
    `OnlineScoreJob::validate`; unknown fields are ignored, so older workers read newer
-   jobs) that carries ids only; the worker reads the run's messages and spans in
-   that tenant and writes scores there only. A run whose content is not stored (content
-   capture off) is recorded as `not_scorable` in a metric, never guessed. The content
-   is the run's root span `input` (the run's input, the thread's history included) and
-   `output` (the messages it added), a shape RFC 0014 is to adopt for the root span, so
-   this path waits for RFC 0014's content capture;
-   until then the worker scores in process only.
+   jobs) that carries ids only; the worker reads the run's messages and spans in that
+   tenant and writes scores there only. A run whose content is not stored (content capture
+   off) is recorded as `not_scorable` in a metric, never guessed. The content is the run's
+   root span `input` (the run's input, the thread's history included) and `output` (the
+   messages it added), a shape RFC 0014 is to adopt for the root span, so this path waits
+   for RFC 0014's content capture; until then the worker scores in process only.
 5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
    names and descriptions. The scorers of each agent's `OnlineScorer`s
    (`AgentRunner::online_scorers`, provided: none) are registered too when the server is
@@ -1409,12 +1409,12 @@ failed, timed out, store errors), the metric of rules 1 and 4.
 
 Once content capture lands (rule 4), with a `Queue` configured, the worker turns each
 `OnlineRun` into an `OnlineScoreJob` from its own task (`submit` only buffers, since
-`Queue::enqueue` is async) and drops the in-memory content: the job's consumer reads it back from the stores.
-For a run suspended and then resumed, `OnlineRun` holds the trace and root span of the
-last segment, and the whole run's messages: its input (the thread's history included) and
-every message it added, in both segments. The agent selects the run when it completes,
-through `generate`, `resume`, `stream`, the structured runs and `AgentRunner::start`, and
-hands it over once its spans are exported.
+`Queue::enqueue` is async) and drops the in-memory content: the job's consumer reads it
+back from the stores. For a run suspended and then resumed, `OnlineRun` holds the trace
+and root span of the last segment, and the whole run's messages: its input (the thread's
+history included) and every message it added, in both segments. The agent selects the run
+when it completes, through `generate`, `resume`, `stream`, the structured runs and
+`AgentRunner::start`, and hands it over once its spans are exported.
 
 ### Store traits (`krusta_core::connector`)
 

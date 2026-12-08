@@ -733,10 +733,10 @@ impl fmt::Debug for OnlineScorer {
 
 /// The work of grading one finished run, to send through a
 /// [`Queue`](crate::connector::Queue) (RFC 0017, online scoring rule 4; no worker sends
-/// or reads it yet, since runs' messages are not stored until RFC 0014's content capture).
-/// It carries ids only: the worker reads the run's messages (and spans, when traced) in
-/// `tenant_id` and writes the scores there. Check it with [`validate`](Self::validate); the worker does before it
-/// runs a job.
+/// or reads it yet, since runs' messages are not stored until RFC 0014's content
+/// capture). It carries ids only: the worker reads the run's messages (and spans, when
+/// traced) in `tenant_id` and writes the scores there. Check it with
+/// [`validate`](Self::validate); the worker does before it runs a job.
 ///
 /// Jobs written by a newer release are read back by older workers, so a field added
 /// later is optional, and unknown fields are ignored. Its JSON Schema is in
@@ -817,7 +817,8 @@ impl OnlineScoreJob {
     }
 }
 
-/// Body of `POST /v1/scorers/{name}/backfill`: scores the runs of stored traces again.
+/// Body of `POST /v1/scorers/{name}/backfill`: scores the runs of stored traces again. The
+/// route comes with content capture (RFC 0017, online scoring rule 6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -859,6 +860,7 @@ impl BackfillRequest {
 }
 
 /// Answer of `POST /v1/scorers/{name}/backfill`: what was enqueued and what was skipped.
+/// The route comes with content capture (RFC 0017, online scoring rule 6).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct BackfillResponse {
