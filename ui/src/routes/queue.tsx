@@ -21,6 +21,7 @@ import { TraceScores } from "@/components/traces/scores";
 import { Chip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
+import { loadEntryPreview } from "@/lib/entry-preview";
 import { isPrincipal, kindLabel, parseTraceIds } from "@/lib/rubric";
 import { durationMs, formatDuration } from "@/lib/trace";
 import { relativeTime } from "@/lib/traces";
@@ -28,8 +29,6 @@ import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
-/** Spans read for an entry's span names. */
-const PREVIEW_SPANS = 100;
 
 /** One annotation queue: its entries to review, and the review form of the one picked. */
 export function QueuePage() {
@@ -220,19 +219,16 @@ function EntryPanel({
   onReviewed: (entry: QueueEntry) => void;
 }) {
   const navigate = useNavigate();
-  // Through the trace and span queries, which the tenant owner may run on every run's
-  // trace; the trace page reads one trace for its run's owner only (#867).
-  const trace = useQuery({
-    queryKey: [...QUEUES_KEY, "trace", entry.trace_id],
-    queryFn: ({ signal }) => findTrace(entry.trace_id, signal),
+  const preview = useQuery({
+    queryKey: [...QUEUES_KEY, "preview", entry.trace_id],
+    queryFn: ({ signal }) =>
+      loadEntryPreview(
+        () => findTrace(entry.trace_id, signal),
+        (cursor, limit) => listTraceSpans(entry.trace_id, { limit, cursor }, signal),
+      ),
   });
-  // The newest spans, for the names of the spans scores are about.
-  const spans = useQuery({
-    queryKey: [...QUEUES_KEY, "spans", entry.trace_id],
-    queryFn: ({ signal }) => listTraceSpans(entry.trace_id, { limit: PREVIEW_SPANS }, signal),
-  });
-  const names = new Map((spans.data?.items ?? []).map((s) => [s.span_id, s.name]));
-  const summary = trace.data;
+  const header = preview.data?.header;
+  const names = preview.data?.names ?? new Map<string, string>();
   const focus = entry.span_id ? (names.get(entry.span_id) ?? entry.span_id) : undefined;
   return (
     <section
@@ -241,13 +237,16 @@ function EntryPanel({
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="truncate font-medium">{summary?.name ?? "Trace"}</div>
+          <div className="truncate font-medium">{header?.name ?? "Trace"}</div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-subtle">
-            {summary && <SpanBadge status={summary.status} />}
-            {summary && (
-              <span>{formatDuration(durationMs(summary.start_time_unix_nano, summary.end_time_unix_nano))}</span>
+            {header && <SpanBadge status={header.status} />}
+            {header && !header.more && <span>{formatDuration(durationMs(header.start, header.end))}</span>}
+            {header && (
+              <span>
+                {header.spanCount}
+                {header.more ? "+" : ""} {header.spanCount === 1 && !header.more ? "span" : "spans"}
+              </span>
             )}
-            {summary && <span>{summary.span_count} spans</span>}
             {focus !== undefined && <span>about span {focus}</span>}
           </div>
         </div>
@@ -258,8 +257,8 @@ function EntryPanel({
           </Link>
         </Button>
       </div>
-      {trace.isError && <ErrorNotice error={trace.error} />}
-      {trace.isSuccess && summary === undefined && (
+      {preview.isError && <ErrorNotice error={preview.error} />}
+      {preview.isSuccess && header === undefined && (
         <p className="text-subtle">This trace is no longer stored: its spans may have expired.</p>
       )}
       <TraceScores

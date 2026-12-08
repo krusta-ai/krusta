@@ -316,8 +316,8 @@ export function compareExperiments(
 }
 
 /**
- * `POST /v1/spans/query` for one trace's spans, newest first. Unlike `getTrace`, it is
- * open to the tenant owner for every run's traces (RFC 0013), as reviewers need.
+ * `POST /v1/spans/query` for one trace's spans, newest first. Unlike `getTrace` and
+ * `findTrace`, it answers the tenant owner for every run's trace, as reviewers need.
  */
 export function listTraceSpans(
   traceId: string,
@@ -329,7 +329,8 @@ export function listTraceSpans(
 
 /**
  * `POST /v1/traces/query` for one trace's summary (its root, times, span count), or
- * `undefined` when it is not stored. Open to the tenant owner for every run's trace.
+ * `undefined` when the caller may not list it (it lists traces of the caller's own runs)
+ * or it is not stored.
  */
 export async function findTrace(traceId: string, signal?: AbortSignal): Promise<TraceSummary | undefined> {
   const page = await sendJson<Page<TraceSummary>>("POST", "/traces/query", { filter: { root: { trace_id: traceId } }, limit: 1 }, signal);
