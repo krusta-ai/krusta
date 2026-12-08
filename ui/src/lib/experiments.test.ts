@@ -32,6 +32,8 @@ describe("experiments", () => {
     expect(targetLabel({ type: "unknown" })).toBe("unknown");
     expect(isTerminal("running")).toBe(false);
     expect(isTerminal("cancelled")).toBe(true);
+    expect(isTerminal("pending")).toBe(false);
+    expect(isTerminal("archived" as never)).toBe(true);
   });
 
   it("counts progress", () => {
@@ -69,6 +71,8 @@ describe("experiments", () => {
     // Ended at 100 (seen then); the items were fetched before: once more, even with pages.
     expect(itemsPoll("completed", 100, 90, 3, 2000)).toBe(2000);
     expect(itemsPoll("completed", 100, 101, 1, 2000)).toBe(false);
+    // Asked at 95, answered after the end was seen at 100: still one more.
+    expect(itemsPoll("completed", 100, 95, 1, 2000)).toBe(2000);
     expect(itemsPoll(undefined, 0, 0, 0, 2000)).toBe(false);
   });
 

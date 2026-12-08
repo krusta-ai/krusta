@@ -35,8 +35,11 @@ export function ExperimentPage() {
   const running = experiment.data !== undefined && !isTerminal(experiment.data.status);
   const items = useInfiniteQuery({
     queryKey: [...EXPERIMENTS_KEY, "items", experimentId],
-    queryFn: ({ pageParam, signal }) =>
-      listExperimentItems(experimentId, { limit: PAGE_SIZE, cursor: pageParam }, signal),
+    queryFn: async ({ pageParam, signal }) => {
+      // When the page was asked for (see `itemsPoll`).
+      const askedAt = Date.now();
+      return { ...(await listExperimentItems(experimentId, { limit: PAGE_SIZE, cursor: pageParam }, signal)), askedAt };
+    },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
     enabled: experiment.isSuccess,
@@ -45,7 +48,8 @@ export function ExperimentPage() {
       itemsPoll(
         experiment.data?.status,
         experiment.dataUpdatedAt,
-        q.state.dataUpdatedAt,
+        // A refetch asks for the first page first: its time is the refetch's.
+        q.state.data?.pages[0]?.askedAt ?? 0,
         q.state.data?.pages.length ?? 0,
         POLL_MS,
       ),
@@ -179,7 +183,7 @@ function Summary({ experiment: e, directions }: { experiment: Experiment; direct
   );
 }
 
-const ITEM_TONE = { completed: "ok", failed: "error", cancelled: "muted", unknown: "muted" } as const;
+const ITEM_TONE: Record<string, "ok" | "error" | "muted"> = { completed: "ok", failed: "error" };
 
 /** The item results, one column per scorer; a row opens to its output and failure. */
 function ResultTable({ experiment, results }: { experiment: Experiment; results: ItemResult[] }) {
@@ -239,7 +243,7 @@ function ResultTable({ experiment, results }: { experiment: Experiment; results:
                       </button>
                     </td>
                     <td className={td}>
-                      <Badge tone={ITEM_TONE[r.status]} dot>
+                      <Badge tone={ITEM_TONE[r.status] ?? "muted"} dot>
                         {r.status}
                       </Badge>
                     </td>

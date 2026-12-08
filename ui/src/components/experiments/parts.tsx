@@ -4,19 +4,17 @@ import { type ItemScore } from "@/lib/experiments";
 import { formatScore, valueTone } from "@/lib/scores";
 import { cn } from "@/lib/utils";
 
-const STATUS_TONE = {
-  pending: "muted",
+// A status added by a newer server arrives as its own name: it falls back to `muted`.
+const STATUS_TONE: Partial<Record<string, "muted" | "info" | "ok" | "error">> = {
   running: "info",
   completed: "ok",
   failed: "error",
-  cancelled: "muted",
-  unknown: "muted",
-} as const satisfies Record<ExperimentStatus, string>;
+};
 
 /** Badge for an experiment's status; a running one pulses. */
 export function ExperimentBadge({ status, cancelling = false }: { status: ExperimentStatus; cancelling?: boolean }) {
   return (
-    <Badge tone={STATUS_TONE[status]} dot live={status === "running"}>
+    <Badge tone={STATUS_TONE[status] ?? "muted"} dot live={status === "running"}>
       {cancelling && status === "running" ? "cancelling" : status}
     </Badge>
   );

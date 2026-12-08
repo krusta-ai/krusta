@@ -9,9 +9,12 @@ export const MAX_COMPARED = 9;
 /** Two scores closer than this are the same (the server's `unchanged` tolerance). */
 const SAME = 1e-9;
 
-/** Whether an experiment ended: it changes no more. */
+/**
+ * Whether an experiment ended: it changes no more. A status this Studio does not know (a
+ * newer server's) counts as ended, so a page never polls it forever.
+ */
 export function isTerminal(status: ExperimentStatus): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
+  return status !== "pending" && status !== "running";
 }
 
 /** What an experiment runs, in a few words: `agent echo`, `workflow triage`, ... */
@@ -68,20 +71,21 @@ export function change(baseline: number | undefined, value: number | undefined, 
 /**
  * When to refetch an experiment's item results (`false`: not now). While the experiment
  * runs, poll every `ms`, with one page loaded only (a refetch reloads every page). Once
- * it ended, refetch until the items were fetched after the end was seen
- * (`experimentUpdatedAt`, both times from this browser's clock), so the last results
- * that finished between two polls always show up.
+ * it ended, refetch until the items were *asked for* after the end was seen
+ * (`experimentUpdatedAt`, both times from this browser's clock). Comparing when the items
+ * request was sent, not when its answer arrived, matters: a request sent before the last
+ * result was written can answer after the end was seen.
  */
 export function itemsPoll(
   status: ExperimentStatus | undefined,
   experimentUpdatedAt: number,
-  itemsUpdatedAt: number,
+  itemsAskedAt: number,
   pages: number,
   ms: number,
 ): number | false {
   if (status === undefined) return false;
   if (!isTerminal(status)) return pages <= 1 ? ms : false;
-  return itemsUpdatedAt <= experimentUpdatedAt ? ms : false;
+  return itemsAskedAt <= experimentUpdatedAt ? ms : false;
 }
 
 /** A tone for a change: better is `ok`, worse is `error`. */
