@@ -1303,8 +1303,13 @@ Rules:
    16 KiB of JSON; a key a variant does not have is refused when read; and an `Unknown`
    filter is refused. `EligibilityFilter::validate` checks all of it, and
    `OnlineScorer::with_filter` calls it. `Ne` is false on a missing field, like every
-   comparison (so it differs from `Not` of `Eq` there), and numbers compare by value
-   (`1` equals `1.0`).
+   comparison (so it differs from `Not` of `Eq` there), and numbers compare by value,
+   also inside arrays and objects (`1` equals `1.0`). `Exists` is true for a key whose
+   value is `null`. `EligibilityFilter::matches(&RunFacts)` evaluates a filter on a run's
+   ids and context values; for a stored run (a backfill) the context is not known, so
+   every `context.<key>` is missing, and `reads_context()` tells the backfill to skip
+   such scorers. `online::sampled(ratio, trace_id, run_id)` is the sampling rule of
+   point 2, and `OnlineScorer::selects` combines both.
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
    (default 4), each under a timeout (default 60 s). Errors become a log line and a
    metric, never a run error. With a queue configured, the work goes through the

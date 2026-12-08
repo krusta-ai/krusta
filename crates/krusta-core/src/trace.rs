@@ -528,13 +528,19 @@ const _: () = {
 
 /// The `TraceIdRatioBased` rule of the OpenTelemetry Rust and Go SDKs: the last 8 bytes of
 /// the trace id, as a big-endian number shifted right by one, are below `ratio * 2^63`.
-fn ratio_keeps(ratio: SampleRatio, trace_id: &TraceId) -> bool {
+pub(crate) fn ratio_keeps(ratio: SampleRatio, trace_id: &TraceId) -> bool {
     // Validated ids are 32 hex characters, so the last 16 always parse.
     let low = trace_id
         .as_str()
         .get(TraceId::LEN - 16..)
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .unwrap_or(0);
+    ratio_keeps_bits(ratio, low)
+}
+
+/// The comparison of [`ratio_keeps`] on 64 bits taken from an id: `bits` shifted right by
+/// one is below `ratio * 2^63`. Online scoring uses it for runs without a trace.
+pub(crate) fn ratio_keeps_bits(ratio: SampleRatio, low: u64) -> bool {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
