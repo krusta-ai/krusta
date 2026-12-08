@@ -973,6 +973,27 @@ paths:
               schema: { $ref: "../schemas/ScoreRecord.schema.json" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: updateScore
+      summary: Change a score
+      description: >
+        Replaces the comment and metadata (absent clears them), and with `value` the value
+        of a feedback record (400 invalid_input on any other record). A feedback or review
+        record by its author, any record by a tenant owner; anything else is 404
+        not_found, like an unknown id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/ScoreUpdate.schema.json" }
+      responses:
+        "200":
+          description: The changed record.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/ScoreRecord.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        default: { $ref: "#/components/responses/Error" }
     delete:
       operationId: deleteScore
       summary: Delete a score

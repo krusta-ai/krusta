@@ -716,7 +716,11 @@ export interface paths {
          * @description A feedback or review record to its author, any record to a tenant owner; anything else is 404 not_found, like an unknown id.
          */
         get: operations["getScore"];
-        put?: never;
+        /**
+         * Change a score
+         * @description Replaces the comment and metadata (absent clears them), and with `value` the value of a feedback record (400 invalid_input on any other record). A feedback or review record by its author, any record by a tenant owner; anything else is 404 not_found, like an unknown id.
+         */
+        put: operations["updateScore"];
         post?: never;
         /**
          * Delete a score
@@ -3980,6 +3984,38 @@ export interface components {
             /** @description When it was last replaced. */
             updated_at: components["schemas"]["Timestamp"];
         };
+        /**
+         * ScoreUpdate
+         * @description The body of `PUT /v1/scores/{id}`: the parts of a record people may change. It
+         *     replaces them: an absent `comment` clears it and absent `metadata` empties it, so
+         *     send what should stay. `source`, `target`, `author` and the scorer never change.
+         *
+         *     `value` changes the value of a [`ScoreSource::Feedback`] record (the direction stays)
+         *     and is refused on any other: a review is changed by reviewing again, and machine
+         *     scores are not edited by hand. Absent, the value stays. The text of a `Text` value is
+         *     the record's comment, so with one, `comment` is left out; and changing a text
+         *     feedback's metadata alone needs its text sent again as `comment`, or the text is gone.
+         *
+         *     ```
+         *     use krusta_core::feedback::{FeedbackValue, ScoreUpdate};
+         *
+         *     let update: ScoreUpdate = serde_json::from_str(
+         *         r#"{"value": {"type": "boolean", "value": false}, "comment": "Wrong after all."}"#,
+         *     )?;
+         *     assert_eq!(update.value, Some(FeedbackValue::Boolean { value: false }));
+         *     # Ok::<(), Box<dyn std::error::Error>>(())
+         *     ```
+         */
+        "ScoreUpdate.schema": {
+            /** @description The new comment, at most [`MAX_TEXT_CHARS`] characters; absent clears it. */
+            comment?: string | null;
+            /** @description The new metadata; absent empties it. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description The new value of a feedback record. */
+            value?: components["schemas"]["FeedbackValue"] | null;
+        };
         /** @description The kind of answer a rubric field takes. */
         RubricKind: {
             /** @constant */
@@ -5437,6 +5473,34 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description The record. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScoreRecord.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateScore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: components["parameters"]["ScoreId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScoreUpdate.schema"];
+            };
+        };
+        responses: {
+            /** @description The changed record. */
             200: {
                 headers: {
                     [name: string]: unknown;
