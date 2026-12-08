@@ -1061,9 +1061,9 @@ impl ItemFilter {
         let Some(text) = &self.text else {
             return true;
         };
-        // Lowercased once; each string is lowercased into one buffer reused for every value,
-        // so the search keeps `str::contains`'s fast, linear matching without an allocation
-        // per value.
+        // The needle is lowercased once per item, and each string into one buffer reused
+        // for every value of the item, so the search keeps `str::contains`'s fast, linear
+        // matching without an allocation per value.
         let needle = text.to_ascii_lowercase();
         let mut lower = String::new();
         contains_text(&item.input, &needle, &mut lower)
