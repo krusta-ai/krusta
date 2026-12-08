@@ -1,0 +1,53 @@
+{
+  "$id": "https://krusta.ai/spec/v1/schemas/BackfillResponse.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Answer of `POST /v1/scorers/{name}/backfill`: what was enqueued and what was skipped.",
+  "properties": {
+    "enqueued": {
+      "description": "Jobs enqueued, one per run.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "next_cursor": {
+      "description": "The cursor of the last trace finished; absent when no trace is left.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "partial_traces": {
+      "description": "Traces that list only some of their runs (RFC 0013 keeps at most 64); their listed\nruns were enqueued.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "skipped_context_filter": {
+      "description": "Runs of an agent whose filter for this scorer reads `context.<key>`, which is not\nstored.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "skipped_experiment": {
+      "description": "Runs of an experiment, never scored online.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "skipped_no_root_span": {
+      "description": "Runs stored without a root span, whose scores would point at nothing.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "enqueued",
+    "skipped_experiment",
+    "skipped_no_root_span",
+    "skipped_context_filter",
+    "partial_traces"
+  ],
+  "title": "BackfillResponse",
+  "type": "object"
+}
