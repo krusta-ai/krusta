@@ -31,27 +31,28 @@ export interface EntryPreview {
 
 /**
  * The header of a trace from its spans, in any order: the root is the earliest span
- * without a parent, else the earliest span; on a tie the first listed stays (the store's
- * rule, RFC 0013). `undefined` without spans.
+ * without a parent, else the earliest span (on a tie, the first listed), and its own start
+ * and end are the trace's, as in a trace summary. `undefined` without spans.
  */
 export function headerFromSpans(spans: SpanRecord[], more: boolean): TraceHeader | undefined {
   let root: SpanRecord | undefined;
-  let start: bigint | undefined;
-  let end: bigint | undefined;
   const earlier = (a: SpanRecord, b: SpanRecord | undefined) =>
     b === undefined || BigInt(a.start_time_unix_nano) < BigInt(b.start_time_unix_nano);
   let earliest: SpanRecord | undefined;
   for (const s of spans) {
     if (!s.parent_span_id && earlier(s, root)) root = s;
     if (earlier(s, earliest)) earliest = s;
-    const a = BigInt(s.start_time_unix_nano);
-    const b = BigInt(s.end_time_unix_nano);
-    if (start === undefined || a < start) start = a;
-    if (end === undefined || b > end) end = b;
   }
   const top = root ?? earliest;
-  if (top === undefined || start === undefined || end === undefined) return undefined;
-  return { name: top.name, status: top.status, start: String(start), end: String(end), spanCount: spans.length, more };
+  if (top === undefined) return undefined;
+  return {
+    name: top.name,
+    status: top.status,
+    start: top.start_time_unix_nano,
+    end: top.end_time_unix_nano,
+    spanCount: spans.length,
+    more,
+  };
 }
 
 /** The header of a trace summary. */

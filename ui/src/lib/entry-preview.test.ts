@@ -14,12 +14,12 @@ const span = (id: string, parent: string | null, start: number, end: number): Sp
 });
 
 describe("headerFromSpans", () => {
-  it("takes the earliest span without a parent, and the whole time range", () => {
+  it("takes the earliest span without a parent, with its own times", () => {
     expect(headerFromSpans([span("c", "a", 5, 20), span("a", null, 1, 9), span("b", null, 3, 4)], false)).toEqual({
       name: "span a",
       status: { type: "ok" },
       start: "1",
-      end: "20",
+      end: "9",
       spanCount: 3,
       more: false,
     });
