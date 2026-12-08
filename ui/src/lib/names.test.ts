@@ -14,9 +14,10 @@ describe("isName", () => {
   );
 
   it("matches the input pattern the browser checks", () => {
-    // The browser compiles `pattern` with the `v` flag and anchors it.
+    // The browser compiles `pattern` with the `v` flag and anchors it; `isName` does not
+    // use `v`, so this compares two different compilations.
     const browser = new RegExp(`^(?:${NAME_PATTERN})$`, "v");
-    for (const name of ["ok_1", "bad name", "", "x".repeat(65)]) {
+    for (const name of ["ok_1", "-", "a-b", "_", "bad name", "", "x".repeat(65), "a+b"]) {
       expect(browser.test(name)).toBe(isName(name));
     }
   });
