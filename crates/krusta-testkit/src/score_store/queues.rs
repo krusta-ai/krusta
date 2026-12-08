@@ -494,6 +494,17 @@ async fn entries_are_read_one_at_a_time(store: impl ScoreStore) {
         ErrorCode::NotFound,
         "another tenant does not see the queue"
     );
+    let mut in_other = q.clone();
+    in_other.tenant_id = other.clone();
+    put(&store, &in_other).await;
+    assert_eq!(
+        store
+            .get_queue_entry(&other, &q.id, &trace(1))
+            .await
+            .expect("get_queue_entry"),
+        None,
+        "the same queue id in another tenant has its own entries"
+    );
 }
 
 async fn absent_queues_and_entries_are_not_found(store: impl ScoreStore) {
