@@ -2,14 +2,15 @@
 //! scores of one run or trace, and the tenant's scores. With authentication on, a caller
 //! sends feedback on the runs and traces it may read and sees there only the feedback it
 //! wrote; listing and aggregating the tenant's scores need the tenant's owner
-//! (`policy_denied` otherwise).
+//! (`policy_denied` otherwise). Listing the scorers is open to any caller.
 
 use krusta_core::feedback::{
-    FeedbackRequest, FeedbackResult, ScoreAggregateQuery, ScoreFilter, ScoreRecord,
+    FeedbackRequest, FeedbackResult, ScoreAggregateQuery, ScoreFilter, ScoreRecord, ScoreUpdate,
 };
 use krusta_core::id::{RunId, ScoreId};
 use krusta_core::observe::AggregateResult;
 use krusta_core::page::{Page, PageRequest};
+use krusta_core::score::ScorerInfo;
 use krusta_core::trace::TraceId;
 use krusta_core::{Error, Result};
 use reqwest::Method;
@@ -83,6 +84,25 @@ impl Client {
     /// read it.
     pub async fn get_score(&self, id: &ScoreId) -> Result<Option<ScoreRecord>> {
         self.optional(self.request(Method::GET, &format!("/v1/scores/{id}")))
+            .await
+    }
+
+    /// `PUT /v1/scores/{score_id}`: changes a record's comment and metadata (left out,
+    /// each is cleared) and, for feedback only, its value (left out, it stays), and
+    /// answers the record as stored. A tenant owner may change any record, another caller
+    /// the feedback and reviews it wrote; any other record is `not_found`, and a value on
+    /// a record that is not feedback is `invalid_input`.
+    pub async fn update_score(&self, id: &ScoreId, update: &ScoreUpdate) -> Result<ScoreRecord> {
+        let builder = self
+            .request(Method::PUT, &format!("/v1/scores/{id}"))
+            .json(update);
+        self.json(self.send(builder).await?).await
+    }
+
+    /// `GET /v1/scorers`: the scorers registered on the server, by name, in one page.
+    /// Any caller may list them.
+    pub async fn list_scorers(&self) -> Result<Page<ScorerInfo>> {
+        self.json(self.send(self.request(Method::GET, "/v1/scorers")).await?)
             .await
     }
 
