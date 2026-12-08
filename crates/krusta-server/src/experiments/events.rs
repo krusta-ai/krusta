@@ -210,6 +210,7 @@ impl Reader {
                 Some(notified) => {
                     let _ = tokio::time::timeout(POLL_INTERVAL, notified).await;
                 }
+                // Not while the stream lives: `notify` is taken only when it drops.
                 None => tokio::time::sleep(POLL_INTERVAL).await,
             }
         }
@@ -260,7 +261,7 @@ mod tests {
     fn ids() -> (TenantId, ExperimentId) {
         (
             TenantId::local(),
-            ExperimentId::try_from("exp_followed").unwrap_or_else(|_| unreachable!()),
+            ExperimentId::try_from("exp_followed").unwrap(),
         )
     }
 

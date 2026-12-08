@@ -1,7 +1,7 @@
 //! Compile-time checks: the client handles are `Send + Sync` and the futures of their main
 //! `async fn`s are `Send` (AGENTS.md rules 12 and 35). This file only has to compile.
 
-use krusta_client::{Client, RunStream};
+use krusta_client::{Client, ExperimentStream, RunStream};
 use krusta_core::api::CreateRunRequest;
 use krusta_core::id::{AgentId, RunId};
 
@@ -9,6 +9,7 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Client>();
     assert_send_sync::<RunStream>();
+    assert_send_sync::<ExperimentStream>();
 };
 
 fn assert_send<T: Send>(_: &T) {}
