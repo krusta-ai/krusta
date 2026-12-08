@@ -1,6 +1,7 @@
 // The Scorers page (RFC 0017, online scoring): each registered scorer with how many
 // scores it gave and their mean over a recent window, overall and per bucket.
 
+import { formatScore } from "./scores";
 import { storeProblem } from "./store-problem";
 import type { AggregateResult, ScoreAggregateQuery, ScoreSourceKind, ScorerInfo } from "../api/types";
 
@@ -145,6 +146,26 @@ export function foldStats(
     });
   }
   return out;
+}
+
+// Buckets are aligned in UTC (at multiples of their width since the epoch), so they are
+// labelled in UTC: a local label would name the wrong day west of UTC.
+const hourFormat = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+  timeZone: "UTC",
+});
+const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+
+/** A bucket's start and numbers, in UTC: `Dec 8 UTC: mean 0.75 over 16`. */
+export function bucketText(bucket: Measure & { start: number }, bucketMs: number): string {
+  const format = bucketMs < DAY ? hourFormat : dayFormat;
+  const numbers =
+    bucket.mean === null ? "no scores" : `mean ${formatScore(bucket.mean)} over ${bucket.count.toLocaleString()}`;
+  return `${format.format(bucket.start)} UTC: ${numbers}`;
 }
 
 /** One row of the page: a scorer, registered (`info`) or only seen in the scores. */

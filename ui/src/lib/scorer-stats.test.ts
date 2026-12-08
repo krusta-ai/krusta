@@ -3,6 +3,7 @@ import { ApiError } from "../api/client";
 import type { ScorerInfo } from "../api/types";
 import {
   bucketStarts,
+  bucketText,
   foldStats,
   scorerRows,
   scorersSearch,
@@ -145,5 +146,22 @@ describe("statsPoll", () => {
     expect(statsPoll(new ApiError(501, { code: "unsupported", message: "m" } as never, "f"), 30)).toBe(false);
     expect(statsPoll(new ApiError(503, { code: "unavailable", message: "m" } as never, "f"), 30)).toBe(30);
     expect(statsPoll(new TypeError("network"), 30)).toBe(30);
+  });
+});
+
+describe("bucketText", () => {
+  it("names the UTC day of a daily bucket, whatever the local time zone", () => {
+    const start = Date.UTC(2026, 11, 8);
+    const text = bucketText({ start, count: 16, mean: 0.75 }, 24 * HOUR);
+    const day = text.split(" UTC")[0];
+    expect(day).toMatch(/8/);
+    expect(day).not.toMatch(/7/);
+    expect(text).toMatch(/ UTC: mean 0\.75 over 16$/);
+    expect(bucketText({ start, count: 0, mean: null }, 24 * HOUR)).toMatch(/ UTC: no scores$/);
+  });
+
+  it("gives hourly buckets their UTC hour", () => {
+    const text = bucketText({ start: Date.UTC(2026, 11, 8, 23), count: 1, mean: 1 }, HOUR);
+    expect(text.split(" UTC")[0]).toMatch(/23/);
   });
 });
