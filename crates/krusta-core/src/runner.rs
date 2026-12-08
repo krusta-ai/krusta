@@ -56,6 +56,7 @@ use crate::event::RunEvent;
 use crate::experiment::ExperimentRef;
 use crate::id::{AgentId, ResourceId, RunId, ThreadId, UserId};
 use crate::message::Message;
+use crate::online::OnlineScorer;
 use crate::principal::{Caller, Principal};
 use crate::scope::Scope;
 use crate::tool::ToolSpec;
@@ -359,6 +360,13 @@ pub trait AgentRunner: Send + Sync {
         false
     }
 
+    /// The scorers that grade a sample of this runner's production runs (RFC 0017,
+    /// online scoring). The server lists them and re-scores stored traces with them.
+    /// Provided: none.
+    fn online_scorers(&self) -> &[OnlineScorer] {
+        &[]
+    }
+
     /// Starts a run.
     async fn start(&self, input: RunInput) -> Result<BoxStream<'static, RunEvent>>;
 
@@ -433,6 +441,7 @@ mod tests {
     fn runners_do_not_serve_mocks_unless_they_say_so() {
         let runner = Plain(AgentId::try_from("plain").unwrap());
         assert!(!runner.supports_tool_mocks());
+        assert!(runner.online_scorers().is_empty());
     }
 
     #[test]

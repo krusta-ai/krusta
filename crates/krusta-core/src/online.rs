@@ -50,10 +50,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::id::{AgentId, ProjectId, ResourceId, RunId, ScorerName, TenantId, ThreadId, UserId};
+use crate::message::Message;
 use crate::observe::TraceFilter;
+use crate::run::Run;
 use crate::runner::RequestContext;
 use crate::score::Scorer;
-use crate::trace::{SampleRatio, SpanId, TraceId, ratio_keeps, ratio_keeps_bits};
+use crate::trace::{SampleRatio, SpanId, SpanRecord, TraceId, ratio_keeps, ratio_keeps_bits};
 
 /// Deepest nesting of an [`EligibilityFilter`]: a filter with no children has depth 1.
 pub const MAX_FILTER_DEPTH: usize = 8;
@@ -875,10 +877,142 @@ pub struct BackfillResponse {
     pub next_cursor: Option<String>,
 }
 
+/// A finished run handed to online scoring (RFC 0017, rule 1), with the scorers that
+/// selected it. Not a wire type: it stays in the process. The agent builds it once the run
+/// completed, its spans were exported, and at least one of its [`OnlineScorer`]s
+/// [`selects`](OnlineScorer::selects) it.
+///
+/// For a run that was suspended and resumed, the run's ids (trace, root span) are those of
+/// its last segment, and so are the messages: the input that segment started from (the
+/// thread's history included) and the messages it added.
+#[derive(Debug, Clone)]
+pub struct OnlineRun {
+    run: Run,
+    messages: Vec<Message>,
+    spans: Vec<SpanRecord>,
+    scorers: Vec<OnlineScorer>,
+}
+
+impl OnlineRun {
+    /// A run to score with `scorers`: `invalid_input` when there are none or more than
+    /// [`MAX_JOB_SCORERS`], `conflict` when two share a name.
+    ///
+    /// `messages` is the conversation the scorers read: the run's input, then its new
+    /// messages. `spans` are the run's spans as exported, empty without tracing.
+    pub fn new(
+        run: Run,
+        messages: Vec<Message>,
+        spans: Vec<SpanRecord>,
+        scorers: Vec<OnlineScorer>,
+    ) -> Result<Self> {
+        if scorers.is_empty() || scorers.len() > MAX_JOB_SCORERS {
+            return Err(Error::invalid_input(format!(
+                "an online run needs 1 to {MAX_JOB_SCORERS} scorers, got {}",
+                scorers.len()
+            )));
+        }
+        let mut names = std::collections::HashSet::new();
+        if let Some(repeated) = scorers
+            .iter()
+            .map(OnlineScorer::name)
+            .find(|name| !names.insert(*name))
+        {
+            return Err(Error::conflict(format!(
+                "online scorer `{repeated}` is given twice"
+            )));
+        }
+        Ok(Self {
+            run,
+            messages,
+            spans,
+            scorers,
+        })
+    }
+
+    /// The run, with its ids, its trace and root span ids (when traced) and its owner.
+    #[must_use]
+    pub const fn run(&self) -> &Run {
+        &self.run
+    }
+
+    /// The conversation the scorers read: the run's input, then its new messages.
+    #[must_use]
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// The run's spans, as exported; empty without tracing.
+    #[must_use]
+    pub fn spans(&self) -> &[SpanRecord] {
+        &self.spans
+    }
+
+    /// The scorers that selected the run: 1 to [`MAX_JOB_SCORERS`], distinct by name.
+    #[must_use]
+    pub fn scorers(&self) -> &[OnlineScorer] {
+        &self.scorers
+    }
+
+    /// The parts, in the order of [`new`](Self::new).
+    #[must_use]
+    pub fn into_parts(self) -> (Run, Vec<Message>, Vec<SpanRecord>, Vec<OnlineScorer>) {
+        (self.run, self.messages, self.spans, self.scorers)
+    }
+}
+
+/// What became of a run handed to [`OnlineScoring::submit`]. A variant added later is a
+/// run that was not taken: treat it like [`Full`](Self::Full).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum Handoff {
+    /// The worker took the run; it is scored later, off the run's path.
+    Accepted,
+    /// The worker's queue is full: the run is dropped, and counted. Nothing waits.
+    Full,
+    /// The worker has shut down: the run is dropped.
+    Closed,
+}
+
+/// Takes finished runs to score, off the run's path (RFC 0017, rule 1). The agent calls
+/// [`submit`](Self::submit) after a run completes; `krusta-evals` has the worker.
+///
+/// Contract: `submit` never waits (no lock held across I/O, no `await`) and never fails
+/// the run: a full or closed worker answers [`Handoff::Full`] or [`Handoff::Closed`] and
+/// drops the run.
+///
+/// ```
+/// use std::sync::Mutex;
+///
+/// use krusta_core::online::{Handoff, OnlineRun, OnlineScoring};
+///
+/// /// Keeps the runs, for a test.
+/// #[derive(Debug, Default)]
+/// struct Collect(Mutex<Vec<OnlineRun>>);
+///
+/// impl OnlineScoring for Collect {
+///     fn submit(&self, run: OnlineRun) -> Handoff {
+///         match self.0.lock() {
+///             Ok(mut runs) => {
+///                 runs.push(run);
+///                 Handoff::Accepted
+///             }
+///             Err(_) => Handoff::Closed,
+///         }
+///     }
+/// }
+/// ```
+pub trait OnlineScoring: Send + Sync + fmt::Debug {
+    /// Hands `run` over, without waiting.
+    fn submit(&self, run: OnlineRun) -> Handoff;
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<OnlineScorer>();
     assert_send_sync::<EligibilityFilter>();
+    assert_send_sync::<OnlineRun>();
+    assert_send_sync::<std::sync::Arc<dyn OnlineScoring>>();
 };
 
 #[cfg(test)]
@@ -1308,6 +1442,39 @@ mod tests {
             runs.iter()
                 .all(|run| sampled(half, Some(&trace), run) == expected)
         );
+    }
+
+    fn always(name: &str) -> OnlineScorer {
+        let info = ScorerInfo::new(
+            ScorerName::try_from(name).unwrap(),
+            ScoreDirection::HigherIsBetter,
+            ScorerKind::Code,
+            "always 1",
+        );
+        OnlineScorer::new(Arc::new(Always(info)), SampleRatio::try_from(1.0).unwrap())
+    }
+
+    #[test]
+    fn online_runs_need_distinct_scorers() {
+        let run = || Run::for_agent(AgentId::try_from("support").unwrap());
+        let made = |scorers| OnlineRun::new(run(), Vec::new(), Vec::new(), scorers);
+        let err = made(Vec::new()).unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::InvalidInput);
+        let err = made(vec![always("a"), always("b"), always("a")]).unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::Conflict);
+        let too_many = (0..=MAX_JOB_SCORERS)
+            .map(|i| always(&format!("s{i}")))
+            .collect();
+        assert_eq!(
+            made(too_many).unwrap_err().code(),
+            crate::error::ErrorCode::InvalidInput
+        );
+        let ok = made(vec![always("a"), always("b")]).unwrap();
+        let names: Vec<&str> = ok.scorers().iter().map(|s| s.name().as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        let (_, messages, spans, scorers) = ok.into_parts();
+        assert!(messages.is_empty() && spans.is_empty());
+        assert_eq!(scorers.len(), 2);
     }
 
     #[test]

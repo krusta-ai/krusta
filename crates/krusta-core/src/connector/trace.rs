@@ -22,10 +22,25 @@ use crate::trace::{Sampler, SamplingContext, SpanRecord, TraceId, UnixNanos, att
 /// - Exporting an empty batch succeeds.
 /// - One trace may arrive over several batches (the late spans of a cancelled run).
 /// - `shutdown` may be called more than once; each call succeeds.
+/// - `keeps` depends only on its context and agrees with what `export` keeps for a batch
+///   with that trace's closed root span; a wrapper answers for its inner exporter, and an
+///   exporter that fans out to several answers whether any of them keeps the trace.
 #[async_trait]
 pub trait TraceExporter: Send + Sync {
     /// Exports a batch of spans.
     async fn export(&self, spans: &[SpanRecord]) -> Result<()>;
+
+    /// Whether [`export`](Self::export) keeps the trace in `context`, as far as this
+    /// exporter decides. Online scoring (RFC 0017) skips a run whose trace is not kept,
+    /// since its score would point at nothing. Provided: `true`.
+    /// [`SampledExporter`] answers its sampler's decision; a wrapper answers its inner
+    /// exporter's. The answer matches `export` when `context` carries the root span as
+    /// exported (closed, with its status and usage), since a sampler may read them.
+    fn keeps(&self, context: &SamplingContext<'_>) -> bool {
+        let _ = context;
+        true
+    }
+
     /// Flushes buffers before the process exits.
     async fn shutdown(&self) -> Result<()> {
         Ok(())
@@ -266,6 +281,10 @@ impl<E: TraceExporter> SampledExporter<E> {
 
 #[async_trait]
 impl<E: TraceExporter> TraceExporter for SampledExporter<E> {
+    fn keeps(&self, context: &SamplingContext<'_>) -> bool {
+        self.sampler.should_sample(context) && self.inner.keeps(context)
+    }
+
     async fn export(&self, spans: &[SpanRecord]) -> Result<()> {
         if spans.is_empty() {
             return Ok(());
@@ -439,6 +458,35 @@ mod tests {
             2,
             "decided once per trace"
         );
+    }
+
+    #[test]
+    fn keeps_answers_the_samplers_decision_through_wrappers() {
+        let root = span(1, 1, None, "billing");
+        let context = SamplingContext::new(&root.trace_id, Some(&root));
+        let recorder = Arc::new(Recorder::default());
+        assert!(
+            recorder.keeps(&context),
+            "a plain exporter keeps everything"
+        );
+        let billing = || {
+            Sampler::custom(|ctx: &SamplingContext<'_>| {
+                ctx.root
+                    .and_then(|root| root.attributes.get("gen_ai.agent.name"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("billing")
+            })
+        };
+        let off: Arc<dyn TraceExporter> = Arc::new(SampledExporter::new(
+            Arc::clone(&recorder),
+            Sampler::AlwaysOff,
+        ));
+        assert!(!off.keeps(&context), "through Arc<dyn TraceExporter>");
+        let kept = SampledExporter::new(Arc::clone(&recorder), billing());
+        assert!(kept.keeps(&context));
+        // Nested: both samplers must keep the trace.
+        let nested = SampledExporter::new(off, billing());
+        assert!(!nested.keeps(&context));
     }
 
     #[tokio::test]
