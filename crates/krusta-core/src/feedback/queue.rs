@@ -476,7 +476,7 @@ impl ReviewRequest {
         // An unanswerable field blocks every review, so it wins over a field left out.
         if let Some(field) = missing
             .clone()
-            .find(|field| field.kind == RubricKind::Unknown)
+            .find(|field| matches!(field.kind, RubricKind::Unknown))
         {
             return Err(Error::unsupported(format!(
                 "required field `{}` has a kind this version cannot answer",
@@ -697,7 +697,7 @@ mod tests {
                 options: vec!["a".into(), "a".into()],
             },
             RubricKind::Label {
-                options: vec!["a".into(); MAX_LABEL_OPTIONS + 1],
+                options: (0..=MAX_LABEL_OPTIONS).map(|i| i.to_string()).collect(),
             },
             RubricKind::Unknown,
         ] {
@@ -716,6 +716,16 @@ mod tests {
             code(queue(vec![RubricField::new(name("f"), options)]).validate()),
             ErrorCode::InvalidInput
         );
+        let most = RubricKind::Label {
+            options: (1..=MAX_LABEL_OPTIONS).map(|i| i.to_string()).collect(),
+        };
+        assert!(
+            queue(vec![RubricField::new(name("f"), most)])
+                .validate()
+                .is_ok()
+        );
+        let field = RubricField::new(name("f"), RubricKind::Boolean).with_description(&long);
+        assert_eq!(code(queue(vec![field]).validate()), ErrorCode::InvalidInput);
         let mut described = queue(rubric());
         described.description = Some(long);
         assert_eq!(code(described.validate()), ErrorCode::InvalidInput);
