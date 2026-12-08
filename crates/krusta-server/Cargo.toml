@@ -13,6 +13,9 @@ categories = ["web-programming::http-server", "asynchronous"]
 
 [dependencies]
 krusta-core = { workspace = true, features = ["memory"] }
+# The experiment runner and its agent and scorer targets, for experiments started on the
+# server (RFC 0017). A crate of this workspace.
+krusta-evals.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, features = ["http1", "json", "tokio", "query"] }
 futures-util.workspace = true

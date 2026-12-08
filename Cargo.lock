@@ -2361,6 +2361,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "krusta-core",
+ "krusta-evals",
  "krusta-testkit",
  "serde",
  "serde_json",

@@ -478,7 +478,11 @@ export interface paths {
          */
         get: operations["listExperiments"];
         put?: never;
-        post?: never;
+        /**
+         * Start an experiment on the server
+         * @description Runs a registered agent, or a scorer registered on the server (to calibrate it), over a dataset version (default: the latest) in the server process, scoring each item with registered scorers. Answers once the experiment runs; follow it with `GET /v1/experiments/{experiment_id}`. An unknown agent or scorer, or an agent target with a `version`, is 400 invalid_input, a `custom` or `workflow` target 501 unsupported, and a tenant already running its limit of experiments on this server (default 4), or a server running its limit across all tenants (default 16), 429 rate_limited. Answers 501 unsupported when the server keeps no datasets, experiments or scores.
+         */
+        post: operations["startExperiment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2709,6 +2713,28 @@ export interface components {
             tenant_id: components["schemas"]["TenantId"];
         };
         /**
+         * CreateExperimentRequest
+         * @description Body of the request that starts an experiment on the server.
+         */
+        "CreateExperimentRequest.schema": {
+            /** @description Default: [`ExperimentConfig::default`]. */
+            config?: components["schemas"]["ExperimentConfig"] | null;
+            /** @description The dataset to run on. */
+            dataset_id: components["schemas"]["DatasetId"];
+            /** @description Default: the dataset's latest version. */
+            dataset_version?: components["schemas"]["DatasetVersion"] | null;
+            /** @description Anything to keep with the experiment. */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** @description Display name, 1 to 200 characters. */
+            name: string;
+            /** @description 1 to 20 distinct scorers. */
+            scorers: components["schemas"]["ScorerName"][];
+            /** @description What runs on each item. The server runs `agent` and `scorer` targets. */
+            target: components["schemas"]["ExperimentTarget"];
+        };
+        /**
          * CompareExperimentsRequest
          * @description Body of the request that compares experiments: a baseline and 1 to 9 others of the
          *     same dataset, with one page of items.
@@ -4191,6 +4217,33 @@ export interface operations {
                         items: components["schemas"]["Experiment.schema"][];
                         next_cursor?: string;
                     };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    startExperiment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateExperimentRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description The experiment, running (or already over). */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Experiment.schema"];
                 };
             };
             401: components["responses"]["Unauthorized"];

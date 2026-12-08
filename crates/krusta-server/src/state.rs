@@ -7,10 +7,12 @@ use std::time::Duration;
 use krusta_core::connector::{
     AuditSink, DatasetStore, ExperimentStore, ScoreStore, Store, TraceStore,
 };
-use krusta_core::id::AgentId;
+use krusta_core::id::{AgentId, ScorerName};
 use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
+use krusta_core::score::Scorer;
 
+use crate::experiments::Slots;
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
 
@@ -20,12 +22,46 @@ pub(crate) struct TraceConfig {
     pub(crate) timeout: Duration,
 }
 
-/// The stores of RFC 0017, each optional.
-#[derive(Default)]
+/// The stores of RFC 0017, each optional, the scorers registered on the server and how
+/// many experiments run at once, per tenant and on the whole server.
 pub(crate) struct EvalStores {
     pub(crate) datasets: Option<Arc<dyn DatasetStore>>,
     pub(crate) scores: Option<Arc<dyn ScoreStore>>,
     pub(crate) experiments: Option<Arc<dyn ExperimentStore>>,
+    pub(crate) scorers: BTreeMap<ScorerName, Arc<dyn Scorer>>,
+    pub(crate) max_experiments_per_tenant: usize,
+    pub(crate) max_experiments: usize,
+}
+
+impl EvalStores {
+    /// Checks the settings: `max_experiments_per_tenant` and `max_experiments` must be at
+    /// least 1.
+    pub(crate) fn validate(&self) -> krusta_core::Result<()> {
+        if self.max_experiments_per_tenant == 0 {
+            return Err(krusta_core::Error::invalid_input(
+                "max_experiments_per_tenant must be at least 1",
+            ));
+        }
+        if self.max_experiments == 0 {
+            return Err(krusta_core::Error::invalid_input(
+                "max_experiments must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for EvalStores {
+    fn default() -> Self {
+        Self {
+            datasets: None,
+            scores: None,
+            experiments: None,
+            scorers: BTreeMap::new(),
+            max_experiments_per_tenant: crate::experiments::DEFAULT_MAX_EXPERIMENTS_PER_TENANT,
+            max_experiments: crate::experiments::DEFAULT_MAX_EXPERIMENTS,
+        }
+    }
 }
 
 /// What handlers (including custom routes) can reach: agents, the store, live runs and
@@ -48,6 +84,8 @@ struct Inner {
     datasets: Option<Arc<dyn DatasetStore>>,
     scores: Option<Arc<dyn ScoreStore>>,
     experiments: Option<Arc<dyn ExperimentStore>>,
+    scorers: BTreeMap<ScorerName, Arc<dyn Scorer>>,
+    experiment_slots: Arc<Slots>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -71,6 +109,9 @@ impl ServerState {
             datasets,
             scores,
             experiments,
+            scorers,
+            max_experiments_per_tenant,
+            max_experiments,
         } = evals;
         let TraceConfig {
             store: traces,
@@ -87,6 +128,8 @@ impl ServerState {
                 datasets,
                 scores,
                 experiments,
+                scorers,
+                experiment_slots: Arc::new(Slots::new(max_experiments_per_tenant, max_experiments)),
             }),
         }
     }
@@ -156,5 +199,21 @@ impl ServerState {
     /// Not bound to a tenant: pass the caller's (`caller.scope.tenant_id`) to every call.
     pub fn experiments(&self) -> Option<&Arc<dyn ExperimentStore>> {
         self.inner.experiments.as_ref()
+    }
+
+    /// The scorer registered as `name` with
+    /// [`ServerBuilder::scorer`](crate::ServerBuilder::scorer), if any.
+    pub fn scorer(&self, name: &ScorerName) -> Option<Arc<dyn Scorer>> {
+        self.inner.scorers.get(name).cloned()
+    }
+
+    /// Every registered scorer, ordered by name.
+    pub fn scorers(&self) -> impl Iterator<Item = &Arc<dyn Scorer>> {
+        self.inner.scorers.values()
+    }
+
+    /// The experiments each tenant runs on this server.
+    pub(crate) fn experiment_slots(&self) -> &Arc<Slots> {
+        &self.inner.experiment_slots
     }
 }
