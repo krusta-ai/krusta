@@ -9,11 +9,13 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use krusta_core::connector::ScoreStore;
-use krusta_core::feedback::ScoreFilter;
-use krusta_core::id::{ProjectId, TenantId, UserId};
+use krusta_core::feedback::{AnnotationQueue, EntryTarget, QueueEntry, ScoreFilter, ScoreRecord};
+use krusta_core::id::{
+    AnnotationQueueId, DatasetItemId, ExperimentId, ProjectId, ScoreId, TenantId, UserId,
+};
 use krusta_core::memory::{MemoryScoreStore, MemoryStore};
-use krusta_core::page::PageRequest;
-use krusta_core::principal::{Caller, Principal, ProjectRole};
+use krusta_core::page::{Page, PageRequest};
+use krusta_core::principal::{Caller, Principal, PrincipalKey, ProjectRole};
 use krusta_core::runner::RequestContext;
 use krusta_core::scope::Scope;
 use krusta_core::trace::TraceId;
@@ -561,4 +563,115 @@ async fn without_authentication_reviews_are_anonymous() {
     assert_eq!(status, StatusCode::OK, "{entry}");
     assert_eq!(entry["status"], "reviewed");
     assert_eq!(entry.get("reviewed_by"), None);
+}
+
+/// A memory score store whose queue is deleted right after each review is written, as if
+/// another owner deleted it at that moment.
+struct DeletedAfterReview(MemoryScoreStore);
+
+#[async_trait::async_trait]
+impl ScoreStore for DeletedAfterReview {
+    async fn put_scores(&self, tenant: &TenantId, scores: &[ScoreRecord]) -> Result<()> {
+        self.0.put_scores(tenant, scores).await
+    }
+    async fn get_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<Option<ScoreRecord>> {
+        self.0.get_score(tenant, id).await
+    }
+    async fn list_scores(
+        &self,
+        tenant: &TenantId,
+        filter: &ScoreFilter,
+        page: &PageRequest,
+    ) -> Result<Page<ScoreRecord>> {
+        self.0.list_scores(tenant, filter, page).await
+    }
+    async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {
+        self.0.replace_score(score).await
+    }
+    async fn delete_score(&self, tenant: &TenantId, id: &ScoreId) -> Result<()> {
+        self.0.delete_score(tenant, id).await
+    }
+    async fn delete_experiment_scores(
+        &self,
+        tenant: &TenantId,
+        experiment: &ExperimentId,
+    ) -> Result<()> {
+        self.0.delete_experiment_scores(tenant, experiment).await
+    }
+    async fn delete_item_scores(
+        &self,
+        tenant: &TenantId,
+        experiments: &[ExperimentId],
+        item: &DatasetItemId,
+    ) -> Result<()> {
+        self.0.delete_item_scores(tenant, experiments, item).await
+    }
+    async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
+        self.0.put_queue(queue).await
+    }
+    async fn get_queue(
+        &self,
+        tenant: &TenantId,
+        id: &AnnotationQueueId,
+    ) -> Result<Option<AnnotationQueue>> {
+        self.0.get_queue(tenant, id).await
+    }
+    async fn add_to_queue(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        traces: &[EntryTarget],
+    ) -> Result<()> {
+        self.0.add_to_queue(tenant, queue, traces).await
+    }
+    async fn get_queue_entry(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+    ) -> Result<Option<QueueEntry>> {
+        self.0.get_queue_entry(tenant, queue, trace).await
+    }
+    async fn submit_review(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        reviewer: Option<&PrincipalKey>,
+        scores: &[ScoreRecord],
+    ) -> Result<()> {
+        self.0
+            .submit_review(tenant, queue, trace, reviewer, scores)
+            .await?;
+        self.0.delete_queue(tenant, queue).await
+    }
+}
+
+/// The review is written before the queue goes away, so it answers the entry as it was
+/// marked, not an error.
+#[tokio::test]
+async fn a_review_answers_its_entry_when_the_queue_goes_away() {
+    let router = Server::builder()
+        .auth(Arc::new(RoleAuth))
+        .tenancy(TenancyMode::Multi)
+        .store(Arc::new(MemoryStore::default()))
+        .scores(Arc::new(DeletedAfterReview(MemoryScoreStore::default())))
+        .build()
+        .unwrap()
+        .router();
+    let id = create(&router, OWNER).await;
+    add(&router, OWNER, &id, &[1]).await;
+    let (status, entry) = call(
+        &router,
+        OWNER,
+        Method::POST,
+        &format!("/v1/annotation-queues/{id}/entries/{}/review", trace(1)),
+        Some(review_body(true, 3.0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(entry["status"], "reviewed");
+    assert_eq!(entry["reviewed_by"], "user:olga");
+    assert!(entry["reviewed_at"].is_i64());
+    assert_eq!(entry["trace_id"], json!(trace(1)));
 }

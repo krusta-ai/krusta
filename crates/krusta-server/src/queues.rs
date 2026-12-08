@@ -231,11 +231,13 @@ async fn review(
     // The stored entry, with the `reviewed_at` the store set. The review is written by
     // now, so if the queue was deleted since or the read fails, answer the entry as it
     // was marked instead of an error.
-    let stored = store
-        .get_queue_entry(&tenant, &queue_id, &trace_id)
-        .await
-        .ok()
-        .flatten();
+    let stored = match store.get_queue_entry(&tenant, &queue_id, &trace_id).await {
+        Ok(stored) => stored,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the reviewed entry back");
+            None
+        }
+    };
     Ok(Json(stored.unwrap_or_else(|| {
         let mut marked = entry;
         marked.status = ReviewStatus::Reviewed;
