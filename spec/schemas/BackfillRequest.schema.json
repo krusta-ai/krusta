@@ -553,7 +553,8 @@
     "limit": {
       "description": "Most jobs to enqueue, 1 to [`MAX_BACKFILL_JOBS`]. A trace's jobs are enqueued\ntogether, so the last trace may pass it by at most 63.",
       "format": "uint32",
-      "minimum": 0,
+      "maximum": 10000,
+      "minimum": 1,
       "type": "integer"
     }
   },

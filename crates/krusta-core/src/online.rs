@@ -62,12 +62,20 @@ pub const MAX_FILTER_ITEMS: usize = 100;
 /// Longest key of a `context.<key>` field, in characters.
 pub const MAX_CONTEXT_KEY_LEN: usize = 128;
 
+/// Largest [`EligibilityFilter`], serialized as JSON, in bytes.
+pub const MAX_FILTER_BYTES: usize = 16 * 1024;
+
+/// Most scorers one [`OnlineScoreJob`] runs.
+pub const MAX_JOB_SCORERS: usize = 100;
+
 /// Most jobs one [`BackfillRequest`] may enqueue.
 pub const MAX_BACKFILL_JOBS: u32 = 10_000;
 
 /// What an [`EligibilityFilter`] reads from a run. On the wire a string: `tenant_id`,
 /// `project_id`, `agent_id`, `thread_id`, `resource_id`, `user_id`, or `context.<key>` for
-/// a value of the run's [`RequestContext`](crate::runner::RequestContext)`::values`.
+/// a value of the run's [`RequestContext`](crate::runner::RequestContext)`::values`. The
+/// key is flat, not a path: `context.a.b` reads the key `a.b`. Its length is counted in
+/// characters (Unicode scalar values).
 ///
 /// ```
 /// use krusta_core::online::FilterField;
@@ -97,6 +105,12 @@ enum Field {
 }
 
 impl FilterField {
+    /// Whether the field is one of the run's ids, which are strings.
+    #[must_use]
+    pub fn is_id(&self) -> bool {
+        !matches!(self.0, Field::Context(_))
+    }
+
     /// The key of a `context.<key>` field; `None` for an id.
     #[must_use]
     pub fn context_key(&self) -> Option<&str> {
@@ -185,7 +199,7 @@ impl JsonSchema for FilterField {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "pattern": "^(tenant_id|project_id|agent_id|thread_id|resource_id|user_id|context\\.[^\\x00-\\x1f\\x7f]{1,128})$",
+            "pattern": "^(tenant_id|project_id|agent_id|thread_id|resource_id|user_id|context\\.[^\\x00-\\x1f\\x7f-\\x9f]{1,128})$",
             "description": "What a filter reads: an id of the run, or `context.<key>` for a value of its request context."
         })
     }
@@ -196,11 +210,16 @@ impl JsonSchema for FilterField {
 ///
 /// Check it with [`validate`](Self::validate) (an [`OnlineScorer`] does when it is
 /// built). When a run is checked, a field the run does not have makes its comparison
-/// false; `exists` tests for one. `eq`, `ne` and `in` compare JSON values exactly; the
-/// order comparisons (`gt`, `gte`, `lt`, `lte`) read numbers, so they apply to
-/// `context.<key>` fields only, and a value that is not a number makes them false.
+/// false, `ne` included (so `ne` differs from `not` of `eq` on a missing field); `exists`
+/// tests for one. `eq`, `ne` and `in` compare JSON values, numbers by value (`1` equals
+/// `1.0`); the ids are strings, so on an id field they take strings only. The order
+/// comparisons (`gt`, `gte`, `lt`, `lte`) read numbers, so they apply to `context.<key>`
+/// fields only, and a value that is not a number makes them false.
+///
+/// A filter is written by the application, so a key a variant does not have is refused
+/// when it is read, like a mistyped field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum EligibilityFilter {
     /// The field equals `value`.
@@ -279,10 +298,12 @@ pub enum EligibilityFilter {
 
 impl EligibilityFilter {
     /// `invalid_input` for an order comparison on an id field or with a bound that is not
-    /// finite, an empty or oversized `and`, `or` or `in`, a nesting deeper than
-    /// [`MAX_FILTER_DEPTH`], or an [`Unknown`](Self::Unknown) filter.
+    /// finite, a value that is not a string compared with an id field, an empty or
+    /// oversized `and`, `or` or `in`, a nesting deeper than [`MAX_FILTER_DEPTH`], a filter
+    /// larger than [`MAX_FILTER_BYTES`] of JSON, or an [`Unknown`](Self::Unknown) filter.
     pub fn validate(&self) -> Result<()> {
-        self.check(1)
+        self.check(1)?;
+        crate::dataset::check_size("eligibility filter", self, MAX_FILTER_BYTES)
     }
 
     fn check(&self, depth: usize) -> Result<()> {
@@ -292,12 +313,18 @@ impl EligibilityFilter {
             )));
         }
         match self {
-            Self::Eq { .. } | Self::Ne { .. } | Self::Exists { .. } => Ok(()),
+            Self::Eq { field, value } | Self::Ne { field, value } => check_value(field, value),
+            Self::Exists { .. } => Ok(()),
             Self::Gt { field, value }
             | Self::Gte { field, value }
             | Self::Lt { field, value }
             | Self::Lte { field, value } => check_order(field, *value),
-            Self::In { field, values } => check_count(&format!("`in` on {field}"), values.len()),
+            Self::In { field, values } => {
+                check_count(&format!("`in` on {field}"), values.len())?;
+                values
+                    .iter()
+                    .try_for_each(|value| check_value(field, value))
+            }
             Self::And { filters } | Self::Or { filters } => {
                 check_count("`and` and `or`", filters.len())?;
                 filters
@@ -310,8 +337,17 @@ impl EligibilityFilter {
     }
 }
 
+fn check_value(field: &FilterField, value: &Value) -> Result<()> {
+    if field.is_id() && !value.is_string() {
+        return Err(Error::invalid_input(format!(
+            "`{field}` is an id, a string: comparing it with {value} never matches"
+        )));
+    }
+    Ok(())
+}
+
 fn check_order(field: &FilterField, value: f64) -> Result<()> {
-    if field.context_key().is_none() {
+    if field.is_id() {
         return Err(Error::invalid_input(format!(
             "`{field}` is an id, not a number: order comparisons apply to context.<key> \
              fields"
@@ -326,11 +362,15 @@ fn check_order(field: &FilterField, value: f64) -> Result<()> {
 }
 
 fn check_count(what: &str, count: usize) -> Result<()> {
-    if (1..=MAX_FILTER_ITEMS).contains(&count) {
+    check_count_up_to(what, count, MAX_FILTER_ITEMS)
+}
+
+fn check_count_up_to(what: &str, count: usize, max: usize) -> Result<()> {
+    if (1..=max).contains(&count) {
         Ok(())
     } else {
         Err(Error::invalid_input(format!(
-            "{what} takes 1 to {MAX_FILTER_ITEMS} items, got {count}"
+            "{what} takes 1 to {max} items, got {count}"
         )))
     }
 }
@@ -435,7 +475,12 @@ impl fmt::Debug for OnlineScorer {
 
 /// The work of grading one finished run, sent through a
 /// [`Queue`](crate::connector::Queue) when one is configured. It carries ids only: the
-/// worker reads the run's messages and spans in `tenant_id` and writes the scores there.
+/// worker reads the run's messages (and spans, when traced) in `tenant_id` and writes the
+/// scores there. Check it with [`validate`](Self::validate); the worker does before it
+/// runs a job.
+///
+/// Jobs written by a newer release are read back by older workers, so a field added
+/// later is optional, and unknown fields are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct OnlineScoreJob {
@@ -443,34 +488,71 @@ pub struct OnlineScoreJob {
     pub tenant_id: TenantId,
     /// The run.
     pub run_id: RunId,
-    /// The run's trace, which the scores point at.
+    /// The run's trace and root span, which the scores point at; absent for a run
+    /// without tracing, whose scores point at the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<JobTrace>,
+    /// The agent that ran.
+    pub agent_id: AgentId,
+    /// The scorers to run, each an `OnlineScorer` of that agent: 1 to
+    /// [`MAX_JOB_SCORERS`], distinct.
+    pub scorers: Vec<ScorerName>,
+}
+
+/// Where in a trace an [`OnlineScoreJob`]'s run is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct JobTrace {
+    /// The run's trace.
     pub trace_id: TraceId,
     /// The run's root span in that trace.
     pub root_span_id: SpanId,
-    /// The agent that ran.
-    pub agent_id: AgentId,
-    /// The scorers to run, each an `OnlineScorer` of that agent; 1 or more.
-    pub scorers: Vec<ScorerName>,
+}
+
+impl JobTrace {
+    /// The run's place in `trace_id`.
+    #[must_use]
+    pub const fn new(trace_id: TraceId, root_span_id: SpanId) -> Self {
+        Self {
+            trace_id,
+            root_span_id,
+        }
+    }
 }
 
 impl OnlineScoreJob {
     /// The job of grading `run_id` with `scorers`.
+    #[must_use]
     pub fn new(
         tenant_id: TenantId,
         run_id: RunId,
-        trace_id: TraceId,
-        root_span_id: SpanId,
+        trace: Option<JobTrace>,
         agent_id: AgentId,
         scorers: Vec<ScorerName>,
     ) -> Self {
         Self {
             tenant_id,
             run_id,
-            trace_id,
-            root_span_id,
+            trace,
             agent_id,
             scorers,
         }
+    }
+
+    /// `invalid_input` for no scorer, more than [`MAX_JOB_SCORERS`], or one named twice.
+    pub fn validate(&self) -> Result<()> {
+        check_count_up_to(
+            "an online score job's scorers",
+            self.scorers.len(),
+            MAX_JOB_SCORERS,
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        if let Some(twice) = self.scorers.iter().find(|name| !seen.insert(*name)) {
+            return Err(Error::invalid_input(format!(
+                "scorer `{twice}` is named twice in an online score job"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -484,6 +566,7 @@ pub struct BackfillRequest {
     pub filter: TraceFilter,
     /// Most jobs to enqueue, 1 to [`MAX_BACKFILL_JOBS`]. A trace's jobs are enqueued
     /// together, so the last trace may pass it by at most 63.
+    #[schemars(range(min = 1, max = 10_000))]
     pub limit: u32,
     /// The `next_cursor` of the previous response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,6 +685,9 @@ mod tests {
             serde_json::from_value(json!({"type": "matches", "field": "user_id"})).unwrap();
         assert_eq!(unknown, EligibilityFilter::Unknown);
         assert!(unknown.validate().is_err());
+        // A key the variant does not have is a mistake: refused.
+        let extra = json!({"type": "exists", "field": "user_id", "value": 3});
+        assert!(serde_json::from_value::<EligibilityFilter>(extra).is_err());
     }
 
     #[test]
@@ -632,6 +718,26 @@ mod tests {
                 field: field("agent_id"),
                 values: vec![],
             },
+            EligibilityFilter::In {
+                field: field("context.plan"),
+                values: vec![json!("pro"); MAX_FILTER_ITEMS + 1],
+            },
+            EligibilityFilter::In {
+                field: field("agent_id"),
+                values: vec![json!("support"), json!(5)],
+            },
+            EligibilityFilter::Eq {
+                field: field("tenant_id"),
+                value: json!(5),
+            },
+            EligibilityFilter::Ne {
+                field: field("user_id"),
+                value: json!(null),
+            },
+            EligibilityFilter::Eq {
+                field: field("context.blob"),
+                value: json!("x".repeat(MAX_FILTER_BYTES)),
+            },
             EligibilityFilter::And {
                 filters: vec![EligibilityFilter::Unknown],
             },
@@ -643,6 +749,54 @@ mod tests {
                 "{filter:?}"
             );
         }
+    }
+
+    #[test]
+    fn values_of_context_fields_may_be_any_json() {
+        EligibilityFilter::Eq {
+            field: field("context.tier"),
+            value: json!(3),
+        }
+        .validate()
+        .unwrap();
+        EligibilityFilter::In {
+            field: field("context.flags"),
+            values: vec![json!(true), json!(null), json!({"a": 1})],
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn jobs_need_distinct_scorers() {
+        let job = |names: &[&str]| {
+            OnlineScoreJob::new(
+                TenantId::local(),
+                RunId::try_from("run_1").unwrap(),
+                None,
+                AgentId::try_from("support").unwrap(),
+                names
+                    .iter()
+                    .map(|n| ScorerName::try_from(*n).unwrap())
+                    .collect(),
+            )
+        };
+        job(&["polite", "helpful"]).validate().unwrap();
+        assert!(job(&[]).validate().is_err());
+        assert!(job(&["polite", "polite"]).validate().is_err());
+        let many: Vec<String> = (0..=MAX_JOB_SCORERS).map(|i| format!("s{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(job(&many).validate().is_err());
+        // A job of a newer release, with a field this one does not know, still reads.
+        let newer = json!({
+            "tenant_id": "default",
+            "run_id": "run_1",
+            "agent_id": "support",
+            "scorers": ["polite"],
+            "priority": 3,
+        });
+        let read: OnlineScoreJob = serde_json::from_value(newer).unwrap();
+        assert_eq!(read.trace, None);
     }
 
     #[test]

@@ -1298,14 +1298,21 @@ Rules:
    At run time a missing field makes its comparison false (`Exists` exists for that).
    Ids are strings, so the order comparisons (`Gt`, `Gte`, `Lt`, `Lte`) apply to
    `context.<key>` fields only, with a finite bound; `And`, `Or` and `In` take 1 to 100
-   items; a context key is 1 to 128 characters with no control characters; and an
-   `Unknown` filter is refused. `EligibilityFilter::validate` checks all of it, and
-   `OnlineScorer::with_filter` calls it.
+   items; a context key is 1 to 128 characters with no control characters (a flat key,
+   not a path); `Eq`, `Ne` and `In` on an id take strings only; a filter is at most
+   16 KiB of JSON; a key a variant does not have is refused when read; and an `Unknown`
+   filter is refused. `EligibilityFilter::validate` checks all of it, and
+   `OnlineScorer::with_filter` calls it. `Ne` is false on a missing field, like every
+   comparison (so it differs from `Not` of `Eq` there), and numbers compare by value
+   (`1` equals `1.0`).
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
    (default 4), each under a timeout (default 60 s). Errors become a log line and a
    metric, never a run error. With a queue configured, the work goes through the
-   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace_id, root_span_id,
-   agent_id, scorers }` that carries ids only; the worker reads the run's messages and spans in
+   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }`
+   (`trace` is `JobTrace { trace_id, root_span_id }`, absent for a run without tracing,
+   whose scores point at the run; `scorers` holds 1 to 100 distinct names, checked by
+   `OnlineScoreJob::validate`; unknown fields are ignored, so older workers read newer
+   jobs) that carries ids only; the worker reads the run's messages and spans in
    that tenant and writes scores there only. A run whose content is not stored (content
    capture off) is recorded as `not_scorable` in a metric, never guessed.
 5. **Scorers are registered on the app** (`App::scorer`), so the server knows their
