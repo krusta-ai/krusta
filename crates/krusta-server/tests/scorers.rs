@@ -1,5 +1,5 @@
 //! `GET /v1/scorers` and the scorers of agents' online scorers (RFC 0017, online scoring
-//! rule 5).
+//! rule 5): listed, checked for conflicts and usable by experiments.
 
 #![expect(clippy::unwrap_used, reason = "tests fail loudly on errors")]
 
@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, Request, StatusCode, header};
 use futures_util::stream::BoxStream;
 use http_body_util::BodyExt;
+use krusta_core::connector::{DatasetStore, ExperimentStore, ScoreStore, Store};
 use krusta_core::event::RunEvent;
 use krusta_core::id::AgentId;
+use krusta_core::memory::{
+    MemoryDatasetStore, MemoryExperimentStore, MemoryScoreStore, MemoryStore,
+};
 use krusta_core::online::OnlineScorer;
 use krusta_core::runner::{AgentRunner, RunInput};
 use krusta_core::score::Scorer;
@@ -117,4 +121,62 @@ fn another_scorer_under_a_taken_name_is_a_conflict() {
         .build()
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Conflict);
+    // Agents are registered in id order, so `support` finds the name taken by `billing`.
+    assert!(err.message().contains("`support`"), "{err}");
+}
+
+/// Sends `body` to `uri` with `method` and returns the status and the JSON answer.
+async fn call(router: &Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn an_experiment_uses_an_online_scorer_by_name() {
+    let exact: Arc<dyn Scorer> = Arc::new(checks::equals_expected());
+    // `equals_expected` is attached to an agent only, never registered on the server.
+    let router = Server::builder()
+        .agent(agent("support", &[&exact]))
+        .store(Arc::new(MemoryStore::default()) as Arc<dyn Store>)
+        .datasets(Arc::new(MemoryDatasetStore::default()) as Arc<dyn DatasetStore>)
+        .experiments(Arc::new(MemoryExperimentStore::new()) as Arc<dyn ExperimentStore>)
+        .scores(Arc::new(MemoryScoreStore::new()) as Arc<dyn ScoreStore>)
+        .build()
+        .unwrap()
+        .router();
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/v1/datasets",
+        json!({"name": "grades"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let dataset_id = body["id"].as_str().unwrap().to_owned();
+    let input = json!({
+        "turns": [{"input": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                   "output": [{"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]}],
+        "expected": "hi",
+    });
+    let items = json!({"upsert": [{"input": input, "ground_truth": {"type": "scored"}}]});
+    let uri = format!("/v1/datasets/{dataset_id}/items");
+    let (status, body) = call(&router, Method::POST, &uri, items).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let request = json!({
+        "name": "calibrate equals_expected",
+        "dataset_id": dataset_id,
+        "target": {"type": "scorer", "scorer": "equals_expected"},
+        "scorers": ["equals_expected"],
+    });
+    let (status, body) = call(&router, Method::POST, "/v1/experiments", request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

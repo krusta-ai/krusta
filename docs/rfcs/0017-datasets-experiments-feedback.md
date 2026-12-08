@@ -1315,16 +1315,21 @@ Rules:
    every `context.<key>` is missing, and `reads_context()` tells the backfill to skip
    such scorers. `online::sampled(ratio, trace_id, run_id)` is the sampling rule of
    point 2, and `OnlineScorer::selects` combines both.
-4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
-   (default 4), each under a timeout (default 60 s). Errors become a metric
-   (`OnlineWorker::stats`), never a run error. With a queue configured, the work goes through the
-   `Queue` instead, as an `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }`
-   (`trace` is `JobTrace { trace_id, root_span_id }`, absent for a run without tracing,
-   whose scores point at the run; `scorers` holds 1 to 100 distinct names, checked by
+4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once (default
+   4), each under a timeout (default 60 s). Errors become a metric
+   (`OnlineWorker::stats`), never a run error. Once content capture lands,
+   with a queue configured, the work goes through the `Queue` instead, as an
+   `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }` (`trace` is
+   `JobTrace { trace_id, root_span_id }`, absent for a run without tracing, whose scores
+   point at the run; `scorers` holds 1 to 100 distinct names, checked by
    `OnlineScoreJob::validate`; unknown fields are ignored, so older workers read newer
-   jobs) that carries ids only; the worker reads the run's messages and spans in
-   that tenant and writes scores there only. A run whose content is not stored (content
-   capture off) is recorded as `not_scorable` in a metric, never guessed.
+   jobs) that carries ids only; the worker reads the run's messages and spans in that
+   tenant and writes scores there only. A run whose content is not stored (content capture
+   off) is recorded as `not_scorable` in a metric, never guessed. The content is the run's
+   root span `input` (the run's input, the thread's history included) and `output` (the
+   messages it added), a shape RFC 0014 is to adopt for the root span (#841), so this
+   path waits for RFC 0014's content capture; until then the worker scores in process
+   only.
 5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
    names and descriptions. The scorers of each agent's `OnlineScorer`s
    (`AgentRunner::online_scorers`, provided: none) are registered too when the server is
@@ -1349,11 +1354,11 @@ Rules:
    and counted. So the score ids match the online path, and scores already present for
    the same scorer and run are replaced. Whether a run's content is stored is
    checked by the worker (rule 9), not by the route. It needs a configured `Queue`; without one,
-   `unsupported`.
+   `unsupported`. Like the queue path of rule 4, it waits for RFC 0014's content capture.
 7. Scorers on workflow steps come with workflows (Phase 4), on the same worker.
 8. Runs of an experiment (`Run.experiment` set) are never scored online: they have
    their own scorers, and production metrics stay clean.
-9. A queued job may arrive before the run's spans reach the trace store. The worker
+9. A queued job (rule 4) may arrive before the run's spans reach the trace store. The worker
    retries a job whose content is missing twice, 10 and 60 seconds later, before it
    counts the run as without content.
 10. Backfill has no `RequestContext` (it is not stored). Runs of an agent whose filter
@@ -1403,14 +1408,14 @@ within the timeout is counted, never retried;
 `OnlineWorker::stats()` returns the counters (accepted, dropped, scored, not scorable,
 failed, timed out, store errors), the metric of rules 1 and 4.
 
-With a `Queue` configured, the worker turns each `OnlineRun` into an `OnlineScoreJob` from
-its own task (`submit` only buffers, since `Queue::enqueue` is
-async) and drops the in-memory content: the job's consumer reads it back from the stores.
-For a run suspended and then resumed, `OnlineRun` holds the trace and root span of the
-last segment, and the whole run's messages: its input (the thread's history included) and
-every message it added, in both segments. The agent selects the run when it completes,
-through `generate`, `resume`, `stream`, the structured runs and `AgentRunner::start`, and
-hands it over once its spans are exported.
+Once content capture lands (rule 4), with a `Queue` configured, the worker turns each
+`OnlineRun` into an `OnlineScoreJob` from its own task (`submit` only buffers, since
+`Queue::enqueue` is async) and drops the in-memory content: the job's consumer reads it
+back from the stores. For a run suspended and then resumed, `OnlineRun` holds the trace
+and root span of the last segment, and the whole run's messages: its input (the thread's
+history included) and every message it added, in both segments. The agent selects the run
+when it completes, through `generate`, `resume`, `stream`, the structured runs and
+`AgentRunner::start`, and hands it over once its spans are exported.
 
 ### Store traits (`krusta_core::connector`)
 
@@ -1934,7 +1939,8 @@ Order, one concern per PR:
    `Run.root_span_id` come first (score ids depend on both).
 6. `MockSet` and the tool loop change (#445), then experiment types, `ExperimentStore`,
    the runner, routes, comparison (#67).
-7. Online scoring (#65), then backfill once RFC 0013's trace store exists.
+7. Online scoring (#65) in process, then the queue path and backfill once RFC 0014's
+   content capture stores a run's messages on its root span.
 8. Annotation queues and analytics (#58).
 9. Studio pages: datasets (with CSV and JSON import), experiments and comparison, the
    Scorers tab with live online results per scorer (#65), scores on the trace view, and
