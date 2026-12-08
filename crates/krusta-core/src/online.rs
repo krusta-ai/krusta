@@ -431,10 +431,7 @@ fn check_order(field: &FilterField, value: f64) -> Result<()> {
 /// JSON equality with numbers compared by value, so `1` equals `1.0`, at any depth.
 fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
-            (Some(x), Some(y)) => x == y,
-            _ => x == y,
-        },
+        (Value::Number(x), Value::Number(y)) => number_eq(x, y),
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_eq(x, y))
         }
@@ -445,6 +442,22 @@ fn json_eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// Two integers compare exactly (`2^53 + 1` is not `2^53`); with a float on either side,
+/// as `f64`.
+fn number_eq(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    if let (Some(x), Some(y)) = (x.as_i64(), y.as_i64()) {
+        return x == y;
+    }
+    if let (Some(x), Some(y)) = (x.as_u64(), y.as_u64()) {
+        return x == y;
+    }
+    if (x.is_i64() || x.is_u64()) && (y.is_i64() || y.is_u64()) {
+        // One is negative and the other is above `i64::MAX`.
+        return false;
+    }
+    x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| x == y)
 }
 
 /// What an [`EligibilityFilter`] reads about one run: its ids and, when known, the values
@@ -499,6 +512,13 @@ impl<'a> RunFacts<'a> {
         }
     }
 
+    /// With the run's request context values; `None` when they are not known.
+    #[must_use]
+    pub const fn with_values(mut self, values: Option<&'a Map<String, Value>>) -> Self {
+        self.values = values;
+        self
+    }
+
     /// With the run's project.
     #[must_use]
     pub const fn with_project(mut self, project_id: Option<&'a ProjectId>) -> Self {
@@ -549,7 +569,9 @@ impl<'a> RunFacts<'a> {
 
 /// Whether a run is in the share `ratio` of the sample: drawn from its trace id with the
 /// rule of [`Sampler::Ratio`](crate::trace::Sampler::Ratio), or, for a run without a
-/// trace, from the first 8 bytes of the SHA-256 of its run id. Deterministic, so scorers at
+/// trace, from the first 8 bytes of the SHA-256 of its run id (read as a big-endian
+/// number). Pass `None` only when the app has no tracing: a run whose trace the app's trace
+/// sampler dropped is not scored at all, so the caller checks that first. Deterministic, so scorers at
 /// the same rate grade the same runs, and a scorer at a higher rate grades those and more.
 ///
 /// ```
@@ -678,7 +700,8 @@ impl OnlineScorer {
     }
 
     /// Whether this scorer grades the run: it is in the [`sampled`] share and matches the
-    /// filter, if any.
+    /// filter, if any. The caller has already checked that the run's trace was kept, if
+    /// it has one.
     #[must_use]
     pub fn selects(
         &self,
@@ -728,7 +751,7 @@ pub struct OnlineScoreJob {
     pub agent_id: AgentId,
     /// The scorers to run, each an `OnlineScorer` of that agent: 1 to
     /// [`MAX_JOB_SCORERS`], distinct.
-    #[schemars(length(min = 1, max = 100), extend("uniqueItems" = true))]
+    #[schemars(length(min = 1, max = MAX_JOB_SCORERS), extend("uniqueItems" = true))]
     pub scorers: Vec<ScorerName>,
 }
 
@@ -1073,10 +1096,7 @@ mod tests {
         agent: &'a AgentId,
         values: Option<&'a Map<String, Value>>,
     ) -> RunFacts<'a> {
-        RunFacts {
-            values,
-            ..RunFacts::new(tenant, agent)
-        }
+        RunFacts::new(tenant, agent).with_values(values)
     }
 
     fn eq(name: &str, value: Value) -> EligibilityFilter {
@@ -1195,6 +1215,21 @@ mod tests {
     }
 
     #[test]
+    fn large_integers_compare_exactly() {
+        assert!(json_eq(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_993_u64)
+        ));
+        assert!(!json_eq(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_992_u64)
+        ));
+        assert!(!json_eq(&json!(u64::MAX), &json!(-1)));
+        assert!(json_eq(&json!(-3), &json!(-3.0)));
+        assert!(json_eq(&json!(u64::MAX), &json!(u64::MAX)));
+    }
+
+    #[test]
     fn unknown_context_matches_no_context_field() {
         let tenant = TenantId::try_from("acme").unwrap();
         let agent = AgentId::try_from("support").unwrap();
@@ -1254,6 +1289,16 @@ mod tests {
                 assert!(sampled(half, None, run), "a lower rate keeps a subset");
             }
         }
+        // Fixed vectors, so other languages can check the rule: the first 8 bytes of the
+        // SHA-256 of `run_1` are 0x37ddff8ee13f1e57 (0.2182 of 2^64), of `run_2`
+        // 0xd7cb4b25c8f391d8 (0.8429).
+        let ratio = |r: f64| SampleRatio::try_from(r).unwrap();
+        let run_1 = RunId::try_from("run_1").unwrap();
+        let run_2 = RunId::try_from("run_2").unwrap();
+        assert!(sampled(ratio(0.22), None, &run_1));
+        assert!(!sampled(ratio(0.21), None, &run_1));
+        assert!(sampled(ratio(0.85), None, &run_2));
+        assert!(!sampled(ratio(0.84), None, &run_2));
         // With a trace, the decision is the trace sampler's, whatever the run id.
         let trace = TraceId::try_from("0af7651916cd43dd8448eb211c80319c").unwrap();
         let sampler = crate::trace::Sampler::Ratio(half);
