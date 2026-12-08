@@ -354,7 +354,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(counted.rows.length).toBeGreaterThan(0);
   });
 
-  it("feedback and scores: send, list, read, delete", async () => {
+  it("feedback and scores: send, list, aggregate, read, delete", async () => {
     const raw = krusta.raw;
     const result = await krusta.createRun("echo", input("hello"));
     const runId = result.run.id;

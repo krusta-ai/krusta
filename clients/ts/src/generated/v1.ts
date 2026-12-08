@@ -713,7 +713,7 @@ export interface paths {
         put?: never;
         /**
          * Aggregate the tenant's scores
-         * @description Measures the scores that match `filter` (its `from` and `to` are required, at most 400 days apart, `from` not negative), grouped by `group_by` (scorer, source, label, author) and optionally split into buckets of `bucket_ms` on `created_at`. The top `limit` groups by the first measure are kept, ties ordered by the group values (bytewise, null last). Needs the `owner` role at the tenant level when authentication is on (403 policy_denied otherwise). A store that cannot aggregate answers 501 unsupported.
+         * @description Measures the scores that match `filter` (its `from` and `to` are required, at most 400 days apart, `from` not negative), grouped by `group_by` (scorer, source, label, author) and optionally split into buckets of `bucket_ms` (1 second to 31 days) on `created_at`. The top `limit` groups (1 to 1000, default 100) by the first measure are kept, ties ordered by the group values (bytewise, null last). Needs the `owner` role at the tenant level when authentication is on (403 policy_denied otherwise). A store that cannot aggregate answers 501 unsupported.
          */
         post: operations["scoreStats"];
         delete?: never;
