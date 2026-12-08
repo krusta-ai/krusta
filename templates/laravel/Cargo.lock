@@ -2295,6 +2295,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "krusta-evals"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "futures-util",
+ "krusta-core",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "krusta-laravel"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -2358,6 +2371,7 @@ dependencies = [
  "axum",
  "futures-util",
  "krusta-core",
+ "krusta-evals",
  "serde",
  "serde_json",
  "sha2",
