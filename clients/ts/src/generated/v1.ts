@@ -728,6 +728,125 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/annotation-queues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List annotation queues
+         * @description Newest first, then by id. Needs the `owner` role at the tenant level when authentication is on (403 policy_denied otherwise), like every annotation queue route. Answers 501 unsupported when the server keeps no scores.
+         */
+        get: operations["listAnnotationQueues"];
+        put?: never;
+        /**
+         * Create an annotation queue
+         * @description A name (1 to 200 characters) and a rubric of 1 to 50 fields with distinct names. The server sets the tenant, id and `created_at`.
+         */
+        post: operations["createAnnotationQueue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/annotation-queues/{queue_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+            };
+            cookie?: never;
+        };
+        /** Get an annotation queue */
+        get: operations["getAnnotationQueue"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete an annotation queue
+         * @description Deletes the queue and its entries; the scores its reviews wrote stay (they are about traces).
+         */
+        delete: operations["deleteAnnotationQueue"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/annotation-queues/{queue_id}/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the entries of an annotation queue
+         * @description Oldest first, then by trace id; 404 not_found for an unknown queue.
+         */
+        get: operations["listQueueEntries"];
+        put?: never;
+        /**
+         * Add traces to an annotation queue
+         * @description 1 to 1000 traces, each at most once, as `needs_review`. A trace already in the queue is left as it is; 404 not_found for an unknown queue.
+         */
+        post: operations["addQueueEntries"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/annotation-queues/{queue_id}/entries/{trace_id}/assignee": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+                trace_id: components["parameters"]["TraceId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set who should review an entry
+         * @description `assigned_to` null or absent clears it; 404 not_found when the trace is not queued.
+         */
+        put: operations["assignQueueEntry"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/annotation-queues/{queue_id}/entries/{trace_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+                trace_id: components["parameters"]["TraceId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review an entry
+         * @description Checks the answers against the queue's rubric (400 invalid_input and nothing written when one does not fit or a required field is missing), writes one score per answer with the caller as reviewer, replacing the caller's earlier review of the entry, and marks the entry reviewed. 404 not_found when the trace is not queued. Answers the entry as stored, which may already show another reviewer who reviewed it at the same moment.
+         */
+        post: operations["reviewQueueEntry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/spans/query": {
         parameters: {
             query?: never;
@@ -3861,6 +3980,186 @@ export interface components {
             /** @description When it was last replaced. */
             updated_at: components["schemas"]["Timestamp"];
         };
+        /** @description The kind of answer a rubric field takes. */
+        RubricKind: {
+            /** @constant */
+            type: "boolean";
+        } | {
+            /**
+             * Format: double
+             * @description The highest value.
+             */
+            max: number;
+            /**
+             * Format: double
+             * @description The lowest value.
+             */
+            min: number;
+            /** @constant */
+            type: "scale";
+        } | {
+            /** @description The options, 1 to [`MAX_LABEL_OPTIONS`], distinct. */
+            options: string[];
+            /** @constant */
+            type: "label";
+        } | {
+            /** @constant */
+            type: "text";
+        } | {
+            /** @constant */
+            type: "unknown";
+        };
+        /** @description One thing a reviewer fills in. Its name becomes the scorer of the score written. */
+        RubricField: {
+            /** @description What the reviewer should judge, at most [`MAX_TEXT_CHARS`] characters. */
+            description?: string | null;
+            /** @description Which way is better. Default: higher is better. */
+            direction?: components["schemas"]["ScoreDirection"] | null;
+            /** @description The kind of answer. */
+            kind: components["schemas"]["RubricKind"];
+            /** @description The field's name: the [`ScorerName`] of the scores written for it. */
+            name: components["schemas"]["ScorerName"];
+            /**
+             * @description Whether a review must answer it.
+             * @default false
+             */
+            required: boolean;
+        };
+        /**
+         * AnnotationQueue
+         * @description A queue of traces for people to review against a rubric.
+         */
+        "AnnotationQueue.schema": {
+            /** @description Creation time. */
+            created_at: components["schemas"]["Timestamp"];
+            /** @description What the queue is for, at most [`MAX_TEXT_CHARS`] characters. */
+            description?: string | null;
+            /** @description The queue's id. */
+            id: components["schemas"]["AnnotationQueueId"];
+            /** @description Display name, 1 to [`MAX_QUEUE_NAME_CHARS`] characters. */
+            name: string;
+            /**
+             * @description What a reviewer fills in for each entry: 1 to [`MAX_RUBRIC_FIELDS`] fields with
+             *     distinct names.
+             */
+            rubric: components["schemas"]["RubricField"][];
+            /** @description Tenant the queue belongs to (RFC 0011). */
+            tenant_id: components["schemas"]["TenantId"];
+        };
+        /**
+         * CreateQueueRequest
+         * @description Body of `POST /v1/annotation-queues`. The server sets the tenant, the id and the
+         *     creation time.
+         */
+        "CreateQueueRequest.schema": {
+            /** @description What the queue is for, at most [`MAX_TEXT_CHARS`] characters. */
+            description?: string | null;
+            /** @description Display name, 1 to [`MAX_QUEUE_NAME_CHARS`] characters. */
+            name: string;
+            /** @description 1 to [`MAX_RUBRIC_FIELDS`] fields with distinct names. */
+            rubric: components["schemas"]["RubricField"][];
+        };
+        /** @description Whether an entry was reviewed. */
+        ReviewStatus: "needs_review" | "reviewed" | "unknown";
+        /**
+         * QueueEntry
+         * @description A trace waiting for, or done with, review.
+         */
+        "QueueEntry.schema": {
+            /** @description When the trace was added. */
+            added_at: components["schemas"]["Timestamp"];
+            /** @description Who should review it. */
+            assigned_to?: components["schemas"]["PrincipalKey"] | null;
+            /** @description The queue. */
+            queue_id: components["schemas"]["AnnotationQueueId"];
+            /** @description When it was reviewed last. */
+            reviewed_at?: components["schemas"]["Timestamp"] | null;
+            /**
+             * @description Who reviewed it last; `None` before a review, or for a review with authentication
+             *     off.
+             */
+            reviewed_by?: components["schemas"]["PrincipalKey"] | null;
+            /** @description One span of it, when the review is about that span. */
+            span_id?: components["schemas"]["SpanId"] | null;
+            /** @description Whether it was reviewed. */
+            status: components["schemas"]["ReviewStatus"];
+            /** @description The trace to review. */
+            trace_id: components["schemas"]["TraceId"];
+        };
+        /** @description A trace (or one span of it) to add to a queue. */
+        EntryTarget: {
+            /** @description One span of it. */
+            span_id?: components["schemas"]["SpanId"] | null;
+            /** @description The trace. */
+            trace_id: components["schemas"]["TraceId"];
+        };
+        /**
+         * AddEntriesRequest
+         * @description Body of `POST /v1/annotation-queues/{id}/entries`: adds traces as `needs_review`; a
+         *     trace already in the queue is left as it is.
+         */
+        "AddEntriesRequest.schema": {
+            /** @description 1 to [`MAX_QUEUE_BATCH`] traces, each at most once. */
+            entries: components["schemas"]["EntryTarget"][];
+        };
+        /**
+         * AssignRequest
+         * @description Body of `PUT /v1/annotation-queues/{id}/entries/{trace}/assignee`.
+         */
+        "AssignRequest.schema": {
+            /**
+             * @description Who should review the entry; `null` or absent clears it.
+             * @default null
+             */
+            assigned_to: components["schemas"]["PrincipalKey"] | null;
+        };
+        /** @description An answer's value. Request-only: no fallback variant. */
+        AnswerValue: {
+            /** @constant */
+            type: "boolean";
+            /** @description Yes (`true`) or no. */
+            value: boolean;
+        } | {
+            /** @constant */
+            type: "scale";
+            /**
+             * Format: double
+             * @description Between the field's `min` and `max`.
+             */
+            value: number;
+        } | {
+            /** @description One of the field's options. */
+            label: string;
+            /** @constant */
+            type: "label";
+        } | {
+            /** @description At most [`MAX_TEXT_CHARS`] characters. */
+            text: string;
+            /** @constant */
+            type: "text";
+        };
+        /** @description The answer to one rubric field. */
+        ReviewAnswer: {
+            /**
+             * @description The reviewer's note, at most [`MAX_TEXT_CHARS`] characters; not with a
+             *     [`AnswerValue::Text`] answer, whose text is the note.
+             */
+            comment?: string | null;
+            /** @description The rubric field. */
+            field: components["schemas"]["ScorerName"];
+            /** @description The answer, of the field's kind. */
+            value: components["schemas"]["AnswerValue"];
+        };
+        /**
+         * ReviewRequest
+         * @description Body of `POST /v1/annotation-queues/{id}/entries/{trace}/review`. Answered fields are
+         *     written as scores; a field left out writes nothing, and a second review by the same
+         *     reviewer replaces the first.
+         */
+        "ReviewRequest.schema": {
+            /** @description At most one answer per rubric field. */
+            answers: components["schemas"]["ReviewAnswer"][];
+        };
         /**
          * SpanQueryRequest
          * @description The body of `POST /v1/spans/query` (RFC 0013, "HTTP routes"): the spans that match
@@ -3962,6 +4261,8 @@ export interface components {
         DatasetItemId: components["schemas"]["Id"];
         ExperimentId: components["schemas"]["Id"];
         ScoreId: components["schemas"]["Id"];
+        QueueId: components["schemas"]["Id"];
+        TraceId: string;
         /** @description A version of the dataset; default the latest. */
         DatasetVersion: number;
         Limit: number;
@@ -5167,6 +5468,227 @@ export interface operations {
                 content?: never;
             };
             401: components["responses"]["Unauthorized"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listAnnotationQueues: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queues, newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["AnnotationQueue.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createAnnotationQueue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateQueueRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description The queue. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnnotationQueue.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getAnnotationQueue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The queue. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnnotationQueue.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteAnnotationQueue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted (also when it did not exist). */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listQueueEntries: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                cursor?: components["parameters"]["Cursor"];
+                status?: "needs_review" | "reviewed";
+            };
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Entries, oldest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["QueueEntry.schema"][];
+                        next_cursor?: string;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    addQueueEntries: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddEntriesRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description Added. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    assignQueueEntry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+                trace_id: components["parameters"]["TraceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description Assigned. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reviewQueueEntry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: components["parameters"]["QueueId"];
+                trace_id: components["parameters"]["TraceId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewRequest.schema"];
+            };
+        };
+        responses: {
+            /** @description The reviewed entry. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueEntry.schema"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["PolicyDenied"];
             default: components["responses"]["Error"];
         };
     };

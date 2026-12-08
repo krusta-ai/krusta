@@ -143,6 +143,7 @@ pub(crate) fn protected() -> Router<ServerState> {
         )
         .merge(crate::datasets::routes())
         .merge(crate::scores::routes())
+        .merge(crate::queues::routes())
         .merge(crate::experiments::routes())
 }
 

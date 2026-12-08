@@ -21,14 +21,15 @@ use std::collections::HashSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 #[cfg(doc)]
 use super::MAX_TEXT_CHARS;
-use super::{ScoreRecord, ScoreSource, check_text};
+use super::{ScoreRecord, ScoreSource, ScoreTarget, check_text};
 use crate::error::{Error, Result};
 use crate::id::{AnnotationQueueId, ScorerName, TenantId};
 use crate::principal::PrincipalKey;
-use crate::score::ScoreDirection;
+use crate::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
 use crate::time::Timestamp;
 use crate::trace::{SpanId, TraceId};
 
@@ -477,6 +478,76 @@ impl ReviewRequest {
             None => Ok(()),
         }
     }
+
+    /// The records a review of `entry` in `queue` by `reviewer` writes at `now`, one per
+    /// answer in answer order, after [`check`](Self::check). Each is a `human` score of the
+    /// trace (and span) the entry names, from source [`ScoreSource::Annotation`], named
+    /// after its field and with the field's direction (default `higher_is_better`):
+    /// `Boolean` is 1 or 0; `Scale` is normalized to [0, 1] and keeps `raw`, `min` and
+    /// `max` in `details`; `Label` is 1 with the label; `Text` is 1 with the text as the
+    /// record's comment. An answer's note becomes the record's comment.
+    ///
+    /// ```
+    /// use krusta_core::feedback::{
+    ///     AnnotationQueue, AnswerValue, CreateQueueRequest, QueueEntry, ReviewAnswer,
+    ///     ReviewRequest, RubricField, RubricKind,
+    /// };
+    /// use krusta_core::id::{AnnotationQueueId, ScorerName, TenantId};
+    /// use krusta_core::time::Timestamp;
+    /// use krusta_core::trace::TraceId;
+    ///
+    /// let tone = ScorerName::try_from("tone")?;
+    /// let field = RubricField::new(tone.clone(), RubricKind::Scale { min: 1.0, max: 5.0 });
+    /// let queue = AnnotationQueue::new(
+    ///     TenantId::local(),
+    ///     AnnotationQueueId::generate(),
+    ///     CreateQueueRequest::new("support", vec![field]),
+    ///     Timestamp(1),
+    /// );
+    /// let entry = QueueEntry::new(queue.id.clone(), TraceId::from_u128(1), None, Timestamp(1));
+    /// let review = ReviewRequest::new(vec![ReviewAnswer::new(tone, AnswerValue::Scale { value: 4.0 })]);
+    /// let records = review.records(&queue, &entry, None, Timestamp(2))?;
+    /// assert_eq!(records[0].score.value.get(), 0.75);
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn records(
+        &self,
+        queue: &AnnotationQueue,
+        entry: &QueueEntry,
+        reviewer: Option<&PrincipalKey>,
+        now: Timestamp,
+    ) -> Result<Vec<ScoreRecord>> {
+        self.check(queue)?;
+        let target = ScoreTarget::Trace {
+            trace_id: entry.trace_id.clone(),
+            span_id: entry.span_id.clone(),
+            run_id: None,
+        };
+        let source = ScoreSource::Annotation {
+            queue_id: queue.id.clone(),
+        };
+        self.answers
+            .iter()
+            .map(|answer| {
+                let field = queue.field(&answer.field).ok_or_else(|| {
+                    Error::internal("a checked answer names a field of the rubric")
+                })?;
+                let (score, text) = answer.score(field)?;
+                let record = ScoreRecord::new(
+                    queue.tenant_id.clone(),
+                    target.clone(),
+                    source.clone(),
+                    score,
+                    reviewer.cloned(),
+                    now,
+                )?;
+                Ok(match text.or_else(|| answer.comment.clone()) {
+                    Some(comment) => record.with_comment(comment),
+                    None => record,
+                })
+            })
+            .collect()
+    }
 }
 
 /// The answer to one rubric field.
@@ -509,6 +580,40 @@ impl ReviewAnswer {
     pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
         self.comment = Some(comment.into());
         self
+    }
+
+    /// The score of a checked answer to `field`, and the text of a `Text` answer.
+    fn score(&self, field: &RubricField) -> Result<(Score, Option<String>)> {
+        let direction = field.direction.unwrap_or(ScoreDirection::HigherIsBetter);
+        let mut label = None;
+        let mut text = None;
+        let mut details = Map::new();
+        let value = match (&field.kind, &self.value) {
+            (_, AnswerValue::Boolean { value }) => ScoreValue::from_bool(*value),
+            (RubricKind::Scale { min, max }, AnswerValue::Scale { value }) => {
+                details = Map::from_iter([
+                    ("raw".to_owned(), Value::from(*value)),
+                    ("min".to_owned(), Value::from(*min)),
+                    ("max".to_owned(), Value::from(*max)),
+                ]);
+                ScoreValue::normalize(*value, *min, *max)?
+            }
+            (_, AnswerValue::Label { label: answer }) => {
+                label = Some(answer.clone());
+                ScoreValue::ONE
+            }
+            (_, AnswerValue::Text { text: answer }) => {
+                text = Some(answer.clone());
+                ScoreValue::ONE
+            }
+            (_, AnswerValue::Scale { .. }) => {
+                return Err(Error::internal("a checked scale answer has a scale field"));
+            }
+        };
+        let mut score = Score::new(field.name.clone(), value, direction, ScorerKind::Human);
+        score.label = label;
+        score.details = details;
+        Ok((score, text))
     }
 
     /// Checks the answer against `field`. `invalid_input` on a mismatch; `unsupported`
@@ -853,6 +958,98 @@ mod tests {
         ] {
             assert_eq!(code(bad.check(&q)), ErrorCode::InvalidInput, "{bad:?}");
         }
+    }
+
+    /// Checks what every record of a review of `entry` by `reviewer` at time 5 shares.
+    fn assert_review_record(record: &ScoreRecord, entry: &QueueEntry, reviewer: &PrincipalKey) {
+        assert_eq!(record.score.kind, ScorerKind::Human);
+        assert_eq!(record.author.as_ref(), Some(reviewer));
+        assert_eq!(record.created_at, Timestamp(5));
+        assert!(is_review_record(
+            record,
+            &entry.queue_id,
+            &entry.trace_id,
+            Some(reviewer)
+        ));
+        assert_eq!(
+            record.target,
+            ScoreTarget::Trace {
+                trace_id: entry.trace_id.clone(),
+                span_id: entry.span_id.clone(),
+                run_id: None,
+            }
+        );
+        record.validate().unwrap();
+    }
+
+    #[test]
+    fn a_review_writes_one_human_record_per_answer() {
+        let mut fields = rubric();
+        fields[1] = fields[1]
+            .clone()
+            .with_direction(ScoreDirection::LowerIsBetter);
+        let q = queue(fields);
+        let span = SpanId::try_from("00f067aa0ba902b7").unwrap();
+        let entry = QueueEntry::new(
+            q.id.clone(),
+            TraceId::from_u128(7),
+            Some(span.clone()),
+            Timestamp(1),
+        );
+        let reviewer = PrincipalKey::try_from("user:ana").unwrap();
+        let review = ReviewRequest::new(vec![
+            ReviewAnswer::new(name("tone"), AnswerValue::Scale { value: 2.0 }).with_comment("ok"),
+            ReviewAnswer::new(name("correct"), AnswerValue::Boolean { value: false }),
+            ReviewAnswer::new(
+                name("topic"),
+                AnswerValue::Label {
+                    label: "billing".into(),
+                },
+            ),
+            ReviewAnswer::new(
+                name("note"),
+                AnswerValue::Text {
+                    text: "rude".into(),
+                },
+            ),
+        ]);
+        let records = review
+            .records(&q, &entry, Some(&reviewer), Timestamp(5))
+            .unwrap();
+        let scorers: Vec<&str> = records.iter().map(|r| r.score.scorer.as_str()).collect();
+        assert_eq!(scorers, ["tone", "correct", "topic", "note"]);
+        for record in &records {
+            assert_review_record(record, &entry, &reviewer);
+        }
+        let [tone, correct, topic, note] = records.as_slice() else {
+            panic!("four records");
+        };
+        assert_eq!(tone.score.value.get(), 0.25);
+        assert_eq!(tone.score.direction, ScoreDirection::LowerIsBetter);
+        assert_eq!(tone.score.details["raw"], 2.0);
+        assert_eq!(tone.comment.as_deref(), Some("ok"));
+        assert_eq!(correct.score.value, ScoreValue::ZERO);
+        assert_eq!(correct.score.direction, ScoreDirection::HigherIsBetter);
+        assert_eq!(topic.score.label.as_deref(), Some("billing"));
+        assert_eq!(topic.score.value, ScoreValue::ONE);
+        assert_eq!(note.comment.as_deref(), Some("rude"));
+    }
+
+    #[test]
+    fn a_review_that_does_not_fit_the_rubric_has_no_records() {
+        let q = queue(rubric());
+        let entry = QueueEntry::new(q.id.clone(), TraceId::from_u128(7), None, Timestamp(1));
+        let wrong = ReviewRequest::new(vec![ReviewAnswer::new(
+            name("tone"),
+            AnswerValue::Scale { value: 9.0 },
+        )]);
+        assert_eq!(
+            wrong
+                .records(&q, &entry, None, Timestamp(5))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]
