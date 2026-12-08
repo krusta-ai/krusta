@@ -191,7 +191,7 @@ export interface paths {
         };
         /**
          * List the threads of a resource
-         * @description Threads of the resource that the caller owns, newest first. A resource id is scoped by its owner, so only the caller's threads of it are listed. A page can hold fewer than `limit` items; keep paging while `next_cursor` is set.
+         * @description Threads of the resource that the caller owns, newest first. A resource id is scoped by its owner, so only the caller's threads of it are listed. A page is filled past other callers' threads and is short only when it is the last one; `next_cursor` always continues after the last item returned.
          */
         get: operations["listThreads"];
         put?: never;
@@ -250,7 +250,7 @@ export interface paths {
         };
         /**
          * List traces
-         * @description Traces whose runs the caller owns, newest first by root span start. Every filter is a condition on the root span of the trace. A page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. A trace store slower than the server's trace query timeout answers `504` with the code `timeout`.
+         * @description Traces whose runs the caller owns, newest first by root span start. Every filter is a condition on the root span of the trace. A page is filled past traces the caller may not see and is short only when it is the last one; `next_cursor` always continues after the last item returned. A listing that takes longer than the server's trace query timeout answers `504` with the code `timeout`.
          */
         get: operations["listTraces"];
         put?: never;
@@ -272,7 +272,7 @@ export interface paths {
         put?: never;
         /**
          * Query traces
-         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. The filter looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). Only traces whose runs the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than `limit` items, even none while `next_cursor` is set; keep paging. Answers 501 unsupported when the server keeps no trace store.
+         * @description Traces whose root matches `filter.root` and, when set, with some span matching `filter.has_span`, newest first by root span start. The filter looks inside traces the caller may not own, so with authentication on it needs the `owner` role at the tenant level (403 policy_denied otherwise). Only traces whose runs the caller owns are listed, and pages are filled as for `GET /v1/traces`. Answers 501 unsupported when the server keeps no trace store.
          */
         post: operations["queryTraces"];
         delete?: never;

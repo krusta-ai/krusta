@@ -35,6 +35,7 @@ mod claims;
 mod datasets;
 mod error;
 mod experiments;
+mod paging;
 mod queues;
 mod recovery;
 mod routes;

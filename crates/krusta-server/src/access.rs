@@ -7,18 +7,21 @@ use std::time::Duration;
 use krusta_core::api::{TraceDetail, TraceSummary};
 use krusta_core::connector::{Store, Thread, TraceStore};
 use krusta_core::id::{ResourceId, RunId, ThreadId};
+use krusta_core::observe::TraceFilter;
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::principal::ProjectRole;
 use krusta_core::runner::RequestContext;
 use krusta_core::trace::attr;
 use krusta_core::{Error, Result};
 
+use async_trait::async_trait;
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::auth::CallerContext;
 use crate::error::ApiError;
+use crate::paging::{self, Listing};
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
 use crate::traces::timed;
@@ -67,21 +70,56 @@ pub(crate) async fn owned_thread(
         .filter(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref())))
 }
 
+/// How long a thread listing may keep reading store pages to fill a page with the
+/// caller's threads (RFC 0006, "Listing pages").
+pub(crate) const THREAD_LISTING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The threads of `resource` in `store`'s tenant (the caller's) that `caller` owns. A
 /// resource id is scoped by its owner (RFC 0006, "Resources"): other callers' threads of
-/// the same id are left out, so a page can hold fewer than `page.limit` items while
-/// `next_cursor` is set.
+/// the same id are left out, and the page is filled past them ([`paging::fill`]) within
+/// [`THREAD_LISTING_TIMEOUT`], answering `timeout` past it.
 pub(crate) async fn list_owned_threads(
     store: &Scoped<'_, dyn Store>,
     resource: &ResourceId,
     page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<Thread>> {
-    let mut threads = store.list_threads(resource, page).await?;
-    threads
-        .items
-        .retain(|thread| caller.caller.owns(&thread.tenant_id, thread.owner.as_ref()));
-    Ok(threads)
+    let listing = ThreadListing {
+        store,
+        resource,
+        caller,
+    };
+    tokio::time::timeout(THREAD_LISTING_TIMEOUT, paging::fill(&listing, page))
+        .await
+        .map_err(|err| {
+            Error::timeout(format!(
+                "the thread listing did not finish within {THREAD_LISTING_TIMEOUT:?}"
+            ))
+            .with_source(err)
+        })?
+}
+
+/// The threads of one resource that one caller owns.
+struct ThreadListing<'a> {
+    store: &'a Scoped<'a, dyn Store>,
+    resource: &'a ResourceId,
+    caller: &'a RequestContext,
+}
+
+#[async_trait]
+impl Listing for ThreadListing<'_> {
+    type Item = Thread;
+
+    async fn read(&self, page: &PageRequest) -> Result<Page<Thread>> {
+        self.store.list_threads(self.resource, page).await
+    }
+
+    async fn visible(&self, thread: &Thread) -> Result<bool> {
+        Ok(self
+            .caller
+            .caller
+            .owns(&thread.tenant_id, thread.owner.as_ref()))
+    }
 }
 
 /// The run ids named by `krusta.run.id` attributes in `trace`'s spans. An attribute that
@@ -130,35 +168,57 @@ async fn may_see_trace(
     owns_runs(runs, trace_runs(trace), caller).await
 }
 
-/// Keeps the traces of `page` that `caller` may see. A summary with the complete list of
-/// its runs (`run_ids_complete`) is checked from that list; any other trace is read from
-/// `store` in the caller's tenant (each read under `timeout`) and checked span by span.
-/// The page can then hold fewer than `limit` items; `next_cursor` still continues the
-/// listing.
-pub(crate) async fn filter_traces(
+/// The traces matching `filter` in the caller's tenant that `caller` may see, starting
+/// at `page.cursor`. A summary with the complete list of its runs (`run_ids_complete`) is
+/// checked from that list; any other trace is read from `store` and checked span by
+/// span. Other callers' traces are left out and the page is filled past them
+/// ([`paging::fill`]); the whole listing runs under `timeout`, answering `timeout` past
+/// it.
+pub(crate) async fn list_visible_traces(
     runs: &RunManager,
     store: &dyn TraceStore,
     timeout: Duration,
-    mut page: Page<TraceSummary>,
+    filter: &TraceFilter,
+    page: &PageRequest,
     caller: &RequestContext,
 ) -> Result<Page<TraceSummary>> {
-    let tenant = &caller.caller.scope.tenant_id;
-    let mut visible = Vec::with_capacity(page.items.len());
-    for summary in page.items {
-        let allowed = if summary.run_ids_complete {
-            owns_runs(runs, summary.run_ids.iter().cloned().map(Some), caller).await?
-        } else {
-            match timed(timeout, store.get_trace(tenant, &summary.trace_id)).await? {
-                Some(trace) => may_see_trace(runs, &trace, caller).await?,
-                None => false,
-            }
-        };
-        if allowed {
-            visible.push(summary);
+    let listing = TraceListing {
+        runs,
+        store,
+        filter,
+        caller,
+    };
+    timed(timeout, paging::fill(&listing, page)).await
+}
+
+/// The traces matching one filter that one caller may see.
+struct TraceListing<'a> {
+    runs: &'a RunManager,
+    store: &'a dyn TraceStore,
+    filter: &'a TraceFilter,
+    caller: &'a RequestContext,
+}
+
+#[async_trait]
+impl Listing for TraceListing<'_> {
+    type Item = TraceSummary;
+
+    async fn read(&self, page: &PageRequest) -> Result<Page<TraceSummary>> {
+        let tenant = &self.caller.caller.scope.tenant_id;
+        self.store.query_traces(tenant, self.filter, page).await
+    }
+
+    async fn visible(&self, summary: &TraceSummary) -> Result<bool> {
+        if summary.run_ids_complete {
+            let named = summary.run_ids.iter().cloned().map(Some);
+            return owns_runs(self.runs, named, self.caller).await;
+        }
+        let tenant = &self.caller.caller.scope.tenant_id;
+        match self.store.get_trace(tenant, &summary.trace_id).await? {
+            Some(trace) => may_see_trace(self.runs, &trace, self.caller).await,
+            None => Ok(false),
         }
     }
-    page.items = visible;
-    Ok(page)
 }
 
 /// The trace if `caller` may see it, else `None`.

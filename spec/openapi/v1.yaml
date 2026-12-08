@@ -222,8 +222,9 @@ paths:
       summary: List the threads of a resource
       description: >
         Threads of the resource that the caller owns, newest first. A resource id is
-        scoped by its owner, so only the caller's threads of it are listed. A page can
-        hold fewer than `limit` items; keep paging while `next_cursor` is set.
+        scoped by its owner, so only the caller's threads of it are listed. A page is
+        filled past other callers' threads and is short only when it is the last one;
+        `next_cursor` always continues after the last item returned.
       parameters:
         - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
@@ -290,9 +291,10 @@ paths:
       summary: List traces
       description: >
         Traces whose runs the caller owns, newest first by root span start. Every filter
-        is a condition on the root span of the trace. A page can hold fewer than `limit`
-        items, even none while `next_cursor` is set; keep paging. A trace store slower
-        than the server's trace query timeout answers `504` with the code `timeout`.
+        is a condition on the root span of the trace. A page is filled past traces the
+        caller may not see and is short only when it is the last one; `next_cursor`
+        always continues after the last item returned. A listing that takes longer than
+        the server's trace query timeout answers `504` with the code `timeout`.
       parameters:
         - { name: agent_id, in: query, description: "`gen_ai.agent.name` of the root span.", schema: { $ref: "#/components/schemas/Id" } }
         - { name: status, in: query, description: Status of the root span., schema: { type: string, enum: [unset, ok, error] } }
@@ -324,8 +326,7 @@ paths:
         `filter.has_span`, newest first by root span start. The filter looks inside
         traces the caller may not own, so with authentication on it needs the `owner`
         role at the tenant level (403 policy_denied otherwise). Only traces whose runs
-        the caller owns are listed, as for `GET /v1/traces`: a page can hold fewer than
-        `limit` items, even none while `next_cursor` is set; keep paging. Answers 501
+        the caller owns are listed, and pages are filled as for `GET /v1/traces`. Answers 501
         unsupported when the server keeps no trace store.
       requestBody:
         required: true

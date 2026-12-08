@@ -483,10 +483,16 @@ async fn list_traces(
 ) -> ApiResult<Json<Page<TraceSummary>>> {
     let (filter, page) = query.filter()?;
     let store = traces(&state)?;
-    let tenant = &context.caller.scope.tenant_id;
     let timeout = state.trace_timeout();
-    let list = timed(timeout, store.query_traces(tenant, &filter, &page)).await?;
-    let list = access::filter_traces(state.runs(), store.as_ref(), timeout, list, &context).await?;
+    let list = access::list_visible_traces(
+        state.runs(),
+        store.as_ref(),
+        timeout,
+        &filter,
+        &page,
+        &context,
+    )
+    .await?;
     Ok(Json(list))
 }
 
@@ -499,10 +505,16 @@ async fn query_traces(
     let page = page(body.limit, body.cursor)?;
     body.filter.check()?;
     let store = traces(&state)?;
-    let tenant = &context.caller.scope.tenant_id;
     let timeout = state.trace_timeout();
-    let list = timed(timeout, store.query_traces(tenant, &body.filter, &page)).await?;
-    let list = access::filter_traces(state.runs(), store.as_ref(), timeout, list, &context).await?;
+    let list = access::list_visible_traces(
+        state.runs(),
+        store.as_ref(),
+        timeout,
+        &body.filter,
+        &page,
+        &context,
+    )
+    .await?;
     Ok(Json(list))
 }
 
