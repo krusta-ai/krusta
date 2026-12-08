@@ -3,6 +3,7 @@
 // mirrors the server's, so a mistake shows before the request instead of after it.
 
 import type { ReviewAnswer, RubricField } from "../api/types";
+import { isName } from "./names";
 
 /** Most fields of a rubric (the server's `MAX_RUBRIC_FIELDS`). */
 const MAX_FIELDS = 50;
@@ -13,8 +14,6 @@ export const MAX_TEXT_CHARS = 4096;
 /** Most traces added at once (the server's `MAX_QUEUE_BATCH`). */
 const MAX_BATCH = 1000;
 
-/** A rubric field name is a scorer name: 1 to 64 of `A-Z a-z 0-9 _ -`. */
-const FIELD_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const TRACE_ID = /^[0-9a-f]{32}$/;
 
 /** The kinds of field the Studio builds. */
@@ -61,7 +60,7 @@ export function buildRubric(drafts: DraftField[]): { rubric: RubricField[] } | {
   for (const [i, d] of drafts.entries()) {
     const name = d.name.trim();
     const at = `Field ${i + 1}`;
-    if (!FIELD_NAME.test(name)) return { error: `${at}: the name is 1 to 64 letters, digits, - or _.` };
+    if (!isName(name)) return { error: `${at}: the name is 1 to 64 letters, digits, - or _.` };
     if (names.has(name)) return { error: `${at}: another field is already named ${name}.` };
     names.add(name);
     const description = d.description.trim();

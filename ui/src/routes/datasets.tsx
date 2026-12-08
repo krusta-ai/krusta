@@ -9,6 +9,7 @@ import { StoreError } from "@/components/store-error";
 import { EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
+import { isName, NAME_PATTERN } from "@/lib/names";
 import { relativeTime } from "@/lib/traces";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
@@ -117,11 +118,6 @@ export function DatasetsPage() {
   );
 }
 
-/** Whether `name` is a dataset name the server takes (`DatasetName`). */
-function validName(name: string): boolean {
-  return /^[A-Za-z0-9_-]{1,64}$/.test(name);
-}
-
 /** The form that creates a dataset, then opens it. */
 function CreateDataset({ onCancel }: { onCancel: () => void }) {
   const [name, setName] = useState("");
@@ -150,7 +146,7 @@ function CreateDataset({ onCancel }: { onCancel: () => void }) {
           required
           autoFocus
           maxLength={64}
-          pattern="[A-Za-z0-9_\-]+"
+          pattern={NAME_PATTERN}
           aria-describedby="dataset-name-hint"
           value={name}
           placeholder="support-faq"
@@ -175,7 +171,7 @@ function CreateDataset({ onCancel }: { onCancel: () => void }) {
       </label>
       {create.isError && <ErrorNotice error={create.error} />}
       <div className="flex gap-2">
-        <Button type="submit" variant="primary" disabled={!validName(name.trim()) || create.isPending}>
+        <Button type="submit" variant="primary" disabled={!isName(name.trim()) || create.isPending}>
           {create.isPending ? "Creating…" : "Create dataset"}
         </Button>
         <Button type="button" variant="ghost" onClick={onCancel}>
