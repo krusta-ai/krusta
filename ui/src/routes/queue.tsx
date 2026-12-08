@@ -2,7 +2,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ExternalLink, ListPlus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { addQueueEntries, assignQueueEntry, deleteQueue, getQueue, getTrace, listQueueEntries } from "@/api/client";
+import { addQueueEntries, assignQueueEntry, deleteQueue, getQueue, listQueueEntries, listTraceSpans } from "@/api/client";
 import { QUEUES_KEY } from "@/api/queries";
 import type { AnnotationQueue, QueueEntry } from "@/api/types";
 import { ErrorNotice, SpanBadge } from "@/components/common";
@@ -15,11 +15,14 @@ import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { isPrincipal, kindLabel, parseTraceIds } from "@/lib/rubric";
 import { durationMs, formatDuration } from "@/lib/trace";
-import { relativeTime, traceBounds } from "@/lib/traces";
+import { relativeTime, rootSpan, traceBounds } from "@/lib/traces";
 import { useNow } from "@/lib/use-now";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
+/** Spans read for an entry's preview. */
+const PREVIEW_SPANS = 100;
+
 
 /** One annotation queue: its entries to review, and the review form of the one picked. */
 export function QueuePage() {
@@ -43,7 +46,12 @@ export function QueuePage() {
     getNextPageParam: (last) => last.next_cursor,
     enabled: queue.isSuccess,
   });
-  const rows = entries.data?.pages.flatMap((p) => p.items) ?? [];
+  // An entry just reviewed from "To review" leaves that list on the next refetch: skip it
+  // until then, so its form never shows again.
+  const [done, setDone] = useState<ReadonlySet<string>>(new Set());
+  const rows = (entries.data?.pages.flatMap((p) => p.items) ?? []).filter(
+    (e) => !(status === "needs_review" && done.has(e.trace_id)),
+  );
   const selected = rows.find((e) => e.trace_id === pinned) ?? (pinned === null ? rows[0] : undefined);
 
   const setStatus = (next: "needs_review" | "reviewed") => {
@@ -54,6 +62,7 @@ export function QueuePage() {
     // Move on to the next entry still listed, then refresh the lists.
     const index = rows.findIndex((e) => e.trace_id === reviewed.trace_id);
     const next = rows[index + 1] ?? rows[index - 1];
+    if (status === "needs_review") setDone((prev) => new Set(prev).add(reviewed.trace_id));
     setPinned(status === "needs_review" ? (next?.trace_id ?? null) : reviewed.trace_id);
     void queryClient.invalidateQueries({ queryKey: [...QUEUES_KEY, "entries", queueId] });
     void queryClient.invalidateQueries({ queryKey: ["traces", "scores", reviewed.trace_id] });
@@ -204,12 +213,14 @@ function EntryPanel({
   onReviewed: (entry: QueueEntry) => void;
 }) {
   const navigate = useNavigate();
+  // Through the span query, which the tenant owner may run on every run's trace; the
+  // trace page reads one trace for its run's owner only.
   const trace = useQuery({
-    queryKey: ["trace", entry.trace_id],
-    queryFn: ({ signal }) => getTrace(entry.trace_id, signal),
+    queryKey: [...QUEUES_KEY, "spans", entry.trace_id],
+    queryFn: ({ signal }) => listTraceSpans(entry.trace_id, { limit: PREVIEW_SPANS }, signal),
   });
-  const spans = trace.data?.spans ?? [];
-  const root = spans.find((s) => !s.parent_span_id) ?? spans[0];
+  const spans = trace.data?.items ?? [];
+  const root = rootSpan(spans);
   const bounds = traceBounds(spans);
   const focus = entry.span_id ? spans.find((s) => s.span_id === entry.span_id) : undefined;
   return (
@@ -223,7 +234,12 @@ function EntryPanel({
           <div className="flex flex-wrap items-center gap-2 text-xs text-subtle">
             {root && <SpanBadge status={root.status} />}
             {bounds && <span>{formatDuration(durationMs(bounds.start, bounds.end))}</span>}
-            {spans.length > 0 && <span>{spans.length} spans</span>}
+            {spans.length > 0 && (
+              <span>
+                {spans.length}
+                {trace.data?.next_cursor ? "+" : ""} spans
+              </span>
+            )}
             {focus && <span>about span {focus.name}</span>}
           </div>
         </div>
@@ -235,6 +251,9 @@ function EntryPanel({
         </Button>
       </div>
       {trace.isError && <ErrorNotice error={trace.error} />}
+      {trace.isSuccess && spans.length === 0 && (
+        <p className="text-subtle">This trace is no longer stored: its spans may have expired.</p>
+      )}
       <TraceScores
         traceId={entry.trace_id}
         spanNames={new Map(spans.map((s) => [s.span_id, s.name]))}
@@ -247,7 +266,6 @@ function EntryPanel({
     </section>
   );
 }
-
 
 /** Who should review the entry: a principal key, or nobody. */
 function Assignee({ queueId, entry }: { queueId: string; entry: QueueEntry }) {

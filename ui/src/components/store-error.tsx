@@ -4,18 +4,23 @@ import { EmptyState } from "@/components/page";
 import { storeProblem } from "@/lib/store-problem";
 
 const NOUNS = {
-  dataset: { plural: "datasets", store: "Server::datasets", list: "/datasets" },
-  experiment: { plural: "experiments", store: "Server::experiments", list: "/experiments" },
-  queue: { plural: "annotation queues", store: "Server::scores", list: "/annotation-queues" },
+  dataset: { singular: "dataset", plural: "datasets", store: "Server::datasets", list: "/datasets" },
+  experiment: { singular: "experiment", plural: "experiments", store: "Server::experiments", list: "/experiments" },
+  queue: {
+    singular: "annotation queue",
+    plural: "annotation queues",
+    store: "Server::scores",
+    list: "/annotation-queues",
+  },
 } as const;
 
 /**
- * The error of a dataset or experiment request. A server without the store, a caller who
+ * The error of a dataset, experiment or annotation queue request. A server without the store, a caller who
  * is not the tenant owner and a record that does not exist get a plain explanation
  * instead of an error box.
  */
 export function StoreError({ error, noun }: { error: unknown; noun: keyof typeof NOUNS }) {
-  const { plural, store, list } = NOUNS[noun];
+  const { singular, plural, store, list } = NOUNS[noun];
   switch (storeProblem(error)) {
     case "no_store":
       return (
@@ -32,7 +37,7 @@ export function StoreError({ error, noun }: { error: unknown; noun: keyof typeof
       );
     case "not_found":
       return (
-        <EmptyState title={`This ${noun === "queue" ? "annotation queue" : noun} does not exist.`}>
+        <EmptyState title={`This ${singular} does not exist.`}>
           It may have been deleted.{" "}
           <Link to={list} className="text-ember-soft hover:text-[#ffb380]">
             Back to {plural}

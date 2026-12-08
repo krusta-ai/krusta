@@ -443,7 +443,7 @@ export interface CreateQueueRequest {
 }
 
 /** A review status; a newer server may send another name. */
-export type ReviewStatus = "needs_review" | "reviewed";
+export type ReviewStatus = "needs_review" | "reviewed" | "unknown";
 
 /** A trace in an annotation queue (`QueueEntry.schema.json`). */
 export interface QueueEntry {

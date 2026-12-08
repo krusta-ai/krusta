@@ -25,6 +25,7 @@ import type {
   ReviewStatus,
   Run,
   RunInfo,
+  SpanRecord,
   RunStatus,
   ScoreRecord,
   ToolDecision,
@@ -312,6 +313,18 @@ export function compareExperiments(
   signal?: AbortSignal,
 ): Promise<ExperimentComparison> {
   return sendJson("POST", "/experiments/compare", request, signal);
+}
+
+/**
+ * `POST /v1/spans/query` for one trace's spans, newest first. Unlike `getTrace`, it is
+ * open to the tenant owner for every run's traces (RFC 0013), as reviewers need.
+ */
+export function listTraceSpans(
+  traceId: string,
+  params: { limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<SpanRecord>> {
+  return sendJson("POST", "/spans/query", { filter: { trace_id: traceId }, ...params }, signal);
 }
 
 /** `GET /v1/annotation-queues`. */

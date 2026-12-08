@@ -123,7 +123,7 @@ export function Layout() {
           Experiments
         </NavLink>
         <NavLink to="/annotation-queues" icon={ClipboardCheck}>
-          Review queues
+          Annotation queues
         </NavLink>
         <div className="grow max-md:hidden" />
         <NavLink to="/settings" icon={Settings}>

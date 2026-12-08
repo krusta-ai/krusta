@@ -5,7 +5,7 @@ import type { QueueEntry, RubricField } from "@/api/types";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
-import { buildAnswers, type DraftAnswer, MAX_TEXT_CHARS } from "@/lib/rubric";
+import { buildAnswers, type DraftAnswer, isKnownKind, MAX_TEXT_CHARS } from "@/lib/rubric";
 import { cn } from "@/lib/utils";
 
 const choice =
@@ -33,7 +33,9 @@ export function ReviewForm({
     mutationFn: (built: Parameters<typeof reviewQueueEntry>[2]) => reviewQueueEntry(queueId, entry.trace_id, built),
     onSuccess: onReviewed,
   });
+  const blocked = rubric.some((f) => f.required === true && !isKnownKind(f.kind));
   const set = (field: string, value: DraftAnswer) => {
+    review.reset();
     setAnswers((prev) => ({ ...prev, [field]: value }));
   };
 
@@ -121,7 +123,7 @@ export function ReviewForm({
                 }}
               />
             )}
-            {!["boolean", "scale", "label", "text"].includes(kind.type) && (
+            {!isKnownKind(kind) && (
               <p className="text-xs text-subtle">This kind of field ({kind.type}) cannot be answered in this Studio.</p>
             )}
             {kind.type !== "text" && value !== undefined && (
@@ -140,12 +142,23 @@ export function ReviewForm({
       })}
       {problem !== null && <ErrorNotice error={new Error(problem)} />}
       {review.isError && <ErrorNotice error={review.error} />}
+      {blocked && (
+        <p className="text-xs text-subtle">
+          A required field of this queue cannot be answered in this Studio: review it through the API.
+        </p>
+      )}
       <div className="flex items-center gap-3">
-        <Button type="submit" variant="primary" disabled={review.isPending}>
+        <Button type="submit" variant="primary" disabled={review.isPending || blocked}>
           {review.isPending ? "Saving…" : entry.status === "reviewed" ? "Save new review" : "Submit review"}
         </Button>
-        {entry.status === "reviewed" && (
-          <span className="text-xs text-subtle">A new review replaces your earlier answers.</span>
+        {review.isSuccess ? (
+          <span role="status" className="text-xs text-ok">
+            Saved.
+          </span>
+        ) : (
+          entry.status === "reviewed" && (
+            <span className="text-xs text-subtle">A new review replaces your earlier answers.</span>
+          )
         )}
       </div>
     </form>

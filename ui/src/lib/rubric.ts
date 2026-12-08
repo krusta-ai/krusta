@@ -75,7 +75,8 @@ export function buildRubric(drafts: DraftField[]): { rubric: RubricField[] } | {
       case "scale": {
         const min = Number(d.min);
         const max = Number(d.max);
-        if (d.min.trim() === "" || d.max.trim() === "" || !Number.isFinite(min) || !Number.isFinite(max) || min >= max) {
+        const blank = d.min.trim() === "" || d.max.trim() === "";
+        if (blank || !Number.isFinite(min) || !Number.isFinite(max - min) || min >= max) {
           return { error: `${at}: a scale needs numbers with min below max.` };
         }
         kind = { type: "scale", min, max };
@@ -107,6 +108,11 @@ export function buildRubric(drafts: DraftField[]): { rubric: RubricField[] } | {
   return { rubric };
 }
 
+/** Whether the Studio has an input for this kind of field. */
+export function isKnownKind(kind: RubricField["kind"]): boolean {
+  return ["boolean", "scale", "label", "text"].includes(kind.type);
+}
+
 /** A reviewer's answer to one field, as the form holds it (`undefined`: not answered). */
 export type DraftAnswer = boolean | string | undefined;
 
@@ -122,6 +128,11 @@ export function buildAnswers(
 ): { answers: ReviewAnswer[] } | { error: string } {
   const answers: ReviewAnswer[] = [];
   for (const field of rubric) {
+    // A kind this Studio does not know has no input: it cannot be answered here.
+    if (!isKnownKind(field.kind)) {
+      if (field.required) return { error: `${field.name} is a kind of field this Studio cannot answer yet.` };
+      continue;
+    }
     const draft = drafts[field.name];
     const empty = draft === undefined || (typeof draft === "string" && draft.trim() === "");
     if (empty) {
@@ -146,8 +157,6 @@ export function buildAnswers(
     } else if (kind.type === "text" && typeof draft === "string") {
       if (chars(draft) > MAX_TEXT_CHARS) return { error: `${field.name}: the text is too long.` };
       answers.push({ field: field.name, value: { type: "text", text: draft.trim() } });
-    } else if (field.required) {
-      return { error: `${field.name} is a kind of field this Studio cannot answer yet.` };
     }
   }
   if (answers.length === 0) return { error: "Answer at least one field." };
@@ -184,11 +193,13 @@ export function kindLabel(kind: RubricField["kind"]): string {
 
 /** A principal key the server takes: `user:<id>` (no control characters) or `service_account:<id>`. */
 export function isPrincipal(text: string): boolean {
-  if (/^service_account:[A-Za-z0-9_.:-]{1,128}$/.test(text)) return true;
-  const id = text.startsWith("user:") ? text.slice(5) : "";
-  const control = Array.from(id).some((c) => {
+  // An id of the server's id rules: not only dots.
+  if (text.startsWith("service_account:")) return /^service_account:[A-Za-z0-9_.:-]*[A-Za-z0-9_:-][A-Za-z0-9_.:-]*$/.test(text) && text.length <= 144;
+  if (!text.startsWith("user:")) return false;
+  const id = Array.from(text.slice(5));
+  const control = id.some((c) => {
     const code = c.codePointAt(0) ?? 0;
     return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
   });
-  return id.length >= 1 && text.length <= 261 && !control;
+  return id.length >= 1 && id.length <= 256 && !control;
 }

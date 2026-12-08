@@ -31,6 +31,7 @@ describe("buildRubric", () => {
     expect(buildRubric([field({ name: "a" }), field({ name: "a" })])).toEqual({ error: expect.stringMatching(/Field 2/) as string });
     expect(buildRubric([field({ name: "s", kind: "scale", min: "5", max: "1" })])).toHaveProperty("error");
     expect(buildRubric([field({ name: "s", kind: "scale", min: "", max: "1" })])).toHaveProperty("error");
+    expect(buildRubric([field({ name: "s", kind: "scale", min: "-1e308", max: "1e308" })])).toHaveProperty("error");
     expect(buildRubric([field({ name: "l", kind: "label", options: "" })])).toHaveProperty("error");
     expect(buildRubric([field({ name: "l", kind: "label", options: "a\na" })])).toEqual({ error: expect.stringMatching(/twice/) as string });
   });
@@ -65,7 +66,7 @@ describe("buildAnswers", () => {
     expect(buildAnswers(rubric, { helpful: true, quality: "9" }, {})).toEqual({ error: "quality is a number from 1 to 5." });
     expect(buildAnswers(rubric, { helpful: true, quality: "x" }, {})).toHaveProperty("error");
     expect(buildAnswers(rubric, { helpful: true, tone: "loud" }, {})).toHaveProperty("error");
-    expect(buildAnswers([{ name: "v", kind: { type: "voice" }, required: true }], { v: "x" }, {})).toEqual({
+    expect(buildAnswers([{ name: "v", kind: { type: "voice" }, required: true }], {}, {})).toEqual({
       error: "v is a kind of field this Studio cannot answer yet.",
     });
     expect(buildAnswers([{ name: "o", kind: { type: "boolean" } }], {}, {})).toEqual({ error: "Answer at least one field." });
@@ -98,6 +99,9 @@ describe("isPrincipal", () => {
     expect(isPrincipal("user:")).toBe(false);
     expect(isPrincipal("user:a\u0007b")).toBe(false);
     expect(isPrincipal("service_account:has space")).toBe(false);
+    expect(isPrincipal("service_account:..")).toBe(false);
+    expect(isPrincipal(`user:${"😀".repeat(256)}`)).toBe(true);
+    expect(isPrincipal(`user:${"a".repeat(257)}`)).toBe(false);
     expect(isPrincipal("alice")).toBe(false);
   });
 });
