@@ -2,6 +2,9 @@
 //! "Annotation queues"). A backend implements all of them or none, so they run apart from
 //! [`run_all`](super::run_all), through [`run_queues`].
 
+use std::future::Future;
+use std::time::Duration;
+
 use krusta_core::ErrorCode;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
@@ -18,19 +21,25 @@ use krusta_core::trace::{SpanId, TraceId};
 use super::{author, code, tenant};
 
 /// Runs every annotation queue check against stores from `make`.
-pub async fn run_queues<S, F>(make: F)
+///
+/// `wait` must sleep for the given duration, for example `tokio::time::sleep`: one check
+/// adds entries a few milliseconds apart to see them listed oldest first.
+pub async fn run_queues<S, F, W, Fut>(make: F, wait: W)
 where
     S: ScoreStore,
     F: Fn() -> S,
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
 {
     queues_round_trip(make()).await;
     queues_list_newest_first(make()).await;
     deleting_a_queue_deletes_its_entries(make()).await;
-    entries_are_added_once_and_listed_oldest_first(make()).await;
+    entries_are_added_once_and_listed_oldest_first(make(), &wait).await;
     entries_filter_by_status_and_refuse_bad_batches(make()).await;
     entries_are_assigned(make()).await;
     absent_queues_and_entries_are_not_found(make()).await;
     reviews_replace_the_reviewers_records(make()).await;
+    anonymous_reviews_replace_each_other(make()).await;
     broken_reviews_write_nothing(make()).await;
     queues_never_cross_tenants(make()).await;
 }
@@ -274,7 +283,11 @@ async fn deleting_a_queue_deletes_its_entries(store: impl ScoreStore) {
     );
 }
 
-async fn entries_are_added_once_and_listed_oldest_first(store: impl ScoreStore) {
+async fn entries_are_added_once_and_listed_oldest_first<W, Fut>(store: impl ScoreStore, wait: &W)
+where
+    W: Fn(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let t = tenant("queue-entries");
     let q = queue(&t, "q", 1_000);
     put(&store, &q).await;
@@ -316,6 +329,8 @@ async fn entries_are_added_once_and_listed_oldest_first(store: impl ScoreStore) 
         .await
         .expect("submit_review");
     let before = all_entries(&store, &q, None, 10).await;
+    // A later call gets a later `added_at`.
+    wait(Duration::from_millis(5)).await;
     store
         .add_to_queue(
             &t,
@@ -328,28 +343,18 @@ async fn entries_are_added_once_and_listed_oldest_first(store: impl ScoreStore) 
         .await
         .expect("add_to_queue");
     let after = all_entries(&store, &q, None, 1).await;
+    assert_eq!(
+        after[..2],
+        before[..],
+        "a trace already queued is left as it is"
+    );
     assert_eq!(after.len(), 3);
-    assert!(
-        after
-            .windows(2)
-            .all(|pair| (pair[0].added_at, &pair[0].trace_id)
-                < (pair[1].added_at, &pair[1].trace_id)),
-        "oldest first, then by trace id, across pages"
+    assert_eq!(
+        after[2].trace_id,
+        trace(2),
+        "oldest first: the later call comes last"
     );
-    for entry in &before {
-        assert!(
-            after.contains(entry),
-            "a trace already queued is left as it is"
-        );
-    }
-    let added = after
-        .iter()
-        .find(|e| e.trace_id == trace(2))
-        .expect("trace 2 is added");
-    assert!(
-        added.added_at >= before[1].added_at,
-        "the later batch is not older"
-    );
+    assert!(after[2].added_at > before[1].added_at);
 }
 
 async fn entries_filter_by_status_and_refuse_bad_batches(store: impl ScoreStore) {
@@ -525,6 +530,8 @@ async fn reviews_replace_the_reviewers_records(store: impl ScoreStore) {
         .await
         .expect("submit_review");
 
+    let untouched = untouched_records(&store, &q, &ana).await;
+
     // Ana reviews trace 1 again and leaves `tone` out: her old `tone` is gone, the rest stays.
     let second = [answer(&q, "correct", &trace(1), Some(&ana))];
     store
@@ -538,6 +545,17 @@ async fn reviews_replace_the_reviewers_records(store: impl ScoreStore) {
         .cloned()
         .collect();
     assert_eq!(ids(&review_scores(&store, &q).await), ids(&expected));
+    for kept in &untouched {
+        assert_eq!(
+            store
+                .get_score(&t, &kept.id)
+                .await
+                .expect("get_score")
+                .as_ref(),
+            Some(kept),
+            "only this queue's annotations are replaced"
+        );
+    }
     let listed = all_entries(&store, &q, None, 10).await;
     assert!(listed.iter().all(|e| e.status == ReviewStatus::Reviewed));
     assert_eq!(
@@ -553,20 +571,83 @@ async fn reviews_replace_the_reviewers_records(store: impl ScoreStore) {
         .expect("submit_review");
     let expected: Vec<ScoreRecord> = second.iter().chain(&by_bea).cloned().collect();
     assert_eq!(ids(&review_scores(&store, &q).await), ids(&expected));
+}
 
-    // Without authentication there is no reviewer.
+/// Records by `ana` about trace 1 that a review of it in `q` must not touch: her review in
+/// another queue, and her feedback.
+async fn untouched_records(
+    store: &impl ScoreStore,
+    q: &AnnotationQueue,
+    ana: &PrincipalKey,
+) -> [ScoreRecord; 2] {
+    let t = &q.tenant_id;
+    let other = queue(t, "other", 1_000);
+    put(store, &other).await;
+    store
+        .add_to_queue(t, &other.id, &entries([1]))
+        .await
+        .expect("add_to_queue");
+    let elsewhere = answer(&other, "tone", &trace(1), Some(ana));
     store
         .submit_review(
-            &t,
-            &q.id,
-            &trace(2),
-            None,
-            &[answer(&q, "tone", &trace(2), None)],
+            t,
+            &other.id,
+            &trace(1),
+            Some(ana),
+            std::slice::from_ref(&elsewhere),
         )
         .await
+        .expect("submit_review");
+    let feedback = answer(q, "tone", &trace(1), Some(ana));
+    let feedback = ScoreRecord::new(
+        t.clone(),
+        feedback.target,
+        ScoreSource::Feedback,
+        feedback.score,
+        Some(ana.clone()),
+        Timestamp::now(),
+    )
+    .expect("ScoreRecord::new");
+    store
+        .put_scores(t, std::slice::from_ref(&feedback))
+        .await
+        .expect("put_scores");
+
+    [elsewhere, feedback]
+}
+
+async fn anonymous_reviews_replace_each_other(store: impl ScoreStore) {
+    let t = tenant("queue-review-anonymous");
+    let q = queue(&t, "q", 1_000);
+    put(&store, &q).await;
+    store
+        .add_to_queue(&t, &q.id, &entries([2]))
+        .await
+        .expect("add_to_queue");
+    let ana = author("user:ana");
+    let by_ana = [answer(&q, "tone", &trace(2), Some(&ana))];
+    store
+        .submit_review(&t, &q.id, &trace(2), Some(&ana), &by_ana)
+        .await
+        .expect("submit_review");
+    // Without authentication there is no reviewer, and an anonymous review replaces the
+    // earlier anonymous one like any other (a SQL store matches a null author too).
+    let anonymous = [
+        answer(&q, "tone", &trace(2), None),
+        answer(&q, "correct", &trace(2), None),
+    ];
+    store
+        .submit_review(&t, &q.id, &trace(2), None, &anonymous)
+        .await
         .expect("submit_review without a reviewer");
+    store
+        .submit_review(&t, &q.id, &trace(2), None, &anonymous[..1])
+        .await
+        .expect("submit_review without a reviewer");
+    let expected: Vec<ScoreRecord> = by_ana.iter().chain(&anonymous[..1]).cloned().collect();
+    assert_eq!(ids(&review_scores(&store, &q).await), ids(&expected));
     let listed = all_entries(&store, &q, None, 10).await;
-    assert_eq!(listed[1].reviewed_by, None);
+    assert_eq!(listed[0].reviewed_by, None);
 }
 
 async fn broken_reviews_write_nothing(store: impl ScoreStore) {

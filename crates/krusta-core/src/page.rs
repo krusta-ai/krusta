@@ -632,6 +632,34 @@ mod tests {
     }
 
     #[test]
+    fn queue_cursor_lists_newest_first_then_by_id() {
+        let id = |s: &str| crate::id::AnnotationQueueId::try_from(s).unwrap();
+        let cursor = QueueCursor {
+            created_at: Timestamp(10),
+            id: id("aq_5"),
+        };
+        assert!(cursor.is_before(Timestamp(9), &id("aq_1")));
+        assert!(cursor.is_before(Timestamp(10), &id("aq_6")));
+        assert!(!cursor.is_before(Timestamp(10), &id("aq_5")));
+        assert!(!cursor.is_before(Timestamp(10), &id("aq_4")));
+        assert!(!cursor.is_before(Timestamp(11), &id("aq_9")));
+    }
+
+    #[test]
+    fn entry_cursor_lists_oldest_first_then_by_trace() {
+        use crate::trace::TraceId;
+        let cursor = EntryCursor {
+            added_at: Timestamp(10),
+            trace_id: TraceId::from_u128(5),
+        };
+        assert!(cursor.is_before(Timestamp(11), &TraceId::from_u128(1)));
+        assert!(cursor.is_before(Timestamp(10), &TraceId::from_u128(6)));
+        assert!(!cursor.is_before(Timestamp(10), &TraceId::from_u128(5)));
+        assert!(!cursor.is_before(Timestamp(10), &TraceId::from_u128(4)));
+        assert!(!cursor.is_before(Timestamp(9), &TraceId::from_u128(9)));
+    }
+
+    #[test]
     fn trace_cursor_breaks_ties_by_id() {
         use crate::trace::{TraceId, UnixNanos};
         let cursor = TraceCursor {

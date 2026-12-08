@@ -1726,14 +1726,18 @@ pub trait ScoreStore: Send + Sync {
 Cursors are keyset cursors in `krusta_core::page` shared by every backend (rule 34):
 `(name)` for datasets, `(item_id)` for items and item results, `(version)` for versions
 and history, `(created_at, id)` for experiments, scores and queues, `(added_at,
-trace_id)` for queue entries. Queue cursors are `QueueCursor` (`<created_at millis>:<queue id>`) and
-`EntryCursor` (`<added_at millis>:<trace id>`, oldest first). The store-free checks of
-`add_to_queue` and `submit_review` are `feedback::check_entry_batch` and
-`feedback::check_review_batch`: every record of a review must be an `Annotation` record
-of that queue, trace and reviewer (`is_review_record`), else `internal` (the server
-builds them). The entries of one `add_to_queue` call share one `added_at`. Score cursors are `krusta_core::page::ScoreCursor`
+trace_id)` for queue entries. Score cursors are `krusta_core::page::ScoreCursor`
 (`<created_at millis>:<score id>`, newest first, then by id); SQL stores compare ids
 bytewise (`COLLATE "C"` in Postgres, SQLite's default `BINARY`).
+
+Queue cursors are `QueueCursor` (`<created_at millis>:<queue id>`, newest first) and
+`EntryCursor` (`<added_at millis>:<trace id>`, oldest first). The entries of one
+`add_to_queue` call share one `added_at`. The store-free checks of `add_to_queue` and
+`submit_review` are `feedback::check_entry_batch` and `feedback::check_review_batch`:
+every record of a review must be an `Annotation` record of that queue, trace and
+reviewer (`is_review_record`), else `internal` (the server builds them). A review
+without a reviewer replaces the earlier one without a reviewer, so SQL stores match a
+null author with `IS NULL`.
 
 SQL backends keep item revisions in one table keyed by `(tenant_id, dataset_id,
 item_id, version)`; reading version *N* selects, per item, the highest version at most

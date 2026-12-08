@@ -70,6 +70,20 @@ impl Queues {
         }
         Ok(self.entries.entry(key).or_default())
     }
+
+    /// The entries of `queue` (none yet when absent from `entries`), or `not_found` when
+    /// the queue does not exist. Reads add nothing.
+    fn entries(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+    ) -> Result<Option<&HashMap<TraceId, QueueEntry>>> {
+        let key = (tenant.clone(), queue.clone());
+        if !self.queues.contains_key(&key) {
+            return Err(Error::not_found("annotation queue", queue));
+        }
+        Ok(self.entries.get(&key))
+    }
 }
 
 impl fmt::Debug for MemoryScoreStore {
@@ -337,10 +351,11 @@ impl ScoreStore for MemoryScoreStore {
             .as_deref()
             .map(EntryCursor::try_from)
             .transpose()?;
-        let mut queues = lock(&self.queues)?;
+        let queues = lock(&self.queues)?;
         let mut entries: Vec<QueueEntry> = queues
-            .entries_mut(tenant, queue)?
-            .values()
+            .entries(tenant, queue)?
+            .into_iter()
+            .flat_map(HashMap::values)
             .filter(|entry| {
                 status.is_none_or(|status| entry.status == status)
                     && cursor
@@ -382,6 +397,8 @@ impl ScoreStore for MemoryScoreStore {
             ));
         }
         let mut stored = lock(&self.scores)?;
+        // A scan of every score under both locks: fine for a store meant for tests and
+        // development; SQL stores delete by index.
         stored.retain(|(owner, _), record| {
             owner != tenant || !is_review_record(record, queue, trace, reviewer)
         });
