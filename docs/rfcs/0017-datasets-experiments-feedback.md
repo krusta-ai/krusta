@@ -1389,9 +1389,20 @@ pub trait OnlineScoring: Send + Sync + Debug {
 The agent builder takes the scorers and the worker (`AgentBuilder::online_scorer` and
 `AgentBuilder::online_scoring`); `build()` refuses scorers without a worker
 (`invalid_input`) and two scorers with one name (`conflict`). The worker,
-`krusta_evals::OnlineWorker`, implements `OnlineScoring` over a `ScoreStore`, with the
-limits of rule 4. With a `Queue` configured, the worker turns each `OnlineRun` into an
-`OnlineScoreJob` from its own task (`submit` only buffers, since `Queue::enqueue` is
+`krusta_evals::online::OnlineWorker`, implements `OnlineScoring` over a `ScoreStore`, with
+the limits of rule 4: a bounded queue (`capacity`, default 1024), at most `concurrency`
+scorers at once (default 4) and a `timeout` per scorer (default 60 s), all set on its
+builder, where zero is `invalid_input`. A scorer starts only once a permit is free, so a
+busy worker fills its queue and `submit` answers `Full`. Each graded result is written as
+its own `ScoreRecord` (source `online`, no author) in the run's tenant, about the run's
+root span (`ScoreTarget::Trace` with the run id) or, without tracing, the run
+(`ScoreTarget::Run`). The conversation is split into turns at each user message. A
+`not_scorable` result, an error, a timeout or a failed write is counted, never retried;
+`OnlineWorker::stats()` returns the counters (accepted, dropped, scored, not scorable,
+failed, timed out, store errors), the metric of rules 1 and 4.
+
+With a `Queue` configured, the worker turns each `OnlineRun` into an `OnlineScoreJob` from
+its own task (`submit` only buffers, since `Queue::enqueue` is
 async) and drops the in-memory content: the job's consumer reads it back from the stores.
 For a run suspended and then resumed, `OnlineRun` holds the trace and root span of the
 last segment, and the whole run's messages: its input (the thread's history included) and

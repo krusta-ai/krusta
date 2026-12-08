@@ -31,8 +31,8 @@ impl fmt::Debug for Scoring {
 
 impl Scoring {
     /// The hand-off of a completed `run` when at least one scorer selects it: never for a
-    /// run of an experiment (RFC 0017, online scoring rule 8). `input` is what the run started from (history
-    /// included), `new` the messages it added.
+    /// run of an experiment (RFC 0017, online scoring rule 8). `input` is what the run
+    /// started from (history included), `new` the messages it added.
     pub(crate) fn select(
         &self,
         agent: &AgentId,

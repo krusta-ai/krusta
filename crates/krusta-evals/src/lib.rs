@@ -26,6 +26,7 @@ pub mod eval;
 pub mod experiment;
 pub mod judge;
 pub mod judges;
+pub mod online;
 pub mod pipeline;
 pub mod prepare;
 pub mod text;

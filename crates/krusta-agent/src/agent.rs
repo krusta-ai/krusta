@@ -1138,7 +1138,7 @@ impl AgentBuilder {
     }
 
     /// The worker that scores the runs [`online_scorer`](Self::online_scorer)s select,
-    /// such as `krusta_evals::OnlineWorker`. The agent hands each selected run over after
+    /// such as `krusta_evals::online::OnlineWorker`. The agent hands each selected run over after
     /// it completes and its spans are exported, and never waits for it. Scoring is best
     /// effort: a run dropped before its spans are exported is not scored, and a run whose
     /// export failed is still handed over with the spans it had.
