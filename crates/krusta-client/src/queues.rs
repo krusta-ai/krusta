@@ -51,7 +51,8 @@ impl Client {
 
     /// `GET /v1/annotation-queues/{queue_id}/entries`: the queue's entries, oldest first,
     /// only those in `status` when given. `invalid_input` for
-    /// [`ReviewStatus::Unknown`], which no entry can be asked by.
+    /// [`ReviewStatus::Unknown`], which no entry can be asked by; `not_found` for an
+    /// unknown queue.
     pub async fn list_queue_entries(
         &self,
         id: &AnnotationQueueId,
@@ -73,7 +74,8 @@ impl Client {
 
     /// `POST /v1/annotation-queues/{queue_id}/entries`: adds 1 to
     /// [`MAX_QUEUE_BATCH`](krusta_core::feedback::MAX_QUEUE_BATCH) traces (each at most
-    /// once) as `needs_review`. Checked first, as the server checks it (`invalid_input`).
+    /// once) as `needs_review`. Checked first, as the server checks it (`invalid_input`);
+    /// `not_found` for an unknown queue.
     pub async fn add_queue_entries(
         &self,
         id: &AnnotationQueueId,
@@ -88,7 +90,8 @@ impl Client {
     }
 
     /// `PUT /v1/annotation-queues/{queue_id}/entries/{trace_id}/assignee`: sets who should
-    /// review the entry, or clears it with `None`.
+    /// review the entry, or clears it with `None`. `not_found` when the queue is unknown or
+    /// the trace is not in it.
     pub async fn assign_queue_entry(
         &self,
         id: &AnnotationQueueId,
@@ -106,7 +109,9 @@ impl Client {
     /// `POST /v1/annotation-queues/{queue_id}/entries/{trace_id}/review`: the server checks
     /// the answers against the queue's rubric, writes one score per answer with the caller
     /// as reviewer (replacing the caller's earlier review of the entry), and answers the
-    /// entry as stored.
+    /// entry as stored. `not_found` when the queue is unknown or the trace is not in it;
+    /// `invalid_input` when an answer does not fit the rubric or a required one is
+    /// missing.
     pub async fn review_queue_entry(
         &self,
         id: &AnnotationQueueId,

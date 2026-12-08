@@ -189,7 +189,18 @@ async fn a_missing_queue_or_entry_is_not_found() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::NotFound);
 
+    let err = client
+        .list_queue_entries(&missing, None, &page())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+
     let queue = client.create_queue(&new_queue()).await.unwrap();
+    let err = client
+        .assign_queue_entry(&queue.id, &TraceId::from_u128(9), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
     let err = client
         .review_queue_entry(&queue.id, &TraceId::from_u128(9), &review)
         .await
