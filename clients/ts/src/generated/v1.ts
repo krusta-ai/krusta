@@ -792,7 +792,7 @@ export interface paths {
         put?: never;
         /**
          * Add traces to an annotation queue
-         * @description 1 to 1000 traces, each at most once, as `needs_review`. A trace already in the queue is left as it is.
+         * @description 1 to 1000 traces, each at most once, as `needs_review`. A trace already in the queue is left as it is; 404 not_found for an unknown queue.
          */
         post: operations["addQueueEntries"];
         delete?: never;
@@ -838,7 +838,7 @@ export interface paths {
         put?: never;
         /**
          * Review an entry
-         * @description Checks the answers against the queue's rubric (400 invalid_input and nothing written when one does not fit or a required field is missing), writes one score per answer with the caller as reviewer, replacing the caller's earlier review of the entry, and marks the entry reviewed. 404 not_found when the trace is not queued.
+         * @description Checks the answers against the queue's rubric (400 invalid_input and nothing written when one does not fit or a required field is missing), writes one score per answer with the caller as reviewer, replacing the caller's earlier review of the entry, and marks the entry reviewed. 404 not_found when the trace is not queued. Answers the entry as stored, which may already show another reviewer who reviewed it at the same moment.
          */
         post: operations["reviewQueueEntry"];
         delete?: never;

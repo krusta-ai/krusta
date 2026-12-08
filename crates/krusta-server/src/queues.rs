@@ -13,7 +13,8 @@
 //! - `POST /v1/annotation-queues/{id}/entries/{trace_id}/review`: check the answers
 //!   against the rubric, write one score per answer with the caller as reviewer
 //!   (replacing the caller's earlier review of the entry), mark the entry reviewed, and
-//!   answer the entry.
+//!   answer the entry as stored (another reviewer who reviews it at the same moment may
+//!   already show in it).
 
 use std::sync::Arc;
 
@@ -222,13 +223,24 @@ async fn review(
         .get_queue_entry(&tenant, &queue_id, &trace_id)
         .await?
         .ok_or_else(not_queued)?;
-    let records = request.records(&queue, &entry, reviewer.as_ref(), Timestamp::now())?;
+    let now = Timestamp::now();
+    let records = request.records(&queue, &entry, reviewer.as_ref(), now)?;
     store
         .submit_review(&tenant, &queue_id, &trace_id, reviewer.as_ref(), &records)
         .await?;
-    let entry = store
+    // The stored entry, with the `reviewed_at` the store set. The review is written by
+    // now, so if the queue was deleted since or the read fails, answer the entry as it
+    // was marked instead of an error.
+    let stored = store
         .get_queue_entry(&tenant, &queue_id, &trace_id)
-        .await?
-        .ok_or_else(not_queued)?;
-    Ok(Json(entry))
+        .await
+        .ok()
+        .flatten();
+    Ok(Json(stored.unwrap_or_else(|| {
+        let mut marked = entry;
+        marked.status = ReviewStatus::Reviewed;
+        marked.reviewed_by = reviewer;
+        marked.reviewed_at = Some(now);
+        marked
+    })))
 }

@@ -1086,7 +1086,7 @@ paths:
       summary: Add traces to an annotation queue
       description: >
         1 to 1000 traces, each at most once, as `needs_review`. A trace already in the
-        queue is left as it is.
+        queue is left as it is; 404 not_found for an unknown queue.
       requestBody:
         required: true
         content:
@@ -1127,7 +1127,8 @@ paths:
         written when one does not fit or a required field is missing), writes one score
         per answer with the caller as reviewer, replacing the caller's earlier review of
         the entry, and marks the entry reviewed. 404 not_found when the trace is not
-        queued.
+        queued. Answers the entry as stored, which may already show another reviewer who
+        reviewed it at the same moment.
       requestBody:
         required: true
         content:

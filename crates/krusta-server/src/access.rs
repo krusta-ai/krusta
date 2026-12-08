@@ -24,7 +24,7 @@ use crate::scoped::Scoped;
 use crate::traces::timed;
 
 /// Checks that `caller` may use the tenant-wide tools (datasets, experiments, the tenant's
-/// scores, and later annotation queues; RFC 0017, "Who may do what"): with authentication on it
+/// scores and annotation queues; RFC 0017, "Who may do what"): with authentication on it
 /// needs [`ProjectRole::Owner`] at the tenant level (`scope.project_id` is `None`, so the
 /// role covers every project of the tenant), as RFC 0013's span queries do. Any other
 /// caller is `policy_denied`. Without a principal (authentication off) every caller may.

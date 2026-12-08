@@ -468,6 +468,25 @@ async fn queues_are_for_tenant_owners_of_their_tenant() {
             assert_eq!(body["error"]["code"], "policy_denied");
         }
     }
+    // Refused before the body or query is read: a malformed one is still 403.
+    let (status, _) = call(
+        &router,
+        MEMBER,
+        Method::GET,
+        &format!("{queue}/entries?limit=abc"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &router,
+        MEMBER,
+        Method::POST,
+        &format!("{queue}/entries"),
+        Some(json!([1])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = call(&router, None, Method::GET, "/v1/annotation-queues", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -517,4 +536,29 @@ async fn without_a_score_store_the_routes_are_unsupported() {
     let (status, body) = call(&router, OWNER, Method::GET, "/v1/annotation-queues", None).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
     assert_eq!(body["error"]["code"], "unsupported");
+}
+
+/// With authentication off (`krusta dev`) there is no principal: anyone may use the
+/// queues, and a review has no reviewer.
+#[tokio::test]
+async fn without_authentication_reviews_are_anonymous() {
+    let router = Server::builder()
+        .store(Arc::new(MemoryStore::default()))
+        .scores(Arc::new(MemoryScoreStore::default()))
+        .build()
+        .unwrap()
+        .router();
+    let id = create(&router, None).await;
+    assert_eq!(add(&router, None, &id, &[1]).await, StatusCode::NO_CONTENT);
+    let (status, entry) = call(
+        &router,
+        None,
+        Method::POST,
+        &format!("/v1/annotation-queues/{id}/entries/{}/review", trace(1)),
+        Some(review_body(true, 3.0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(entry["status"], "reviewed");
+    assert_eq!(entry.get("reviewed_by"), None);
 }

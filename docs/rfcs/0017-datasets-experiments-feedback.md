@@ -1797,6 +1797,9 @@ pub struct ItemWriteResult {
 | `GET, POST /annotation-queues`, `GET, DELETE /annotation-queues/{id}` | queues |
 | `GET, POST /annotation-queues/{id}/entries`, `PUT /annotation-queues/{id}/entries/{trace}/assignee`, `POST /annotation-queues/{id}/entries/{trace}/review` | entries, assignment, review |
 
+The annotation queue routes answer `201` with the queue on create, `200` with the
+reviewed entry on review, and `204` on adding entries, assigning and deleting.
+
 `PUT /scores/{id}` changes only `comment`, `metadata` and, for `Feedback` and
 `Annotation` records, the value; `source`, `target` and `author` never change. Who may change or delete a record is
 under "Who may do what" below.
