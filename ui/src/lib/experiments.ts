@@ -53,14 +53,35 @@ export function itemScore(result: ItemResult | null | undefined, scorer: string)
 export type Change = "improved" | "regressed" | "unchanged" | "none";
 
 /**
- * How `value` compares with `baseline` in `direction`, like the server counts it:
- * `none` without both values or with an `unknown` direction.
+ * How `value` compares with `baseline` in `direction`, like the server counts it: `none`
+ * without both values, `unchanged` within the tolerance, and otherwise `none` when the
+ * direction is `unknown` (RFC 0017: it counts no item as better or worse).
  */
 export function change(baseline: number | undefined, value: number | undefined, direction: ScoreDirection): Change {
-  if (baseline === undefined || value === undefined || direction === "unknown") return "none";
+  if (baseline === undefined || value === undefined) return "none";
   const delta = value - baseline;
-  if (Math.abs(delta) < SAME) return "unchanged";
+  if (Math.abs(delta) <= SAME) return "unchanged";
+  if (direction === "unknown") return "none";
   return (delta > 0) === (direction === "higher_is_better") ? "improved" : "regressed";
+}
+
+/**
+ * When to refetch an experiment's item results (`false`: not now). While the experiment
+ * runs, poll every `ms`, with one page loaded only (a refetch reloads every page). Once
+ * it ended, refetch until the items were fetched after the end was seen
+ * (`experimentUpdatedAt`, both times from this browser's clock), so the last results
+ * that finished between two polls always show up.
+ */
+export function itemsPoll(
+  status: ExperimentStatus | undefined,
+  experimentUpdatedAt: number,
+  itemsUpdatedAt: number,
+  pages: number,
+  ms: number,
+): number | false {
+  if (status === undefined) return false;
+  if (!isTerminal(status)) return pages <= 1 ? ms : false;
+  return itemsUpdatedAt <= experimentUpdatedAt ? ms : false;
 }
 
 /** A tone for a change: better is `ok`, worse is `error`. */
@@ -92,6 +113,14 @@ export function comparedIds(search: CompareSearch): { baseline: string; others: 
   if (others.length === 0) return { error: "Pick at least one experiment to compare with the baseline." };
   if (others.length > MAX_COMPARED) return { error: `Compare at most ${MAX_COMPARED} experiments with a baseline.` };
   return { baseline, others };
+}
+
+/** Reads the experiments page's search: a dataset filter, and an experiment picked first. */
+export function experimentsSearch(search: Record<string, unknown>): { dataset?: string; pick?: string } {
+  const out: { dataset?: string; pick?: string } = {};
+  if (typeof search.dataset === "string" && search.dataset !== "") out.dataset = search.dataset;
+  if (typeof search.pick === "string" && search.pick !== "") out.pick = search.pick;
+  return out;
 }
 
 /** Reads the comparison page's search (strings only). */

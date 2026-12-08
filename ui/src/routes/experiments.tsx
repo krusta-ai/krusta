@@ -20,11 +20,17 @@ const td = "h-[50px] border-t border-border px-3";
 
 /** Experiments of the tenant, newest first; pick some to compare. */
 export function ExperimentsPage() {
-  const { dataset } = useSearch({ from: "/experiments" });
+  const { dataset, pick } = useSearch({ from: "/experiments" });
+  // Keyed by the filter: picks made under another dataset never carry over.
+  return <ExperimentsView key={dataset ?? ""} dataset={dataset} pick={pick} />;
+}
+
+function ExperimentsView({ dataset, pick }: { dataset: string | undefined; pick: string | undefined }) {
   const navigate = useNavigate({ from: "/experiments" });
   const now = useNow(15_000);
-  // Picked for comparison, in the order picked: the first is the baseline.
-  const [picked, setPicked] = useState<string[]>([]);
+  // Picked for comparison, in the order picked: the first is the baseline. `pick` (from
+  // an experiment's "Compare with…") starts as the baseline.
+  const [picked, setPicked] = useState<string[]>(pick === undefined ? [] : [pick]);
   const experiments = useInfiniteQuery({
     queryKey: [...EXPERIMENTS_KEY, "list", dataset ?? null],
     queryFn: ({ pageParam, signal }) => listExperiments({ dataset_id: dataset, limit: 50, cursor: pageParam }, signal),

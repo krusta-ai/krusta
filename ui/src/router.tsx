@@ -1,7 +1,7 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import { studioConfig } from "./api/client";
 import { datasetSearch } from "./lib/dataset-search";
-import { compareSearch } from "./lib/experiments";
+import { compareSearch, experimentsSearch } from "./lib/experiments";
 import { Layout } from "./routes/layout";
 
 // Pages load on first visit (or on hover, with intent preloading) to keep the first
@@ -72,8 +72,7 @@ const datasetRoute = createRoute({
 const experimentsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/experiments",
-  validateSearch: (search: Record<string, unknown>): { dataset?: string } =>
-    typeof search.dataset === "string" && search.dataset !== "" ? { dataset: search.dataset } : {},
+  validateSearch: experimentsSearch,
   component: ExperimentsPage,
 });
 

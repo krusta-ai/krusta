@@ -10,7 +10,16 @@ import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/
 import { StoreError } from "@/components/store-error";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/input";
-import { change, changeTone, comparedIds, formatDelta, itemScore, targetLabel, type Change } from "@/lib/experiments";
+import {
+  change,
+  changeTone,
+  comparedIds,
+  formatDelta,
+  isTerminal,
+  itemScore,
+  targetLabel,
+  type Change,
+} from "@/lib/experiments";
 import { formatScore } from "@/lib/scores";
 import { cn } from "@/lib/utils";
 
@@ -83,7 +92,7 @@ export function ExperimentComparePage() {
       <PageBody>
         <PageTitle
           title="Compare experiments"
-          subtitle="Each experiment against the baseline, on the items they share. Green is better than the baseline, red is worse."
+          subtitle="Each experiment against the baseline, item by item: an item missing from an experiment shows a dash. Green is better than the baseline, red is worse."
         />
         {"error" in ids && (
           <EmptyState title={ids.error}>
@@ -95,14 +104,28 @@ export function ExperimentComparePage() {
           </EmptyState>
         )}
         {comparison.isPending && "baseline" in ids && <p className="text-subtle">Comparing…</p>}
-        {comparison.isError && <StoreError error={comparison.error} noun="experiment" />}
+        {comparison.isError && !comparison.isFetchNextPageError && (
+          <StoreError error={comparison.error} noun="experiment" />
+        )}
         {first !== undefined && (
           <>
             <ExperimentHeader experiments={experiments} onBaseline={setBaseline} />
+            {experiments.some((e) => !isTerminal(e.status)) && (
+              <div className="flex flex-wrap items-center gap-3 text-subtle">
+                Some experiments are still running: this shows their results so far.
+                <Button
+                  size="sm"
+                  disabled={comparison.isFetching}
+                  onClick={() => {
+                    void comparison.refetch();
+                  }}
+                >
+                  {comparison.isFetching ? "Refreshing…" : "Refresh"}
+                </Button>
+              </div>
+            )}
             {scorers.length === 0 ? (
-              <EmptyState title="The baseline has no scores to compare.">
-                Only the baseline's scorers are compared; it scored no item.
-              </EmptyState>
+              <EmptyState title="No scorer to compare.">Only the baseline&apos;s scorers are compared.</EmptyState>
             ) : (
               <ScorerTable experiments={experiments} scorers={scorers} />
             )}
@@ -163,6 +186,9 @@ export function ExperimentComparePage() {
                                   className={cn(td, "text-right text-xs", CHANGE_CLASS[changeTone(rowChanges[i] ?? "none")])}
                                 >
                                   <ResultCell result={r} scorer={shown.scorer} />
+                                  {(rowChanges[i] === "improved" || rowChanges[i] === "regressed") && i > 0 && (
+                                    <span className="sr-only"> ({rowChanges[i]} from the baseline)</span>
+                                  )}
                                 </td>
                               ))}
                             </tr>
@@ -236,6 +262,7 @@ function ExperimentHeader({ experiments, onBaseline }: { experiments: Experiment
             ) : (
               <button
                 type="button"
+                aria-label={`Make ${e.name} the baseline`}
                 onClick={() => {
                   onBaseline(e.id);
                 }}
@@ -315,9 +342,17 @@ function ScorerCell({ comparison: s, index }: { comparison: ScorerComparison; in
         )}
       </span>
       {index > 0 && (
-        <span className="text-[11px] text-subtle">
+        <span
+          className="text-[11px] text-subtle"
+          title={`${s.improved[index] ?? 0} improved, ${s.regressed[index] ?? 0} regressed, ${s.unchanged[index] ?? 0} unchanged`}
+        >
+          <span className="sr-only">
+            {s.improved[index] ?? 0} improved, {s.regressed[index] ?? 0} regressed, {s.unchanged[index] ?? 0} unchanged
+          </span>
+          <span aria-hidden>
           <span className="text-ok">{s.improved[index] ?? 0}↑</span> <span className="text-error">{s.regressed[index] ?? 0}↓</span>{" "}
           {s.unchanged[index] ?? 0}=
+          </span>
         </span>
       )}
     </div>

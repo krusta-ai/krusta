@@ -282,7 +282,7 @@ export function getExperiment(experimentId: string, signal?: AbortSignal): Promi
   return getJson(`/experiments/${encodeURIComponent(experimentId)}`, signal);
 }
 
-/** `GET /v1/experiments/{experiment_id}/items`: item results in the order they finished. */
+/** `GET /v1/experiments/{experiment_id}/items`: item results by item id. */
 export function listExperimentItems(
   experimentId: string,
   params: { limit?: number; cursor?: string | undefined },

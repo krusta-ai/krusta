@@ -12,7 +12,7 @@ import { StoreError } from "@/components/store-error";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { isTerminal, itemScore, progress, targetLabel } from "@/lib/experiments";
+import { isTerminal, itemScore, itemsPoll, progress, targetLabel } from "@/lib/experiments";
 import { formatDuration } from "@/lib/trace";
 import { cn } from "@/lib/utils";
 
@@ -28,7 +28,9 @@ export function ExperimentPage() {
   const experiment = useQuery({
     queryKey: [...EXPERIMENTS_KEY, "get", experimentId],
     queryFn: ({ signal }) => getExperiment(experimentId, signal),
-    refetchInterval: (q) => (q.state.data && !isTerminal(q.state.data.status) ? POLL_MS : false),
+    // Stops on an error too: an experiment deleted elsewhere is not polled into 404s.
+    refetchInterval: (q) =>
+      q.state.error === null && q.state.data && !isTerminal(q.state.data.status) ? POLL_MS : false,
   });
   const running = experiment.data !== undefined && !isTerminal(experiment.data.status);
   const items = useInfiniteQuery({
@@ -38,7 +40,15 @@ export function ExperimentPage() {
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor,
     enabled: experiment.isSuccess,
-    refetchInterval: (q) => (running && (q.state.data?.pages.length ?? 0) <= 1 ? POLL_MS : false),
+    refetchInterval: (q) =>
+      q.state.error === null &&
+      itemsPoll(
+        experiment.data?.status,
+        experiment.dataUpdatedAt,
+        q.state.dataUpdatedAt,
+        q.state.data?.pages.length ?? 0,
+        POLL_MS,
+      ),
   });
   const results = items.data?.pages.flatMap((p) => p.items) ?? [];
   const name = experiment.data?.name ?? experimentId;
@@ -131,7 +141,7 @@ function Summary({ experiment: e, directions }: { experiment: Experiment; direct
         }
       >
         <Button variant="secondary" asChild>
-          <Link to="/experiments" search={{ dataset: e.dataset_id }}>
+          <Link to="/experiments" search={{ dataset: e.dataset_id, pick: e.id }}>
             <GitCompare aria-hidden />
             Compare with…
           </Link>
@@ -315,7 +325,7 @@ function ResultDetail({ result: r }: { result: ItemResult }) {
   );
 }
 
-/** Cancel while it runs; delete with an inline confirmation once it ended. */
+/** Cancel while it runs; delete with an inline confirmation. */
 function Actions({ experiment: e }: { experiment: Experiment }) {
   const [confirming, setConfirming] = useState(false);
   const queryClient = useQueryClient();
@@ -334,34 +344,34 @@ function Actions({ experiment: e }: { experiment: Experiment }) {
       await queryClient.invalidateQueries({ queryKey: [...EXPERIMENTS_KEY, "list"] });
     },
   });
-  if (!isTerminal(e.status)) {
+  if (!confirming) {
     return (
       <div className="flex items-center gap-2">
         {cancel.isError && <span className="text-xs text-error">{cancel.error.message}</span>}
+        {!isTerminal(e.status) && (
+          <Button
+            variant="ghost"
+            disabled={e.cancel_requested === true || cancel.isPending}
+            onClick={() => {
+              cancel.mutate();
+            }}
+          >
+            <Square aria-hidden />
+            {e.cancel_requested === true ? "Cancelling…" : "Cancel"}
+          </Button>
+        )}
+        {/* Also offered while it runs: the server deletes one whose server stopped, and
+            answers a conflict (shown) while it really runs. */}
         <Button
           variant="ghost"
-          disabled={e.cancel_requested === true || cancel.isPending}
           onClick={() => {
-            cancel.mutate();
+            setConfirming(true);
           }}
         >
-          <Square aria-hidden />
-          {e.cancel_requested === true ? "Cancelling…" : "Cancel"}
+          <Trash2 aria-hidden />
+          Delete
         </Button>
       </div>
-    );
-  }
-  if (!confirming) {
-    return (
-      <Button
-        variant="ghost"
-        onClick={() => {
-          setConfirming(true);
-        }}
-      >
-        <Trash2 aria-hidden />
-        Delete
-      </Button>
     );
   }
   return (

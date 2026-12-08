@@ -5,9 +5,11 @@ import {
   changeTone,
   comparedIds,
   compareSearch,
+  experimentsSearch,
   formatDelta,
   isTerminal,
   itemScore,
+  itemsPoll,
   progress,
   targetLabel,
 } from "./experiments";
@@ -53,11 +55,21 @@ describe("experiments", () => {
     expect(change(0.5, 0.8, "higher_is_better")).toBe("improved");
     expect(change(0.5, 0.8, "lower_is_better")).toBe("regressed");
     expect(change(0.5, 0.5 + 1e-12, "higher_is_better")).toBe("unchanged");
+    expect(change(0.5, 0.5, "unknown")).toBe("unchanged");
     expect(change(undefined, 0.8, "higher_is_better")).toBe("none");
     expect(change(0.5, 0.8, "unknown")).toBe("none");
     expect(changeTone("improved")).toBe("ok");
     expect(changeTone("regressed")).toBe("error");
     expect(changeTone("none")).toBe("muted");
+  });
+
+  it("polls item results until they were fetched after the end", () => {
+    expect(itemsPoll("running", 100, 90, 1, 2000)).toBe(2000);
+    expect(itemsPoll("running", 100, 90, 2, 2000)).toBe(false);
+    // Ended at 100 (seen then); the items were fetched before: once more, even with pages.
+    expect(itemsPoll("completed", 100, 90, 3, 2000)).toBe(2000);
+    expect(itemsPoll("completed", 100, 101, 1, 2000)).toBe(false);
+    expect(itemsPoll(undefined, 0, 0, 0, 2000)).toBe(false);
   });
 
   it("formats deltas", () => {
@@ -72,5 +84,6 @@ describe("experiments", () => {
     expect(comparedIds({ baseline: "a", with: "a" })).toHaveProperty("error");
     expect(comparedIds({ baseline: "a", with: "1,2,3,4,5,6,7,8,9,10" })).toHaveProperty("error");
     expect(compareSearch({ baseline: "a", with: 3 })).toEqual({ baseline: "a" });
+    expect(experimentsSearch({ dataset: "ds_1", pick: "", other: 1 })).toEqual({ dataset: "ds_1" });
   });
 });
