@@ -38,10 +38,11 @@ use crate::trace::TraceId;
 ///   then by id) and `delete_queue` work in the queue's tenant; deleting a queue deletes
 ///   its entries and keeps the scores its reviews wrote (they are about traces).
 /// - `add_to_queue` adds 1 to [`MAX_QUEUE_BATCH`](crate::feedback::MAX_QUEUE_BATCH)
-///   traces, each at most once, as `needs_review` with `added_at` set by the store; a
-///   trace already in the queue is left as it is. An entry is keyed by its trace.
+///   traces, each at most once, as `needs_review` with `added_at` set by the store (the
+///   same for every entry of one call); a trace already in the queue is left as it is.
+///   An entry is keyed by its trace.
 /// - `assign` sets or clears `assigned_to`; `list_queue_entries` lists oldest `added_at`
-///   first, then by trace id, optionally only one status.
+///   first, then by trace id, optionally only one status (`Unknown` is `invalid_input`).
 /// - `submit_review`, in one atomic step, deletes the
 ///   [`Annotation`](crate::feedback::ScoreSource::Annotation) records of this queue,
 ///   reviewer and trace, writes `scores` (the rules of `put_scores`), and marks the entry

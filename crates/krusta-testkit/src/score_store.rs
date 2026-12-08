@@ -26,6 +26,10 @@ use krusta_core::time::Timestamp;
 use krusta_core::trace::{SpanId, TraceId};
 use serde_json::json;
 
+mod queues;
+
+pub use queues::run_queues;
+
 /// Runs every check against stores from `make`.
 pub async fn run_all<S, F>(make: F)
 where

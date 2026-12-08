@@ -275,6 +275,8 @@ async fn memory_score_store_conforms() {
     krusta_testkit::score_store::run_all(MemoryScoreStore::new).await;
     let shared: Arc<dyn krusta_core::connector::ScoreStore> = Arc::new(MemoryScoreStore::new());
     krusta_testkit::score_store::run_all(|| shared.clone()).await;
+    krusta_testkit::score_store::run_queues(MemoryScoreStore::new).await;
+    krusta_testkit::score_store::run_queues(|| shared.clone()).await;
 }
 
 #[tokio::test]

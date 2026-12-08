@@ -26,6 +26,7 @@ pub use queue::{
     AddEntriesRequest, AnnotationQueue, AnswerValue, AssignRequest, CreateQueueRequest,
     EntryTarget, MAX_LABEL_OPTIONS, MAX_QUEUE_BATCH, MAX_QUEUE_NAME_CHARS, MAX_RUBRIC_FIELDS,
     QueueEntry, ReviewAnswer, ReviewRequest, ReviewStatus, RubricField, RubricKind,
+    check_entry_batch, check_review_batch, is_review_record,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

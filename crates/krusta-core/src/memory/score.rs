@@ -10,12 +10,15 @@ use super::lock;
 use crate::connector::ScoreStore;
 use crate::error::{Error, Result};
 use crate::feedback::{
-    ScoreFilter, ScoreRecord, ScoreTarget, check_experiment_batch, check_prune_limit,
-    check_score_batch,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord, ScoreTarget,
+    check_entry_batch, check_experiment_batch, check_prune_limit, check_review_batch,
+    check_score_batch, is_review_record,
 };
-use crate::id::{DatasetItemId, ExperimentId, ScoreId, TenantId};
-use crate::page::{Page, PageRequest, ScoreCursor};
+use crate::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use crate::page::{EntryCursor, Page, PageRequest, QueueCursor, ScoreCursor};
+use crate::principal::PrincipalKey;
 use crate::time::Timestamp;
+use crate::trace::TraceId;
 
 /// A [`ScoreStore`] in process memory. Data is lost on exit.
 ///
@@ -43,6 +46,30 @@ use crate::time::Timestamp;
 #[derive(Default)]
 pub struct MemoryScoreStore {
     scores: Mutex<HashMap<(TenantId, ScoreId), ScoreRecord>>,
+    /// Annotation queues and their entries. Locked before `scores` when both are held.
+    queues: Mutex<Queues>,
+}
+
+/// The annotation queues of every tenant, each with its entries by trace.
+#[derive(Default)]
+struct Queues {
+    queues: HashMap<(TenantId, AnnotationQueueId), AnnotationQueue>,
+    entries: HashMap<(TenantId, AnnotationQueueId), HashMap<TraceId, QueueEntry>>,
+}
+
+impl Queues {
+    /// The entries of `queue`, or `not_found` when the queue does not exist.
+    fn entries_mut(
+        &mut self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+    ) -> Result<&mut HashMap<TraceId, QueueEntry>> {
+        let key = (tenant.clone(), queue.clone());
+        if !self.queues.contains_key(&key) {
+            return Err(Error::not_found("annotation queue", queue));
+        }
+        Ok(self.entries.entry(key).or_default())
+    }
 }
 
 impl fmt::Debug for MemoryScoreStore {
@@ -194,6 +221,179 @@ impl ScoreStore for MemoryScoreStore {
             stored.remove(key);
         }
         Ok(u64::try_from(old.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
+        queue.validate()?;
+        lock(&self.queues)?
+            .queues
+            .insert((queue.tenant_id.clone(), queue.id.clone()), queue.clone());
+        Ok(())
+    }
+
+    async fn get_queue(
+        &self,
+        tenant: &TenantId,
+        id: &AnnotationQueueId,
+    ) -> Result<Option<AnnotationQueue>> {
+        Ok(lock(&self.queues)?
+            .queues
+            .get(&(tenant.clone(), id.clone()))
+            .cloned())
+    }
+
+    async fn list_queues(
+        &self,
+        tenant: &TenantId,
+        page: &PageRequest,
+    ) -> Result<Page<AnnotationQueue>> {
+        let cursor = page
+            .cursor
+            .as_deref()
+            .map(QueueCursor::try_from)
+            .transpose()?;
+        let mut queues: Vec<AnnotationQueue> = lock(&self.queues)?
+            .queues
+            .iter()
+            .filter(|((owner, _), queue)| {
+                owner == tenant
+                    && cursor
+                        .as_ref()
+                        .is_none_or(|cursor| cursor.is_before(queue.created_at, &queue.id))
+            })
+            .map(|(_, queue)| queue.clone())
+            .collect();
+        queues.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let (items, next_cursor) =
+            page.split_overfetch(queues, |last| QueueCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()> {
+        let key = (tenant.clone(), id.clone());
+        let mut queues = lock(&self.queues)?;
+        queues.queues.remove(&key);
+        queues.entries.remove(&key);
+        Ok(())
+    }
+
+    async fn add_to_queue(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        traces: &[EntryTarget],
+    ) -> Result<()> {
+        check_entry_batch(traces)?;
+        let now = Timestamp::now();
+        let mut queues = lock(&self.queues)?;
+        let entries = queues.entries_mut(tenant, queue)?;
+        for target in traces {
+            entries.entry(target.trace_id.clone()).or_insert_with(|| {
+                QueueEntry::new(
+                    queue.clone(),
+                    target.trace_id.clone(),
+                    target.span_id.clone(),
+                    now,
+                )
+            });
+        }
+        Ok(())
+    }
+
+    async fn assign(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        to: Option<&PrincipalKey>,
+    ) -> Result<()> {
+        let mut queues = lock(&self.queues)?;
+        let entry = queues
+            .entries_mut(tenant, queue)?
+            .get_mut(trace)
+            .ok_or_else(|| Error::not_found("queue entry", trace))?;
+        entry.assigned_to = to.cloned();
+        Ok(())
+    }
+
+    async fn list_queue_entries(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        status: Option<ReviewStatus>,
+        page: &PageRequest,
+    ) -> Result<Page<QueueEntry>> {
+        if status == Some(ReviewStatus::Unknown) {
+            return Err(Error::invalid_input(
+                "cannot list entries of an unknown status",
+            ));
+        }
+        let cursor = page
+            .cursor
+            .as_deref()
+            .map(EntryCursor::try_from)
+            .transpose()?;
+        let mut queues = lock(&self.queues)?;
+        let mut entries: Vec<QueueEntry> = queues
+            .entries_mut(tenant, queue)?
+            .values()
+            .filter(|entry| {
+                status.is_none_or(|status| entry.status == status)
+                    && cursor
+                        .as_ref()
+                        .is_none_or(|cursor| cursor.is_before(entry.added_at, &entry.trace_id))
+            })
+            .cloned()
+            .collect();
+        drop(queues);
+        entries.sort_by(|a, b| {
+            a.added_at
+                .cmp(&b.added_at)
+                .then_with(|| a.trace_id.cmp(&b.trace_id))
+        });
+        let (items, next_cursor) =
+            page.split_overfetch(entries, |last| EntryCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn submit_review(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        reviewer: Option<&PrincipalKey>,
+        scores: &[ScoreRecord],
+    ) -> Result<()> {
+        check_review_batch(tenant, queue, trace, reviewer, scores)?;
+        let now = Timestamp::now();
+        // Both locks, queues first, so the review is one step for every reader.
+        let mut queues = lock(&self.queues)?;
+        let entry = queues
+            .entries_mut(tenant, queue)?
+            .get_mut(trace)
+            .ok_or_else(|| Error::not_found("queue entry", trace))?;
+        if entry.status == ReviewStatus::Unknown {
+            return Err(Error::unsupported(
+                "an entry in a status this version does not know cannot be reviewed",
+            ));
+        }
+        let mut stored = lock(&self.scores)?;
+        stored.retain(|(owner, _), record| {
+            owner != tenant || !is_review_record(record, queue, trace, reviewer)
+        });
+        for score in scores {
+            let key = (tenant.clone(), score.id.clone());
+            let record = keep_created_at(stored.get(&key), score);
+            stored.insert(key, record);
+        }
+        entry.status = ReviewStatus::Reviewed;
+        entry.reviewed_by = reviewer.cloned();
+        entry.reviewed_at = Some(now);
+        Ok(())
     }
 }
 
