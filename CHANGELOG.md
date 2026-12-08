@@ -56,7 +56,7 @@ Pre-releases may break anything: depend on `krusta = "=0.1.0-alpha.1"`.
 - krusta-core: append-only audit events and AuditSink (#707)
 - krusta-core: Observe query types and the `TraceStore` trait (#721); `MemoryTraceStore`, `StoreExporter` and the trace store suite (#728); observability events and the `EventExporter` trait (#737)
 - krusta-core: run journal methods on `RunStore` (#688), kept in `MemoryStore` (#750); `journal_seq` and `state_version` on `Checkpoint` (#755)
-- krusta-core: score types and the `Scorer` trait (#723); score records, feedback requests and score ids (#787); `ScoreStore` with a memory backend and suite (#796); the score observe event (#808); the score aggregation query and `ScoreStore::score_stats` (#850), answered by the memory store, with a stats suite (#853)
+- krusta-core: score types and the `Scorer` trait (#723); score records, feedback requests and score ids (#787); `ScoreStore` with a memory backend and suite (#796); the score observe event (#808); the score aggregation query and `ScoreStore::score_stats` (#850), answered by the memory store, with a stats suite (#853), and in SQL by SQLite and Postgres (#857)
 - krusta-core: dataset types (#738) and `DatasetStore` with a memory backend (#749)
 - krusta-core: experiments: the `mock_failed` error code (#813), `MockSet` and item failure types (#814), tool mocks and the experiment item on runs (#815), experiment records, item results and comparisons (#818, #820), `ExperimentStore` with a suite and memory backend (#819)
 - krusta-core: online scoring types (#833), filters and run sampling (#834) and hand-off types (#836); annotation queue types and store methods (#843), kept in the memory score store (#844), with reads of one entry (#847)
@@ -130,12 +130,13 @@ Pre-releases may break anything: depend on `krusta = "=0.1.0-alpha.1"`.
 
 ### Security
 
+- krusta-server: listing pages are filled so a cursor only follows items the caller was given, and never skips past items hidden from them (#854)
 - krusta-server: trim API tokens before hashing and reject non-header tokens (#258); scope stored runs (#283) and threads, messages and traces (#315) to their owner
 - krusta-postgres: parse sslmode properly and set pool timeouts (#270)
 
 ### Documentation
 
-- RFCs 0001 to 0007 and 0010 to 0012, kept in line with the code (#185, #186, #187, #206, #285, #304, #306, #334, #484, #487, #488, #498, #499, #511, #513, #525, #528, #530, #544, #545, #546, #549, #557, #559, #568, #573, #598, #655, #694)
+- RFCs 0001 to 0007 and 0010 to 0012, kept in line with the code (#185, #186, #187, #206, #285, #304, #306, #334, #484, #487, #488, #498, #499, #511, #513, #525, #528, #530, #544, #545, #546, #549, #557, #559, #568, #573, #598, #655, #694, #852)
 - RFCs 0013 to 0018: the Observe store and trace queries (0013, #710, #809), the span model and trace context (0014, #715), observability event export (0015, #722), scorers and evals (0016, #713), datasets, experiments, online scoring and feedback (0017, #714, #790, #842) and the Studio API (0018, #729, #730); RFC 0006 reads traces through the `TraceStore` (#719)
 - krusta-server: unknown routes under /v1 answer route_not_found, so clients tell them apart from a missing resource (#310)
 - krusta-core: VectorStore backends may reject Or and Not filters with unsupported (#330); connector docs brought up to date (#664)
