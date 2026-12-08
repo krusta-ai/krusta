@@ -9,7 +9,7 @@ use krusta_core::ErrorCode;
 use krusta_core::connector::RunStore;
 use krusta_core::feedback::{
     FeedbackRequest, FeedbackValue, ScoreAggregateQuery, ScoreDimension, ScoreFilter, ScoreMeasure,
-    ScoreSourceKind, ScoreTarget,
+    ScoreSourceKind, ScoreTarget, ScoreUpdate,
 };
 use krusta_core::id::{AgentId, AnnotationQueueId, ExperimentId, ScorerName};
 use krusta_core::memory::{MemoryScoreStore, MemoryStore};
@@ -32,6 +32,7 @@ async fn start() -> (Client, Run) {
     let server = Server::builder()
         .store(store)
         .scores(Arc::new(MemoryScoreStore::default()))
+        .scorer(Arc::new(krusta_evals::checks::equals_expected()))
         .build()
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -225,4 +226,45 @@ async fn scores_are_aggregated() {
     );
     assert_eq!(result.rows[0].values, vec![Some(1.0), Some(1.0)]);
     assert!(!result.truncated);
+}
+
+#[tokio::test]
+async fn feedback_is_updated() {
+    let (client, run) = start().await;
+    let sent = client
+        .send_feedback(&[thumbs(true)
+            .with_run(run.id.clone())
+            .with_comment("Spot on.")])
+        .await
+        .unwrap();
+    let id = sent.scores[0].id.clone();
+    let update = ScoreUpdate::new()
+        .with_value(FeedbackValue::Boolean { value: false })
+        .with_comment("Wrong order number.");
+    let changed = client.update_score(&id, &update).await.unwrap();
+    assert_eq!(changed.id, id);
+    assert_eq!(changed.comment.as_deref(), Some("Wrong order number."));
+    assert_eq!(changed.score.value, krusta_core::score::ScoreValue::ZERO);
+    assert_eq!(client.get_score(&id).await.unwrap(), Some(changed));
+
+    // An update that clears the comment keeps the value.
+    let cleared = client.update_score(&id, &ScoreUpdate::new()).await.unwrap();
+    assert_eq!(cleared.comment, None);
+    assert_eq!(cleared.score.value, krusta_core::score::ScoreValue::ZERO);
+
+    client.delete_score(&id).await.unwrap();
+    let missing = client
+        .update_score(&id, &ScoreUpdate::new())
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn registered_scorers_are_listed() {
+    let (client, _) = start().await;
+    let scorers = client.list_scorers().await.unwrap();
+    let names: Vec<&str> = scorers.items.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["equals_expected"]);
+    assert_eq!(scorers.next_cursor, None);
 }

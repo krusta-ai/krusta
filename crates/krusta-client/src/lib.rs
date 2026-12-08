@@ -43,6 +43,7 @@
 
 mod datasets;
 mod experiments;
+mod queues;
 mod scores;
 mod sse;
 mod stream;

@@ -4,7 +4,10 @@
 use krusta_client::{Client, ExperimentStream, RunStream};
 use krusta_core::api::CreateRunRequest;
 use krusta_core::experiment::CreateExperimentRequest;
-use krusta_core::id::{AgentId, ExperimentId, RunId};
+use krusta_core::feedback::{AddEntriesRequest, CreateQueueRequest, ReviewRequest, ScoreUpdate};
+use krusta_core::id::{AgentId, AnnotationQueueId, ExperimentId, RunId, ScoreId};
+use krusta_core::page::PageRequest;
+use krusta_core::trace::TraceId;
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -30,4 +33,30 @@ fn experiment_futures_are_send(
 ) {
     assert_send(&client.start_experiment(req));
     assert_send(&client.stream_experiment_events(experiment, None));
+}
+
+#[expect(dead_code, reason = "compile-time check only")]
+fn queue_futures_are_send(
+    client: &Client,
+    queue: &AnnotationQueueId,
+    trace: &TraceId,
+    create: &CreateQueueRequest,
+    entries: &AddEntriesRequest,
+    review: &ReviewRequest,
+) {
+    let page = PageRequest::default();
+    assert_send(&client.list_queues(&page));
+    assert_send(&client.create_queue(create));
+    assert_send(&client.get_queue(queue));
+    assert_send(&client.delete_queue(queue));
+    assert_send(&client.list_queue_entries(queue, None, &page));
+    assert_send(&client.add_queue_entries(queue, entries));
+    assert_send(&client.assign_queue_entry(queue, trace, None));
+    assert_send(&client.review_queue_entry(queue, trace, review));
+}
+
+#[expect(dead_code, reason = "compile-time check only")]
+fn score_futures_are_send(client: &Client, score: &ScoreId, update: &ScoreUpdate) {
+    assert_send(&client.update_score(score, update));
+    assert_send(&client.list_scorers());
 }
