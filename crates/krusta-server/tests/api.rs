@@ -2807,7 +2807,7 @@ async fn trace_queries_list_only_owned_traces() {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
-/// Pages through `uri` (which ends in `limit=1`) as `token`'s caller, checking RFC 0006
+/// Pages through `uri` (which ends in `limit=<limit>`) as `token`'s caller, checking RFC 0006
 /// "Listing pages": only the last page is short, and every cursor that `id_of` can read
 /// (the store's cursors are opaque; the memory thread store pages by offset) names the
 /// item just returned. Returns the ids listed, in order.
@@ -2815,6 +2815,7 @@ async fn page_through(
     router: &Router,
     token: &str,
     uri: &str,
+    limit: usize,
     id_of: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut ids = Vec::new();
@@ -2847,9 +2848,13 @@ async fn page_through(
         let Some(next) = page.next_cursor else {
             return ids;
         };
-        assert_eq!(listed.len(), 1, "a page with a cursor is full: {uri}");
+        assert_eq!(listed.len(), limit, "a page with a cursor is full: {uri}");
         if let Some(id) = id_of(&next) {
-            assert_eq!(id, listed[0], "the cursor follows the item returned");
+            assert_eq!(
+                Some(&id),
+                listed.last(),
+                "the cursor follows the item returned"
+            );
         }
         cursor = Some(next);
     }
@@ -2894,11 +2899,20 @@ async fn trace_listing_cursors_follow_only_returned_traces() {
     StoreExporter::new(traces).export(&spans).await.unwrap();
 
     let trace_of = |cursor: &str| Some(TraceCursor::try_from(cursor).unwrap().trace_id.to_string());
-    let listed = page_through(&router, TOKEN, "/v1/traces?limit=1", trace_of).await;
-    assert_eq!(listed, [format!("{:032x}", 2), format!("{:032x}", 5)]);
-    let listed = page_through(&router, OTHER_TOKEN, "/v1/traces?limit=1", trace_of).await;
-    let expected: Vec<String> = [1, 3, 4, 6].iter().map(|i| format!("{i:032x}")).collect();
-    assert_eq!(listed, expected);
+    // `limit=2` also reads store pages holding more of the caller's traces than the page
+    // needs, which are read again shorter so the store's cursor ends on the last one.
+    for limit in [1, 2] {
+        let uri = format!("/v1/traces?limit={limit}");
+        let listed = page_through(&router, TOKEN, &uri, limit, trace_of).await;
+        assert_eq!(
+            listed,
+            [format!("{:032x}", 2), format!("{:032x}", 5)],
+            "{limit}"
+        );
+        let listed = page_through(&router, OTHER_TOKEN, &uri, limit, trace_of).await;
+        let expected: Vec<String> = [1, 3, 4, 6].iter().map(|i| format!("{i:032x}")).collect();
+        assert_eq!(listed, expected, "{limit}");
+    }
 }
 
 /// Issue #851: a thread listing of a resource id that two callers share fills its pages
@@ -2929,11 +2943,11 @@ async fn thread_listing_cursors_follow_only_returned_threads() {
     let thread_of = |_: &str| None;
     let uri = "/v1/threads?resource_id=r1&limit=1";
     assert_eq!(
-        page_through(&router, TOKEN, uri, thread_of).await,
+        page_through(&router, TOKEN, uri, 1, thread_of).await,
         ["m2", "m1"]
     );
     assert_eq!(
-        page_through(&router, OTHER_TOKEN, uri, thread_of).await,
+        page_through(&router, OTHER_TOKEN, uri, 1, thread_of).await,
         ["o4", "o3", "o2", "o1"]
     );
 }

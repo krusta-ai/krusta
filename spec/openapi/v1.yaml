@@ -224,7 +224,9 @@ paths:
         Threads of the resource that the caller owns, newest first. A resource id is
         scoped by its owner, so only the caller's threads of it are listed. A page is
         filled past other callers' threads and is short only when it is the last one;
-        `next_cursor` always continues after the last item returned.
+        `next_cursor` always continues after the last item returned, and the page after
+        a full one can be empty. A listing that takes longer than 10 seconds answers
+        `504` with the code `timeout`.
       parameters:
         - { name: resource_id, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { $ref: "#/components/parameters/Limit" }
@@ -293,7 +295,8 @@ paths:
         Traces whose runs the caller owns, newest first by root span start. Every filter
         is a condition on the root span of the trace. A page is filled past traces the
         caller may not see and is short only when it is the last one; `next_cursor`
-        always continues after the last item returned. A listing that takes longer than
+        always continues after the last item returned, and the page after a full one can
+        be empty. A listing that takes longer than
         the server's trace query timeout answers `504` with the code `timeout`.
       parameters:
         - { name: agent_id, in: query, description: "`gen_ai.agent.name` of the root span.", schema: { $ref: "#/components/schemas/Id" } }

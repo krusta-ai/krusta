@@ -19,12 +19,12 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(600);
 /// Traces deleted per `prune` call.
 const PRUNE_LIMIT: u32 = 1000;
 
-/// Runs one trace store call, answering `timeout` after `limit`.
+/// Runs a trace store call, or a whole trace listing, answering `timeout` after `limit`.
 pub(crate) async fn timed<T>(limit: Duration, call: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(limit, call).await.map_err(|err| {
         Error::new(
             ErrorCode::Timeout,
-            format!("the trace store did not answer within {limit:?}"),
+            format!("the trace query did not finish within {limit:?}"),
         )
         .with_source(err)
     })?

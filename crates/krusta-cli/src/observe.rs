@@ -99,8 +99,8 @@ impl ObserveTool {
                 "Traces matching `filter` (conditions on the root span and, in `has_span`, on some \
                  span of the trace), newest first, one summary each. Times are nanoseconds since \
                  the Unix epoch as decimal strings. Only traces whose runs the caller owns are \
-                 listed, so a page can be short or empty while `next_cursor` is set: pass it as \
-                 `cursor` to keep paging. Conditions beyond the root's agent, status, run, thread \
+                 listed; while `next_cursor` is set, pass it as `cursor` for the next page (which \
+                 can be empty). Conditions beyond the root's agent, status, run, thread \
                  and time need the tenant's owner."
             }
             Self::GetTrace => {

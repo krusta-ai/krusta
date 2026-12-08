@@ -224,8 +224,9 @@ impl ServerBuilder {
         self
     }
 
-    /// How long a route waits for one trace store call before answering `timeout`.
-    /// Default: 10 seconds. A zero timeout makes [`build`](Self::build) fail with
+    /// How long a trace route may take before answering `timeout`: one trace store call,
+    /// or a whole trace listing (every store page read to fill the page, and the
+    /// ownership checks of its traces; RFC 0006, "Listing pages"). Default: 10 seconds. A zero timeout makes [`build`](Self::build) fail with
     /// `invalid_input`.
     pub fn trace_query_timeout(mut self, timeout: Duration) -> Self {
         self.trace_timeout = timeout;

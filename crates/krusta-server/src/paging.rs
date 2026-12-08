@@ -7,8 +7,12 @@
 //! caller was not given, and a page is short only when it is the last one.
 
 use async_trait::async_trait;
-use krusta_core::page::{Page, PageRequest};
+use krusta_core::page::{MAX_PAGE_SIZE, Page, PageRequest};
 use krusta_core::{Error, ErrorCode, Result};
+
+/// Items read per store page while filling a page, at least the page's `limit`: a caller
+/// who sees few of the items does not cost one store round trip per hidden item.
+const READ_BATCH: u32 = 100;
 
 /// One listing: how to read a page of the store, and which items the caller may see.
 #[async_trait]
@@ -17,7 +21,8 @@ pub(crate) trait Listing: Sync {
     type Item: Send;
 
     /// Reads one page of the store, as the store pages (opaque cursor, at most
-    /// `page.limit` items).
+    /// `page.limit` items). Its `next_cursor` continues right after the last item it
+    /// returns, as [`Page::next_cursor`] requires; [`fill`] relies on that.
     async fn read(&self, page: &PageRequest) -> Result<Page<Self::Item>>;
 
     /// Whether the caller may see `item`.
@@ -27,9 +32,10 @@ pub(crate) trait Listing: Sync {
 /// The page of `listing` that starts at `request.cursor` and holds `request.limit` items
 /// the caller may see, or fewer when the store has no more.
 ///
-/// When a store page holds more visible items than needed, the same position is read
-/// again with a `limit` that ends on the last item needed, so the store's own cursor is
-/// the one returned and stays opaque here. The caller bounds the whole call with a
+/// Store pages are read [`READ_BATCH`] items at a time (or `limit`, if larger). When a
+/// store page holds more visible items than needed, the same position is read again with
+/// a `limit` that ends on the last item needed, so the store's own cursor is the one
+/// returned and stays opaque here. The caller bounds the whole call with a
 /// timeout: a store that never runs out of items the caller may not see keeps it reading.
 ///
 /// `backend` when the store answers more items than asked for, which would put the
@@ -38,13 +44,24 @@ pub(crate) async fn fill<L: Listing + ?Sized>(
     listing: &L,
     request: &PageRequest,
 ) -> Result<Page<L::Item>> {
+    fill_in(listing, request, READ_BATCH).await
+}
+
+/// [`fill`], reading store pages of `batch` items (or `limit`, if larger, and at most
+/// [`MAX_PAGE_SIZE`]).
+async fn fill_in<L: Listing + ?Sized>(
+    listing: &L,
+    request: &PageRequest,
+    batch: u32,
+) -> Result<Page<L::Item>> {
+    let batch = batch.max(request.limit).min(MAX_PAGE_SIZE);
     let limit = usize::try_from(request.limit)
         .ok()
         .filter(|limit| *limit > 0)
         .ok_or_else(|| Error::invalid_input("`limit` must be at least 1"))?;
     let mut items: Vec<L::Item> = Vec::with_capacity(limit);
     let mut cursor = request.cursor.clone();
-    let mut want = request.limit;
+    let mut want = batch;
     loop {
         let asked = PageRequest {
             limit: want,
@@ -91,7 +108,7 @@ pub(crate) async fn fill<L: Listing + ?Sized>(
                 match next_cursor {
                     Some(next) => {
                         cursor = Some(next);
-                        want = request.limit;
+                        want = batch;
                     }
                     None => {
                         return Ok(Page {
@@ -157,10 +174,15 @@ mod tests {
 
     /// Pages through `store` with `limit`, checking every cursor follows a returned item.
     async fn all_pages(store: &Evens, limit: u32) -> Vec<Vec<u32>> {
+        all_pages_in(store, limit, 0).await
+    }
+
+    /// [`all_pages`], reading store pages of `batch` items.
+    async fn all_pages_in(store: &Evens, limit: u32, batch: u32) -> Vec<Vec<u32>> {
         let mut pages = Vec::new();
         let mut request = first(limit);
         loop {
-            let page = fill(store, &request).await.unwrap();
+            let page = fill_in(store, &request, batch).await.unwrap();
             if let Some(cursor) = &page.next_cursor {
                 // The cursor is the index right after the last item returned.
                 let last = *page.items.last().expect("a cursor follows an item");
@@ -203,9 +225,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_pages_are_read_in_batches() {
+        let store = Evens::new([1, 3, 5, 7, 2, 9, 4, 6, 11]);
+        let page = fill_in(&store, &first(2), 5).await.unwrap();
+        assert_eq!(page.items, [2, 4]);
+        assert_eq!(page.next_cursor.as_deref(), Some("7"));
+        // One batch of 5 holds only 2; the next batch of 5 holds 4 then 6, one more than
+        // needed, so it is read again ending on 4.
+        assert_eq!(
+            *store.asked.lock().unwrap(),
+            [(5, None), (5, Some("5".into())), (2, Some("5".into()))]
+        );
+        // The batch never goes below `limit`.
+        let pages = all_pages_in(&store, 3, 1).await;
+        assert_eq!(pages, [vec![2, 4, 6], vec![]]);
+    }
+
+    #[tokio::test]
     async fn a_listing_with_nothing_visible_ends_without_a_cursor() {
         let store = Evens::new([1, 3, 5, 7, 9]);
-        let page = fill(&store, &first(2)).await.unwrap();
+        let page = fill_in(&store, &first(2), 0).await.unwrap();
         assert_eq!(
             page,
             Page {
@@ -220,7 +259,7 @@ mod tests {
         // The first read gives 2 and a hidden 3; the second gives 4, the one item still
         // needed, followed by a hidden 5 that the store's cursor would follow...
         let store = Evens::new([2, 3, 4, 5, 6]);
-        let page = fill(&store, &first(2)).await.unwrap();
+        let page = fill_in(&store, &first(2), 0).await.unwrap();
         assert_eq!(page.items, [2, 4]);
         assert_eq!(page.next_cursor.as_deref(), Some("3"));
         // ...so the same position is read again with a limit that ends on 4.
@@ -234,14 +273,14 @@ mod tests {
     async fn a_store_answering_more_than_asked_is_a_backend_error() {
         let mut store = Evens::new([2, 4, 6, 8]);
         store.overfill = true;
-        let err = fill(&store, &first(2)).await.unwrap_err();
+        let err = fill_in(&store, &first(2), 0).await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::Backend);
     }
 
     #[tokio::test]
     async fn a_limit_of_zero_is_refused() {
         let store = Evens::new([2]);
-        let err = fill(&store, &first(0)).await.unwrap_err();
+        let err = fill_in(&store, &first(0), 0).await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidInput);
     }
 }

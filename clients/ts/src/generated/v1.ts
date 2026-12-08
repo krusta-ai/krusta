@@ -191,7 +191,7 @@ export interface paths {
         };
         /**
          * List the threads of a resource
-         * @description Threads of the resource that the caller owns, newest first. A resource id is scoped by its owner, so only the caller's threads of it are listed. A page is filled past other callers' threads and is short only when it is the last one; `next_cursor` always continues after the last item returned.
+         * @description Threads of the resource that the caller owns, newest first. A resource id is scoped by its owner, so only the caller's threads of it are listed. A page is filled past other callers' threads and is short only when it is the last one; `next_cursor` always continues after the last item returned, and the page after a full one can be empty. A listing that takes longer than 10 seconds answers `504` with the code `timeout`.
          */
         get: operations["listThreads"];
         put?: never;
@@ -250,7 +250,7 @@ export interface paths {
         };
         /**
          * List traces
-         * @description Traces whose runs the caller owns, newest first by root span start. Every filter is a condition on the root span of the trace. A page is filled past traces the caller may not see and is short only when it is the last one; `next_cursor` always continues after the last item returned. A listing that takes longer than the server's trace query timeout answers `504` with the code `timeout`.
+         * @description Traces whose runs the caller owns, newest first by root span start. Every filter is a condition on the root span of the trace. A page is filled past traces the caller may not see and is short only when it is the last one; `next_cursor` always continues after the last item returned, and the page after a full one can be empty. A listing that takes longer than the server's trace query timeout answers `504` with the code `timeout`.
          */
         get: operations["listTraces"];
         put?: never;
@@ -3172,7 +3172,14 @@ export interface components {
         Page: {
             /** @description The items, in the order defined by the operation. */
             items: components["schemas"]["ItemComparison"][];
-            /** @description Cursor for the next page. `None` when this is the last page. */
+            /**
+             * @description Cursor for the next page. `None` when this is the last page.
+             *
+             *     A store's cursor continues right after the last item of `items`: an item the store
+             *     read but left out (a row deleted between two reads) never has the cursor follow
+             *     it, unless `items` is empty. Listings that filter pages by caller rely on this so a
+             *     cursor only ever follows an item the caller was given (RFC 0006, "Listing pages").
+             */
             next_cursor?: string | null;
         };
         /**

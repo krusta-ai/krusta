@@ -1353,3 +1353,71 @@ async fn a_negative_store_version_fails_the_migration() {
     assert!(!err.message().contains("newer"), "{}", err.message());
     redis.cleanup().await;
 }
+
+/// Issue #851: a thread deleted between the index read and the thread read is left out of
+/// the page, and the cursor follows the last thread returned, never the one left out
+/// (`Page::next_cursor`).
+#[tokio::test]
+async fn a_thread_deleted_mid_listing_never_names_the_cursor() {
+    use krusta_core::connector::{Thread, ThreadStore};
+    use krusta_core::id::{ResourceId, ThreadId};
+    use krusta_core::page::PageRequest;
+
+    let Some(redis) = TestRedis::connect("thread_cursor_after_delete").await else {
+        return;
+    };
+    let prefix = redis.fresh_prefix();
+    let store = RedisStore::new(redis.conn.clone()).with_prefix(prefix.clone());
+    let local = TenantId::local();
+    let resource = ResourceId::try_from("r1").unwrap();
+    let mut ids = Vec::new();
+    for (index, id) in ["t1", "t2", "t3"].into_iter().enumerate() {
+        let mut thread = Thread::new(resource.clone());
+        thread.id = ThreadId::try_from(id).unwrap();
+        thread.created_at = Timestamp(1_000 - index as i64);
+        store.create_thread(&thread).await.unwrap();
+        ids.push(thread.id);
+    }
+    let first = store
+        .list_threads(&local, &resource, &PageRequest::first(3))
+        .await
+        .unwrap();
+    let order: Vec<ThreadId> = first.items.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(order.len(), 3);
+
+    // The thread record of the second one goes, as a racing delete leaves it before it
+    // removes the index entry.
+    let mut conn = redis.conn.clone();
+    let () = krusta_redis::redis::cmd("DEL")
+        .arg(format!("{prefix}t/{local}/thread:{}", order[1]))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let page = store
+        .list_threads(&local, &resource, &PageRequest::first(2))
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, order[0]);
+    let cursor = page.next_cursor.expect("a third thread follows");
+    assert!(
+        !cursor.ends_with(order[1].as_str()),
+        "the cursor names the thread left out: {cursor}"
+    );
+    // The next page starts right after the thread returned.
+    let next = store
+        .list_threads(
+            &local,
+            &resource,
+            &PageRequest {
+                limit: 5,
+                cursor: Some(cursor),
+            },
+        )
+        .await
+        .unwrap();
+    let rest: Vec<ThreadId> = next.items.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(rest, [order[2].clone()]);
+    redis.cleanup().await;
+}

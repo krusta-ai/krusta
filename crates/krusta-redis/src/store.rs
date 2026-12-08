@@ -422,27 +422,35 @@ impl ThreadStore for RedisStore {
             .query_async(&mut conn)
             .await
             .map_err(crate::redis_error)?;
-        let (members, next_cursor) = page.split_overfetch(members, Clone::clone);
-        let keys: Vec<String> = members
+        let (members, mut next_cursor) = page.split_overfetch(members, Clone::clone);
+        let members: Vec<(&String, String)> = members
             .iter()
-            .filter_map(|member| member.get(ORDER_DIGITS + 1..))
-            .map(|id| self.key(tenant, "thread", id))
+            .filter_map(|member| {
+                let id = member.get(ORDER_DIGITS + 1..)?;
+                Some((member, self.key(tenant, "thread", id)))
+            })
             .collect();
-        let items = if keys.is_empty() {
-            Vec::new()
-        } else {
+        let mut items = Vec::with_capacity(members.len());
+        if !members.is_empty() {
+            let keys: Vec<&String> = members.iter().map(|(_, key)| key).collect();
             let found: Vec<Option<String>> = redis::cmd("MGET")
                 .arg(&keys)
                 .query_async(&mut conn)
                 .await
                 .map_err(crate::redis_error)?;
-            // A thread deleted between ZRANGE and MGET is skipped.
-            found
-                .into_iter()
-                .flatten()
-                .map(|json| decode(&json))
-                .collect::<Result<Vec<Thread>>>()?
-        };
+            // A thread deleted between ZRANGE and MGET is skipped, and the cursor then
+            // follows the last thread returned, never one left out (`Page::next_cursor`).
+            let mut last_returned = None;
+            for ((member, _), json) in members.iter().zip(found) {
+                if let Some(json) = json {
+                    items.push(decode(&json)?);
+                    last_returned = Some(*member);
+                }
+            }
+            if let (Some(cursor), Some(member)) = (next_cursor.as_mut(), last_returned) {
+                member.clone_into(cursor);
+            }
+        }
         Ok(Page { items, next_cursor })
     }
 
