@@ -1269,6 +1269,9 @@ pub enum EligibilityFilter {
     And { filters: Vec<EligibilityFilter> },
     Or { filters: Vec<EligibilityFilter> },
     Not { filter: Box<EligibilityFilter> },
+    /// A filter of a newer version; `validate` refuses it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a filter reads. On the wire a string: `tenant_id`, `project_id`, `agent_id`,
@@ -1293,6 +1296,11 @@ Rules:
 3. **Filters are validated when the agent is built**: an unknown field, `Gt` on a
    non-number, an empty `And`, or a depth above 8 is `invalid_input` from `build()`.
    At run time a missing field makes its comparison false (`Exists` exists for that).
+   Ids are strings, so the order comparisons (`Gt`, `Gte`, `Lt`, `Lte`) apply to
+   `context.<key>` fields only, with a finite bound; `And`, `Or` and `In` take 1 to 100
+   items; a context key is 1 to 128 characters with no control characters; and an
+   `Unknown` filter is refused. `EligibilityFilter::validate` checks all of it, and
+   `OnlineScorer::with_filter` calls it.
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once
    (default 4), each under a timeout (default 60 s). Errors become a log line and a
    metric, never a run error. With a queue configured, the work goes through the
@@ -1301,10 +1309,11 @@ Rules:
    that tenant and writes scores there only. A run whose content is not stored (content
    capture off) is recorded as `not_scorable` in a metric, never guessed.
 5. **Scorers are registered on the app** (`App::scorer`), so the server knows their
-   names and descriptions: `GET /v1/scorers` lists them, and a stored score whose scorer
-   is not registered is still shown, by name.
-6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a trace filter
-   of RFC 0013, a required `limit` of jobs, 1 to 10 000, and an optional `cursor`)
+   names and descriptions: `GET /v1/scorers` lists them (RFC 0016's `ScorerInfo`), and a
+   stored score whose scorer is not registered is still shown, by name.
+6. **Re-scoring stored traces** (`POST /v1/scorers/{name}/backfill` with a
+   `BackfillRequest { filter, limit, cursor }`: a trace filter of RFC 0013, a required
+   `limit` of jobs, 1 to 10 000, and an optional `cursor`)
    enqueues the same jobs for the matching traces' runs, newest trace first, stops after
    the trace that reaches `limit` jobs (a trace's jobs are always enqueued together, so
    `limit` may be passed by at most 63) or after 10 seconds, and answers a
