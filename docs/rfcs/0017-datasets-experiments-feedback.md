@@ -1326,7 +1326,8 @@ Rules:
    that tenant and writes scores there only. A run whose content is not stored (content
    capture off) is recorded as `not_scorable` in a metric, never guessed. The content
    is the run's root span `input` (the run's input, the thread's history included) and
-   `output` (the messages it added), so this path waits for RFC 0014's content capture;
+   `output` (the messages it added), a shape RFC 0014 is to adopt for the root span, so
+   this path waits for RFC 0014's content capture;
    until then the worker scores in process only.
 5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
    names and descriptions. The scorers of each agent's `OnlineScorer`s
@@ -1356,7 +1357,7 @@ Rules:
 7. Scorers on workflow steps come with workflows (Phase 4), on the same worker.
 8. Runs of an experiment (`Run.experiment` set) are never scored online: they have
    their own scorers, and production metrics stay clean.
-9. A queued job may arrive before the run's spans reach the trace store. The worker
+9. A queued job (rule 4) may arrive before the run's spans reach the trace store. The worker
    retries a job whose content is missing twice, 10 and 60 seconds later, before it
    counts the run as without content.
 10. Backfill has no `RequestContext` (it is not stored). Runs of an agent whose filter
@@ -1406,9 +1407,9 @@ within the timeout is counted, never retried;
 `OnlineWorker::stats()` returns the counters (accepted, dropped, scored, not scorable,
 failed, timed out, store errors), the metric of rules 1 and 4.
 
-With a `Queue` configured, the worker turns each `OnlineRun` into an `OnlineScoreJob` from
-its own task (`submit` only buffers, since `Queue::enqueue` is
-async) and drops the in-memory content: the job's consumer reads it back from the stores.
+Once content capture lands (rule 4), with a `Queue` configured, the worker turns each
+`OnlineRun` into an `OnlineScoreJob` from its own task (`submit` only buffers, since
+`Queue::enqueue` is async) and drops the in-memory content: the job's consumer reads it back from the stores.
 For a run suspended and then resumed, `OnlineRun` holds the trace and root span of the
 last segment, and the whole run's messages: its input (the thread's history included) and
 every message it added, in both segments. The agent selects the run when it completes,

@@ -5,10 +5,11 @@
 //! ([`SampleRatio`]) and, optionally, an [`EligibilityFilter`] over the run's context.
 //! The sample is drawn from the trace id, with the rule of
 //! [`Sampler::Ratio`](crate::trace::Sampler::Ratio), so two scorers at the same rate grade
-//! the same runs. When a run finishes, the agent hands the work to a worker (in process,
-//! or through a [`Queue`](crate::connector::Queue) as an [`OnlineScoreJob`]) and never
-//! waits for it. Stored traces are scored again with a backfill
-//! ([`BackfillRequest`], [`BackfillResponse`]).
+//! the same runs. When a run finishes, the agent hands the work to an in-process worker
+//! ([`OnlineScoring`]) and never waits for it. [`OnlineScoreJob`], [`BackfillRequest`] and
+//! [`BackfillResponse`] are the contract of the queue path and of re-scoring stored
+//! traces, which come once runs' messages are stored with their spans (RFC 0014's content
+//! capture); no worker reads them yet.
 //!
 //! ```
 //! use krusta_core::online::{EligibilityFilter, FilterField};
@@ -730,10 +731,11 @@ impl fmt::Debug for OnlineScorer {
     }
 }
 
-/// The work of grading one finished run, sent through a
-/// [`Queue`](crate::connector::Queue) when one is configured. It carries ids only: the
-/// worker reads the run's messages (and spans, when traced) in `tenant_id` and writes the
-/// scores there. Check it with [`validate`](Self::validate); the worker does before it
+/// The work of grading one finished run, to send through a
+/// [`Queue`](crate::connector::Queue) (RFC 0017, online scoring rule 4; no worker sends
+/// or reads it yet, since runs' messages are not stored until RFC 0014's content capture).
+/// It carries ids only: the worker reads the run's messages (and spans, when traced) in
+/// `tenant_id` and writes the scores there. Check it with [`validate`](Self::validate); the worker does before it
 /// runs a job.
 ///
 /// Jobs written by a newer release are read back by older workers, so a field added
