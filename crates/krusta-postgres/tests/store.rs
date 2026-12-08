@@ -1730,7 +1730,141 @@ async fn score_store_conforms() {
     };
     let store = store(&db).await;
     krusta_testkit::score_store::run_all(|| store.clone()).await;
-    assert_eq!(schema_version(&db, "score").await, Some(1));
+    krusta_testkit::score_store::run_queues(|| store.clone(), tokio::time::sleep).await;
+    assert_eq!(schema_version(&db, "score").await, Some(2));
+    db.drop().await;
+}
+
+/// A store with one queue and one entry whose status (`skipped`) a newer version wrote.
+async fn skipped_entry(
+    db: &TestDb,
+) -> (
+    PostgresStore,
+    TenantId,
+    krusta_core::id::AnnotationQueueId,
+    krusta_core::trace::TraceId,
+) {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::{
+        AnnotationQueue, CreateQueueRequest, EntryTarget, RubricField, RubricKind,
+    };
+    use krusta_core::id::{AnnotationQueueId, ScorerName};
+
+    let store = store(db).await;
+    let tenant = TenantId::local();
+    let field = RubricField::new(ScorerName::try_from("ok").unwrap(), RubricKind::Boolean);
+    let queue = AnnotationQueue::new(
+        tenant.clone(),
+        AnnotationQueueId::generate(),
+        CreateQueueRequest::new("review", vec![field]),
+        Timestamp(1),
+    );
+    store.put_queue(&queue).await.unwrap();
+    let trace = krusta_core::trace::TraceId::from_u128(1);
+    store
+        .add_to_queue(&tenant, &queue.id, &[EntryTarget::new(trace.clone(), None)])
+        .await
+        .unwrap();
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE krusta_queue_entries SET status = 'skipped', \
+             record = jsonb_set(record::jsonb, '{status}', '\"skipped\"')::json",
+            &[],
+        )
+        .await
+        .unwrap();
+    (store, tenant, queue.id, trace)
+}
+
+/// An entry whose status a newer version wrote cannot be reviewed, and the refused review
+/// deletes and writes nothing.
+#[tokio::test]
+async fn entries_of_an_unknown_status_are_not_reviewed() {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::{ScoreRecord, ScoreSource, ScoreTarget};
+    use krusta_core::id::ScorerName;
+    use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (store, tenant, queue, trace) = skipped_entry(&db).await;
+    let graded = Score::new(
+        ScorerName::try_from("ok").unwrap(),
+        ScoreValue::ONE,
+        ScoreDirection::HigherIsBetter,
+        ScorerKind::Human,
+    );
+    let target = ScoreTarget::Trace {
+        trace_id: trace.clone(),
+        span_id: None,
+        run_id: None,
+    };
+    let source = ScoreSource::Annotation {
+        queue_id: queue.clone(),
+    };
+    let record =
+        ScoreRecord::new(tenant.clone(), target, source, graded, None, Timestamp(2)).unwrap();
+    let err = store
+        .submit_review(&tenant, &queue, &trace, None, std::slice::from_ref(&record))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Unsupported);
+    assert_eq!(store.get_score(&tenant, &record.id).await.unwrap(), None);
+    db.drop().await;
+}
+
+/// Assigning an entry whose status a newer version wrote works and keeps that status.
+#[tokio::test]
+async fn assigning_keeps_an_unknown_status() {
+    use krusta_core::connector::ScoreStore;
+    use krusta_core::feedback::ReviewStatus;
+    use krusta_core::principal::PrincipalKey;
+
+    let Some(db) = TestDb::new().await else {
+        return;
+    };
+    let (store, tenant, queue, trace) = skipped_entry(&db).await;
+    let client = db.pool.get().await.unwrap();
+    let stored = || async {
+        let row = client
+            .query_one(
+                "SELECT status, record::jsonb ->> 'status', record::jsonb ->> 'assigned_to' \
+                 FROM krusta_queue_entries WHERE trace_id = $1",
+                &[&trace.as_str()],
+            )
+            .await
+            .unwrap();
+        let status: String = row.get(0);
+        let in_record: String = row.get(1);
+        let assigned: Option<String> = row.get(2);
+        (status, in_record, assigned)
+    };
+    let skipped = |assigned: Option<&str>| {
+        (
+            "skipped".to_owned(),
+            "skipped".to_owned(),
+            assigned.map(str::to_owned),
+        )
+    };
+    let reviewer = PrincipalKey::try_from("user:ana").unwrap();
+    store
+        .assign(&tenant, &queue, &trace, Some(&reviewer))
+        .await
+        .unwrap();
+    assert_eq!(stored().await, skipped(Some("user:ana")));
+    let listed = store
+        .list_queue_entries(&tenant, &queue, None, &PageRequest::first(10))
+        .await
+        .unwrap();
+    assert_eq!(listed.items[0].status, ReviewStatus::Unknown);
+    assert_eq!(listed.items[0].assigned_to, Some(reviewer));
+    store.assign(&tenant, &queue, &trace, None).await.unwrap();
+    assert_eq!(stored().await, skipped(None));
+    drop(client);
     db.drop().await;
 }
 

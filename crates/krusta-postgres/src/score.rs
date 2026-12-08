@@ -8,21 +8,27 @@
 //! keeps the time of its first write even when two writers race. `prune_scores` deletes
 //! the oldest scores first, ties broken by tenant then id, like the memory store, and
 //! skips rows another transaction holds.
+//!
+//! Annotation queues and their entries (`krusta_annotation_queues`,
+//! `krusta_queue_entries`) live in [`crate::annotation`]; the trait methods here call it.
 
 use async_trait::async_trait;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
-    ScoreFilter, ScoreRecord, ScoreSource, ScoreTarget, check_experiment_batch, check_prune_limit,
+    AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreFilter, ScoreRecord, ScoreSource,
+    ScoreTarget, check_entry_batch, check_experiment_batch, check_prune_limit, check_review_batch,
     check_score_batch,
 };
-use krusta_core::id::{DatasetItemId, ExperimentId, ScoreId, TenantId};
-use krusta_core::page::{Page, PageRequest, ScoreCursor};
+use krusta_core::id::{AnnotationQueueId, DatasetItemId, ExperimentId, ScoreId, TenantId};
+use krusta_core::page::{EntryCursor, Page, PageRequest, QueueCursor, ScoreCursor};
+use krusta_core::principal::PrincipalKey;
 use krusta_core::time::Timestamp;
+use krusta_core::trace::TraceId;
 use krusta_core::{Error, Result};
-use tokio_postgres::Row;
 use tokio_postgres::types::{Json, ToSql};
+use tokio_postgres::{GenericClient, Row};
 
-use crate::{PostgresStore, db_error, get, pool_error};
+use crate::{PostgresStore, annotation, db_error, get, pool_error};
 
 /// The columns of `krusta_scores` that [`from_row`] reads, in order.
 const COLUMNS: &str = "created_at, record";
@@ -103,10 +109,11 @@ impl<'a> Columns<'a> {
     }
 }
 
-/// Writes `scores` of `tenant`, or only replaces stored ones when `replace_only` (then no
-/// row is inserted). Returns how many rows it wrote.
-async fn upsert(
-    store: &PostgresStore,
+/// Writes `scores` of `tenant` through `client` (a connection or a transaction), or only
+/// replaces stored ones when `replace_only` (then no row is inserted). Returns how many
+/// rows it wrote.
+pub(crate) async fn upsert<C: GenericClient + Sync>(
+    client: &C,
     tenant: &TenantId,
     scores: &[ScoreRecord],
     replace_only: bool,
@@ -137,7 +144,6 @@ async fn upsert(
              author = EXCLUDED.author, record = EXCLUDED.record"
         )
     };
-    let client = store.pool().get().await.map_err(pool_error)?;
     client
         .execute(
             &sql,
@@ -233,7 +239,8 @@ impl ScoreStore for PostgresStore {
         if scores.is_empty() {
             return Ok(());
         }
-        upsert(self, tenant, scores, false).await?;
+        let client = self.pool().get().await.map_err(pool_error)?;
+        upsert(&**client, tenant, scores, false).await?;
         Ok(())
     }
 
@@ -276,7 +283,14 @@ impl ScoreStore for PostgresStore {
 
     async fn replace_score(&self, score: &ScoreRecord) -> Result<()> {
         check_score_batch(&score.tenant_id, std::slice::from_ref(score))?;
-        let written = upsert(self, &score.tenant_id, std::slice::from_ref(score), true).await?;
+        let client = self.pool().get().await.map_err(pool_error)?;
+        let written = upsert(
+            &**client,
+            &score.tenant_id,
+            std::slice::from_ref(score),
+            true,
+        )
+        .await?;
         if written == 0 {
             return Err(Error::not_found("score", &score.id));
         }
@@ -348,5 +362,104 @@ impl ScoreStore for PostgresStore {
             )
             .await
             .map_err(db_error)
+    }
+
+    async fn put_queue(&self, queue: &AnnotationQueue) -> Result<()> {
+        queue.validate()?;
+        annotation::put_queue(self, queue).await
+    }
+
+    async fn get_queue(
+        &self,
+        tenant: &TenantId,
+        id: &AnnotationQueueId,
+    ) -> Result<Option<AnnotationQueue>> {
+        annotation::get_queue(self, tenant, id).await
+    }
+
+    async fn list_queues(
+        &self,
+        tenant: &TenantId,
+        page: &PageRequest,
+    ) -> Result<Page<AnnotationQueue>> {
+        let cursor = page
+            .cursor
+            .as_deref()
+            .map(QueueCursor::try_from)
+            .transpose()?;
+        let rows =
+            annotation::list_queues(self, tenant, cursor.as_ref(), page.limit_plus_one()).await?;
+        let (items, next_cursor) =
+            page.split_overfetch(rows, |last| QueueCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn delete_queue(&self, tenant: &TenantId, id: &AnnotationQueueId) -> Result<()> {
+        annotation::delete_queue(self, tenant, id).await
+    }
+
+    async fn add_to_queue(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        traces: &[EntryTarget],
+    ) -> Result<()> {
+        check_entry_batch(traces)?;
+        annotation::add_to_queue(self, tenant, queue, traces, Timestamp::now()).await
+    }
+
+    async fn assign(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        to: Option<&PrincipalKey>,
+    ) -> Result<()> {
+        annotation::assign(self, tenant, queue, trace, to).await
+    }
+
+    async fn list_queue_entries(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        status: Option<ReviewStatus>,
+        page: &PageRequest,
+    ) -> Result<Page<QueueEntry>> {
+        let status = status
+            .map(|status| {
+                status
+                    .as_str()
+                    .ok_or_else(|| Error::invalid_input("cannot list entries of an unknown status"))
+            })
+            .transpose()?;
+        let cursor = page
+            .cursor
+            .as_deref()
+            .map(EntryCursor::try_from)
+            .transpose()?;
+        let rows = annotation::list_entries(
+            self,
+            tenant,
+            queue,
+            status,
+            cursor.as_ref(),
+            page.limit_plus_one(),
+        )
+        .await?;
+        let (items, next_cursor) =
+            page.split_overfetch(rows, |last| EntryCursor::after(last).to_string());
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn submit_review(
+        &self,
+        tenant: &TenantId,
+        queue: &AnnotationQueueId,
+        trace: &TraceId,
+        reviewer: Option<&PrincipalKey>,
+        scores: &[ScoreRecord],
+    ) -> Result<()> {
+        check_review_batch(tenant, queue, trace, reviewer, scores)?;
+        annotation::submit_review(self, tenant, queue, trace, reviewer, scores).await
     }
 }
