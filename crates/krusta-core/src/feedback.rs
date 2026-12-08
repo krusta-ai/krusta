@@ -607,51 +607,8 @@ impl FeedbackRequest {
     /// `invalid_input` for a value out of its range or a text over the caps.
     pub fn score(&self) -> Result<(Score, Option<String>)> {
         let direction = self.direction.unwrap_or(ScoreDirection::HigherIsBetter);
-        let mut comment = self.comment.clone();
-        let mut label = None;
-        let mut details = Map::new();
-        let value = match &self.value {
-            FeedbackValue::Boolean { value } => ScoreValue::from_bool(*value),
-            FeedbackValue::Scale { value, min, max } => {
-                if !(value.is_finite() && min.is_finite() && (max - min).is_finite())
-                    || min >= max
-                    || value < min
-                    || value > max
-                {
-                    return Err(Error::invalid_input(
-                        "a scale value needs finite `value`, `min` and `max` with a finite range `max - min`, `min` < `max` and `value` between them",
-                    ));
-                }
-                details = Map::from_iter([
-                    ("raw".to_owned(), Value::from(*value)),
-                    ("min".to_owned(), Value::from(*min)),
-                    ("max".to_owned(), Value::from(*max)),
-                ]);
-                ScoreValue::try_from((value - min) / (max - min))?
-            }
-            FeedbackValue::Label { label: text } => {
-                if text.is_empty() {
-                    return Err(Error::invalid_input("a label is not empty"));
-                }
-                check_text("label", Some(text))?;
-                label = Some(text.clone());
-                ScoreValue::ONE
-            }
-            FeedbackValue::Text { text } => {
-                if comment.is_some() {
-                    return Err(Error::invalid_input(
-                        "text feedback carries its text as the comment: leave `comment` out",
-                    ));
-                }
-                check_text("text", Some(text))?;
-                comment = Some(text.clone());
-                ScoreValue::ONE
-            }
-        };
-        let mut score = Score::new(self.name.clone(), value, direction, ScorerKind::Human);
-        score.label = label;
-        score.details = details;
-        Ok((score, comment))
+        self.value
+            .score(&self.name, direction, self.comment.clone())
     }
 }
 
@@ -709,6 +666,179 @@ pub enum FeedbackValue {
         /// The text, at most [`MAX_TEXT_CHARS`] characters.
         text: String,
     },
+}
+
+impl FeedbackValue {
+    /// The [`Score`] of `name` this value stands for, normalized to [0, 1] (kind
+    /// `human`), and the record's comment: `comment`, or the text of a
+    /// [`FeedbackValue::Text`]. `invalid_input` for a value out of its range, a text over
+    /// the caps, or a `Text` value with a `comment`.
+    fn score(
+        &self,
+        name: &ScorerName,
+        direction: ScoreDirection,
+        comment: Option<String>,
+    ) -> Result<(Score, Option<String>)> {
+        let mut comment = comment;
+        let mut label = None;
+        let mut details = Map::new();
+        let value = match self {
+            Self::Boolean { value } => ScoreValue::from_bool(*value),
+            Self::Scale { value, min, max } => {
+                if !(value.is_finite() && min.is_finite() && (max - min).is_finite())
+                    || min >= max
+                    || value < min
+                    || value > max
+                {
+                    return Err(Error::invalid_input(
+                        "a scale value needs finite `value`, `min` and `max` with a finite range `max - min`, `min` < `max` and `value` between them",
+                    ));
+                }
+                details = Map::from_iter([
+                    ("raw".to_owned(), Value::from(*value)),
+                    ("min".to_owned(), Value::from(*min)),
+                    ("max".to_owned(), Value::from(*max)),
+                ]);
+                ScoreValue::try_from((value - min) / (max - min))?
+            }
+            Self::Label { label: text } => {
+                if text.is_empty() {
+                    return Err(Error::invalid_input("a label is not empty"));
+                }
+                check_text("label", Some(text))?;
+                label = Some(text.clone());
+                ScoreValue::ONE
+            }
+            Self::Text { text } => {
+                if comment.is_some() {
+                    return Err(Error::invalid_input(
+                        "text feedback carries its text as the comment: leave `comment` out",
+                    ));
+                }
+                check_text("text", Some(text))?;
+                comment = Some(text.clone());
+                ScoreValue::ONE
+            }
+        };
+        let mut score = Score::new(name.clone(), value, direction, ScorerKind::Human);
+        score.label = label;
+        score.details = details;
+        check_text("comment", comment.as_deref())?;
+        Ok((score, comment))
+    }
+}
+
+/// The body of `PUT /v1/scores/{id}`: the parts of a record people may change. It
+/// replaces them: an absent `comment` clears it and absent `metadata` empties it, so
+/// send what should stay. `source`, `target`, `author` and the scorer never change.
+///
+/// `value` changes the value of a [`ScoreSource::Feedback`] record (the direction stays)
+/// and is refused on any other: a review is changed by reviewing again, and machine
+/// scores are not edited by hand. Absent, the value stays. The text of a `Text` value is
+/// the record's comment, so with one, `comment` is left out.
+///
+/// ```
+/// use krusta_core::feedback::{FeedbackValue, ScoreUpdate};
+///
+/// let update: ScoreUpdate = serde_json::from_str(
+///     r#"{"value": {"type": "boolean", "value": false}, "comment": "Wrong after all."}"#,
+/// )?;
+/// assert_eq!(update.value, Some(FeedbackValue::Boolean { value: false }));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ScoreUpdate {
+    /// The new value of a feedback record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<FeedbackValue>,
+    /// The new comment, at most [`MAX_TEXT_CHARS`] characters; absent clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// The new metadata; absent empties it.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub metadata: Map<String, Value>,
+}
+
+impl ScoreUpdate {
+    /// An update that clears the comment and the metadata and keeps the value.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the new value.
+    #[must_use]
+    pub fn with_value(mut self, value: FeedbackValue) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    /// Sets the new comment.
+    #[must_use]
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = Some(comment.into());
+        self
+    }
+
+    /// Sets the new metadata.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// `record` with this update, changed at `now`. `invalid_input` for a value on a
+    /// record that is not feedback, a value out of its range, or a text over the caps;
+    /// nothing is changed then.
+    ///
+    /// ```
+    /// use krusta_core::feedback::{FeedbackValue, ScoreRecord, ScoreSource, ScoreTarget, ScoreUpdate};
+    /// use krusta_core::id::{RunId, ScorerName, TenantId};
+    /// use krusta_core::score::{Score, ScoreDirection, ScoreValue, ScorerKind};
+    /// use krusta_core::time::Timestamp;
+    ///
+    /// let thumbs = Score::new(
+    ///     ScorerName::try_from("thumbs")?,
+    ///     ScoreValue::ONE,
+    ///     ScoreDirection::HigherIsBetter,
+    ///     ScorerKind::Human,
+    /// );
+    /// let target = ScoreTarget::Run { run_id: RunId::try_from("run_1")? };
+    /// let record = ScoreRecord::new(TenantId::local(), target, ScoreSource::Feedback, thumbs, None, Timestamp(1))?;
+    /// let changed = ScoreUpdate::new()
+    ///     .with_value(FeedbackValue::Boolean { value: false })
+    ///     .apply(&record, Timestamp(2))?;
+    /// assert_eq!(changed.score.value, ScoreValue::ZERO);
+    /// assert_eq!((changed.id, changed.updated_at), (record.id, Timestamp(2)));
+    /// # Ok::<(), krusta_core::Error>(())
+    /// ```
+    pub fn apply(&self, record: &ScoreRecord, now: Timestamp) -> Result<ScoreRecord> {
+        let mut changed = record.clone();
+        match (&self.value, &record.source) {
+            (Some(value), ScoreSource::Feedback) => {
+                let (score, comment) = value.score(
+                    &record.score.scorer,
+                    record.score.direction,
+                    self.comment.clone(),
+                )?;
+                changed.score = score;
+                changed.comment = comment;
+            }
+            (Some(_), _) => {
+                return Err(Error::invalid_input(
+                    "only the value of feedback changes; a review changes by reviewing again",
+                ));
+            }
+            (None, _) => {
+                check_text("comment", self.comment.as_deref())?;
+                changed.comment.clone_from(&self.comment);
+            }
+        }
+        changed.metadata.clone_from(&self.metadata);
+        changed.updated_at = now;
+        Ok(changed)
+    }
 }
 
 /// `invalid_input` when `text` is longer than [`MAX_TEXT_CHARS`].
@@ -890,6 +1020,97 @@ mod tests {
         assert!(text_and_comment.validate().is_err());
         let both = base.with_trace(trace, Some(span)).with_run(run);
         assert!(both.validate().is_err());
+    }
+
+    fn record_from(source: ScoreSource) -> ScoreRecord {
+        let target = ScoreTarget::Run {
+            run_id: RunId::try_from("run_1").unwrap(),
+        };
+        let score = Score::new(
+            name("stars"),
+            ScoreValue::ONE,
+            ScoreDirection::LowerIsBetter,
+            ScorerKind::Human,
+        );
+        ScoreRecord::new(TenantId::local(), target, source, score, None, Timestamp(1))
+            .unwrap()
+            .with_comment("first")
+            .with_metadata(Map::from_iter([("k".to_owned(), Value::from(1))]))
+    }
+
+    #[test]
+    fn an_update_replaces_comment_and_metadata_and_a_feedback_value() {
+        let record = record_from(ScoreSource::Feedback);
+        let cleared = ScoreUpdate::new().apply(&record, Timestamp(2)).unwrap();
+        assert_eq!(cleared.comment, None);
+        assert!(cleared.metadata.is_empty());
+        assert_eq!(cleared.score, record.score, "no value keeps it");
+        assert_eq!(cleared.updated_at, Timestamp(2));
+        assert_eq!(cleared.created_at, Timestamp(1));
+
+        let scaled = ScoreUpdate::new()
+            .with_value(FeedbackValue::Scale {
+                value: 2.0,
+                min: 1.0,
+                max: 5.0,
+            })
+            .with_comment("meh")
+            .apply(&record, Timestamp(2))
+            .unwrap();
+        assert_eq!(scaled.score.value.get(), 0.25);
+        assert_eq!(scaled.score.direction, ScoreDirection::LowerIsBetter);
+        assert_eq!(scaled.score.scorer, record.score.scorer);
+        assert_eq!(scaled.comment.as_deref(), Some("meh"));
+        assert_eq!(scaled.id, record.id);
+        scaled.validate().unwrap();
+
+        let text = ScoreUpdate::new()
+            .with_value(FeedbackValue::Text {
+                text: "fixed".into(),
+            })
+            .apply(&record, Timestamp(2))
+            .unwrap();
+        assert_eq!(text.comment.as_deref(), Some("fixed"));
+    }
+
+    #[test]
+    fn bad_updates_are_invalid_input() {
+        let feedback = record_from(ScoreSource::Feedback);
+        let thumbs = || FeedbackValue::Boolean { value: true };
+        for source in [
+            ScoreSource::Online,
+            ScoreSource::Annotation {
+                queue_id: AnnotationQueueId::try_from("aq_1").unwrap(),
+            },
+        ] {
+            let update = ScoreUpdate::new().with_value(thumbs());
+            let err = update
+                .apply(&record_from(source), Timestamp(2))
+                .unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        }
+        for update in [
+            ScoreUpdate::new().with_comment("x".repeat(MAX_TEXT_CHARS + 1)),
+            ScoreUpdate::new()
+                .with_value(FeedbackValue::Text { text: "t".into() })
+                .with_comment("c"),
+            ScoreUpdate::new().with_value(FeedbackValue::Scale {
+                value: 9.0,
+                min: 1.0,
+                max: 5.0,
+            }),
+        ] {
+            let err = update.apply(&feedback, Timestamp(2)).unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
+        }
+        // A machine record's comment and metadata may change.
+        let online = record_from(ScoreSource::Online);
+        let noted = ScoreUpdate::new()
+            .with_comment("checked")
+            .apply(&online, Timestamp(2))
+            .unwrap();
+        assert_eq!(noted.comment.as_deref(), Some("checked"));
+        assert_eq!(noted.score, online.score);
     }
 
     #[test]

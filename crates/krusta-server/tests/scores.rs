@@ -456,6 +456,84 @@ async fn authors_and_owners_read_and_delete_scores() {
 }
 
 #[tokio::test]
+async fn authors_and_owners_change_scores() {
+    let fixture = fixture();
+    let run = run_of(&fixture.store, "ana", true).await;
+    let (_, body) = call(
+        &fixture.router,
+        ANA,
+        Method::POST,
+        "/v1/feedback",
+        Some(thumbs(&run, true)),
+    )
+    .await;
+    let feedback = body["scores"][0]["id"].as_str().unwrap().to_owned();
+    let online = online_score(&fixture, &run).await.id.to_string();
+    let uri = |id: &str| format!("/v1/scores/{id}");
+    let down = json!({"value": {"type": "boolean", "value": false}, "comment": "Wrong."});
+
+    // The author changes her feedback's value and comment.
+    let (status, changed) = call(
+        &fixture.router,
+        ANA,
+        Method::PUT,
+        &uri(&feedback),
+        Some(down.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["score"]["value"], 0.0);
+    assert_eq!(changed["comment"], "Wrong.");
+    assert_eq!(changed["id"], feedback.as_str());
+    let (_, stored) = call(&fixture.router, ANA, Method::GET, &uri(&feedback), None).await;
+    assert_eq!(stored, changed);
+
+    // Bob may not touch it, nor Ana the judge's score: like an unknown id.
+    for (token, id) in [(BOB, &feedback), (ANA, &online)] {
+        let (status, _) = call(
+            &fixture.router,
+            token,
+            Method::PUT,
+            &uri(id),
+            Some(json!({"comment": "mine"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    // The owner notes the judge's score, but cannot change its value.
+    let (status, noted) = call(
+        &fixture.router,
+        OWNER,
+        Method::PUT,
+        &uri(&online),
+        Some(json!({"comment": "Checked."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(noted["comment"], "Checked.");
+    assert_eq!(noted["score"]["value"], 0.4);
+    let (status, body) = call(
+        &fixture.router,
+        OWNER,
+        Method::PUT,
+        &uri(&online),
+        Some(down),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_input");
+    let (status, _) = call(
+        &fixture.router,
+        OWNER,
+        Method::PUT,
+        &uri("no-such-score"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn without_a_score_store_the_routes_are_unsupported() {
     let router = Server::builder()
         .auth(Arc::new(RoleAuth))

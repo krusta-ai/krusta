@@ -383,6 +383,13 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(listed.items.map((s) => s.id)).toEqual([record.id]);
     const path = { score_id: record.id };
     expect((await ok(raw.GET("/v1/scores/{score_id}", { params: { path } }))).comment).toBe("Contract test.");
+    const changed = await ok(
+      raw.PUT("/v1/scores/{score_id}", {
+        params: { path },
+        body: { value: { type: "boolean", value: false }, comment: "Changed.", metadata: {} },
+      }),
+    );
+    expect(changed.score.value).toBe(0);
     await ok(raw.DELETE("/v1/scores/{score_id}", { params: { path } }));
     const gone = await raw.GET("/v1/scores/{score_id}", { params: { path } });
     expect(gone.response.status).toBe(404);
@@ -623,6 +630,7 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.GET("/v1/traces/{trace_id}/scores", { params: { path: { trace_id: "0".repeat(32) } } })),
       () => ok(raw.GET("/v1/scores")),
       () => ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
+      () => ok(raw.PUT("/v1/scores/{score_id}", { params: { path: scorePath }, body: { metadata: {} } })),
       () => ok(raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } })),
     );
     const queuePath = { queue_id: "no-such-queue" };

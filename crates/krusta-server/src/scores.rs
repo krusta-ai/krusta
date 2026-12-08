@@ -8,8 +8,9 @@
 //! - `GET /v1/runs/{id}/scores` and `GET /v1/traces/{id}/scores` show a tenant owner every
 //!   record, and any other reader of the run or trace only the feedback it wrote.
 //! - `GET /v1/scores` lists the tenant's scores: a tenant-wide tool, for tenant owners.
-//! - `GET, DELETE /v1/scores/{id}`: a feedback or review record by its author, every record
-//!   by a tenant owner. Anything else answers like an unknown id.
+//! - `GET, PUT, DELETE /v1/scores/{id}`: a feedback or review record by its author, every
+//!   record by a tenant owner. Anything else answers like an unknown id. `PUT` changes
+//!   the comment and metadata, and the value of feedback ([`ScoreUpdate`]).
 
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ use krusta_core::Error;
 use krusta_core::connector::ScoreStore;
 use krusta_core::feedback::{
     FeedbackRequest, FeedbackResult, MAX_FEEDBACK_BATCH, ScoreFilter, ScoreRecord, ScoreSource,
-    ScoreSourceKind, ScoreTarget,
+    ScoreSourceKind, ScoreTarget, ScoreUpdate,
 };
 use krusta_core::id::{AnnotationQueueId, ExperimentId, RunId, ScoreId, ScorerName, TenantId};
 use krusta_core::page::{Page, PageRequest};
@@ -45,7 +46,10 @@ pub(crate) fn routes() -> Router<ServerState> {
         .route("/feedback", post(send_feedback))
         .route("/runs/{run_id}/scores", get(run_scores))
         .route("/traces/{trace_id}/scores", get(trace_scores))
-        .route("/scores/{score_id}", get(get_score).delete(delete_score))
+        .route(
+            "/scores/{score_id}",
+            get(get_score).put(update_score).delete(delete_score),
+        )
         .merge(
             // The tenant's scores are a tenant-wide tool: the layer refuses other callers
             // before the query is read.
@@ -411,6 +415,22 @@ async fn get_score(
         .await?
         .ok_or_else(|| Error::not_found("score", &score_id))?;
     Ok(Json(record))
+}
+
+async fn update_score(
+    State(state): State<ServerState>,
+    ApiPath(score_id): ApiPath<String>,
+    CallerContext(context): CallerContext,
+    ApiJson(update): ApiJson<ScoreUpdate>,
+) -> ApiResult<Json<ScoreRecord>> {
+    let score_id: ScoreId = id(score_id)?;
+    let (store, tenant) = scores(&state, &context)?;
+    let record = touchable(store.as_ref(), &tenant, &context, &score_id)
+        .await?
+        .ok_or_else(|| Error::not_found("score", &score_id))?;
+    let changed = update.apply(&record, Timestamp::now())?;
+    store.replace_score(&changed).await?;
+    Ok(Json(changed))
 }
 
 async fn delete_score(

@@ -1800,9 +1800,12 @@ pub struct ItemWriteResult {
 The annotation queue routes answer `201` with the queue on create, `200` with the
 reviewed entry on review, and `204` on adding entries, assigning and deleting.
 
-`PUT /scores/{id}` changes only `comment`, `metadata` and, for `Feedback` and
-`Annotation` records, the value; `source`, `target` and `author` never change. Who may change or delete a record is
-under "Who may do what" below.
+`PUT /scores/{id}` takes a `ScoreUpdate` (`value`, `comment`, `metadata`) and answers
+the changed record. It replaces `comment` and `metadata` (absent clears them) and, with
+`value`, the value of a `Feedback` record (a `FeedbackValue`, the direction kept); a
+value on any other record is `invalid_input`: a review changes by reviewing again, and
+machine scores are not edited by hand. `source`, `target`, `author` and the scorer never
+change. Who may change or delete a record is under "Who may do what" below.
 
 `POST /feedback` takes one `FeedbackRequest` or an array of 1 to 100, checks and resolves
 every request before writing, and answers `201` with the stored records in request order:

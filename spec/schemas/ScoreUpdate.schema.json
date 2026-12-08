@@ -1,0 +1,125 @@
+{
+  "$defs": {
+    "FeedbackValue": {
+      "description": "A feedback value as the application has it. Request-only: no fallback variant.",
+      "oneOf": [
+        {
+          "description": "1 for true, 0 for false.",
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            },
+            "value": {
+              "description": "Thumbs up (`true`) or down.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Normalized as `(value - min) / (max - min)`; the raw numbers go to the score's\n`details`.",
+          "properties": {
+            "max": {
+              "description": "The highest value of the scale.",
+              "format": "double",
+              "type": "number"
+            },
+            "min": {
+              "description": "The lowest value of the scale.",
+              "format": "double",
+              "type": "number"
+            },
+            "type": {
+              "const": "scale",
+              "type": "string"
+            },
+            "value": {
+              "description": "The value given, between `min` and `max`.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "type",
+            "value",
+            "min",
+            "max"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A category: the value is 1 and the category is the score's `label`.",
+          "properties": {
+            "label": {
+              "description": "The category, 1 to [`MAX_TEXT_CHARS`] characters.",
+              "type": "string"
+            },
+            "type": {
+              "const": "label",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "label"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Free text (a correction, a note): the value is 1 and the text is the record's\n`comment`.",
+          "properties": {
+            "text": {
+              "description": "The text, at most [`MAX_TEXT_CHARS`] characters.",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$id": "https://krusta.ai/spec/v1/schemas/ScoreUpdate.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The body of `PUT /v1/scores/{id}`: the parts of a record people may change. It\nreplaces them: an absent `comment` clears it and absent `metadata` empties it, so\nsend what should stay. `source`, `target`, `author` and the scorer never change.\n\n`value` changes the value of a [`ScoreSource::Feedback`] record (the direction stays)\nand is refused on any other: a review is changed by reviewing again, and machine\nscores are not edited by hand. Absent, the value stays. The text of a `Text` value is\nthe record's comment, so with one, `comment` is left out.\n\n```\nuse krusta_core::feedback::{FeedbackValue, ScoreUpdate};\n\nlet update: ScoreUpdate = serde_json::from_str(\n    r#\"{\"value\": {\"type\": \"boolean\", \"value\": false}, \"comment\": \"Wrong after all.\"}\"#,\n)?;\nassert_eq!(update.value, Some(FeedbackValue::Boolean { value: false }));\n# Ok::<(), Box<dyn std::error::Error>>(())\n```",
+  "properties": {
+    "comment": {
+      "description": "The new comment, at most [`MAX_TEXT_CHARS`] characters; absent clears it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "description": "The new metadata; absent empties it.",
+      "type": "object"
+    },
+    "value": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FeedbackValue"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The new value of a feedback record."
+    }
+  },
+  "title": "ScoreUpdate",
+  "type": "object"
+}
