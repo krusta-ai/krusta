@@ -9,17 +9,20 @@ use std::time::Duration;
 use krusta_core::connector::{ModelProvider, ModelSettings, TraceExporter};
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId, ToolName};
+use krusta_core::online::{OnlineScorer, OnlineScoring, check_scorer_set};
 use krusta_core::runner::RequestContext;
 use krusta_core::tool::{Tool, ToolApprovalRequest, ToolApprovalResponse, ToolSpec};
+use krusta_core::trace::SpanRecord;
 use krusta_core::{Error, Result};
 use krusta_memory::Memory;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
 use crate::input::AgentInput;
+use crate::online::{Pending, Scoring};
 use crate::options::{GenerateOptions, OnInvalidOutput};
 use crate::output::{AgentOutput, StopReason, Structured};
-use crate::run_loop::{RunState, Sink};
+use crate::run_loop::{Finished, RunState, Sink};
 use crate::schema::FINAL_ANSWER_TOOL;
 use crate::stream::AgentStream;
 use crate::structured::{self, OutputJob};
@@ -90,6 +93,8 @@ pub(crate) struct AgentConfig {
     pub(crate) traces: Option<Arc<dyn TraceExporter>>,
     /// Checks the caller's context before a run calls the model.
     pub(crate) context_check: Option<Arc<ContextCheck>>,
+    /// Online scoring of the agent's completed runs (RFC 0017); `None` without scorers.
+    pub(crate) online: Option<Scoring>,
 }
 
 /// Checks a run's [`RequestContext`]; set by [`AgentBuilder::context_values`].
@@ -317,8 +322,7 @@ impl Agent {
             Ok(settled) => settled.finish().await,
             Err(err) => Err(err),
         };
-        end_trace(tracer, result.as_ref().err().map(SpanError::Run)).await;
-        result
+        end_run(tracer, result).await
     }
 
     /// Continues a run suspended for tool approval (see [Tool approval](Self#tool-approval))
@@ -346,8 +350,7 @@ impl Agent {
             Ok(settled) => settled.finish().await,
             Err(err) => Err(err),
         };
-        end_trace(tracer, result.as_ref().err().map(SpanError::Run)).await;
-        result
+        end_run(tracer, result).await
     }
 
     /// Like [`resume`](Self::resume), but streams the events of the resumed run. The stream
@@ -695,6 +698,26 @@ impl Agent {
     }
 }
 
+/// The agent's online scoring, checked: scorers need a worker, and form a valid set
+/// ([`check_scorer_set`]). A worker without scorers does nothing.
+fn online_scoring(
+    agent: &AgentId,
+    scorers: Vec<OnlineScorer>,
+    worker: Option<Arc<dyn OnlineScoring>>,
+) -> Result<Option<Scoring>> {
+    if scorers.is_empty() {
+        return Ok(None);
+    }
+    let Some(worker) = worker else {
+        return Err(Error::invalid_input(format!(
+            "agent `{agent}` has online scorers but no online_scoring worker"
+        )));
+    };
+    check_scorer_set(&scorers)
+        .map_err(|err| Error::new(err.code(), format!("agent `{agent}`: {}", err.message())))?;
+    Ok(Some(Scoring { scorers, worker }))
+}
+
 /// How a run segment ended, from [`Agent::settle`].
 enum Settled {
     /// Completed (or reached `max_steps`): history still to save and output to build.
@@ -706,10 +729,13 @@ enum Settled {
 impl Settled {
     /// The run's output: saves the history and completes the run, or the suspended
     /// snapshot.
-    async fn finish(self) -> Result<AgentOutput> {
+    async fn finish(self) -> Result<Finished> {
         match self {
             Self::Finish(state, stop) => state.finish(stop).await,
-            Self::Suspended(output) => Ok(*output),
+            Self::Suspended(output) => Ok(Finished {
+                output: *output,
+                scoring: None,
+            }),
         }
     }
 }
@@ -727,8 +753,15 @@ where
     let result = structured_steps(state, &mut job, sink).await;
     let run_error = result.as_ref().err().map(SpanError::Run);
     let trace_error = job.trace_error.take();
-    end_trace(job.tracer.take(), trace_error.or(run_error)).await;
-    result
+    let tracer = job.tracer.take();
+    let spans = end_trace(tracer.clone(), trace_error.or(run_error)).await;
+    // A run that failed after it completed (the structuring model, or a strict parse
+    // that gave up) is not scored: the caller got no answer to grade.
+    let (structured, scoring) = result?;
+    if let Some(scoring) = scoring {
+        scoring.hand_off(tracer.as_deref(), spans);
+    }
+    Ok(structured)
 }
 
 /// The loop of a structured run: the agent's steps, then parsing (with corrections) or
@@ -737,7 +770,7 @@ async fn structured_steps<T>(
     mut state: RunState,
     job: &mut OutputJob<T>,
     sink: &Sink,
-) -> Result<Structured<T>>
+) -> Result<(Structured<T>, Option<Pending>)>
 where
     T: JsonSchema + DeserializeOwned,
 {
@@ -754,15 +787,22 @@ where
             ));
         }
         if job.has_structuring_model() {
-            let mut output = state.finish(stop).await?;
-            return match job.structure(&mut output, sink).await? {
-                Ok(value) => Ok(Structured::parsed(value, output)),
-                Err((err, text)) => job.give_up(err, &text, output),
+            let Finished {
+                mut output,
+                scoring,
+            } = state.finish(stop).await?;
+            let structured = match job.structure(&mut output, sink).await? {
+                Ok(value) => Structured::parsed(value, output),
+                Err((err, text)) => job.give_up(err, &text, output)?,
             };
+            return Ok((structured, scoring));
         }
         let text = state.answer();
         let err = match structured::parse::<T>(&text) {
-            Ok(value) => return Ok(Structured::parsed(value, state.finish(stop).await?)),
+            Ok(value) => {
+                let Finished { output, scoring } = state.finish(stop).await?;
+                return Ok((Structured::parsed(value, output), scoring));
+            }
             Err(err) => err,
         };
         if job.retries > 0 {
@@ -774,16 +814,35 @@ where
         if !job.has_fallback() {
             return Err(job.invalid(err, &text));
         }
-        let output = state.finish(stop).await?;
-        return job.give_up(err, &text, output);
+        let Finished { output, scoring } = state.finish(stop).await?;
+        return Ok((job.give_up(err, &text, output)?, scoring));
     }
 }
 
-/// Ends the run's trace with its outcome and exports its spans (no-op without tracing).
-pub(crate) async fn end_trace(tracer: Option<Arc<RunTracer>>, error: Option<SpanError<'_>>) {
-    if let Some(tracer) = tracer {
-        tracer.end(error).await;
+/// Ends the run's trace with its outcome and exports its spans, which it returns (none
+/// without tracing).
+pub(crate) async fn end_trace(
+    tracer: Option<Arc<RunTracer>>,
+    error: Option<SpanError<'_>>,
+) -> Vec<SpanRecord> {
+    match tracer {
+        Some(tracer) => tracer.end(error).await,
+        None => Vec::new(),
     }
+}
+
+/// Ends the trace of a finished run segment, then hands a completed run that an online
+/// scorer selected to the worker, with its spans (RFC 0017). Returns the output.
+pub(crate) async fn end_run(
+    tracer: Option<Arc<RunTracer>>,
+    finished: Result<Finished>,
+) -> Result<AgentOutput> {
+    let spans = end_trace(tracer.clone(), finished.as_ref().err().map(SpanError::Run)).await;
+    let Finished { output, scoring } = finished?;
+    if let Some(scoring) = scoring {
+        scoring.hand_off(tracer.as_deref(), spans);
+    }
+    Ok(output)
 }
 
 /// Builds an [`Agent`]. Created by [`Agent::builder`].
@@ -815,6 +874,8 @@ pub struct AgentBuilder {
     require_approval: Vec<std::result::Result<ToolName, Arc<Error>>>,
     max_suspended_runs: NonZeroUsize,
     suspended_run_ttl: Duration,
+    online_scorers: Vec<OnlineScorer>,
+    online_scoring: Option<Arc<dyn OnlineScoring>>,
 }
 
 impl fmt::Debug for AgentBuilder {
@@ -831,6 +892,8 @@ impl fmt::Debug for AgentBuilder {
             .field("require_approval", &self.require_approval)
             .field("max_suspended_runs", &self.max_suspended_runs)
             .field("suspended_run_ttl", &self.suspended_run_ttl)
+            .field("online_scorers", &self.online_scorers)
+            .field("online_scoring", &self.online_scoring)
             .finish_non_exhaustive()
     }
 }
@@ -852,6 +915,8 @@ impl AgentBuilder {
             require_approval: Vec::new(),
             max_suspended_runs: DEFAULT_MAX_SUSPENDED_RUNS,
             suspended_run_ttl: DEFAULT_SUSPENDED_RUN_TTL,
+            online_scorers: Vec::new(),
+            online_scoring: None,
         }
     }
 
@@ -1058,12 +1123,38 @@ impl AgentBuilder {
         self
     }
 
+    /// Grades a sample of the agent's completed runs with `scorer` (RFC 0017, online
+    /// scoring), off the run's path: [`online_scoring`](Self::online_scoring) takes the
+    /// runs. A run is selected when it is in the scorer's
+    /// [`sample`](OnlineScorer::sample) and matches its filter; never a run of an
+    /// experiment, and never one whose trace the [`traces`](Self::traces) exporter drops.
+    ///
+    /// [`build`](Self::build) fails with `invalid_input` for scorers without
+    /// `online_scoring` or more than 100 of them, and with `conflict` for two scorers with
+    /// one name.
+    pub fn online_scorer(mut self, scorer: OnlineScorer) -> Self {
+        self.online_scorers.push(scorer);
+        self
+    }
+
+    /// The worker that scores the runs [`online_scorer`](Self::online_scorer)s select,
+    /// such as `krusta_evals::OnlineWorker`. The agent hands each selected run over after
+    /// it completes and its spans are exported, and never waits for it. Scoring is best
+    /// effort: a run dropped before its spans are exported is not scored, and a run whose
+    /// export failed is still handed over with the spans it had.
+    pub fn online_scoring(mut self, worker: Arc<dyn OnlineScoring>) -> Self {
+        self.online_scoring = Some(worker);
+        self
+    }
+
     /// Checks the configuration and builds the agent.
     ///
     /// Fails with `invalid_input` when the id given to [`Agent::builder`] is invalid, the
     /// model is missing, two tools share a name, a name given to
     /// [`require_approval`](Self::require_approval) is invalid or names no tool, or
-    /// [`suspended_run_ttl`](Self::suspended_run_ttl) is zero.
+    /// [`suspended_run_ttl`](Self::suspended_run_ttl) is zero, or the
+    /// [online scorers](Self::online_scorer) have no worker or are more than 100; with
+    /// `conflict` when two online scorers share a name.
     pub fn build(self) -> Result<Agent> {
         // A builder cloned before `build` shares the error: that copy keeps its code and
         // message but not its source.
@@ -1103,6 +1194,7 @@ impl AgentBuilder {
                 "agent `{id}`: suspended_run_ttl must be greater than zero"
             )));
         }
+        let online = online_scoring(&id, self.online_scorers, self.online_scoring)?;
         let tool_specs = tools.iter().map(|t| t.spec.clone()).collect();
         Ok(Agent {
             config: Arc::new(AgentConfig {
@@ -1118,6 +1210,7 @@ impl AgentBuilder {
                 memory: self.memory,
                 traces: self.traces,
                 context_check: self.context_check,
+                online,
             }),
             suspended: Arc::new(SuspendedRuns::new(
                 self.max_suspended_runs,

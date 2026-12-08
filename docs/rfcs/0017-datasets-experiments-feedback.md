@@ -1393,9 +1393,11 @@ The agent builder takes the scorers and the worker (`AgentBuilder::online_scorer
 limits of rule 4. With a `Queue` configured, the worker turns each `OnlineRun` into an
 `OnlineScoreJob` from its own task (`submit` only buffers, since `Queue::enqueue` is
 async) and drops the in-memory content: the job's consumer reads it back from the stores.
-For a run suspended and then resumed, `OnlineRun` holds the last segment: its trace and
-root span, the input it started from (the thread's history included) and the messages it
-added.
+For a run suspended and then resumed, `OnlineRun` holds the trace and root span of the
+last segment, and the whole run's messages: its input (the thread's history included) and
+every message it added, in both segments. The agent selects the run when it completes,
+through `generate`, `resume`, `stream`, the structured runs and `AgentRunner::start`, and
+hands it over once its spans are exported.
 
 ### Store traits (`krusta_core::connector`)
 

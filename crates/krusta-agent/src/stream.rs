@@ -15,11 +15,10 @@ use krusta_core::run::{RunStatus, Usage};
 use krusta_core::tool::{TOOL_APPROVAL_REASON, ToolApprovalResponse};
 use tokio::sync::mpsc;
 
-use crate::agent::end_trace;
+use crate::agent::{end_run, end_trace};
 use crate::output::StopReason;
 use crate::run_loop::{RunState, Sink};
 use crate::suspended::SuspendedRuns;
-use crate::trace::SpanError;
 
 /// Events buffered between the run and the consumer. When the buffer is full the run waits
 /// (backpressure); nothing grows without bound.
@@ -215,7 +214,7 @@ async fn conclude(
         Err(err) => Err(err),
     };
     // Export before `RunFinished`, so a consumer that saw it can read the trace.
-    end_trace(tracer, finished.as_ref().err().map(SpanError::Run)).await;
+    let finished = end_run(tracer, finished).await;
     let finished = match finished {
         Ok(output) => RunEvent::RunFinished {
             status: RunStatus::Completed,

@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::AgentConfig;
 use crate::input::AgentInput;
+use crate::online::Pending;
 use crate::options::GenerateOptions;
 use crate::output::{AgentOutput, Step, StopReason};
 use crate::schema::{self, Applied, SchemaPrompt};
@@ -183,6 +184,13 @@ pub(crate) struct RunState {
     cancel: CancelOnDrop,
     /// Recorded tool results that serve this run's calls (RFC 0017, an experiment item).
     mocks: Option<Arc<MockSet>>,
+}
+
+/// A completed run: its output and, when an online scorer selected it, the hand-off that
+/// waits for its spans.
+pub(crate) struct Finished {
+    pub(crate) output: AgentOutput,
+    pub(crate) scoring: Option<Pending>,
 }
 
 impl RunState {
@@ -581,7 +589,7 @@ impl RunState {
 
     /// Saves the history (with memory), completes the run and builds the output. A failed
     /// save fails the run.
-    pub(crate) async fn finish(mut self, stop: StopReason) -> Result<AgentOutput> {
+    pub(crate) async fn finish(mut self, stop: StopReason) -> Result<Finished> {
         self.save_history().await?;
         self.run.transition(RunStatus::Completed)?;
         let text = self.last_text();
@@ -591,15 +599,28 @@ impl RunState {
             .map_or(FinishReason::Other, |step| step.finish_reason);
         let messages = self.conversation.split_off(self.new_start);
         let trace_id = self.trace_id();
-        Ok(AgentOutput {
-            run: self.run,
-            messages,
-            steps: self.steps,
-            text,
-            finish_reason,
-            stop,
-            approval: None,
-            trace_id,
+        // What remains of the conversation is the input the run started from.
+        let scoring = self.config.online.as_ref().and_then(|online| {
+            online.select(
+                &self.config.id,
+                &self.run,
+                &self.request,
+                std::mem::take(&mut self.conversation),
+                &messages,
+            )
+        });
+        Ok(Finished {
+            output: AgentOutput {
+                run: self.run,
+                messages,
+                steps: self.steps,
+                text,
+                finish_reason,
+                stop,
+                approval: None,
+                trace_id,
+            },
+            scoring,
         })
     }
 
