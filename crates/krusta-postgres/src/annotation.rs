@@ -5,10 +5,10 @@
 //!
 //! Writes that need the queue to exist lock its row `FOR KEY SHARE` first (which blocks
 //! deleting it, not editing it), and `delete_queue` deletes that row before the entries,
-//! so an entry is never added to (or left behind by) a queue being deleted. `submit_review` then locks the entry row
-//! `FOR UPDATE` and, in the same transaction, deletes the reviewer's earlier records,
-//! writes the new ones and marks the entry, so two reviews of one entry run one after the
-//! other. Every lock is taken queue first, then entry, so these writes cannot deadlock.
+//! so an entry is never added to (or left behind by) a queue being deleted.
+//! `submit_review` then locks the entry row `FOR UPDATE` and, in the same transaction,
+//! deletes the reviewer's earlier records, writes the new ones and marks the entry, so two
+//! reviews of one entry run one after the other. Every lock is taken queue first, then entry, so these writes cannot deadlock.
 
 use krusta_core::feedback::{AnnotationQueue, EntryTarget, QueueEntry, ReviewStatus, ScoreRecord};
 use krusta_core::id::{AnnotationQueueId, TenantId};
