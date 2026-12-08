@@ -1061,39 +1061,45 @@ impl ItemFilter {
         let Some(text) = &self.text else {
             return true;
         };
-        let needle = text.as_str();
-        contains_text(&item.input, needle)
+        // Lowercased once; each string is lowercased into one buffer reused for every value,
+        // so the search keeps `str::contains`'s fast, linear matching without an allocation
+        // per value.
+        let needle = text.to_ascii_lowercase();
+        let mut lower = String::new();
+        contains_text(&item.input, &needle, &mut lower)
             || item
                 .ground_truth
                 .as_ref()
-                .is_some_and(|value| contains_text(value, needle))
+                .is_some_and(|value| contains_text(value, &needle, &mut lower))
             || item
                 .metadata
                 .values()
-                .any(|value| contains_text(value, needle))
+                .any(|value| contains_text(value, &needle, &mut lower))
     }
 }
 
-/// Whether a string value inside `value` contains `needle`, ignoring ASCII case.
-fn contains_text(value: &Value, needle: &str) -> bool {
+/// Whether a string value inside `value` contains `needle` (already lowercase ASCII),
+/// ignoring ASCII case. `lower` is scratch space for the lowercased value.
+fn contains_text(value: &Value, needle: &str, lower: &mut String) -> bool {
     match value {
-        Value::String(text) => contains_ignore_ascii_case(text, needle),
-        Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
-        Value::Object(map) => map.values().any(|value| contains_text(value, needle)),
+        Value::String(text) => contains_ignore_ascii_case(text, needle, lower),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| contains_text(value, needle, lower)),
+        Value::Object(map) => map
+            .values()
+            .any(|value| contains_text(value, needle, lower)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
-/// Whether `haystack` contains `needle`, ignoring ASCII case, without allocating. Byte
-/// windows are safe for UTF-8: ASCII folding never changes a byte of a multibyte
-/// character, and a match of a whole UTF-8 `needle` always starts on a character.
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    needle.is_empty()
-        || haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
+/// Whether `haystack` contains `needle` (already lowercase ASCII), ignoring ASCII case.
+/// `haystack` is lowercased into `lower`, which keeps its capacity between calls.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str, lower: &mut String) -> bool {
+    lower.clear();
+    lower.push_str(haystack);
+    lower.make_ascii_lowercase();
+    lower.contains(needle)
 }
 
 /// One version of a dataset.
@@ -2121,15 +2127,20 @@ mod tests {
 
     #[test]
     fn text_search_ignores_ascii_case_only() {
-        assert!(contains_ignore_ascii_case("Reset the WINDOW", "window"));
-        assert!(contains_ignore_ascii_case("window", "WiNdOw"));
-        assert!(contains_ignore_ascii_case("anything", ""));
-        assert!(!contains_ignore_ascii_case("win", "window"));
+        let mut lower = String::new();
+        let mut contains = |haystack: &str, needle: &str| {
+            contains_ignore_ascii_case(haystack, &needle.to_ascii_lowercase(), &mut lower)
+        };
+        assert!(contains("Reset the WINDOW", "window"));
+        assert!(contains("window", "WiNdOw"));
+        assert!(contains("anything", ""));
+        assert!(!contains("win", "window"));
+        // The buffer is reused: a long value does not leak into the next, shorter one.
+        assert!(!contains("abc", "window"));
         // Non-ASCII letters match only literally, as before.
-        assert!(contains_ignore_ascii_case("Café crème", "CAFé"));
-        assert!(!contains_ignore_ascii_case("Café", "CAFÉ"));
-        assert!(!contains_ignore_ascii_case("école", "École"));
-        // `ä` and `Ä` differ in one byte that is not an ASCII letter.
-        assert!(!contains_ignore_ascii_case("bär", "BÄR"));
+        assert!(contains("Café crème", "CAFé"));
+        assert!(!contains("Café", "CAFÉ"));
+        assert!(!contains("école", "École"));
+        assert!(!contains("bär", "BÄR"));
     }
 }
