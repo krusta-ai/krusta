@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, GitCompare, Square, Trash2 } from "lucide-react";
+import { Link, useParams } from "@tanstack/react-router";
+import { ChevronDown, ChevronRight, GitCompare, Square } from "lucide-react";
 import { Fragment, useState } from "react";
 import { cancelExperiment, deleteExperiment, getExperiment, listExperimentItems } from "@/api/client";
 import { EXPERIMENTS_KEY } from "@/api/queries";
@@ -11,6 +11,7 @@ import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/
 import { StoreError } from "@/components/store-error";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
+import { DeleteRecord } from "@/components/delete-record";
 import { Button } from "@/components/ui/button";
 import { isTerminal, itemScore, itemsPoll, pollsAfter, progress, targetLabel } from "@/lib/experiments";
 import { formatDuration } from "@/lib/trace";
@@ -338,78 +339,36 @@ function ResultDetail({ result: r }: { result: ItemResult }) {
 
 /** Cancel while it runs; delete with an inline confirmation. */
 function Actions({ experiment: e }: { experiment: Experiment }) {
-  const [confirming, setConfirming] = useState(false);
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const cancel = useMutation({
     mutationFn: () => cancelExperiment(e.id),
     onSuccess: (updated) => {
       queryClient.setQueryData([...EXPERIMENTS_KEY, "get", e.id], updated);
     },
   });
-  const remove = useMutation({
-    mutationFn: () => deleteExperiment(e.id),
-    onSuccess: async () => {
-      await navigate({ to: "/experiments" });
-      queryClient.removeQueries({ queryKey: EXPERIMENTS_KEY, predicate: (q) => q.queryKey[2] === e.id });
-      await queryClient.invalidateQueries({ queryKey: [...EXPERIMENTS_KEY, "list"] });
-    },
-  });
-  if (!confirming) {
-    return (
-      <div className="flex items-center gap-2">
-        {cancel.isError && <span className="text-xs text-error">{cancel.error.message}</span>}
-        {!isTerminal(e.status) && (
-          <Button
-            variant="ghost"
-            disabled={e.cancel_requested === true || cancel.isPending}
-            onClick={() => {
-              cancel.mutate();
-            }}
-          >
-            <Square aria-hidden />
-            {e.cancel_requested === true ? "Cancelling…" : "Cancel"}
-          </Button>
-        )}
-        {/* Also offered while it runs: the server deletes one whose server stopped, and
-            answers a conflict (shown) while it really runs. */}
+  // Delete is also offered while it runs: the server deletes one whose server stopped,
+  // and answers a conflict (shown) while it really runs.
+  return (
+    <DeleteRecord
+      id={e.id}
+      queryKey={EXPERIMENTS_KEY}
+      listPath="/experiments"
+      question="Delete this experiment, its results and scores?"
+      remove={() => deleteExperiment(e.id)}
+    >
+      {cancel.isError && <span className="text-xs text-error">{cancel.error.message}</span>}
+      {!isTerminal(e.status) && (
         <Button
           variant="ghost"
+          disabled={e.cancel_requested === true || cancel.isPending}
           onClick={() => {
-            setConfirming(true);
+            cancel.mutate();
           }}
         >
-          <Trash2 aria-hidden />
-          Delete
+          <Square aria-hidden />
+          {e.cancel_requested === true ? "Cancelling…" : "Cancel"}
         </Button>
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Confirm delete">
-      <span className="text-xs text-subtle">Delete this experiment, its results and scores?</span>
-      <Button
-        variant="destructive"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          remove.mutate();
-        }}
-      >
-        {remove.isPending ? "Deleting…" : "Delete"}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          setConfirming(false);
-          remove.reset();
-        }}
-      >
-        Cancel
-      </Button>
-      {remove.isError && <span className="text-xs text-error">{remove.error.message}</span>}
-    </div>
+      )}
+    </DeleteRecord>
   );
 }

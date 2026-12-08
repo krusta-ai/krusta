@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { ExternalLink, ListPlus, Trash2 } from "lucide-react";
+import { ExternalLink, ListPlus } from "lucide-react";
 import { useState } from "react";
 import {
   addQueueEntries,
@@ -19,6 +19,7 @@ import { ReviewForm } from "@/components/queues/review-form";
 import { StoreError } from "@/components/store-error";
 import { TraceScores } from "@/components/traces/scores";
 import { Chip } from "@/components/ui/badge";
+import { DeleteRecord } from "@/components/delete-record";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { loadEntryPreview } from "@/lib/entry-preview";
@@ -381,55 +382,13 @@ function AddTraces({ queueId, onClose }: { queueId: string; onClose: () => void 
 
 /** Delete with an inline confirmation; the scores written by reviews stay. */
 function DeleteQueue({ queue }: { queue: AnnotationQueue }) {
-  const [confirming, setConfirming] = useState(false);
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
-  const remove = useMutation({
-    mutationFn: () => deleteQueue(queue.id),
-    onSuccess: async () => {
-      await navigate({ to: "/annotation-queues" });
-      queryClient.removeQueries({ queryKey: QUEUES_KEY, predicate: (q) => q.queryKey[2] === queue.id });
-      await queryClient.invalidateQueries({ queryKey: [...QUEUES_KEY, "list"] });
-    },
-  });
-  if (!confirming) {
-    return (
-      <Button
-        variant="ghost"
-        onClick={() => {
-          setConfirming(true);
-        }}
-      >
-        <Trash2 aria-hidden />
-        Delete
-      </Button>
-    );
-  }
   return (
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Confirm delete">
-      <span className="text-xs text-subtle">Delete this queue and its entries? Review scores stay.</span>
-      <Button
-        variant="destructive"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          remove.mutate();
-        }}
-      >
-        {remove.isPending ? "Deleting…" : "Delete"}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          setConfirming(false);
-          remove.reset();
-        }}
-      >
-        Cancel
-      </Button>
-      {remove.isError && <span className="text-xs text-error">{remove.error.message}</span>}
-    </div>
+    <DeleteRecord
+      id={queue.id}
+      queryKey={QUEUES_KEY}
+      listPath="/annotation-queues"
+      question="Delete this queue and its entries? Review scores stay."
+      remove={() => deleteQueue(queue.id)}
+    />
   );
 }

@@ -1,16 +1,17 @@
-import { type InfiniteData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, Search, Trash2, Upload } from "lucide-react";
+import { ChevronDown, ChevronRight, Search, Upload } from "lucide-react";
 import { Fragment, useState } from "react";
 import { deleteDataset, getDataset, listDatasetItems, listDatasetVersions } from "@/api/client";
 import { DATASETS_KEY } from "@/api/queries";
-import type { Dataset, DatasetItem, ItemSource, Page } from "@/api/types";
+import type { DatasetItem, ItemSource } from "@/api/types";
 import { ErrorNotice, Json } from "@/components/common";
 import { type Imported, ImportPanel } from "@/components/datasets/import";
 import { StoreError } from "@/components/store-error";
 import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { StatCard } from "@/components/traces/parts";
 import { Badge } from "@/components/ui/badge";
+import { DeleteRecord } from "@/components/delete-record";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/input";
 import { preview } from "@/lib/dataset-import";
@@ -363,61 +364,13 @@ function ItemField({ label, value }: { label: string; value: unknown }) {
 
 /** Delete with an inline confirmation (no browser dialog), then back to the list. */
 function DeleteDataset({ datasetId, name }: { datasetId: string; name: string }) {
-  const [confirming, setConfirming] = useState(false);
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
-  const remove = useMutation({
-    mutationFn: () => deleteDataset(datasetId),
-    onSuccess: async () => {
-      // Take the dataset out of the cached list so it never flashes there, leave, then
-      // drop its own queries (keyed by its id after the kind) so none refetches into a
-      // 404, and refresh the list.
-      queryClient.setQueryData<InfiniteData<Page<Dataset>>>([...DATASETS_KEY, "list"], (data) =>
-        data && { ...data, pages: data.pages.map((p) => ({ ...p, items: p.items.filter((d) => d.id !== datasetId) })) },
-      );
-      await navigate({ to: "/datasets" });
-      queryClient.removeQueries({ queryKey: DATASETS_KEY, predicate: (q) => q.queryKey[2] === datasetId });
-      await queryClient.invalidateQueries({ queryKey: [...DATASETS_KEY, "list"] });
-    },
-  });
-  if (!confirming) {
-    return (
-      <Button
-        variant="ghost"
-        onClick={() => {
-          setConfirming(true);
-        }}
-      >
-        <Trash2 aria-hidden />
-        Delete
-      </Button>
-    );
-  }
   return (
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Confirm delete">
-      <span className="text-xs text-subtle">Delete {name} and every version?</span>
-      <Button
-        variant="destructive"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          remove.mutate();
-        }}
-      >
-        {remove.isPending ? "Deleting…" : "Delete"}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={remove.isPending}
-        onClick={() => {
-          setConfirming(false);
-          remove.reset();
-        }}
-      >
-        Cancel
-      </Button>
-      {remove.isError && <span className="text-xs text-error">{remove.error.message}</span>}
-    </div>
+    <DeleteRecord
+      id={datasetId}
+      queryKey={DATASETS_KEY}
+      listPath="/datasets"
+      question={`Delete ${name} and every version?`}
+      remove={() => deleteDataset(datasetId)}
+    />
   );
 }
