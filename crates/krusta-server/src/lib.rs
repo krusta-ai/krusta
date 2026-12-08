@@ -513,9 +513,9 @@ impl ServerBuilder {
 }
 
 /// Adds the scorers of each agent's online scorers to `scorers` (RFC 0017, online scoring
-/// rule 5), so `GET /v1/scorers` lists them and backfill finds them. A scorer registered
-/// already, or shared by several agents, is the same one (`Arc`) and is kept once; another
-/// scorer under a name already taken is `conflict`.
+/// rule 5), so `GET /v1/scorers` lists them and experiments use them by name. A scorer
+/// registered already, or shared by several agents, is the same one (`Arc`) and is kept
+/// once; another scorer under a name already taken is `conflict`.
 fn register_online_scorers<'a>(
     scorers: &mut BTreeMap<krusta_core::id::ScorerName, Arc<dyn Scorer>>,
     agents: impl Iterator<Item = &'a Arc<dyn AgentRunner>>,

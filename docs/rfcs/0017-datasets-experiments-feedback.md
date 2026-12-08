@@ -1324,7 +1324,10 @@ Rules:
    `OnlineScoreJob::validate`; unknown fields are ignored, so older workers read newer
    jobs) that carries ids only; the worker reads the run's messages and spans in
    that tenant and writes scores there only. A run whose content is not stored (content
-   capture off) is recorded as `not_scorable` in a metric, never guessed.
+   capture off) is recorded as `not_scorable` in a metric, never guessed. The content
+   is the run's root span `input` (the run's input, the thread's history included) and
+   `output` (the messages it added), so this path waits for RFC 0014's content capture;
+   until then the worker scores in process only.
 5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
    names and descriptions. The scorers of each agent's `OnlineScorer`s
    (`AgentRunner::online_scorers`, provided: none) are registered too when the server is
@@ -1349,7 +1352,7 @@ Rules:
    and counted. So the score ids match the online path, and scores already present for
    the same scorer and run are replaced. Whether a run's content is stored is
    checked by the worker (rule 9), not by the route. It needs a configured `Queue`; without one,
-   `unsupported`.
+   `unsupported`. Like the queue path of rule 4, it waits for RFC 0014's content capture.
 7. Scorers on workflow steps come with workflows (Phase 4), on the same worker.
 8. Runs of an experiment (`Run.experiment` set) are never scored online: they have
    their own scorers, and production metrics stay clean.
@@ -1934,7 +1937,8 @@ Order, one concern per PR:
    `Run.root_span_id` come first (score ids depend on both).
 6. `MockSet` and the tool loop change (#445), then experiment types, `ExperimentStore`,
    the runner, routes, comparison (#67).
-7. Online scoring (#65), then backfill once RFC 0013's trace store exists.
+7. Online scoring (#65) in process, then the queue path and backfill once RFC 0014's
+   content capture stores a run's messages on its root span.
 8. Annotation queues and analytics (#58).
 9. Studio pages: datasets (with CSV and JSON import), experiments and comparison, the
    Scorers tab with live online results per scorer (#65), scores on the trace view, and
