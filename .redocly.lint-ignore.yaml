@@ -28,3 +28,8 @@ spec/schemas/ExperimentComparison.schema.json:
     # `ScoreResult` is tagged by `type`, a different `const` in each variant; the linter
     # does not see the `type` property next to each variant's `$ref`.
     - '#/$defs/ScoreResult/oneOf'
+spec/schemas/ExperimentEvent.schema.json:
+  no-illogical-composition-keywords:
+    # `ScoreResult` is tagged by `type`, a different `const` in each variant; the linter
+    # does not see the `type` property next to each variant's `$ref`.
+    - '#/$defs/ScoreResult/oneOf'

@@ -12,7 +12,7 @@ use krusta_core::principal::Caller;
 use krusta_core::runner::AgentRunner;
 use krusta_core::score::Scorer;
 
-use crate::experiments::Slots;
+use crate::experiments::{Slots, Wakers};
 use crate::runs::RunManager;
 use crate::scoped::Scoped;
 
@@ -86,6 +86,7 @@ struct Inner {
     experiments: Option<Arc<dyn ExperimentStore>>,
     scorers: BTreeMap<ScorerName, Arc<dyn Scorer>>,
     experiment_slots: Arc<Slots>,
+    experiment_wakers: Arc<Wakers>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -130,6 +131,7 @@ impl ServerState {
                 experiments,
                 scorers,
                 experiment_slots: Arc::new(Slots::new(max_experiments_per_tenant, max_experiments)),
+                experiment_wakers: Arc::new(Wakers::default()),
             }),
         }
     }
@@ -215,5 +217,10 @@ impl ServerState {
     /// The experiments each tenant runs on this server.
     pub(crate) fn experiment_slots(&self) -> &Arc<Slots> {
         &self.inner.experiment_slots
+    }
+
+    /// The experiments with an open event stream on this server.
+    pub(crate) fn experiment_wakers(&self) -> &Arc<Wakers> {
+        &self.inner.experiment_wakers
     }
 }

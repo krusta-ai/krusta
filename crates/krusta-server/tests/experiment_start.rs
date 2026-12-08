@@ -772,3 +772,49 @@ async fn a_body_over_the_limit_is_refused_before_it_is_parsed() {
     let message = body["error"]["message"].as_str().unwrap();
     assert!(message.contains("length limit"), "{message}");
 }
+
+#[tokio::test]
+async fn the_server_running_an_experiment_wakes_its_event_streams() {
+    let gate = Arc::new(Notify::new());
+    let fixture = fixture(Some(Arc::clone(&gate)), 4);
+    let router = &fixture.router;
+    let dataset_id = dataset(router).await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/experiments",
+        Some(agent_request(&dataset_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+
+    let reading = tokio::spawn({
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .uri(format!("/v1/experiments/{id}/events"))
+                .body(Body::empty())
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let release = tokio::spawn(async move {
+        loop {
+            gate.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    // Well within the 2 s poll: the results and the end woke the stream.
+    let text = tokio::time::timeout(Duration::from_millis(1500), reading)
+        .await
+        .map_err(|_| "the stream was not woken")
+        .unwrap()
+        .unwrap();
+    release.abort();
+    assert_eq!(text.matches("event: item_completed").count(), 2, "{text}");
+    assert!(text.contains("event: experiment_finished"), "{text}");
+}

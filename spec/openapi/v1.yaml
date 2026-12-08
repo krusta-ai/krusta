@@ -775,6 +775,35 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/PolicyDenied" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/experiments/{experiment_id}/events:
+    parameters:
+      - { $ref: "#/components/parameters/ExperimentId" }
+      - name: Last-Event-ID
+        in: header
+        description: >
+          Resume after this result `seq`: the stream sends only results stored after it,
+          so a client that reconnects to any server misses none. Omit to receive every
+          result from the start.
+        schema: { type: integer, minimum: 0 }
+    get:
+      operationId: streamExperimentEvents
+      summary: Stream the results of an experiment
+      description: >
+        Sends each item result as it is stored (`item_completed`, with the SSE id set to
+        the result's `seq`; a retried item appears again with its new result), then
+        `experiment_finished` once the experiment is terminal, and ends. The stream reads
+        the store, so it works on every server: the one running the experiment sends a
+        result at once, others within 2 seconds. It also ends when the experiment is
+        deleted or the store fails; reconnect with `Last-Event-ID` to go on.
+      responses:
+        "200":
+          description: SSE stream of ExperimentEvent objects (`item_completed`, `experiment_finished`).
+          content:
+            text/event-stream:
+              schema: { $ref: "../schemas/ExperimentEvent.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/feedback:
     post:
       operationId: sendFeedback

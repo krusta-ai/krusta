@@ -39,6 +39,7 @@ use krusta_evals::experiment::{
 use tokio::sync::oneshot;
 use tracing::Instrument;
 
+use super::Wakers;
 use crate::access::require_tenant_owner;
 use crate::auth::CallerContext;
 use crate::routes::{ApiJson, ApiResult};
@@ -164,6 +165,11 @@ pub(super) async fn start_experiment(
         .take(&context.caller.scope.tenant_id)?;
 
     let (started, answer) = oneshot::channel();
+    let observer = Arc::new(Observer {
+        started: Mutex::new(Some(started)),
+        wakers: Arc::clone(state.experiment_wakers()),
+        tenant: context.caller.scope.tenant_id.clone(),
+    });
     let dataset_id = request.dataset_id.clone();
     let name = request.name.clone();
     let mut builder = ExperimentRunner::builder(target)
@@ -172,7 +178,7 @@ pub(super) async fn start_experiment(
         .scorers(scorers)
         .metadata(request.metadata)
         .request_context(context)
-        .observer(Arc::new(Started(Mutex::new(Some(started)))))
+        .observer(observer)
         .stores(stores.datasets, stores.experiments, stores.scores);
     if let Some(config) = request.config {
         builder = builder.config(config);
@@ -263,20 +269,41 @@ async fn version(
     })
 }
 
-/// Sends the experiment once, when it starts or (for one that never started) ends.
-struct Started(Mutex<Option<oneshot::Sender<Experiment>>>);
+/// Sends the experiment to the request once, when it starts or (for one that never
+/// started) ends, and wakes the experiment's event streams on this server when a result
+/// is stored or the experiment ends.
+struct Observer {
+    started: Mutex<Option<oneshot::Sender<Experiment>>>,
+    wakers: Arc<Wakers>,
+    tenant: TenantId,
+}
 
-impl ExperimentObserver for Started {
-    fn on_event(&self, event: &ExperimentEvent) {
-        let (ExperimentEvent::ExperimentStarted { experiment }
-        | ExperimentEvent::ExperimentFinished { experiment }) = event
-        else {
-            return;
-        };
-        let sender = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+impl Observer {
+    fn answer(&self, experiment: &Experiment) {
+        let sender = self
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(sender) = sender {
             // The request may have gone; the experiment runs on.
-            let _ = sender.send(experiment.as_ref().clone());
+            let _ = sender.send(experiment.clone());
+        }
+    }
+}
+
+impl ExperimentObserver for Observer {
+    fn on_event(&self, event: &ExperimentEvent) {
+        match event {
+            ExperimentEvent::ExperimentStarted { experiment } => self.answer(experiment),
+            ExperimentEvent::ItemCompleted { result } => {
+                self.wakers.wake(&self.tenant, &result.experiment_id);
+            }
+            ExperimentEvent::ExperimentFinished { experiment } => {
+                self.answer(experiment);
+                self.wakers.wake(&self.tenant, &experiment.id);
+            }
+            _ => {}
         }
     }
 }

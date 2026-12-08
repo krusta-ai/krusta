@@ -1,6 +1,6 @@
 //! Experiment routes (RFC 0017, "HTTP routes"): start experiments on the server (see
-//! [`start`]), read, list, cancel, delete and compare them, and read the results of their
-//! items, in the caller's tenant.
+//! [`start`]), read, list, cancel, delete and compare them, read the results of their
+//! items and follow them as they are stored (see [`events`]), in the caller's tenant.
 //! Experiments quote agent answers, so they are a tenant-wide tool: with authentication
 //! on every route needs a tenant-level owner
 //! ([`require_tenant_owner`](crate::access::require_tenant_owner)).
@@ -36,8 +36,10 @@ use crate::error::ApiError;
 use crate::routes::{ApiJson, ApiPath, ApiQuery, ApiResult, default_limit, id, page};
 use crate::state::ServerState;
 
+mod events;
 mod start;
 
+pub(crate) use events::Wakers;
 pub(crate) use start::{DEFAULT_MAX_EXPERIMENTS, DEFAULT_MAX_EXPERIMENTS_PER_TENANT, Slots};
 
 /// The experiment routes, under `/v1`.
@@ -60,6 +62,10 @@ pub(crate) fn routes() -> Router<ServerState> {
             post(cancel_experiment),
         )
         .route("/experiments/{experiment_id}/items", get(list_item_results))
+        .route(
+            "/experiments/{experiment_id}/events",
+            get(events::stream_events),
+        )
         // Runs before any extractor, so a caller without the role is refused before its
         // body or query is read.
         .route_layer(middleware::from_fn(tenant_owner_only))

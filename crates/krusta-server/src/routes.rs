@@ -11,7 +11,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{BoxStream, StreamExt};
-use krusta_core::Error;
 use krusta_core::api::{
     AgentInfo, CreateRunRequest, HealthResponse, ResumeRunRequest, RunInfo, TraceDetail,
     TraceSummary,
@@ -28,6 +27,7 @@ use krusta_core::observe::{
 use krusta_core::page::{Page, PageRequest};
 use krusta_core::run::{Run, RunStatus};
 use krusta_core::trace::{SpanRecord, TraceId, UnixNanos};
+use krusta_core::{Error, Result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -250,6 +250,23 @@ async fn get_run(
     Ok(Json(run))
 }
 
+/// The `Last-Event-ID` header of an SSE reconnect: the `seq` of the last event the client
+/// got. `invalid_input` unless it is a non-negative integer.
+pub(crate) fn last_event_id(headers: &HeaderMap) -> Result<Option<u64>> {
+    headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .ok_or_else(|| {
+                    Error::invalid_input("`Last-Event-ID` must be a non-negative integer")
+                })
+        })
+        .transpose()
+}
+
 async fn stream_events(
     State(state): State<ServerState>,
     ApiPath(run_id): ApiPath<String>,
@@ -257,18 +274,7 @@ async fn stream_events(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let run_id: RunId = id(run_id)?;
-    let after = match headers.get("last-event-id") {
-        None => None,
-        Some(value) => Some(
-            value
-                .to_str()
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .ok_or_else(|| {
-                    Error::invalid_input("`Last-Event-ID` must be a non-negative integer")
-                })?,
-        ),
-    };
+    let after = last_event_id(&headers)?;
     let events = state.runs().subscribe(&run_id, after, &context).await?;
     Ok(sse(events, &state))
 }

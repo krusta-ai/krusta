@@ -1771,7 +1771,10 @@ and sends `ExperimentFinished` only if the status read first was terminal; since
 `put_item_result` refuses a terminal experiment, every result is stored before the
 status turns terminal, so none is missed. A route test checks a result stored just
 before the final transition. The owning server wakes
-the stream when it stores a result; other replicas poll every 2 seconds. A request with
+the stream when it stores a result; other replicas poll every 2 seconds. A round reads
+at most 100 results and reads again at once when it got that many, so a stream never
+holds more than one batch. The stream also ends when the experiment is deleted or the
+store fails (logged); the client reconnects with `Last-Event-ID` to go on. A request with
 `Last-Event-ID` starts after that `seq`, so a client that reconnects to any replica
 misses no result; a retried item appears again with its new result. `ItemStarted` and
 `Dropped` exist only for in-process `ExperimentObserver`s, which may drop events as
