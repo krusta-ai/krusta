@@ -473,8 +473,9 @@ then such an owner fails to read with `backend`, never silently in `default`.
   reading store pages until it holds `limit` visible items or the store has no more, and
   returns `next_cursor` only when it continues right after the last item returned, so a
   cursor never refers to an item the caller was not given and a page is short only when
-  it is the last one (the page after a full one can be empty). It reads store pages of
-  100 items, or `limit` if larger. Store cursors stay opaque: when a store page holds more
+  it is the last one (the page after a full one can be empty). The first store page it
+  reads holds `limit` items, later ones 100 (or `limit` if larger), so a caller who sees
+  every item costs one read. Store cursors stay opaque: when a store page holds more
   visible items than the listing needs, the listing reads the same position again with a
   smaller `limit`, so the store's own cursor ends on the last item returned. That relies
   on a store rule written on `Page::next_cursor`: a store's cursor continues right after
