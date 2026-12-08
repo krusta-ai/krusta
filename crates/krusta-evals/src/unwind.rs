@@ -6,7 +6,8 @@ use futures_util::FutureExt;
 use krusta_core::{Error, Result};
 
 /// Runs user code, turning a panic into an `internal` error that names `what` and
-/// carries the panic's message.
+/// carries the panic's message. Only a panic while `work` is polled is caught, which
+/// covers `#[async_trait]` methods, whose bodies run on poll.
 pub(crate) async fn unwinding<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
     AssertUnwindSafe(work)
         .catch_unwind()

@@ -282,15 +282,18 @@ impl Task {
             Ok(Ok(_)) => return Counters::add(&self.stats.not_scorable, 1),
             Err(_) => return Counters::add(&self.stats.timed_out, 1),
         };
-        // A score the record refuses (a reason or label too long) is the scorer's fault.
-        let Ok(record) = ScoreRecord::new(
+        // A score the record refuses (a reason or label too long) is the scorer's fault:
+        // checked here, before the store would refuse it as a failed write.
+        let record = ScoreRecord::new(
             job.run.tenant_id.clone(),
             job.target.clone(),
             ScoreSource::Online,
             score,
             None,
             Timestamp::now(),
-        ) else {
+        )
+        .and_then(|record| record.validate().map(|()| record));
+        let Ok(record) = record else {
             return Counters::add(&self.stats.failed, 1);
         };
         let write = self

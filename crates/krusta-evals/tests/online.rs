@@ -33,6 +33,8 @@ enum Behaviour {
     Panic,
     /// Scores 1 under another scorer's name.
     Impostor,
+    /// Scores 1 with a reason longer than a record takes.
+    Verbose,
     /// Counts its start, waits for the notify, then scores 1.
     Gate(Arc<Notify>, Arc<AtomicUsize>),
 }
@@ -62,6 +64,10 @@ impl Scorer for Test {
             Behaviour::Hang => std::future::pending().await,
             #[expect(clippy::panic, reason = "a scorer with a bug")]
             Behaviour::Panic => panic!("scorer bug"),
+            Behaviour::Verbose => {
+                let score = self.0.score(ScoreValue::ONE).with_reason("x".repeat(4097));
+                Ok(score.into())
+            }
             Behaviour::Impostor => {
                 let other = ScorerInfo::new(
                     ScorerName::try_from("grade").unwrap(),
@@ -197,16 +203,22 @@ async fn failures_are_counted_and_write_nothing() {
         scorer("hang", Behaviour::Hang),
         scorer("panic", Behaviour::Panic),
         scorer("impostor", Behaviour::Impostor),
+        scorer("verbose", Behaviour::Verbose),
         scorer("grade", Behaviour::Grade),
     ];
     assert_eq!(
         worker.submit(online(run(true), "bad", scorers)),
         Handoff::Accepted
     );
-    let stats = settled(&worker, |s| s.timed_out == 1 && s.failed == 3).await;
+    let stats = settled(&worker, |s| s.timed_out == 1 && s.failed == 4).await;
     assert_eq!(
-        (stats.accepted, stats.scored, stats.not_scorable),
-        (1, 1, 1)
+        (
+            stats.accepted,
+            stats.scored,
+            stats.not_scorable,
+            stats.store_errors
+        ),
+        (1, 1, 1, 0)
     );
     // The impostor's 1 did not replace the real `grade` score of 0.
     let records = stored(&store).await;
