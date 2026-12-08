@@ -2806,3 +2806,148 @@ async fn trace_queries_list_only_owned_traces() {
     let res = send(&plain, query(TOKEN)).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
+
+/// Pages through `uri` (which ends in `limit=<limit>`) as `token`'s caller, checking RFC 0006
+/// "Listing pages": only the last page is short, and every cursor that `id_of` can read
+/// (the store's cursors are opaque; the memory thread store pages by offset) names the
+/// item just returned. Returns the ids listed, in order.
+async fn page_through(
+    router: &Router,
+    token: &str,
+    uri: &str,
+    limit: usize,
+    id_of: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let uri = match &cursor {
+            Some(cursor) => format!("{uri}&cursor={}", urlencoding_min(cursor)),
+            None => uri.to_owned(),
+        };
+        let mut req = request(Method::GET, &uri, None);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let res = send(router, req).await;
+        assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        let page: Page<Value> = serde_json::from_value(json_body(res).await).unwrap();
+        let listed: Vec<String> = page
+            .items
+            .iter()
+            .map(|item| {
+                item["id"]
+                    .as_str()
+                    .or_else(|| item["trace_id"].as_str())
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        ids.extend(listed.iter().cloned());
+        let Some(next) = page.next_cursor else {
+            return ids;
+        };
+        assert_eq!(listed.len(), limit, "a page with a cursor is full: {uri}");
+        if let Some(id) = id_of(&next) {
+            assert_eq!(
+                Some(&id),
+                listed.last(),
+                "the cursor follows the item returned"
+            );
+        }
+        cursor = Some(next);
+    }
+}
+
+/// Percent-encodes the characters of a cursor that a query string cannot hold as is.
+fn urlencoding_min(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('&', "%26")
+        .replace('+', "%2B")
+}
+
+/// Issue #851: a trace listing fills its pages past other callers' traces, and its
+/// cursors only ever continue after a trace the caller was given.
+#[tokio::test]
+async fn trace_listing_cursors_follow_only_returned_traces() {
+    use krusta_core::connector::{StoreExporter, TraceExporter};
+    use krusta_core::page::TraceCursor;
+
+    let (router, traces) = traced_server();
+    let mine = start_runs(&router, &["hello"]).await.remove(0);
+    let res = send(
+        &router,
+        as_other(Method::POST, "/v1/agents/hello/runs", Some(run_body("Oi"))),
+    )
+    .await;
+    let theirs: RunResult = serde_json::from_value(json_body(res).await).unwrap();
+    let theirs = theirs.run.id;
+    // Newest first: theirs, mine, theirs, theirs, mine, theirs.
+    let owners = [&theirs, &mine, &theirs, &theirs, &mine, &theirs];
+    let spans: Vec<_> = owners
+        .iter()
+        .enumerate()
+        .map(|(index, run)| {
+            let mut span = run_span(&format!("{:032x}", index + 1), 1, Some(run));
+            span.start_time_unix_nano = krusta_core::trace::UnixNanos(100 - index as u64);
+            span.end_time_unix_nano = krusta_core::trace::UnixNanos(101 - index as u64);
+            span
+        })
+        .collect();
+    StoreExporter::new(traces).export(&spans).await.unwrap();
+
+    let trace_of = |cursor: &str| Some(TraceCursor::try_from(cursor).unwrap().trace_id.to_string());
+    // `limit=2` also reads store pages holding more of the caller's traces than the page
+    // needs, which are read again shorter so the store's cursor ends on the last one.
+    for limit in [1, 2] {
+        let uri = format!("/v1/traces?limit={limit}");
+        let listed = page_through(&router, TOKEN, &uri, limit, trace_of).await;
+        assert_eq!(
+            listed,
+            [format!("{:032x}", 2), format!("{:032x}", 5)],
+            "{limit}"
+        );
+        let listed = page_through(&router, OTHER_TOKEN, &uri, limit, trace_of).await;
+        let expected: Vec<String> = [1, 3, 4, 6].iter().map(|i| format!("{i:032x}")).collect();
+        assert_eq!(listed, expected, "{limit}");
+    }
+}
+
+/// Issue #851: a thread listing of a resource id that two callers share fills its pages
+/// past the other caller's threads, and its cursors only ever continue after a thread
+/// the caller was given.
+#[tokio::test]
+async fn thread_listing_cursors_follow_only_returned_threads() {
+    let router = server(vec![Arc::new(FakeAgent::new("hello", hello_script()))]);
+    // Oldest first: o1, m1, o2, o3, m2, o4.
+    for (token, thread) in [
+        (OTHER_TOKEN, "o1"),
+        (TOKEN, "m1"),
+        (OTHER_TOKEN, "o2"),
+        (OTHER_TOKEN, "o3"),
+        (TOKEN, "m2"),
+        (OTHER_TOKEN, "o4"),
+    ] {
+        assert_eq!(
+            run_in_thread(&router, token, Some(thread), Some("r1")).await,
+            StatusCode::OK,
+            "{thread}"
+        );
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+
+    // The memory store pages threads by offset, so only the page sizes and the ids
+    // listed are checked here.
+    let thread_of = |_: &str| None;
+    let uri = "/v1/threads?resource_id=r1&limit=1";
+    assert_eq!(
+        page_through(&router, TOKEN, uri, 1, thread_of).await,
+        ["m2", "m1"]
+    );
+    assert_eq!(
+        page_through(&router, OTHER_TOKEN, uri, 1, thread_of).await,
+        ["o4", "o3", "o2", "o1"]
+    );
+}

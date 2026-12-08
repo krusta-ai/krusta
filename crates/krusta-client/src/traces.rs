@@ -55,8 +55,8 @@ impl Client {
             .await
     }
 
-    /// `POST /v1/traces/query`: traces matching `request.filter`, newest first. A page
-    /// can hold fewer than `limit` items while `next_cursor` is set; keep paging.
+    /// `POST /v1/traces/query`: traces matching `request.filter`, newest first. A page is
+    /// short only when it is the last one.
     pub async fn query_traces(&self, request: &TraceQueryRequest) -> Result<Page<TraceSummary>> {
         let builder = self.request(Method::POST, "/v1/traces/query").json(request);
         self.json(self.send(builder).await?).await

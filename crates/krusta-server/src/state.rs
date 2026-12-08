@@ -171,7 +171,7 @@ impl ServerState {
         self.inner.traces.as_ref()
     }
 
-    /// How long a route waits for one trace store call.
+    /// How long a trace route may take: one trace store call, or a whole listing.
     pub(crate) fn trace_timeout(&self) -> Duration {
         self.inner.trace_timeout
     }

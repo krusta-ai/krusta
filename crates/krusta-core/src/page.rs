@@ -102,6 +102,11 @@ pub struct Page<T> {
     /// The items, in the order defined by the operation.
     pub items: Vec<T>,
     /// Cursor for the next page. `None` when this is the last page.
+    ///
+    /// A store's cursor continues right after the last item of `items`: an item the store
+    /// read but left out (a row deleted between two reads) never has the cursor follow
+    /// it, unless `items` is empty. Listings that filter pages by caller rely on this so a
+    /// cursor only ever follows an item the caller was given (RFC 0006, "Listing pages").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }

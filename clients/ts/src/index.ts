@@ -166,8 +166,7 @@ export interface KrustaClient {
   getTrace(traceId: string, options?: RequestOptions): Promise<TraceDetail>;
   /**
    * `POST /v1/traces/query`: traces matching `filter`, newest first. With authentication
-   * on it needs the tenant's owner. A page can hold fewer than `limit` items while
-   * `next_cursor` is set; keep paging.
+   * on it needs the tenant's owner. A page is short only when it is the last one.
    */
   queryTraces(options?: TraceQueryOptions): Promise<Page<TraceSummary>>;
   /** `POST /v1/spans/query`: spans matching `filter`, newest first. Needs the tenant's owner. */
