@@ -388,6 +388,51 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
     expect(gone.response.status).toBe(404);
   });
 
+  it("annotation queues: create, add traces, assign, review, list, delete", async () => {
+    const raw = krusta.raw;
+    await krusta.createRun("echo", input("review me"));
+    const traces = await krusta.listTraces({ agentId: "echo", limit: 1 });
+    const traceId = traces.items[0]!.trace_id;
+    const rubric = [
+      { name: "correct", kind: { type: "boolean" as const }, required: true },
+      { name: "tone", kind: { type: "scale" as const, min: 1, max: 5 }, required: false },
+    ];
+    const queue = await ok(raw.POST("/v1/annotation-queues", { body: { name: `contract-${unique}`, rubric } }));
+    const path = { queue_id: queue.id };
+    expect((await ok(raw.GET("/v1/annotation-queues/{queue_id}", { params: { path } }))).name).toBe(queue.name);
+    const listed = await ok(raw.GET("/v1/annotation-queues", { params: { query: { limit: 100 } } }));
+    expect(listed.items.map((q) => q.id)).toContain(queue.id);
+    const entries = { entries: [{ trace_id: traceId }] };
+    await ok(raw.POST("/v1/annotation-queues/{queue_id}/entries", { params: { path }, body: entries }));
+    const entryPath = { ...path, trace_id: traceId };
+    await ok(
+      raw.PUT("/v1/annotation-queues/{queue_id}/entries/{trace_id}/assignee", {
+        params: { path: entryPath },
+        body: { assigned_to: "user:ana" },
+      }),
+    );
+    const answers = [
+      { field: "correct", value: { type: "boolean" as const, value: true } },
+      { field: "tone", value: { type: "scale" as const, value: 4 }, comment: "Contract test." },
+    ];
+    const reviewed = await ok(
+      raw.POST("/v1/annotation-queues/{queue_id}/entries/{trace_id}/review", {
+        params: { path: entryPath },
+        body: { answers },
+      }),
+    );
+    expect(reviewed.status).toBe("reviewed");
+    expect(reviewed.assigned_to).toBe("user:ana");
+    const query = { status: "reviewed" as const };
+    const done = await ok(raw.GET("/v1/annotation-queues/{queue_id}/entries", { params: { path, query } }));
+    expect(done.items.map((e) => e.trace_id)).toEqual([traceId]);
+    const scores = await ok(raw.GET("/v1/scores", { params: { query: { queue_id: queue.id } } }));
+    expect(scores.items.map((s) => s.score.scorer).sort()).toEqual(["correct", "tone"]);
+    await ok(raw.DELETE("/v1/annotation-queues/{queue_id}", { params: { path } }));
+    const gone = await raw.GET("/v1/annotation-queues/{queue_id}", { params: { path } });
+    expect(gone.response.status).toBe(404);
+  });
+
   it("datasets: create, update, write items, read at a version, history, delete", async () => {
     const raw = krusta.raw;
     const dataset = await ok(raw.POST("/v1/datasets", { body: { name: `contract-${unique}` } }));
@@ -579,6 +624,31 @@ describe("contract: spec/openapi/v1.yaml against the dev server", () => {
       () => ok(raw.GET("/v1/scores")),
       () => ok(raw.GET("/v1/scores/{score_id}", { params: { path: scorePath } })),
       () => ok(raw.DELETE("/v1/scores/{score_id}", { params: { path: scorePath } })),
+    );
+    const queuePath = { queue_id: "no-such-queue" };
+    const entryPath = { ...queuePath, trace_id: "0".repeat(32) };
+    calls.push(
+      () => ok(raw.GET("/v1/annotation-queues")),
+      () => ok(raw.POST("/v1/annotation-queues", { body: { name: "x", rubric: [] } })),
+      () => ok(raw.GET("/v1/annotation-queues/{queue_id}", { params: { path: queuePath } })),
+      () => ok(raw.DELETE("/v1/annotation-queues/{queue_id}", { params: { path: queuePath } })),
+      () => ok(raw.GET("/v1/annotation-queues/{queue_id}/entries", { params: { path: queuePath } })),
+      () =>
+        ok(raw.POST("/v1/annotation-queues/{queue_id}/entries", { params: { path: queuePath }, body: { entries: [] } })),
+      () =>
+        ok(
+          raw.PUT("/v1/annotation-queues/{queue_id}/entries/{trace_id}/assignee", {
+            params: { path: entryPath },
+            body: { assigned_to: null },
+          }),
+        ),
+      () =>
+        ok(
+          raw.POST("/v1/annotation-queues/{queue_id}/entries/{trace_id}/review", {
+            params: { path: entryPath },
+            body: { answers: [] },
+          }),
+        ),
     );
     const experimentPath = { experiment_id: "no-such-experiment" };
     calls.push(

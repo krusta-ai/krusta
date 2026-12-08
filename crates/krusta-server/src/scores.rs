@@ -68,7 +68,7 @@ fn scores(
 
 /// The caller's principal key: the author of the feedback it sends. `None` without a
 /// principal (authentication off) or for a principal without a key.
-fn author(context: &RequestContext) -> Option<PrincipalKey> {
+pub(crate) fn author(context: &RequestContext) -> Option<PrincipalKey> {
     context
         .caller
         .principal

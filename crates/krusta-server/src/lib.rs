@@ -17,8 +17,8 @@
 //!
 //! What it gives you:
 //!
-//! - JSON routes for agents, runs, threads, traces, datasets, experiments, feedback and
-//!   scores under `/v1`.
+//! - JSON routes for agents, runs, threads, traces, datasets, experiments, feedback,
+//!   scores and annotation queues under `/v1`.
 //! - Runs that outlive the request, streamed as Server-Sent Events. A client that loses
 //!   the connection reconnects to `/v1/runs/{id}/events` with `Last-Event-ID` and gets
 //!   exactly the events it missed ([`StreamConfig`] bounds what is kept).
@@ -35,6 +35,7 @@ mod claims;
 mod datasets;
 mod error;
 mod experiments;
+mod queues;
 mod recovery;
 mod routes;
 mod runs;

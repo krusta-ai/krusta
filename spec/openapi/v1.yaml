@@ -983,6 +983,165 @@ paths:
         "204": { description: "Deleted (also when it did not exist or the caller may not delete it)." }
         "401": { $ref: "#/components/responses/Unauthorized" }
         default: { $ref: "#/components/responses/Error" }
+  /v1/annotation-queues:
+    get:
+      operationId: listAnnotationQueues
+      summary: List annotation queues
+      description: >
+        Newest first, then by id. Needs the `owner` role at the tenant level when
+        authentication is on (403 policy_denied otherwise), like every annotation queue
+        route. Answers 501 unsupported when the server keeps no scores.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Queues, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/AnnotationQueue.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createAnnotationQueue
+      summary: Create an annotation queue
+      description: >
+        A name (1 to 200 characters) and a rubric of 1 to 50 fields with distinct names.
+        The server sets the tenant, id and `created_at`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/CreateQueueRequest.schema.json" }
+      responses:
+        "201":
+          description: The queue.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/AnnotationQueue.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/annotation-queues/{queue_id}:
+    parameters:
+      - { $ref: "#/components/parameters/QueueId" }
+    get:
+      operationId: getAnnotationQueue
+      summary: Get an annotation queue
+      responses:
+        "200":
+          description: The queue.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/AnnotationQueue.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteAnnotationQueue
+      summary: Delete an annotation queue
+      description: >
+        Deletes the queue and its entries; the scores its reviews wrote stay (they are about
+        traces).
+      responses:
+        "204": { description: "Deleted (also when it did not exist)." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/annotation-queues/{queue_id}/entries:
+    parameters:
+      - { $ref: "#/components/parameters/QueueId" }
+    get:
+      operationId: listQueueEntries
+      summary: List the entries of an annotation queue
+      description: Oldest first, then by trace id; 404 not_found for an unknown queue.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - name: status
+          in: query
+          schema: { type: string, enum: [needs_review, reviewed] }
+      responses:
+        "200":
+          description: Entries, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "../schemas/QueueEntry.schema.json" } }
+                  next_cursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: addQueueEntries
+      summary: Add traces to an annotation queue
+      description: >
+        1 to 1000 traces, each at most once, as `needs_review`. A trace already in the
+        queue is left as it is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/AddEntriesRequest.schema.json" }
+      responses:
+        "204": { description: "Added." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/annotation-queues/{queue_id}/entries/{trace_id}/assignee:
+    parameters:
+      - { $ref: "#/components/parameters/QueueId" }
+      - { $ref: "#/components/parameters/TraceId" }
+    put:
+      operationId: assignQueueEntry
+      summary: Set who should review an entry
+      description: "`assigned_to` null or absent clears it; 404 not_found when the trace is not queued."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/AssignRequest.schema.json" }
+      responses:
+        "204": { description: "Assigned." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/annotation-queues/{queue_id}/entries/{trace_id}/review:
+    parameters:
+      - { $ref: "#/components/parameters/QueueId" }
+      - { $ref: "#/components/parameters/TraceId" }
+    post:
+      operationId: reviewQueueEntry
+      summary: Review an entry
+      description: >
+        Checks the answers against the queue's rubric (400 invalid_input and nothing
+        written when one does not fit or a required field is missing), writes one score
+        per answer with the caller as reviewer, replacing the caller's earlier review of
+        the entry, and marks the entry reviewed. 404 not_found when the trace is not
+        queued.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "../schemas/ReviewRequest.schema.json" }
+      responses:
+        "200":
+          description: The reviewed entry.
+          content:
+            application/json:
+              schema: { $ref: "../schemas/QueueEntry.schema.json" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/PolicyDenied" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/spans/query:
     post:
       operationId: querySpans
@@ -1022,6 +1181,8 @@ components:
     DatasetItemId: { name: item_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     ExperimentId: { name: experiment_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
     ScoreId: { name: score_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    QueueId: { name: queue_id, in: path, required: true, schema: { $ref: "#/components/schemas/Id" } }
+    TraceId: { name: trace_id, in: path, required: true, schema: { type: string, pattern: "^[0-9a-f]{32}$" } }
     DatasetVersion:
       name: version
       in: query
