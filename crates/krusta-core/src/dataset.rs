@@ -737,12 +737,17 @@ impl NewItem {
             )));
         }
         for (index, mock) in self.tool_mocks.iter().enumerate() {
-            mock.validate().map_err(|err| {
-                Error::invalid_input(format!("tool_mocks[{index}]: {}", err.message()))
-            })?;
+            mock.validate()
+                .map_err(|err| at_index("tool_mocks", index, err))?;
         }
         check_size("item", self, MAX_ITEM_BYTES)
     }
+}
+
+/// `err`, raised by entry `index` of the list `list`, with the entry named in its message.
+/// It keeps its code (the fault stays where it was) and becomes the source.
+fn at_index(list: &str, index: usize, err: Error) -> Error {
+    Error::new(err.code(), format!("{list}[{index}]: {}", err.message())).with_source(err)
 }
 
 /// A recorded output of one tool call.
@@ -936,9 +941,8 @@ impl ItemWrite {
             }
         }
         for (index, item) in self.upsert.iter().enumerate() {
-            item.validate().map_err(|err| {
-                Error::invalid_input(format!("upsert[{index}]: {}", err.message()))
-            })?;
+            item.validate()
+                .map_err(|err| at_index("upsert", index, err))?;
         }
         Ok(())
     }
@@ -1660,6 +1664,7 @@ mod tests {
         let err = new.validate().unwrap_err();
         assert_eq!(err.code(), crate::ErrorCode::InvalidInput);
         assert!(err.message().contains("tool_mocks[0]"));
+        assert!(std::error::Error::source(&err).is_some());
         let policy =
             NewItem::new(json!("x")).with_unmocked_tool_policy(UnmockedToolPolicy::Unknown);
         assert!(policy.validate().is_err());
@@ -2091,5 +2096,14 @@ mod tests {
         Snapshot::write(&header, [with_id("dsi_B"), with_id("dsi_a")], &mut file).unwrap();
         let mut file = Vec::new();
         assert!(Snapshot::write(&header, [with_id("dsi_a"), with_id("dsi_B")], &mut file).is_err());
+    }
+
+    #[test]
+    fn an_entry_error_keeps_its_code_and_cause() {
+        let err = at_index("upsert", 3, Error::internal("cannot measure the item"));
+        assert_eq!(err.code(), crate::ErrorCode::Internal);
+        assert_eq!(err.message(), "upsert[3]: cannot measure the item");
+        let source = std::error::Error::source(&err).unwrap();
+        assert_eq!(source.to_string(), "internal: cannot measure the item");
     }
 }
