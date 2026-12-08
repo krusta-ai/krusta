@@ -82,9 +82,9 @@ export function columnNames(header: string[]): string[] {
 /**
  * Reads a file's text by its extension: `.csv` as CSV, `.jsonl` or `.ndjson` as JSON
  * Lines, anything else as a JSON array. JSON Lines that start with a snapshot header are a
- * snapshot.
+ * snapshot. `datasetId` is the dataset imported into (see `jsonItem`).
  */
-export function parseFile(fileName: string, text: string): ParsedFile {
+export function parseFile(fileName: string, text: string, datasetId: string): ParsedFile {
   const lower = fileName.toLowerCase();
   if (lower.endsWith(".csv")) {
     const [header, ...rows] = parseCsv(text);
@@ -101,7 +101,11 @@ export function parseFile(fileName: string, text: string): ParsedFile {
     return { kind: "snapshot", fileName, text, items: values.length - 1 };
   }
   if (values.length === 0) throw new ImportError("The file holds no items.");
-  return { kind: "json", fileName, rows: values.map(({ value, at }) => ({ item: jsonItem(value, at, fileName), at })) };
+  return {
+    kind: "json",
+    fileName,
+    rows: values.map(({ value, at }) => ({ item: jsonItem(value, at, fileName, datasetId), at })),
+  };
 }
 
 function jsonArray(text: string): { value: unknown; at: string }[] {
@@ -145,14 +149,25 @@ function importSource(fileName: string): ItemSource {
  */
 const SERVER_KEYS = new Set(["dataset_id", "version", "created_at", "source"]);
 
+/** Scorer names the server takes (`ScorerName`). */
+const SCORER_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Most scorers, and most tool mocks, an item names (the server's `MAX_LIST_ENTRIES`). */
+const MAX_LIST_ENTRIES = 100;
+
 /**
  * One JSON value as an item. An object with `input` gives its `input`, `ground_truth`
- * (or `expected`, kept in the metadata when both are present), `metadata`, `id`,
- * `scorers`, `tool_mocks` and `unmocked_tool_policy`; any other key joins the metadata,
- * and the keys the server sets (an exported item's version, ...) are dropped. Any other
- * value is the input itself.
+ * (or `expected`, kept in the metadata when both are present), `metadata`, `scorers`,
+ * `tool_mocks` and `unmocked_tool_policy`; any other key joins the metadata, and the keys
+ * the server sets (an exported item's version, ...) are dropped. Any other value is the
+ * input itself.
+ *
+ * An `id` updates that item, so it is kept only for an item exported from this same
+ * dataset (`dataset_id` is `datasetId`); any other `id` (a test case's own name, an item
+ * of another dataset) is metadata, and the item is created. Settings the server would
+ * refuse throw `ImportError` naming the item, before anything is written.
  */
-function jsonItem(value: unknown, at: string, fileName: string): NewItem {
+function jsonItem(value: unknown, at: string, fileName: string, datasetId: string): NewItem {
   const source = importSource(fileName);
   if (!isObject(value) || !("input" in value)) {
     if (value === null || value === undefined) throw new ImportError(`The ${at} is empty.`);
@@ -168,12 +183,36 @@ function jsonItem(value: unknown, at: string, fileName: string): NewItem {
   } else if (expected !== undefined && expected !== null) {
     item.ground_truth = expected;
   }
-  if (typeof id === "string") item.id = id;
-  if (Array.isArray(scorers)) item.scorers = scorers.filter((s): s is string => typeof s === "string");
-  if (Array.isArray(tool_mocks)) item.tool_mocks = tool_mocks;
-  if (typeof unmocked_tool_policy === "string") item.unmocked_tool_policy = unmocked_tool_policy;
+  if (typeof id === "string" && value.dataset_id === datasetId) item.id = id;
+  else if (id !== undefined) rest.id = id;
+  if (scorers !== undefined && scorers !== null) {
+    if (!Array.isArray(scorers) || scorers.length > MAX_LIST_ENTRIES) {
+      throw new ImportError(`The ${at}: \`scorers\` is a list of at most ${MAX_LIST_ENTRIES} names.`);
+    }
+    const names: unknown[] = scorers;
+    const bad = names.find((s) => typeof s !== "string" || !SCORER_NAME.test(s));
+    if (bad !== undefined) {
+      throw new ImportError(`The ${at}: scorer ${JSON.stringify(bad)} is not 1 to 64 letters, digits, - or _.`);
+    }
+    item.scorers = scorers as string[];
+  }
+  if (tool_mocks !== undefined && tool_mocks !== null) {
+    if (!Array.isArray(tool_mocks) || tool_mocks.length > MAX_LIST_ENTRIES) {
+      throw new ImportError(`The ${at}: \`tool_mocks\` is a list of at most ${MAX_LIST_ENTRIES} mocks.`);
+    }
+    item.tool_mocks = tool_mocks;
+  }
+  if (unmocked_tool_policy !== undefined && unmocked_tool_policy !== null) {
+    if (unmocked_tool_policy !== "allow" && unmocked_tool_policy !== "deny") {
+      throw new ImportError(`The ${at}: \`unmocked_tool_policy\` is "allow" or "deny".`);
+    }
+    item.unmocked_tool_policy = unmocked_tool_policy;
+  }
+  if (metadata !== undefined && metadata !== null && !isObject(metadata)) {
+    throw new ImportError(`The ${at}: \`metadata\` is an object.`);
+  }
   const kept = Object.entries(rest).filter(([key]) => !SERVER_KEYS.has(key));
-  const meta = { ...(isObject(metadata) ? metadata : {}), ...Object.fromEntries(kept) };
+  const meta = { ...(metadata ?? {}), ...Object.fromEntries(kept) };
   if (Object.keys(meta).length > 0) item.metadata = meta;
   return item;
 }
@@ -218,6 +257,9 @@ function itemBytes(item: NewItem): number {
  * Checks `rows` before anything is written: each item fits the server's size cap, and the
  * dataset (`itemCount` items now) stays within its item cap. Throws `ImportError` naming
  * the first row that does not fit, so a bad file writes nothing.
+ *
+ * The dataset's 256 MiB cap on the bytes of its items is not checked: the server does not
+ * report a dataset's size, so a large file into a large dataset can still stop part-way.
  */
 export function checkRows(rows: ImportRow[], itemCount: number): void {
   if (rows.length === 0) throw new ImportError("The file gives no items.");

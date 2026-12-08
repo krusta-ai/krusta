@@ -14,6 +14,9 @@ import {
   preview,
 } from "./dataset-import";
 
+/** Parses as an import into dataset `ds_1`. */
+const parse = (name: string, text: string) => parseFile(name, text, "ds_1");
+
 const source = (file: string) => ({ type: "import", file_name: file });
 
 describe("dataset import", () => {
@@ -28,7 +31,7 @@ describe("dataset import", () => {
   });
 
   it("maps CSV columns to items, with their row", () => {
-    const file = parseFile("faq.csv", "question,answer,topic\nHow to refund?,Billing page,billing\n,skipped,x\nHi,,greeting\n");
+    const file = parse("faq.csv", "question,answer,topic\nHow to refund?,Billing page,billing\n,skipped,x\nHi,,greeting\n");
     if (file.kind !== "csv") throw new Error("expected csv");
     expect(csvItems(file, ["input", "ground_truth", "metadata"])).toEqual([
       {
@@ -40,11 +43,11 @@ describe("dataset import", () => {
     const two = csvItems(file, ["input", "ignore", "input"]);
     expect(two[0]?.item.input).toEqual({ question: "How to refund?", topic: "billing" });
     expect(() => csvItems(file, ["metadata", "ignore", "ignore"])).toThrow(ImportError);
-    expect(() => parseFile("x.csv", "a\n1,2\n")).toThrow(/Row 2 has more fields/);
+    expect(() => parse("x.csv", "a\n1,2\n")).toThrow(/Row 2 has more fields/);
   });
 
   it("reads JSON arrays and JSON Lines", () => {
-    const json = parseFile(
+    const json = parse(
       "items.json",
       JSON.stringify([{ input: "a", expected: "b", tag: "x" }, "plain", { messages: [] }]),
     );
@@ -53,14 +56,14 @@ describe("dataset import", () => {
       { at: "item 2", item: { input: "plain", source: source("items.json") } },
       { at: "item 3", item: { input: { messages: [] }, source: source("items.json") } },
     ]);
-    const lines = parseFile("items.jsonl", '{"input":"a","metadata":{"k":1}}\n\n"b"\n');
+    const lines = parse("items.jsonl", '{"input":"a","metadata":{"k":1}}\n\n"b"\n');
     expect(lines.kind === "json" && lines.rows.map((r) => [r.at, r.item.input])).toEqual([
       ["line 1", "a"],
       ["line 3", "b"],
     ]);
-    expect(() => parseFile("x.json", '{"input":"a"}')).toThrow(/array/);
-    expect(() => parseFile("x.jsonl", "{bad")).toThrow(/Line 1/);
-    expect(() => parseFile("x.csv", "only,header\n")).toThrow(ImportError);
+    expect(() => parse("x.json", '{"input":"a"}')).toThrow(/array/);
+    expect(() => parse("x.jsonl", "{bad")).toThrow(/Line 1/);
+    expect(() => parse("x.csv", "only,header\n")).toThrow(ImportError);
   });
 
   it("keeps an exported item's settings and drops what the server sets", () => {
@@ -78,7 +81,7 @@ describe("dataset import", () => {
       unmocked_tool_policy: "allow",
       metadata: { k: 1 },
     };
-    const file = parseFile("items.json", JSON.stringify([exported]));
+    const file = parse("items.json", JSON.stringify([exported]));
     expect(file.kind === "json" && file.rows[0]?.item).toEqual({
       id: "dsi_1",
       input: "q",
@@ -91,15 +94,40 @@ describe("dataset import", () => {
     });
   });
 
+  it("keeps an id only for an item of the same dataset", () => {
+    const rows = (value: unknown[]) => {
+      const file = parse("items.json", JSON.stringify(value));
+      return file.kind === "json" ? file.rows.map((r) => r.item) : [];
+    };
+    expect(rows([{ id: "dsi_9", dataset_id: "ds_other", input: "a" }])).toEqual([
+      { input: "a", metadata: { id: "dsi_9" }, source: source("items.json") },
+    ]);
+    expect(rows([{ id: "case-1", input: "a" }, { id: 7, input: "b" }])).toEqual([
+      { input: "a", metadata: { id: "case-1" }, source: source("items.json") },
+      { input: "b", metadata: { id: 7 }, source: source("items.json") },
+    ]);
+  });
+
+  it("refuses item settings the server would refuse", () => {
+    const one = (value: unknown) => () => parse("items.jsonl", JSON.stringify(value));
+    expect(one({ input: "a", scorers: ["has space"] })).toThrow(/line 1: scorer "has space"/);
+    expect(one({ input: "a", scorers: [3] })).toThrow(/scorer 3/);
+    expect(one({ input: "a", scorers: "exact" })).toThrow(/`scorers` is a list/);
+    expect(one({ input: "a", scorers: Array.from({ length: 101 }, () => "s") })).toThrow(/at most 100/);
+    expect(one({ input: "a", tool_mocks: {} })).toThrow(/`tool_mocks` is a list/);
+    expect(one({ input: "a", unmocked_tool_policy: "maybe" })).toThrow(/"allow" or "deny"/);
+    expect(one({ input: "a", metadata: "x" })).toThrow(/`metadata` is an object/);
+  });
+
   it("recognizes a snapshot", () => {
     const text = '{"format":"krusta.dataset","format_version":1}\n{"input":"a"}\n{"input":"b"}\n';
-    expect(parseFile("export.jsonl", text)).toEqual({ kind: "snapshot", fileName: "export.jsonl", text, items: 2 });
-    expect(() => parseFile("export.json", '[{"format":"krusta.dataset"}]')).toThrow(/JSON Lines/);
+    expect(parse("export.jsonl", text)).toEqual({ kind: "snapshot", fileName: "export.jsonl", text, items: 2 });
+    expect(() => parse("export.json", '[{"format":"krusta.dataset"}]')).toThrow(/JSON Lines/);
   });
 
   it("cuts a long file name to what the server keeps", () => {
     const name = `${"n".repeat(300)}.json`;
-    const file = parseFile(name, '["a"]');
+    const file = parse(name, '["a"]');
     const kept = file.kind === "json" ? file.rows[0]?.item.source : undefined;
     expect(kept && "file_name" in kept && typeof kept.file_name === "string" ? kept.file_name.length : 0).toBe(200);
   });

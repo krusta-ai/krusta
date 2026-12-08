@@ -25,8 +25,11 @@ const ROLES: { value: ColumnRole; label: string }[] = [
   { value: "ignore", label: "Ignore" },
 ];
 
-/** Largest file read in the browser (the server's snapshot cap is in the same range). */
+/** Largest CSV or JSON file read (the server's cap on one write's body). */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
+
+/** Largest JSON Lines file read: a snapshot may be as large as the dataset's 256 MiB of items. */
+const MAX_LINES_BYTES = 260 * 1024 * 1024;
 
 /** What an import wrote, for the page to report. */
 export interface Imported {
@@ -104,10 +107,13 @@ export function ImportPanel({
     send.reset();
     if (picked === undefined) return;
     try {
-      if (picked.size > MAX_FILE_BYTES) throw new Error("The file is larger than 64 MiB.");
+      const lines = /\.(jsonl|ndjson)$/i.test(picked.name);
+      if (picked.size > (lines ? MAX_LINES_BYTES : MAX_FILE_BYTES)) {
+        throw new Error(`The file is larger than ${lines ? 260 : 64} MiB.`);
+      }
       const text = await picked.text();
       if (pick !== picks.current) return;
-      const parsed = parseFile(picked.name, text);
+      const parsed = parseFile(picked.name, text, datasetId);
       setFile(parsed);
       setRoles(parsed.kind === "csv" ? parsed.header.map(guessRole) : []);
     } catch (err) {
@@ -198,8 +204,8 @@ export function ImportPanel({
           {send.isError && <ErrorNotice error={send.error} />}
           {partial && (
             <p className="text-xs text-subtle">
-              The first {done} items were saved before the error, each batch as its own version. Check the items before
-              importing the rest.
+              The first {done} items were saved before the error, each batch as its own version. To import the rest,
+              pick a file without those rows: importing this one again would add them twice.
             </p>
           )}
           <div className="flex items-center gap-3">
