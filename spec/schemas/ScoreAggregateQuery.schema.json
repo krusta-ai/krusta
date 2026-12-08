@@ -182,7 +182,8 @@
       ]
     },
     "ScoreFilter": {
-      "description": "Which scores to list. Every field set must match.",
+      "additionalProperties": false,
+      "description": "Which scores to list or aggregate. Every field set must match. Unknown fields are\nrefused, so a misspelled one does not widen the selection.",
       "properties": {
         "author": {
           "anyOf": [
@@ -215,7 +216,7 @@
               "type": "null"
             }
           ],
-          "description": "`created_at` at or after, in milliseconds."
+          "description": "`created_at` at or after, in milliseconds. Required, and not negative, in a\n[`ScoreAggregateQuery`]."
         },
         "queue_id": {
           "anyOf": [
@@ -270,7 +271,7 @@
               "type": "null"
             }
           ],
-          "description": "`created_at` before, in milliseconds."
+          "description": "`created_at` before, in milliseconds. Required in a [`ScoreAggregateQuery`], at\nmost 400 days after `from`."
         },
         "trace_id": {
           "anyOf": [
@@ -370,7 +371,7 @@
   "$id": "https://krusta.ai/spec/v1/schemas/ScoreAggregateQuery.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "The body of `POST /v1/scores/stats`: scores matching `filter`, grouped by `group_by`,\nmeasured by `measures`, optionally split into buckets of `bucket_ms` aligned at\nmultiples of it since the Unix epoch (on `created_at`).\n\nBuilt with [`ScoreAggregateQuery::new`] and its setters, or read from JSON; both check\nRFC 0013's limits: `filter.from` and `filter.to` both set and at most 400 days apart,\n0 to 3 dimensions, 1 to 10 measures, buckets of 1 second to 31 days, a `limit` of 1 to\n1000 groups (default 100), and at most 10 000 rows.",
+  "description": "The body of `POST /v1/scores/stats`: scores matching `filter`, grouped by `group_by`,\nmeasured by `measures`, optionally split into buckets of `bucket_ms` aligned at\nmultiples of it since the Unix epoch (on `created_at`).\n\nBuilt with [`ScoreAggregateQuery::new`] and its setters, or read from JSON; both check\nRFC 0013's limits: `filter.from` and `filter.to` both set, `from` not before the Unix\nepoch and at most 400 days before `to`,\n0 to 3 dimensions, 1 to 10 measures, buckets of 1 second to 31 days, a `limit` of 1 to\n1000 groups (default 100), and at most 10 000 rows.",
   "properties": {
     "bucket_ms": {
       "description": "Bucket width in milliseconds (1 second to 31 days). Absent: one bucket.",

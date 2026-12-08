@@ -80,7 +80,8 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/ScoreFilter.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Which scores to list. Every field set must match.",
+  "additionalProperties": false,
+  "description": "Which scores to list or aggregate. Every field set must match. Unknown fields are\nrefused, so a misspelled one does not widen the selection.",
   "properties": {
     "author": {
       "anyOf": [
@@ -113,7 +114,7 @@
           "type": "null"
         }
       ],
-      "description": "`created_at` at or after, in milliseconds."
+      "description": "`created_at` at or after, in milliseconds. Required, and not negative, in a\n[`ScoreAggregateQuery`]."
     },
     "queue_id": {
       "anyOf": [
@@ -168,7 +169,7 @@
           "type": "null"
         }
       ],
-      "description": "`created_at` before, in milliseconds."
+      "description": "`created_at` before, in milliseconds. Required in a [`ScoreAggregateQuery`], at\nmost 400 days after `from`."
     },
     "trace_id": {
       "anyOf": [

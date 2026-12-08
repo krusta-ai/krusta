@@ -391,7 +391,8 @@ pub struct BoundedVec<T, const MIN: usize, const MAX: usize>(Vec<T>);
 
 impl<T, const MIN: usize, const MAX: usize> BoundedVec<T, MIN, MAX> {
     /// Wraps `items` that the caller already checked against `MIN` and `MAX`.
-    pub(crate) const fn from_vec(items: Vec<T>) -> Self {
+    pub(crate) fn from_vec(items: Vec<T>) -> Self {
+        debug_assert!((MIN..=MAX).contains(&items.len()));
         Self(items)
     }
 
@@ -1301,19 +1302,19 @@ impl RetentionPolicy {
 /// derives are generated with `#[serde(remote = "Self")]`, reading it with [`read_closed`].
 macro_rules! closed_tagged_enum {
     ($($name:ident),+) => {$(
-        impl serde::Serialize for $name {
-            fn serialize<S: serde::Serializer>(
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(
                 &self,
                 serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
+            ) -> ::core::result::Result<S::Ok, S::Error> {
                 Self::serialize(self, serializer)
             }
         }
 
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(
                 deserializer: D,
-            ) -> std::result::Result<Self, D::Error> {
+            ) -> ::core::result::Result<Self, D::Error> {
                 $crate::observe::read_closed(deserializer, Self::deserialize)
             }
         }

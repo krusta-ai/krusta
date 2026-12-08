@@ -109,7 +109,8 @@ impl ScoreMeasure {
 /// multiples of it since the Unix epoch (on `created_at`).
 ///
 /// Built with [`ScoreAggregateQuery::new`] and its setters, or read from JSON; both check
-/// RFC 0013's limits: `filter.from` and `filter.to` both set and at most 400 days apart,
+/// RFC 0013's limits: `filter.from` and `filter.to` both set, `from` not before the Unix
+/// epoch and at most 400 days before `to`,
 /// 0 to 3 dimensions, 1 to 10 measures, buckets of 1 second to 31 days, a `limit` of 1 to
 /// 1000 groups (default 100), and at most 10 000 rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -230,6 +231,13 @@ impl ScoreAggregateQuery {
                 "a score aggregation needs both `filter.from` and `filter.to`",
             ));
         };
+        // Not before the epoch, like span times: SQL backends then align buckets with a
+        // plain division, and `to - from` cannot overflow.
+        if from.0 < 0 {
+            return Err(Error::invalid_input(
+                "a score aggregation starts at or after the Unix epoch (`filter.from` >= 0)",
+            ));
+        }
         if to.0 - from.0 > MAX_SCORE_AGGREGATE_RANGE_MS {
             return Err(Error::invalid_input(
                 "a score aggregation covers at most 400 days",
@@ -274,11 +282,11 @@ impl ScoreAggregateQuery {
 }
 
 /// Buckets aligned at multiples of `width` (milliseconds) that `[from, to)` touches;
-/// `from < to` is checked before.
+/// `0 <= from < to` is checked before.
 fn bucket_count(from: i64, to: i64, width: u64) -> u64 {
     let width = i64::try_from(width).unwrap_or(i64::MAX);
-    let first = from.div_euclid(width);
-    let last = (to - 1).div_euclid(width);
+    let first = from / width;
+    let last = (to - 1) / width;
     u64::try_from(last - first + 1).unwrap_or(u64::MAX)
 }
 
@@ -333,6 +341,17 @@ mod tests {
         let mut long = day();
         long.to = Some(Timestamp(MAX_SCORE_AGGREGATE_RANGE_MS + 1));
         assert!(ScoreAggregateQuery::new(long, vec![ScoreMeasure::Count]).is_err());
+        let mut early = day();
+        early.from = Some(Timestamp(-1));
+        assert!(ScoreAggregateQuery::new(early, vec![ScoreMeasure::Count]).is_err());
+        let mut extreme = day();
+        extreme.from = Some(Timestamp(i64::MIN));
+        extreme.to = Some(Timestamp(i64::MAX));
+        assert!(ScoreAggregateQuery::new(extreme, vec![ScoreMeasure::Count]).is_err());
+        let mut late = day();
+        late.from = Some(Timestamp(0));
+        late.to = Some(Timestamp(i64::MAX));
+        assert!(ScoreAggregateQuery::new(late, vec![ScoreMeasure::Count]).is_err());
         let mut reversed = day();
         reversed.from = Some(Timestamp(DAY_MS));
         assert!(ScoreAggregateQuery::new(reversed, vec![ScoreMeasure::Count]).is_err());
@@ -368,7 +387,6 @@ mod tests {
     fn buckets_count_partial_ones_at_both_ends() {
         assert_eq!(bucket_count(0, DAY_MS, 3_600_000), 24);
         assert_eq!(bucket_count(1, DAY_MS + 1, 3_600_000), 25);
-        assert_eq!(bucket_count(-1, 1, 1000), 2);
     }
 
     #[test]
@@ -389,6 +407,8 @@ mod tests {
             json!({"filter": {"from": 0, "to": 1}, "measures": [{"type": "count", "agg": 1}]}),
             json!({"filter": {"from": 0, "to": 1}, "measures": [{"type": "count"}], "group_by": [{"type": "model"}]}),
             json!({"filter": {"from": 0, "to": 1}, "measures": [{"type": "count"}], "extra": 1}),
+            json!({"filter": {"from": 0, "to": 1, "scorer_nme": "x"}, "measures": [{"type": "count"}]}),
+            json!({"filter": {"from": -9e18, "to": 9e18}, "measures": [{"type": "count"}]}),
         ] {
             assert!(
                 serde_json::from_value::<ScoreAggregateQuery>(bad.clone()).is_err(),

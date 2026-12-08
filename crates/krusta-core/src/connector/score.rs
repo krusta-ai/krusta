@@ -33,14 +33,22 @@ use crate::trace::TraceId;
 ///   survive writes between two pages, and a malformed one is `invalid_input`.
 /// - Deletes are idempotent: deleting what is absent is `Ok`.
 /// - `score_stats` (provided: `unsupported`) aggregates the records of the tenant that
-///   [`ScoreFilter::matches`] in `query.filter()` (its `from` and `to` are always set),
-///   as RFC 0013's `TraceStore::aggregate` does spans: one group per distinct tuple of
-///   [`ScoreDimension`](crate::feedback::ScoreDimension) values (`null` when a record has
-///   none), the top `limit` groups over the whole range by the first measure (highest
-///   first, `null` last), `truncated` when more existed, then split into buckets of
-///   `bucket_ms` aligned at multiples of it on `created_at`; rows by bucket, then by the
-///   first measure. `Count` counts records; `Value` combines `score.value`, percentiles
-///   by nearest rank. Ties between groups may be ordered differently by each backend.
+///   [`ScoreFilter::matches`] in `query.filter()` (its `from` and `to` are always set,
+///   `from` at or after the epoch), as RFC 0013's `TraceStore::aggregate` does spans:
+///   - One group per distinct tuple of
+///     [`ScoreDimension`](crate::feedback::ScoreDimension) values, each a
+///     `GroupValue::String`: the scorer name, the source kind's wire name, the label, or
+///     the author's principal key (`user:<id>`). A record without one (no label, no
+///     author, a source this version does not know) has `null` there.
+///   - The top `limit` groups over the whole range by the first measure, highest first,
+///     `null` last, ties broken by the group values in order, each compared bytewise
+///     with `null` last; `truncated` when more groups existed.
+///   - With `bucket_ms`, each kept group split into buckets aligned at multiples of
+///     `bucket_ms` on `created_at` (`created_at / bucket_ms`), one row per group and
+///     bucket that holds records (no row for an empty bucket); rows by bucket start,
+///     then in the order above.
+///   - `Count` counts records; `Value` combines `score.value`, percentiles by nearest
+///     rank (the smallest value with at least `p`% of the values at or below it).
 ///
 /// **Annotation queues** (provided: `unsupported`; a backend implements all or none):
 ///
