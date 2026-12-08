@@ -534,7 +534,7 @@
   "$id": "https://krusta.ai/spec/v1/schemas/BackfillRequest.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Body of `POST /v1/scorers/{name}/backfill`: scores the runs of stored traces again.",
+  "description": "Body of `POST /v1/scorers/{name}/backfill`: scores the runs of stored traces again. The\nroute comes with content capture (RFC 0017, online scoring rule 6).",
   "properties": {
     "cursor": {
       "description": "The `next_cursor` of the previous response.",

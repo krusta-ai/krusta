@@ -59,7 +59,7 @@
   },
   "$id": "https://krusta.ai/spec/v1/schemas/OnlineScoreJob.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "The work of grading one finished run, sent through a\n[`Queue`](crate::connector::Queue) when one is configured. It carries ids only: the\nworker reads the run's messages (and spans, when traced) in `tenant_id` and writes the\nscores there. Check it with [`validate`](Self::validate); the worker does before it\nruns a job.\n\nJobs written by a newer release are read back by older workers, so a field added\nlater is optional, and unknown fields are ignored. Its JSON Schema is in\n`spec/schemas/`, for workers in other languages.",
+  "description": "The work of grading one finished run, to send through a\n[`Queue`](crate::connector::Queue) (RFC 0017, online scoring rule 4; no worker sends\nor reads it yet, since runs' messages are not stored until RFC 0014's content\ncapture). It carries ids only: the worker reads the run's messages (and spans, when\ntraced) in `tenant_id` and writes the scores there. Check it with\n[`validate`](Self::validate); the worker does before it runs a job.\n\nJobs written by a newer release are read back by older workers, so a field added\nlater is optional, and unknown fields are ignored. Its JSON Schema is in\n`spec/schemas/`, for workers in other languages.",
   "properties": {
     "agent_id": {
       "$ref": "#/$defs/AgentId",

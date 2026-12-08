@@ -1317,7 +1317,7 @@ Rules:
    point 2, and `OnlineScorer::selects` combines both.
 4. **Bounded work.** The worker runs at most `online_concurrency` scorers at once (default
    4), each under a timeout (default 60 s). Errors become a metric
-   (`OnlineWorker::stats`), never a run error. Once content capture lands (see below),
+   (`OnlineWorker::stats`), never a run error. Once content capture lands,
    with a queue configured, the work goes through the `Queue` instead, as an
    `OnlineScoreJob { tenant_id, run_id, trace, agent_id, scorers }` (`trace` is
    `JobTrace { trace_id, root_span_id }`, absent for a run without tracing, whose scores
@@ -1327,8 +1327,9 @@ Rules:
    tenant and writes scores there only. A run whose content is not stored (content capture
    off) is recorded as `not_scorable` in a metric, never guessed. The content is the run's
    root span `input` (the run's input, the thread's history included) and `output` (the
-   messages it added), a shape RFC 0014 is to adopt for the root span, so this path waits
-   for RFC 0014's content capture; until then the worker scores in process only.
+   messages it added), a shape RFC 0014 is to adopt for the root span (#841), so this
+   path waits for RFC 0014's content capture; until then the worker scores in process
+   only.
 5. **Scorers are registered on the server** (`ServerBuilder::scorer`), so it knows their
    names and descriptions. The scorers of each agent's `OnlineScorer`s
    (`AgentRunner::online_scorers`, provided: none) are registered too when the server is

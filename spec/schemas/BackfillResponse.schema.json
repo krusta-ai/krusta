@@ -1,7 +1,7 @@
 {
   "$id": "https://krusta.ai/spec/v1/schemas/BackfillResponse.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Answer of `POST /v1/scorers/{name}/backfill`: what was enqueued and what was skipped.",
+  "description": "Answer of `POST /v1/scorers/{name}/backfill`: what was enqueued and what was skipped.\nThe route comes with content capture (RFC 0017, online scoring rule 6).",
   "properties": {
     "enqueued": {
       "description": "Jobs enqueued, one per run.",
