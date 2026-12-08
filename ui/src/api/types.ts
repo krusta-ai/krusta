@@ -257,6 +257,8 @@ export interface DatasetItem {
   metadata?: Record<string, unknown>;
   scorers?: string[];
   tool_mocks?: unknown[];
+  /** What a tool call no mock covers does (`allow`, `deny`, or a newer policy). */
+  unmocked_tool_policy?: string | null;
   source: ItemSource;
   created_at: number;
 }
@@ -267,6 +269,9 @@ export interface NewItem {
   input: unknown;
   ground_truth?: unknown;
   metadata?: Record<string, unknown>;
+  scorers?: string[];
+  tool_mocks?: unknown[];
+  unmocked_tool_policy?: string | null;
   source?: ItemSource;
 }
 

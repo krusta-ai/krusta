@@ -20,7 +20,7 @@ export function parseCsv(text: string): string[][] {
   let quoted = false;
   let afterQuote = false;
   let line = 1;
-  const input = text.startsWith("﻿") ? text.slice(1) : text;
+  const input = text.startsWith("\uFEFF") ? text.slice(1) : text;
 
   const endRow = () => {
     row.push(field);

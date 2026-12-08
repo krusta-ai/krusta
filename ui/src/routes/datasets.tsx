@@ -117,6 +117,11 @@ export function DatasetsPage() {
   );
 }
 
+/** Whether `name` is a dataset name the server takes (`DatasetName`). */
+function validName(name: string): boolean {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(name);
+}
+
 /** The form that creates a dataset, then opens it. */
 function CreateDataset({ onCancel }: { onCancel: () => void }) {
   const [name, setName] = useState("");
@@ -144,13 +149,18 @@ function CreateDataset({ onCancel }: { onCancel: () => void }) {
         <Input
           required
           autoFocus
-          maxLength={200}
+          maxLength={64}
+          pattern="[A-Za-z0-9_\-]+"
+          aria-describedby="dataset-name-hint"
           value={name}
           placeholder="support-faq"
           onChange={(e) => {
             setName(e.target.value);
           }}
         />
+        <span id="dataset-name-hint" className="text-xs text-subtle">
+          Up to 64 letters, digits, <code className="font-mono">-</code> and <code className="font-mono">_</code>.
+        </span>
       </label>
       <label className="flex flex-col gap-1.5">
         <span className="text-xs text-subtle">Description (optional)</span>
@@ -165,7 +175,7 @@ function CreateDataset({ onCancel }: { onCancel: () => void }) {
       </label>
       {create.isError && <ErrorNotice error={create.error} />}
       <div className="flex gap-2">
-        <Button type="submit" variant="primary" disabled={name.trim() === "" || create.isPending}>
+        <Button type="submit" variant="primary" disabled={!validName(name.trim()) || create.isPending}>
           {create.isPending ? "Creating…" : "Create dataset"}
         </Button>
         <Button type="button" variant="ghost" onClick={onCancel}>

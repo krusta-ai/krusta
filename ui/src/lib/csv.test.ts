@@ -18,7 +18,7 @@ describe("parseCsv", () => {
   });
 
   it("drops a byte order mark and blank lines", () => {
-    expect(parseCsv("﻿a\n\nb\n")).toEqual([["a"], ["b"]]);
+    expect(parseCsv("\uFEFFa\n\nb\n")).toEqual([["a"], ["b"]]);
   });
 
   it("refuses broken quoting", () => {

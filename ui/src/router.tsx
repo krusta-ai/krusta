@@ -1,5 +1,6 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import { studioConfig } from "./api/client";
+import { datasetSearch } from "./lib/dataset-search";
 import { Layout } from "./routes/layout";
 
 // Pages load on first visit (or on hover, with intent preloading) to keep the first
@@ -60,6 +61,7 @@ const datasetsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/dat
 const datasetRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/datasets/$datasetId",
+  validateSearch: datasetSearch,
   component: DatasetPage,
 });
 

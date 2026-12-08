@@ -1,12 +1,12 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { type InfiniteData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, Search, Trash2, Upload } from "lucide-react";
 import { Fragment, useState } from "react";
 import { deleteDataset, getDataset, listDatasetItems, listDatasetVersions } from "@/api/client";
 import { DATASETS_KEY } from "@/api/queries";
-import type { DatasetItem, ItemSource } from "@/api/types";
+import type { Dataset, DatasetItem, ItemSource, Page } from "@/api/types";
 import { ErrorNotice, Json } from "@/components/common";
-import { ImportPanel } from "@/components/datasets/import";
+import { type Imported, ImportPanel } from "@/components/datasets/import";
 import { DatasetError } from "@/components/datasets/unavailable";
 import { CrumbSep, EmptyState, PageBody, PageTitle, TopBar } from "@/components/page";
 import { StatCard } from "@/components/traces/parts";
@@ -32,18 +32,40 @@ const dateFormat = new Intl.DateTimeFormat(undefined, {
 /** One dataset: its items at a chosen version, search, import and delete. */
 export function DatasetPage() {
   const { datasetId } = useParams({ from: "/datasets/$datasetId" });
-  const [version, setVersion] = useState<number | undefined>(undefined);
-  const [search, setSearch] = useState("");
-  const [q, setQ] = useState<string | undefined>(undefined);
+  // Keyed by the dataset, so nothing typed on one dataset's page carries over to another.
+  return <DatasetView key={datasetId} datasetId={datasetId} />;
+}
+
+function DatasetView({ datasetId }: { datasetId: string }) {
+  // The version and search live in the URL, so a filtered view can be linked and reloaded.
+  const { version, q } = useSearch({ from: "/datasets/$datasetId" });
+  const navigate = useNavigate({ from: "/datasets/$datasetId" });
+  const [search, setSearch] = useState(q ?? "");
   const [importing, setImporting] = useState(false);
+  const [imported, setImported] = useState<Imported | null>(null);
+  // Sets the given filters (`undefined` clears one) and keeps the others.
+  const setFilter = (next: { version?: number | undefined; q?: string | undefined }) => {
+    void navigate({
+      search: (prev) => {
+        const merged = { ...prev, ...next };
+        return {
+          ...(merged.version === undefined ? {} : { version: merged.version }),
+          ...(merged.q === undefined ? {} : { q: merged.q }),
+        };
+      },
+      replace: true,
+    });
+  };
 
   const dataset = useQuery({
     queryKey: [...DATASETS_KEY, "get", datasetId],
     queryFn: ({ signal }) => getDataset(datasetId, signal),
   });
-  const versions = useQuery({
+  const versions = useInfiniteQuery({
     queryKey: [...DATASETS_KEY, "versions", datasetId],
-    queryFn: ({ signal }) => listDatasetVersions(datasetId, { limit: 100 }, signal),
+    queryFn: ({ pageParam, signal }) => listDatasetVersions(datasetId, { limit: 100, cursor: pageParam }, signal),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor,
     enabled: dataset.isSuccess,
   });
   const items = useInfiniteQuery({
@@ -84,6 +106,7 @@ export function DatasetPage() {
                   variant="primary"
                   onClick={() => {
                     setImporting(true);
+                    setImported(null);
                   }}
                 >
                   <Upload aria-hidden />
@@ -92,18 +115,40 @@ export function DatasetPage() {
               )}
             </PageTitle>
             <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
-              <StatCard label="Items" value={dataset.data.item_count} />
+              <StatCard label="Items (latest)" value={dataset.data.item_count} />
               <StatCard label="Latest version" value={latest === null ? "—" : `v${latest}`} />
               <StatCard label="Dataset id" value={<span className="font-mono text-xs break-all">{datasetId}</span>} />
             </div>
             {importing && (
               <ImportPanel
                 datasetId={datasetId}
-                latestVersion={latest ?? 0}
+                latestVersion={latest}
+                itemCount={dataset.data.item_count}
                 onClose={() => {
                   setImporting(false);
                 }}
+                onImported={(result) => {
+                  setImporting(false);
+                  setImported(result);
+                  setFilter({ version: undefined });
+                }}
               />
+            )}
+            {imported !== null && !importing && (
+              <div role="status" className="flex items-center justify-between gap-3 rounded-xl border border-ok/35 bg-ok/10 px-4 py-2.5">
+                <span>
+                  Imported {imported.items} {imported.items === 1 ? "item" : "items"}, now at v{imported.version}.
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setImported(null);
+                  }}
+                >
+                  Dismiss
+                </Button>
+              </div>
             )}
             {latest === null ? (
               !importing && (
@@ -121,25 +166,44 @@ export function DatasetPage() {
                       className="w-auto"
                       value={version ?? ""}
                       onChange={(e) => {
-                        setVersion(e.target.value === "" ? undefined : Number(e.target.value));
+                        setFilter({ version: e.target.value === "" ? undefined : Number(e.target.value) });
                       }}
                     >
                       <option value="">Latest (v{latest})</option>
-                      {versions.data?.items
+                      {versions.data?.pages
+                        .flatMap((p) => p.items)
                         .filter((v) => v.version !== latest)
                         .map((v) => (
                           <option key={v.version} value={v.version}>
                             v{v.version} · {dateFormat.format(v.created_at)} · {v.changed} changed
                           </option>
                         ))}
+                      {/* A linked version not loaded yet still shows as selected. */}
+                      {version !== undefined &&
+                        version !== latest &&
+                        !versions.data?.pages.some((p) => p.items.some((v) => v.version === version)) && (
+                          <option value={version}>v{version}</option>
+                        )}
                     </Select>
                   </label>
+                  {versions.hasNextPage && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={versions.isFetchingNextPage}
+                      onClick={() => {
+                        void versions.fetchNextPage();
+                      }}
+                    >
+                      {versions.isFetchingNextPage ? "Loading…" : "Older versions"}
+                    </Button>
+                  )}
                   <form
                     className="relative inline-flex flex-[0_1_300px] items-center"
                     onSubmit={(e) => {
                       e.preventDefault();
                       const text = search.trim();
-                      setQ(text === "" ? undefined : text.slice(0, 200));
+                      setFilter({ q: text === "" ? undefined : text.slice(0, 200) });
                     }}
                   >
                     <Search className="pointer-events-none absolute left-2.5 size-3.5 text-subtle" aria-hidden />
@@ -151,7 +215,7 @@ export function DatasetPage() {
                       value={search}
                       onChange={(e) => {
                         setSearch(e.target.value);
-                        if (e.target.value === "") setQ(undefined);
+                        if (e.target.value === "") setFilter({ q: undefined });
                       }}
                       className="h-8 w-full rounded-lg border border-input bg-surface pr-2.5 pl-8 text-[13px] text-foreground placeholder:text-subtle focus:border-ring focus:outline-none"
                     />
@@ -304,8 +368,12 @@ function DeleteDataset({ datasetId, name }: { datasetId: string; name: string })
   const remove = useMutation({
     mutationFn: () => deleteDataset(datasetId),
     onSuccess: async () => {
-      // Leave first, then drop the deleted dataset's queries (keyed by its id after the
-      // kind) so none refetches into a 404, and refresh the list.
+      // Take the dataset out of the cached list so it never flashes there, leave, then
+      // drop its own queries (keyed by its id after the kind) so none refetches into a
+      // 404, and refresh the list.
+      queryClient.setQueryData<InfiniteData<Page<Dataset>>>([...DATASETS_KEY, "list"], (data) =>
+        data && { ...data, pages: data.pages.map((p) => ({ ...p, items: p.items.filter((d) => d.id !== datasetId) })) },
+      );
       await navigate({ to: "/datasets" });
       queryClient.removeQueries({ queryKey: DATASETS_KEY, predicate: (q) => q.queryKey[2] === datasetId });
       await queryClient.invalidateQueries({ queryKey: [...DATASETS_KEY, "list"] });

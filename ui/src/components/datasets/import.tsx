@@ -1,19 +1,20 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Upload } from "lucide-react";
-import { useMemo, useState } from "react";
-import { writeDatasetItems } from "@/api/client";
+import { useMemo, useRef, useState } from "react";
+import { importDatasetSnapshot, writeDatasetItems } from "@/api/client";
 import { DATASETS_KEY } from "@/api/queries";
-import type { NewItem } from "@/api/types";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/input";
 import {
+  checkRows,
   csvItems,
   guessRole,
   importItems,
   parseFile,
   preview,
   type ColumnRole,
+  type ImportRow,
   type ParsedFile,
 } from "@/lib/dataset-import";
 
@@ -24,63 +25,100 @@ const ROLES: { value: ColumnRole; label: string }[] = [
   { value: "ignore", label: "Ignore" },
 ];
 
-/** Largest file read in the browser. */
+/** Largest file read in the browser (the server's snapshot cap is in the same range). */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
+
+/** What an import wrote, for the page to report. */
+export interface Imported {
+  items: number;
+  version: number;
+}
 
 /**
  * Imports a CSV, JSON or JSON Lines file into a dataset. The file is read and mapped in
- * the browser (CSV columns get a role each), then sent in writes of 1000 items; each write
- * is a new version.
+ * the browser (CSV columns get a role each) and checked before anything is written, then
+ * sent in batches, each a new version. A Krusta snapshot goes to the snapshot route
+ * instead, which takes it only into an empty dataset.
  */
 export function ImportPanel({
   datasetId,
   latestVersion,
+  itemCount,
   onClose,
+  onImported,
 }: {
   datasetId: string;
-  latestVersion: number;
+  /** `null` while the dataset has no version. */
+  latestVersion: number | null;
+  itemCount: number;
   onClose: () => void;
+  onImported: (imported: Imported) => void;
 }) {
   const [file, setFile] = useState<ParsedFile | null>(null);
   const [roles, setRoles] = useState<ColumnRole[]>([]);
   const [readError, setReadError] = useState<unknown>(null);
   const [done, setDone] = useState(0);
+  // Counts file picks, so a slow read of an earlier file never replaces a later one.
+  const picks = useRef(0);
   const queryClient = useQueryClient();
 
   // The items the file gives under the chosen roles, or why it gives none.
-  const { items, mapError } = useMemo((): { items: NewItem[] | null; mapError: unknown } => {
-    if (file === null) return { items: null, mapError: null };
+  const { rows, mapError } = useMemo((): { rows: ImportRow[] | null; mapError: unknown } => {
+    if (file === null || file.kind === "snapshot") return { rows: null, mapError: null };
     try {
-      return { items: file.kind === "csv" ? csvItems(file, roles) : file.items, mapError: null };
+      const rows = file.kind === "csv" ? csvItems(file, roles) : file.rows;
+      checkRows(rows, itemCount);
+      return { rows, mapError: null };
     } catch (err) {
-      return { items: null, mapError: err };
+      return { rows: null, mapError: err };
     }
-  }, [file, roles]);
+  }, [file, roles, itemCount]);
 
   const send = useMutation({
-    mutationFn: (all: NewItem[]) =>
-      importItems((write) => writeDatasetItems(datasetId, write), all, latestVersion, (n) => {
-        setDone(n);
-      }),
-    // Earlier writes stay even when a later one fails: refresh either way.
+    mutationFn: async (picked: ParsedFile): Promise<Imported> => {
+      if (picked.kind === "snapshot") {
+        const { version } = await importDatasetSnapshot(datasetId, picked.text);
+        return { items: picked.items, version };
+      }
+      const items = (rows ?? []).map((r) => r.item);
+      const version = await importItems(
+        (write) => writeDatasetItems(datasetId, write),
+        items,
+        latestVersion ?? 0,
+        (n) => {
+          setDone(n);
+        },
+      );
+      return { items: items.length, version };
+    },
+    // Earlier batches stay even when a later one fails: refresh either way.
     onSettled: () => queryClient.invalidateQueries({ queryKey: DATASETS_KEY }),
-    onSuccess: onClose,
+    onSuccess: onImported,
   });
 
   const choose = async (picked: File | undefined) => {
+    const pick = ++picks.current;
     setFile(null);
     setReadError(null);
+    setDone(0);
     send.reset();
     if (picked === undefined) return;
     try {
       if (picked.size > MAX_FILE_BYTES) throw new Error("The file is larger than 64 MiB.");
-      const parsed = parseFile(picked.name, await picked.text());
+      const text = await picked.text();
+      if (pick !== picks.current) return;
+      const parsed = parseFile(picked.name, text);
       setFile(parsed);
       setRoles(parsed.kind === "csv" ? parsed.header.map(guessRole) : []);
     } catch (err) {
-      setReadError(err);
+      if (pick === picks.current) setReadError(err);
     }
   };
+
+  const snapshotBlocked = file?.kind === "snapshot" && latestVersion !== null;
+  const ready = file !== null && (file.kind === "snapshot" ? !snapshotBlocked : rows !== null);
+  const total = file?.kind === "snapshot" ? file.items : (rows?.length ?? 0);
+  const partial = send.isError && done > 0;
 
   return (
     <section aria-label="Import items" className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
@@ -93,8 +131,9 @@ export function ImportPanel({
       <p className="text-subtle">
         A CSV file with a header row, a JSON array, or JSON Lines (<code className="font-mono">.jsonl</code>). A JSON
         object with an <code className="font-mono">input</code> key gives its{" "}
-        <code className="font-mono">ground_truth</code> (or <code className="font-mono">expected</code>) and{" "}
-        <code className="font-mono">metadata</code>; any other value is the input itself.
+        <code className="font-mono">ground_truth</code> (or <code className="font-mono">expected</code>),{" "}
+        <code className="font-mono">metadata</code>, scorers and tool mocks; any other value is the input itself. A
+        Krusta snapshot imports into an empty dataset as is.
       </p>
       <input
         type="file"
@@ -102,10 +141,14 @@ export function ImportPanel({
         aria-label="File to import"
         disabled={send.isPending}
         onChange={(e) => {
-          void choose(e.target.files?.[0]);
+          const picked = e.target.files?.[0];
+          // Cleared so that picking the same file again (after fixing it) reads it again.
+          e.target.value = "";
+          void choose(picked);
         }}
         className="text-[13px] file:mr-3 file:h-8 file:rounded-lg file:border file:border-input file:bg-surface file:px-3 file:text-foreground"
       />
+      {file !== null && <p className="text-xs text-subtle">File: {file.fileName}</p>}
       {readError !== null && <ErrorNotice error={readError} />}
       {file?.kind === "csv" && (
         <div className="flex flex-col gap-2">
@@ -114,9 +157,9 @@ export function ImportPanel({
           </p>
           <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-2">
             {file.header.map((name, i) => (
-              <label key={`${i}-${name}`} className="flex flex-col gap-1">
+              <label key={name} className="flex flex-col gap-1">
                 <span className="truncate font-mono text-xs" title={name}>
-                  {name || `column ${i + 1}`}
+                  {name}
                 </span>
                 <Select
                   value={roles[i] ?? "metadata"}
@@ -138,33 +181,42 @@ export function ImportPanel({
         </div>
       )}
       {mapError !== null && <ErrorNotice error={mapError} />}
-      {items !== null && (
+      {snapshotBlocked && (
+        <ErrorNotice error={new Error("This is a Krusta snapshot: it imports only into an empty dataset.")} />
+      )}
+      {ready && (
         <>
           <div className="text-xs text-subtle">
-            {items.length} {items.length === 1 ? "item" : "items"} to import
-            {items[0] !== undefined && (
+            {file.kind === "snapshot" ? "Snapshot with " : ""}
+            {total} {total === 1 ? "item" : "items"} to import
+            {rows?.[0] !== undefined && (
               <>
-                , first input: <span className="font-mono text-soft">{preview(items[0].input, 80)}</span>
+                , first input: <span className="font-mono text-soft">{preview(rows[0].item.input, 80)}</span>
               </>
             )}
           </div>
           {send.isError && <ErrorNotice error={send.error} />}
-          {send.isError && done > 0 && (
+          {partial && (
             <p className="text-xs text-subtle">
-              The first {done} items were saved before the error, each batch as its own version.
+              The first {done} items were saved before the error, each batch as its own version. Check the items before
+              importing the rest.
             </p>
           )}
           <div className="flex items-center gap-3">
             <Button
               variant="primary"
-              disabled={items.length === 0 || send.isPending || (send.isError && done > 0)}
+              disabled={send.isPending || partial}
               onClick={() => {
                 setDone(0);
-                send.mutate(items);
+                send.mutate(file);
               }}
             >
               <Upload aria-hidden />
-              {send.isPending ? `Importing… ${done} / ${items.length}` : "Import"}
+              {send.isPending
+                ? file.kind === "snapshot"
+                  ? "Importing…"
+                  : `Importing… ${done} / ${total}`
+                : "Import"}
             </Button>
           </div>
         </>

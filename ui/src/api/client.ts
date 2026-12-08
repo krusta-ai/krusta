@@ -250,6 +250,19 @@ export function writeDatasetItems(datasetId: string, write: ItemWrite): Promise<
   return sendJson("POST", `/datasets/${encodeURIComponent(datasetId)}/items`, write);
 }
 
+/**
+ * `POST /v1/datasets/{dataset_id}/snapshot`: imports a snapshot (JSON Lines, as exported)
+ * into an empty dataset as one version, keeping its item ids.
+ */
+export async function importDatasetSnapshot(datasetId: string, snapshot: string): Promise<{ version: number }> {
+  const response = await send(`/datasets/${encodeURIComponent(datasetId)}/snapshot`, {
+    method: "POST",
+    headers: headers({ Accept: "application/json", "Content-Type": "application/x-ndjson" }),
+    body: snapshot,
+  });
+  return (await response.json()) as { version: number };
+}
+
 /** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */
 export function listRuns(
   params: { status?: RunStatus | undefined; agent_id?: string | undefined; limit?: number; cursor?: string | undefined },
