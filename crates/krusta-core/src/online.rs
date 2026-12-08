@@ -882,9 +882,9 @@ pub struct BackfillResponse {
 /// completed, its spans were exported, and at least one of its [`OnlineScorer`]s
 /// [`selects`](OnlineScorer::selects) it.
 ///
-/// For a run that was suspended and resumed, the run's ids (trace, root span) are those of
-/// its last segment, and so are the messages: the input that segment started from (the
-/// thread's history included) and the messages it added.
+/// For a run that was suspended and resumed, the trace and root span ids are those of its
+/// last segment, while the messages are the whole run's: its input (the thread's history
+/// included) and every message it added, in both segments.
 #[derive(Debug, Clone)]
 pub struct OnlineRun {
     run: Run,
@@ -905,12 +905,9 @@ impl OnlineRun {
         spans: Vec<SpanRecord>,
         scorers: Vec<OnlineScorer>,
     ) -> Result<Self> {
-        if scorers.is_empty() || scorers.len() > MAX_JOB_SCORERS {
-            return Err(Error::invalid_input(format!(
-                "an online run needs 1 to {MAX_JOB_SCORERS} scorers, got {}",
-                scorers.len()
-            )));
-        }
+        check_count_up_to("an online run's scorers", scorers.len(), MAX_JOB_SCORERS)?;
+        // `conflict`, like the agent builder that sets the scorers up, where a queued
+        // `OnlineScoreJob` read from the wire answers `invalid_input` for the same fault.
         let mut names = std::collections::HashSet::new();
         if let Some(repeated) = scorers
             .iter()

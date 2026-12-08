@@ -106,6 +106,7 @@
 
 mod agent;
 mod input;
+mod online;
 mod options;
 mod output;
 mod partial;

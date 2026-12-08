@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures_core::stream::BoxStream;
 use krusta_core::event::RunEvent;
 use krusta_core::id::{AgentId, RunId};
+use krusta_core::online::OnlineScorer;
 use krusta_core::runner::{AgentRunner, RequestContext, RunInput};
 use krusta_core::tool::{ToolApprovalResponse, ToolSpec};
 use krusta_core::{Error, Result};
@@ -48,6 +49,13 @@ impl AgentRunner for Agent {
     }
 
     /// `true`: the tool loop serves [`RunInput::tool_mocks`] (RFC 0017).
+    fn online_scorers(&self) -> &[OnlineScorer] {
+        self.config()
+            .online
+            .as_ref()
+            .map_or(&[], |online| online.scorers.as_slice())
+    }
+
     fn supports_tool_mocks(&self) -> bool {
         true
     }

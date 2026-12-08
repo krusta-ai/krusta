@@ -17,7 +17,9 @@ use krusta_core::Error;
 use krusta_core::connector::{ModelInfo, TraceExporter};
 use krusta_core::id::{AgentId, TenantId, ToolCallId, ToolName};
 use krusta_core::run::{Run, Usage};
-use krusta_core::trace::{SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr};
+use krusta_core::trace::{
+    SamplingContext, SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, UnixNanos, attr,
+};
 use serde_json::{Map, Value};
 
 /// Why a span failed, as [`span_error_status`] turns it into a status.
@@ -233,8 +235,9 @@ impl RunTracer {
 
     /// Ends the run: closes the root span with the run's outcome (see
     /// [`span_error_status`]; any span still open gets `cancelled`), then exports every
-    /// span in one batch. An export error is ignored: tracing never fails a run.
-    pub(crate) async fn end(&self, error: Option<SpanError<'_>>) {
+    /// span in one batch, which it returns. An export error is ignored: tracing never fails
+    /// a run.
+    pub(crate) async fn end(&self, error: Option<SpanError<'_>>) -> Vec<SpanRecord> {
         let status = error.map_or(SpanStatus::Ok, span_error_status);
         let batch = {
             let mut spans = self.lock();
@@ -243,6 +246,15 @@ impl RunTracer {
             close_all(&mut spans, &self.trace_id, &self.root, status, usage)
         };
         let _ = self.exporter.export(&batch).await;
+        batch
+    }
+
+    /// Whether the exporter keeps this trace (RFC 0017, online scoring), asked with the
+    /// root span as exported in `batch`, the batch [`end`](Self::end) returned.
+    pub(crate) fn keeps(&self, batch: &[SpanRecord]) -> bool {
+        let root = batch.iter().find(|span| span.span_id == self.root);
+        self.exporter
+            .keeps(&SamplingContext::new(&self.trace_id, root))
     }
 }
 
