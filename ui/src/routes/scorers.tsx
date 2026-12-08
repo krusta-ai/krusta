@@ -18,6 +18,7 @@ import {
   type StatsSource,
   type StatsWindow,
   scorerRows,
+  statsPoll,
   statsQueries,
   statsWindow,
 } from "@/lib/scorer-stats";
@@ -71,8 +72,9 @@ export function ScorersPage() {
       const [t, s] = await Promise.all([scoreStats(totals, signal), scoreStats(series, signal)]);
       return { window, byScorer: foldStats(t, s, window), truncated: t.truncated === true };
     },
-    refetchInterval: REFRESH_MS,
-    retry: false,
+    // Polls while the page is open, unless the server will keep refusing (no score store,
+    // or the caller is not the tenant owner).
+    refetchInterval: (q) => statsPoll(q.state.error, REFRESH_MS),
   });
 
   const rows = scorerRows(scorers.data?.items ?? [], stats.data?.byScorer ?? new Map<string, ScorerStats>());
@@ -123,9 +125,11 @@ export function ScorersPage() {
         {scorers.isError && <ErrorNotice error={scorers.error} />}
         {stats.isError && <StoreError error={stats.error} noun="score" />}
         {stats.data?.truncated === true && (
-          <p className="text-xs text-subtle">Only the 100 scorers with the most scores are shown.</p>
+          <p className="text-xs text-subtle">
+            More than 100 scorers gave scores in this range: only the 100 with the most scores have numbers.
+          </p>
         )}
-        {scorers.isSuccess && rows.length === 0 && !stats.isPending && (
+        {scorers.isSuccess && rows.length === 0 && stats.isSuccess && (
           <EmptyState title="No scorers yet.">
             Register one with <code className="font-mono">ServerBuilder::scorer</code>, or attach online scorers to
             an agent with <code className="font-mono">Agent::builder().online_scorer(…)</code>; they show up here
@@ -155,6 +159,7 @@ export function ScorersPage() {
                       window={stats.data?.window}
                       loading={stats.isPending}
                       failed={stats.isError}
+                      truncated={stats.data?.truncated === true}
                     />
                   ))}
                 </tbody>
@@ -172,16 +177,21 @@ function ScorerLine({
   window,
   loading,
   failed,
+  truncated,
 }: {
   row: ScorerRow;
   window: StatsWindow | undefined;
   loading: boolean;
   failed: boolean;
+  /** The server left scorers out: one without stats may have scores after all. */
+  truncated: boolean;
 }) {
   const { name, info, stats } = row;
   // A scorer only seen in the scores (feedback, review fields) has no known direction.
   const direction = info?.direction;
   const placeholder = loading ? "…" : failed ? "" : "—";
+  // Without stats, a scorer has no scores in the range, unless the answer was cut off.
+  const unknown = loading || failed || truncated;
   return (
     <tr>
       <td className={td}>
@@ -201,7 +211,7 @@ function ScorerLine({
       <td className={cn(td, "text-right font-mono text-[13px]")}>
         {stats !== undefined ? (
           stats.count.toLocaleString()
-        ) : loading || failed ? (
+        ) : unknown ? (
           <span className="text-faint">{placeholder}</span>
         ) : (
           "0"
@@ -220,7 +230,13 @@ function ScorerLine({
         {stats !== undefined && window !== undefined && stats.count > 0 ? (
           <Sparkline name={name} stats={stats} window={window} />
         ) : (
-          <span className="text-xs text-faint">{loading ? "" : failed ? "" : "no scores in this range"}</span>
+          <span className="text-xs text-faint">
+            {loading || failed
+              ? ""
+              : stats === undefined && truncated
+                ? "not among the 100 most scored"
+                : "no scores in this range"}
+          </span>
         )}
       </td>
     </tr>
@@ -231,8 +247,16 @@ const SPARK_W = 160;
 const SPARK_H = 28;
 const PAD = 3;
 
-const hourFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric" });
-const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+// Buckets are aligned in UTC (at multiples of their width since the epoch), so they are
+// labelled in UTC: a local label would name the wrong day west of UTC.
+const hourFormat = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "UTC",
+});
+const dayFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 
 /** Mean per bucket, 0 at the bottom and 1 at the top; hover a bucket for its numbers. */
 function Sparkline({ name, stats, window }: { name: string; stats: ScorerStats; window: StatsWindow }) {
@@ -251,7 +275,7 @@ function Sparkline({ name, stats, window }: { name: string; stats: ScorerStats; 
       height={SPARK_H}
       viewBox={`0 0 ${SPARK_W} ${SPARK_H}`}
       role="img"
-      aria-label={`${name}: mean per bucket, ${stats.buckets.filter((b) => b.count > 0).length} of ${stats.buckets.length} buckets with scores`}
+      aria-label={trendLabel(name, stats)}
       className="overflow-visible"
     >
       <line x1={0} x2={SPARK_W} y1={SPARK_H - PAD} y2={SPARK_H - PAD} className="stroke-border" strokeWidth={1} />
@@ -282,11 +306,19 @@ function Sparkline({ name, stats, window }: { name: string; stats: ScorerStats; 
           className="hover:fill-white/5"
         >
           <title>
-            {format.format(b.start)}:{" "}
+            {format.format(b.start)} UTC:{" "}
             {b.mean == null ? "no scores" : `mean ${formatScore(b.mean)} over ${b.count.toLocaleString()}`}
           </title>
         </rect>
       ))}
     </svg>
   );
+}
+
+/** What the sparkline shows, for screen readers: the buckets with scores and their means. */
+function trendLabel(name: string, stats: ScorerStats): string {
+  const means = stats.buckets.flatMap((b) => (b.mean == null ? [] : [b.mean]));
+  const last = means.at(-1);
+  if (last === undefined) return `${name}: no scores in this range`;
+  return `${name}: ${means.length} of ${stats.buckets.length} buckets with scores; mean from ${formatScore(Math.min(...means))} to ${formatScore(Math.max(...means))}, latest ${formatScore(last)}`;
 }

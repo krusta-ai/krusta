@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../api/client";
 import type { ScorerInfo } from "../api/types";
 import {
   bucketStarts,
@@ -6,6 +7,7 @@ import {
   scorerRows,
   scorersSearch,
   sparkline,
+  statsPoll,
   statsQueries,
   statsWindow,
   type ScorerStats,
@@ -133,5 +135,15 @@ describe("sparkline", () => {
   it("centres a single bucket and clamps values", () => {
     expect(sparkline([2], 60, 20)).toEqual({ paths: [], dots: [[30, 0]] });
     expect(sparkline([], 60, 20)).toEqual({ paths: [], dots: [] });
+  });
+});
+
+describe("statsPoll", () => {
+  it("stops on errors that will not go away, and keeps polling otherwise", () => {
+    expect(statsPoll(null, 30)).toBe(30);
+    expect(statsPoll(new ApiError(403, { code: "forbidden", message: "m" } as never, "f"), 30)).toBe(false);
+    expect(statsPoll(new ApiError(501, { code: "unsupported", message: "m" } as never, "f"), 30)).toBe(false);
+    expect(statsPoll(new ApiError(503, { code: "unavailable", message: "m" } as never, "f"), 30)).toBe(30);
+    expect(statsPoll(new TypeError("network"), 30)).toBe(30);
   });
 });

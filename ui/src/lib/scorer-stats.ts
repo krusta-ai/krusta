@@ -1,6 +1,7 @@
 // The Scorers page (RFC 0017, online scoring): each registered scorer with how many
 // scores it gave and their mean over a recent window, overall and per bucket.
 
+import { storeProblem } from "./store-problem";
 import type { AggregateResult, ScoreAggregateQuery, ScoreSourceKind, ScorerInfo } from "../api/types";
 
 /** Which scores the page counts: one source kind, or all of them. */
@@ -35,6 +36,16 @@ export function scorersSearch(search: Record<string, unknown>): { source?: Stats
   if (source !== undefined && source !== "online") out.source = source;
   if (search.range === "7d" || search.range === "30d") out.range = search.range;
   return out;
+}
+
+/**
+ * How often to poll the stats after `error` (`null` after a success): every `ms`, unless
+ * the server will keep refusing (no score store, or the caller is not the tenant owner).
+ */
+export function statsPoll(error: unknown, ms: number): number | false {
+  if (error === null) return ms;
+  const problem = storeProblem(error);
+  return problem === "no_store" || problem === "not_owner" ? false : ms;
 }
 
 /** The window the page asks about: `[from, to)`, with its bucket width. */
