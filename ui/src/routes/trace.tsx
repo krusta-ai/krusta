@@ -7,6 +7,7 @@ import { TRACE_LIST_KEY } from "@/api/queries";
 import { ErrorNotice } from "@/components/common";
 import { CrumbSep, PageBody, PageTitle, TopBar } from "@/components/page";
 import { formatCount, StatCard, statusText } from "@/components/traces/parts";
+import { TraceScores } from "@/components/traces/scores";
 import { SpanPanel } from "@/components/traces/span-panel";
 import { Waterfall } from "@/components/traces/waterfall";
 import { Button } from "@/components/ui/button";
@@ -125,10 +126,18 @@ export function TracePage() {
               <StatCard label="Tool calls" value={tools} />
               <StatCard label="Status" value={<span className={statusText(root.status)}>{root.status.type}</span>} />
             </div>
-            <div className="flex flex-wrap items-start gap-4">
+            <div id="trace-waterfall" className="flex scroll-mt-4 flex-wrap items-start gap-4">
               <Waterfall rows={rows} totalMs={totalMs} selected={span.span_id} onSelect={setSelected} />
               <SpanPanel span={span} traceStart={bounds.start} />
             </div>
+            <TraceScores
+              traceId={traceId}
+              spanNames={new Map(spans.map((s) => [s.span_id, s.name]))}
+              onSelectSpan={(id) => {
+                setSelected(id);
+                document.getElementById("trace-waterfall")?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            />
           </>
         )}
       </PageBody>

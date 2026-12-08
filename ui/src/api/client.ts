@@ -14,6 +14,7 @@ import type {
   Run,
   RunInfo,
   RunStatus,
+  ScoreRecord,
   ToolDecision,
   TraceDetail,
   TraceSummary,
@@ -174,6 +175,18 @@ export function listTraces(
 /** `GET /v1/traces/{trace_id}`. */
 export function getTrace(traceId: string, signal?: AbortSignal): Promise<TraceDetail> {
   return getJson(`/traces/${encodeURIComponent(traceId)}`, signal);
+}
+
+/**
+ * `GET /v1/traces/{trace_id}/scores`, newest first: every score to a tenant owner, only
+ * the caller's own feedback to anyone else.
+ */
+export function listTraceScores(
+  traceId: string,
+  params: { limit?: number; cursor?: string | undefined },
+  signal?: AbortSignal,
+): Promise<Page<ScoreRecord>> {
+  return getJson(`/traces/${encodeURIComponent(traceId)}/scores${query(params)}`, signal);
 }
 
 /** `GET /v1/runs`, newest first: runs live in the server process (for example suspended). */

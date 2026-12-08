@@ -177,3 +177,42 @@ export interface ToolDecision {
   approved: boolean;
   note?: string;
 }
+
+/** What a score is about (`ScoreTarget` in `ScoreRecord.schema.json`). */
+type ScoreTarget =
+  | { type: "trace"; trace_id: string; span_id?: string; run_id?: string }
+  | { type: "run"; run_id: string }
+  | { type: "experiment_item"; experiment_id: string; item_id: string; trace_id?: string; run_id?: string }
+  | { type: string };
+
+/** Where a score came from; `type` may be a source added by a newer server. */
+export type ScoreSource =
+  | { type: "experiment" }
+  | { type: "online" }
+  | { type: "feedback" }
+  | { type: "annotation"; queue_id: string }
+  | { type: string };
+
+/** A score record (`ScoreRecord.schema.json`, RFC 0017). */
+export interface ScoreRecord {
+  tenant_id: string;
+  id: string;
+  target: ScoreTarget;
+  source: ScoreSource;
+  score: {
+    scorer: string;
+    /** From 0 to 1. */
+    value: number;
+    /** `unknown` (a direction added by a newer server) reads as higher is better. */
+    direction: "higher_is_better" | "lower_is_better" | "unknown";
+    kind: string;
+    label?: string;
+    reason?: string;
+    details?: Record<string, unknown>;
+  };
+  comment?: string;
+  author?: string;
+  metadata?: Record<string, unknown>;
+  created_at: number;
+  updated_at: number;
+}
