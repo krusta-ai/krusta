@@ -8,6 +8,7 @@ import { apiPath, chooseServer, linkServer, parseConfig, tokenKey, type StudioCo
 import { SseParser } from "../lib/sse";
 import type {
   AgentInfo,
+  AggregateResult,
   AnnotationQueue,
   CreateQueueRequest,
   CreateRunRequest,
@@ -27,7 +28,9 @@ import type {
   RunInfo,
   SpanRecord,
   RunStatus,
+  ScoreAggregateQuery,
   ScoreRecord,
+  ScorerInfo,
   ToolDecision,
   TraceDetail,
   TraceSummary,
@@ -335,6 +338,16 @@ export function listTraceSpans(
 export async function findTrace(traceId: string, signal?: AbortSignal): Promise<TraceSummary | undefined> {
   const page = await sendJson<Page<TraceSummary>>("POST", "/traces/query", { filter: { root: { trace_id: traceId } }, limit: 1 }, signal);
   return page.items[0];
+}
+
+/** `GET /v1/scorers`: the scorers the server registered, online scorers included. */
+export function listScorers(signal?: AbortSignal): Promise<Page<ScorerInfo>> {
+  return getJson("/scorers", signal);
+}
+
+/** `POST /v1/scores/stats`: measures over the tenant's scores (tenant owners only). */
+export function scoreStats(query: ScoreAggregateQuery, signal?: AbortSignal): Promise<AggregateResult> {
+  return sendJson("POST", "/scores/stats", query, signal);
 }
 
 /** `GET /v1/annotation-queues`. */
